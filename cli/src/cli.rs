@@ -495,6 +495,37 @@ pub enum AdminProviderCommands {
         #[command(flatten)]
         auth: AuthArgs,
     },
+    /// Configure a managed APEX application and import or generate its signing identity
+    SetApex {
+        /// Provider ID or slug
+        provider: String,
+        /// Non-secret ApexProfile JSON/YAML document
+        #[arg(long)]
+        profile_file: Option<std::path::PathBuf>,
+        /// Read the registered client ID from this environment variable
+        #[arg(long)]
+        client_id_env: Option<String>,
+        /// Read the application API key from this environment variable
+        #[arg(long)]
+        api_key_env: Option<String>,
+        /// Import one unencrypted PKCS#8 P-256 PEM through protected transport
+        #[arg(long, requires = "expected_kid")]
+        signing_key_file: Option<std::path::PathBuf>,
+        #[arg(long, requires = "signing_key_file")]
+        expected_kid: Option<String>,
+        /// HTTPS client assertion audience from the approved contract
+        #[arg(long)]
+        assertion_audience: Option<String>,
+        #[arg(long)]
+        assertion_lifetime_secs: Option<i64>,
+        /// With an import, allow replacing the existing key; otherwise generate a new key
+        #[arg(long)]
+        rotate_signing_key: bool,
+        #[arg(long)]
+        retire_previous_keys: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
     /// Link a catalog service to a provider
     Link {
         /// Provider ID or slug

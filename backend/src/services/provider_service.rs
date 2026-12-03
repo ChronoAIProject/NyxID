@@ -500,6 +500,10 @@ pub async fn seed_default_providers(
     // IFTTT Webhooks (per-user raw key)
     if !slug_exists!("ifttt") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "ifttt".to_string(),
@@ -549,6 +553,10 @@ pub async fn seed_default_providers(
 
     if !slug_exists!("ifttt-mcp") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "ifttt-mcp".into(),
@@ -608,6 +616,10 @@ pub async fn seed_default_providers(
     // 1. OpenAI (API Key)
     if !slug_exists!("openai") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "openai".to_string(),
@@ -718,6 +730,10 @@ pub async fn seed_default_providers(
             "client_id_encrypted",
         );
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: versions,
             id,
             slug: "openai-codex".to_string(),
@@ -780,6 +796,10 @@ pub async fn seed_default_providers(
     // 3. xAI (API Key)
     if !slug_exists!("xai") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "xai".to_string(),
@@ -828,6 +848,10 @@ pub async fn seed_default_providers(
     // 4. Anthropic (API Key)
     if !slug_exists!("anthropic") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "anthropic".to_string(),
@@ -878,6 +902,10 @@ pub async fn seed_default_providers(
     // 5. Google AI Studio (API Key)
     if !slug_exists!("google-ai") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "google-ai".to_string(),
@@ -931,6 +959,10 @@ pub async fn seed_default_providers(
     // 6. Mistral AI (API Key)
     if !slug_exists!("mistral") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "mistral".to_string(),
@@ -981,6 +1013,10 @@ pub async fn seed_default_providers(
     // 7. Cohere (API Key)
     if !slug_exists!("cohere") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "cohere".to_string(),
@@ -1031,6 +1067,10 @@ pub async fn seed_default_providers(
     // 8. DeepSeek (API Key)
     if !slug_exists!("deepseek") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "deepseek".to_string(),
@@ -1081,6 +1121,10 @@ pub async fn seed_default_providers(
     // 7b. Firecrawl (API Key)
     if !slug_exists!("firecrawl") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "firecrawl".to_string(),
@@ -1135,6 +1179,10 @@ pub async fn seed_default_providers(
     // Supabase Data API (per-project URL + API key)
     if !slug_exists!("supabase") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "supabase".to_string(),
@@ -1224,6 +1272,10 @@ pub async fn seed_default_providers(
         let revocation_url =
             (slug == "cloudflare").then(|| "https://dash.cloudflare.com/oauth2/revoke".to_string());
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: slug.to_string(),
@@ -1296,6 +1348,10 @@ pub async fn seed_default_providers(
     // Telnyx (API Key)
     if !slug_exists!("telnyx") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "telnyx".to_string(),
@@ -1350,6 +1406,10 @@ pub async fn seed_default_providers(
     // 7c. ElevenLabs (API Key)
     if !slug_exists!("elevenlabs") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "elevenlabs".to_string(),
@@ -1406,6 +1466,10 @@ pub async fn seed_default_providers(
     // Aurinko account bearer tokens; managed OAuth requires documented PKCE support.
     if !slug_exists!("aurinko") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "aurinko".to_string(),
@@ -1460,6 +1524,10 @@ pub async fn seed_default_providers(
     // 7d. Twilio (API Key / HTTP Basic)
     if !slug_exists!("twilio") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "twilio".to_string(),
@@ -1514,6 +1582,10 @@ pub async fn seed_default_providers(
     // 9. Twitter / X (OAuth 2.0 with PKCE)
     if !slug_exists!("twitter") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "twitter".to_string(),
@@ -1684,6 +1756,10 @@ pub async fn seed_default_providers(
     // 10. Google (OAuth2)
     if !slug_exists!("google") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "google".to_string(),
@@ -1753,6 +1829,10 @@ pub async fn seed_default_providers(
     // 11. GitHub (OAuth2)
     if !slug_exists!("github") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "github".to_string(),
@@ -1813,6 +1893,10 @@ pub async fn seed_default_providers(
     // 10b. GitHub (Personal Access Token)
     if !slug_exists!("github-pat") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "github-pat".to_string(),
@@ -1874,6 +1958,10 @@ pub async fn seed_default_providers(
     // 12. Facebook (OAuth2)
     if !slug_exists!("facebook") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "facebook".to_string(),
@@ -1931,6 +2019,10 @@ pub async fn seed_default_providers(
     // 13. Discord (OAuth2)
     if !slug_exists!("discord") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "discord".to_string(),
@@ -1988,6 +2080,10 @@ pub async fn seed_default_providers(
     // 14. Spotify (OAuth2)
     if !slug_exists!("spotify") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "spotify".to_string(),
@@ -2041,6 +2137,10 @@ pub async fn seed_default_providers(
     // 15. LinkedIn (OAuth2)
     if !slug_exists!("linkedin") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "linkedin".to_string(),
@@ -2107,6 +2207,10 @@ pub async fn seed_default_providers(
     // 16. Slack (OAuth2)
     if !slug_exists!("slack") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "slack".to_string(),
@@ -2165,6 +2269,10 @@ pub async fn seed_default_providers(
     // 17. Microsoft (OAuth2)
     if !slug_exists!("microsoft") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "microsoft".to_string(),
@@ -2242,6 +2350,10 @@ pub async fn seed_default_providers(
     // 18. TikTok (OAuth2)
     if !slug_exists!("tiktok") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "tiktok".to_string(),
@@ -2299,6 +2411,10 @@ pub async fn seed_default_providers(
     // 19. Twitch (OAuth2)
     if !slug_exists!("twitch") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "twitch".to_string(),
@@ -2354,6 +2470,10 @@ pub async fn seed_default_providers(
     // 20. Reddit (OAuth2)
     if !slug_exists!("reddit") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "reddit".to_string(),
@@ -2452,6 +2572,10 @@ pub async fn seed_default_providers(
     // 21. Lark / Larksuite (OAuth2)
     if !slug_exists!("lark") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "lark".to_string(),
@@ -2510,6 +2634,10 @@ pub async fn seed_default_providers(
     // 20b. Feishu (China variant of Lark, OAuth2)
     if !slug_exists!("feishu") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "feishu".to_string(),
@@ -2566,6 +2694,10 @@ pub async fn seed_default_providers(
     // 22. Telegram Login Widget (telegram_widget)
     if !slug_exists!("telegram") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "telegram".to_string(),
@@ -2617,6 +2749,10 @@ pub async fn seed_default_providers(
     // 23. Telegram Bot API (API Key)
     if !slug_exists!("telegram-bot") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "telegram-bot".to_string(),
@@ -2673,6 +2809,10 @@ pub async fn seed_default_providers(
     // 22b. Lark Bot API (API Key — app credentials for tenant token exchange)
     if !slug_exists!("lark-bot") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "lark-bot".to_string(),
@@ -2733,6 +2873,10 @@ pub async fn seed_default_providers(
     // 22c. Feishu Bot API (China region — same as Lark Bot)
     if !slug_exists!("feishu-bot") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "feishu-bot".to_string(),
@@ -2796,6 +2940,10 @@ pub async fn seed_default_providers(
     // 22d. Discord Bot API (API Key — persistent bot token)
     if !slug_exists!("discord-bot") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "discord-bot".to_string(),
@@ -2859,6 +3007,10 @@ pub async fn seed_default_providers(
     // 22e. Slack Bot API (API Key — bot user OAuth token `xoxb-`)
     if !slug_exists!("slack-bot") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "slack-bot".to_string(),
@@ -2920,6 +3072,10 @@ pub async fn seed_default_providers(
     // WhatsApp Business Platform (direct Meta Cloud API).
     if !slug_exists!("whatsapp-business") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "whatsapp-business".to_string(),
@@ -2973,6 +3129,10 @@ pub async fn seed_default_providers(
     // 24. OpenClaw (API Key + self-hosted gateway URL)
     if !slug_exists!("openclaw") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "openclaw".to_string(),
@@ -3028,6 +3188,10 @@ pub async fn seed_default_providers(
     // 25. OpenRouter (API Key)
     if !slug_exists!("openrouter") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "openrouter".to_string(),
@@ -3088,6 +3252,10 @@ pub async fn seed_default_providers(
             continue;
         }
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: slug.to_string(),
@@ -3150,6 +3318,10 @@ pub async fn seed_default_providers(
     // not document expires_in; persist it only when actually returned.
     if !slug_exists!("notion") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "notion".to_string(),
@@ -3251,6 +3423,10 @@ pub async fn seed_default_providers(
     // service (user supplies --endpoint-url per add).
     if !slug_exists!("aws-billing") {
         let provider = ProviderConfig {
+        apex_profile: None,
+            client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "aws-billing".to_string(),
@@ -3323,6 +3499,10 @@ pub async fn seed_default_providers(
     // Default scope is the read-only umbrella; --scope can add others.
     if !slug_exists!("google-cloud") {
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "google-cloud".to_string(),
@@ -3429,6 +3609,10 @@ pub async fn seed_default_providers(
             continue;
         }
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: seed.slug.to_string(),
@@ -7387,6 +7571,14 @@ pub struct TelegramWidgetProviderInput {
 /// Fields that can be updated on a provider config.
 #[derive(Default)]
 pub struct ProviderUpdateInput {
+    pub client_assertion: Option<crate::models::provider_config::ClientAssertionConfig>,
+    pub client_signing_key_pem: Option<zeroize::Zeroizing<String>>,
+    pub expected_signing_kid: Option<String>,
+
+    pub apex_profile: Option<crate::models::provider_config::ApexProfile>,
+    pub apex_api_key: Option<zeroize::Zeroizing<String>>,
+    pub rotate_apex_signing_key: Option<bool>,
+    pub retire_apex_previous_keys: Option<bool>,
     pub token_request_encoding: Option<String>,
     pub oauth_request_headers: Option<HashMap<String, String>>,
     pub supports_oauth_scopes: Option<bool>,
@@ -7421,6 +7613,14 @@ pub struct ProviderUpdateInput {
     /// are rejected. Incident-response path for a compromised connector
     /// secret (docs/ONE_CLICK_OAUTH_CONNECTORS_SPEC.md B5).
     pub clear_client_credentials: Option<bool>,
+}
+
+impl std::fmt::Debug for ProviderUpdateInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderUpdateInput")
+            .field("credentials", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Only fence values whose concurrent change could invalidate nonce validation.
@@ -7539,6 +7739,14 @@ pub async fn create_provider_with_revocation(
         return Err(AppError::ValidationError(
             "authorization_nonce_required is only supported for hosted oauth2 providers"
                 .to_string(),
+        ));
+    }
+    if super::oauth_client_auth::ClientAuthMethod::parse(token_endpoint_auth_method)?
+        == super::oauth_client_auth::ClientAuthMethod::PrivateKeyJwt
+    {
+        return Err(AppError::ValidationError(
+            "Configure signed client authentication through a validated managed profile update"
+                .into(),
         ));
     }
     if provider_type == "oauth2" {
@@ -7747,6 +7955,10 @@ pub async fn create_provider_with_revocation(
         );
     }
     let provider = ProviderConfig {
+        apex_profile: None,
+        client_assertion: None,
+        client_signing_key_encrypted: None,
+        apex_api_key_encrypted: None,
         secret_context_versions: versions,
         id: id.clone(),
         slug: slug.to_string(),
@@ -7853,6 +8065,21 @@ pub async fn get_provider(db: &mongodb::Database, provider_id: &str) -> AppResul
         .ok_or_else(|| AppError::NotFound("Provider not found".to_string()))
 }
 
+/// Raw storage observation used to bind a permission check to its eventual write.
+pub(crate) async fn observe_provider(
+    db: &mongodb::Database,
+    provider_id: &str,
+) -> AppResult<(ProviderConfig, bson::Document)> {
+    let raw = db
+        .collection::<bson::Document>(COLLECTION_NAME)
+        .find_one(doc! {"_id": provider_id})
+        .await?
+        .ok_or_else(|| AppError::NotFound("Provider not found".into()))?;
+    let provider = bson::from_document(raw.clone())
+        .map_err(|_| AppError::Internal("Invalid provider credential storage".into()))?;
+    Ok((provider, raw))
+}
+
 /// Get a single provider by slug.
 #[allow(dead_code)]
 pub async fn get_provider_by_slug(db: &mongodb::Database, slug: &str) -> AppResult<ProviderConfig> {
@@ -7875,10 +8102,9 @@ pub async fn update_provider(
     update_provider_if_unchanged(db, encryption_keys, provider_id, updates, None).await
 }
 
-/// `update_provider` that applies only while the provider's `updated_at`
-/// still equals `observed_updated_at`, so a write authorized against one
-/// version of the provider (for example its OAuth client being absent)
-/// cannot land on a version changed in between. A mismatch is a Conflict.
+/// Timestamp guard for internal compatibility callers. A mismatch is a Conflict.
+/// Permission-checked writes use `update_provider_if_observed` to bind the exact
+/// raw authorization snapshot, including changes within one timestamp tick.
 pub async fn update_provider_if_unchanged(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
@@ -7886,8 +8112,53 @@ pub async fn update_provider_if_unchanged(
     updates: ProviderUpdateInput,
     observed_updated_at: Option<DateTime<Utc>>,
 ) -> AppResult<ProviderConfig> {
-    // Verify exists
-    let existing = get_provider(db, provider_id).await?;
+    update_provider_with_observation(
+        db,
+        encryption_keys,
+        provider_id,
+        updates,
+        observed_updated_at,
+        None,
+    )
+    .await
+}
+
+/// A permission decision made from this exact record cannot cross activation or same-tick edits.
+pub(crate) async fn update_provider_if_observed(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    provider_id: &str,
+    updates: ProviderUpdateInput,
+    authorized_snapshot: bson::Document,
+) -> AppResult<ProviderConfig> {
+    update_provider_with_observation(
+        db,
+        encryption_keys,
+        provider_id,
+        updates,
+        None,
+        Some(authorized_snapshot),
+    )
+    .await
+}
+
+async fn update_provider_with_observation(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    provider_id: &str,
+    updates: ProviderUpdateInput,
+    observed_updated_at: Option<DateTime<Utc>>,
+    authorized_snapshot: Option<bson::Document>,
+) -> AppResult<ProviderConfig> {
+    let (existing, observed_raw) = observe_provider(db, provider_id).await?;
+    if authorized_snapshot
+        .as_ref()
+        .is_some_and(|authorized| authorized != &observed_raw)
+    {
+        return Err(AppError::Conflict(
+            "The provider changed while this update was being checked; reload and try again".into(),
+        ));
+    }
     if observed_updated_at.is_some_and(|observed| observed != existing.updated_at) {
         return Err(AppError::Conflict(
             "The provider changed while this update was being checked; reload and try again"
@@ -8024,7 +8295,7 @@ pub async fn update_provider_if_unchanged(
         effective_secret,
     )?;
     if existing.provider_type == "oauth2"
-        && effective_auth_method != "none"
+        && !matches!(effective_auth_method, "none" | "private_key_jwt")
         && !clearing_credentials
         && (updates.client_id.is_some()
             || updates.client_secret.is_some()
@@ -8219,13 +8490,7 @@ pub async fn update_provider_if_unchanged(
     }
 
     if let Some(ref method) = updates.token_endpoint_auth_method {
-        let valid_methods = ["client_secret_post", "client_secret_basic", "none"];
-        if !valid_methods.contains(&method.as_str()) {
-            return Err(AppError::ValidationError(format!(
-                "token_endpoint_auth_method must be one of: {}",
-                valid_methods.join(", ")
-            )));
-        }
+        super::oauth_client_auth::ClientAuthMethod::parse(method)?;
         set_doc.insert("token_endpoint_auth_method", method.as_str());
     }
     validate_oauth_request_options(
@@ -8276,7 +8541,20 @@ pub async fn update_provider_if_unchanged(
         }
     }
 
+    super::apex_oauth_service::configure_update(
+        db,
+        encryption_keys,
+        &existing,
+        &updates,
+        &mut set_doc,
+        &mut unset_doc,
+    )
+    .await?;
     if clearing_credentials {
+        unset_doc.insert("client_signing_key_encrypted", "");
+        unset_doc.insert("apex_api_key_encrypted", "");
+        unset_doc.insert("secret_context_versions.client_signing_key_encrypted", "");
+        unset_doc.insert("secret_context_versions.apex_api_key_encrypted", "");
         unset_doc.insert("client_id_encrypted", "");
         unset_doc.insert("client_secret_encrypted", "");
         unset_doc.insert("secret_context_versions.client_id_encrypted", "");
@@ -8286,13 +8564,41 @@ pub async fn update_provider_if_unchanged(
     if !unset_doc.is_empty() {
         update_doc.insert("$unset", unset_doc);
     }
-    let mut filter = doc! { "_id": provider_id };
+    // Every writer observes absence; activation also binds every validated raw field,
+    // including absent fields and exact ciphertext shape. Timestamps alone are not CAS.
+    let mut filter = if authorized_snapshot.is_some()
+        || existing.apex_profile.is_none() && updates.apex_profile.is_some()
+    {
+        super::record_storage::exact_document_predicate(&observed_raw)
+    } else {
+        doc! {"_id": provider_id}
+    };
+    if existing.apex_profile.is_none() {
+        filter.insert("apex_profile", bson::Bson::Null);
+    } else {
+        filter.insert(
+            "client_assertion.revision",
+            super::apex_oauth_service::revision(&existing),
+        );
+    }
+    // Reimporting the current key with no configuration changes is a storage no-op.
+    if updates.client_signing_key_pem.is_some()
+        && update_doc.get_document("$unset").is_err()
+        && update_doc.get_document("$set").is_ok_and(|set| {
+            set.iter().all(|(field, value)| {
+                field == "updated_at" || observed_raw.get(field) == Some(value)
+            })
+        })
+    {
+        return Ok(existing);
+    }
+    #[cfg(test)]
+    apex_update_test_gate::wait(provider_id).await;
     if let Some(observed) = observed_updated_at {
         filter.insert("updated_at", bson::DateTime::from_chrono(observed));
     }
 
     let nonce_guard = authorization_nonce_update_guard(&existing, &updates);
-    let nonce_config_update = nonce_guard.is_some();
     if let Some(guard) = nonce_guard {
         filter.extend(guard);
     }
@@ -8303,13 +8609,7 @@ pub async fn update_provider_if_unchanged(
         .transpose()
         .map_err(|_| AppError::Internal("Invalid provider credential storage".into()))?;
     let Some(updated) = updated else {
-        return Err(provider_update_miss_error(
-            db,
-            provider_id,
-            observed_updated_at.is_some(),
-            nonce_config_update,
-        )
-        .await?);
+        return Err(provider_update_miss(db, provider_id, observed_updated_at.is_some()).await?);
     };
 
     tracing::info!(provider_id = %provider_id, "Provider config updated");
@@ -8317,19 +8617,17 @@ pub async fn update_provider_if_unchanged(
     Ok(updated)
 }
 
-async fn provider_update_miss_error(
+async fn provider_update_miss(
     db: &mongodb::Database,
     provider_id: &str,
     version_fenced: bool,
-    nonce_config_update: bool,
 ) -> AppResult<AppError> {
     if !version_fenced
-        && (!nonce_config_update
-            || db
-                .collection::<ProviderConfig>(COLLECTION_NAME)
-                .find_one(doc! { "_id": provider_id })
-                .await?
-                .is_none())
+        && db
+            .collection::<ProviderConfig>(COLLECTION_NAME)
+            .find_one(doc! {"_id":provider_id})
+            .await?
+            .is_none()
     {
         return Ok(AppError::NotFound("Provider not found".to_string()));
     }
@@ -8337,6 +8635,18 @@ async fn provider_update_miss_error(
         "The provider changed while this update was being checked; reload and try again"
             .to_string(),
     ))
+}
+
+// Preserve the existing dev test's call shape; production miss classification
+// no longer needs a separate nonce-guard flag.
+#[cfg(test)]
+async fn provider_update_miss_error(
+    db: &mongodb::Database,
+    provider_id: &str,
+    version_fenced: bool,
+    _nonce_config_update: bool,
+) -> AppResult<AppError> {
+    provider_update_miss(db, provider_id, version_fenced).await
 }
 
 pub(crate) fn normalize_telegram_bot_username(raw: &str) -> AppResult<String> {
@@ -9274,6 +9584,10 @@ mod tests {
     fn make_test_provider(slug: &str, provider_type: &str) -> ProviderConfig {
         let now = Utc::now();
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: slug.to_string(),
@@ -10426,6 +10740,13 @@ mod tests {
             &enc,
             &created.id,
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: Some("Renamed".to_string()),
                 description: Some("new desc".to_string()),
                 is_active: None,
@@ -10503,6 +10824,13 @@ mod tests {
             &enc,
             &created.id,
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: None,
                 description: None,
                 is_active: Some(false),
@@ -10551,6 +10879,13 @@ mod tests {
             &enc,
             "nonexistent-id",
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: Some("X".to_string()),
                 description: None,
                 is_active: None,
@@ -10631,6 +10966,13 @@ mod tests {
             &enc,
             &created.id,
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: None,
                 description: None,
                 is_active: None,
@@ -10703,6 +11045,13 @@ mod tests {
             &enc,
             &created.id,
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: None,
                 description: None,
                 is_active: None,
@@ -10760,6 +11109,13 @@ mod tests {
             &enc,
             &tw.id,
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: None,
                 description: None,
                 is_active: None,
@@ -10832,6 +11188,13 @@ mod tests {
             &enc,
             &created.id,
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: None,
                 description: None,
                 is_active: None,
@@ -10904,6 +11267,13 @@ mod tests {
             &enc,
             &created.id,
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: None,
                 description: None,
                 is_active: None,
@@ -10985,6 +11355,13 @@ mod tests {
             &enc,
             &created.id,
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: None,
                 description: None,
                 is_active: None,
@@ -11072,6 +11449,13 @@ mod tests {
             &enc,
             &created.id,
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: None,
                 description: None,
                 is_active: None,
@@ -13780,6 +14164,13 @@ mod tests {
             &enc,
             &created.id,
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: None,
                 description: None,
                 is_active: None,
@@ -13864,6 +14255,13 @@ mod tests {
             &enc,
             &created.id,
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: None,
                 description: None,
                 is_active: None,
@@ -13905,6 +14303,13 @@ mod tests {
             &enc,
             &created.id,
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: None,
                 description: None,
                 is_active: None,
@@ -13981,6 +14386,13 @@ mod tests {
                 &enc,
                 &created.id,
                 super::ProviderUpdateInput {
+                    apex_profile: None,
+                    client_assertion: None,
+                    client_signing_key_pem: None,
+                    expected_signing_kid: None,
+                    apex_api_key: None,
+                    rotate_apex_signing_key: None,
+                    retire_apex_previous_keys: None,
                     name: None,
                     description: None,
                     is_active: None,
@@ -14165,6 +14577,13 @@ mod tests {
             &enc,
             &created.id,
             super::ProviderUpdateInput {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_pem: None,
+                expected_signing_kid: None,
+                apex_api_key: None,
+                rotate_apex_signing_key: None,
+                retire_apex_previous_keys: None,
                 name: None,
                 description: None,
                 is_active: None,
@@ -14415,5 +14834,31 @@ mod opaque_seeded_header_tests {
                 .len(),
             16
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod apex_update_test_gate {
+    use std::sync::{Arc, LazyLock, Mutex};
+    pub(crate) struct Gate {
+        pub(crate) entered: tokio::sync::Notify,
+        pub(crate) release: tokio::sync::Notify,
+    }
+    static GATES: LazyLock<Mutex<std::collections::HashMap<String, Arc<Gate>>>> =
+        LazyLock::new(Default::default);
+    pub(crate) fn hold(id: &str) -> Arc<Gate> {
+        let gate = Arc::new(Gate {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        GATES.lock().unwrap().insert(id.into(), gate.clone());
+        gate
+    }
+    pub(crate) async fn wait(id: &str) {
+        let gate = GATES.lock().unwrap().remove(id);
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
     }
 }

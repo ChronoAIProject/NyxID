@@ -61,7 +61,7 @@ function renderEditor(
     authorization_nonce_required: authorizationNonceRequired,
     token_endpoint_auth_method: clientAuth,
     has_client_id: hasClient,
-    has_client_secret: hasClient && clientAuth !== "none",
+    has_client_secret: hasClient && clientAuth !== "none" && clientAuth !== "private_key_jwt",
   });
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -180,6 +180,30 @@ describe("ProviderEditPage", () => {
       expect(body).not.toHaveProperty(field);
     }
   });
+
+  it.each(["metadata", "disable"] as const)(
+    "saves managed signing provider %s without submitting its authentication method",
+    async (edit) => {
+      signInAdmin();
+      const put = vi.spyOn(api, "put").mockResolvedValue(provider);
+      const user = userEvent.setup();
+      renderEditor("admin", undefined, "private_key_jwt");
+      const name = await screen.findByLabelText("Name");
+      expect(screen.queryByLabelText("Token endpoint authentication:")).not.toBeInTheDocument();
+      if (edit === "metadata") {
+        await user.clear(name);
+        await user.type(name, "Managed APEX metadata");
+      } else {
+        await user.click(screen.getByRole("switch", { name: "Active" }));
+      }
+      await user.click(screen.getByRole("button", { name: "Save Changes" }));
+      await user.click(await screen.findByRole("button", { name: "Confirm changes" }));
+      await waitFor(() => expect(put).toHaveBeenCalledWith("/providers/twitter-provider",
+        edit === "metadata" ? { name: "Managed APEX metadata" } : { is_active: false },
+      ));
+      expect(put.mock.calls[0]?.[1]).not.toHaveProperty("token_endpoint_auth_method");
+    },
+  );
 
   it("preserves enabled nonce when changing only the provider name", async () => {
     const put = vi.spyOn(api, "put").mockResolvedValue({ ...provider, authorization_nonce_required: true });
