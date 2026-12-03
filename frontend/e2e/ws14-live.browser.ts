@@ -14,8 +14,10 @@ page.on("request", (request) => {
   const url = new URL(request.url());
   if (url.origin === info.base) requests.push({ method: request.method(), path: url.pathname });
 });
-const evidence: Record<string, unknown> = { case: info.case, mockRoutes: 0 };
+const evidence: Record<string, unknown> = { case: info.case, browserRequestInterception: false };
 try {
+  const profile = await context.request.get(`${info.base}/api/v1/users/me`);
+  expect(profile.status(), `live session profile: ${await profile.text()}`).toBe(200);
   if (info.case === "web-sheets") {
     await page.goto(`${info.base}/assistant`);
     const composer = page.locator("[data-composer-textbox]");
@@ -76,6 +78,10 @@ try {
   evidence.success = true;
   await fs.writeFile(path.join(info.evidence, `${info.case}-browser.json`), JSON.stringify(evidence, null, 2));
   console.log(JSON.stringify(evidence));
+} catch (error) {
+  await page.screenshot({ path: path.join(info.evidence, `${info.case}-failure.png`), fullPage: true });
+  await fs.writeFile(path.join(info.evidence, `${info.case}-failure.json`), JSON.stringify({ url: page.url(), text: await page.locator("body").innerText(), requests, error: String(error) }, null, 2));
+  throw error;
 } finally {
   await browser.close();
 }

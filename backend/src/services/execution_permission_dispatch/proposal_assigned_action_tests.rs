@@ -3,6 +3,29 @@ use super::*;
 use crate::models::assistant_agent::AgentGrants;
 use crate::services::{assistant_acknowledgement_service as acks, assistant_team_service as team};
 
+async fn legacy_sheet_write(f: &Fixture, acknowledgement: Option<&str>) -> (StatusCode, String) {
+    let mut request = Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "/proxy/s/execution-fixture{RANGE}?valueInputOption=RAW"
+        ))
+        .header("x-api-key", &f.raw)
+        .header("content-type", "application/json");
+    if let Some(id) = acknowledgement {
+        request = request.header(crate::services::assistant_service_execution::ACK_HEADER, id);
+    }
+    let response = f
+        .router()
+        .oneshot(request.body(Body::from(values().to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
 async fn idle(f: &Fixture, id: &str) -> AssistantConversation {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
@@ -30,6 +53,11 @@ async fn assigned_journey(typed: bool, superseded: bool) {
     } else {
         f.enroll(false).await;
     }
+    // Independent reads are allowed from the outset. Changing this policy
+    // after a proposal is authored correctly invalidates its authority digest.
+    f.state.db.collection::<Document>("service_approval_configs").update_many(
+        doc! {}, doc! {"$set":{"rules":[{"methods":["GET"],"resource_pattern":"*","effect":"auto_allow"}]}},
+    ).await.unwrap();
     let cells = Arc::new(Mutex::new(
         json!({"range":"Acceptance!A1:B1","values":[["before","manual"]]}),
     ));
@@ -123,17 +151,26 @@ async fn assigned_journey(typed: bool, superseded: bool) {
     };
     let arguments =
         json!({"spreadsheetId":"book","range":"Acceptance!A1:B1","values":values()["values"]});
-    let card = acks::confirm_action(
-        &f.state.db,
-        &chat,
-        "sheets_update_values",
-        &arguments,
-        &need,
-        TASK,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let card = if typed {
+        acks::confirm_action(
+            &f.state.db,
+            &chat,
+            "sheets_update_values",
+            &arguments,
+            &need,
+            TASK,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    } else {
+        let (status, text) = legacy_sheet_write(&f, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        let card: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(card["error"], "acknowledgement_required", "{card}");
+        assert!(legacy_cells.lock().unwrap().is_none());
+        card
+    };
     let card_id = card["acknowledgement_id"]
         .as_str()
         .or_else(|| card["id"].as_str())
@@ -190,19 +227,21 @@ async fn assigned_journey(typed: bool, superseded: bool) {
         .unwrap();
     let mut approved_arguments = arguments;
     approved_arguments["acknowledgement_id"] = json!(card_id);
-    assert!(
-        acks::confirm_action(
-            &f.state.db,
-            &chat,
-            "sheets_update_values",
-            &approved_arguments,
-            &need,
-            TASK
-        )
-        .await
-        .unwrap()
-        .is_none()
-    );
+    if typed {
+        assert!(
+            acks::confirm_action(
+                &f.state.db,
+                &chat,
+                "sheets_update_values",
+                &approved_arguments,
+                &need,
+                TASK
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
 
     let router = f.router();
     let raw = f.raw.clone();
@@ -314,12 +353,6 @@ async fn assigned_journey(typed: bool, superseded: bool) {
                     "/v4/spreadsheets/book/values/Acceptance%21A1%3AB1",
                 )
                 .await;
-                f.state
-                    .db
-                    .collection::<Document>("service_approval_configs")
-                    .update_many(doc! {}, doc! {"$set":{"approval_required":false}})
-                    .await
-                    .unwrap();
                 proposals::decide(
                     &f.state,
                     &f.owner,
@@ -337,7 +370,11 @@ async fn assigned_journey(typed: bool, superseded: bool) {
             })
             .await;
     } else {
-        let write = call(f.router(), &f.raw, "PUT");
+        let write = async {
+            let result = legacy_sheet_write(&f, Some(card_id)).await;
+            assert_eq!(result.0, StatusCode::OK, "{}", result.1);
+            result
+        };
         let approve = async {
             let pending = tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 loop {
@@ -371,12 +408,6 @@ async fn assigned_journey(typed: bool, superseded: bool) {
             )
             .await
             .unwrap();
-            f.state
-                .db
-                .collection::<Document>("service_approval_configs")
-                .update_many(doc! {}, doc! {"$set":{"approval_required":false}})
-                .await
-                .unwrap();
         };
         let ((status, text), ()) = tokio::join!(write, approve);
         assert_eq!(status, StatusCode::OK, "{text}");
@@ -641,7 +672,7 @@ async fn ws14_live_web_google_sheets_action_approval_and_original_nyxbot_reply()
         .await
         .unwrap();
     let live = crate::test_utils::live_browser::LiveBrowser::serve(&f.state, &f.owner).await;
-    base.set(live.public.clone()).unwrap();
+    base.set(live.private.clone()).unwrap();
     let db = f.state.db.clone();
     let sibling = tokio::spawn(async move {
         tokio::time::timeout(std::time::Duration::from_secs(120), async {

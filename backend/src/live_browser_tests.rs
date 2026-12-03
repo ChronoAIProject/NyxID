@@ -24,6 +24,9 @@ impl Drop for LiveBrowser {
 }
 impl LiveBrowser {
     pub async fn serve(state: &AppState, owner: &str) -> Self {
+        crate::services::role_service::seed_system_roles(&state.db)
+            .await
+            .unwrap();
         let cookie = Uuid::new_v4().to_string();
         let now = Utc::now();
         state
@@ -143,7 +146,7 @@ impl LiveBrowser {
         info["evidence"] = json!(evidence);
         info["server_executable"] = json!(std::env::current_exe().unwrap());
         info["transport"] = json!(
-            "compiled nyxid-server production routers over TCP; live MongoDB and loopback vendor fixtures"
+            "nyxid-server test executable serving production routers over TCP; live MongoDB and loopback vendor fixtures; main startup and background workers excluded"
         );
         std::fs::write(
             evidence.join(format!("{case}-stack.json")),

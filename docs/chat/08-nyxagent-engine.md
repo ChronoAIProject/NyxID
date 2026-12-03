@@ -1100,12 +1100,16 @@ assigning NyxBot thread), wake-ups (`origin: event`) and channel messages
 `report_to` and `with_nyxbot` once at admission, inside `begin_turn`'s
 transaction: an `orchestrator` turn keeps its assigning thread only if every
 event drained into it is bound to that same target; an `event` turn takes the
-one target every drained event is bound to and is otherwise `None`; `user`,
+one target every drained event is bound to and is otherwise `None`. An assigned
+owner-decided action-card `user` continuation retains its target only under the
+live assignment, destination and unmixed-event checks in
+[orchestrator §8](09-nyxbot-orchestrator.md). Other `user`,
 `channel`, `trigger` and `group` turns are `None` (a group turn sets
 `with_nyxbot` when the owner's NyxBot is a current member of that personal
-group). Unbound, legacy or mixed events and `conversation.report_to` (still
-written for old readers, never read) never create involvement; steering
-continues the running turn and keeps its snapshot. A turn whose snapshot has
+group). Unbound, legacy or mixed events never create involvement.
+`conversation.report_to` narrows an assigned card continuation or fresh v3
+readback against superseded work; it never supplies assignment or execution
+authority by itself. Steering continues the running turn and keeps its snapshot. A turn whose snapshot has
 `report_to` reports there as a `subagent_settled` event when it settles; a
 direct chat does not wake NyxBot and is listed in its next turn's input context
 instead. A specialist's permission request exists only for an involved turn and

@@ -703,6 +703,11 @@ async fn respond(state: &AppState, agent_key: &str, body: &Value, idempotency: &
             .send()
             .await
             .unwrap();
+        assert!(
+            response.status().is_success(),
+            "live gateway route: {}",
+            response.status()
+        );
         return Response::builder()
             .status(response.status())
             .body(Body::from_stream(response.bytes_stream()))

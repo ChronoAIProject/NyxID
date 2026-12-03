@@ -9,7 +9,7 @@ async fn ws14_live_originating_owner_chat_bitable_and_exact_review_chromium() {
     LIVE_HTTP
         .lock()
         .unwrap()
-        .insert(j.state.db.name().into(), live.public.clone());
+        .insert(j.state.db.name().into(), live.private.clone());
     let proposal = initial_gap(&j).await;
     let decision = choice(&proposal, "operation", &Uuid::new_v4().to_string());
     let response=live.human_post(&format!("/api/v1/approvals/requests/{}/execution-decision",proposal.id),
