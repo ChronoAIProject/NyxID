@@ -147,16 +147,20 @@ class Journey:
             connection.request(method, target, body=payload, headers=headers)
             response = connection.getresponse()
             status = response.status
-            pairs = {name.lower(): value for name, value in response.getheaders()}
+            raw_headers = response.getheaders()
+            pairs = {name.lower(): value for name, value in raw_headers}
             raw = response.read()
         finally:
             connection.close()
         self.check_private(raw, "an HTTP response")
-        self.check_private(json.dumps(pairs).encode(), "HTTP response headers")
+        self.check_private(json.dumps(raw_headers).encode(), "HTTP response headers")
         self.checked_responses += 1
         if "set-cookie" in pairs:
             cookies = http.cookies.SimpleCookie()
-            cookies.load(pairs["set-cookie"])
+            cookies.load(self.cookies.get(parsed.netloc, ""))
+            for name, value in raw_headers:
+                if name.lower() == "set-cookie":
+                    cookies.load(value)
             self.cookies[parsed.netloc] = "; ".join(name + "=" + item.value for name, item in cookies.items())
         # Persist only route/status metadata: no queries, headers or raw bodies.
         route = re.sub(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", "{id}", parsed.path)
@@ -425,7 +429,6 @@ class Journey:
                         self.answer(200, {"fixture": "approved sandbox read", "ok": True})
                     else:
                         query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                        assert query["code_challenge_method"] == ["S256"]
                         expected_callback = journey.base + "/api/v1/providers/callback"
                         state = query.get("state", [])
                         if (query.get("redirect_uri") != [expected_callback]
@@ -434,6 +437,7 @@ class Journey:
                             journey.fake_errors.append("invalid_callback_or_state")
                             self.answer(400, {"fixture_error": "invalid callback or state"})
                             return
+                        assert query["code_challenge_method"] == ["S256"]
                         code = str(uuid.uuid4())
                         journey.codes[code] = query["code_challenge"][0]
                         location = expected_callback + "?" + urllib.parse.urlencode({"code": code, "state": state[0]})
