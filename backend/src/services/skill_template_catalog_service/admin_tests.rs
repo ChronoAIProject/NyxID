@@ -58,7 +58,7 @@ async fn human_review_attestation_staging_cas_atomic_featured_and_redaction() {
         .unwrap();
     let server = MockServer::start().await;
     let (fixture, source) = fixture();
-    for (route, bytes) in fixture.replies {
+    for (route, bytes) in fixture.replies.clone() {
         let url = url::Url::parse(&format!("https://fixture.invalid{route}")).unwrap();
         Mock::given(method("GET"))
             .and(path(url.path()))
@@ -349,9 +349,10 @@ async fn human_review_attestation_staging_cas_atomic_featured_and_redaction() {
     assert_eq!(rebound["source"]["skill_id"], rebound_id);
     // Metadata is outside the source digest. A reconcile updates the projection
     // before review/publish, but must not erase the old launch revision baseline.
-    let (responses, _) = super::verification_tests::fixture();
+    // Keep the published archive pin when changing metadata. A new ZIP can
+    // carry a different timestamp when the CLI enables zip's time feature.
     let mut detail: Value = serde_json::from_slice(
-        &responses.replies[&format!("/api/v1/skills/{rebound_id}?version=1.0")],
+        &fixture.replies[&format!("/api/v1/skills/{rebound_id}?version=1.0")],
     )
     .unwrap();
     let description = "TEST DATA ONLY: revised full source description. ".repeat(18);
