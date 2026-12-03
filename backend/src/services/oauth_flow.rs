@@ -29,9 +29,11 @@ pub fn token_exchange_client() -> &'static reqwest::Client {
 /// existing authentication method unless an operator explicitly opts in.
 pub fn is_public_oauth_client(provider: &ProviderConfig) -> bool {
     provider.provider_type == "oauth2"
-        && provider.token_endpoint_auth_method == "none"
+        && super::oauth_client_auth::ClientAuthMethod::parse(&provider.token_endpoint_auth_method)
+            .ok()
+            == Some(super::oauth_client_auth::ClientAuthMethod::PublicNone)
         && provider.supports_pkce
-        && provider.credential_mode == "admin"
+        && matches!(provider.credential_mode.as_str(), "admin" | "both")
         && provider.client_secret_encrypted.is_none()
 }
 
@@ -41,16 +43,11 @@ pub fn validate_client_authentication(
     supports_pkce: bool,
     has_secret: bool,
 ) -> AppResult<()> {
-    match method {
-        "client_secret_post" | "client_secret_basic" => Ok(()),
-        "none" if provider_type == "oauth2" && supports_pkce && !has_secret => Ok(()),
-        "none" => Err(AppError::ValidationError(
-            "Public OAuth clients require oauth2, PKCE and no client secret".into(),
-        )),
-        _ => Err(AppError::ValidationError(
-            "token_endpoint_auth_method must be one of: client_secret_post, client_secret_basic, none".into(),
-        )),
-    }
+    super::oauth_client_auth::ClientAuthMethod::parse(method)?.validate_configuration(
+        provider_type,
+        supports_pkce,
+        has_secret,
+    )
 }
 
 /// Validate only the opt-in hosted authorization nonce contract. Legacy URLs
@@ -343,8 +340,6 @@ pub async fn refresh_oauth_token(
         token.credential_user_id.as_deref(),
     )
     .await?;
-    let client_id = &resolved.client_id;
-    let client_secret = &resolved.client_secret;
 
     let refresh_token = records::CredentialRecord::token(token)
         .text(
@@ -357,39 +352,30 @@ pub async fn refresh_oauth_token(
         )
         .await?;
 
-    let use_basic_auth = provider.token_endpoint_auth_method == "client_secret_basic";
+    let method =
+        super::oauth_client_auth::ClientAuthMethod::parse(&provider.token_endpoint_auth_method)?;
+    if provider.apex_profile.is_some() {
+        return Err(super::apex_oauth_service::reconnect());
+    }
     let mut params = zeroize::Zeroizing::new(vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("refresh_token".to_string(), refresh_token.to_string()),
     ]);
-    if use_basic_auth {
-        // Credentials go in Authorization header, not body
-    } else {
-        params.push(client_id_form_field(&provider, client_id));
-        if let Some(secret) = client_secret
-            && provider.token_endpoint_auth_method != "none"
-        {
-            params.push(("client_secret".to_string(), secret.to_string()));
-        }
-    }
-
-    // This store always refreshed with form encoding before the explicit field
-    // existed, including Lark-like providers. Only an operator opt-in changes it.
+    method.append(&provider, &resolved, &mut params)?;
+    // Legacy refresh preserves its historic form default.
     apply_token_resource(&provider, &mut params);
-    let mut request = encode_oauth_request(
+    let request = encode_oauth_request(
         expect_json_response(token_exchange_client().post(token_url)),
         &provider,
         provider.token_request_encoding.as_deref().unwrap_or("form"),
         &params,
     )?;
-    if use_basic_auth {
-        let (username, password) = token_basic_auth_credentials(
-            &provider,
-            client_id,
-            client_secret.as_ref().map(|secret| secret.as_str()),
-        )?;
-        request = request.basic_auth(username, password);
-    }
+    let request = method.apply(
+        &provider,
+        &resolved,
+        request,
+        super::oauth_client_auth::AuthPurpose::Token,
+    )?;
     let lifecycle_owner = super::erasure_admission::credential_owner(db, &token.user_id).await?;
     let attempt = super::personal_erasure_service::issuance::begin(
         db,
@@ -641,6 +627,10 @@ mod tests {
 
     fn test_provider() -> ProviderConfig {
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "provider-id".to_string(),
             slug: "provider".to_string(),

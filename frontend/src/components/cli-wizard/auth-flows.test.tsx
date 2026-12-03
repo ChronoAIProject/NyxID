@@ -1,4 +1,5 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api-client";
@@ -703,5 +704,21 @@ describe("upstream scope override forwarding (issue #917)", () => {
       expect(query.get("scope_override")).toBeNull();
       expect(query.get("scope")).toBeNull();
     });
+  });
+});
+
+
+describe("OAuthFlow public PKCE credentials", () => {
+  beforeEach(resetFlowMocks);
+
+  it("submits an own-app Client ID without asking for a public-client secret", async () => {
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <OAuthFlow providerId="provider-1" slug="llm-openai" label="OpenAI" pairingId="pair-1" onSuccess={vi.fn()} onCancel={vi.fn()} ownOAuthApp publicOAuthClient />
+    </QueryClientProvider>);
+    const input = await screen.findByLabelText("Client ID");
+    expect(screen.queryByLabelText("Client Secret")).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "public-pairing-client" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save and continue" }));
+    await waitFor(() => expect(keyCreateBody()).toMatchObject({ oauth_client_id: "public-pairing-client", oauth_client_secret: "" }));
   });
 });

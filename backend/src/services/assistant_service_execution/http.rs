@@ -805,6 +805,7 @@ impl Admission {
         .await?;
         self.revalidate(db, &self.connection, Some(target)).await?;
         target.credential = fresh.credential;
+        target.apex_binding = fresh.apex_binding;
         target.credential_deferred = false;
         self.bind_materialized_http(db, target).await
     }
