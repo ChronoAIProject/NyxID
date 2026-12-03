@@ -815,6 +815,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "The turn awaits the renderer. Dropping the render future kills the process group, and the child uses kill_on_drop.",
     ),
     (
+        "services/billing/invoice_pdf.rs",
+        "render",
+        "method::spawn",
+        1,
+        "Request-owned PDF rendering awaits its child and bounds semaphore acquisition, I/O and exit to eight seconds; kill_on_drop terminates the child when the render future is dropped, with no detached execution or durable claim.",
+    ),
+    (
         "services/billing/mod.rs",
         "spawn_refresh_worker",
         "funding_links::spawn",
