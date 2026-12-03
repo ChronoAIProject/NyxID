@@ -216,8 +216,9 @@ bootstrap/import/enable, setup summaries and refused incomplete launches.
 against local HTTP OAuth/agency fixtures. The HTTP loopback exception is compiled
 only into tests; the normal executable retains HTTPS requirements. Supply
 `--root /tmp/nyxid-apex3169-e2e/RUN` and `--database-url` pointing to an owned
-`nyxt*` or `nyxid_apex3169_e2e*` database. Optional explicit API/internal/fake ports
-must be free. `--expected-commit` verifies the serving build stamp.
+`nyxt*`, repository-fixture `nyxid_test_*` or `nyxid_apex3169_e2e*` database.
+Optional explicit API/internal/fake ports must be free. `--expected-commit`
+verifies the serving build stamp.
 
 Local backend test runs set `NYXID_APEX_E2E_CLI` to the real compiled CLI to add
 CLI subprocess checks. `NYXID_APEX_E2E_REPORT` retains the non-secret report at a

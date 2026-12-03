@@ -7,6 +7,7 @@ All configuration/identities are disposable; no live agency is contacted.
 """
 import argparse
 import base64
+import datetime
 import hashlib
 import http.server
 import json
@@ -66,7 +67,7 @@ class Journey:
         self.db_url = args.database_url
         parsed = urllib.parse.urlsplit(self.db_url)
         assert parsed.hostname in ("127.0.0.1", "localhost"), "E2E requires isolated loopback MongoDB"
-        assert parsed.path.strip("/").startswith(("nyxt", "nyxid_apex3169_e2e")), "E2E needs its own database name"
+        assert parsed.path.strip("/").startswith(("nyxt", "nyxid_test_", "nyxid_apex3169_e2e")), "E2E needs its own database name"
         assert len({self.api_port, self.internal_port, self.fake_port}) == 3
         for port in (self.api_port, self.internal_port, self.fake_port):
             with socket.socket() as sock:
@@ -105,7 +106,10 @@ class Journey:
     def http(self, method, path, body=None, auth=True, expected=None):
         url = path if path.startswith("http") else self.base + path
         assert urllib.parse.urlsplit(url).hostname == "127.0.0.1", "Only local HTTP peers may be called"
-        number = len(self.records)
+        # The fake token peer fetches JWKS while the callback is in flight.
+        # Each concurrent request needs a distinct capture, regardless of when
+        # its completion is appended to records.
+        number = uuid.uuid4().hex
         headers = self.root / f"http-{number}.headers"
         response = self.root / f"http-{number}.json"
         cmd = ["curl", "--silent", "--show-error", "--max-time", "20", "--connect-timeout", "2", "-X", method,
@@ -325,12 +329,23 @@ class Journey:
             provider = self.create_provider(name, method=method, mode="admin", client=client, secret=None if method == "none" else "fake-secret-" + name)
             self.clients[client] = {"method": method, "initial_ttl": 1 if self.args.layer == "b" else 300}
             service = self.catalog(provider, name)
-            self.connect(provider, service)
+            key, _ = self.connect(provider, service)
             if self.args.layer == "b":
-                deadline = time.monotonic() + 25
-                while time.monotonic() < deadline and not self.counts["refresh"].get(client):
-                    time.sleep(0.2)
-                assert self.counts["refresh"].get(client, 0) >= 1, "Ordinary/public refresh was not observed"
+                self.wait_for_refresh(client, key)
+
+    def wait_for_refresh(self, client, key):
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            current = self.api("GET", "/keys/" + key["id"])
+            expiry = current.get("expires_at")
+            if self.counts["refresh"].get(client, 0) >= 1 and current["status"] == "active" and expiry:
+                timestamp = datetime.datetime.fromisoformat(expiry.replace("Z", "+00:00")).timestamp()
+                if timestamp > time.time() + 30:
+                    self.records.append({"checkpoint": "refresh_persisted", "client_id": client,
+                                         "status": current["status"], "expires_at": expiry})
+                    return
+            time.sleep(0.2)
+        raise AssertionError("OAuth refresh was not observed and persisted")
 
     def verify_assertion(self, params, config):
         encoded = params["client_assertion"]
@@ -452,14 +467,15 @@ class Journey:
     def layer_b(self, provider, service, kid):
         client = self.configure_signed(provider, service, kid)
         key, _ = self.connect(provider, service)
-        self.http("GET", "/api/v1/proxy/s/" + service["slug"] + "/fixture/read", expected=[200])
-        if self.args.cli:
-            self.cli(["proxy", "request", service["slug"], "/fixture/read", "--no-approval-wait"])
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline and not self.counts["refresh"].get(client):
-            time.sleep(0.2)
+        # This fixture deliberately expires its initial bearer in one second.
+        # Observe the real sweeper's refresh before dispatch so slower HTTP/CLI
+        # hosts do not race the initial expiry against the first request.
+        self.wait_for_refresh(client, key)
         assert self.counts["refresh"].get(client, 0) >= 1, "Signed refresh was not observed"
-        self.http("GET", "/api/v1/proxy/s/" + service["slug"] + "/fixture/read", expected=[200])
+        self.http("GET", "/api/v1/proxy/s/" + key["slug"] + "/fixture/read", expected=[200])
+        if self.args.cli:
+            self.cli(["proxy", "request", key["slug"], "/fixture/read", "--no-approval-wait"])
+        self.http("GET", "/api/v1/proxy/s/" + key["slug"] + "/fixture/read", expected=[200])
         before = dict(token=self.counts["token"], agency=self.counts["agency"])
         self.http("PUT", "/api/v1/providers/" + provider["id"], {"token_url": "http://fixture.example/plaintext"}, expected=[400])
         _, refused_pool, _ = self.http("POST", "/api/v1/service-pools", {"name": "Refused APEX pool", "slug": "fixture-refused-pool", "strategy": "round_robin",
@@ -469,9 +485,9 @@ class Journey:
         production, prod_service, _, prod_kid = self.onboarding("production", "production")
         assert kid != prod_kid, "Environments require distinct signing identities"
         self.configure_signed(production, prod_service, prod_kid, environment="production", ttl=300)
-        self.connect(production, prod_service)
+        prod_key, _ = self.connect(production, prod_service)
         before = dict(token=self.counts["token"], agency=self.counts["agency"])
-        status, _, _ = self.http("GET", "/api/v1/proxy/s/" + prod_service["slug"] + "/fixture/read")
+        status, _, _ = self.http("GET", "/api/v1/proxy/s/" + prod_key["slug"] + "/fixture/read")
         assert status in (400, 403, 409, 503) and before == dict(token=self.counts["token"], agency=self.counts["agency"])
         self.records.append({"zero_call_refusals": ["http_url", "APEX_pool", "production_dispatch", "incomplete_setup"]})
 
