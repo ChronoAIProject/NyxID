@@ -388,13 +388,27 @@ settlement, ledger reference and Lago event. The primary transaction identity re
 unchanged; additional rows append `:component:{metric_code}`. A durable primary-row
 `pending_platform_usage` snapshot lets reconciliation finish partially materialized
 component settlements. Repeated opens/settlements reuse the same identities. Estimates
-use the request-byte token estimator for `tokens`, `input_tokens`, and
-`output_tokens` (the best available output proxy); `cache_read_tokens` and
-`cache_write_tokens` reserve one unit because the input estimate already covers
-cache quantities. Images use the request's `n` (default 1); requests and bytes
-reserve one unit. The request body is parsed for `n` only when an active platform
-price uses images. Standalone legacy metrics and resale retain their existing
-one-unit reservation gate. Zero final units release every hold
+use an opt-in bound on ordinary POST text-generation gateway, token-capturing proxy
+(including pool gateway ingress), and NyxAgent egress routes: chat completions,
+completions, Responses (including compact), Messages and Gemini generate/streamGenerateContent.
+Input is request bytes / 4 rounded up (minimum one for a nonempty body), excluding JSON string
+payloads of at least 1 KiB that are data URLs or pure base64 and adding 1,600 input
+tokens per excluded payload, capped at the configured LLM body limit / 4. Streamed
+bodies use Content-Length when available, otherwise zero input. Output uses
+`max_output_tokens`, then `max_completion_tokens`, then `max_tokens`, then Gemini
+`generationConfig.maxOutputTokens`, defaulting to 4,096 on absent or malformed
+caps. Each cap is clamped to 1..131,072; OpenAI `n` or Gemini `candidateCount` is
+clamped to 1..16. Positive Gemini `thinkingBudget` adds up to 131,072 tokens per
+candidate before multiplication. `tokens` reserves input + output, `input_tokens`
+reserves input and `output_tokens` reserves output, including standalone legacy
+and resale token layers. Cache-read/write reserves one because input already
+covers cache quantities. Images use `n` (default one); requests and bytes reserve
+one. Text bounds and image counts share one parse; other routes parse `n` only
+when an active platform price uses images. Other non-text routes retain their
+existing estimates and standalone legacy/resale one-unit gate. Larger token
+holds can exhaust allowance/grant headroom and spill to the wallet or refuse
+with 402 even when actual usage would fit; explicit output caps limit that hold.
+Settlement returns unused holds. Zero final units release every hold
 and emit no Lago event. Platform-key execution still bills the acting person.
 
 An allowance may select any configured primary/component unit on either lane, plus

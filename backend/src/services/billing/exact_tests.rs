@@ -2739,3 +2739,6 @@ async fn voice_funding_zero_observed_startup_releases_wallet_and_request_fee() {
 
 #[path = "model_tariff_accounting_tests.rs"]
 mod model_tariff_accounting_tests;
+
+#[path = "credit_hold_tests.rs"]
+mod credit_hold_tests;

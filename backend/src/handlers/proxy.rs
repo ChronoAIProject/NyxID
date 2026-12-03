@@ -6188,7 +6188,20 @@ async fn execute_resolved_proxy_inner<'a>(
         .await?
     };
 
-    let mut billing_ctx = billing_ctx.with_request_body(body.as_deref());
+    let mut billing_ctx = if billing_ctx.capture_tokens && !is_ws {
+        billing_ctx.with_llm_request_bound(
+            method.as_str(),
+            path,
+            body.as_deref(),
+            all_headers
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|h| h.parse().ok()),
+            state.config.llm_max_body_size,
+        )
+    } else {
+        billing_ctx.with_request_body(body.as_deref())
+    };
     billing_ctx.pool_attempt = pool_accounting.as_ref().map(|ctx| ctx.metadata.clone());
     if let Some(dispatch) = &publication_dispatch {
         // Admission and approval have finished. Fence the owner, invocation and
@@ -6269,6 +6282,11 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     };
 
+    let metered = if !is_ws {
+        metered.with_hold_lease(&state.db)
+    } else {
+        metered
+    };
     let durable_reservation = if let Some(api_key_id) = scheduled_api_key_id {
         let grant_id = match durable_grant_id.as_deref() {
             Some(grant_id) => grant_id,
@@ -11002,25 +11020,22 @@ mod tests {
             lago_resale_metric_code: Some("resale_tokens".to_string()),
         };
 
-        MeteredProxyContext {
-            funded: false,
-            route: Some(BillingRouteContext::new(
-                crate::services::billing::BillingIngress::Proxy,
-                "request-1".to_string(),
-                "owner-1".to_string(),
-                "actor-1".to_string(),
-                None,
-                Some("user-service-1".to_string()),
-                Some("catalog-1".to_string()),
-                Some("llm-openai".to_string()),
-                NodeIntent::Direct,
-                "bearer".to_string(),
-                credential_class,
-                BillingMetric::Bytes,
-                Some(&billing),
-                true,
-            )),
-        }
+        MeteredProxyContext::from_route(&BillingRouteContext::new(
+            crate::services::billing::BillingIngress::Proxy,
+            "request-1".to_string(),
+            "owner-1".to_string(),
+            "actor-1".to_string(),
+            None,
+            Some("user-service-1".to_string()),
+            Some("catalog-1".to_string()),
+            Some("llm-openai".to_string()),
+            NodeIntent::Direct,
+            "bearer".to_string(),
+            credential_class,
+            BillingMetric::Bytes,
+            Some(&billing),
+            true,
+        ))
     }
 
     #[test]

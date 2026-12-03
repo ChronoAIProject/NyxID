@@ -2,6 +2,7 @@ pub mod allowances;
 pub mod amounts;
 pub mod bill;
 pub mod config;
+mod contention;
 #[cfg(test)]
 mod diagnostic_tests;
 mod diagnostic_text;
@@ -11,6 +12,7 @@ pub mod grants;
 mod hold_conservation;
 pub mod lago_client;
 pub mod ledger;
+mod llm_bound;
 pub mod machine_runtime;
 mod machine_runtime_math;
 pub mod meter;
@@ -959,7 +961,9 @@ impl BillingService {
         if reservation.is_some() {
             // All funded admission holds and meter rows committed together.
             // Recovery owns their durable usage intent after this handoff.
-            return Ok(MeteredProxyContext::from_route(&ctx).with_funding(true));
+            return Ok(MeteredProxyContext::from_route(&ctx)
+                .with_funding(true)
+                .with_fresh(reservation.as_ref().is_some_and(|r| !r.layers.is_empty())));
         }
         meter::open(&self.db, &ctx, None).await
     }

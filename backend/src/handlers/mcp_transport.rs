@@ -8010,7 +8010,11 @@ async fn execute_ssh_command_internal(
         None,
         false,
     );
-    let metered = state.billing.open(&billing_ctx).await?;
+    let metered = state
+        .billing
+        .open(&billing_ctx)
+        .await?
+        .with_hold_lease(&state.db);
     let request_len = command.len() as i64;
 
     // Session limiting

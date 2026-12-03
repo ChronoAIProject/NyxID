@@ -133,7 +133,7 @@ objects, so Lago preserves its tax assignments.
 - Allowance and grant funding is consumed before the wallet. That portion never
   becomes a Lago usage event and **is not taxed**. It appears in NyxID Usage,
   and is intentionally absent from the Lago bill.
-- Wallet funding reserves its pre-tax estimate plus proportional tax, rounded
+- Wallet funding reserves its [pre-tax estimate](USAGE_BILLING_LAGO_SPEC.md#31-servicebilling-catalog-pricing-and-resale) plus proportional tax, rounded
   upward at one picocredit. Settlement computes `wallet_funded × summed rate /
   100`, rounded half-up at one picocredit. `wallet_funded` remains pre-tax;
   `wallet_charge_credits` and wallet hold/pending-debit counters are gross.
@@ -434,6 +434,11 @@ forwarded-request inventory incomplete. The bounded count of rows with no holds
 remains a valid lower bound when its index-key limit is reached, so that count
 alone does not require action. Failing recovery steps are reported separately
 by `billing_reconcile_steps`, and unexplained holds by the hold observations.
+
+The recoverable `owner_task_exited` class identifies an ordinary task that has
+recorded exit even while its process generation remains live. MCP and SSH exec
+also recover after generation death; SSH tunnel and web-terminal sessions use
+only generation-death recovery. Dedicated execution protocols retain their exits.
 
 The summaries use “holds” because the inventory includes allowance units as
 well as credits. Sentences describe counts, hold kinds and the oldest creation-age
