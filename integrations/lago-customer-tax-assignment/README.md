@@ -1,0 +1,79 @@
+# Conditional Lago customer tax assignment
+
+This AGPL-3.0 overlay targets Lago v1.50.0 commit
+`32efd35931cca340050c2623d811b14e75d78de9` and the same pinned provider image as
+[wallet transfer](../lago-wallet-transfer/README.md). It applies one approved
+Singapore usage tax only to an existing, matching customer with no applied taxes.
+It never creates customers, replaces a tax set, changes buyer details or enables
+Stripe purchase tax. NyxID top-ups remain untaxed prepayments.
+
+`NyxidCustomerTaxGuard` checks the exact upstream `Customers::ApplyTaxesService`
+bytes at build and application preparation. It wraps that stock service and the
+conditional operation with the same PostgreSQL customer-row lock. Both paths
+re-read applied taxes with the SQL query cache disabled after acquiring the lock.
+The guard applies to normal REST/GraphQL/worker calls to the stock service,
+including tax-only updates where `customer.save!` issues no customer UPDATE.
+Stock replacement behavior is preserved under the fence. The conditional path
+inserts only when empty, so a concurrent zero-rate exemption is not combined with
+positive GST. Database superuser SQL is outside this application-write protocol.
+
+The authenticated endpoints are:
+
+- `GET /api/v1/nyxid/customer_tax_assignment/capabilities`.
+- `POST /api/v1/nyxid/customer_tax_assignments`.
+- `GET /api/v1/nyxid/customer_tax_assignments/{operation_id}`.
+
+Use ordinary Lago bearer authentication and the dedicated API key ID configured
+as `NYXID_CUSTOMER_TAX_ASSIGNMENT_API_KEY_ID`. Requests also require
+`X-NyxID-Customer-Tax-Assignment-Key`, compared in constant time with
+`NYXID_CUSTOMER_TAX_ASSIGNMENT_SECRET` (at least 32 bytes). No mutation endpoint
+is usable without these explicit provider settings. This directory contains
+source and a disposable test overlay; it does not install or activate a provider.
+
+POST accepts exactly a `customer_tax_assignment` object with `operation_id`
+(UUID), `customer_external_id`, `expected_customer_id` (provider UUID),
+`expected_billing_entity_code`, `expected_customer_country` (`SG`),
+`expected_currency`, `expected_timezone` (both may be null, matching the raw
+customer response), `tax_code`, and `expected_rate_percent` (positive decimal
+string, at most 12 fractional digits). These immutable inputs are retained in
+the receipt. Under the shared fence, the customer identity/country/currency/
+timezone, seller code/SG country/non-EU tax management, and exact tax rate must
+match. Missing resources return404. Non-empty applied taxes or mismatched context
+return409 with a durable conflict receipt and the observed tax codes. No tax row
+is inserted on refusal. A successful insertion and its receipt commit in one
+transaction. Only standard open-draft refresh markers are set; finalized
+invoices and previously applied fee tax snapshots are not rewritten.
+
+An organization/operation advisory lock plus unique database index serializes
+identical operation IDs, even when a conflicting payload names a different
+customer. Exact replay returns the original receipt without touching current
+taxes. Changed input returns409. Operator removal/change after success therefore
+cannot be undone by replay. GET returns committed receipts only: a404 is an
+observation of absence and does not rule out a delayed POST. NyxID retains the
+same operation ID and immutable body through uncertainty and its120-second quiet
+window; it reads the receipt first and never allocates a new ID merely on404.
+Independent customer/config readback is required before certifying readiness.
+
+A capability response certifies only the responding process. Before enabling
+NyxID country-tax assignment, verify the migration and patched image on every
+Lago REST API, GraphQL API and Sidekiq worker replica. An unpatched writer bypasses
+the lock; a single-pod probe does not establish fleet-wide rollout. Missing or
+unverified capability leaves NyxID in `TaxAssignmentUnsupported` with no fallback
+to stock customer-tax replacement. Flag activation, real provider configuration
+and Finance acceptance are separate external gates.
+
+Run the isolated Rails/PostgreSQL/Redis contract only through the task's shared
+resource/E2E admission, on clean pinned source:
+
+```sh
+./run-contract-test.sh --expected-sha FULL_COMMIT_SHA --output /absolute/new/evidence-directory
+```
+
+The driver creates private task-labelled dependencies, publishes no ports,
+checks exact named case proofs, source pins and OOM flags, and removes only its
+verified owned containers/anonymous volumes after success. Failure preserves all
+resources and logs without retry. Its image remains available for review. The
+suite exercises real PostgreSQL contention in both stock/conditional orderings,
+delayed commit plus interim missing receipt and same-operation retry, replay
+after operator removal, conflicting payloads, context refusals, auth and HTTP
+readback. Runtime execution remains subject to resource and ownership gates.

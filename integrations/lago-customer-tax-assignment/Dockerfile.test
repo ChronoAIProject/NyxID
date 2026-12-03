@@ -1,0 +1,7 @@
+FROM getlago/api:v1.50.0@sha256:8f0c7997c4fb1a891f5cfcb364849250ca3b659bfe2b7ef7e82be62c7bfc83b8
+COPY app/ /app/app/
+COPY db/ /app/db/
+COPY config/ /app/config/
+COPY install.rb /tmp/install-nyxid-customer-tax.rb
+RUN ruby /tmp/install-nyxid-customer-tax.rb /app
+COPY contract_test.rb /app/nyxid_customer_tax_contract_test.rb

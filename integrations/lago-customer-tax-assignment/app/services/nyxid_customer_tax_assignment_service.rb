@@ -1,0 +1,108 @@
+# frozen_string_literal: true
+# SPDX-License-Identifier: AGPL-3.0-only
+require "bigdecimal"
+require "digest"
+
+class NyxidCustomerTaxAssignmentService
+  class InvalidRequest < StandardError; end
+  class PayloadConflict < StandardError; end
+  class MissingResource < StandardError; end
+  class Unsupported < StandardError; end
+
+  UUID = /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/
+  FIELDS = %w[operation_id customer_external_id expected_customer_id expected_billing_entity_code
+    expected_customer_country expected_currency expected_timezone tax_code expected_rate_percent].freeze
+
+  def initialize(organization:, payload:)
+    @organization = organization
+    @payload = payload.to_h.stringify_keys
+    validate!
+  end
+
+  def call
+    raise Unsupported unless NyxidCustomerTaxGuard.installed?
+
+    NyxidCustomerTaxAssignment.transaction do
+      # Serialize identical operation IDs even when conflicting payloads name
+      # different customers. The unique index remains a second atomic guard.
+      operation_lock!
+      if (prior = receipts.find_by(operation_id: payload.fetch("operation_id")))
+        raise PayloadConflict unless prior.request_payload == payload
+        next prior.receipt
+      end
+
+      customer = organization.customers.find_by(external_id: payload.fetch("customer_external_id"))
+      raise MissingResource unless customer
+
+      NyxidCustomerTaxGuard.with_customer(customer) do |live|
+        raise MissingResource unless live.organization_id == organization.id
+        entity = BillingEntity.lock("FOR SHARE").find(live.billing_entity_id)
+        tax = organization.taxes.lock("FOR SHARE").find_by(code: payload.fetch("tax_code"))
+        raise MissingResource unless tax
+
+        # These are uncached SQL reads made only AFTER the shared customer lock.
+        codes = live.taxes.reorder(:code).pluck(:code)
+        context = live.id == payload.fetch("expected_customer_id") &&
+          live.external_id == payload.fetch("customer_external_id") &&
+          live.country == payload.fetch("expected_customer_country") && live.country == "SG" &&
+          live.currency == payload.fetch("expected_currency") &&
+          live.timezone == payload.fetch("expected_timezone") &&
+          entity.code == payload.fetch("expected_billing_entity_code") &&
+          entity.country == "SG" && entity.eu_tax_management == false &&
+          tax.rate == BigDecimal(payload.fetch("expected_rate_percent"))
+        outcome = if !codes.empty?
+          "conflict_existing"
+        elsif !context
+          "conflict_context"
+        else
+          # Deliberately no stock whole-set replacement, destroy_all, or upsert.
+          # The shared fence prevents a simultaneous zero-rate operator override
+          # from being erased or accidentally combined with this positive rate.
+          live.applied_taxes.create!(organization_id: organization.id, tax:)
+          live.invoices.draft.update_all(ready_to_be_refreshed: true)
+          codes = [tax.code]
+          "applied"
+        end
+        receipt = payload.merge("outcome" => outcome, "observed_tax_codes" => codes,
+          "created_at" => Time.current.iso8601(6))
+        receipts.create!(operation_id: payload.fetch("operation_id"),
+          customer_external_id: payload.fetch("customer_external_id"),
+          billing_entity_code: payload.fetch("expected_billing_entity_code"),
+          tax_code: payload.fetch("tax_code"), expected_rate_percent: payload.fetch("expected_rate_percent"),
+          outcome:, observed_tax_codes: codes, request_payload: payload, receipt:)
+        receipt
+      end
+    end
+  end
+
+  private
+
+  attr_reader :organization, :payload
+
+  def receipts
+    NyxidCustomerTaxAssignment.where(organization_id: organization.id)
+  end
+
+  def operation_lock!
+    identity = "nyxid:customer_tax_assignment:#{organization.id}:#{payload.fetch("operation_id")}"
+    key = Digest::SHA256.digest(identity).unpack1("q>")
+    NyxidCustomerTaxAssignment.connection.select_value("SELECT pg_advisory_xact_lock(#{key})")
+  end
+
+  def validate!
+    raise InvalidRequest unless payload.keys.sort == FIELDS.sort
+    raise InvalidRequest unless %w[operation_id expected_customer_id].all? { |key| UUID.match?(payload[key].to_s) }
+    %w[customer_external_id expected_billing_entity_code tax_code].each do |key|
+      value = payload[key]
+      raise InvalidRequest unless value.is_a?(String) && value.bytesize.between?(1, 256) &&
+        value.each_char.none? { |c| c.match?(/[[:cntrl:]]/) }
+    end
+    raise InvalidRequest unless payload["expected_customer_country"] == "SG"
+    raise InvalidRequest unless payload["expected_currency"].nil? || payload["expected_currency"].is_a?(String) && payload["expected_currency"].match?(/\A[A-Z]{3}\z/)
+    zone = payload["expected_timezone"]
+    raise InvalidRequest unless zone.nil? || zone.is_a?(String) && zone.bytesize.between?(1, 128) && zone.each_char.none? { |c| c.match?(/[[:cntrl:]]/) }
+    rate = payload["expected_rate_percent"]
+    raise InvalidRequest unless rate.is_a?(String) && rate.bytesize <= 32 &&
+      rate.match?(/\A(?:0|[1-9][0-9]*)(?:\.[0-9]{1,12})?\z/) && BigDecimal(rate).positive?
+  end
+end
