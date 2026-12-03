@@ -112,4 +112,5 @@ pub enum SkillsetConflictReason {
     SkillsetDifferentPin,
     SkillsetCapacityFull,
     SkillsRevisionConflict,
+    TemplateCatalogChanged,
 }

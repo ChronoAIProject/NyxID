@@ -405,7 +405,7 @@ async fn conditional_tool_is_hidden_and_raw_calls_refuse_other_lanes_and_agents(
 }
 
 fn template(pin: &SkillsetReference) -> crate::services::assistant_skill_templates::Template {
-    serde_json::from_value(json!({"kind":"skillset","skillId":MEMBER,"version":pin.version,"sha256":pin.closure[0].sha256,"title":"Fixture native workflow","skillsetId":pin.skillset_id,"digest":pin.digest,"instructionsSha256":pin.instructions_sha256,"legacySkill":{"skillId":MEMBER,"version":"1.0","sha256":pin.closure[0].sha256}})).unwrap()
+    serde_json::from_value(json!({"kind":"skillset","version":pin.version,"title":"Fixture native workflow","skillsetId":pin.skillset_id,"digest":pin.digest,"instructionsSha256":pin.instructions_sha256,"directMemberIds":pin.direct_member_ids})).unwrap()
 }
 fn verified_preview(pin: SkillsetReference) -> sets::Preview {
     sets::Preview {
@@ -427,8 +427,8 @@ async fn native_launch_is_atomic_reuses_exact_pin_and_replays_after_cancel() {
         &crate::test_utils::test_auth_user(&f.owner),
     );
     let (pin, _, _) = fixture_pin();
-    let template = template(&pin);
     let slug = "fixture-atomic";
+    let template = gallery::fixture_template(&f.state.db, slug, template(&pin)).await;
     let id = gallery::conversation_id(&f.owner, slug, "0123456789abcdef0123456789abcdef").unwrap();
     let first = gallery::prepare_skillset(
         &f.state.db,
@@ -514,8 +514,8 @@ async fn different_pin_capacity_readiness_and_removal_conflicts_are_non_mutating
         &crate::test_utils::test_auth_user(&f.owner),
     );
     let (pin, _, _) = fixture_pin();
-    let template = template(&pin);
     let slug = "fixture-refusal";
+    let template = gallery::fixture_template(&f.state.db, slug, template(&pin)).await;
     let id = gallery::conversation_id(&f.owner, slug, "1123456789abcdef0123456789abcdef").unwrap();
     let agents = f.state.db.collection::<AssistantAgent>(AGENTS);
     let mut other = pin.clone();
@@ -717,7 +717,7 @@ async fn overview_is_read_only_readback_is_owner_bound_and_conversation_pin_surv
         .unwrap();
     let (pin, detail, closure) = fixture_pin();
     let slug = "fixture-overview-readback";
-    gallery::fixture_template(slug, template(&pin));
+    gallery::fixture_template(&f.state.db, slug, template(&pin)).await;
     Mock::given(path(format!("/api/v1/skillsets/{ID}")))
         .and(query_param("version", "1.0"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":detail})))
@@ -746,6 +746,7 @@ async fn overview_is_read_only_readback_is_owner_bound_and_conversation_pin_surv
     .await
     .unwrap();
     assert_eq!(overview["kind"], "skillset");
+    assert_eq!(overview["binding_revision"], 1);
     assert_eq!(overview["instructions"], MASTER);
     assert!(
         overview["details"]
@@ -764,11 +765,46 @@ async fn overview_is_read_only_readback_is_owner_bound_and_conversation_pin_surv
             .skillsets
             .is_empty()
     );
+    use crate::services::feature_flag_service::{
+        self as observation_flags, FlagTarget as ObservationTarget,
+    };
+    observation_flags::set_platform_override(
+        &f.state.db,
+        observation_flags::NYXAGENT_ENGINE_FLAG_KEY,
+        &ObservationTarget::Global,
+        true,
+        "test",
+    )
+    .await
+    .unwrap();
+    let reads_before = upstream.received_requests().await.unwrap().len();
+    for observation in [None, Some(0), Some(9)] {
+        assert!(matches!(
+            start_template(
+                State(f.state.clone()),
+                crate::test_utils::test_auth_user(&f.owner),
+                Path(slug.into()),
+                Json(GalleryStart {
+                    setup_id: setup.into(),
+                    observed_binding_revision: observation
+                })
+            )
+            .await,
+            Err(AppError::SkillsetConflict(
+                crate::errors::skill_read::SkillsetConflictReason::TemplateCatalogChanged
+            ))
+        ));
+    }
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        reads_before
+    );
+    assert_eq!(threads.count_documents(doc! {}).await.unwrap(), before);
     let id = gallery::conversation_id(&f.owner, slug, setup).unwrap();
     let actor = crate::services::audit_service::AuditActor::from_auth_user(
         &crate::test_utils::test_auth_user(&f.owner),
     );
-    let template = template(&pin);
+    let template = gallery::get(&f.state.db, slug).await.unwrap();
     gallery::prepare_skillset(
         &f.state.db,
         &f.state.encryption_keys,
@@ -796,7 +832,7 @@ async fn overview_is_read_only_readback_is_owner_bound_and_conversation_pin_surv
     assert_eq!(overview["attachment"]["state"], "attached");
     let mut updated = template;
     updated.version = "9.0".into();
-    gallery::fixture_template(slug, updated);
+    gallery::fixture_template(&f.state.db, slug, updated).await;
     let overview = template_overview_inner(
         &f.state,
         &f.owner,
@@ -837,6 +873,93 @@ async fn overview_is_read_only_readback_is_owner_bound_and_conversation_pin_surv
     .await
     .unwrap();
     assert_eq!(overview["launch"]["state"], "cancelled");
+    // Replay works without an observation and without catalog or owner Ornn IO.
+    // It must not wake/re-admit a cancelled opening or mutate even the fence.
+    use crate::services::feature_flag_service::{self as flags, FlagTarget};
+    flags::set_platform_override(
+        &f.state.db,
+        flags::NYXAGENT_ENGINE_FLAG_KEY,
+        &FlagTarget::Global,
+        true,
+        "test",
+    )
+    .await
+    .unwrap();
+    let catalog_rows = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::skill_template_catalog::COLLECTION_NAME);
+    catalog_rows
+        .update_one(doc! {"slug":slug}, doc! {"$set":{"status":"retired"}})
+        .await
+        .unwrap();
+    let thread_before = threads.find_one(doc! {"_id":&id}).await.unwrap().unwrap();
+    let agent_rows = f.state.db.collection::<bson::Document>(AGENTS);
+    let agent_before = agent_rows
+        .find_one(doc! {"_id":&row.agent_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let catalog_before = catalog_rows
+        .find_one(doc! {"slug":slug})
+        .await
+        .unwrap()
+        .unwrap();
+    let requests_before = upstream.received_requests().await.unwrap().len();
+    let Json(replayed) = start_template(
+        State(f.state.clone()),
+        crate::test_utils::test_auth_user(&f.owner),
+        Path(slug.into()),
+        Json(GalleryStart {
+            setup_id: setup.into(),
+            observed_binding_revision: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replayed.id, id);
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        requests_before
+    );
+    assert_eq!(
+        threads.find_one(doc! {"_id":&id}).await.unwrap().unwrap(),
+        thread_before
+    );
+    assert_eq!(
+        agent_rows
+            .find_one(doc! {"_id":&row.agent_id})
+            .await
+            .unwrap()
+            .unwrap(),
+        agent_before
+    );
+    assert_eq!(
+        catalog_rows
+            .find_one(doc! {"slug":slug})
+            .await
+            .unwrap()
+            .unwrap(),
+        catalog_before
+    );
+    // A new setup cannot launch the retired entry, and refuses before Ornn.
+    assert!(matches!(
+        start_template(
+            State(f.state.clone()),
+            crate::test_utils::test_auth_user(&f.owner),
+            Path(slug.into()),
+            Json(GalleryStart {
+                setup_id: "f".repeat(32),
+                observed_binding_revision: Some(1)
+            })
+        )
+        .await,
+        Err(AppError::SkillRead(SkillReadReason::SkillNotBound))
+    ));
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        requests_before
+    );
     // A stale queued marker is not proof that an opening remains scheduled.
     threads
         .update_one(
@@ -906,7 +1029,8 @@ async fn overview_is_read_only_readback_is_owner_bound_and_conversation_pin_surv
 async fn legacy_skillset_kind_change_preserves_queued_opening_and_exact_pin_checks() {
     use crate::services::{assistant_nyxagent as engine, assistant_skill_templates as gallery};
     let f = orchestrator_fixture("skillset_legacy_kind_change").await;
-    let original = gallery::get("research-paper-writing-rigor").unwrap();
+    let original =
+        gallery::fixture_seed_template(&f.state.db, "research-paper-writing-rigor").await;
     let reference = crate::models::catalog_skill_revision::SkillReference {
         source: "ornn".into(),
         skill_id: original.skill_id.clone(),
@@ -918,8 +1042,7 @@ async fn legacy_skillset_kind_change_preserves_queued_opening_and_exact_pin_chec
     };
     let slug = "fixture-legacy-kind-change";
     let legacy:gallery::Template=serde_json::from_value(json!({"skillId":reference.skill_id,"version":reference.version,"sha256":reference.sha256,"title":"Legacy workflow"})).unwrap();
-    gallery::fixture_template(slug, legacy);
-    let legacy = gallery::get(slug).unwrap();
+    let legacy = gallery::fixture_template(&f.state.db, slug, legacy).await;
     let actor = crate::services::audit_service::AuditActor::from_auth_user(
         &crate::test_utils::test_auth_user(&f.owner),
     );
@@ -930,7 +1053,7 @@ async fn legacy_skillset_kind_change_preserves_queued_opening_and_exact_pin_chec
         &actor,
         &id,
         slug,
-        legacy,
+        &legacy,
         skills::Preview {
             reference: reference.clone(),
             description: "Fixture legacy".into(),
@@ -942,13 +1065,7 @@ async fn legacy_skillset_kind_change_preserves_queued_opening_and_exact_pin_chec
     .await
     .unwrap();
     let (set, _, _) = fixture_pin();
-    let mut updated = template(&set);
-    updated.legacy_skill = Some(gallery::LegacySkill {
-        skill_id: reference.skill_id.clone(),
-        version: reference.version.clone(),
-        sha256: reference.sha256.clone(),
-    });
-    gallery::fixture_template(slug, updated);
+    gallery::fixture_template(&f.state.db, slug, template(&set)).await;
     let row = engine::get(&f.state.db, &f.owner, &id).await.unwrap();
     let agent = team::agent(&f.state.db, &f.owner, &f.chat.agent_id)
         .await

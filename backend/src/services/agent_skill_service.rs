@@ -467,7 +467,9 @@ impl PublicationDispatch {
 
 #[async_trait::async_trait]
 pub trait OrnnReader: Sync {
-    /// Must use the acting person's live identity, never a shared master credential.
+    /// Owner/bound readers use the acting person's live identity, never a shared
+    /// master credential. The public catalog reader is the anonymous exception:
+    /// it sends no identity and reads only positively verified public content.
     async fn get(&self, path: &str) -> AppResult<Vec<u8>>;
 
     /// Publication is opt-in for the fixed L1 publisher. Ordinary readers

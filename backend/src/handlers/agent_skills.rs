@@ -1107,7 +1107,6 @@ async fn template_overview_inner(
         },
     };
     use mongodb::bson::doc;
-    let template = gallery::get(slug)?;
     let explicit = query.conversation.is_some();
     let row = if let Some(id) = query.conversation {
         Some(
@@ -1131,7 +1130,7 @@ async fn template_overview_inner(
     } else {
         None
     };
-    if explicit
+    if (explicit || row.is_some())
         && !row.as_ref().is_some_and(|row| match gallery::launch(row) {
             Some(gallery::GalleryLaunch::Skill(v)) => v.slug == slug,
             Some(gallery::GalleryLaunch::Skillset(v)) => v.slug == slug,
@@ -1140,6 +1139,19 @@ async fn template_overview_inner(
     {
         return Err(AppError::SkillRead(SkillReadReason::SkillNotBound));
     }
+    // Saved launches are authoritative for their own pin, even after a slug is
+    // retired or rebound. A first-launch overview uses the shared eligibility rule.
+    let template = if row.is_none() {
+        Some(gallery::get(&state.db, slug).await?)
+    } else {
+        None
+    };
+    let title = match row.as_ref().and_then(gallery::launch) {
+        Some(gallery::GalleryLaunch::Skill(launch)) => launch.reference.name.clone(),
+        Some(gallery::GalleryLaunch::Skillset(launch)) => launch.reference.name.clone(),
+        None => template.as_ref().unwrap().title.clone(),
+    };
+    let binding_revision = template.as_ref().map(|template| template.binding_revision);
     let agent = state
         .db
         .collection::<AssistantAgent>(AGENTS)
@@ -1183,72 +1195,63 @@ async fn template_overview_inner(
         scopes: None,
         chat: None,
     };
-    if let Some(legacy) = row.as_ref().and_then(|row| row.gallery_skill.as_ref()) {
-        let preview = skills::preview_pinned(&reader, &legacy.reference).await?;
-        let publisher = skills::publisher_kind(&state.db, &preview).await;
-        let mut value = skills::catalog_preview(&preview, publisher);
-        value["kind"] = json!("skill");
-        value["template"] = json!({"slug":slug,"title":template.title});
-        value["launch"] = json!(launch);
-        return Ok(value);
-    }
-    if template.kind == gallery::TemplateKind::Skill && !explicit {
-        let preview = skills::preview(&reader, &template.skill_id, &template.version).await?;
-        template.verify(&preview.reference)?;
-        let publisher = skills::publisher_kind(&state.db, &preview).await;
-        let mut value = skills::catalog_preview(&preview, publisher);
-        value["kind"] = json!("skill");
-        value["template"] = json!({"slug":slug,"title":template.title});
-        value["launch"] = json!(launch);
-        return Ok(value);
-    }
-    let frozen = row
-        .as_ref()
-        .and_then(|row| row.gallery_skillset.as_ref())
-        .map(|launch| &launch.reference);
-    let (id, version, digest, sha) = if let Some(pin) = frozen {
-        (
-            &pin.skillset_id,
-            &pin.version,
-            &pin.digest,
-            &pin.instructions_sha256,
-        )
-    } else {
-        (
-            template.skillset_id.as_ref().ok_or_else(sets::mismatch)?,
-            &template.version,
-            template.digest.as_ref().ok_or_else(sets::mismatch)?,
-            template
-                .instructions_sha256
-                .as_ref()
-                .ok_or_else(sets::mismatch)?,
-        )
-    };
-    let preview = sets::preview(&reader, id, version, Some((digest, sha)), false).await?;
-    let publisher = skills::publisher_kind_for_author(&state.db, preview.author.as_ref()).await;
-    let attachment = if let Some(agent) = agent.as_ref() {
-        match agent
-            .skillsets
-            .iter()
-            .find(|pin| pin.skillset_id == preview.reference.skillset_id)
-        {
-            Some(pin) if sets::same_identity(pin, &preview.reference) => "attached",
-            Some(_) => "different_pin",
-            None if agent.skillsets.len() >= sets::MAX_AGENT_SKILLSETS => "capacity_full",
-            None => "not_attached",
+    let result: AppResult<Value> = async {
+        if let Some(saved) = row.as_ref().and_then(|row| row.gallery_skill.as_ref()) {
+            let preview = skills::preview_pinned(&reader, &saved.reference).await?;
+            let publisher = skills::publisher_kind(&state.db, &preview).await;
+            let mut value = skills::catalog_preview(&preview, publisher);
+            value["kind"] = json!("skill");
+            value["template"] = json!({"slug":slug,"title":title});
+            value["launch"] = json!(launch);
+            return Ok(value);
         }
-    } else {
-        "not_attached"
-    };
-    Ok(
-        json!({"kind":"skillset","template":{"slug":slug,"title":template.title},"reference":preview.reference,"description":preview.description,"author":skills::publisher_value(preview.author.as_ref(),publisher),"outline":preview.outline,"details":preview.details,"instructions":preview.instructions,"members":preview.members,"transitive_count":preview.reference.closure.len()-preview.reference.direct_member_ids.len(),"attachment":{"state":attachment,"agent_id":agent.map(|agent|agent.id)},"launch":launch}),
-    )
+        if let Some(template) = template.as_ref().filter(|template| template.kind == gallery::TemplateKind::Skill) {
+            let preview = skills::preview(&reader, &template.skill_id, &template.version).await?;
+            template.verify(&preview.reference)?;
+            let publisher = skills::publisher_kind(&state.db, &preview).await;
+            let mut value = skills::catalog_preview(&preview, publisher);
+            value["kind"] = json!("skill");
+            value["template"] = json!({"slug":slug,"title":title});
+            value["description"] = json!(template.description.as_deref().unwrap_or(&preview.description));
+            value["binding_revision"] = json!(binding_revision);
+            value["launch"] = json!(launch);
+            return Ok(value);
+        }
+        let frozen = row.as_ref().and_then(|row| row.gallery_skillset.as_ref()).map(|launch| &launch.reference);
+        let (id, version, digest, sha) = if let Some(pin) = frozen {
+            (&pin.skillset_id, &pin.version, &pin.digest, &pin.instructions_sha256)
+        } else {
+            let template = template.as_ref().ok_or_else(sets::mismatch)?;
+            (template.skillset_id.as_ref().ok_or_else(sets::mismatch)?, &template.version,
+                template.digest.as_ref().ok_or_else(sets::mismatch)?,
+                template.instructions_sha256.as_ref().ok_or_else(sets::mismatch)?)
+        };
+        let preview = sets::preview(&reader, id, version, Some((digest, sha)), false).await?;
+        let publisher = skills::publisher_kind_for_author(&state.db, preview.author.as_ref()).await;
+        let attachment = if let Some(agent) = agent.as_ref() {
+            match agent.skillsets.iter().find(|pin| pin.skillset_id == preview.reference.skillset_id) {
+                Some(pin) if sets::same_identity(pin, &preview.reference) => "attached",
+                Some(_) => "different_pin",
+                None if agent.skillsets.len() >= sets::MAX_AGENT_SKILLSETS => "capacity_full",
+                None => "not_attached",
+            }
+        } else { "not_attached" };
+        let description = template.as_ref().and_then(|template| template.description.as_deref()).unwrap_or(&preview.description);
+        Ok(json!({"kind":"skillset","template":{"slug":slug,"title":title},"binding_revision":binding_revision,"reference":preview.reference,"description":description,"author":skills::publisher_value(preview.author.as_ref(),publisher),"outline":preview.outline,"details":preview.details,"instructions":preview.instructions,"members":preview.members,"transitive_count":preview.reference.closure.len()-preview.reference.direct_member_ids.len(),"attachment":{"state":attachment,"agent_id":agent.map(|agent|agent.id)},"launch":launch}))
+    }.await;
+    if result.is_err() {
+        // Owner-specific authority does not change shared proof or visibility.
+        let _ =
+            crate::services::skill_template_catalog_service::bring_forward(&state.db, slug).await;
+    }
+    result
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GalleryStart {
     setup_id: String,
+    observed_binding_revision: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -1267,75 +1270,129 @@ pub async fn start_template(
     super::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
-    let template = gallery::get(&slug)?;
     let id = gallery::conversation_id(&owner, &slug, &body.setup_id)?;
     match engine::get(&state.db, &owner, &id).await {
-        Ok(_) => {}
-        Err(AppError::NotFound(_)) => {
-            let reader = Reader {
-                state: &state,
-                person: &owner,
-                thread_key: None,
-                scopes: None,
-                chat: None,
+        Ok(row) => {
+            let matches = match gallery::launch(&row) {
+                Some(gallery::GalleryLaunch::Skill(launch)) => launch.slug == slug,
+                Some(gallery::GalleryLaunch::Skillset(launch)) => launch.slug == slug,
+                None => false,
             };
-            let actor = crate::services::audit_service::AuditActor::from_auth_user(&auth);
-            let prepared = if template.kind == gallery::TemplateKind::Skillset {
-                use crate::services::agent_skillset_service as sets;
-                tokio::time::timeout(sets::DEADLINE, async {
-                    crate::services::security_readiness_service::require_serving(
-                        &state.db,
-                        sets::READINESS,
-                    )
-                    .await?;
-                    let preview = sets::preview(
-                        &reader,
-                        template.skillset_id.as_deref().ok_or_else(sets::mismatch)?,
-                        &template.version,
-                        Some((
-                            template.digest.as_deref().ok_or_else(sets::mismatch)?,
-                            template
-                                .instructions_sha256
-                                .as_deref()
-                                .ok_or_else(sets::mismatch)?,
-                        )),
-                        true,
-                    )
-                    .await?;
-                    gallery::prepare_skillset(
-                        &state.db,
-                        &state.encryption_keys,
-                        &actor,
-                        &id,
-                        &slug,
-                        template,
-                        preview,
-                    )
-                    .await
-                })
-                .await
-                .unwrap_or(Err(AppError::ServicePoolInfrastructureUnavailable))
-            } else {
-                let preview =
-                    skills::preview(&reader, &template.skill_id, &template.version).await?;
-                gallery::prepare(
-                    &state.db,
-                    &state.encryption_keys,
-                    &actor,
-                    &id,
-                    &slug,
-                    template,
-                    preview,
-                )
-                .await
-            };
-            if let Err(error) = prepared
-                && engine::get(&state.db, &owner, &id).await.is_err()
+            if !matches {
+                return Err(AppError::SkillRead(SkillReadReason::SkillNotBound));
+            }
+            // Replay is deliberately read-only, including cancelled openings.
+            return Ok(Json(GalleryStarted { id }));
+        }
+        Err(AppError::NotFound(_)) => {}
+        Err(error) => return Err(error),
+    }
+    let template = gallery::get(&state.db, &slug).await?;
+    if body.observed_binding_revision != Some(template.binding_revision) {
+        return Err(crate::services::skill_template_catalog_service::changed());
+    }
+    crate::services::security_readiness_service::require_serving(
+        &state.db,
+        crate::services::skill_template_catalog_service::READINESS,
+    )
+    .await?;
+    let reader = Reader {
+        state: &state,
+        person: &owner,
+        thread_key: None,
+        scopes: None,
+        chat: None,
+    };
+    let actor = crate::services::audit_service::AuditActor::from_auth_user(&auth);
+    let prepared = tokio::time::timeout(crate::services::agent_skillset_service::DEADLINE, async {
+        if template.kind == gallery::TemplateKind::Skillset {
+            use crate::services::agent_skillset_service as sets;
+            crate::services::security_readiness_service::require_serving(
+                &state.db,
+                sets::READINESS,
+            )
+            .await?;
+            let preview = match sets::preview(
+                &reader,
+                template.skillset_id.as_deref().ok_or_else(sets::mismatch)?,
+                &template.version,
+                Some((
+                    template.digest.as_deref().ok_or_else(sets::mismatch)?,
+                    template
+                        .instructions_sha256
+                        .as_deref()
+                        .ok_or_else(sets::mismatch)?,
+                )),
+                true,
+            )
+            .await
             {
+                Ok(preview) => preview,
+                Err(error) => {
+                    let _ = crate::services::skill_template_catalog_service::bring_forward(
+                        &state.db, &slug,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
+            gallery::prepare_skillset(
+                &state.db,
+                &state.encryption_keys,
+                &actor,
+                &id,
+                &slug,
+                &template,
+                preview,
+            )
+            .await
+        } else {
+            let preview =
+                match skills::preview(&reader, &template.skill_id, &template.version).await {
+                    Ok(preview) => preview,
+                    Err(error) => {
+                        let _ = crate::services::skill_template_catalog_service::bring_forward(
+                            &state.db, &slug,
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                };
+            if let Err(error) = template.verify(&preview.reference) {
+                let _ = crate::services::skill_template_catalog_service::bring_forward(
+                    &state.db, &slug,
+                )
+                .await;
+                return Err(error);
+            }
+            gallery::prepare(
+                &state.db,
+                &state.encryption_keys,
+                &actor,
+                &id,
+                &slug,
+                &template,
+                preview,
+            )
+            .await
+        }
+    })
+    .await
+    .unwrap_or(Err(AppError::ServicePoolInfrastructureUnavailable));
+    let created = match prepared {
+        Ok(created) => created,
+        Err(error) => {
+            // A concurrent identical Start may have committed while this request
+            // was verifying. Return it without waking a second opening.
+            if engine::get(&state.db, &owner, &id).await.is_ok() {
+                false
+            } else {
                 return Err(error);
             }
         }
-        Err(error) => return Err(error),
+    };
+    if !created {
+        return Ok(Json(GalleryStarted { id }));
     }
     let launch_id = id.clone();
     let background = state.clone();

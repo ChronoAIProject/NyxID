@@ -214,7 +214,9 @@ A source binding is either a skill GUID, name, literal version and archive
 SHA-256, or a skillset GUID, name, literal version, canonical digest, instruction
 SHA-256 and exact direct member IDs. It carries no latest tag, fixture identity
 or legacy substitute. A staged rebind never changes what people can launch
-until publish commits it. Existing threads retain their own launch references.
+until publish commits it. Retired entries that were published keep their last
+live binding and review while pending edits use the staged revision; retirement
+continues until explicit publish. Existing threads retain their own launch references.
 
 The verified anonymous Ornn projection is the only stored copy of source facts:
 origin, source digest, name, full description, mapped publisher kind, parsed
@@ -312,6 +314,19 @@ limit and configured-origin CORS use no credentials or wildcard. It returns
 `Cache-Control: public, max-age=60`, without stale-while-revalidate; an already
 cached public card may remain visible for at most 60 seconds after restriction.
 
+The landing prerender contains a neutral placeholder and no catalog cards. After
+hydration it fetches the reduced public catalog without credentials, with a
+10-second deadline including the response body. Empty, failed and timed-out reads
+hide the section. `VITE_WEBSITE_TEMPLATE_APP_ORIGIN` and
+`VITE_WEBSITE_TEMPLATE_API_ORIGIN` in the public release configuration supply its
+welcome-link and API origins. Both must be exact HTTPS origins; loopback HTTP
+origins are accepted for local verification. Leaving both unset hides the section;
+setting just one is invalid. The configured public-site origin must also be in
+`CORS_ALLOWED_ORIGINS` on the backend. A separate API origin must also be allowed
+by the public frontend’s `NYXID_BROWSER_CONNECT_ORIGINS` CSP configuration.
+The handoff forwards only the selected slug
+and a bounded invitation code; it carries no account state across origins.
+
 Cards are fresh below 24 hours and stale from 24 hours through seven days. Older
 entries are hidden without purging their last verified projection. Lists sort
 by featured placement, category, rank and slug. Publish permits at most one live
@@ -322,15 +337,25 @@ NyxBot functionality remains available.
 Overview returns the live `binding_revision`; Start sends
 `observed_binding_revision`. First Start re-reads listability, revision and exact
 source inside the existing atomic attachment/thread/opening transaction. A
-changed source or launch promise returns 409 `template_catalog_changed` and
+first launch writes one opaque internal `_launch_fence` on that catalog row to
+serialize with publish and reconcile. The field is absent from response and
+audit DTOs; it changes no curator/binding revision or attribution timestamp.
+Publish, reconcile and Start retry transient transaction/write conflicts through
+the existing bounded transaction runner and return a typed conflict on exhaustion.
+A changed source or launch promise returns 409 `template_catalog_changed` and
 writes nothing, so the client refreshes the overview. Publishing source/digest/
 metadata or launch-relevant title/localized promise changes bumps binding
-revision. Rank, category, featured placement, reconcile timestamps and freshness
+revision. Its baseline is the last live reviewed digest/meta, even when
+reconciliation has replaced or purged the display projection. Rank, category,
+featured placement, reconcile timestamps and freshness
 do not. Catalog curator revision still fences every curator write.
 
 A persisted deterministic setup is checked first, before catalog eligibility,
 revision or Ornn reads. Replay returns its original launch without a write,
 requeue or new turn, including after cancellation or catalog retirement.
+`observed_binding_revision` is required for a first launch and may be omitted for
+an existing setup replay; a missing or stale first-launch observation returns
+`template_catalog_changed` rather than silently adopting the current binding.
 Conversation-bound overview loads the owned thread first and uses its frozen
 pin; optional current catalog text falls back to the saved reference name. A
 retired or removed catalog row cannot invalidate a saved run or disable its
