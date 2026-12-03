@@ -32,7 +32,8 @@ const authored = {
 type Reply = { status: number; body: unknown };
 let replies: Record<string, Reply[]>;
 let proposals: unknown[];
-let fetchMock: ReturnType<typeof vi.fn>;
+type MockFetch = (url: string, init?: RequestInit) => Promise<Response>;
+let fetchMock: ReturnType<typeof vi.fn<MockFetch>>;
 
 const json = ({ status, body }: Reply) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -76,7 +77,8 @@ afterEach(() => {
 });
 
 async function show(readOnly = false) {
-  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } } })}>
+  // Match app-entry.tsx: authority reads must override the one-minute cache.
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { staleTime: 60_000, retry: false, gcTime: 0 }, mutations: { retry: false } } })}>
     <AgentSkills agentId="agent" readOnly={readOnly} />
   </QueryClientProvider>);
   const name = await screen.findByText("research");
@@ -182,6 +184,39 @@ it.each(["Hide", "Back"])("withholds cached instructions while an offline %s reo
   act(() => onlineManager.setOnline(true));
   expect(await screen.findByRole("alert")).toHaveTextContent("Access was revoked");
   expect(screen.queryByText("Private instructions")).not.toBeInTheDocument();
+  expect(calls("GET", `${api}/skills/skill-id/files`)).toHaveLength(2);
+  expect(proposals).toEqual([]);
+});
+
+it.each(["Hide", "Back"])("does not reuse an earlier in-flight read after %s and reopening", async (navigation) => {
+  let finishRead!: (response: Response) => void;
+  let firstSignal: AbortSignal | null | undefined;
+  const original = fetchMock.getMockImplementation()!;
+  let first = true;
+  fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+    if (url === `${api}/skills/skill-id/files` && first) {
+      first = false;
+      firstSignal = init?.signal;
+      return new Promise<Response>((resolve) => { finishRead = resolve; });
+    }
+    return original(url, init);
+  });
+  replies[`GET ${api}/skills/skill-id/files`] = [failure(403, "forbidden", "Access was revoked")];
+  const user = userEvent.setup();
+  await show();
+  await user.click(screen.getByRole("button", { name: "View instructions" }));
+  await waitFor(() => expect(calls("GET", `${api}/skills/skill-id/files`)).toHaveLength(1));
+  await user.click(screen.getByRole("button", { name: navigation === "Hide" ? "Hide instructions" : "Back to Skills" }));
+  await user.click(screen.getByRole("button", { name: navigation === "Hide" ? "View instructions" : /^research/ }));
+  // A transport can still deliver a response after cancellation; it cannot
+  // satisfy a later opening whose authorization has already been refused.
+  await act(async () => finishRead(json({ status: 200, body: {
+    reference: pin, author: null,
+    files: [{ path: "SKILL.md", size_bytes: 18, content: "Old private result" }],
+  } })));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Access was revoked");
+  expect(screen.queryByText("Old private result")).not.toBeInTheDocument();
+  expect(firstSignal?.aborted).toBe(true);
   expect(calls("GET", `${api}/skills/skill-id/files`)).toHaveLength(2);
   expect(proposals).toEqual([]);
 });

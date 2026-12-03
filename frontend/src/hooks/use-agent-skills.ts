@@ -201,20 +201,23 @@ export function useAttachedSkillPreview(agentId: string, skillId: string) {
 }
 
 /** Fetch instructions only while the exact pin's read-only viewer is open. */
-export function useSkillInstructions(agentId: string, pin: AgentSkill, enabled: boolean) {
+export function useSkillInstructions(agentId: string, pin: AgentSkill) {
   const owner = useAuthStore((s) => s.user?.id);
   return useQuery({
     queryKey: ["skill-instructions", owner, agentId, pin],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const data = skillInstructionsSchema.parse(await assistantJson(
         `${agentSkillsPath(agentId)}/${encodeURIComponent(pin.skill_id)}/files`,
+        { signal },
       ));
       if (data.reference.skill_id !== pin.skill_id || data.reference.version !== pin.version || data.reference.sha256 !== pin.sha256) {
         throw new Error("The attached skill changed. Close this view and reload the skills.");
       }
       return data;
     },
-    enabled: Boolean(owner && agentId && enabled),
+    enabled: Boolean(owner && agentId),
+    // Instructions must not inherit the app's one-minute freshness window.
+    staleTime: 0,
     gcTime: 0,
     retry: false,
   });

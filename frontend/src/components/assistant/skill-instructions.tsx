@@ -16,11 +16,7 @@ export function SkillInstructions({
 }) {
   useUiTranslation();
   const [open, setOpen] = useState(false);
-  const [path, setPath] = useState("SKILL.md");
   const { visible } = useContext(GroupedDetailContext);
-  const result = useSkillInstructions(agentId, pin, open && visible);
-  const data = result.data;
-  const file = data?.files.find((item) => item.path === path);
   return (
     <div className="space-y-3">
       <GroupedList>
@@ -35,61 +31,81 @@ export function SkillInstructions({
         </GroupedRow>
       </GroupedList>
       {open && visible ? (
-        <section
-          aria-label={translateUi("Skill instructions")}
-          className="min-w-0 space-y-3 p-4"
-        >
-          <p className="type-secondary text-text-tertiary">
-            {translateUi(
-              "Read-only instructions from the pinned version. Viewing files does not create a draft.",
-            )}
-          </p>
-          {result.isPaused ? (
-            <p role="status">
-              {translateUi("Waiting for a connection to verify these instructions.")}
-            </p>
-          ) : result.isFetching ? (
-            <p role="status">{translateUi("Loading instructions…")}</p>
-          ) : result.error ? (
-            <p role="alert" className="text-destructive">
-              {translateUi(result.error.message)}
-            </p>
-          ) : data ? (
-            <>
-              <p className="type-body break-words">
-                {data.reference.name} · {data.reference.version}
-              </p>
-              {data.author ? (
-                <p className="type-secondary break-words text-text-tertiary">
-                  {data.author.name}
-                  {data.author.id ? ` · ${data.author.id}` : null}
-                </p>
-              ) : null}
-              <p className="type-code break-all">{data.reference.sha256}</p>
-              <NativeSelect
-                aria-label={translateUi("Skill file")}
-                value={path}
-                onChange={(event) => setPath(event.target.value)}
-              >
-                {data.files.map((item) => (
-                  <option key={item.path} value={item.path}>
-                    {item.path}
-                  </option>
-                ))}
-              </NativeSelect>
-              {file?.content != null ? (
-                <pre className="type-code whitespace-pre-wrap break-words">
-                  {file.content}
-                </pre>
-              ) : (
-                <p className="type-secondary text-text-tertiary">
-                  {translateUi("Binary file; text preview is unavailable.")}
-                </p>
-              )}
-            </>
-          ) : null}
-        </section>
+        <InstructionFiles agentId={agentId} pin={pin} />
       ) : null}
     </div>
+  );
+}
+
+/** Unmount the read observer when hidden so its request and cache are released. */
+function InstructionFiles({
+  agentId,
+  pin,
+}: {
+  readonly agentId: string;
+  readonly pin: AgentSkill;
+}) {
+  useUiTranslation();
+  const [path, setPath] = useState("SKILL.md");
+  const result = useSkillInstructions(agentId, pin);
+  const data = result.data;
+  const file = data?.files.find((item) => item.path === path);
+  return (
+    <section
+      aria-label={translateUi("Skill instructions")}
+      className="min-w-0 space-y-3 p-4"
+    >
+      <p className="type-secondary text-text-tertiary">
+        {translateUi(
+          "Read-only instructions from the pinned version. Viewing files does not create a draft.",
+        )}
+      </p>
+      {result.isPaused ? (
+        <p role="status">
+          {translateUi(
+            "Waiting for a connection to verify these instructions.",
+          )}
+        </p>
+      ) : result.isFetching ? (
+        <p role="status">{translateUi("Loading instructions…")}</p>
+      ) : result.error ? (
+        <p role="alert" className="text-destructive">
+          {translateUi(result.error.message)}
+        </p>
+      ) : data ? (
+        <>
+          <p className="type-body break-words">
+            {data.reference.name} · {data.reference.version}
+          </p>
+          {data.author ? (
+            <p className="type-secondary break-words text-text-tertiary">
+              {data.author.name}
+              {data.author.id ? ` · ${data.author.id}` : null}
+            </p>
+          ) : null}
+          <p className="type-code break-all">{data.reference.sha256}</p>
+          <NativeSelect
+            aria-label={translateUi("Skill file")}
+            value={path}
+            onChange={(event) => setPath(event.target.value)}
+          >
+            {data.files.map((item) => (
+              <option key={item.path} value={item.path}>
+                {item.path}
+              </option>
+            ))}
+          </NativeSelect>
+          {file?.content != null ? (
+            <pre className="type-code whitespace-pre-wrap break-words">
+              {file.content}
+            </pre>
+          ) : (
+            <p className="type-secondary text-text-tertiary">
+              {translateUi("Binary file; text preview is unavailable.")}
+            </p>
+          )}
+        </>
+      ) : null}
+    </section>
   );
 }
