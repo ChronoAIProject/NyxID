@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "../../lib/api/ApiError";
+import { buildApiError } from "../../lib/api/responseError";
 import { createBillingApi } from "./billingTransport";
 import { allowanceFixture, grantFixture, organizationsFixture, ORG_ADMIN, usageFixture, walletFixture } from "./billingFixtures";
 
@@ -84,6 +85,27 @@ test("bad payloads and wrong usage periods fail visibly and a read may be retrie
   assert.equal((await api.usage("30d")).kind, "ready");
   await assert.rejects(createBillingApi(async () => usageFixture).usage("7d"), /different usage period/);
   assert.equal(requests, 2);
+});
+
+test("the backend rollout refusal remains disabled across native reads without hiding other forbidden responses", async () => {
+  const reads = (api: ReturnType<typeof createBillingApi>) => [
+    () => api.readiness(), () => api.wallet(), () => api.grants(),
+    () => api.allowances(), () => api.usage("30d"),
+  ];
+  const disabled = buildApiError({
+    error: "forbidden", error_code: 1002,
+    message: "Forbidden: Billing is not enabled for this account",
+  }, 403);
+  for (const read of reads(createBillingApi(async () => { throw disabled; }))) {
+    assert.deepEqual(await read(), { kind: "disabled" });
+  }
+  const denied = buildApiError({
+    error: "forbidden", error_code: 1002,
+    message: "Forbidden: You do not have access to this owner's billing details",
+  }, 403);
+  for (const read of reads(createBillingApi(async () => { throw denied; }))) {
+    await assert.rejects(read(), (cause) => cause === denied);
+  }
 });
 
 test("readiness compatibility uses only the new read route, strips rich wallet data, and propagates real refusals", async () => {

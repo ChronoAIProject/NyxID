@@ -25,7 +25,10 @@ export function createBillingApi(request: BillingRequest) {
       if (cause instanceof ApiError) {
         if (cause.statusCode === 404 || (allowMethodUnsupported && cause.statusCode === 405)) return { kind: "unsupported" };
         if (cause.errorKey === "billing_not_configured" || cause.errorKey === "billing_disabled" ||
-          (cause.statusCode === 403 && cause.message === "Billing is not enabled for this account")) return { kind: "disabled" };
+          (cause.statusCode === 403 && [
+            "Billing is not enabled for this account",
+            "Forbidden: Billing is not enabled for this account",
+          ].includes(cause.message))) return { kind: "disabled" };
       }
       throw cause;
     }
