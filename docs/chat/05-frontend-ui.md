@@ -1011,6 +1011,11 @@ bots, including the organisation bots in the all-scope inventory shown by the
 manager (connected bots and Connect another bot). Saved summaries remain visible
 during background refetches; omit them before first load and on error.
 
+The account submenu includes NyxBot settings and Upper limits when the NyxAgent
+engine is available. NyxBot settings opens the root; Upper limits opens
+`?panel=nyxbot&panelTab=tasks`, with personal limits and the Organization agents
+disclosure in the same settings hierarchy.
+
 `panelTab` is namespaced to this panel and identifies a page:
 
 | Section | Contents |
