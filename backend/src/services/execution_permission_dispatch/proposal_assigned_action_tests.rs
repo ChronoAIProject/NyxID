@@ -676,6 +676,7 @@ async fn ws14_live_web_google_sheets_action_approval_and_original_nyxbot_reply()
     let live = crate::test_utils::live_browser::LiveBrowser::serve(&f.state, &f.owner).await;
     base.set(live.private.clone()).unwrap();
     let db = f.state.db.clone();
+    let specialist_id = specialist.id.clone();
     let sibling = tokio::spawn(async move {
         tokio::time::timeout(std::time::Duration::from_secs(120), async {
             loop {
@@ -685,8 +686,24 @@ async fn ws14_live_web_google_sheets_action_approval_and_original_nyxbot_reply()
                     .await
                     .unwrap()
                 {
+                    let conversation = db
+                        .collection::<AssistantConversation>("assistant_conversations")
+                        .find_one(doc! {"_id": &specialist_id})
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let key = crate::services::key_service::get_api_key(
+                        &db,
+                        &conversation.user_id,
+                        &conversation.credential_api_key_id,
+                    )
+                    .await
+                    .unwrap();
                     row.id = Uuid::new_v4().to_string();
                     row.idempotency_key = Uuid::new_v4().to_string();
+                    row.requester_type = "user".into();
+                    row.requester_id = conversation.user_id;
+                    row.requester_label = Some(key.name);
                     row.expires_at = Utc::now() - chrono::Duration::minutes(1);
                     row.created_at = Utc::now() - chrono::Duration::minutes(2);
                     row.action_description = Some("WS14 elapsed sibling".into());

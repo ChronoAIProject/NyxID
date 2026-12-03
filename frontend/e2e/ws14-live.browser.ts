@@ -43,20 +43,27 @@ try {
     await expect(allow).toHaveCount(1, { timeout: 30_000 });
     await allow.click();
     // A separate legacy service approval is raised by the continued model call.
-    await expect(allow).toHaveCount(1, { timeout: 30_000 });
-    await allow.click();
+    const approveWrite = page.getByRole("main").getByRole("button", { name: "Approve and send", exact: true });
+    await expect(approveWrite).toHaveCount(1, { timeout: 30_000 });
+    await approveWrite.click();
     await expect(page.getByText("Acceptance!A1 independently reads 42", { exact: true })).toBeVisible({ timeout: 45_000 });
-    await expect(page.getByRole("main").getByRole("button", { name: /^(Allow|Deny|Approve|Reject)$/ })).toHaveCount(0);
-    await expect(page.getByText("Request expired", { exact: false }).first()).toBeVisible();
+    await expect(page.getByRole("main").getByRole("button", { name: /^(Allow|Deny|Approve(?: and send)?|Reject)$/ })).toHaveCount(0);
+    await expect(page.getByText("Waiting for the server", { exact: true })).toHaveCount(0);
     const history = await context.request.get(`${info.base}/api/v1/assistant/nyxagent/conversations/${info.specialist}`);
     const rows = await history.json();
     const elapsed = rows.approval_history.filter((row: { status: string; expires_at: string }) => row.status === "pending" && Date.parse(row.expires_at) <= Date.now());
+    // The unlinked elapsed sibling remains in DB history without creating a
+    // pending-tail card. Linked expired decisions have separate UI regressions.
     expect(elapsed.length).toBeGreaterThan(0);
     await page.screenshot({ path: path.join(info.evidence, "web-sheets-specialist-settled.png"), fullPage: true });
     await page.goto(`${info.base}/assistant?c=${original}`);
     await expect(page.getByText("NyxBot confirmed Acceptance!A1 = 42", { exact: true })).toBeVisible({ timeout: 45_000 });
     await page.screenshot({ path: path.join(info.evidence, "web-sheets-original-nxybot-reply.png"), fullPage: true });
-    Object.assign(evidence, { originalConversation: original, specialist: info.specialist, confirmedValue: 42, remainingPendingDecisionButtons: 0, elapsedDatabasePendingRows: elapsed.length });
+    const actionDecisions = requests.filter((request) => request.method === "POST" && /\/acknowledgements\//.test(request.path));
+    const writeDecisions = requests.filter((request) => request.method === "POST" && /\/approvals\/requests\/[^/]+\/decide$/.test(request.path));
+    expect(actionDecisions).toHaveLength(1);
+    expect(writeDecisions).toHaveLength(1);
+    Object.assign(evidence, { originalConversation: original, specialist: info.specialist, confirmedValue: 42, remainingPendingDecisionButtons: 0, elapsedDatabasePendingRows: elapsed.length, actionDecisionPosts: actionDecisions.length, writeDecisionPosts: writeDecisions.length });
   } else if (info.case === "owner-chat-review") {
     const decisionRequests: string[] = [];
     page.on("request", (request) => {
@@ -73,7 +80,7 @@ try {
       await expect(page).toHaveURL(new RegExp(`card=${info.request}`));
       await page.goto(`${info.base}${info.ownerReviewPath}`);
       await expect(page.getByText(/original owner chat|original private chat/).first()).toBeVisible({ timeout: 30_000 });
-      await expect(page.getByRole("main").getByRole("button", { name: /^(Allow|Deny|Approve|Reject)$/ })).toHaveCount(0);
+      await expect(page.getByRole("main").getByRole("button", { name: /^(Allow|Deny|Approve(?: and send)?|Reject)$/ })).toHaveCount(0);
       await page.screenshot({ path: path.join(info.evidence, `owner-chat-exact-review-${viewport.width}.png`), fullPage: true });
     }
     expect(decisionRequests).toEqual([]);
