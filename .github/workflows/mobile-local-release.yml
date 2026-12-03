@@ -1,0 +1,75 @@
+name: Local mobile release
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform
+        type: choice
+        options: [ios, android]
+        required: true
+      action:
+        description: Build locally, build and deliver, or recover a selected prior job
+        type: choice
+        options: [build, release, upload, distribute, commit]
+        default: build
+        required: true
+      version:
+        description: Marketing version for build/release (for example 1.0.8)
+        type: string
+      build:
+        description: Explicit iOS build number or Android versionCode for build/release
+        type: string
+      source_commit:
+        description: Exact commit already merged into dev; empty selects this workflow's commit
+        type: string
+      build_job:
+        description: Local job ID for upload/distribute/commit; leave empty for build/release
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nyxid-local-mobile-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && vars.MOBILE_LOCAL_RELEASE_ENABLED == 'true'
+    # This group must restrict repository AND workflow access before activation.
+    runs-on:
+      group: nyxid-mobile-release
+      labels: [self-hosted, macOS, ARM64]
+    timeout-minutes: 360
+    steps:
+      - name: Submit and observe the durable local job
+        id: release
+        env:
+          RELEASE_PLATFORM: ${{ inputs.platform }}
+          RELEASE_ACTION: ${{ inputs.action }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_BUILD: ${{ inputs.build }}
+          RELEASE_COMMIT: ${{ inputs.source_commit || github.sha }}
+          RELEASE_BUILD_JOB: ${{ inputs.build_job }}
+          IOS_DISTRIBUTION_P12_BASE64: ${{ inputs.platform == 'ios' && secrets.IOS_DISTRIBUTION_P12_BASE64 || '' }}
+          IOS_DISTRIBUTION_P12_PASSWORD: ${{ inputs.platform == 'ios' && secrets.IOS_DISTRIBUTION_P12_PASSWORD || '' }}
+          IOS_PROVISIONING_PROFILES_BASE64_JSON: ${{ inputs.platform == 'ios' && secrets.IOS_PROVISIONING_PROFILES_BASE64_JSON || '' }}
+          APP_STORE_CONNECT_API_KEY_P8: ${{ inputs.platform == 'ios' && secrets.APP_STORE_CONNECT_API_KEY_P8 || '' }}
+          APP_STORE_CONNECT_KEY_ID: ${{ inputs.platform == 'ios' && (vars.APP_STORE_CONNECT_KEY_ID || secrets.APP_STORE_CONNECT_KEY_ID) || '' }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ inputs.platform == 'ios' && (vars.APP_STORE_CONNECT_ISSUER_ID || secrets.APP_STORE_CONNECT_ISSUER_ID) || '' }}
+          ANDROID_UPLOAD_KEYSTORE_BASE64: ${{ inputs.platform == 'android' && secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 || '' }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ inputs.platform == 'android' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ inputs.platform == 'android' && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ inputs.platform == 'android' && secrets.ANDROID_KEY_PASSWORD || '' }}
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ inputs.platform == 'android' && inputs.action != 'build' && secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON || '' }}
+          MOBILE_BUILD_ENV_JSON: ${{ secrets.MOBILE_BUILD_ENV_JSON }}
+        run: |
+          "$HOME/.local/bin/mobile-release-runner" github-run nyxid "$RELEASE_PLATFORM" \
+            --action "$RELEASE_ACTION" --version "$RELEASE_VERSION" --build "$RELEASE_BUILD" \
+            --ref "$RELEASE_COMMIT" --build-job "$RELEASE_BUILD_JOB"
+      - name: Request cancellation if observation was interrupted
+        if: cancelled() && steps.release.outputs.job_id != ''
+        env:
+          LOCAL_JOB_ID: ${{ steps.release.outputs.job_id }}
+        run: '"$HOME/.local/bin/mobile-release-runner" cancel "$LOCAL_JOB_ID"'
