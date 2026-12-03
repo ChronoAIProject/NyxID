@@ -1,0 +1,86 @@
+name: Mobile QA
+run-name: Mobile QA · ${{ inputs.platform }} · build ${{ inputs.build_number }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to deliver to testers
+        type: choice
+        options: [both, android, ios]
+        default: both
+        required: true
+      build_number:
+        description: New numeric build number for every selected platform
+        type: string
+        required: true
+      test_focus:
+        description: What testers should verify in this build (visible in the summary)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify-branch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the default branch for signed QA delivery
+        if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        run: |
+          echo "Select the repository default branch to distribute a QA build." >&2
+          exit 1
+      - name: Check the QA test focus
+        env:
+          TEST_FOCUS: ${{ inputs.test_focus }}
+        run: '[[ "$TEST_FOCUS" =~ [^[:space:]] ]] || { echo "Provide a test focus." >&2; exit 1; }'
+  android:
+    needs: verify-branch
+    if: inputs.platform == 'both' || inputs.platform == 'android'
+    uses: ./.github/workflows/mobile-qa-android.yml
+    with:
+      build_number: ${{ inputs.build_number }}
+  ios:
+    needs: verify-branch
+    if: inputs.platform == 'both' || inputs.platform == 'ios'
+    uses: ./.github/workflows/mobile-qa-ios.yml
+    with:
+      build_number: ${{ inputs.build_number }}
+  summary:
+    name: QA delivery summary
+    needs: [verify-branch, android, ios]
+    if: ${{ !cancelled() && needs.verify-branch.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Download the Android receipt
+        id: android
+        if: needs.android.outputs.receipt-id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.android.outputs.receipt-id }}
+          path: ${{ runner.temp }}/receipts/android
+          merge-multiple: true
+      - name: Download the iOS receipt
+        id: ios
+        if: needs.ios.outputs.receipt-id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.ios.outputs.receipt-id }}
+          path: ${{ runner.temp }}/receipts/ios
+          merge-multiple: true
+      - name: Publish Android and iOS results together
+        env:
+          QA_PLATFORM: ${{ inputs.platform }}
+          QA_TEST_FOCUS: ${{ inputs.test_focus }}
+          QA_ANDROID_RESULT: ${{ needs.android.result }}
+          QA_ANDROID_RECEIPT: ${{ steps.android.outcome == 'success' && format('{0}/receipts/android/row.html', runner.temp) || '' }}
+          QA_IOS_RESULT: ${{ needs.ios.result }}
+          QA_IOS_RECEIPT: ${{ steps.ios.outcome == 'success' && format('{0}/receipts/ios/row.html', runner.temp) || '' }}
+        run: node mobile/scripts/qa-size-report.js --delivery-summary

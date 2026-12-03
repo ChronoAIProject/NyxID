@@ -1,0 +1,106 @@
+name: Report delivered mobile QA package size
+description: Compare the delivered package with its prior trusted QA build and save its measurement.
+inputs:
+  profile:
+    description: QA package size profile
+    required: true
+  file:
+    description: Delivered package path relative to the checkout
+    required: true
+  version:
+    description: User-visible application version
+    required: true
+  build:
+    description: Verified build number
+    required: true
+  app-id:
+    description: Android application ID or iOS bundle ID
+    required: true
+  api-url:
+    description: QA API URL included in the build
+    required: true
+  link:
+    description: Distribution link for testers
+    required: true
+outputs:
+  receipt-id:
+    description: Artifact ID of the verified QA delivery receipt
+    value: ${{ steps.keep.outputs.artifact-id }}
+runs:
+  using: composite
+  steps:
+    - name: Prepare report directory and artifact name
+      id: directory
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        QA_PROFILE: ${{ inputs.profile }}
+        QA_APP_ID: ${{ inputs.app-id }}
+        QA_API_URL: ${{ inputs.api-url }}
+      run: |
+        root=$(mktemp -d "$RUNNER_TEMP/mobile-qa-size.XXXXXX")
+        mkdir "$root/previous"
+        echo "root=$root" >> "$GITHUB_OUTPUT"
+        name=$(node -p 'require("./.github/actions/report-qa-size/history.cjs").recordName(process.env)')
+        echo "artifact-name=$name" >> "$GITHUB_OUTPUT"
+    - name: Find previous QA size artifact
+      id: previous
+      continue-on-error: true
+      uses: actions/github-script@v8
+      env:
+        QA_RECORD_NAME: ${{ steps.directory.outputs.artifact-name }}
+      with:
+        retries: 3
+        script: |
+          const path = require('node:path');
+          const root = process.env.GITHUB_WORKSPACE;
+          const { findPrevious } = require(path.join(root, '.github/actions/report-qa-size/history.cjs'));
+          const artifact = await findPrevious(github, context, process.env.QA_RECORD_NAME);
+          if (artifact) {
+            core.setOutput('artifact-id', String(artifact.id));
+            core.setOutput('run-id', String(artifact.workflow_run.id));
+          }
+    - name: Restore previous QA size record
+      id: restore
+      continue-on-error: true
+      if: steps.previous.outputs.artifact-id != ''
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ steps.previous.outputs.artifact-id }}
+        run-id: ${{ steps.previous.outputs.run-id }}
+        github-token: ${{ github.token }}
+        path: ${{ steps.directory.outputs.root }}/previous
+        merge-multiple: true
+    - name: Measure the delivered QA package
+      id: report
+      if: ${{ !cancelled() && steps.directory.outcome == 'success' }}
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        QA_PROFILE: ${{ inputs.profile }}
+        QA_FILE: ${{ inputs.file }}
+        QA_VERSION: ${{ inputs.version }}
+        QA_BUILD: ${{ inputs.build }}
+        QA_APP_ID: ${{ inputs.app-id }}
+        QA_API_URL: ${{ inputs.api-url }}
+        QA_LINK: ${{ inputs.link }}
+        QA_SIZE_RECORD: ${{ steps.directory.outputs.root }}/qa-size.json
+        QA_DELIVERY_ROW: ${{ steps.directory.outputs.root }}/row.html
+        QA_HISTORY: ${{ steps.directory.outputs.root }}/previous
+        QA_HISTORY_UNAVAILABLE: ${{ steps.previous.outcome == 'failure' || steps.restore.outcome == 'failure' }}
+      run: |
+        env -u GITHUB_STEP_SUMMARY node mobile/scripts/qa-size-report.js \
+          --profile "$QA_PROFILE" --file "$QA_FILE" --version "$QA_VERSION" --build "$QA_BUILD" \
+          --app-id "$QA_APP_ID" --api-url "$QA_API_URL" --link "$QA_LINK" --history "$QA_HISTORY"
+    - name: Keep the delivery receipt and size history
+      id: keep
+      if: ${{ !cancelled() && steps.report.outcome == 'success' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.directory.outputs.artifact-name }}
+        path: |
+          ${{ steps.directory.outputs.root }}/qa-size.json
+          ${{ steps.directory.outputs.root }}/row.html
+        if-no-files-found: error
+        retention-days: 90
+        overwrite: true
