@@ -822,6 +822,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "The turn awaits the renderer. Dropping the render future kills the process group, and the child uses kill_on_drop.",
     ),
     (
+        "services/billing/invoice_pdf.rs",
+        "render",
+        "method::spawn",
+        1,
+        "The request awaits this invoice renderer inside an eight-second timeout; its child uses kill_on_drop and the worker has CPU/memory limits.",
+    ),
+    (
         "services/billing/mod.rs",
         "spawn_refresh_worker",
         "funding_links::spawn",
