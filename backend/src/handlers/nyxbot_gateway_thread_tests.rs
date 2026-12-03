@@ -408,6 +408,22 @@ async fn gateway_follow_shares_child_filters_other_mentions_and_retains_context(
     assert_eq!(children.len(), 1);
     let conversation = children[0].conversation_id.as_deref().unwrap();
     settle(&f.state, conversation).await;
+    let source = f
+        .state
+        .db
+        .collection::<ChannelMessage>(MESSAGES)
+        .find_one(doc! {"_id":&id})
+        .await
+        .unwrap()
+        .unwrap();
+    let contexts = super::turn_context_tests::contexts(&f.calls.lock().await[0]);
+    assert_eq!(
+        contexts[0]["source_message"],
+        json!({
+            "platform_message_id":source.platform_message_id.unwrap(),
+            "platform_chat_id":"oc_chat","platform_thread_id":"omt_thread"
+        })
+    );
     let row = load_channel(&f.state, OWNER, &f.row.id).await.unwrap();
     assert_eq!(row.gateway_threads.follow_chat_ids, ["oc_chat"]);
     let requests = f.gateway.received_requests().await.unwrap();
