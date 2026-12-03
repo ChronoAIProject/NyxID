@@ -365,6 +365,8 @@ async fn capture(
         doc!{"$inc":{"stripe_purchase.profile_capture.attempts":1_i64},"$set":{"stripe_purchase.profile_capture.next_attempt_at":bson::DateTime::from_chrono(next)}})
         .return_document(ReturnDocument::After).await?;
     let Some(order) = claimed else { return Ok(()) };
+    #[cfg(test)]
+    capture_claim_test_gate(&order.id).await;
     let work = async {
         if unavailable_owner(db, &order.owner_id).await? {
             return Ok(Apply::Skipped(Reason::OwnerUnavailable));
@@ -452,7 +454,8 @@ async fn resync(db: &Database, lago: &dyn LagoApi, stripe: &Stripe, id: &str) ->
             let (db, id, stripe) = c;
             let Some(order) = db.collection::<BillingTopUpSession>(ORDERS)
                 .find_one(doc! {"_id":*id,"stripe_purchase.customer_resync":"pending",
-                    "stripe_purchase.credits_available_at":{"$type":"date"}})
+                    "stripe_purchase.credits_available_at":{"$type":"date"},
+                    "stripe_purchase.profile_capture.state":{"$ne":"pending"}})
                 .session(&mut *tx).await? else { return Ok(None) };
             let Some(purchase) = &order.stripe_purchase else { return Ok(None) };
             let applied = purchase.profile_capture.as_ref()
@@ -572,11 +575,16 @@ pub(super) async fn after_settlement(
                 "Checkout profile capture remains retryable or reached its cap"
             );
         }
-        // This is the latest order loaded after the marker CAS. The transaction
-        // still matches Pending again, so a concurrent consumer remains fenced.
-        if order
-            .stripe_purchase
+        // A losing capture claim must not repair stale canonical details while
+        // the winning capture is still pending. Reload the terminal marker;
+        // resync also checks it inside its transaction against concurrent work.
+        let terminal = db
+            .collection::<BillingTopUpSession>(ORDERS)
+            .find_one(doc! {"_id":id,"stripe_purchase.profile_capture.state":{"$ne":"pending"}})
+            .await?;
+        if terminal
             .as_ref()
+            .and_then(|o| o.stripe_purchase.as_ref())
             .is_some_and(|p| p.customer_resync == Some(StripeCustomerResyncStatus::Pending))
         {
             resync(db, lago, stripe, id).await
@@ -614,4 +622,39 @@ pub(crate) async fn sweep_for_test(
     key: &[u8],
 ) -> AppResult<u64> {
     super::purchases::reconcile(db, lago, stripe, key).await
+}
+
+#[cfg(test)]
+type CaptureTestGate = (
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Notify>,
+);
+#[cfg(test)]
+static CAPTURE_TEST_GATES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, CaptureTestGate>>,
+> = std::sync::OnceLock::new();
+#[cfg(test)]
+async fn capture_claim_test_gate(id: &str) {
+    let gate = CAPTURE_TEST_GATES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .remove(id);
+    if let Some((entered, resume)) = gate {
+        entered.notify_one();
+        resume.notified().await;
+    }
+}
+#[cfg(test)]
+pub(crate) fn pause_capture_after_claim_for_test(id: &str) -> CaptureTestGate {
+    let gate = (
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+    );
+    CAPTURE_TEST_GATES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(id.into(), gate.clone());
+    gate
 }

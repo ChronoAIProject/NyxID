@@ -868,8 +868,12 @@ The recovery sweep scans the shared Stripe-purchase index range under that
 bounded budget, with the inline path primary; dedicated partial indexes are a
 pre-volume scaling item alongside Stripe Sandbox acceptance.
 
-Capture runs before one-shot drift repair. Applied capture advances version and
-syncs best effort without a second epoch. Otherwise an available owner with saved
+Capture runs before one-shot drift repair. A duplicate caller or metadata sweep
+cannot consume repair while capture remains pending; backed-off capture rows wait
+for their own next-attempt time. Every metadata sweep attempt rotates the order's
+last-attempt ordering before work, so a page of persistent repair failures cannot
+starve newer orders. Applied capture advances version and syncs best effort
+without a second epoch. Otherwise an available owner with saved
 details gets an atomic pipeline re-dirty: Stripe synced version becomes zero,
 `stripe_resync_epoch` advances once and `synced` becomes `pending_retry`, preserving
 `held_tax_guard` and any in-flight claim. Claim acquisition materializes missing

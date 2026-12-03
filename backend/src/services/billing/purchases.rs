@@ -686,7 +686,7 @@ pub(super) async fn reconcile(
         "stripe_purchase.livemode":stripe.settings.mode.livemode(),
         "stripe_purchase.credits_available_at":{"$type":"date"},
         "$or":[
-            {"stripe_purchase.customer_resync":"pending"},
+            {"stripe_purchase.customer_resync":"pending","stripe_purchase.profile_capture.state":{"$ne":"pending"}},
             {"stripe_purchase.profile_capture.state":"pending","$or":[
                 {"stripe_purchase.profile_capture.next_attempt_at":null},
                 {"stripe_purchase.profile_capture.next_attempt_at":{"$lte":bson::DateTime::now()}}
@@ -736,13 +736,18 @@ pub(super) async fn reconcile(
                 break;
             }
             use futures::StreamExt;
+            let rows = &rows;
             let completed = futures::stream::iter(batch)
                 .map(|order| async move {
                     let result = if metadata_only {
-                        tokio::time::timeout_at(
-                            deadline,
-                            super::checkout_profile::after_settlement(db,lago,stripe,&order.id,audit_key,None),
-                        ).await.map_err(|_| AppError::Internal("Checkout profile sweep deadline reached".into()))
+                        tokio::time::timeout_at(deadline, async {
+                            // Rotate before work so decode poison or a deadline
+                            // cannot pin the first page of metadata recovery.
+                            rows.update_one(doc! {"_id":&order.id},
+                                doc! {"$set":{"updated_at":bson::DateTime::now()}}).await?;
+                            super::checkout_profile::after_settlement(db,lago,stripe,&order.id,audit_key,None).await;
+                            Ok::<(), AppError>(())
+                        }).await.unwrap_or_else(|_| Err(AppError::Internal("Checkout profile sweep deadline reached".into())))
                     } else {reconcile_candidate(db,lago,stripe,&order,audit_key).await};
                     match result {
                         Ok(()) => 1_u64,

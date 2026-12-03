@@ -1785,3 +1785,326 @@ async fn stripe_captured_profile_keeps_stored_get_and_sync_source_user_profile_w
         f.db.drop().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn stripe_duplicate_metadata_waits_for_capture_before_one_shot_repair() {
+    let f = Fixture::new().await;
+    let saved = f.save(input(Some("Canonical v1"), None)).await;
+    f.sync().await;
+    let order = f
+        .order(
+            Version::BuyerDetailsV1,
+            Some(saved.version),
+            json!({}),
+            fields("Captured v2", "NEW-UEN"),
+        )
+        .await;
+    let (entered, resume) = checkout_profile::pause_capture_after_claim_for_test(&order.id);
+    let (db, fake, stripe, key, id) = (
+        f.db.clone(),
+        f.fake.clone(),
+        f.stripe.clone(),
+        f.key.clone(),
+        order.id.clone(),
+    );
+    let winning = tokio::spawn(async move {
+        checkout_profile::process_for_test(&db, fake.as_ref(), &stripe, &id, &key).await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    f.process(&order.id).await;
+    let waiting = f.profile().await.unwrap();
+    assert_eq!(waiting.version, saved.version);
+    assert_eq!(waiting.stripe_resync_epoch, 0);
+    assert_eq!(
+        f.writes().await,
+        1,
+        "claim loser must not push stale canonical v1"
+    );
+    assert_eq!(
+        f.fake.profile_names.lock().unwrap().as_slice(),
+        &["Canonical v1"]
+    );
+    let markers = f.current(&order.id).await.stripe_purchase.unwrap();
+    assert_eq!(
+        markers.profile_capture.unwrap().state,
+        CaptureState::Pending
+    );
+    assert_eq!(markers.customer_resync, Some(Resync::Pending));
+    // The sweep must not select a capture in its retry window via resync's OR.
+    f.db.collection::<Document>(ORDERS)
+        .update_one(
+            doc! {"_id":&order.id},
+            doc! {"$set":{"stripe_purchase.stripe_invoice_id":"in_complete"}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        checkout_profile::sweep_for_test(&f.db, f.fake.as_ref(), &f.stripe, &f.key)
+            .await
+            .unwrap(),
+        0
+    );
+    resume.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), winning)
+        .await
+        .unwrap()
+        .unwrap();
+    let captured = f.profile().await.unwrap();
+    assert_eq!(captured.version, saved.version + 1);
+    assert_eq!(captured.legal_name.as_deref(), Some("Captured v2"));
+    assert_eq!(captured.stripe_resync_epoch, 0);
+    assert_eq!(captured.lago_sync_status, BillingProfileSyncStatus::Synced);
+    assert_eq!(captured.lago_synced_version, captured.version);
+    assert_eq!(captured.stripe_synced_version, captured.version);
+    assert_eq!(f.writes().await, 2);
+    assert_eq!(
+        f.fake.profile_names.lock().unwrap().as_slice(),
+        &["Canonical v1", "Captured v2"]
+    );
+    let done = f.current(&order.id).await.stripe_purchase.unwrap();
+    assert_eq!(done.profile_capture.unwrap().state, CaptureState::Applied);
+    assert_eq!(done.customer_resync, Some(Resync::Done));
+    f.process(&order.id).await;
+    assert_eq!(f.writes().await, 2);
+    assert_eq!(f.profile().await.unwrap().stripe_resync_epoch, 0);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn stripe_metadata_poison_page_rotates_and_cannot_starve_healthy_repair() {
+    let f = Fixture::new().await;
+    let template = f
+        .order(Version::Legacy, None, json!({}), fields("", ""))
+        .await;
+    f.db.collection::<Document>(ORDERS)
+        .delete_one(doc! {"_id":&template.id})
+        .await
+        .unwrap();
+    let old = bson::DateTime::from_chrono(Utc::now() - Duration::minutes(10));
+    for _ in 0..64 {
+        let mut row = bson::to_document(&template).unwrap();
+        row.insert("_id", Uuid::new_v4().to_string());
+        row.insert("updated_at", old);
+        row.get_document_mut("stripe_purchase")
+            .unwrap()
+            .insert("stripe_invoice_id", "in_complete");
+        f.db.collection::<Document>(ORDERS)
+            .insert_one(row)
+            .await
+            .unwrap();
+    }
+    f.db.collection::<Document>(BILLING_WALLET)
+        .update_one(
+            doc! {"_id":&f.wallet.id},
+            doc! {"$set":{"stripe_enrollment.livemode":"malformed-local-poison"}},
+        )
+        .await
+        .unwrap();
+    let healthy_owner = insert_owner(&f.db).await;
+    let mut healthy_wallet = f.wallet.clone();
+    healthy_wallet.id = Uuid::new_v4().to_string();
+    healthy_wallet.owner_id = healthy_owner.clone();
+    f.db.collection::<BillingWallet>(BILLING_WALLET)
+        .insert_one(healthy_wallet)
+        .await
+        .unwrap();
+    let mut healthy = template;
+    healthy.id = Uuid::new_v4().to_string();
+    healthy.owner_id = healthy_owner;
+    healthy.updated_at = Utc::now() - Duration::minutes(1);
+    healthy.stripe_purchase.as_mut().unwrap().stripe_invoice_id = Some("in_healthy".into());
+    f.db.collection::<BillingTopUpSession>(ORDERS)
+        .insert_one(&healthy)
+        .await
+        .unwrap();
+    checkout_profile::sweep_for_test(&f.db, f.fake.as_ref(), &f.stripe, &f.key)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.current(&healthy.id)
+            .await
+            .stripe_purchase
+            .unwrap()
+            .customer_resync,
+        Some(Resync::Pending)
+    );
+    assert_eq!(
+        f.db.collection::<Document>(ORDERS)
+            .count_documents(doc! {"owner_id":&f.owner,"updated_at":{"$gt":old}})
+            .await
+            .unwrap(),
+        64,
+        "every poison unit must rotate even when typed wallet decode fails"
+    );
+    checkout_profile::sweep_for_test(&f.db, f.fake.as_ref(), &f.stripe, &f.key)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.current(&healthy.id)
+            .await
+            .stripe_purchase
+            .unwrap()
+            .customer_resync,
+        Some(Resync::Done)
+    );
+    assert_eq!(
+        f.db.collection::<Document>(ORDERS)
+            .count_documents(doc! {"owner_id":&f.owner,"stripe_purchase.customer_resync":"pending"})
+            .await
+            .unwrap(),
+        64,
+        "poison failures remain retryable, never hidden as success"
+    );
+    assert!(f.provider.received_requests().await.unwrap().is_empty());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn stripe_org_checkout_actor_demotion_or_removal_refuses_capture() {
+    use crate::models::{
+        org_membership::{MemberScopeSource, OrgMembership, OrgRole},
+        user::UserType,
+    };
+    use crate::services::billing::owner_resolver::BillingOwnerResolver;
+    for remove in [false, true] {
+        let f = Fixture::new().await;
+        f.db.collection::<Document>("users")
+            .update_one(doc! {"_id":&f.owner}, doc! {"$set":{"user_type":"org"}})
+            .await
+            .unwrap();
+        let actor = Uuid::new_v4().to_string();
+        f.db.collection("users")
+            .insert_one(crate::test_utils::test_user(&actor, UserType::Person))
+            .await
+            .unwrap();
+        let membership = OrgMembership {
+            id: Uuid::new_v4().to_string(),
+            org_user_id: f.owner.clone(),
+            member_user_id: actor.clone(),
+            role: OrgRole::Admin,
+            eligibility_revision: 0,
+            scope_source: MemberScopeSource::Override,
+            allowed_service_ids: None,
+            created_at: Utc::now(),
+            revoked_at: None,
+        };
+        f.db.collection("org_memberships")
+            .insert_one(&membership)
+            .await
+            .unwrap();
+        let resolver = BillingOwnerResolver::new(f.db.clone());
+        resolver
+            .resolve_for_wallet_management(&actor, Some(&f.owner))
+            .await
+            .unwrap();
+        let saved = f.save(input(Some("Canonical org"), None)).await;
+        f.sync().await;
+        let order = f
+            .order(
+                Version::BuyerDetailsV1,
+                Some(saved.version),
+                json!({}),
+                fields("Refused captured org", "REFUSED"),
+            )
+            .await;
+        f.db.collection::<Document>(ORDERS)
+            .update_one(
+                doc! {"_id":&order.id},
+                doc! {"$set":{"stripe_purchase.initiated_by_user_id":&actor}},
+            )
+            .await
+            .unwrap();
+        if remove {
+            f.db.collection::<Document>("org_memberships")
+                .delete_one(doc! {"_id":&membership.id})
+                .await
+                .unwrap();
+        } else {
+            f.db.collection::<Document>("org_memberships")
+                .update_one(doc! {"_id":&membership.id}, doc! {"$set":{"role":"member"}})
+                .await
+                .unwrap();
+            resolver
+                .resolve_for_benefit_read(&actor, Some(&f.owner))
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            resolver
+                .resolve_for_wallet_management(&actor, Some(&f.owner))
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+        f.process(&order.id).await;
+        assert_eq!(f.reason(&order.id).await, Some(Reason::AuthorityLost));
+        let current = f.profile().await.unwrap();
+        assert_eq!(current.version, saved.version);
+        assert_eq!(current.legal_name.as_deref(), Some("Canonical org"));
+        assert!(current.registration_number.is_none());
+        assert_eq!(
+            f.db.collection::<Document>("audit_log")
+                .count_documents(doc! {"event_data.source":"stripe_checkout"})
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.current(&order.id)
+                .await
+                .stripe_purchase
+                .unwrap()
+                .customer_resync,
+            Some(Resync::Done)
+        );
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stripe_captured_profile_export_omits_internal_adoption_and_epoch_fields() {
+    let f = Fixture::new().await;
+    let order = f
+        .order(
+            Version::BuyerDetailsV1,
+            Some(0),
+            tax("CAPTURED-GST"),
+            fields("Captured company", "CAPTURED-UEN"),
+        )
+        .await;
+    f.process(&order.id).await;
+    let profile = f.profile().await.unwrap();
+    assert!(profile.checkout_tax_id_closed);
+    f.db.collection::<Document>(PROFILES)
+        .update_one(
+            doc! {"_id":&profile.id},
+            doc! {"$set":{"stripe_resync_epoch":7_i64}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.profile().await.unwrap().stripe_resync_epoch, 7);
+    let export = crate::services::account_export_service::build_admitted(
+        &f.db,
+        &f.owner,
+        tokio::time::Instant::now(),
+    )
+    .await
+    .unwrap();
+    let json = serde_json::to_value(export).unwrap();
+    let profiles = json
+        .pointer("/sections/billing/profile/items")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        profiles.len(),
+        1,
+        "assert against actual exported captured profile"
+    );
+    assert_eq!(profiles[0]["legal_name"], "Captured company");
+    assert_eq!(profiles[0]["tax_id"], "CAPTURED-GST");
+    assert!(profiles[0].get("checkout_tax_id_closed").is_none());
+    assert!(profiles[0].get("stripe_resync_epoch").is_none());
+    f.db.drop().await.unwrap();
+}

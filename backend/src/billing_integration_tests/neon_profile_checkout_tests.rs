@@ -846,6 +846,21 @@ async fn neon_profile_stripe_mutating_failures_retain_claim_after_lago_success()
         assert_eq!(http.state.posts.load(Ordering::SeqCst), 1);
     }
 }
+async fn stripe_fixture() -> (Fixture, MockServer, Stripe) {
+    let mut f = Fixture::new().await;
+    f.fake = Arc::new(FakeLago {
+        profile_safe: Some(true),
+        external_purchases: Some(stripe_purchases::LagoPurchaseFixture::default()),
+        ..Default::default()
+    });
+    f.wallet.stripe_enrollment = Some(enrollment(&f.wallet));
+    f.db.collection::<Document>(BILLING_WALLET).update_one(doc!{"_id":&f.wallet.id},doc!{"$set":{"stripe_enrollment":bson::to_document(f.wallet.stripe_enrollment.as_ref().unwrap()).unwrap()}}).await.unwrap();
+    let server = MockServer::start().await;
+    stripe_reads(&server, &f.owner, 200).await;
+    Mock::given(method("POST")).and(path("/customers/cus_fixture")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":"cus_fixture","livemode":false,"metadata":{"nyxid_owner_id":f.owner}}))).mount(&server).await;
+    let stripe = stripe(&server.uri(), 1_000_000);
+    (f, server, stripe)
+}
 #[tokio::test]
 async fn neon_checkout_unbound_stripe_gates_pending_held_and_preserves_terminal_conflicts() {
     let (f, provider, stripe) = stripe_fixture().await;
