@@ -156,6 +156,68 @@ fn api_error(_: anyhow::Error) -> AppError {
     unavailable()
 }
 
+fn pause_pending(code: &str) -> AppError {
+    AppError::Conflict(code.into())
+}
+
+pub(crate) fn pause_error_code(error: &AppError) -> &str {
+    match error {
+        AppError::Conflict(code) if lifecycle::pause_guidance(code).is_some() => code,
+        _ => "runtime_evidence_pending",
+    }
+}
+
+#[derive(Default)]
+struct PauseDiagnostic {
+    api: Option<nyxid_machine_updater::sandbox_observation::SandboxObservationError>,
+    reason: Option<&'static str>,
+}
+tokio::task_local! {
+    static PAUSE_API_DIAGNOSTIC: std::cell::RefCell<PauseDiagnostic>;
+}
+fn node_health_pending(machine: &ManagedMachine, reason: &'static str) -> AppError {
+    let _ = PAUSE_API_DIAGNOSTIC.try_with(|slot| slot.borrow_mut().reason = Some(reason));
+    if machine.resource_state == ResourceState::Stopping {
+        pause_pending("pause_node_health_pending")
+    } else {
+        unavailable()
+    }
+}
+
+fn pause_api_pending(machine: &ManagedMachine, error: anyhow::Error) -> AppError {
+    if machine.resource_state != ResourceState::Stopping {
+        return api_error(error);
+    }
+    use nyxid_machine_updater::sandbox_observation::{
+        ObservationErrorKind as K, SandboxObservationError,
+    };
+    let code = if let Some(diagnostic) = error.downcast_ref::<SandboxObservationError>() {
+        let _ = PAUSE_API_DIAGNOSTIC.try_with(|slot| slot.borrow_mut().api = Some(*diagnostic));
+        match diagnostic.error_kind {
+            K::Authentication => "pause_kubernetes_authentication_failed",
+            K::Forbidden => "pause_kubernetes_access_denied",
+            K::Timeout => "pause_kubernetes_observation_timed_out",
+            K::CredentialUnavailable => "pause_kubernetes_credentials_unavailable",
+            K::Transport => "pause_kubernetes_transport_failed",
+            K::HttpStatus => "pause_kubernetes_http_failed",
+            K::InvalidResponse | K::InvalidIdentity => "pause_kubernetes_response_invalid",
+            K::PaginationIncomplete => "pause_kubernetes_inventory_incomplete",
+            K::InventoryLimit => "pause_kubernetes_inventory_limit_exceeded",
+        }
+    } else {
+        "runtime_evidence_pending"
+    };
+    pause_pending(code)
+}
+
+pub(crate) fn pause_backoff_seconds(retries: i64) -> i64 {
+    if retries < 5 {
+        10
+    } else {
+        (20_i64 << (retries - 5).min(4)).min(300)
+    }
+}
+
 /// Lease freshness is separate from Node/owner identity and native stop facts.
 fn node_lease_fresh(
     lease: &nyxid_machine_updater::sandbox::NodeLeaseObservation,
@@ -189,6 +251,64 @@ fn node_lease_fresh(
 }
 
 impl Manager {
+    /// A shared operation reservation covers both delivery and observation. A lost
+    /// process leaves only a bounded lease; internal progress never consumes a retry.
+    pub(crate) async fn reserve_pause_attempt(
+        &self,
+        machine: &ManagedMachine,
+    ) -> AppResult<Option<(chrono::DateTime<Utc>, i64)>> {
+        let until = chrono::DateTime::from_timestamp_millis(
+            (Utc::now() + chrono::Duration::seconds(60)).timestamp_millis(),
+        )
+        .ok_or_else(unavailable)?;
+        let operation = self.db.collection::<crate::models::remote_machine_operation::MachineOperation>(OPERATIONS)
+            .find_one_and_update(doc! {"_id":&machine.active_operation_id,"machine_id":&machine.node_id,"owner_id":&machine.owner_id,
+                "action":"pause","terminal_at":bson::Bson::Null,"state":{"$in":["accepted","applying","reconciling"]},
+                "$or":[{"next_attempt_at":bson::Bson::Null},{"next_attempt_at":{"$lte":bson::DateTime::now()}}]},
+                doc! {"$set":{"next_attempt_at":bson::DateTime::from_chrono(until)}}).await?;
+        Ok(operation.map(|op| (until, op.retry_count)))
+    }
+
+    async fn finish_pause_attempt(
+        &self,
+        machine: &ManagedMachine,
+        reservation: (chrono::DateTime<Utc>, i64),
+        failed: bool,
+    ) -> AppResult<()> {
+        let mut update = doc! {"$set":{"next_attempt_at": if failed {
+            bson::Bson::DateTime(bson::DateTime::from_chrono(Utc::now()+chrono::Duration::seconds(pause_backoff_seconds(reservation.1))))
+        } else { bson::Bson::Null }}};
+        if failed {
+            update.insert("$inc", doc! {"retry_count":1_i64});
+        }
+        self.db.collection::<Document>(OPERATIONS).update_one(doc! {"_id":&machine.active_operation_id,
+            "machine_id":&machine.node_id,"owner_id":&machine.owner_id,"action":"pause","terminal_at":bson::Bson::Null,
+            "next_attempt_at":bson::DateTime::from_chrono(reservation.0)},update).await?;
+        Ok(())
+    }
+
+    async fn pause_attempt(
+        &self,
+        machine: &ManagedMachine,
+        future: impl std::future::Future<Output = AppResult<()>>,
+    ) -> AppResult<()> {
+        PAUSE_API_DIAGNOSTIC.scope(std::cell::RefCell::new(PauseDiagnostic::default()), async {
+            let result = future.await;
+            if let Err(error) = &result {
+                let (diagnostic,reason) = PAUSE_API_DIAGNOSTIC.with(|slot| {let slot=slot.borrow();(slot.api,slot.reason)});
+                tracing::warn!(machine_id = %machine.node_id, operation_id = ?machine.active_operation_id,
+                    blocker = pause_error_code(error), reason = reason.unwrap_or("unspecified"),
+                    stage = diagnostic.map_or("unclassified", |d| d.stage.as_str()),
+                    resource_kind = diagnostic.map_or("unclassified", |d| d.resource_kind.as_str()),
+                    verb = diagnostic.map_or("unclassified", |d| d.verb.as_str()),
+                    error_kind = diagnostic.map_or("unclassified", |d| d.error_kind.as_str()),
+                    http_status = diagnostic.and_then(|d| d.http_status),
+                    "Remote Machine pause is awaiting verified stop evidence");
+            }
+            result
+        }).await
+    }
+
     /// One bounded pass. Claims are durable and reclaimable after process loss;
     /// API results are observations, never a lifecycle success by themselves.
     pub async fn tick(&self) -> AppResult<()> {
@@ -204,7 +324,42 @@ impl Manager {
                 break;
             };
             let claim = effect.claim_id.as_deref().ok_or_else(unavailable)?;
-            let result = self.apply_effect(&effect).await;
+            let pause_machine =
+                lifecycle::get_machine(&self.db, &effect.owner_id, &effect.machine_id)
+                    .await?
+                    .filter(|m| {
+                        effect.kind == EffectKind::SuspendSandbox
+                            && m.resource_state == ResourceState::Stopping
+                            && m.active_operation_id.as_deref()
+                                == Some(effect.operation_id.as_str())
+                    });
+            let reservation = if let Some(machine) = &pause_machine {
+                let Some(reservation) = self.reserve_pause_attempt(machine).await? else {
+                    operations::acknowledge_effect(
+                        &self.db,
+                        &effect.id,
+                        claim,
+                        false,
+                        Some("pause_backoff_pending"),
+                        Utc::now(),
+                    )
+                    .await?;
+                    continue;
+                };
+                Some(reservation)
+            } else {
+                None
+            };
+            let result = if let Some(machine) = &pause_machine {
+                self.pause_attempt(machine, self.apply_effect(&effect))
+                    .await
+            } else {
+                self.apply_effect(&effect).await
+            };
+            if let (Some(machine), Some(reservation)) = (&pause_machine, reservation) {
+                self.finish_pause_attempt(machine, reservation, result.is_err())
+                    .await?;
+            }
             if result.is_err() && operations::has_fresh_undispatched_claim(&effect) {
                 // apply_effect can itself safety-pause before returning an
                 // error. Seal that same claim before either acknowledgement
@@ -223,13 +378,26 @@ impl Manager {
                 &effect.id,
                 claim,
                 result.is_ok(),
-                result.as_ref().err().map(|_| "sandbox_effect_pending"),
+                result.as_ref().err().map(|error| {
+                    if pause_machine.is_some() {
+                        pause_error_code(error)
+                    } else {
+                        "sandbox_effect_pending"
+                    }
+                }),
                 Utc::now(),
             )
             .await?;
-            if result.is_err() {
-                self.progress(&effect.operation_id, "sandbox_effect_pending")
-                    .await?;
+            if let Err(error) = &result {
+                self.progress(
+                    &effect.operation_id,
+                    if pause_machine.is_some() {
+                        pause_error_code(error)
+                    } else {
+                        "sandbox_effect_pending"
+                    },
+                )
+                .await?;
             }
         }
         let machines = self.observation_candidates().await?;
@@ -263,16 +431,59 @@ impl Manager {
                     if machine.native_uncertainty.is_some() {
                         manager.record_native_investigation(&machine).await?;
                     }
-                    if !matches!(
-                        tokio::time::timeout(
-                            create::OBSERVATION_TIMEOUT,
-                            manager.observe(&machine)
-                        )
-                        .await,
-                        Ok(Ok(()))
-                    ) && let Some(op) = &machine.active_operation_id
+                    let pause = machine.resource_state == ResourceState::Stopping
+                        && if let Some(op) = machine.active_operation_id.as_deref() {
+                            operations::get_operation(&manager.db, &machine.owner_id, op)
+                                .await?
+                                .is_some_and(|op| {
+                                    op.action == LifecycleAction::Pause && op.terminal_at.is_none()
+                                })
+                        } else {
+                            false
+                        };
+                    let reservation = if pause {
+                        let Some(reservation) = manager.reserve_pause_attempt(&machine).await?
+                        else {
+                            return Ok(());
+                        };
+                        Some(reservation)
+                    } else {
+                        None
+                    };
+                    let observation = async {
+                        tokio::time::timeout(create::OBSERVATION_TIMEOUT, manager.observe(&machine))
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(if pause {
+                                    pause_pending("pause_kubernetes_observation_timed_out")
+                                } else {
+                                    unavailable()
+                                })
+                            })
+                    };
+                    let observed = if pause {
+                        manager.pause_attempt(&machine, observation).await
+                    } else {
+                        observation.await
+                    };
+                    if let Some(reservation) = reservation {
+                        manager
+                            .finish_pause_attempt(&machine, reservation, observed.is_err())
+                            .await?;
+                    }
+                    if let Err(error) = observed
+                        && let Some(op) = &machine.active_operation_id
                     {
-                        manager.progress(op, "runtime_evidence_pending").await?;
+                        manager
+                            .progress(
+                                op,
+                                if pause {
+                                    pause_error_code(&error)
+                                } else {
+                                    "runtime_evidence_pending"
+                                },
+                            )
+                            .await?;
                     }
                     if machine.specialist_assignment_state == "pending" {
                         // The durable pending choice survives a lost WSS response.
@@ -625,9 +836,23 @@ impl Manager {
         }
         let result = if let Some(uid) = &machine.sandbox_uid {
             self.api.apply_if_uid(&intent, uid).await
-        } else if let Some(current) = self.api.get_for_intent(&intent).await.map_err(api_error)? {
+        } else if let Some(current) = self
+            .api
+            .get_for_intent(&intent)
+            .await
+            .map_err(|error| pause_api_pending(&machine, error))?
+        {
             Ok(current)
         } else {
+            if !running {
+                if machine.resource_state == ResourceState::Stopping {
+                    if self.finalize_pre_sandbox_pause(&machine).await? {
+                        return Ok(());
+                    }
+                    return Err(pause_pending("pause_creation_result_unknown"));
+                }
+                return Err(unavailable());
+            }
             if let Some(dispatch) = &running_dispatch
                 && !self
                     .running_dispatch_is_live(&machine, &effect.id, dispatch)
@@ -643,10 +868,19 @@ impl Manager {
                 if let Some(refusal) =
                     error.downcast_ref::<nyxid_machine_updater::sandbox::ProvisioningRefusal>()
                 {
+                    if let Some(dispatch) = &running_dispatch {
+                        operations::finish_refused_submission(
+                            &self.db,
+                            &effect.id,
+                            dispatch,
+                            refusal.code(),
+                        )
+                        .await?;
+                    }
                     self.record_create_refusal(&machine, &operation, *refusal)
                         .await?;
                 }
-                return Err(api_error(error));
+                return Err(pause_api_pending(&machine, error));
             }
         };
         if let Some(dispatch) = &running_dispatch {
@@ -654,8 +888,13 @@ impl Manager {
                 .await?;
         }
         self.record_observation(&machine, &observation).await?;
-        self.progress(&effect.operation_id, "runtime_evidence_pending")
-            .await?;
+        if effect.kind == EffectKind::SuspendSandbox {
+            self.db.collection::<Document>(OPERATIONS).update_one(doc! {"_id":&effect.operation_id,"action":"pause","terminal_at":bson::Bson::Null},
+                doc! {"$set":{"state":"reconciling","updated_at":bson::DateTime::now()}}).await?;
+        } else {
+            self.progress(&effect.operation_id, "runtime_evidence_pending")
+                .await?;
+        }
         Ok(())
     }
 
@@ -769,7 +1008,11 @@ impl Manager {
         {
             self.record_native_investigation(&current).await?;
         }
-        Err(unavailable())
+        Err(if machine.resource_state == ResourceState::Stopping {
+            pause_pending("pause_native_uncertainty")
+        } else {
+            unavailable()
+        })
     }
 
     async fn record_native_investigation(&self, machine: &ManagedMachine) -> AppResult<()> {
@@ -811,8 +1054,8 @@ impl Manager {
             .api
             .node(name)
             .await
-            .map_err(api_error)?
-            .ok_or_else(unavailable)?;
+            .map_err(|error| pause_api_pending(machine, error))?
+            .ok_or_else(|| node_health_pending(machine, "node_not_found"))?;
         if n.name != name
             || n.uid
                 .as_ref()
@@ -829,13 +1072,13 @@ impl Manager {
             .uid
             .as_deref()
             .filter(|uid| !uid.is_empty())
-            .ok_or_else(unavailable)?;
+            .ok_or_else(|| node_health_pending(machine, "node_identity_incomplete"))?;
         let lease = self
             .api
             .node_lease(name)
             .await
-            .map_err(api_error)?
-            .ok_or_else(unavailable)?;
+            .map_err(|error| pause_api_pending(machine, error))?
+            .ok_or_else(|| node_health_pending(machine, "node_lease_not_found"))?;
         if lease.owner_identity_conflict
             || lease
                 .owner_node_uid
@@ -857,7 +1100,10 @@ impl Manager {
             || lease.holder_identity.as_deref().is_none_or(str::is_empty)
             || !node_lease_fresh(&lease, Utc::now())
         {
-            return Err(unavailable());
+            return Err(node_health_pending(
+                machine,
+                "node_lease_expired_or_incomplete",
+            ));
         }
         Ok(n)
     }
@@ -876,7 +1122,9 @@ impl Manager {
         if let Some(name) = machine.native_node_name.as_deref() {
             self.require_node_health(machine, name, machine.native_node_uid.as_deref())
                 .await?;
-        } else if machine.runtime_generation > 1 {
+        } else if machine.runtime_generation > 1
+            && machine.predecessor_node_exempt_generation != Some(machine.runtime_generation)
+        {
             // An older initialized row without its predecessor binding cannot
             // turn missing health evidence into permission to dispatch Running.
             return Err(unavailable());
@@ -896,7 +1144,7 @@ impl Manager {
                 .api
                 .resource(&machine.sandbox_namespace, "persistentvolumeclaims", name)
                 .await
-                .map_err(api_error)?;
+                .map_err(|error| pause_api_pending(machine, error))?;
             if !pvc.as_ref().is_some_and(|p| {
                 p.uid.as_ref() == Some(uid)
                     && p.ownership_valid
@@ -908,7 +1156,32 @@ impl Manager {
                 return self.uncertain(machine, "workspace_binding_unknown").await;
             }
         } else if machine.runtime_generation > 1 {
-            return self.uncertain(machine, "workspace_binding_missing").await;
+            if machine.workspace_unbound_exempt_generation != Some(machine.runtime_generation) {
+                return self.uncertain(machine, "workspace_binding_missing").await;
+            }
+            if let Some(uid) = &machine.sandbox_uid {
+                let pvcs = self
+                    .api
+                    .list_owned_resources(&machine.sandbox_namespace, "persistentvolumeclaims", uid)
+                    .await
+                    .map_err(|error| pause_api_pending(machine, error))?;
+                if pvcs.len() > 1
+                    || pvcs.iter().any(|p| {
+                        !p.ownership_valid
+                            || p.controller_owner_uid.as_ref() != Some(uid)
+                            || p.namespace.as_deref() != Some(machine.sandbox_namespace.as_str())
+                            || p.machine_id.as_deref() != Some(machine.node_id.as_str())
+                            || p.owner_id.as_deref() != Some(machine.owner_id.as_str())
+                            || p.uid.is_none()
+                            || p.deletion_timestamp.is_some()
+                    })
+                {
+                    return self.uncertain(machine, "workspace_binding_unknown").await;
+                }
+                if !pvcs.is_empty() {
+                    return Err(unavailable());
+                }
+            }
         }
         Ok(())
     }
@@ -1004,7 +1277,7 @@ impl Manager {
                 if delete_snapshot.is_some() {
                     super::remote_machine_delete_recovery::api_pending(&machine, error)
                 } else {
-                    api_error(error)
+                    pause_api_pending(&machine, error)
                 }
             })?;
         let pvcs = self
@@ -1015,7 +1288,7 @@ impl Manager {
                 if delete_snapshot.is_some() {
                     super::remote_machine_delete_recovery::api_pending(&machine, error)
                 } else {
-                    api_error(error)
+                    pause_api_pending(&machine, error)
                 }
             })?;
         if pods.len() > 1 || pvcs.len() > 1 {
@@ -1089,7 +1362,7 @@ impl Manager {
                     if delete_snapshot.is_some() {
                         super::remote_machine_delete_recovery::api_pending(&machine, error)
                     } else {
-                        api_error(error)
+                        pause_api_pending(&machine, error)
                     }
                 })?
                 .is_some()
@@ -1098,14 +1371,36 @@ impl Manager {
                 .uncertain(&machine, "predecessor_pod_identity_unknown")
                 .await;
         }
-        let node_name = pod
-            .and_then(|p| p.node_name.as_deref())
-            .or(machine.native_node_name.as_deref());
+        let current_node_name = if let Some(p) = pod {
+            p.node_name.as_deref()
+        } else if observed.observed_generation == Some(generation) {
+            observed.node_name.as_deref()
+        } else {
+            None
+        };
+        let current_gen_node_bound = machine.native_node_bound_generation
+            == Some(machine.runtime_generation)
+            || (machine.native_node_bound_generation.is_none()
+                && machine.pod_uid.is_some()
+                && machine.native_node_name.is_some());
+        if current_gen_node_bound
+            && current_node_name.is_some_and(|n| {
+                machine
+                    .native_node_name
+                    .as_deref()
+                    .is_some_and(|bound| bound != n)
+            })
+        {
+            return self
+                .uncertain(&machine, "predecessor_node_identity_conflict")
+                .await;
+        }
+        let node_name = current_node_name.or(machine.native_node_name.as_deref());
         let node = if let Some(name) = node_name {
-            // Before a successor Pod has been bound, the retained Node belongs
-            // to the stopped predecessor. A newly observed owned Pod may have
-            // been scheduled elsewhere; thereafter its Node UID stays fenced.
-            let expected_uid = if pod.is_none() || machine.pod_uid.is_some() {
+            let expected_uid = if current_node_name.is_none()
+                || current_gen_node_bound
+                || current_node_name == machine.native_node_name.as_deref()
+            {
                 machine.native_node_uid.as_deref()
             } else {
                 None
@@ -1131,7 +1426,7 @@ impl Manager {
                     if delete_snapshot.is_some() {
                         super::remote_machine_delete_recovery::api_pending(&machine, error)
                     } else {
-                        api_error(error)
+                        pause_api_pending(&machine, error)
                     }
                 })?
                 .ok_or_else(unavailable)?;
@@ -1164,12 +1459,22 @@ impl Manager {
             })
             && pvc.is_some_and(|p| p.phase.as_deref() == Some("Bound") && p.volume_name.is_some())
             && node.is_some();
+        let never_scheduled_in_generation = machine.native_node_name.is_none()
+            && machine.native_node_uid.is_none()
+            && current_node_name.is_none()
+            && observed.node_name.is_none()
+            && !machine.writer_admitted
+            && machine.bootstrap_delivery_id.is_none()
+            && machine
+                .native_observation
+                .as_ref()
+                .is_none_or(|o| !o.running);
         let stopped = observed.desired_suspended
             && observed.suspended
             && observed.observed_generation == Some(generation)
             && pods.is_empty()
             && observed.deletion_timestamp.is_none()
-            && (machine.pod_uid.is_none() || node.is_some())
+            && (machine.pod_uid.is_none() || node.is_some() || never_scheduled_in_generation)
             && (machine.resource_state != ResourceState::Deleting
                 || (machine.delete_suspension_operation_id.as_ref() == Some(&operation_id)
                     && machine.delete_suspension_generation == Some(generation))
@@ -1197,13 +1502,33 @@ impl Manager {
             machine.sandbox_uid = Some(uid.into());
         }
         if let Some(p) = pod {
+            if machine.pod_uid.is_none()
+                && current_node_name.is_none()
+                && machine.native_node_name.is_some()
+                && machine.native_node_bound_generation.is_none()
+                && machine.runtime_generation > 1
+            {
+                // An old replica advanced this generation without the additive
+                // binding marker. Its retained Node still belongs to a predecessor.
+                bindings.insert(
+                    "native_node_bound_generation",
+                    machine.runtime_generation - 1,
+                );
+            }
             bindings.insert("pod_uid", p.uid.clone());
             machine.pod_uid = p.uid.clone();
             bindings.insert("native_pod_name", p.name.clone());
-            bindings.insert("native_node_name", p.node_name.clone());
-            if let Some(n) = &node {
-                bindings.insert("native_node_uid", n.uid.clone());
-            }
+        }
+        if let (Some(name), Some(n)) = (current_node_name, &node) {
+            bindings.insert("native_node_name", name);
+            bindings.insert("native_node_uid", n.uid.clone());
+            bindings.insert("native_node_bound_generation", machine.runtime_generation);
+        }
+        if stopped && node.is_none() && never_scheduled_in_generation {
+            bindings.insert(
+                "native_stop_unscheduled_generation",
+                machine.runtime_generation,
+            );
         }
         if let Some(p) = pvc {
             bindings.insert("pvc_uid", p.uid.clone());
@@ -1270,7 +1595,7 @@ impl Manager {
                 if delete_snapshot.is_some() {
                     super::remote_machine_delete_recovery::api_pending(machine, error)
                 } else {
-                    api_error(error)
+                    pause_api_pending(machine, error)
                 }
             })?
         {
@@ -1304,9 +1629,11 @@ impl Manager {
                     .await?
                     .ok_or_else(unavailable)?;
                 let allocation=self.db.collection::<Document>(crate::models::remote_machine_outbox::COLLECTION_NAME)
-                    .count_documents(doc!{"operation_id":original_id,"machine_id":&current.node_id,"owner_id":&current.owner_id,"kind":"create_sandbox"}).await?;
-                if original.action != LifecycleAction::Create
-                    || original.machine_id.as_deref() != Some(current.node_id.as_str())
+                    .count_documents(doc!{"operation_id":original_id,"machine_id":&current.node_id,"owner_id":&current.owner_id,"kind":if original.action == LifecycleAction::Resume {"resume_sandbox"} else {"create_sandbox"}}).await?;
+                if !matches!(
+                    original.action,
+                    LifecycleAction::Create | LifecycleAction::Resume
+                ) || original.machine_id.as_deref() != Some(current.node_id.as_str())
                     || original.desired_runtime_generation != Some(current.runtime_generation)
                     || allocation != 1
                     || current.runtime_submission_started_at.is_none()
@@ -1429,7 +1756,7 @@ impl Manager {
                             if delete_snapshot.is_some() {
                                 super::remote_machine_delete_recovery::api_pending(&current, error)
                             } else {
-                                api_error(error)
+                                pause_api_pending(&current, error)
                             }
                         })?
                 } else {
@@ -1437,11 +1764,15 @@ impl Manager {
                         Ok(observation) => observation,
                         Err(error) => {
                             if let Some(refusal) = error.downcast_ref::<nyxid_machine_updater::sandbox::ProvisioningRefusal>()
-                                && let Some(operation) = operations::get_operation(&self.db, &current.owner_id, &operation_id).await?
                             {
-                                self.record_create_refusal(&current, &operation, *refusal).await?;
+                                if let Some((effect, dispatch)) = &running_dispatch {
+                                    operations::finish_refused_submission(&self.db, effect, dispatch, refusal.code()).await?;
+                                }
+                                if let Some(operation) = operations::get_operation(&self.db, &current.owner_id, &operation_id).await? {
+                                    self.record_create_refusal(&current, &operation, *refusal).await?;
+                                }
                             }
-                            return Err(api_error(error));
+                            return Err(pause_api_pending(&current, error));
                         }
                     }
                 };
@@ -1474,6 +1805,30 @@ impl Manager {
         Box::pin(self.observe_inner(machine))
     }
 
+    async fn finalize_pre_sandbox_pause(&self, machine: &ManagedMachine) -> AppResult<bool> {
+        if super::remote_machine_runtime::finalize_never_submitted(
+            &self.db,
+            self.billing.clone(),
+            machine,
+        )
+        .await?
+        {
+            return Ok(true);
+        }
+        super::remote_machine_runtime::finalize_pre_sandbox_refused(
+            &self.db,
+            self.billing.clone(),
+            machine,
+        )
+        .await
+        .map_err(|error| match &error {
+            AppError::Conflict(code) if code == "creation_result_unknown" => {
+                pause_pending("pause_creation_result_unknown")
+            }
+            _ => error,
+        })
+    }
+
     async fn observe_inner(&self, machine: &ManagedMachine) -> AppResult<()> {
         let current = lifecycle::get_machine(&self.db, &machine.owner_id, &machine.node_id)
             .await?
@@ -1483,6 +1838,10 @@ impl Manager {
                 && current.delete_recovery.is_some())
         {
             return super::remote_machine_delete_recovery::advance(self, &current).await;
+        }
+        if current.resource_state == ResourceState::Stopping && current.native_uncertainty.is_some()
+        {
+            return Err(pause_pending("pause_native_uncertainty"));
         }
         if super::remote_machine_runtime::finalize_never_submitted(
             &self.db,
@@ -1567,7 +1926,31 @@ impl Manager {
             .await?
             .ok_or_else(unavailable)?;
         if machine.native_uncertainty.is_some() {
-            return Err(unavailable());
+            return Err(if machine.resource_state == ResourceState::Stopping {
+                pause_pending("pause_native_uncertainty")
+            } else {
+                unavailable()
+            });
+        }
+        if machine.sandbox_uid.is_none()
+            && self
+                .api
+                .get(&machine.sandbox_namespace, &machine.sandbox_name)
+                .await
+                .map_err(|e| pause_api_pending(&machine, e))?
+                .is_none()
+        {
+            if machine.resource_state == ResourceState::Paused
+                && super::remote_machine_runtime::has_verified_zero_runtime_stop(&machine)
+            {
+                return Ok(());
+            }
+            if machine.resource_state == ResourceState::Stopping {
+                if self.finalize_pre_sandbox_pause(&machine).await? {
+                    return self.complete_if_final(&machine).await;
+                }
+                return Err(pause_pending("pause_creation_result_unknown"));
+            }
         }
         let observation = machine
             .native_observation
@@ -1592,7 +1975,15 @@ impl Manager {
                 .await?;
             }
             if !(machine.resource_state == ResourceState::Deleting && observation.stop_confirmed) {
-                return Err(error);
+                return Err(
+                    if machine.resource_state == ResourceState::Stopping
+                        && observation.stop_confirmed
+                    {
+                        pause_pending("pause_accounting_pending")
+                    } else {
+                        error
+                    },
+                );
             }
         }
         // Billing may change its state; use the latest lifecycle revision.
@@ -1604,6 +1995,22 @@ impl Manager {
             ResourceState::Stopping | ResourceState::Deleting
         ) {
             if !super::remote_machine_native::predecessor_stopped(&machine) {
+                if machine.resource_state == ResourceState::Stopping {
+                    let uid = machine
+                        .sandbox_uid
+                        .as_deref()
+                        .ok_or_else(|| pause_pending("pause_creation_result_unknown"))?;
+                    let pods = self
+                        .api
+                        .list_owned_resources(&machine.sandbox_namespace, "pods", uid)
+                        .await
+                        .map_err(|e| pause_api_pending(&machine, e))?;
+                    return Err(pause_pending(if pods.is_empty() {
+                        "pause_suspension_unconfirmed"
+                    } else {
+                        "pause_pod_still_present"
+                    }));
+                }
                 return Err(unavailable());
             }
             if machine.resource_state == ResourceState::Deleting {
@@ -1639,7 +2046,11 @@ impl Manager {
                 }
                 return Err(unavailable());
             }
-            super::remote_machine_native::finalize_stop(&self.db, &machine, None).await?;
+            super::remote_machine_native::finalize_stop(&self.db, &machine, None).await.map_err(|error| {
+                if matches!(&error,AppError::Conflict(code) if code=="runtime_accounting_finality_pending") {
+                    pause_pending("pause_accounting_pending")
+                } else {error}
+            })?;
         } else if matches!(
             machine.resource_state,
             ResourceState::Provisioning
@@ -1704,8 +2115,14 @@ impl Manager {
             doc! {"_id":operation,"action":"create","state":{"$in":["accepted","applying","reconciling"]}},
             doc! {"$set":{"state":"reconciling","error_code":code,"updated_at":bson::DateTime::now()}},
         ).await?;
+        let mut pause_filter = doc! {"_id":operation,"action":"pause","state":{"$in":["accepted","applying","reconciling"]},"terminal_at":bson::Bson::Null};
+        if matches!(code, "sandbox_effect_pending" | "runtime_evidence_pending") {
+            pause_filter.insert("error_code",doc! {"$in":[bson::Bson::Null,bson::Bson::from("sandbox_effect_pending"),bson::Bson::from("runtime_evidence_pending")]});
+        }
+        self.db.collection::<Document>(OPERATIONS).update_one(pause_filter,doc! {"$set":{"state":"reconciling","error_code":code,
+            "error_message":lifecycle::pause_guidance(code).unwrap_or("Awaiting verified stop evidence; work data remains retained"),"updated_at":bson::DateTime::now()}}).await?;
         self.db.collection::<Document>(OPERATIONS).update_one(
-            doc! {"_id":operation,"action":{"$nin":["delete","create"]},"state":{"$in":["accepted","applying","reconciling"]}}, doc! {
+            doc! {"_id":operation,"action":{"$nin":["delete","create","pause"]},"state":{"$in":["accepted","applying","reconciling"]}}, doc! {
             "$set":{"state":"reconciling","error_code":code,
                 "error_message":"Awaiting verified lifecycle responsibilities; work data remains retained",
                 "updated_at":bson::DateTime::now()},
