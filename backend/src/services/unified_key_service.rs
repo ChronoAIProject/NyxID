@@ -9334,7 +9334,7 @@ mod tests {
         .api_key
         .unwrap();
         assert_ne!(first.connection_id, copied.connection_id);
-        let resolved = user_credentials_service::resolve_connection_oauth_credentials(
+        let resolved = crate::services::user_credentials_service::resolve_connection_oauth_credentials(
             &db,
             &enc,
             copied.connection_id.as_deref().unwrap(),
