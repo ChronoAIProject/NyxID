@@ -1335,10 +1335,10 @@ pub async fn history(
     )
     .await?;
     let chats = super::nyxbot::chats::thread_details(&state, &user_id, &[&conversation]).await?;
-    let reply = conversation
-        .active_turn
-        .as_mut()
-        .and_then(|turn| turn.reply.take());
+    let reply = conversation.active_turn.as_ref().and_then(|turn| {
+        crate::services::assistant_stream_checkpoint::reply_for_snapshot(&conversation, turn)
+            .cloned()
+    });
     let mut conversation = ConversationResponse::from(conversation)
         .with_agent(agent_id.as_deref(), &agents)
         .with_chat(&chats);
@@ -1936,6 +1936,35 @@ pub async fn stop(
         target
     };
     let stopped = engine::request_stop_row_target(&state.db, &target).await?;
+    if crate::services::execution_permission_dispatch::proposals::retained_turn(&target) {
+        let Some(row) = stopped else {
+            return Ok(StatusCode::NO_CONTENT);
+        };
+        let turn = row
+            .active_turn
+            .as_ref()
+            .ok_or(AppError::AssistantTurnRequired)?;
+        // Settlement may already have admitted a successor. Cleanup remains
+        // scoped to this authenticated original turn in both update outcomes.
+        engine::force_stop(&state.db, &user_id, &id, &turn.turn_id).await?;
+        #[cfg(test)]
+        crate::services::execution_permission_dispatch::proposals::resume_boundary(
+            &state.db,
+            &row,
+            "before_retained_stop_cleanup",
+        )
+        .await;
+        crate::services::async_service_operation::cancel_turn(
+            &state.db,
+            &user_id,
+            &id,
+            &turn.turn_id,
+        )
+        .await?;
+        crate::services::machine_service::cancel_turn(&state, &user_id, &id, turn).await?;
+        survivor::cancel(&state, &row).await;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     if let Some(row) = stopped.as_ref().filter(|row| {
         row.active_turn
             .as_ref()
@@ -2352,6 +2381,19 @@ async fn proxy_raw(
     policy: Option<BillingRoutePolicy>,
     turn_usage: Option<&crate::models::usage_meter::TurnUsageIdentity>,
 ) -> AppResult<Response> {
+    #[cfg(test)]
+    if method == "GET"
+        && path == "v1/responses/lookup"
+        && let Ok(row) =
+            crate::services::assistant_nyxagent_runtime::LOOKUP_OWNER.try_with(Clone::clone)
+    {
+        crate::services::execution_permission_dispatch::proposals::resume_boundary(
+            &state.db,
+            &row,
+            "before_http_lookup_catalog",
+        )
+        .await;
+    }
     let service =
         assistant_service::resolve_admin_service_by_slug(&state.db, engine::SERVICE_SLUG).await?;
     if !engine::row_contract(Some(&service), None).valid() {
@@ -2884,6 +2926,7 @@ pub(crate) async fn start_turn_with_voice(
         policy,
         permit,
         Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,
@@ -2944,6 +2987,11 @@ pub(super) async fn restart_metadata(
         Vec::new()
     };
     engine::RestartMetadata { deployment, models }
+}
+
+#[cfg(test)]
+pub(crate) fn subscribe_events_for_test(receiver: broadcast::Receiver<Value>) -> Response {
+    subscribe_events(receiver)
 }
 
 fn subscribe_events(mut receiver: broadcast::Receiver<Value>) -> Response {

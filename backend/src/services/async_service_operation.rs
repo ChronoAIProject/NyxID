@@ -772,6 +772,15 @@ pub async fn enqueue(db: &Database, w: &AsyncServiceOperation) -> AppResult<bool
     }).await.map_err(transactions::map_transaction_error)
 }
 
+/// Retained Stop cannot select watches or queued events belonging to a successor.
+pub(crate) async fn cancel_turn(db: &Database, user: &str, id: &str, turn: &str) -> AppResult<()> {
+    db.collection::<bson::Document>(WATCHES).update_many(
+        doc!{"user_id":user,"conversation_id":id,"turn_id":turn,"state":{"$in":["submitting","waiting","ready","queued"]}},
+        doc!{"$unset":{"secret_context_versions.result_encrypted":""},"$set":{"state":"cancelling","result_encrypted":null,"lease_id":null,"lease_until":null,"poll_at":bson::DateTime::now()}}
+    ).await?;
+    Ok(())
+}
+
 pub async fn cancel(db: &Database, user: &str, id: &str) -> AppResult<()> {
     let mut session = db.client().start_session().await?;
     let db = db.clone();

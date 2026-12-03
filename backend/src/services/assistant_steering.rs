@@ -90,6 +90,61 @@ pub fn unavailable(row: &AssistantConversation, turn_id: &str) -> Option<&'stati
 
 /// Called before each request and immediately at response.created. The turn ID
 /// and Stop flag fence late stream frames and continuation gaps on all replicas.
+pub(crate) async fn set_running_response_owned(
+    db: &Database,
+    row: &AssistantConversation,
+    response: Option<&RunningResponse>,
+    window_key: Option<&str>,
+) -> AppResult<bool> {
+    if !super::execution_permission_dispatch::proposals::retained_turn(row) {
+        return set_running_response(db, row, response).await;
+    }
+    let context = (db, row, response, window_key);
+    super::transaction_service::run_db_only(db, &context, |session, (db, row, response, key)| {
+        Box::pin(async move {
+            super::assistant_turn_restart::fence_recovery_in_session(db, session, row, *key)
+                .await?;
+            let mut filter = super::assistant_nyxagent::WorkerFence::matching(
+                row,
+                doc! {"active_turn.stop_requested": false},
+            )?;
+            match key {
+                Some(key) => {
+                    filter.insert("active_turn.restart_admission.window.key", *key);
+                }
+                None => {
+                    filter.insert("active_turn.restart_admission.window", bson::Bson::Null);
+                }
+            }
+            if let Some(response) = response {
+                filter.insert("credential_api_key_id", &response.credential_api_key_id);
+                if key.is_some() {
+                    filter.insert(
+                        "active_turn.restart_admission.window.terminal",
+                        doc! {"$ne": true},
+                    );
+                }
+            }
+            let encoded = bson::to_bson(response).map_err(|_| AppError::AssistantTurnRequired)?;
+            let changed = db
+                .collection::<AssistantConversation>(CONVERSATIONS)
+                .update_one(
+                    filter,
+                    doc! {"$set": {"active_turn.running_response": encoded}},
+                )
+                .session(session)
+                .await?
+                .matched_count
+                == 1;
+            if !changed {
+                return Err(AppError::AssistantTurnRequired);
+            }
+            Ok(true)
+        })
+    })
+    .await
+}
+
 pub async fn set_running_response(
     db: &Database,
     row: &AssistantConversation,
