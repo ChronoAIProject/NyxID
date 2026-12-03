@@ -293,4 +293,3 @@ export async function fixture(page: Page, options: {
   });
   return { restoreCatalog: () => { catalogStatus = undefined; }, agentReads, previewRequests, socialRequests, writes, turns, launches, attachments: () => attachments, skillsets, switchAccount: () => { currentOwner = "e4f5a6b7-c8d9-4e0f-a1b2-c3d4e5f60718"; launched = undefined; skillsets.length = 0; }, restoreSession: () => { signedIn = true; } };
 }
-
