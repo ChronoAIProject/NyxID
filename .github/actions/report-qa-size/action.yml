@@ -46,7 +46,7 @@ runs:
     - name: Find previous QA size artifact
       id: previous
       continue-on-error: true
-      uses: actions/github-script@v8
+      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
       env:
         QA_RECORD_NAME: ${{ steps.directory.outputs.artifact-name }}
       with:
@@ -64,7 +64,7 @@ runs:
       id: restore
       continue-on-error: true
       if: steps.previous.outputs.artifact-id != ''
-      uses: actions/download-artifact@v8
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         artifact-ids: ${{ steps.previous.outputs.artifact-id }}
         run-id: ${{ steps.previous.outputs.run-id }}
@@ -95,7 +95,7 @@ runs:
     - name: Keep the delivery receipt and size history
       id: keep
       if: ${{ !cancelled() && steps.report.outcome == 'success' }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: ${{ steps.directory.outputs.artifact-name }}
         path: |
