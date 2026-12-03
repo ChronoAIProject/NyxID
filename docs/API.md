@@ -3640,6 +3640,9 @@ Create a new key from catalog or custom endpoint. Auto-provisions all 3 records 
 | `service_slug` | string | No       | Catalog service slug (e.g., `"llm-openai"`)        |
 | `credential`   | string | Yes      | API key or bearer token                            |
 | `label`        | string | No       | Human-readable label                               |
+| `oauth_client_id` | string | No | User-supplied OAuth app ID for a provider allowing user credentials; saved on this connection |
+| `oauth_client_secret` | string | Conditional | Required with a custom confidential app ID; omit or send empty for explicit public PKCE `none` providers |
+| `copy_oauth_client_from` | string | No | Copy the same owner's saved custom app from a connection; mutually exclusive with raw client fields. Public PKCE copies its ID without a secret. |
 | `endpoint_url` | string | No       | Custom endpoint URL (required for self-hosted services, optional override for catalog) |
 | `auth_method`  | string | No       | Auth method: `"bearer"`, `"header"`, `"query"`, `"basic"` (default from catalog or `"bearer"`) |
 | `auth_key_name`| string | No       | Auth header/param name (default from catalog or `"Authorization"`) |

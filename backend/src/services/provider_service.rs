@@ -7564,12 +7564,13 @@ pub async fn create_provider_with_revocation(
             .as_ref()
             .is_some_and(|oauth| oauth.client_secret.is_some()),
     )?;
-    if token_endpoint_auth_method == "none" && credential_mode != "admin" {
+    if token_endpoint_auth_method == "none" && !matches!(credential_mode, "admin" | "both") {
         return Err(AppError::ValidationError(
-            "Public OAuth clients require admin credential mode".into(),
+            "Public OAuth clients require admin or both credential mode".into(),
         ));
     }
     if token_endpoint_auth_method == "none"
+        && credential_mode == "admin"
         && !oauth_config
             .as_ref()
             .and_then(|oauth| oauth.client_id.as_ref())
@@ -7993,14 +7994,16 @@ pub async fn update_provider_if_unchanged(
         .unwrap_or(&existing.token_endpoint_auth_method);
     let effective_pkce = updates.supports_pkce.unwrap_or(existing.supports_pkce);
     if effective_auth_method == "none"
-        && updates
-            .credential_mode
-            .as_deref()
-            .unwrap_or(&existing.credential_mode)
-            != "admin"
+        && !matches!(
+            updates
+                .credential_mode
+                .as_deref()
+                .unwrap_or(&existing.credential_mode),
+            "admin" | "both"
+        )
     {
         return Err(AppError::ValidationError(
-            "Public OAuth clients require admin credential mode".into(),
+            "Public OAuth clients require admin or both credential mode".into(),
         ));
     }
     if effective_auth_method != existing.token_endpoint_auth_method
@@ -12837,7 +12840,6 @@ mod tests {
         for (mode, pkce, id, secret) in [
             ("admin", false, Some("public-id"), None),
             ("admin", true, Some("public-id"), Some("secret")),
-            ("both", true, Some("public-id"), None),
             ("user", true, Some("public-id"), None),
             ("admin", true, None, None),
         ] {
@@ -12846,6 +12848,16 @@ mod tests {
                 Err(AppError::ValidationError(_))
             ));
         }
+        let byo_only = create("both", true, None, None).await.unwrap();
+        assert!(
+            !crate::services::user_credentials_service::provider_has_admin_oauth_credentials(
+                &byo_only
+            )
+        );
+        db.collection::<ProviderConfig>(COLLECTION_NAME)
+            .delete_one(doc! {"_id": &byo_only.id})
+            .await
+            .unwrap();
         let public = create("admin", true, Some("public-id"), None)
             .await
             .unwrap();
@@ -12862,10 +12874,6 @@ mod tests {
                 ..Default::default()
             },
             super::ProviderUpdateInput {
-                credential_mode: Some("both".into()),
-                ..Default::default()
-            },
-            super::ProviderUpdateInput {
                 client_secret: Some("secret".into()),
                 ..Default::default()
             },
@@ -12879,6 +12887,23 @@ mod tests {
                 Err(AppError::ValidationError(_))
             ));
         }
+
+        let both = super::update_provider(
+            &db,
+            &enc,
+            &public.id,
+            super::ProviderUpdateInput {
+                credential_mode: Some("both".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(both.credential_mode, "both");
+        assert_eq!(both.client_id_encrypted, public.client_id_encrypted);
+        assert!(
+            crate::services::user_credentials_service::provider_has_admin_oauth_credentials(&both)
+        );
 
         // Catalog Managers cannot create a public client or edit even their own.
         let request = serde_json::from_value(serde_json::json!({

@@ -709,6 +709,11 @@ mod tests {
         provider.token_endpoint_auth_method = "none".into();
         provider.supports_pkce = true;
         assert!(super::provider_has_admin_oauth_credentials(&provider));
+        provider.credential_mode = "both".into();
+        assert!(super::provider_has_admin_oauth_credentials(&provider));
+        provider.credential_mode = "user".into();
+        assert!(!super::provider_has_admin_oauth_credentials(&provider));
+        provider.credential_mode = "both".into();
         provider.supports_pkce = false;
         assert!(!super::provider_has_admin_oauth_credentials(&provider));
         provider.supports_pkce = true;
