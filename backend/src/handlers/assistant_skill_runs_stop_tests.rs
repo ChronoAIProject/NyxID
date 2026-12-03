@@ -1713,7 +1713,8 @@ async fn retained_skill_stop_fences_settlement_and_preserves_successor_resources
         let old_job = job(&h, &original, &turn).await;
         let old_artifact = uuid::Uuid::new_v4().to_string();
         h.state.db.collection::<bson::Document>(ARTIFACTS).insert_one(doc! {
-            "_id": &old_artifact,"user_id":OWNER,"conversation_id":&row.id,"turn_id":&turn,"state":"pending"
+            "_id": &old_artifact,"user_id":OWNER,"conversation_id":&row.id,"turn_id":&turn,"state":"pending",
+            "watch_id":&old_watch,"source_result_identity":"a".repeat(64),"artifact_index":0_i64
         }).await.unwrap();
         drop_after(
             "skill_run_stop_committed",
@@ -1794,7 +1795,8 @@ async fn retained_skill_stop_fences_settlement_and_preserves_successor_resources
         let next_job = job(&h, &next, &next_turn).await;
         let next_artifact = uuid::Uuid::new_v4().to_string();
         h.state.db.collection::<bson::Document>(ARTIFACTS).insert_one(doc! {
-            "_id": &next_artifact,"user_id":OWNER,"conversation_id":&row.id,"turn_id":&next_turn,"state":"pending"
+            "_id": &next_artifact,"user_id":OWNER,"conversation_id":&row.id,"turn_id":&next_turn,"state":"pending",
+            "watch_id":&next_watch,"source_result_identity":"b".repeat(64),"artifact_index":0_i64
         }).await.unwrap();
         let events = vec![
             doc! {"id": &old_watch,"kind":crate::services::async_service_operation::EVENT_KIND,
