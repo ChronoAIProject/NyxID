@@ -56,17 +56,12 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 }
 
 #[tokio::test]
-async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_once() {
-    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 9);
-    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 10);
+async fn revisions_six_through_ten_completed_jobs_reconcile_combined_inventory_once() {
+    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 10);
+    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 11);
     let (db, first_owner) = tests::fixture().await;
-    let second_owner = uuid::Uuid::new_v4().to_string();
-    db.collection::<User>(USERS)
-        .insert_one(test_user(&second_owner, UserType::Person))
-        .await
-        .unwrap();
-    let mut owners = vec![first_owner, second_owner];
-    for _ in 0..2 {
+    let mut owners = vec![first_owner];
+    for _ in 0..4 {
         let owner = uuid::Uuid::new_v4().to_string();
         db.collection::<User>(USERS)
             .insert_one(test_user(&owner, UserType::Person))
@@ -76,7 +71,7 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
     }
     let state = test_app_state(db.clone());
     let mut job_ids = Vec::new();
-    for (owner, prior_revision) in owners.iter().zip([6_i32, 7_i32, 8_i32, 9_i32]) {
+    for (owner, prior_revision) in owners.iter().zip([6_i32, 7_i32, 8_i32, 9_i32, 10_i32]) {
         let accepted = accept(&db, owner, owner, None).await.unwrap();
         let mut domains = accepted.domains;
         for domain in &mut domains {
@@ -141,6 +136,15 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
     }
     let profile_bystander = doc! {"_id":uuid::Uuid::new_v4().to_string(),"owner_id":&other,"legal_name":"Preserve synthetic buyer"};
     profiles.insert_one(&profile_bystander).await.unwrap();
+    let setups = db.collection::<Document>(crate::models::billing_wallet_setup::COLLECTION_NAME);
+    for owner in &owners {
+        setups
+            .insert_one(doc! {"_id":uuid::Uuid::new_v4().to_string(),"owner_id":owner})
+            .await
+            .unwrap();
+    }
+    let setup_bystander = doc! {"_id":uuid::Uuid::new_v4().to_string(),"owner_id":&other};
+    setups.insert_one(&setup_bystander).await.unwrap();
 
     let mut country_bystanders = Vec::new();
     for collection in ["billing_country_tax_states", "billing_lago_customer_claims"] {
@@ -201,12 +205,25 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
         assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 1);
         assert_eq!(rows.find_one(doc! {}).await.unwrap(), Some(bystander));
     }
+    for owner in &owners {
+        assert_eq!(
+            setups
+                .count_documents(doc! {"owner_id":owner})
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    assert_eq!(
+        setups.find_one(doc! {}).await.unwrap(),
+        Some(setup_bystander.clone())
+    );
     let jobs = db.collection::<Document>(JOBS);
     let admission = db.collection::<Document>(super::super::erasure_admission::COLLECTION);
     let mut snapshots = Vec::new();
     for (job_id, owner) in job_ids.iter().zip(&owners) {
         let repaired = jobs.find_one(doc! {"_id": job_id}).await.unwrap().unwrap();
-        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(10));
+        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(11));
         assert_eq!(repaired.get_str("status"), Ok("complete"));
         let fence = admission
             .find_one(doc! {"_id": owner})
@@ -234,6 +251,11 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
             Some(fence)
         );
     }
+    assert_eq!(
+        setups.find_one(doc! {}).await.unwrap(),
+        Some(setup_bystander)
+    );
+    assert_eq!(setups.count_documents(doc! {}).await.unwrap(), 1);
     for (collection, bystander) in bystanders {
         let rows = db.collection::<Document>(collection);
         assert_eq!(rows.find_one(doc! {}).await.unwrap(), Some(bystander));

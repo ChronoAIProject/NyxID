@@ -429,11 +429,19 @@ const urlTransform: MarkdownProps["urlTransform"] = (url) =>
  * blocks into a fragment, so a split block's prefix and tail remain siblings
  * under one parent and the `first:mt-0` rhythm still resolves across the seam.
  */
+const NESTED_COMPONENTS: Components = {
+  ...COMPONENTS,
+  h2: ({ children }) => <h3 className={`${BLOCK} type-card-title text-foreground`}>{children}</h3>,
+  h3: ({ children }) => <h4 className={`${BLOCK} type-row-title text-foreground`}>{children}</h4>,
+};
+
 export const MarkdownContent = memo(function MarkdownContent({
-  text, mentions,
+  text, mentions, nestedHeadings = false,
 }: {
   readonly text: string;
   readonly mentions?: readonly InlineMention[];
+  /** Details embedded under a workflow heading use h3/h4 for author h2/h3. */
+  readonly nestedHeadings?: boolean;
 }) {
   const plugins = useMemo(() => mentions?.length ? [...REMARK_PLUGINS!, remarkMentionChips(mentions)] : REMARK_PLUGINS, [mentions]);
   return (
@@ -442,7 +450,7 @@ export const MarkdownContent = memo(function MarkdownContent({
       remarkPlugins={plugins}
       rehypePlugins={REHYPE_PLUGINS}
       urlTransform={urlTransform}
-      components={COMPONENTS}
+      components={nestedHeadings ? NESTED_COMPONENTS : COMPONENTS}
     >
       {text}
     </ReactMarkdown>

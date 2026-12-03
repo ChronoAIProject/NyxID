@@ -1299,6 +1299,7 @@ export function ChatMessageList({
   useEffect(() => () => stopGlideRef.current?.(), []);
   const previousConversationRef = useRef<string | undefined>(undefined);
   const previousUserMessageRef = useRef<string | undefined>(undefined);
+  const previousLastMessageRef = useRef<string | undefined>(undefined);
   const previousWindowedRef = useRef(false);
   const messages = useMemo(
     () => groupVoiceMessages(session?.messages ?? EMPTY_MESSAGES),
@@ -1369,7 +1370,10 @@ export function ChatMessageList({
         const gap = Number.parseFloat(getComputedStyle(content).rowGap);
         if (Number.isFinite(gap)) setRowGap((current) => (current === gap ? current : gap));
       }
+      // An expanded introduction moves the windowed rows without resizing them.
+      if (windowedRef.current) setScrollMargin(listRef.current?.offsetTop ?? 0);
       if (followingRef.current) pinRef.current(false);
+      else setAwayFromLatest(element.scrollHeight - element.clientHeight - element.scrollTop > JUMP_TO_LATEST_DISTANCE);
     });
     observer.observe(element);
     if (content) observer.observe(content);
@@ -1413,16 +1417,19 @@ export function ChatMessageList({
   useLayoutEffect(() => {
     const conversationChanged =
       previousConversationRef.current !== session?.conversationId;
+    const previousTail = messages.findIndex((message) => message.id === previousLastMessageRef.current);
+    const latestUser = messages.findIndex((message) => message.id === latestUserMessageId);
     const newUserMessage = Boolean(
       latestUserMessageId &&
-      previousUserMessageRef.current &&
-      previousUserMessageRef.current !== latestUserMessageId,
+      previousUserMessageRef.current !== latestUserMessageId &&
+      (!previousLastMessageRef.current || (previousTail >= 0 && latestUser > previousTail)),
     );
     const windowedChanged = previousWindowedRef.current !== windowed;
     const jump = conversationChanged || newUserMessage || windowedChanged;
     if (conversationChanged || newUserMessage) followingRef.current = true;
     previousConversationRef.current = session?.conversationId;
     previousUserMessageRef.current = latestUserMessageId;
+    previousLastMessageRef.current = messages.at(-1)?.id;
     previousWindowedRef.current = windowed;
     if (followingRef.current) pinRef.current(jump);
   }, [
@@ -1538,7 +1545,11 @@ export function ChatMessageList({
           className="mx-auto flex min-h-full w-full max-w-[var(--chat-content-width,758px)] flex-col gap-4 pt-6"
           style={{ paddingBottom: Math.max(bottomInset + 24, 96) }}
         >
-          {introduction}
+          {introduction ? <div className="shrink-0" onClickCapture={(event) => {
+            const summary = event.target instanceof Element ? event.target.closest("summary") : null;
+            // Pause before a native summary toggle and its async content resize.
+            if (summary?.parentElement instanceof HTMLDetailsElement && event.currentTarget.contains(summary)) followingRef.current = false;
+          }}>{introduction}</div> : null}
           {notice ? (
             <div
               role="status"

@@ -8,6 +8,7 @@ mod stripe_purchases;
 mod taxes;
 mod usage;
 pub(crate) mod usage_checkpoints;
+mod wallet_setup;
 mod wallet_snapshot;
 mod wallet_view;
 

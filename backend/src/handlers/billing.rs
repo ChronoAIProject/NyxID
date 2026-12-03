@@ -214,6 +214,15 @@ pub struct WalletViewResponse {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct WalletReadinessResponse {
+    pub status: &'static str,
+    pub reason: Option<&'static str>,
+    pub retryable: bool,
+    pub retry_after_seconds: Option<i64>,
+    pub wallet: Option<BillingWalletResponse>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct TopUpResponse {
     pub owner_id: String,
     pub amount_credits: i64,
@@ -1100,6 +1109,57 @@ pub async fn get_wallet(
         provisioned.created,
         &state.billing,
     )?)))
+}
+
+/// Native billing views must not provision a wallet as a read side effect.
+#[utoipa::path(
+    get,
+    path = "/api/v1/billing/wallet/readiness",
+    tag = "Billing",
+    responses(
+        (status = 200, description = "Read-only personal wallet readiness; private, no-store", body = WalletReadinessResponse),
+        (status = 400, description = "owner_id is unsupported"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "First-party person required")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn wallet_readiness(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Query(query): Query<ProvisionWalletRequest>,
+) -> AppResult<impl axum::response::IntoResponse> {
+    super::login_client_context::require_first_party_human(&auth_user)?;
+    if auth_user.mfa_enabled.is_none() {
+        return Err(AppError::Forbidden(
+            "A first-party person account is required".into(),
+        ));
+    }
+    if query.owner_id.is_some() {
+        return Err(AppError::ValidationError(
+            "owner_id is unsupported for personal readiness".into(),
+        ));
+    }
+    let observation = crate::services::billing::wallet_setup::readiness(
+        &state.db,
+        &state.billing,
+        &auth_user.user_id.to_string(),
+    )
+    .await?;
+    let wallet = observation
+        .wallet
+        .map(|wallet| BillingWalletResponse::from_wallet(wallet, false, &state.billing))
+        .transpose()?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(WalletReadinessResponse {
+            status: observation.status,
+            reason: observation.reason,
+            retryable: observation.retry_after_seconds.is_some(),
+            retry_after_seconds: observation.retry_after_seconds,
+            wallet,
+        }),
+    ))
 }
 
 /// Native billing views must not provision a wallet as a read side effect.

@@ -15,6 +15,13 @@ and benefit-read access, without wallet-management access.
 
 ## Deployment order
 
+Deploy the compatible personal-wallet lifecycle/readiness backend before web or
+native clients consume `/billing/wallet/readiness`. The
+[personal readiness contract](BILLING_UI_GLOSSARY.md#3-wallet-card) defines bounded
+read-only refresh and unsupported-server behavior; there is no mutating fallback.
+Eligible personal accounts recover through backend lifecycle work without a
+billing-page visit. Organization setup remains an explicit administrator action.
+
 1. Deploy this release to **all** API replicas and workers before assigning any
    Lago taxes. There are no taxed customers before this rollout. Zero-tax
    profiles reproduce the previous accounting behavior.
@@ -171,9 +178,11 @@ profile gate before it can create a payment URL, preserving its stored provider
 body and key. An amount mismatch returns ordinary conflict first; expired or
 async-failed Stripe stubs retain their ordinary no-longer-open conflict. Fresh
 orders validate amount and any known enrolled Stripe offer ceiling before
-provisioning or profile sync; invalid amounts reserve no key. First-time clients
-provision the wallet, refetch or retry the
-profile sync, and then submit the top-up; GET never initiates sync.
+provisioning or profile sync; invalid amounts reserve no key. Personal clients
+wait for backend-owned wallet readiness, then refetch or explicitly retry profile
+sync before an explicitly requested top-up. Organization administrators retain
+explicit wallet/subscription setup before checkout profile sync. GET never
+provisions or initiates profile sync.
 
 The one-way sync sends Lago customer type, legal name, legal number, tax
 identification number and full address. Lago `name` is legal name, otherwise the
@@ -972,6 +981,15 @@ readiness runs after terminal capture, explicit profile sync, cold provisioning,
 and the bounded reconciliation sweep. Warm wallet lookup and charged admission
 do not synchronize profiles or assign provider taxes. Invoice Details remains
 editable during every country hold.
+
+Personal wallet lifecycle readiness and country-tax readiness are independent.
+The backend lifecycle worker uses the same cold `ensure_wallet` protocol and
+attempts country evaluation after a durable wallet exists. Wallet-readiness
+`ready` means that the wallet exists; it never certifies tax policy. Its GET
+stays read-only and creates no country obligation or provider write. Existing
+wallets continue through explicit profile sync or the country reconciliation
+sweep. Organization setup remains explicit. Clients observe the separate
+country-tax DTO before treating quotes or wallet-funded work as available.
 
 Full nonempty plan tax or tax on every charge takes precedence. A partial set of
 charge taxes leaves uncovered metrics eligible for customer tax. Existing

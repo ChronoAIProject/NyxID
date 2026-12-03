@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
 import type { UseFormReturn } from "react-hook-form";
 import { useAppForm } from "@/components/ui/form";
@@ -170,14 +171,17 @@ export function useBillingProfileEditor(ownerId?: string) {
     if (query.isError && !form.formState.isDirty && !submittedDetails.current) return true;
     const ready = await run(async () => {
       const actor = useAuthStore.getState().user?.id;
+      const revision = getAssistantIdentityRevision();
       const current = () =>
-        alive.current && useAuthStore.getState().user?.id === actor;
+        alive.current && useAuthStore.getState().user?.id === actor && getAssistantIdentityRevision() === revision;
       let profile = await save();
       const submittedVersion = profile.version;
       if (!current()) return false;
       if (profile.version === 0) return true;
       if (profile.lago_sync_status === "not_provisioned") {
-        await provision.mutateAsync(ownerId ? { owner_id: ownerId } : {});
+        // Personal setup belongs to the backend lifecycle. Checkout can only
+        // observe its profile sync; organization setup remains explicit.
+        if (ownerId) await provision.mutateAsync({ owner_id: ownerId });
         if (!current()) return false;
         // Provisioning performs the sync; GET only observes it. Stop after five reads.
         const deadline = Date.now() + 10_000;

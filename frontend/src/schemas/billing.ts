@@ -247,6 +247,31 @@ export const provisionBillingWalletRequestSchema = z.object({
   owner_id: z.string().min(1).optional(),
 });
 
+/** Personal display only: observing setup never creates a wallet. */
+export const billingWalletReadinessSchema = z.object({
+  status: z.enum(["ready", "provisioning", "failed", "disabled", "not_eligible"]),
+  reason: z.enum([
+    "setup_pending", "accounting_not_ready", "provider_unavailable", "setup_failed",
+    "billing_disabled", "provider_not_configured", "rollout_disabled", "account_ineligible",
+  ]).nullable(),
+  retryable: z.boolean(),
+  retry_after_seconds: z.number().int().nonnegative().safe().nullable(),
+  wallet: billingWalletResponseSchema.nullable(),
+}).refine(value => {
+  if (value.status === "ready")
+    return value.reason === null && !value.retryable && value.retry_after_seconds === null && value.wallet !== null && !value.wallet.created;
+  if (value.wallet !== null) return false;
+  const retry = value.retryable ? value.retry_after_seconds !== null : value.retry_after_seconds === null;
+  if (!retry) return false;
+  if (value.status === "provisioning") return value.retryable && ["setup_pending", "accounting_not_ready"].includes(value.reason ?? "");
+  if (value.status === "failed") return ["provider_unavailable", "setup_failed"].includes(value.reason ?? "");
+  if (value.retryable) return false;
+  return value.status === "disabled"
+    ? ["billing_disabled", "provider_not_configured", "rollout_disabled"].includes(value.reason ?? "")
+    : value.reason === "account_ineligible";
+}, "Invalid wallet readiness observation");
+export type BillingWalletReadiness = z.infer<typeof billingWalletReadinessSchema>;
+
 export const MIN_TOP_UP_CREDITS = 10;
 export const MAX_TOP_UP_CREDITS = 10_000_000;
 export const TOP_UP_PRESETS_USD = [20, 50, 100, 500] as const;

@@ -36,6 +36,24 @@ export const walletSchema = z.object({
   unit: row.unit,
 }));
 
+// Native retains only setup metadata. The rich web wallet (including provider
+// and purchase fields) never enters the native query cache or presentation.
+const retrySeconds = z.number().int().safe().transform((seconds) => Math.max(5, Math.min(60, seconds)));
+export const walletReadinessSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("ready"), reason: z.null(), retryable: z.literal(false),
+    retry_after_seconds: z.null(), wallet: z.record(z.string(), z.unknown()) }),
+  z.object({ status: z.literal("provisioning"), reason: z.enum(["setup_pending", "accounting_not_ready"]),
+    retryable: z.literal(true), retry_after_seconds: retrySeconds, wallet: z.null() }),
+  z.object({ status: z.literal("failed"), reason: z.enum(["provider_unavailable", "setup_failed"]),
+    retryable: z.boolean(), retry_after_seconds: retrySeconds.nullable(), wallet: z.null() }),
+  z.object({ status: z.literal("disabled"), reason: z.enum(["billing_disabled", "provider_not_configured", "rollout_disabled"]),
+    retryable: z.literal(false), retry_after_seconds: z.null(), wallet: z.null() }),
+  z.object({ status: z.literal("not_eligible"), reason: z.literal("account_ineligible"),
+    retryable: z.literal(false), retry_after_seconds: z.null(), wallet: z.null() }),
+]).refine((row) => row.status !== "failed" || row.retryable === (row.retry_after_seconds !== null))
+  .transform(({ status, reason, retryable, retry_after_seconds }) => ({ status, reason, retryable, retryAfterSeconds: retry_after_seconds }));
+export type WalletReadiness = z.infer<typeof walletReadinessSchema>;
+
 const fundingFields = {
   estimated_credits: money, wallet_credits: money, grant_credits: money, allowance_credits: money,
   estimated_credits_micros: legacy, wallet_credits_micros: legacy,

@@ -697,3 +697,48 @@ async fn country_admin_reverify_requires_human_admin_audits_policy_and_honors_er
     assert_eq!(f.remote.lock().unwrap().posts.len(), posts);
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn personal_wallet_lifecycle_ready_is_independent_of_country_readiness() {
+    let f = Fixture::new().await;
+    f.save(None).await;
+    f.run().await;
+    let before = f.state().await;
+    assert_eq!(before.status, Status::MissingBillingCountry);
+    crate::services::feature_flag_service::set_platform_override(
+        &f.db,
+        crate::services::feature_flag_service::BILLING_FLAG_KEY,
+        &crate::services::feature_flag_service::FlagTarget::Global,
+        true,
+        "country-lifecycle-test",
+    )
+    .await
+    .unwrap();
+    let fake = Arc::new(FakeLago::default());
+    let mut config = test_app_config();
+    config.billing_enabled = true;
+    config.billing_country_tax = f.policy.clone();
+    let billing = BillingService::new_with_lago(f.db.clone(), Arc::new(config), fake.clone());
+    let requests = f.provider.received_requests().await.unwrap().len();
+    let observed = crate::services::billing::wallet_setup::readiness(&f.db, &billing, &f.owner)
+        .await
+        .unwrap();
+    assert_eq!(observed.status, "ready");
+    assert!(observed.wallet.is_some());
+    assert!(matches!(
+        country_tax::require_ready(&f.db, &f.wallet).await,
+        Err(AppError::BillingProviderUnavailable(_))
+    ));
+    assert!(
+        !billing.ensure_wallet(&f.owner).await.unwrap().created,
+        "warm wallet lookup retains existing lifecycle identity"
+    );
+    assert_eq!(f.state().await.revision, before.revision);
+    assert_eq!(
+        f.provider.received_requests().await.unwrap().len(),
+        requests
+    );
+    assert_eq!(fake.wallet_creates.load(Ordering::SeqCst), 0);
+    assert!(fake.profile_names.lock().unwrap().is_empty());
+    f.db.drop().await.unwrap();
+}

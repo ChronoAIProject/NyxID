@@ -31,6 +31,11 @@ claim tokens and deadlines. Personal erasure and organization deletion remove
 both collections. Account export includes the readiness allowlist and excludes
 internal claims, provider-operation payloads and coordination fields.
 
+`billing_wallet_setups` contains only recoverable personal setup coordination,
+uses the owner erasure admission fence and local inventory cleanup, and is excluded
+from account exports as transient coordination. Its provider dispatch receipts
+remain in the existing provisioner; financial evidence keeps its retention policy.
+
 `billing_profiles` holds canonical editable buyer legal name, company registration,
 tax ID and billing address. Local personal erasure deletes the owner-keyed row;
 organization deletion removes the organization's row. Its unique `owner_id`
@@ -277,10 +282,10 @@ effective current revision, before continuing to source cleanup. This binary
 stamps the effective revision when its local-inventory checkpoint completes;
 its newly completed jobs need no repair scan.
 
-The base local inventory revision is 7 and includes personal group tasks and
-Browser SSO stores. The effective revision is 8. It adds one to the base
-revision for personal `zoho_lark_transfers` receipts. Completed jobs below
-revision 8, including jobs completed at revisions 6 and 7, receive combined
+The base local inventory revision is 9 and includes personal group tasks,
+Browser SSO stores, crash reports and `billing_wallet_setups`. The effective
+revision is 10. It adds one to the base revision for personal
+`zoho_lark_transfers` receipts. Completed jobs below revision 10 receive combined
 local inventory repair under their surviving admission barrier; removal of a
 receipt leaves the external Drive file with its owner.
 
@@ -517,6 +522,7 @@ backend/src/models/assistant_invocation.rs: COLLECTION_NAME=assistant_invocation
 backend/src/models/assistant_message.rs: COLLECTION_NAME=assistant_messages | user_id
 backend/src/models/assistant_message_feedback.rs: COLLECTION_NAME=assistant_message_feedback | user_id
 backend/src/models/assistant_settings.rs: COLLECTION_NAME=assistant_settings | user_id
+backend/src/models/skill_template_catalog.rs: COLLECTION_NAME=assistant_skill_template_catalog | created_by, reviewed_by, updated_by (retained shared platform curator attribution; person publisher identity/name excluded)
 backend/src/models/assistant_system_skills.rs: COLLECTION_NAME=assistant_system_skills | updated_by (retained platform administrator attribution)
 backend/src/models/assistant_skill_draft_attempt.rs: COLLECTION_NAME=assistant_skill_draft_attempts | user_id
 backend/src/models/assistant_voice.rs: REQUESTS=assistant_voice_requests | user_id
@@ -536,6 +542,7 @@ backend/src/models/billing_country_tax_state.rs: COLLECTION_NAME=billing_country
 backend/src/models/billing_lago_customer_claim.rs: COLLECTION_NAME=billing_lago_customer_claims | owner_id
 backend/src/models/billing_profile.rs: COLLECTION_NAME=billing_profiles | owner_id
 backend/src/models/billing_wallet.rs: COLLECTION_NAME=billing_wallet | owner_id
+backend/src/models/billing_wallet_setup.rs: COLLECTION_NAME=billing_wallet_setups | owner_id
 backend/src/models/catalog_delegation_grant.rs: COLLECTION_NAME=catalog_delegation_grants | user_id
 backend/src/models/channel_adapter.rs: BINDINGS=channel_adapter_bindings, SESSIONS=channel_adapter_sessions, EVENTS=channel_adapter_events, CLAIMS=channel_adapter_resource_claims | user_id
 backend/src/models/channel_bot.rs: COLLECTION_NAME=channel_bots | user_id

@@ -876,6 +876,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "assistant_skill_draft_attempts stores the person-owned assistant skill draft attempts record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
+        collection: "assistant_skill_template_catalog",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::Retained(RetainedCategory::SharedAttribution),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "assistant_skill_template_catalog is shared platform configuration for verified public Ornn projections. created_by, updated_by and nested reviewed_by retain opaque administrator UUIDs as shared attribution; person publisher identity and names are not stored.",
+    },
+    Entry {
         collection: "assistant_system_skills",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::Retained(RetainedCategory::SharedAttribution),
@@ -1253,6 +1261,14 @@ pub static ENTRIES: &[Entry] = &[
         export: Export::Section("billing"),
         export_selector: ExportSelector::Person("owner_id"),
         why: "billing_wallet is retained as FinancialBilling evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
+    },
+    Entry {
+        collection: "billing_wallet_setups",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "billing_wallet_setups is recoverable personal setup coordination, contains no financial movements, and is deleted with its owner.",
     },
     Entry {
         collection: "billing_wallet_refresh_requests",
