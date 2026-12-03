@@ -10,6 +10,7 @@ import {
   attachedSkillPreviewSchema,
   agentSkillHistorySchema,
   skillImproveSchema,
+  skillInstructionsSchema,
 } from "@/schemas/agent-skills";
 const base = "/assistant/nyxagent";
 
@@ -195,6 +196,26 @@ export function useAttachedSkillPreview(agentId: string, skillId: string) {
         ),
       ),
     enabled: Boolean(owner && agentId && skillId),
+    retry: false,
+  });
+}
+
+/** Fetch instructions only while the exact pin's read-only viewer is open. */
+export function useSkillInstructions(agentId: string, pin: AgentSkill, enabled: boolean) {
+  const owner = useAuthStore((s) => s.user?.id);
+  return useQuery({
+    queryKey: ["skill-instructions", owner, agentId, pin],
+    queryFn: async () => {
+      const data = skillInstructionsSchema.parse(await assistantJson(
+        `${agentSkillsPath(agentId)}/${encodeURIComponent(pin.skill_id)}/files`,
+      ));
+      if (data.reference.skill_id !== pin.skill_id || data.reference.version !== pin.version || data.reference.sha256 !== pin.sha256) {
+        throw new Error("The attached skill changed. Close this view and reload the skills.");
+      }
+      return data;
+    },
+    enabled: Boolean(owner && agentId && enabled),
+    gcTime: 0,
     retry: false,
   });
 }

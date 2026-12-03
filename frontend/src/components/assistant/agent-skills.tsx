@@ -44,6 +44,7 @@ import { useAuthStore } from "@/stores/auth-store";
 import { useAccountPanel } from "@/hooks/use-account-panel";
 import { SkillPreloadSettings } from "./skill-preload-settings";
 import { SkillTemplateCard } from "./skill-template-card";
+import { SkillInstructions } from "./skill-instructions";
 
 const HISTORY_LABELS: Record<string, string> = {
   get assistant_system_skill_toggled() { return translateUi("Built-in skill changed"); },
@@ -276,10 +277,10 @@ function AttachedSkill({
             <GroupedRow asChild interactive>
               <button
                 type="button"
-                aria-label={translateUi("Edit {{value1}}", { value1: skill.name })}
+                aria-label={translateUi("Create improvement draft for {{name}}", { name: skill.name })}
                 disabled={disabled}
                 onClick={edit}
-              >{translateUi("Edit skill")}</button>
+              >{translateUi("Create improvement draft")}</button>
             </GroupedRow>
           ) : null}
           {canDisable ? (
@@ -579,6 +580,11 @@ export function AgentSkills({
               )
             }
           >
+            <SkillInstructions
+              key={`${skill.skill_id}:${skill.version}:${skill.sha256}`}
+              agentId={agentId}
+              pin={skill}
+            />
             <SkillPreloadSettings
               agentId={agentId}
               skillId={skill.skill_id}

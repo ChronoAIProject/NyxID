@@ -73,9 +73,9 @@ afterEach(() => {
   useAuthStore.setState({ user: null });
 });
 
-async function show() {
+async function show(readOnly = false) {
   render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } } })}>
-    <AgentSkills agentId="agent" />
+    <AgentSkills agentId="agent" readOnly={readOnly} />
   </QueryClientProvider>);
   const name = await screen.findByText("research");
   await userEvent.setup().click(name.closest("button")!);
@@ -84,6 +84,83 @@ async function show() {
 function calls(method: string, url: string) {
   return fetchMock.mock.calls.filter(([u, init]) => u === url && ((init as RequestInit | undefined)?.method ?? "GET") === method);
 }
+
+it("reads every pinned instruction file without creating a draft or changing the pin", async () => {
+  const user = userEvent.setup();
+  replies[`GET ${api}/skills/skill-id/files`] = [{ status: 200, body: {
+    reference: pin,
+    author: { id: "publisher", name: "Research publisher" },
+    files: [
+      { path: "SKILL.md", size_bytes: 21, content: "# Pinned instructions" },
+      { path: "references/rules.md", size_bytes: 14, content: "<script>unsafe</script>" },
+      { path: "assets/data.bin", size_bytes: 2, content: null },
+    ],
+  } }];
+  await show();
+  expect(calls("GET", `${api}/skills/skill-id/files`)).toHaveLength(0);
+  await user.click(screen.getByRole("button", { name: "View instructions" }));
+  const viewer = await screen.findByRole("region", { name: "Skill instructions" });
+  expect(within(viewer).getByText("# Pinned instructions")).toBeVisible();
+  expect(within(viewer).getByText("Research publisher · publisher")).toBeVisible();
+  await user.selectOptions(within(viewer).getByRole("combobox", { name: "Skill file" }), "references/rules.md");
+  expect(within(viewer).getByText("<script>unsafe</script>")).toBeVisible();
+  expect(viewer.querySelector("script")).toBeNull();
+  await user.selectOptions(within(viewer).getByRole("combobox", { name: "Skill file" }), "assets/data.bin");
+  expect(within(viewer).getByText("Binary file; text preview is unavailable.")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Hide instructions" }));
+  expect(screen.queryByRole("region", { name: "Skill instructions" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Back to Skills" }));
+  expect(proposals).toEqual([]);
+  expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+});
+
+it("shows a read refusal without displaying previous content or creating a draft", async () => {
+  replies[`GET ${api}/skills/skill-id/files`] = [
+    { status: 200, body: { reference: pin, author: null, files: [{ path: "SKILL.md", size_bytes: 6, content: "Private instructions" }] } },
+    failure(403, "forbidden", "Skill is not visible"),
+  ];
+  await show();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "View instructions" }));
+  expect(await screen.findByText("Private instructions")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Hide instructions" }));
+  await user.click(screen.getByRole("button", { name: "View instructions" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Skill is not visible");
+  expect(screen.queryByText("Private instructions")).not.toBeInTheDocument();
+  expect(calls("POST", `${api}/skills/skill-id/improve`)).toHaveLength(0);
+});
+
+it("allows read-only inspection while learning is off and rejects a changed pin", async () => {
+  signIn([]);
+  replies[`GET ${api}/skills/skill-id/files`] = [{ status: 200, body: {
+    reference: { ...pin, version: "2.0.0" }, author: null,
+    files: [{ path: "SKILL.md", size_bytes: 6, content: "Different pin" }],
+  } }];
+  await show(true);
+  await userEvent.setup().click(screen.getByRole("button", { name: "View instructions" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("The attached skill changed.");
+  expect(screen.queryByText("Different pin")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Create improvement draft for research" })).not.toBeInTheDocument();
+  expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+});
+
+it("rechecks permission after Back before displaying a retained instruction viewer", async () => {
+  replies[`GET ${api}/skills/skill-id/files`] = [
+    { status: 200, body: { reference: pin, author: null, files: [{ path: "SKILL.md", size_bytes: 6, content: "Private instructions" }] } },
+    failure(403, "forbidden", "Access was revoked"),
+  ];
+  const user = userEvent.setup();
+  await show();
+  await user.click(screen.getByRole("button", { name: "View instructions" }));
+  expect(await screen.findByText("Private instructions")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Back to Skills" }));
+  expect(screen.queryByText("Private instructions")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: /^research/ }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Access was revoked");
+  expect(screen.queryByText("Private instructions")).not.toBeInTheDocument();
+  expect(calls("GET", `${api}/skills/skill-id/files`)).toHaveLength(2);
+  expect(proposals).toEqual([]);
+});
 
 it("saves preload files with the observed revision and displays the persisted size", async () => {
   const user = userEvent.setup();
@@ -268,7 +345,7 @@ it("labels each history event and shows per-pin disabled state", async () => {
 it("edits an attached skill through an authored improve draft", async () => {
   const user = userEvent.setup();
   await show();
-  await user.click(await screen.findByRole("button", { name: "Edit research" }));
+  await user.click(await screen.findByRole("button", { name: "Create improvement draft for research" }));
   await waitFor(() => expect(calls("POST", `${api}/skills/skill-id/improve`)).toHaveLength(1));
   expect(calls("POST", `${api}/skills/skill-id/improve`)[0]![1]).toMatchObject({ body: "{}" });
   const form = await screen.findByRole("form", { name: "Edit skill draft" });
@@ -288,7 +365,7 @@ it("shows why an attached skill cannot be edited", async () => {
   const user = userEvent.setup();
   replies[`POST ${api}/skills/skill-id/improve`] = [failure(409, "conflict", "skill_files_unsupported: this skill has files that cannot be edited here")];
   await show();
-  await user.click(await screen.findByRole("button", { name: "Edit research" }));
+  await user.click(await screen.findByRole("button", { name: "Create improvement draft for research" }));
   expect(await screen.findByText("skill_files_unsupported: this skill has files that cannot be edited here")).toBeVisible();
   expect(screen.queryByRole("form", { name: "Edit skill draft" })).not.toBeInTheDocument();
 });
@@ -297,7 +374,7 @@ it("hides Edit while agent learning is off", async () => {
   signIn([]);
   await show();
   await screen.findByText("Research guide", { selector: "[data-grouped-footer] > p" });
-  expect(screen.queryByRole("button", { name: "Edit research" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Create improvement draft for research" })).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Check access to research" })).toBeVisible();
 });
 

@@ -238,6 +238,12 @@ export const attachedSkillPreviewSchema = z.object({
 });
 export type AttachedSkillPreview = z.infer<typeof attachedSkillPreviewSchema>;
 
+export const skillInstructionsSchema = z.object({
+  reference: agentSkillSchema,
+  author: z.object({ id: z.string().nullable(), name: z.string() }).nullable(),
+  files: z.array(z.object({ path: z.string(), size_bytes: z.number(), content: z.string().nullable() })),
+});
+
 export const agentSkillHistoryItemSchema = z.object({
   id: z.string(),
   event_type: z.string(),
