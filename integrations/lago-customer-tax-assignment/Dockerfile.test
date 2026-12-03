@@ -5,3 +5,4 @@ COPY config/ /app/config/
 COPY install.rb /tmp/install-nyxid-customer-tax.rb
 RUN ruby /tmp/install-nyxid-customer-tax.rb /app
 COPY contract_test.rb /app/nyxid_customer_tax_contract_test.rb
+COPY bridge_fixture.rb /app/nyxid_customer_tax_bridge_fixture.rb

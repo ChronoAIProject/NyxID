@@ -232,6 +232,8 @@ pub(crate) struct FakeLago {
     topup_wallets: std::sync::Mutex<Vec<String>>,
     wallet_balance: Option<crate::models::credits::Credits>,
     external_purchases: Option<stripe_purchases::LagoPurchaseFixture>,
+    external_purchase_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    external_purchase_gate_used: std::sync::atomic::AtomicBool,
     balance_read_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     wallet_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
@@ -312,10 +314,22 @@ impl LagoApi for FakeLago {
         _: &str,
     ) -> AppResult<crate::services::billing::lago_client::external_purchases::ExternalPurchaseReceipt>
     {
-        self.external_purchases
+        let receipt = self
+            .external_purchases
             .as_ref()
             .ok_or_else(|| AppError::BillingProviderUnavailable("fixture unavailable".into()))?
-            .apply(wallet, payment)
+            .apply(wallet, payment)?;
+        // Provider credits already exist: a wallet.updated may publish them
+        // before the external purchase response returns to the payer process.
+        if let Some((entered, resume)) = &self.external_purchase_gate
+            && !self
+                .external_purchase_gate_used
+                .swap(true, Ordering::SeqCst)
+        {
+            entered.notify_one();
+            resume.notified().await;
+        }
+        Ok(receipt)
     }
 
     async fn wallet_transactions(
@@ -3652,3 +3666,5 @@ fn webhook_request(body: &[u8], signature: &str) -> Request<Body> {
 
 mod neon_profile_checkout_tests;
 mod stripe_checkout_profile_tests;
+
+mod country_tax_tests;

@@ -1963,6 +1963,7 @@ mod tests {
         )
         .with_platform_metering(true);
         let layer = LayerReservation {
+            country_tax_required: false,
             layer: BillingLayer::Platform,
             metric,
             lago_metric_code: ctx.platform_lago_metric_code.clone(),

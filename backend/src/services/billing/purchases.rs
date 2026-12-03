@@ -1012,6 +1012,12 @@ async fn reconcile_order(
         subtotal_minor: purchase.subtotal_minor,
         total_minor: checkout.amount_total,
     };
+    super::country_tax::before_credit(db, order, stripe.country_tax.enabled, audit_key).await?;
+    // Invalidation is durable before the external credit commit: Lago can emit
+    // wallet.updated before our local balance refresh or metadata capture.
+    if stripe.country_tax.enabled {
+        super::taxes::invalidate_owner(db, &order.owner_id).await?;
+    }
     let receipt = lago
         .record_external_credit_purchase(&wallet, &provider_payment, stripe.lago_secret.as_str())
         .await?;

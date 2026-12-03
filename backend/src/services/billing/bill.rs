@@ -165,7 +165,19 @@ pub async fn current(
     wallet: &BillingWallet,
     ttl: u64,
 ) -> AppResult<CurrentBill> {
+    current_with_country(db, lago, wallet, ttl, false).await
+}
+pub async fn current_with_country(
+    db: &mongodb::Database,
+    lago: &dyn LagoApi,
+    wallet: &BillingWallet,
+    ttl: u64,
+    country_tax_required: bool,
+) -> AppResult<CurrentBill> {
     let profile = super::taxes::ensure_fresh(db, lago, wallet, ttl).await?;
+    if country_tax_required {
+        super::country_tax::require_ready(db, wallet).await?;
+    }
     let subscription = wallet.lago_subscription_id.as_deref().ok_or_else(invalid)?;
     let usage = lago
         .current_usage(&wallet.lago_customer_id, subscription)

@@ -190,6 +190,7 @@ async fn fixture(label: &str) -> Fixture {
         billing_allocations_enabled: false,
         billing_stripe_purchases: None,
         billing_stripe_checkout_buyer_details: false,
+        billing_country_tax: Default::default(),
         lago_api_url: None,
         lago_wallet_transfer_v1: false,
         lago_api_key: None,
@@ -1968,5 +1969,67 @@ async fn runtime_preflight_wallet_seconds_use_gross_per_second_price() {
         .await
         .unwrap();
     assert_eq!(funds.estimated_seconds, "25000");
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_unresolved_machine_wallet_admission_and_funds_quote_fail_benefits_still_admit() {
+    let mut f = fixture("machine_country_pending").await;
+    let q = quote(&f).await;
+    let now = Utc::now();
+    let prepared = f
+        .billing
+        .prepare_machine_start(
+            &f.owner,
+            &q.id,
+            &Uuid::new_v4().to_string(),
+            now,
+            now + Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    let mut config = (*f.billing.config).clone();
+    config.billing_country_tax.enabled = true;
+    f.billing.config = Arc::new(config);
+    assert!(
+        matches!(f.billing.runtime_funds_estimate(&f.owner,&f.rate).await,
+        Err(AppError::BillingProviderUnavailable(ref reason)) if reason=="Billing country tax readiness requires verification")
+    );
+    let node = Uuid::new_v4().to_string();
+    let operation = Uuid::new_v4().to_string();
+    assert!(matches!(accept(&f,&prepared,&node,&operation,1).await,
+        Err(AppError::BillingProviderUnavailable(ref reason)) if reason=="Billing country tax readiness requires verification"));
+    assert_eq!(wallet(&f).await.reserved_credits, Credits::ZERO);
+    let now = bson::DateTime::now();
+    f.db.collection::<Document>("credit_grants").insert_one(doc! {
+        "_id":Uuid::new_v4().to_string(),"batch_id":"country-machine","recipient_user_id":&f.owner,"target_kind":"selected_users",
+        "amount_credits":1_i64,"amount":Credits::from_whole(1),"remaining":Credits::from_whole(1),"reserved":Credits::ZERO,
+        "scope":{"all_services":true,"service_ids":[],"service_slugs":[]},"status":"active","issued_ledgered_at":now,
+        "granted_by":"admin","terminal_amount":Credits::ZERO,"created_at":now,"updated_at":now,
+    }).await.unwrap();
+    accept(&f, &prepared, &node, &operation, 1).await.unwrap();
+    assert_eq!(
+        wallet(&f).await.reserved_credits,
+        Credits::ZERO,
+        "benefit-only machine acceptance uses no wallet tax readiness"
+    );
+    f.db.collection::<Document>(WALLETS)
+        .update_one(
+            doc! {"owner_id":&f.owner},
+            doc! {"$set":{"balance_credits":Credits::ZERO}},
+        )
+        .await
+        .unwrap();
+    assert!(
+        f.billing
+            .runtime_funds_estimate(&f.owner, &f.rate)
+            .await
+            .unwrap()
+            .estimated_seconds
+            .parse::<i64>()
+            .unwrap()
+            > 0,
+        "benefit-only funds quote remains available"
+    );
     f.db.drop().await.unwrap();
 }

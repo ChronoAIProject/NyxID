@@ -945,6 +945,103 @@ This implements #2608 item 4's prepayment wording. The seller GST number remains
 and SGD summaries follow the sections above. Their presence on an actual newly
 generated monthly tax invoice requires separate acceptance evidence.
 
+## Prospective Singapore country-tax readiness
+
+`BILLING_AUTO_SG_GST_TAX_ASSIGNMENT` defaults to false. It authorizes prospective
+usage-tax readiness independently of Checkout buyer collection and invoice SGD
+presentation. Its exact policy and dedicated credentials are listed in
+[ENV](ENV.md#billing-meter-and-lago-sink). Empty or invalid policy fails closed.
+Enabling the flag does not alter credit-purchase tax, credit quantities, ledger
+settlement, historical usage tax snapshots, or existing invoices. Seller tax
+registration stays in Lago. Leave the billing-entity timezone unchanged.
+
+The trusted country is `BillingProfile.address.country`. A present canonical
+country wins even at the checkout's exact profile version. Only successful
+BuyerDetailsV1 capture fills an absent canonical address. Terminal skips and
+Legacy orders with no canonical country become `missing_billing_country`;
+raw order country is never a fallback. A newer human save supersedes pending
+capture in its own transaction. An unchanged-country edit advances the evaluated
+profile version without a tax outage. Replacing any verified country requires
+review, including after subsequent edits to the same replacement country.
+
+Before the external Lago credit-purchase call, NyxID commits unresolved readiness
+and invalidates tax/Stripe usage verification. A Lago `wallet.updated` can expose
+paid credits before that call returns; this cannot enable new untaxed wallet
+usage. Paid credits and their ledger receipt remain exactly once. Country
+readiness runs after terminal capture, explicit profile sync, cold provisioning,
+and the bounded reconciliation sweep. Warm wallet lookup and charged admission
+do not synchronize profiles or assign provider taxes. Invoice Details remains
+editable during every country hold.
+
+Full nonempty plan tax or tax on every charge takes precedence. A partial set of
+charge taxes leaves uncovered metrics eligible for customer tax. Existing
+customer overrides, including 0%, are preserved; a GST ID is optional and never
+implies exemption. A qualified non-SG customer policy can be preserved, but an
+empty non-SG customer inheriting SG entity GST is unresolved. Existing effective
+SG entity GST needs no customer write. Unknown entity taxes, missing/mismatched
+seller or customer context, EU automatic tax, a changed managed tax, or an
+unexpected tax rate remains held.
+
+Assignment uses only the pinned
+[conditional Lago extension](../integrations/lago-customer-tax-assignment/README.md).
+It requires matching loaded writer/schema capability and explicit seller/rate
+policy. Stock whole-set customer `tax_codes` replacement is never a fallback.
+The provider serializes conditional and direct stock tax writers on the same
+customer row. A single pod's capability certifies that pod only: install the
+pinned extension and migrations on every REST, GraphQL and worker process before
+activating the NyxID flag. Missing, old, mixed or unverified capability remains
+`tax_assignment_unsupported`. Local source/tests do not install or activate it.
+
+NyxID persists the complete immutable operation before POST. Receipt GET is
+read-only. A 404 observes current absence and cannot prove a prior POST will not
+commit: after the quiet interval, retry uses the same operation ID and identical
+payload. A committed receipt followed by an operator's removal/change holds as
+`tax_config_conflict`, with no automatic reapplication. Draft-refresh intents
+commit with provider tax writes; exact POST replay or the existing Clock drain
+repairs them without tax re-mutation. A pending committed refresh remains
+unresolved. Pre-commit lock503 and post-commit refresh503 retain that same ID.
+
+Profile sync and country reconciliation physically contend on one dedicated
+owner claim. Both retain a 120-second token-qualified quiet fence after an
+uncertain provider outcome; neither steals the other's active claim. New
+wallet-funded reservations require current canonical version/country/customer
+and the verified effective-tax fingerprint. Ordinary, managed, public, pool,
+Sandbox and machine funding all check after allowance/grant allocation; a zero
+wallet share remains eligible during provider failure. Machine funds estimates
+with a positive wallet share and `/billing/bill` quotes fail closed while
+unresolved. Previously admitted work settles from its stored tax snapshot.
+
+`GET /api/v1/billing/country-tax?owner_id=...` uses the profile's wallet-management
+authorization and billing rollout gate. It returns `owner_id`, `enabled`,
+`status`, `reason`, `country`, `profile_version` and `updated_at` without triggering
+provider work. Status is one of `pending_checkout_capture`, `pending_evaluation`,
+`missing_billing_country`, `ready`, `tax_assignment_unsupported`,
+`non_sg_review_required`, `country_change_review_required`, `tax_config_conflict`,
+`policy_misconfigured`, `eu_auto_tax_guard_held`, or `provider_retry_pending`.
+Disabled status/reason are null. Enabled owners without an evaluation read as
+`pending_evaluation` / `not_evaluated`. Profile sync status remains separate.
+The country refusal uses HTTP 402, `billing_provider_unavailable`, 11302, message
+`Billing country tax readiness requires verification`. Clients show a neutral
+verification/Retry state; Add credits cannot resolve this refusal.
+
+A first-party human platform administrator can request
+`POST /api/v1/admin/billing/country-tax/{owner_id}/reverify` with
+`{"reason":"Verified or corrected the provider policy"}`. The nonempty reason is
+bounded to 500 UTF-8 bytes without control characters. The source-only operator
+action commits a metadata audit with the old hold and provenance, enqueues or
+attempts verification, and returns 204; it does not promise Ready. An active
+claim or pending capture returns 409. Erasure, deletion and owner checks fence
+all publication. For a previously verified/managed country, verify/correct a
+qualified provider policy first; reverify accepts that current baseline and
+never silently removes or resurrects SG GST. Poll the read-only state for the
+actual result. This action and the separate profile tax-guard release cannot
+substitute for one another.
+
+Readiness stores ISO country and provider-operation metadata, with no raw buyer
+name/address/UEN/GST ID. Personal erasure and organization deletion remove its
+state and transient common claim. Account export includes the documented
+readiness allowlist and excludes operation payloads, tokens and coordination.
+
 ## Resolve a Stripe refund or dispute
 
 Stripe records the money returned and the outcome of a dispute. NyxID holds

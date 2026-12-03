@@ -83,6 +83,7 @@ pub(crate) struct Stripe {
     previous_secret: Option<Zeroizing<String>>,
     pub(super) lago_secret: Zeroizing<String>,
     pub(super) settings: StripeSettings,
+    pub(super) country_tax: super::country_tax::CountryTaxPolicy,
     return_url: String,
 }
 
@@ -212,6 +213,11 @@ pub(super) struct EventObject {
 }
 
 impl Stripe {
+    pub(crate) fn with_country_tax(mut self, policy: super::country_tax::CountryTaxPolicy) -> Self {
+        self.country_tax = policy;
+        self
+    }
+
     pub(super) fn new(settings: StripeSettings, frontend_url: &str) -> AppResult<Self> {
         let key = std::env::var("BILLING_STRIPE_PURCHASE_KEY").map_err(|_| unavailable())?;
         let secret =
@@ -268,6 +274,7 @@ impl Stripe {
             lago_secret: Zeroizing::new(lago_secret),
             settings,
             return_url: return_url.into(),
+            country_tax: Default::default(),
         })
     }
 

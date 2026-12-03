@@ -1315,48 +1315,72 @@ async fn stripe_capture_transient_failure_refetches_then_applies_without_replayi
 #[tokio::test]
 async fn stripe_settled_webhook_and_recent_replay_never_repeat_profile_repair() {
     for version in [Version::Legacy, Version::BuyerDetailsV1] {
-        let f = Fixture::with_lago(Arc::new(FakeLago {
-            profile_safe: Some(true),
-            wallet_balance: Some(Credits::ZERO),
-            external_purchases: Some(stripe_purchases::LagoPurchaseFixture::default()),
-            ..Default::default()
-        }))
-        .await;
-        let saved = f.save(input(Some("Canonical invoice company"), None)).await;
-        let synced = f.sync().await;
-        assert_eq!(synced.lago_sync_status, BillingProfileSyncStatus::Synced);
-        assert_eq!(synced.stripe_synced_version, saved.version);
-        assert_eq!(
-            f.writes().await,
-            1,
-            "setup must have made a real Stripe profile update"
-        );
-        assert_eq!(f.fake.profile_names.lock().unwrap().len(), 1);
+        settled_webhook_and_replay(version, false).await;
+    }
+}
+#[tokio::test]
+async fn stripe_credit_webhook_before_capture_denies_new_wallet_work_but_preserves_benefits() {
+    settled_webhook_and_replay(Version::BuyerDetailsV1, true).await;
+}
+async fn settled_webhook_and_replay(version: Version, country_unresolved: bool) {
+    let credit_entered = Arc::new(tokio::sync::Notify::new());
+    let credit_resume = Arc::new(tokio::sync::Notify::new());
+    let mut f = Fixture::with_lago(Arc::new(FakeLago {
+        profile_safe: Some(true),
+        wallet_balance: Some(Credits::ZERO),
+        external_purchases: Some(stripe_purchases::LagoPurchaseFixture::default()),
+        external_purchase_gate: country_unresolved
+            .then(|| (credit_entered.clone(), credit_resume.clone())),
+        ..Default::default()
+    }))
+    .await;
+    let country_policy = crate::services::billing::country_tax::CountryTaxPolicy {
+        enabled: country_unresolved,
+        tax_code: Some("sg_gst_9".into()),
+        expected_rate_percent: Some("9".parse().unwrap()),
+        seller_entity_codes: vec!["seller_sg".into()],
+        ..Default::default()
+    };
+    if country_unresolved {
+        f.stripe = f.stripe.clone().with_country_tax(country_policy.clone());
+        create_usage_index(&f.db).await;
+        insert_fresh_rates(&f.db).await;
+    }
+    let saved = f.save(input(Some("Canonical invoice company"), None)).await;
+    let synced = f.sync().await;
+    assert_eq!(synced.lago_sync_status, BillingProfileSyncStatus::Synced);
+    assert_eq!(synced.stripe_synced_version, saved.version);
+    assert_eq!(
+        f.writes().await,
+        1,
+        "setup must have made a real Stripe profile update"
+    );
+    assert_eq!(f.fake.profile_names.lock().unwrap().len(), 1);
 
-        let order = f
-            .order(
-                version,
-                Some(saved.version),
-                json!({"name":"Buyer-edited cardholder name"}),
-                fields("", ""),
-            )
-            .await;
-        // Begin from an actual bound, uncredited order, not the metadata helper.
-        f.db.collection::<Document>(ORDERS)
-            .update_one(
-                doc! {"_id":&order.id},
-                doc! {"$set":{
-                    "paid_at":bson::Bson::Null,"lago_wallet_transaction_id":bson::Bson::Null,
-                    "stripe_purchase.credits_available_at":bson::Bson::Null,
-                    "stripe_purchase.customer_resync":bson::Bson::Null,
-                    "stripe_purchase.payment_intent_id":bson::Bson::Null,
-                    "stripe_purchase.stripe_invoice_id":bson::Bson::Null,
-                }},
-            )
-            .await
-            .unwrap();
-        let checkout_id = format!("cs_test_{}", order.id);
-        Mock::given(method("GET")).and(path(format!("/checkout/sessions/{checkout_id}")))
+    let order = f
+        .order(
+            version,
+            Some(saved.version),
+            json!({"name":"Buyer-edited cardholder name"}),
+            fields("", ""),
+        )
+        .await;
+    // Begin from an actual bound, uncredited order, not the metadata helper.
+    f.db.collection::<Document>(ORDERS)
+        .update_one(
+            doc! {"_id":&order.id},
+            doc! {"$set":{
+                "paid_at":bson::Bson::Null,"lago_wallet_transaction_id":bson::Bson::Null,
+                "stripe_purchase.credits_available_at":bson::Bson::Null,
+                "stripe_purchase.customer_resync":bson::Bson::Null,
+                "stripe_purchase.payment_intent_id":bson::Bson::Null,
+                "stripe_purchase.stripe_invoice_id":bson::Bson::Null,
+            }},
+        )
+        .await
+        .unwrap();
+    let checkout_id = format!("cs_test_{}", order.id);
+    Mock::given(method("GET")).and(path(format!("/checkout/sessions/{checkout_id}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id":checkout_id,"livemode":false,"customer":"cus_fixture",
                 "client_reference_id":order.id,"mode":"payment","status":"complete",
@@ -1366,129 +1390,256 @@ async fn stripe_settled_webhook_and_recent_replay_never_repeat_profile_repair() 
                 "invoice":format!("in_{}",order.id),
                 "customer_details":{"name":"Buyer-edited cardholder name"},"custom_fields":fields("", ""),
             }))).with_priority(1).mount(&f.provider).await;
-        Mock::given(method("GET")).and(path(format!("/payment_intents/pi_{}",order.id)))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id":format!("pi_{}",order.id),"livemode":false,"customer":"cus_fixture",
-                "status":"succeeded","currency":"usd","amount_received":2000,
-                "latest_charge":{"id":format!("ch_{}",order.id),"amount_refunded":0,"disputed":false},
-            }))).mount(&f.provider).await;
-        for endpoint in ["refunds", "disputes"] {
-            Mock::given(method("GET"))
-                .and(path(format!("/{endpoint}")))
-                .respond_with(
-                    ResponseTemplate::new(200).set_body_json(json!({"data":[],"has_more":false})),
-                )
-                .mount(&f.provider)
-                .await;
-        }
-        let mut state = billing_route_state(f.db.clone(), f.fake.clone(), 0);
-        state.billing = Arc::new(
-            BillingService::new_with_lago(
-                f.db.clone(),
-                Arc::new(state.config.clone()),
-                f.fake.clone(),
+    Mock::given(method("GET"))
+        .and(path(format!("/payment_intents/pi_{}", order.id)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":format!("pi_{}",order.id),"livemode":false,"customer":"cus_fixture",
+            "status":"succeeded","currency":"usd","amount_received":2000,
+            "latest_charge":{"id":format!("ch_{}",order.id),"amount_refunded":0,"disputed":false},
+        })))
+        .mount(&f.provider)
+        .await;
+    for endpoint in ["refunds", "disputes"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/{endpoint}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data":[],"has_more":false})),
             )
+            .mount(&f.provider)
+            .await;
+    }
+    let mut state = billing_route_state(f.db.clone(), f.fake.clone(), 0);
+    state.config.billing_country_tax = country_policy;
+    state.billing = Arc::new(
+        BillingService::new_with_lago(f.db.clone(), Arc::new(state.config.clone()), f.fake.clone())
             .with_stripe(f.stripe.clone()),
-        );
-        let (public, private) = crate::routes::build_router_with_state(state.clone());
-        let app = public.merge(private).with_state(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = reqwest::Client::new();
-        let send = || async {
-            let body=json!({"type":"checkout.session.completed","livemode":false,
+    );
+    let billing = state.billing.clone();
+    let (public, private) = crate::routes::build_router_with_state(state.clone());
+    let app = public.merge(private).with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let send = || async {
+        let body=json!({"type":"checkout.session.completed","livemode":false,
                 "account":"acct_fixture","data":{"object":{"id":checkout_id,"client_reference_id":order.id}}}).to_string();
-            let timestamp = Utc::now().timestamp();
-            let mut mac = Hmac::<Sha256>::new_from_slice(b"fixture-webhook-secret").unwrap();
-            mac.update(format!("{timestamp}.{body}").as_bytes());
-            let signature = format!(
-                "t={timestamp},v1={}",
-                hex::encode(mac.finalize().into_bytes())
-            );
-            let response = client
-                .post(format!("http://{address}/api/v1/webhooks/stripe-billing"))
-                .header("stripe-signature", signature)
-                .body(body)
-                .send()
-                .await
-                .unwrap();
-            let status = response.status();
-            let body = response.text().await.unwrap();
-            assert_eq!(status, reqwest::StatusCode::NO_CONTENT, "{body}");
-        };
-        send().await;
-        let settled = f.current(&order.id).await;
-        let purchase = settled.stripe_purchase.as_ref().unwrap();
-        assert!(settled.paid_at.is_some());
-        assert!(purchase.credits_available_at.is_some());
-        assert_eq!(
-            purchase.stripe_invoice_id.as_deref(),
-            Some(format!("in_{}", order.id).as_str())
+        let timestamp = Utc::now().timestamp();
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"fixture-webhook-secret").unwrap();
+        mac.update(format!("{timestamp}.{body}").as_bytes());
+        let signature = format!(
+            "t={timestamp},v1={}",
+            hex::encode(mac.finalize().into_bytes())
         );
-        assert_eq!(purchase.customer_resync, Some(Resync::Done));
-        if version == Version::BuyerDetailsV1 {
-            assert_eq!(
-                purchase.profile_capture.as_ref().unwrap().state,
-                CaptureState::Skipped
-            );
-            assert_eq!(
-                purchase.profile_capture.as_ref().unwrap().reason_code,
-                Some(Reason::NoChange)
-            );
-        } else {
-            assert!(purchase.profile_capture.is_none());
-        }
-        let repaired = f.profile().await.unwrap();
-        assert_eq!(repaired.version, saved.version);
-        assert_eq!(
-            repaired.stripe_resync_epoch,
-            synced.stripe_resync_epoch + 1,
-            "first settlement must perform one actual repair"
-        );
-        assert_eq!(repaired.lago_sync_status, BillingProfileSyncStatus::Synced);
-        assert_eq!(f.writes().await, 2);
-        assert_eq!(f.fake.profile_names.lock().unwrap().len(), 2);
-        assert_eq!(f.fake.external_purchases.as_ref().unwrap().balance(), 20);
-
-        let assert_unchanged = || async {
-            let p = f.profile().await.unwrap();
-            assert_eq!(p.version, repaired.version);
-            assert_eq!(p.stripe_resync_epoch, repaired.stripe_resync_epoch);
-            assert_eq!(p.lago_sync_status, BillingProfileSyncStatus::Synced);
-            assert_eq!(
-                f.writes().await,
-                2,
-                "replay must make zero additional Stripe profile calls"
-            );
-            assert_eq!(
-                f.fake.profile_names.lock().unwrap().len(),
-                2,
-                "replay must make zero additional Lago customer calls"
-            );
-            let current = f.current(&order.id).await;
-            assert_eq!(current.paid_at, settled.paid_at);
-            assert_eq!(
-                current
-                    .stripe_purchase
-                    .as_ref()
-                    .unwrap()
-                    .credits_available_at,
-                purchase.credits_available_at
-            );
-            assert_eq!(f.fake.external_purchases.as_ref().unwrap().balance(), 20);
-        };
-        // Authoritative signed webhook replay enters real handle_event/reconcile_order.
-        send().await;
-        assert_unchanged().await;
-
-        let old = bson::DateTime::from_chrono(Utc::now() - Duration::hours(2));
-        f.db.collection::<Document>(ORDERS)
-            .update_one(doc! {"_id":&order.id}, doc! {"$set":{"updated_at":old}})
+        let response = client
+            .post(format!("http://{address}/api/v1/webhooks/stripe-billing"))
+            .header("stripe-signature", signature)
+            .body(body)
+            .send()
             .await
             .unwrap();
-        // Prove this row belongs only to the recent sweep, not pending or metadata.
-        assert_eq!(f.db.collection::<Document>(ORDERS).count_documents(doc!{
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::NO_CONTENT, "{body}");
+    };
+    if country_unresolved {
+        let observe = async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                credit_entered.notified(),
+            )
+            .await
+            .unwrap();
+            crate::services::billing::webhook::handle_lago_webhook_event(
+                &f.db,
+                Some(f.fake.as_ref()),
+                "wallet.updated",
+                &json!({"wallet":{"external_customer_id":f.wallet.lago_customer_id}}),
+                900,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                wallet(&f.db, &f.owner).await.balance_credits,
+                Credits::from_whole(20)
+            );
+            assert!(
+                f.current(&order.id)
+                    .await
+                    .stripe_purchase
+                    .unwrap()
+                    .credits_available_at
+                    .is_none()
+            );
+            let country = f
+                .db
+                .collection::<crate::models::billing_country_tax_state::BillingCountryTaxState>(
+                    "billing_country_tax_states",
+                )
+                .find_one(doc! {"owner_id":&f.owner})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(country.status,crate::models::billing_country_tax_state::CountryTaxReadiness::PendingCheckoutCapture);
+            let make_request = |id: &str| {
+                route_context(
+                    &CoverageCase {
+                        ingress: BillingIngress::Proxy,
+                        scenario: "country-credit-race",
+                        node_intent: NodeIntent::Direct,
+                        metric: BillingMetric::Requests,
+                    },
+                    id,
+                    &f.owner,
+                )
+            };
+            assert!(
+                matches!(billing.open(&make_request("country-pending-wallet")).await,
+                    Err(AppError::BillingProviderUnavailable(ref reason)) if reason=="Billing country tax readiness requires verification")
+            );
+            assert_eq!(
+                f.db.collection::<Document>(USAGE_METER)
+                    .count_documents(doc! {"billing_request_id":"country-pending-wallet"})
+                    .await
+                    .unwrap(),
+                0
+            );
+            let now = bson::DateTime::now();
+            f.db.collection::<Document>("credit_grants").insert_one(doc! {
+                    "_id":Uuid::new_v4().to_string(),"batch_id":"country-race","recipient_user_id":&f.owner,"target_kind":"selected_users",
+                    "amount_credits":1_i64,"amount":Credits::from_whole(1),"remaining":Credits::from_whole(1),"reserved":Credits::ZERO,
+                    "scope":{"all_services":true,"service_ids":[],"service_slugs":[]},"status":"active","issued_ledgered_at":now,
+                    "granted_by":"admin","terminal_amount":Credits::ZERO,"created_at":now,"updated_at":now,
+                }).await.unwrap();
+            let admitted = billing
+                .open(&make_request("country-pending-benefit"))
+                .await
+                .unwrap();
+            billing.mark_forwarded(&admitted).await.unwrap();
+            billing
+                .settle(&admitted, PlatformUsage::single_request(0), None, None)
+                .await
+                .unwrap();
+            let row = usage_row(&f.db, "country-pending-benefit").await;
+            let funding = row.funding.unwrap();
+            assert_eq!(funding.wallet_funded, Some(Credits::ZERO));
+            assert_eq!(funding.grant_funded, Some(Credits::from_whole(1)));
+            assert_eq!(
+                wallet(&f.db, &f.owner).await.pending_lago_debits,
+                Credits::ZERO
+            );
+            credit_resume.notify_one();
+        };
+        tokio::join!(send(), observe);
+        // The independent wallet webhook won snapshot publication. Reconcile
+        // the same bound purchase, whose provider delivery remains deduped.
+        send().await;
+    } else {
+        send().await;
+    }
+    let settled = f.current(&order.id).await;
+    let purchase = settled.stripe_purchase.as_ref().unwrap();
+    assert!(settled.paid_at.is_some());
+    assert!(purchase.credits_available_at.is_some());
+    assert_eq!(
+        purchase.stripe_invoice_id.as_deref(),
+        Some(format!("in_{}", order.id).as_str())
+    );
+    assert_eq!(purchase.customer_resync, Some(Resync::Done));
+    if version == Version::BuyerDetailsV1 {
+        assert_eq!(
+            purchase.profile_capture.as_ref().unwrap().state,
+            CaptureState::Skipped
+        );
+        assert_eq!(
+            purchase.profile_capture.as_ref().unwrap().reason_code,
+            Some(Reason::NoChange)
+        );
+    } else {
+        assert!(purchase.profile_capture.is_none());
+    }
+    let repaired = f.profile().await.unwrap();
+    assert_eq!(repaired.version, saved.version);
+    assert_eq!(
+        repaired.stripe_resync_epoch,
+        synced.stripe_resync_epoch + 1,
+        "first settlement must perform one actual repair"
+    );
+    assert_eq!(repaired.lago_sync_status, BillingProfileSyncStatus::Synced);
+    assert_eq!(f.writes().await, 2);
+    assert_eq!(f.fake.profile_names.lock().unwrap().len(), 2);
+    assert_eq!(f.fake.external_purchases.as_ref().unwrap().balance(), 20);
+
+    assert_eq!(
+        f.db.collection::<Document>("billing_ledger")
+            .count_documents(doc! {"dedupe_key":format!("wallet-credit:stripe:{}",order.id)})
+            .await
+            .unwrap(),
+        1
+    );
+    if country_unresolved {
+        let country =
+            f.db.collection::<crate::models::billing_country_tax_state::BillingCountryTaxState>(
+                "billing_country_tax_states",
+            )
+            .find_one(doc! {"owner_id":&f.owner})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            country.status,
+            crate::models::billing_country_tax_state::CountryTaxReadiness::MissingBillingCountry
+        );
+        assert!(
+            repaired.address.is_none(),
+            "terminal skip cannot adopt raw Checkout country"
+        );
+    }
+    let assert_unchanged = || async {
+        let p = f.profile().await.unwrap();
+        assert_eq!(p.version, repaired.version);
+        assert_eq!(p.stripe_resync_epoch, repaired.stripe_resync_epoch);
+        assert_eq!(p.lago_sync_status, BillingProfileSyncStatus::Synced);
+        assert_eq!(
+            f.writes().await,
+            2,
+            "replay must make zero additional Stripe profile calls"
+        );
+        assert_eq!(
+            f.fake.profile_names.lock().unwrap().len(),
+            2,
+            "replay must make zero additional Lago customer calls"
+        );
+        let current = f.current(&order.id).await;
+        assert_eq!(current.paid_at, settled.paid_at);
+        assert_eq!(
+            current
+                .stripe_purchase
+                .as_ref()
+                .unwrap()
+                .credits_available_at,
+            purchase.credits_available_at
+        );
+        assert_eq!(f.fake.external_purchases.as_ref().unwrap().balance(), 20);
+        assert_eq!(
+            f.db.collection::<Document>("billing_ledger")
+                .count_documents(doc! {"dedupe_key":format!("wallet-credit:stripe:{}",order.id)})
+                .await
+                .unwrap(),
+            1
+        );
+    };
+    // Authoritative signed webhook replay enters real handle_event/reconcile_order.
+    send().await;
+    assert_unchanged().await;
+
+    let old = bson::DateTime::from_chrono(Utc::now() - Duration::hours(2));
+    f.db.collection::<Document>(ORDERS)
+        .update_one(doc! {"_id":&order.id}, doc! {"$set":{"updated_at":old}})
+        .await
+        .unwrap();
+    // Prove this row belongs only to the recent sweep, not pending or metadata.
+    assert_eq!(f.db.collection::<Document>(ORDERS).count_documents(doc!{
             "_id":&order.id,"paid_at":{"$gte":bson::DateTime::from_chrono(Utc::now()-Duration::days(180))},
             "updated_at":{"$lte":bson::DateTime::from_chrono(Utc::now()-Duration::hours(1))},
             "stripe_purchase.credits_available_at":{"$type":"date"},
@@ -1496,23 +1647,21 @@ async fn stripe_settled_webhook_and_recent_replay_never_repeat_profile_repair() 
             "stripe_purchase.reversal_review_required":false,
             "stripe_purchase.customer_resync":"done",
         }).await.unwrap(),1);
-        assert_eq!(
-            checkout_profile::sweep_for_test(&f.db, f.fake.as_ref(), &f.stripe, &f.key)
-                .await
-                .unwrap(),
-            1,
-            "one recent order must really execute reconcile_order"
-        );
-        assert_unchanged().await;
-        assert!(
-            f.current(&order.id).await.updated_at > old.to_chrono(),
-            "recent sweep must actually touch its selected order"
-        );
-        server.abort();
-        f.db.drop().await.unwrap();
-    }
+    assert_eq!(
+        checkout_profile::sweep_for_test(&f.db, f.fake.as_ref(), &f.stripe, &f.key)
+            .await
+            .unwrap(),
+        1,
+        "one recent order must really execute reconcile_order"
+    );
+    assert_unchanged().await;
+    assert!(
+        f.current(&order.id).await.updated_at > old.to_chrono(),
+        "recent sweep must actually touch its selected order"
+    );
+    server.abort();
+    f.db.drop().await.unwrap();
 }
-
 #[tokio::test]
 async fn stripe_definite_wallet_repair_mismatches_finish_without_epoch_or_provider_writes() {
     for mismatch in [
@@ -2107,4 +2256,86 @@ async fn stripe_captured_profile_export_omits_internal_adoption_and_epoch_fields
     assert!(profiles[0].get("checkout_tax_id_closed").is_none());
     assert!(profiles[0].get("stripe_resync_epoch").is_none());
     f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn stripe_country_capture_terminal_paths_use_only_canonical_country() {
+    use crate::models::billing_country_tax_state::{
+        BillingCountryTaxState, CountryTaxReadiness as Country,
+    };
+    for mode in ["adopt", "canonical", "invalid_skip", "legacy"] {
+        let mut f = Fixture::new().await;
+        f.stripe = f.stripe.clone().with_country_tax(
+            crate::services::billing::country_tax::CountryTaxPolicy {
+                enabled: true,
+                tax_code: Some("sg_gst_9".into()),
+                expected_rate_percent: Some("9".parse().unwrap()),
+                seller_entity_codes: vec!["seller_sg".into()],
+                ..Default::default()
+            },
+        );
+        let expected = if mode == "canonical" {
+            let mut value = input(Some("Canonical company"), None);
+            value.address = Some(BillingAddress {
+                line1: None,
+                line2: None,
+                city: None,
+                state: None,
+                postal_code: None,
+                country: "SG".into(),
+            });
+            Some(
+                profile::save_with_country(&f.db, &f.owner, value, &f.actor, &f.key, true)
+                    .await
+                    .unwrap()
+                    .version,
+            )
+        } else {
+            Some(0)
+        };
+        let details = json!({"address":{"country":if mode=="canonical"{"US"}else{"SG"}}});
+        let order = f
+            .order(
+                if mode == "legacy" {
+                    Version::Legacy
+                } else {
+                    Version::BuyerDetailsV1
+                },
+                expected,
+                details,
+                if mode == "invalid_skip" {
+                    fields("", "UEN-WITHOUT-COMPANY")
+                } else {
+                    fields("", "")
+                },
+            )
+            .await;
+        crate::services::billing::country_tax::before_credit(&f.db, &order, true, &f.key)
+            .await
+            .unwrap();
+        f.process(&order.id).await;
+        let value =
+            f.db.collection::<BillingCountryTaxState>("billing_country_tax_states")
+                .find_one(doc! {"owner_id":&f.owner})
+                .await
+                .unwrap()
+                .unwrap();
+        assert_ne!(
+            value.status,
+            Country::PendingCheckoutCapture,
+            "terminal {mode} cannot strand capture readiness"
+        );
+        if ["invalid_skip", "legacy"].contains(&mode) {
+            assert!(f.profile().await.is_none());
+            assert_eq!(value.status, Country::MissingBillingCountry);
+            assert!(
+                value.country.is_none(),
+                "raw order country cannot fill a terminal skip/Legacy profile"
+            );
+        } else {
+            assert_eq!(f.profile().await.unwrap().address.unwrap().country, "SG");
+            assert_eq!(value.country.as_deref(), Some("SG"));
+        }
+        f.db.drop().await.unwrap();
+    }
 }

@@ -116,3 +116,13 @@ with `receipt_committed: true`. Both preserve the immutable operation ID.
 Clock rotates failed rows within its bounded page so a poison prefix cannot
 starve newer intents. Capability metadata independently reports the loaded
 writer fence and schema readiness; support requires both.
+
+The final contract driver requires `--rust-binary` and `--rust-binary-sha256`
+from the parent's exact-source compiled test lane. After the Ruby/PG races it
+creates a private synthetic fixture and serves the same pinned extension on an
+ephemeral `127.0.0.1` port. The real Rust country-assignment adapter executes one
+exact nonignored case over HTTP: capability, missing receipt, apply, immutable
+replay, receipt read, context conflict, credential refusal and independent stock
+customer readback. Its exact native pass and `mode=rails_pg` marker are required;
+ordinary mocked execution does not satisfy this lane. No Cargo or production
+Stripe endpoint override is used. Failures preserve resources and evidence.

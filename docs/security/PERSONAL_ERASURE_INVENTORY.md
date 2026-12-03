@@ -24,6 +24,13 @@ future linked contributions. Startup indexes cover each registered owner field:
 transfer actor/source/destination, funding donor/organization, and purchased-lot
 owner/source.
 
+`billing_country_tax_states` stores prospective readiness, ISO country, owner and
+immutable provider-operation metadata; it contains no raw buyer address, name,
+UEN or GST ID. `billing_lago_customer_claims` stores transient shared outbound
+claim tokens and deadlines. Personal erasure and organization deletion remove
+both collections. Account export includes the readiness allowlist and excludes
+internal claims, provider-operation payloads and coordination fields.
+
 `billing_profiles` holds canonical editable buyer legal name, company registration,
 tax ID and billing address. Local personal erasure deletes the owner-keyed row;
 organization deletion removes the organization's row. Its unique `owner_id`
@@ -525,6 +532,8 @@ backend/src/models/billing_funding_link.rs: COLLECTION_NAME=billing_funding_link
 backend/src/models/billing_topup_session.rs: COLLECTION_NAME=billing_topup_sessions | owner_id
 backend/src/models/billing_transferred_purchase_lot.rs: COLLECTION_NAME=billing_transferred_purchase_lots | owner_id, source_owner_id
 backend/src/models/billing_fx.rs: RATES=billing_fx_rates, SNAPSHOTS=billing_invoice_fx_snapshots | owner_id
+backend/src/models/billing_country_tax_state.rs: COLLECTION_NAME=billing_country_tax_states | owner_id
+backend/src/models/billing_lago_customer_claim.rs: COLLECTION_NAME=billing_lago_customer_claims | owner_id
 backend/src/models/billing_profile.rs: COLLECTION_NAME=billing_profiles | owner_id
 backend/src/models/billing_wallet.rs: COLLECTION_NAME=billing_wallet | owner_id
 backend/src/models/catalog_delegation_grant.rs: COLLECTION_NAME=catalog_delegation_grants | user_id

@@ -404,6 +404,14 @@ pub async fn reserve_gross_in_session(
         if !enrollment.reversal_holds.is_empty() {
             return Err(AppError::WalletPaymentReview);
         }
+    }
+    if base == Credits::ZERO {
+        return Ok(base);
+    }
+    if layer.country_tax_required {
+        super::country_tax::require_ready_in_session(db, session, wallet).await?;
+    }
+    if let Some(enrollment) = &wallet.stripe_enrollment {
         if wallet.lago_wallet_id.as_deref() != Some(enrollment.lago_wallet_id.as_str())
             || wallet.lago_subscription_id.as_deref()
                 != Some(enrollment.lago_subscription_id.as_str())
@@ -416,9 +424,6 @@ pub async fn reserve_gross_in_session(
                 "The Stripe-funded Lago usage period requires verification".into(),
             ));
         }
-    }
-    if base == Credits::ZERO {
-        return Ok(base);
     }
     let profile = db
         .collection::<BillingTaxProfile>(COLLECTION_NAME)

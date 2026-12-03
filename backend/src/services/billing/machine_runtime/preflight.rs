@@ -251,6 +251,9 @@ impl BillingService {
                 self.config.billing_rate_cache_ttl_secs,
             )
             .await?;
+            if self.config.billing_country_tax.enabled {
+                super::super::country_tax::require_ready(&self.db, &wallet).await?;
+            }
             let applied = super::super::taxes::snapshot(&profile, &rate.lago_metric_code)?;
             wallet_funds.pico()
                 / super::super::taxes::gross_ceiling(rate.credits_per_second, applied.rate_percent)?

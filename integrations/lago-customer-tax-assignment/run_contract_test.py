@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Run only through the parent's resource/E2E admission; no internal build gate.
 
-Fresh private dependencies, no host ports; on any failure preserve all resources.
+Fresh private dependencies, loopback-only bridge port; preserve resources on failure.
 Never retries a failed command. Passing cleanup verifies exact IDs and labels.
 """
 import argparse
@@ -21,10 +21,15 @@ ROOT = Path(__file__).resolve().parent
 p = argparse.ArgumentParser()
 p.add_argument("--expected-sha", required=True)
 p.add_argument("--output", required=True, type=Path)
+p.add_argument("--rust-binary", required=True, type=Path)
+p.add_argument("--rust-binary-sha256", required=True)
 p.add_argument("--docker", default=str(Path.home() / ".docker/bin/docker") if (Path.home() / ".docker/bin/docker").is_file() else "docker")
 args = p.parse_args()
 if not re.fullmatch(r"[0-9a-f]{40}", args.expected_sha):
     p.error("expected-sha must be a full lowercase commit SHA")
+args.rust_binary = args.rust_binary.resolve(strict=True)
+if not re.fullmatch(r"[0-9a-f]{64}", args.rust_binary_sha256):
+    p.error("rust-binary-sha256 must be exact lowercase SHA256")
 args.output = args.output.resolve()
 os.umask(0o077)
 args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -46,13 +51,15 @@ def guard():
     dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True)
     if sha != args.expected_sha or dirty:
         raise RuntimeError("exact source pin/clean-tree guard failed")
+    if hashlib.sha256(args.rust_binary.read_bytes()).hexdigest() != args.rust_binary_sha256:
+        raise RuntimeError("Rust binary fingerprint changed")
 
-def run(label, command, timeout=300, sensitive=False, safe_output=None):
+def run(label, command, timeout=300, sensitive=False, safe_output=None, cwd=None, child_env=None):
     entry = {"label": label, "started_utc": utc(), "argv": ["REDACTED_LOCAL_FIXTURE_ENV"] if sensitive else command}
     manifest["commands"].append(entry)
     save()
     try:
-        result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        result = subprocess.run(command, cwd=cwd or ROOT, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
     except subprocess.TimeoutExpired as error:
         (args.output / (label + ".log")).write_bytes(b"Partial inspect output omitted" if safe_output else (error.output or b""))
         entry.update(ended_utc=utc(), timeout=True)
@@ -149,6 +156,79 @@ try:
             if not expected or actual != expected or summary != [str(len(expected))]:
                 raise RuntimeError("exact provider contract case proofs missing")
             manifest["cases"] = actual
+    # Mandatory Rust -> real HTTP -> pinned Rails -> PG interoperability lane.
+    # No Cargo invocation, test skip, ignored case, or Stripe endpoint override.
+    guard()
+    case = "services::billing::lago_client::country_assignment::tests::country_assignment_http_contract"
+    backend = ROOT.parents[1] / "backend"
+    native_env = os.environ.copy()
+    native_env["RUST_MIN_STACK"] = str(max(8388608, int(native_env.get("RUST_MIN_STACK", "8388608"))))
+    listed = run("rust-bridge-list", [str(args.rust_binary), "--exact", case, "--list", "--format", "terse"],
+                 cwd=backend, child_env=native_env, timeout=30)
+    names = re.findall(r"^(.+): test$", listed, re.M)
+    if names != [case]:
+        raise RuntimeError("exact nonempty Rust bridge list proof missing")
+    ignored = run("rust-bridge-list-ignored", [str(args.rust_binary), "--exact", case, "--ignored", "--list", "--format", "terse"],
+                  cwd=backend, child_env=native_env, timeout=30)
+    if re.findall(r"^(.+): test$", ignored, re.M):
+        raise RuntimeError("required Rust bridge cannot be ignored")
+    bridge_dir = args.output / "bridge"
+    bridge_dir.mkdir(mode=0o700)
+    role = "bridge-fixture"
+    cid = docker("create-" + role, "create", "--name", prefix + "-" + role, "--network", prefix,
+                 "--memory=2g", "--cpus=2", *label_args(), *env_args,
+                 "-v", str(bridge_dir) + ":/bridge", image, "bundle", "exec", "rails", "runner",
+                 "/app/nyxid_customer_tax_bridge_fixture.rb", sensitive=True).strip()
+    resources[role] = {"name": prefix + "-" + role, "id": cid}
+    save()
+    output = docker(role, "start", "-a", cid, timeout=300)
+    state = inspect_owned(role, cid)["State"]
+    if state.get("OOMKilled") is not False or state.get("ExitCode") != 0 or "NYXID_CUSTOMER_TAX_BRIDGE_FIXTURE_READY" not in output:
+        raise RuntimeError("real Rails bridge fixture did not complete")
+    fixture_file = bridge_dir / "fixture.json"
+    fixture = json.loads(fixture_file.read_text())
+    live_env = env_args + ["-e", "NYXID_CUSTOMER_TAX_ASSIGNMENT_API_KEY_ID=" + fixture["api_key_id"],
+                           "-e", "NYXID_CUSTOMER_TAX_ASSIGNMENT_SECRET=" + fixture["secret"]]
+    cid = docker("create-bridge-api", "run", "-d", "--name", prefix + "-bridge-api", "--network", prefix,
+                 "--memory=2g", "--cpus=2", *label_args(), *live_env, "-p", "127.0.0.1::3000", image,
+                 "bundle", "exec", "rails", "server", "-b", "0.0.0.0", "-p", "3000", sensitive=True).strip()
+    resources["bridge-api"] = {"name": prefix + "-bridge-api", "id": cid}
+    save()
+    port_text = docker("bridge-port", "port", cid, "3000/tcp", timeout=15).strip()
+    if not re.fullmatch(r"127\.0\.0\.1:[0-9]+", port_text):
+        raise RuntimeError("Rails bridge must bind only an ephemeral loopback port")
+    url = "http://" + port_text
+    import urllib.request
+    import urllib.error
+    ready = False
+    for _ in range(60):
+        request = urllib.request.Request(url + "/api/v1/nyxid/customer_tax_assignment/capabilities",
+            headers={"Authorization": "Bearer " + fixture["api_key"], "X-NyxID-Customer-Tax-Assignment-Key": fixture["secret"]})
+        try:
+            with urllib.request.urlopen(request, timeout=2) as response:
+                data = json.load(response)
+                if response.status == 200 and data.get("supported") is True:
+                    ready = True
+                    break
+        except (OSError, urllib.error.URLError, ValueError):
+            pass
+        time.sleep(1)
+    if not ready:
+        raise RuntimeError("real authenticated Rails capability never became ready")
+    guard()
+    native_env.update(NYXID_COUNTRY_TAX_BRIDGE_FIXTURE=str(fixture_file), NYXID_COUNTRY_TAX_BRIDGE_URL=url)
+    output = run("rust-bridge", [str(args.rust_binary), "--exact", case, "--nocapture", "--test-threads=2", "--color", "never"],
+                 cwd=backend, child_env=native_env, timeout=120)
+    passed = re.findall(r"^test (.+) \.\.\. ok$", output, re.M)
+    if passed != [case] or not re.search(r"^running 1 test$", output, re.M) or not re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", output, re.M):
+        raise RuntimeError("exact one-case Rust native pass proof missing")
+    marker = "NYXID_COUNTRY_TAX_RUST_HTTP_BRIDGE_PASS mode=rails_pg protocol=1 apply=1 replay=1 receipt=1 conflict=1 auth_refusal=1 customer_tax_count=1"
+    if output.splitlines().count(marker) != 1:
+        raise RuntimeError("Rust real Rails/PG transport marker missing")
+    manifest["rust_http_bridge"] = {"success": True, "case": case, "cwd": str(backend), "binary": str(args.rust_binary),
+        "binary_sha256": args.rust_binary_sha256, "loopback_url": url, "selected": 1, "passed": 1, "ignored": 0,
+        "fixture_sha256": hashlib.sha256(fixture_file.read_bytes()).hexdigest(), "source_sha": args.expected_sha}
+    docker("bridge-api-logs", "logs", cid, timeout=30)
     guard()
     for role, resource in resources.items():
         inspected = inspect_owned(role + "-final", resource["id"])

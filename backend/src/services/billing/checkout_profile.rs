@@ -211,11 +211,18 @@ async fn finish(
     order: &BillingTopUpSession,
     attempt: u32,
     reason: Reason,
+    country_tax_enabled: bool,
+    key: &[u8],
 ) -> AppResult<()> {
-    db.collection::<Document>(ORDERS).update_one(claim_filter(order,attempt),doc!{"$set":{
-        "stripe_purchase.profile_capture.state":"skipped","stripe_purchase.profile_capture.reason_code":bson::to_bson(&reason).map_err(|_|AppError::Internal("Invalid capture reason".into()))?,
-        "stripe_purchase.profile_capture.next_attempt_at":bson::Bson::Null}}).await?;
-    Ok(())
+    let context = (db, order, attempt, reason, key);
+    crate::services::transaction_service::run_db_only(db,&context,|tx,c|Box::pin(async move {
+        let (db,order,attempt,reason,key)=c;
+        let changed=db.collection::<Document>(ORDERS).update_one(claim_filter(order,*attempt),doc!{"$set":{
+            "stripe_purchase.profile_capture.state":"skipped","stripe_purchase.profile_capture.reason_code":bson::to_bson(reason).map_err(|_|AppError::Internal("Invalid capture reason".into()))?,
+            "stripe_purchase.profile_capture.next_attempt_at":bson::Bson::Null}}).session(&mut *tx).await?;
+        if changed.matched_count==1 {super::country_tax::terminal_capture_in_session(db,tx,&order.owner_id,&order.id,country_tax_enabled,key).await?;}
+        Ok(())
+    })).await
 }
 enum Apply {
     Applied,
@@ -299,14 +306,15 @@ async fn apply(c: ApplyContext<'_>) -> AppResult<Apply> {
             }
             next.sync_retry_count = 0;
             next.sync_next_retry_at = None;
-            if let Some(old) = old {
-                if profiles.replace_one(doc! {"_id":old.id,"version":expected}, &next)
+            if let Some(old) = &old {
+                if profiles.replace_one(doc! {"_id":&old.id,"version":expected}, &next)
                     .session(&mut *tx).await?.matched_count != 1 {
                     return Err(AppError::Conflict("Billing profile changed during capture".into()));
                 }
             } else {
                 profiles.insert_one(&next).session(&mut *tx).await?;
             }
+            super::country_tax::profile_changed_in_session(c.db,tx,old.as_ref(),&next,c.stripe.country_tax.enabled,c.key).await?;
             let changed = c.db.collection::<Document>(ORDERS).update_one(claim, doc! {"$set":{
                 "stripe_purchase.profile_capture.state":"applied",
                 "stripe_purchase.profile_capture.reason_code":bson::Bson::Null,
@@ -354,7 +362,15 @@ async fn capture(
         return Ok(());
     }
     if marker.attempts >= MAX_CAPTURE_ATTEMPTS {
-        return finish(db, order, marker.attempts, Reason::AttemptsExhausted).await;
+        return finish(
+            db,
+            order,
+            marker.attempts,
+            Reason::AttemptsExhausted,
+            stripe.country_tax.enabled,
+            key,
+        )
+        .await;
     }
     let attempt = marker.attempts + 1;
     let next = Utc::now() + Duration::seconds(60_i64 * (1_i64 << (attempt - 1)));
@@ -436,22 +452,38 @@ async fn capture(
                 let _ = profile::sync(db, lago, Some(stripe), &order.owner_id, Some(&wallet)).await;
             }
         }
-        Ok(Apply::Skipped(reason)) => finish(db, &order, attempt, reason).await?,
+        Ok(Apply::Skipped(reason)) => {
+            finish(db, &order, attempt, reason, stripe.country_tax.enabled, key).await?
+        }
         Ok(Apply::LostClaim) => {}
         Err(error) => {
             if attempt >= MAX_CAPTURE_ATTEMPTS {
-                finish(db, &order, attempt, Reason::AttemptsExhausted).await?;
+                finish(
+                    db,
+                    &order,
+                    attempt,
+                    Reason::AttemptsExhausted,
+                    stripe.country_tax.enabled,
+                    key,
+                )
+                .await?;
             }
             return Err(error);
         }
     }
     Ok(())
 }
-async fn resync(db: &Database, lago: &dyn LagoApi, stripe: &Stripe, id: &str) -> AppResult<()> {
-    let ctx = (db, id, stripe);
+async fn resync(
+    db: &Database,
+    lago: &dyn LagoApi,
+    stripe: &Stripe,
+    id: &str,
+    key: &[u8],
+) -> AppResult<()> {
+    let ctx = (db, id, stripe, key);
     let owner = transaction_service::run_db_only(db, &ctx, |tx, c| {
         Box::pin(async move {
-            let (db, id, stripe) = c;
+            let (db, id, stripe,key) = c;
             let Some(order) = db.collection::<BillingTopUpSession>(ORDERS)
                 .find_one(doc! {"_id":*id,"stripe_purchase.customer_resync":"pending",
                     "stripe_purchase.credits_available_at":{"$type":"date"},
@@ -498,6 +530,7 @@ async fn resync(db: &Database, lago: &dyn LagoApi, stripe: &Stripe, id: &str) ->
                     Err(error) => return Err(error),
                 }
             }
+            super::country_tax::terminal_capture_in_session(db,tx,&order.owner_id,&order.id,stripe.country_tax.enabled,key).await?;
             // Commit the one-shot receipt with the re-dirty, so replay cannot
             // produce a second epoch or provider profile write.
             let done = db.collection::<Document>(ORDERS).update_one(
@@ -587,10 +620,20 @@ pub(super) async fn after_settlement(
             .and_then(|o| o.stripe_purchase.as_ref())
             .is_some_and(|p| p.customer_resync == Some(StripeCustomerResyncStatus::Pending))
         {
-            resync(db, lago, stripe, id).await
-        } else {
-            Ok(())
+            resync(db, lago, stripe, id, key).await?;
         }
+        if stripe.country_tax.enabled {
+            super::country_tax::reconcile_owner(
+                db,
+                lago,
+                &order.owner_id,
+                &stripe.country_tax,
+                key,
+                900,
+            )
+            .await?;
+        }
+        Ok(())
     };
     // Credits are already durable. A metadata failure or stalled dependency
     // cannot turn a successful settlement into a failed webhook response.

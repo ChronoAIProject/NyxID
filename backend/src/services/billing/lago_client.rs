@@ -1,3 +1,4 @@
+mod country_assignment;
 use crate::models::credits::Credits;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -164,6 +165,36 @@ impl ProfileSyncError {
 
 #[async_trait]
 pub trait LagoApi: Send + Sync {
+    async fn country_tax_capability(
+        &self,
+        _policy: &super::country_tax::CountryTaxPolicy,
+    ) -> Result<bool, super::country_tax::TaxAssignmentError> {
+        Ok(false)
+    }
+    async fn country_tax_definition(&self, _code: &str) -> AppResult<Option<Value>> {
+        Ok(None)
+    }
+    async fn country_tax_receipt(
+        &self,
+        _operation_id: &str,
+        _policy: &super::country_tax::CountryTaxPolicy,
+    ) -> Result<
+        Option<crate::models::billing_country_tax_state::CountryTaxReceipt>,
+        super::country_tax::TaxAssignmentError,
+    > {
+        Err(super::country_tax::TaxAssignmentError::Unsupported)
+    }
+    async fn assign_country_tax(
+        &self,
+        _request: &crate::models::billing_country_tax_state::CountryTaxOperation,
+        _policy: &super::country_tax::CountryTaxPolicy,
+    ) -> Result<
+        crate::models::billing_country_tax_state::CountryTaxReceipt,
+        super::country_tax::TaxAssignmentError,
+    > {
+        Err(super::country_tax::TaxAssignmentError::Unsupported)
+    }
+
     fn credit_period_config(&self) -> Option<&external_purchases::CreditPeriodConfig> {
         None
     }
@@ -888,6 +919,36 @@ impl LagoClient {
 
 #[async_trait]
 impl LagoApi for LagoClient {
+    async fn country_tax_capability(
+        &self,
+        policy: &super::country_tax::CountryTaxPolicy,
+    ) -> Result<bool, super::country_tax::TaxAssignmentError> {
+        self.assignment_capability(policy).await
+    }
+    async fn country_tax_definition(&self, code: &str) -> AppResult<Option<Value>> {
+        self.get_one_by_external_id("taxes", "tax", code).await
+    }
+    async fn country_tax_receipt(
+        &self,
+        operation_id: &str,
+        policy: &super::country_tax::CountryTaxPolicy,
+    ) -> Result<
+        Option<crate::models::billing_country_tax_state::CountryTaxReceipt>,
+        super::country_tax::TaxAssignmentError,
+    > {
+        self.assignment_receipt(operation_id, policy).await
+    }
+    async fn assign_country_tax(
+        &self,
+        input: &crate::models::billing_country_tax_state::CountryTaxOperation,
+        policy: &super::country_tax::CountryTaxPolicy,
+    ) -> Result<
+        crate::models::billing_country_tax_state::CountryTaxReceipt,
+        super::country_tax::TaxAssignmentError,
+    > {
+        self.assignment_apply(input, policy).await
+    }
+
     fn credit_period_config(&self) -> Option<&external_purchases::CreditPeriodConfig> {
         self.credit_period_config.as_ref()
     }

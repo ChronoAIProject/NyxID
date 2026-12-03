@@ -4,6 +4,7 @@ pub mod bill;
 pub(crate) mod checkout_profile;
 pub mod config;
 mod contention;
+pub mod country_tax;
 #[cfg(test)]
 mod diagnostic_tests;
 mod diagnostic_text;
@@ -331,7 +332,7 @@ impl BillingService {
             .clone()
             .and_then(
                 |settings| match stripe::Stripe::new(settings, &config.frontend_url) {
-                    Ok(client) => Some(client),
+                    Ok(client) => Some(client.with_country_tax(config.billing_country_tax.clone())),
                     Err(error) => {
                         tracing::error!(%error, "Stripe billing configuration is incomplete");
                         None
@@ -510,14 +511,26 @@ impl BillingService {
         let Some(lago) = self.lago.as_deref() else {
             return profile::get(&self.db, owner_id).await;
         };
-        profile::sync(
+        let value = profile::sync(
             &self.db,
             lago,
             self.stripe.as_ref(),
             owner_id,
             wallet.as_ref(),
         )
-        .await
+        .await?;
+        if let Some(key) = crate::services::audit_service::audit_chain_hmac_key() {
+            let _ = country_tax::reconcile_owner(
+                &self.db,
+                lago,
+                owner_id,
+                &self.config.billing_country_tax,
+                key,
+                self.config.billing_rate_cache_ttl_secs,
+            )
+            .await;
+        }
+        Ok(value)
     }
 
     pub async fn get_wallet(&self, owner_id: &str) -> AppResult<Option<BillingWallet>> {
@@ -554,6 +567,17 @@ impl BillingService {
             },
         )
         .await?;
+        if let Some(key) = crate::services::audit_service::audit_chain_hmac_key() {
+            let _ = country_tax::reconcile_owner(
+                &self.db,
+                lago,
+                owner_id,
+                &self.config.billing_country_tax,
+                key,
+                self.config.billing_rate_cache_ttl_secs,
+            )
+            .await;
+        }
         Ok(provisioned)
     }
 
@@ -844,7 +868,7 @@ impl BillingService {
 
     #[cfg(test)]
     pub(crate) fn with_stripe(mut self, stripe: stripe::Stripe) -> Self {
-        self.stripe = Some(stripe);
+        self.stripe = Some(stripe.with_country_tax(self.config.billing_country_tax.clone()));
         self
     }
 
@@ -1058,12 +1082,13 @@ impl BillingService {
         }
 
         let reservation = if self.config.billing_enabled {
-            let result = reservation::gate_and_reserve(
+            let result = reservation::gate_and_reserve_with_country(
                 &self.db,
                 self.lago.as_deref(),
                 &ctx,
                 self.config.billing_fail_closed,
                 self.config.billing_rate_cache_ttl_secs,
+                self.config.billing_country_tax.enabled,
             )
             .await;
             if result.is_err()

@@ -1630,6 +1630,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/billing/profiles/{owner_id}/release-tax-guard",
             post(handlers::admin_billing::release_profile_tax_guard),
         )
+        .route(
+            "/billing/country-tax/{owner_id}/reverify",
+            post(handlers::admin_billing::reverify_country_tax),
+        )
         .route("/billing/rates", get(handlers::admin_billing::get_rates))
         .route(
             "/billing/stripe/enroll",
@@ -2330,6 +2334,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/profile",
             get(handlers::billing::get_profile).put(handlers::billing::put_profile),
+        )
+        .route(
+            "/billing/country-tax",
+            get(handlers::billing::get_country_tax),
         )
         .route("/profile/sync", post(handlers::billing::sync_profile))
         .route("/wallet/view", get(handlers::billing::view_wallet))
