@@ -16,9 +16,12 @@ export function NyxBotPricing({
   useUiTranslation();
   const enabled = useFeature(FEATURE_FLAG.INFERENCE_PLATFORM_MODELS);
   const models = usePlatformModels();
-  const model = models.data?.pages
-    .flatMap((page) => page.models.map((row) => publicModelSchema.parse(row)))
-    .filter((row) => row.id === modelId)[0];
+  const selectedModel = modelId
+    ? models.data?.pages
+        .map((page) => page.models.find((row) => row.id === modelId))
+        .find((row) => row !== undefined)
+    : undefined;
+  const model = selectedModel ? publicModelSchema.parse(selectedModel) : undefined;
   const content = (
     <div className="space-y-3 py-3 type-secondary text-muted-foreground">
       <p>

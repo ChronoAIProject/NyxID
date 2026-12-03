@@ -80,8 +80,26 @@ it("keeps unavailable prices distinct from zero", async () => {
 });
 
 it("does not claim a missing selection when explaining pricing without a chosen model", async () => {
-  render(<QueryClientProvider client={new QueryClient()}><NyxBotPricing expanded /></QueryClientProvider>);
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+  client.setQueryData(["platform-models", "public", "owner"], {
+    pages: [{ models: [{ id: pricingModel.id, display_name: pricingModel.display_name }], next_after: null }],
+    pageParams: [""],
+  });
+  render(<QueryClientProvider client={client}><NyxBotPricing expanded /></QueryClientProvider>);
   expect(await screen.findByRole("link", { name: "View model prices" })).toBeInTheDocument();
   expect(screen.queryByText(/Selected model prices are unavailable/)).not.toBeInTheDocument();
   expect(screen.getByText(/Separately configured request or other orchestration fees/)).toBeInTheDocument();
+  expect(mock.get).not.toHaveBeenCalled();
+});
+
+it("validates only the selected model when other inventory rows are minimal", () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+  client.setQueryData(["platform-models", "public", "owner"], {
+    pages: [{ models: [{ id: "nyxid/other", display_name: "Other model" }, pricingModel], next_after: null }],
+    pageParams: [""],
+  });
+  render(<QueryClientProvider client={client}><NyxBotPricing modelId={pricingModel.id} expanded /></QueryClientProvider>);
+  expect(screen.getByText("0.000000000001 credits / input token")).toBeInTheDocument();
+  expect(screen.getByText("quality: standard")).toBeInTheDocument();
+  expect(mock.get).not.toHaveBeenCalled();
 });
