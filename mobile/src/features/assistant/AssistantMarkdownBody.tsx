@@ -12,7 +12,6 @@ import Markdown, {
   MarkdownIt,
   renderRules,
   type RenderRules,
-  type RenderFunction,
 } from "react-native-markdown-display";
 import * as WebBrowser from "expo-web-browser";
 import { useTheme } from "../../theme/ThemeContext";
@@ -72,14 +71,18 @@ function openLink(url: string) {
 // identity across streaming updates. A change of node type still remounts it.
 function replyRenderRules(overrides: RenderRules): RenderRules {
   const rules: RenderRules = {};
-  for (const [type, render] of Object.entries({
-    ...renderRules,
-    ...overrides,
-  })) {
+  const combined: RenderRules = { ...renderRules, ...overrides };
+  for (const type of Object.keys(combined)) {
+    const render = combined[type];
     if (!render) continue;
-    const stableRule: RenderFunction = (node, ...args) =>
-      render({ ...node, key: `${type}-${node.index ?? 0}` }, ...args);
-    rules[type] = stableRule;
+    rules[type] = (node, children, parents, styles, ...extra) =>
+      render(
+        { ...node, key: `${type}-${node.index ?? 0}` },
+        children,
+        parents,
+        styles,
+        ...extra,
+      );
   }
   return rules;
 }
