@@ -71,6 +71,14 @@ impl std::fmt::Debug for CreateProviderRequest {
 
 #[derive(Deserialize)]
 pub struct UpdateProviderRequest {
+    pub client_assertion: Option<ClientAssertionRequest>,
+    pub client_signing_key_pem: Option<zeroize::Zeroizing<String>>,
+    pub expected_signing_kid: Option<String>,
+
+    pub apex_profile: Option<ApexProfileRequest>,
+    pub apex_api_key: Option<zeroize::Zeroizing<String>>,
+    pub rotate_apex_signing_key: Option<bool>,
+    pub retire_apex_previous_keys: Option<bool>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub is_active: Option<bool>,
@@ -106,6 +114,71 @@ pub struct UpdateProviderRequest {
     /// Explicitly remove stored platform OAuth client credentials. Cannot be
     /// combined with `client_id`/`client_secret` in the same request.
     pub clear_client_credentials: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientAssertionRequest {
+    pub audience: Option<String>,
+    #[serde(default = "default_client_assertion_lifetime")]
+    pub lifetime_secs: i64,
+}
+
+fn default_client_assertion_lifetime() -> i64 {
+    crate::models::provider_config::ClientAssertionConfig::default().lifetime_secs
+}
+
+impl From<ClientAssertionRequest> for crate::models::provider_config::ClientAssertionConfig {
+    fn from(value: ClientAssertionRequest) -> Self {
+        Self {
+            audience: value.audience,
+            lifetime_secs: value.lifetime_secs,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ApexProfileRequest {
+    pub environment: crate::models::provider_config::ApexEnvironment,
+    pub resource_origin: Option<String>,
+    pub resources: Vec<ApexResourceRequest>,
+    pub token_lifetime_secs: Option<i64>,
+    #[serde(default)]
+    pub refresh_supported: bool,
+    #[serde(default)]
+    pub revocation_supported: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ApexResourceRequest {
+    pub catalog_service_id: String,
+    pub sandbox_get_paths: Vec<String>,
+    pub allowed_scopes: Vec<String>,
+    #[serde(default)]
+    pub default_scopes: Vec<String>,
+}
+
+impl From<ApexProfileRequest> for crate::models::provider_config::ApexProfile {
+    fn from(value: ApexProfileRequest) -> Self {
+        Self {
+            environment: value.environment,
+            resource_origin: value.resource_origin,
+            resources: value
+                .resources
+                .into_iter()
+                .map(|r| crate::models::provider_config::ApexResource {
+                    catalog_service_id: r.catalog_service_id,
+                    sandbox_get_paths: r.sandbox_get_paths,
+                    allowed_scopes: r.allowed_scopes,
+                    default_scopes: r.default_scopes,
+                })
+                .collect(),
+            token_lifetime_secs: value.token_lifetime_secs,
+            refresh_supported: value.refresh_supported,
+            revocation_supported: value.revocation_supported,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -173,6 +246,11 @@ fn validate_slug(slug: &str) -> AppResult<()> {
 
 #[derive(Debug, Serialize)]
 pub struct ProviderResponse {
+    pub apex_profile: Option<ApexProfileResponse>,
+    pub client_assertion: Option<ClientAssertionResponse>,
+    pub apex_setup: Option<crate::services::apex_oauth_service::ApexSetup>,
+    pub has_client_signing_key: bool,
+    pub has_apex_api_key: bool,
     pub id: String,
     pub slug: String,
     pub name: String,
@@ -211,6 +289,67 @@ pub struct ProviderResponse {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ClientAssertionResponse {
+    pub audience: Option<String>,
+    pub lifetime_secs: i64,
+    pub revision: i64,
+    pub signing_kid: String,
+    pub public_jwks: Vec<serde_json::Value>,
+}
+
+impl From<&crate::models::provider_config::ClientAssertionConfig> for ClientAssertionResponse {
+    fn from(value: &crate::models::provider_config::ClientAssertionConfig) -> Self {
+        Self {
+            audience: value.audience.clone(),
+            lifetime_secs: value.lifetime_secs,
+            revision: value.revision,
+            signing_kid: value.signing_kid.clone(),
+            public_jwks: value.public_jwks.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApexProfileResponse {
+    pub environment: crate::models::provider_config::ApexEnvironment,
+    pub resource_origin: Option<String>,
+    pub resources: Vec<ApexResourceResponse>,
+    pub token_lifetime_secs: Option<i64>,
+    pub refresh_supported: bool,
+    pub revocation_supported: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApexResourceResponse {
+    pub catalog_service_id: String,
+    pub sandbox_get_paths: Vec<String>,
+    pub allowed_scopes: Vec<String>,
+    pub default_scopes: Vec<String>,
+}
+
+impl From<&crate::models::provider_config::ApexProfile> for ApexProfileResponse {
+    fn from(value: &crate::models::provider_config::ApexProfile) -> Self {
+        Self {
+            environment: value.environment.clone(),
+            resource_origin: value.resource_origin.clone(),
+            resources: value
+                .resources
+                .iter()
+                .map(|r| ApexResourceResponse {
+                    catalog_service_id: r.catalog_service_id.clone(),
+                    sandbox_get_paths: r.sandbox_get_paths.clone(),
+                    allowed_scopes: r.allowed_scopes.clone(),
+                    default_scopes: r.default_scopes.clone(),
+                })
+                .collect(),
+            token_lifetime_secs: value.token_lifetime_secs,
+            refresh_supported: value.refresh_supported,
+            revocation_supported: value.revocation_supported,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct RevocationConfigResponse {
     pub effect_scope: Option<crate::models::provider_config::RevocationEffectScope>,
     pub request_encoding: String,
@@ -235,6 +374,11 @@ fn provider_to_response(p: crate::models::provider_config::ProviderConfig) -> Pr
     let revocation = crate::services::oauth_revocation::effective_revocation(&p);
 
     ProviderResponse {
+        apex_profile: p.apex_profile.as_ref().map(Into::into),
+        client_assertion: p.client_assertion.as_ref().map(Into::into),
+        apex_setup: crate::services::apex_oauth_service::setup(&p),
+        has_client_signing_key: p.client_signing_key_encrypted.is_some(),
+        has_apex_api_key: p.apex_api_key_encrypted.is_some(),
         id: p.id,
         slug: p.slug,
         name: p.name,
@@ -680,9 +824,10 @@ pub async fn update_provider(
 ) -> AppResult<Json<ProviderResponse>> {
     let authority = catalog_authority::require_catalog_writer(&state, &auth_user).await?;
     // A Catalog Manager's write applies only to the version it was checked against.
-    let mut checked_version = None;
+    let mut checked_snapshot = None;
     if authority == CatalogAuthority::CatalogManager {
-        let provider = provider_service::get_provider(&state.db, &provider_id).await?;
+        let (provider, snapshot) =
+            provider_service::observe_provider(&state.db, &provider_id).await?;
         catalog_authority::check_provider_update(
             &state,
             &auth_user.user_id.to_string(),
@@ -690,7 +835,7 @@ pub async fn update_provider(
             &body,
         )
         .await?;
-        checked_version = Some(provider.updated_at);
+        checked_snapshot = Some(snapshot);
     }
 
     // SSRF validation on URLs if provided
@@ -731,7 +876,24 @@ pub async fn update_provider(
         body.api_key_url.as_deref(),
     )?;
 
+    if body.client_assertion.is_some()
+        || body.client_signing_key_pem.is_some()
+        || body.expected_signing_kid.is_some()
+        || body.apex_profile.is_some()
+        || body.apex_api_key.is_some()
+        || body.rotate_apex_signing_key.is_some()
+        || body.retire_apex_previous_keys.is_some()
+    {
+        require_admin(&state, &auth_user).await?;
+    }
     let updates = provider_service::ProviderUpdateInput {
+        client_assertion: body.client_assertion.map(Into::into),
+        client_signing_key_pem: body.client_signing_key_pem,
+        expected_signing_kid: body.expected_signing_kid,
+        apex_profile: body.apex_profile.map(Into::into),
+        apex_api_key: body.apex_api_key,
+        rotate_apex_signing_key: body.rotate_apex_signing_key,
+        retire_apex_previous_keys: body.retire_apex_previous_keys,
         name: body.name,
         description: body.description,
         is_active: body.is_active,
@@ -765,14 +927,14 @@ pub async fn update_provider(
     let cleared_credentials = updates.clear_client_credentials == Some(true);
     let set_client_credentials = updates.client_id.is_some() || updates.client_secret.is_some();
 
-    let updated = match checked_version {
-        Some(version) => {
-            provider_service::update_provider_if_unchanged(
+    let updated = match checked_snapshot {
+        Some(snapshot) => {
+            provider_service::update_provider_if_observed(
                 &state.db,
                 &state.encryption_keys,
                 &provider_id,
                 updates,
-                Some(version),
+                snapshot,
             )
             .await?
         }
@@ -929,6 +1091,26 @@ pub async fn link_service(
     ))
 }
 
+/// APEX client keys are a separate trust domain from NyxID login/OIDC keys.
+pub async fn apex_jwks(
+    State(state): State<AppState>,
+    Path(provider_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let provider = provider_service::get_provider(&state.db, &provider_id).await?;
+    if !provider.is_active
+        || provider.apex_profile.is_none()
+        || provider.client_signing_key_encrypted.is_none()
+    {
+        return Err(AppError::NotFound("APEX client JWKS not found".into()));
+    }
+    let assertion = provider
+        .client_assertion
+        .filter(|c| !c.signing_kid.is_empty() && !c.public_jwks.is_empty())
+        .ok_or_else(|| AppError::NotFound("APEX client JWKS not found".into()))?;
+    let keys: Vec<_> = assertion.public_jwks.into_iter().map(|j| serde_json::json!({"kty":j["kty"],"crv":j["crv"],"x":j["x"],"y":j["y"],"kid":j["kid"],"use":"sig","alg":"ES256"})).collect();
+    Ok(Json(serde_json::json!({"keys":keys})))
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -936,8 +1118,62 @@ mod tests {
     use super::{UpdateProviderRequest, provider_has_oauth_config, provider_to_response};
     use crate::models::provider_config::{ProviderConfig, RevocationConfig};
 
+    #[test]
+    fn signed_client_dtos_reject_server_owned_request_fields_and_project_responses() {
+        let request: UpdateProviderRequest = serde_json::from_value(serde_json::json!({
+            "client_assertion":{"audience":"https://fixture.example/token"},
+            "apex_profile":{"environment":"sandbox","resources":[]}
+        }))
+        .unwrap();
+        assert_eq!(
+            request.client_assertion.as_ref().unwrap().lifetime_secs,
+            120
+        );
+        for (name, value) in [
+            ("revision", serde_json::json!(4)),
+            ("public_jwks", serde_json::json!([])),
+            ("signing_kid", serde_json::json!("fake-kid")),
+        ] {
+            let mut settings = serde_json::json!({"audience":"https://fixture.example/token"});
+            settings[name] = value;
+            assert!(
+                serde_json::from_value::<UpdateProviderRequest>(
+                    serde_json::json!({"client_assertion":settings})
+                )
+                .is_err()
+            );
+        }
+        let mut provider = make_provider("oauth2");
+        provider.client_assertion = request.client_assertion.map(Into::into);
+        provider.apex_profile = request.apex_profile.map(Into::into);
+        let response = serde_json::to_value(provider_to_response(provider)).unwrap();
+        let settings = response["client_assertion"].as_object().unwrap();
+        assert_eq!(settings.len(), 5);
+        for name in [
+            "audience",
+            "lifetime_secs",
+            "revision",
+            "public_jwks",
+            "signing_kid",
+        ] {
+            assert!(settings.contains_key(name));
+        }
+        assert_eq!(
+            response["apex_profile"],
+            serde_json::json!({
+                "environment":"sandbox", "resource_origin":null,"resources":[],
+                "token_lifetime_secs":null,"refresh_supported":false,"revocation_supported":false
+            })
+        );
+        assert!(response.get("client_signing_key_encrypted").is_none());
+    }
+
     fn make_provider(provider_type: &str) -> ProviderConfig {
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "provider-1".to_string(),
             slug: "provider-1".to_string(),

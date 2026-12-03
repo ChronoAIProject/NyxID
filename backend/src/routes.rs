@@ -3314,6 +3314,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             delete(handlers::assistant_team::delete_memory),
         )
         .route(
+            "/nyxagent/settings/organizations",
+            get(handlers::assistant_team::get_organization_limits),
+        )
+        .route(
+            "/nyxagent/settings/organizations/{org_id}",
+            axum::routing::put(handlers::assistant_team::update_organization_limit),
+        )
+        .route(
             "/nyxagent/settings",
             get(handlers::assistant_team::get_settings)
                 .put(handlers::assistant_team::update_settings),
@@ -4190,6 +4198,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::oidc_discovery::oauth_authorization_server_metadata),
         )
         .route("/jwks.json", get(handlers::oidc_discovery::jwks))
+        .route(
+            "/apex/{provider_id}/jwks.json",
+            get(handlers::providers::apex_jwks),
+        )
         .route(
             "/oauth-protected-resource",
             get(handlers::oidc_discovery::oauth_protected_resource),

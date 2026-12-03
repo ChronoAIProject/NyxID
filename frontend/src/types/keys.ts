@@ -262,6 +262,7 @@ export interface CatalogEntry {
    * read-only section.
    */
   readonly default_request_headers?: readonly DefaultRequestHeader[] | null;
+  readonly token_endpoint_auth_method?: string | null;
 }
 
 export interface RevocationCapability {

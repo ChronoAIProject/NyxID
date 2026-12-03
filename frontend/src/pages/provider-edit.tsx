@@ -701,7 +701,7 @@ function ProviderEditForm({ source }: { readonly source: ProviderConfig }) {
 
             {(isOAuth || isDeviceCode) && (
               <div className="space-y-2 rounded-md border border-border p-3 text-13">
-                <FormField
+                {provider.token_endpoint_auth_method !== "private_key_jwt" && <FormField
                   control={form.control}
                   name="token_endpoint_auth_method"
                   render={({ field }) => (
@@ -736,7 +736,7 @@ function ProviderEditForm({ source }: { readonly source: ProviderConfig }) {
                       <FormMessage />
                     </FormItem>
                   )}
-                />
+                />}
                 {isDeviceCode && (
                   <p>{translateUi("Device code format: ")}{provider.device_code_format}</p>
                 )}

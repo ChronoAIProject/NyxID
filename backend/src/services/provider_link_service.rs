@@ -173,6 +173,9 @@ pub(super) async fn link_in_session(
             "Service is already linked to another provider".into(),
         ));
     }
+    if provider.apex_profile.is_some() {
+        super::apex_oauth_service::validate_catalog(&provider, &service)?;
+    }
     if provider.requires_gateway_url && service.platform_key.as_ref().is_some_and(|c| c.enabled) {
         return Err(AppError::ValidationError(
             "Gateway providers cannot use a platform key".into(),

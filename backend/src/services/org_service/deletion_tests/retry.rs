@@ -253,6 +253,13 @@ async fn rich_fixture() -> (Fixture, Vec<(String, Document)>) {
         .await
         .unwrap();
     inventory.push(("org_memberships".into(), doc! {"org_user_id":&f.org}));
+    f.state
+        .db
+        .collection(crate::models::assistant_settings::COLLECTION_NAME)
+        .insert_one(crate::models::assistant_settings::AssistantSettings::defaults(&f.org))
+        .await
+        .unwrap();
+    inventory.push(("assistant_settings".into(), doc! {"_id":&f.org}));
     inventory.push(("users".into(), doc! {"_id":&f.org}));
     inventory.push(("approval_requests".into(), doc! {"user_id":&f.org}));
     inventory.push(("user_service_connections".into(), doc! {"user_id":&f.org}));
