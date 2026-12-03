@@ -44,7 +44,7 @@ export function SkillsetContent({ data }: { readonly data: SkillsetOverviewData 
         </li>)}</ol>
       </div>
       {(data.outline.needs || data.outline.produces) && <dl className="space-y-2 type-body">{data.outline.needs && <div><dt className="type-row-title">{t("Needs")}</dt><dd className="text-muted-foreground">{data.outline.needs}</dd></div>}{data.outline.produces && <div><dt className="type-row-title">{t("Produces")}</dt><dd className="text-muted-foreground">{data.outline.produces}</dd></div>}</dl>}
-      {data.details && <div className="space-y-3 break-words type-body text-muted-foreground"><MarkdownContent text={data.details} /></div>}
+      {data.details && <div className="space-y-3 break-words type-body text-muted-foreground"><MarkdownContent text={data.details} nestedHeadings /></div>}
     </> : <pre className="whitespace-pre-wrap break-words font-sans type-body text-muted-foreground">{data.instructions}</pre>}
     <div className="space-y-3"><h3 className="type-card-title">{t("Members")}</h3><ul className="divide-y divide-hairline rounded-lg border border-hairline">{data.members.map((member) => <li key={member.skill_id} className="space-y-1 px-3 py-3"><p className="type-row-title">{member.name} <span className="type-secondary text-text-tertiary">{member.version}</span></p>{member.description && <p className="type-body text-muted-foreground">{member.description}</p>}</li>)}</ul><p className="type-secondary text-text-tertiary">{t("{{count}} transitive dependencies", { count: data.transitive_count })}</p></div>
   </section>;

@@ -80,10 +80,12 @@ it("does not mount the pinned reader until first expansion and reuses it after c
   expect(request).toHaveBeenCalledTimes(1);
 });
 it("renders remote Markdown images as safe links without browser image fetches", async () => {
-  request.mockResolvedValue({ ...overview(), details: "## Details\n![Source image](https://example.test/tracking.png)\n\n[Unsafe link](javascript:alert(1))" });
+  request.mockResolvedValue({ ...overview(), details: "## Details\n### Source reference\n![Source image](https://example.test/tracking.png)\n\n[Unsafe link](javascript:alert(1))" });
   render(<SkillsetOverview template={template} setupId={setup} />);
   const link = await screen.findByRole("link", { name: "Source image" });
   expect(link).toHaveAttribute("href", "https://example.test/tracking.png");
   expect(document.querySelector("img")).toBeNull();
   expect(screen.queryByRole("link", { name: "Unsafe link" })).toBeNull();
+  expect(screen.getByRole("heading", { name: "Details", level: 3 })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Source reference", level: 4 })).toBeVisible();
 });

@@ -1,4 +1,5 @@
 import type { ChatMessage } from "./chat-types";
+import { GALLERY_SKILL_NOTICE } from "./nyxbot-labels";
 
 export function skillsetWorkflowState(launch: string, messages: readonly ChatMessage[], working: boolean) {
   if (working) return "working";
@@ -6,7 +7,7 @@ export function skillsetWorkflowState(launch: string, messages: readonly ChatMes
   if (launch === "cancelled") return "cancelled";
   if (launch === "unavailable") return "unavailable";
   const firstEvent = messages.find((message) => message.role === "event");
-  const opening = firstEvent?.content.includes("Started a skill from the NyxBot template gallery.") ? firstEvent.turnId : undefined;
+  const opening = firstEvent?.content.includes(GALLERY_SKILL_NOTICE) ? firstEvent.turnId : undefined;
   const replies = [...messages].reverse().filter((message) => message.role === "assistant");
   const openingReply = opening ? replies.find((message) => message.turnId === opening) : undefined;
   if (openingReply?.status === "stopped" || openingReply?.errorCode === "cancelled") return "cancelled";

@@ -108,6 +108,8 @@ tool listing. Guests, collaboration, shared-agent and organization-guest lanes
 never receive or execute it. With no skillsets, the tool list and stable
 instructions remain byte-identical. A compact untrusted-guidance block lists
 attached identities only when they exist.
+`nyxid__skillset_read` is a read in the owner-action classifier, so it raises no
+action card in any access mode or under the webhook `changes` floor.
 
 Without `member`, the reader requests the exact skillset closure with exactly
 `version=<pinned version>`, checks the master SHA-256 and pinned closure, and pages
