@@ -157,6 +157,9 @@ pub enum AppError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    #[error("Skillset selection changed; reload or manage attached skillsets")]
+    SkillsetConflict(skill_read::SkillsetConflictReason),
+
     #[error("Conflict: {message}")]
     CmaSandboxSlotOccupied {
         message: &'static str,
@@ -985,6 +988,7 @@ impl AppError {
             Self::CrashReportConsentRequired => StatusCode::FORBIDDEN,
             Self::NotFound(_) | Self::MonitoringNotConfigured => StatusCode::NOT_FOUND,
             Self::Conflict(_)
+            | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. }
@@ -1245,6 +1249,7 @@ impl AppError {
             | Self::AssistantMissingAccess(_) => 1002,
             Self::NotFound(_) => 1003,
             Self::Conflict(_)
+            | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. } => 1004,
@@ -1553,6 +1558,7 @@ impl AppError {
             Self::AssistantMissingAccess(_) => "missing_access",
             Self::NotFound(_) => "not_found",
             Self::Conflict(_)
+            | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. } => "conflict",
@@ -1884,6 +1890,7 @@ impl AppError {
             )),
             AppError::CmaSandboxSlotOccupied { details, .. } => Some(details.as_ref().clone()),
             AppError::SkillPublication(failure) => Some(serde_json::json!(failure)),
+            AppError::SkillsetConflict(reason) => Some(serde_json::json!({"reason": reason})),
             AppError::MemoryWrite(reason) => {
                 Some(serde_json::json!({"reason": reason, "category": reason.category()}))
             }

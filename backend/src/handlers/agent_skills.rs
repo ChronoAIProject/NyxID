@@ -406,6 +406,7 @@ impl Reader<'_> {
             reader: self,
             agent,
             root: None,
+            skillset: None,
         }
     }
 
@@ -532,6 +533,7 @@ impl OrnnReader for AgentOwnerReader<'_> {
                 reader: self.reader,
                 agent: self.agent,
                 root: None,
+                skillset: None,
             }
             .get(path)
             .await;
@@ -550,14 +552,18 @@ struct BoundSkillReader<'a> {
     reader: &'a Reader<'a>,
     agent: &'a crate::models::assistant_agent::AssistantAgent,
     root: Option<&'a crate::models::catalog_skill_revision::SkillReference>,
+    skillset: Option<&'a crate::models::ornn_skillset::SkillsetReference>,
 }
 
 #[async_trait::async_trait]
 impl skills::OrnnReader for BoundSkillReader<'_> {
     async fn get(&self, path: &str) -> AppResult<Vec<u8>> {
-        self.classified(http::Method::GET, path, Vec::new())
-            .await
-            .into_skill_read_result()
+        let outcome = self.classified(http::Method::GET, path, Vec::new()).await;
+        if self.skillset.is_some() {
+            crate::services::agent_skillset_service::read_result(outcome)
+        } else {
+            outcome.into_skill_read_result()
+        }
     }
 
     async fn request(&self, method: http::Method, path: &str, body: Vec<u8>) -> AppResult<Vec<u8>> {
@@ -569,6 +575,31 @@ impl skills::OrnnReader for BoundSkillReader<'_> {
     async fn classified(&self, method: http::Method, path: &str, body: Vec<u8>) -> OrnnOutcome {
         if method != http::Method::GET || !body.is_empty() {
             return OrnnOutcome::LocalRefusal(OrnnLocalRefusal::OperationNotAllowed);
+        }
+        if let Some(reference) = self.skillset {
+            let (route, query) = path
+                .split_once('?')
+                .map_or((path, None), |(route, query)| (route, Some(query)));
+            if !crate::services::agent_skillset_service::allows(
+                reference,
+                method.as_str(),
+                route,
+                query,
+            ) {
+                return OrnnOutcome::LocalRefusal(OrnnLocalRefusal::OperationNotAllowed);
+            }
+            return AgentOwnerReader {
+                bound_downloads: true,
+                reader: self.reader,
+                agent: self.agent,
+            }
+            .fetch(
+                method,
+                path,
+                body,
+                Some(OrnnSkillRead::skillset(&self.agent.id, reference.clone())),
+            )
+            .await;
         }
         let root = if let Some(root) = self.root {
             if !system::allows_download(root, path) {
@@ -896,7 +927,17 @@ fn ornn_operation_allowed(
                         "scope" | "mode" | "pageSize" | "page" | "q"
                     )
                 });
-        return search_query
+        let skillset_read = segments.len() >= 4
+            && segments[0] == "api"
+            && segments[1] == "v1"
+            && segments[2] == "skillsets"
+            && segments[3].parse::<uuid::Uuid>().is_ok()
+            && ((segments.len() == 4 && version_query)
+                || (segments.len() == 5
+                    && ((segments[4] == "closure" && version_query)
+                        || (segments[4] == "versions" && query.is_empty()))));
+        return skillset_read
+            || search_query
             || (segments.len() == 4
                 && segments[0] == "api"
                 && segments[1] == "v1"
@@ -1003,6 +1044,219 @@ pub async fn get(
     ))
 }
 
+pub async fn remove_skillsets(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(input): Json<crate::services::agent_skillset_service::Selection>,
+) -> AppResult<Json<skills::SkillsResponse>> {
+    require_skill_maintainer_session(&auth)?;
+    let owner = auth.user_id.to_string();
+    crate::services::assistant_nyxagent::require_enabled(&state.db, &owner).await?;
+    let agent = team::agent(&state.db, &owner, &id).await?;
+    crate::services::org_agent_service::require_maintain(&state.db, &owner, &agent).await?;
+    let actor = crate::services::audit_service::AuditActor::from_auth_user(&auth);
+    crate::services::agent_skillset_service::remove(&state.db, &actor, agent, input).await?;
+    Ok(Json(
+        system::response(
+            &state.db,
+            &owner,
+            team::agent(&state.db, &owner, &id).await?,
+        )
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewQuery {
+    setup: Option<String>,
+    conversation: Option<String>,
+}
+
+pub async fn template_overview(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(slug): Path<String>,
+    Query(query): Query<OverviewQuery>,
+) -> AppResult<Json<Value>> {
+    super::login_client_context::require_first_party_human(&auth)?;
+    let owner = auth.user_id.to_string();
+    crate::services::assistant_nyxagent::require_enabled(&state.db, &owner).await?;
+    tokio::time::timeout(
+        crate::services::agent_skillset_service::DEADLINE,
+        template_overview_inner(&state, &owner, &slug, query),
+    )
+    .await
+    .map_err(|_| AppError::ServicePoolInfrastructureUnavailable)?
+    .map(Json)
+}
+
+async fn template_overview_inner(
+    state: &AppState,
+    owner: &str,
+    slug: &str,
+    query: OverviewQuery,
+) -> AppResult<Value> {
+    use crate::{
+        models::{
+            assistant_agent::{AssistantAgent, COLLECTION_NAME as AGENTS},
+            assistant_conversation::{AssistantConversation, GallerySkillState},
+        },
+        services::{
+            agent_skillset_service as sets, assistant_nyxagent as engine,
+            assistant_skill_templates as gallery,
+        },
+    };
+    use mongodb::bson::doc;
+    let template = gallery::get(slug)?;
+    let explicit = query.conversation.is_some();
+    let row = if let Some(id) = query.conversation {
+        Some(
+            engine::get_public(&state.db, owner, &id)
+                .await
+                .map_err(|error| {
+                    if matches!(error, AppError::NotFound(_)) {
+                        AppError::SkillRead(SkillReadReason::SkillNotBound)
+                    } else {
+                        error
+                    }
+                })?,
+        )
+    } else if let Some(setup) = query.setup {
+        let id = gallery::conversation_id(owner, slug, &setup)?;
+        match engine::get_public(&state.db, owner, &id).await {
+            Ok(row) => Some(row),
+            Err(AppError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    if explicit
+        && !row.as_ref().is_some_and(|row| match gallery::launch(row) {
+            Some(gallery::GalleryLaunch::Skill(v)) => v.slug == slug,
+            Some(gallery::GalleryLaunch::Skillset(v)) => v.slug == slug,
+            None => false,
+        })
+    {
+        return Err(AppError::SkillRead(SkillReadReason::SkillNotBound));
+    }
+    let agent = state
+        .db
+        .collection::<AssistantAgent>(AGENTS)
+        .find_one(doc! {"user_id":owner,"kind":"nyxbot","destroyed_at":null})
+        .await?;
+    let last_reply = if let Some(row) = row.as_ref().filter(|row| row.active_turn.is_none()) {
+        use crate::models::assistant_message::COLLECTION_NAME as MESSAGES;
+        state
+            .db
+            .collection::<mongodb::bson::Document>(MESSAGES)
+            .find_one(doc! {"user_id":owner,"conversation_id":&row.id,"role":"assistant"})
+            .sort(doc! {"seq":-1})
+            .projection(doc! {"error_code":1,"status":1})
+            .await?
+    } else {
+        None
+    };
+    let launch = row.as_ref().map(|row: &AssistantConversation| {
+        let launch = gallery::launch(row);
+        let live = launch.is_some_and(|launch| {
+            agent
+                .as_ref()
+                .is_some_and(|agent| gallery::matches_agent(launch, agent))
+        });
+        let state = if !live {
+            "unavailable"
+        } else if row.active_turn.is_some() {
+            "running"
+        } else {
+            match launch.map(|v| v.state()) {
+                Some(GallerySkillState::Queued) if gallery::queued_opening(row) => "queued",
+                Some(GallerySkillState::Admitted)
+                    if last_reply.as_ref().is_some_and(|reply| {
+                        reply.get_str("error_code").ok() == Some("cancelled")
+                            || reply.get_str("status").ok() == Some("stopped")
+                    }) =>
+                {
+                    "cancelled"
+                }
+                Some(GallerySkillState::Admitted) => "settled",
+                Some(GallerySkillState::Cancelled) => "cancelled",
+                _ => "unavailable",
+            }
+        };
+        json!({"conversation_id":row.id,"state":state})
+    });
+    let reader = Reader {
+        state,
+        person: owner,
+        thread_key: None,
+        scopes: None,
+        chat: None,
+    };
+    if let Some(legacy) = row.as_ref().and_then(|row| row.gallery_skill.as_ref()) {
+        let preview = skills::preview_pinned(&reader, &legacy.reference).await?;
+        let publisher = skills::publisher_kind(&state.db, &preview).await;
+        let mut value = skills::catalog_preview(&preview, publisher);
+        value["kind"] = json!("skill");
+        value["template"] = json!({"slug":slug,"title":template.title});
+        value["launch"] = json!(launch);
+        return Ok(value);
+    }
+    if template.kind == gallery::TemplateKind::Skill && !explicit {
+        let preview = skills::preview(&reader, &template.skill_id, &template.version).await?;
+        template.verify(&preview.reference)?;
+        let publisher = skills::publisher_kind(&state.db, &preview).await;
+        let mut value = skills::catalog_preview(&preview, publisher);
+        value["kind"] = json!("skill");
+        value["template"] = json!({"slug":slug,"title":template.title});
+        value["launch"] = json!(launch);
+        return Ok(value);
+    }
+    let frozen = row
+        .as_ref()
+        .and_then(|row| row.gallery_skillset.as_ref())
+        .map(|launch| &launch.reference);
+    let (id, version, digest, sha) = if let Some(pin) = frozen {
+        (
+            &pin.skillset_id,
+            &pin.version,
+            &pin.digest,
+            &pin.instructions_sha256,
+        )
+    } else {
+        (
+            template.skillset_id.as_ref().ok_or_else(sets::mismatch)?,
+            &template.version,
+            template.digest.as_ref().ok_or_else(sets::mismatch)?,
+            template
+                .instructions_sha256
+                .as_ref()
+                .ok_or_else(sets::mismatch)?,
+        )
+    };
+    let preview = sets::preview(&reader, id, version, Some((digest, sha)), false).await?;
+    let publisher = skills::publisher_kind_for_author(&state.db, preview.author.as_ref()).await;
+    let attachment = if let Some(agent) = agent.as_ref() {
+        match agent
+            .skillsets
+            .iter()
+            .find(|pin| pin.skillset_id == preview.reference.skillset_id)
+        {
+            Some(pin) if sets::same_identity(pin, &preview.reference) => "attached",
+            Some(_) => "different_pin",
+            None if agent.skillsets.len() >= sets::MAX_AGENT_SKILLSETS => "capacity_full",
+            None => "not_attached",
+        }
+    } else {
+        "not_attached"
+    };
+    Ok(
+        json!({"kind":"skillset","template":{"slug":slug,"title":template.title},"reference":preview.reference,"description":preview.description,"author":skills::publisher_value(preview.author.as_ref(),publisher),"outline":preview.outline,"details":preview.details,"instructions":preview.instructions,"members":preview.members,"transitive_count":preview.reference.closure.len()-preview.reference.direct_member_ids.len(),"attachment":{"state":attachment,"agent_id":agent.map(|agent|agent.id)},"launch":launch}),
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GalleryStart {
@@ -1037,18 +1291,56 @@ pub async fn start_template(
                 scopes: None,
                 chat: None,
             };
-            let preview = skills::preview(&reader, &template.skill_id, &template.version).await?;
             let actor = crate::services::audit_service::AuditActor::from_auth_user(&auth);
-            let prepared = gallery::prepare(
-                &state.db,
-                &state.encryption_keys,
-                &actor,
-                &id,
-                &slug,
-                template,
-                preview,
-            )
-            .await;
+            let prepared = if template.kind == gallery::TemplateKind::Skillset {
+                use crate::services::agent_skillset_service as sets;
+                tokio::time::timeout(sets::DEADLINE, async {
+                    crate::services::security_readiness_service::require_serving(
+                        &state.db,
+                        sets::READINESS,
+                    )
+                    .await?;
+                    let preview = sets::preview(
+                        &reader,
+                        template.skillset_id.as_deref().ok_or_else(sets::mismatch)?,
+                        &template.version,
+                        Some((
+                            template.digest.as_deref().ok_or_else(sets::mismatch)?,
+                            template
+                                .instructions_sha256
+                                .as_deref()
+                                .ok_or_else(sets::mismatch)?,
+                        )),
+                        true,
+                    )
+                    .await?;
+                    gallery::prepare_skillset(
+                        &state.db,
+                        &state.encryption_keys,
+                        &actor,
+                        &id,
+                        &slug,
+                        template,
+                        preview,
+                    )
+                    .await
+                })
+                .await
+                .unwrap_or(Err(AppError::ServicePoolInfrastructureUnavailable))
+            } else {
+                let preview =
+                    skills::preview(&reader, &template.skill_id, &template.version).await?;
+                gallery::prepare(
+                    &state.db,
+                    &state.encryption_keys,
+                    &actor,
+                    &id,
+                    &slug,
+                    template,
+                    preview,
+                )
+                .await
+            };
             if let Err(error) = prepared
                 && engine::get(&state.db, &owner, &id).await.is_err()
             {
@@ -1522,6 +1814,46 @@ pub(crate) async fn dispatch(
                 json!(preview)
             }
         }
+        "skillset_read" => {
+            use crate::services::agent_skillset_service as sets;
+            if !sets::owner_lane(chat) {
+                return Err(AppError::SkillRead(SkillReadReason::SkillNotBound));
+            }
+            let agent = team::agent(db, &chat.user_id, &chat.agent_id).await?;
+            let reference = sets::resolve(&agent, arg(args, "skillset"))
+                .ok_or(AppError::SkillRead(SkillReadReason::SkillNotBound))?;
+            if let Some(turn) = chat.turn_id.as_deref() {
+                crate::services::assistant_skill_templates::verify_opening_skillset(
+                    db,
+                    &chat.conversation_id,
+                    turn,
+                    &agent,
+                )
+                .await?;
+            }
+            let reader = Reader {
+                state,
+                person: &chat.user_id,
+                thread_key: Some(&chat.api_key_id),
+                scopes: Some(&agent.operation_scopes),
+                chat: Some(std::sync::Arc::new(chat.clone())),
+            };
+            sets::read(
+                &BoundSkillReader {
+                    reader: &reader,
+                    agent: &agent,
+                    root: None,
+                    skillset: Some(reference),
+                },
+                &agent,
+                reference,
+                args["member"].as_str(),
+                args["path"].as_str(),
+                args["offset"].as_u64().unwrap_or(0) as usize,
+                args["source_fingerprint"].as_str(),
+            )
+            .await?
+        }
         "skill_read" => {
             let agent = team::agent(db, &chat.user_id, &chat.agent_id).await?;
             crate::services::org_agent_service::require_use(db, &chat.user_id, &agent).await?;
@@ -1583,6 +1915,7 @@ pub(crate) async fn dispatch(
                         reader: &reader,
                         agent: &agent,
                         root: Some(root),
+                        skillset: None,
                     },
                     &view,
                     args,
@@ -2385,3 +2718,7 @@ mod org_owner_tests;
 #[cfg(test)]
 #[path = "agent_skills/channel_guest_tests.rs"]
 mod channel_guest_tests;
+
+#[cfg(test)]
+#[path = "agent_skillsets_tests.rs"]
+mod skillset_tests;

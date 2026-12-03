@@ -387,3 +387,30 @@ session to the original local tab. The selected skillset opens its NyxBot
 overview; Start opens its private thread. Single-skill entries retain their
 opening-event launch. The preview uses
 the signed-in person’s live skills and chat account.
+
+### Printing a published skillset pin
+
+Maintainers fetch the exact revision's live responses through their own Ornn
+access, then use the server's canonical verifier to print the catalog pin. The
+ignored test prints only `{skillsetId, version, digest, instructionsSha256}` with
+an `NYXID_SKILLSET_PIN` prefix; it does not publish or change registry content.
+Run from the repository root, substituting a real GUID and literal revision:
+
+```sh
+pin_id='<skillset-guid>'
+pin_version='1.0'
+pin_dir=$(mktemp -d)
+nyxid proxy request ornn-api "/api/v1/skillsets/$pin_id?version=$pin_version" \
+  --method GET --output json > "$pin_dir/detail.json"
+nyxid proxy request ornn-api "/api/v1/skillsets/$pin_id/closure?version=$pin_version" \
+  --method GET --output json > "$pin_dir/closure.json"
+NYXID_SKILLSET_PIN_ID="$pin_id" NYXID_SKILLSET_PIN_VERSION="$pin_version" \
+NYXID_SKILLSET_PIN_DETAIL="$pin_dir/detail.json" \
+NYXID_SKILLSET_PIN_CLOSURE="$pin_dir/closure.json" \
+  cargo test -p nyxid --bins print_skillset_pin_from_live_responses -- --ignored --nocapture
+rm -r "$pin_dir"
+```
+
+Apply the local build admission gate to the Cargo command where required. A
+missing GUID/hash, conflicting closure or disagreement between the two responses
+refuses the pin. Only verified published pins enter the shared production catalog.

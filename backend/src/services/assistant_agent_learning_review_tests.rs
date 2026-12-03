@@ -910,6 +910,8 @@ fn approval_refuses_non_owner_guest_and_non_orchestrator() {
         skills: Vec::new(),
         skills_revision: 0,
         system_skill_overrides: Default::default(),
+        skillsets: Vec::new(),
+        skillset_metadata: Default::default(),
         skill_metadata: Default::default(),
         operation_scope_revisions: Default::default(),
         machine_node_ids: Vec::new(),

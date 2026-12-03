@@ -3044,6 +3044,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/nyxagent/drafts", post(handlers::assistant_uploads::draft))
         .route(
+            "/nyxagent/skill-templates/{slug}/overview",
+            get(handlers::agent_skills::template_overview),
+        )
+        .route(
             "/nyxagent/skill-templates/{slug}/start",
             post(handlers::agent_skills::start_template)
                 .layer(axum::extract::DefaultBodyLimit::max(256)),
@@ -3184,6 +3188,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/nyxagent/agents/{id}/system-skills/{skill_id}",
             put(handlers::assistant_system_skills::toggle),
+        )
+        .route(
+            "/nyxagent/agents/{id}/skillsets",
+            put(handlers::agent_skills::remove_skillsets),
         )
         .route(
             "/nyxagent/agents/{id}/skills",

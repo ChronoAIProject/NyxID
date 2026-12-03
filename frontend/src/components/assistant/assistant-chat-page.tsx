@@ -106,7 +106,7 @@ import { markChatActivity } from "@/lib/assistant/connect-watch";
 import { directAssistantTransport } from "@/lib/assistant/direct-transport";
 import { parseAssistantSearch } from "@/lib/assistant/search";
 import { findSkillTemplate } from "@/lib/assistant/skill-templates";
-import { SkillTemplateOverview } from "./skill-template-overview";
+import { SkillsetOverview } from "./skillset-overview";
 import {
   useAssistantOnboarding,
   useHideSuggestions,
@@ -1019,14 +1019,23 @@ function NyxAgentThreadPage() {
   }, [home, chat.isStreaming]);
 
   const conversation = chat.conversation;
-  const gallery = conversation?.gallery_skill;
+  const gallery = conversation?.gallery_skillset ?? conversation?.gallery_skill;
   const template = findSkillTemplate(gallery?.slug ?? (chat.isLoading && !conversation ? search.template : undefined));
   const galleryQueued = gallery?.state === "queued";
   const [cancellingGallery, setCancellingGallery] = useState(false);
-  const launchStatus = galleryQueued ? translateUi("Waiting for NyxBot to start the skill…")
+  const lastWorkflowReply = [...chat.session.messages].reverse().find((message) => message.role === "assistant");
+  const skillsetStatus = conversation?.gallery_skillset
+    ? galleryQueued ? translateUi("Workflow queued")
+      : gallery?.state === "cancelled" || lastWorkflowReply?.status === "stopped" || lastWorkflowReply?.errorCode === "cancelled" ? translateUi("Workflow cancelled")
+      : gallery?.state === "unavailable" ? translateUi("This saved workflow is unavailable. Review Skills before trying again.")
+      : chat.isStreaming || conversation.active_turn ? translateUi("Working on your workflow…")
+      : lastWorkflowReply?.status === "error" ? translateUi("Workflow failed. Review the response below before retrying.")
+      : translateUi("Waiting for your reply")
+    : undefined;
+  const launchStatus = skillsetStatus ?? (galleryQueued ? translateUi("Waiting for NyxBot to start the skill…")
     : gallery?.state === "cancelled" ? translateUi("Skill start cancelled.")
     : gallery?.state === "unavailable" ? translateUi("The pinned skill changed before NyxBot could start it.")
-    : undefined;
+    : undefined);
 
   async function stopGallery() {
     const scope = errorScope;
@@ -1448,7 +1457,7 @@ function NyxAgentThreadPage() {
               session={voiceSession}
               introduction={template ? (
                 <div className="space-y-3">
-                  <SkillTemplateOverview template={template} />
+                  {selectedId && <details className="rounded-xl border border-hairline bg-card p-4"><summary className="cursor-pointer type-row-title">{translateUi("Workflow overview")}</summary><div className="pt-4"><SkillsetOverview template={template} conversationId={selectedId} /></div></details>}
                   {launchStatus ? (
                     <div className="flex flex-wrap items-center gap-3">
                       <p role="status" className="type-body text-muted-foreground">{launchStatus}</p>
@@ -1646,7 +1655,7 @@ function NyxAgentThreadPage() {
             agentModel={selectedAgent?.model}
             voiceActive={voiceMounted && currentVoice?.active}
             voiceActivity={voiceMounted ? currentVoice?.activity : undefined}
-            key={`${user?.id}:${selectedId ?? search.learnDraft ?? headerAgent?.id ?? "draft"}`}
+            key={`${user?.id}:${selectedId ?? headerAgent?.id ?? "draft"}`}
             onVoice={
               voiceEnabled && !destroyed && !channelPlatform
                 ? async (id, preparation) => {
@@ -1675,9 +1684,7 @@ function NyxAgentThreadPage() {
             draftKey={
               selectedId
                 ? `conv:${selectedId}`
-                : search.learnDraft
-                  ? `screen:nyxagent:learn:${search.learnDraft}`
-                  : headerAgent?.kind === "specialist"
+                : headerAgent?.kind === "specialist"
                     ? `screen:nyxagent:agent:${headerAgent.id}`
                     : "screen:nyxagent:assistant"
             }

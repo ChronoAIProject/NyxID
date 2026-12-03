@@ -3252,6 +3252,7 @@ pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde
 pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
     let fixed = match name {
         "nyxid__get_settings" => "Read NyxBot settings",
+        "nyxid__skillset_read" => "Read an attached skillset",
         "nyxid__get_agent_operations" => "List specialist operations by effect",
         "nyxid__set_agent_operations" => "Set specialist operation scope",
         "nyxid__task_status" => "Read task execution status",

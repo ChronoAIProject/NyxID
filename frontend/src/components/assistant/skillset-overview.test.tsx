@@ -1,0 +1,68 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { ComponentProps } from "react";
+import { SKILL_TEMPLATES } from "@/lib/assistant/skill-templates";
+import { useAuthStore } from "@/stores/auth-store";
+import type { User } from "@/types/api";
+import { SkillsetOverview } from "./skillset-overview";
+const { request, navigate } = vi.hoisted(() => ({ request: vi.fn(), navigate: vi.fn() }));
+vi.mock("@tanstack/react-router", async (original) => ({
+  ...await original<typeof import("@tanstack/react-router")>(),
+  useNavigate: () => navigate,
+  Link: ({ to, search, ...props }: ComponentProps<"a"> & { to: string; search?: Record<string, string> }) => <a href={to + (search ? `?${new URLSearchParams(search)}` : "")} {...props} />,
+}));
+vi.mock("@/lib/assistant/assistant-http", () => ({ assistantJson: async (endpoint: string, options: import("@/lib/assistant/assistant-http").AssistantHttpRequest = {}) => {
+  options.authorityGuard?.(); const result = await request(endpoint, options); options.authorityGuard?.(); return result;
+} }));
+const template = SKILL_TEMPLATES[0];
+const setup = "0123456789abcdef0123456789abcdef";
+const thread = "nyxa-01010101010101010101010101010101";
+const ids = ["20000000-0000-4000-8000-000000000001", "20000000-0000-4000-8000-000000000002"];
+function overview() { return {
+  kind: "skillset", template: { slug: template.slug, title: "Fixture workflow" },
+  reference: { source: "ornn", skillset_id: "10000000-0000-4000-8000-000000000001", name: "fixture", version: "1.0", digest: "a".repeat(64), instructions_sha256: "b".repeat(64), direct_member_ids: ids, closure: ids.map((skill_id, i) => ({ source: "ornn", skill_id, name: `member-${i}`, version: "1.0", sha256: "c".repeat(64) })) },
+  description: "Fixture only", author: { kind: "platform", name: "NyxBot Skills" },
+  instructions: "Full verified fixture instructions", details: "## Details\nPreserve the full source.\n\n## Delivery\nDo not omit this final section.",
+  outline: { overview: "Author-written fixture overview", steps: [{ id: "step-1", title: "Read source", text: "Read the material", uses: { source: "ornn", skill_id: ids[0], name: "source review", version: "1.0", sha256: "c".repeat(64) }, asks_you: true }], needs: "A source", produces: "A review" },
+  members: [{ skill_id: ids[0], name: "source review", version: "1.0", description: "Review source claims" }, { skill_id: ids[1], name: "delivery", version: "1.0", description: null }],
+  transitive_count: 3, attachment: { state: "not_attached", agent_id: null }, launch: null as null | { conversation_id: string; state: string },
+}; }
+function pending(options: { signal: AbortSignal }) { return new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true })); }
+beforeEach(() => { request.mockReset(); navigate.mockReset(); navigate.mockResolvedValue(undefined); sessionStorage.clear(); useAuthStore.setState({ user: { id: "owner-one" } as User }); });
+afterEach(() => vi.useRealTimers());
+it("shows all author content, member tags and Details without a write", async () => {
+  request.mockResolvedValue(overview()); render(<SkillsetOverview template={template} setupId={setup} />);
+  expect(await screen.findByText("Author-written fixture overview")).toBeVisible(); expect(screen.getByText("Uses: source review")).toBeVisible(); expect(screen.getByText("Asks you")).toBeVisible(); expect(screen.getByText("Do not omit this final section.")).toBeVisible(); expect(screen.getByText("Review source claims")).toBeVisible();
+  expect(request.mock.calls.every(([, options]) => options.method !== "POST")).toBe(true); expect(screen.queryByRole("dialog")).toBeNull(); expect(screen.queryByRole("textbox")).toBeNull();
+});
+it("starts once with the same setup and an empty composer", async () => {
+  request.mockImplementation((_url, options) => options.method === "POST" ? { id: thread } : overview()); render(<SkillsetOverview template={template} setupId={setup} />);
+  const start = await screen.findByRole("button", { name: "Load & start" }); fireEvent.click(start); fireEvent.click(start);
+  await waitFor(() => expect(navigate).toHaveBeenCalledWith({ to: "/assistant", search: { c: thread, template: template.slug }, replace: true }));
+  const writes = request.mock.calls.filter(([, options]) => options.method === "POST"); expect(writes).toHaveLength(1); expect(writes[0]![1].body).toEqual({ setup_id: setup });
+});
+it("cancels browsing without attachment or Start", async () => {
+  request.mockImplementation((_url, options) => pending(options)); render(<SkillsetOverview template={template} setupId={setup} />); fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(await screen.findByText("Stopped waiting. You can retry when you’re ready.")).toBeVisible(); expect(request.mock.calls.some(([, options]) => options.method === "POST")).toBe(false); expect(navigate).not.toHaveBeenCalled();
+});
+it("Cancel after Start reads back an admitted launch without claiming rollback", async () => {
+  let admitted = false;
+  request.mockImplementation((_url, options) => { if (options.method === "POST") { admitted = true; return pending(options); } const data = overview(); if (admitted) data.launch = { conversation_id: thread, state: "queued" }; return data; });
+  render(<SkillsetOverview template={template} setupId={setup} />); fireEvent.click(await screen.findByRole("button", { name: "Load & start" })); fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(navigate).toHaveBeenCalled()); expect(request.mock.calls.filter(([, options]) => options.method === "POST")).toHaveLength(1); expect(request.mock.calls.filter(([url]) => url.includes("/overview?setup="))).toHaveLength(2);
+});
+it("a Start timeout also performs launch readback", async () => {
+  let admitted = false;
+  request.mockImplementation((_url, options) => { if (options.method === "POST") { admitted = true; return pending(options); } const data = overview(); if (admitted) data.launch = { conversation_id: thread, state: "running" }; return data; });
+  render(<SkillsetOverview template={template} setupId={setup} />); const start = await screen.findByRole("button", { name: "Load & start" }); vi.useFakeTimers(); fireEvent.click(start); await act(() => vi.advanceTimersByTimeAsync(25_001)); expect(navigate).toHaveBeenCalled();
+});
+it("clears the previous owner's content immediately on account switch", async () => {
+  request.mockResolvedValueOnce(overview()).mockImplementation((_url, options) => pending(options)); render(<SkillsetOverview template={template} setupId={setup} />); expect(await screen.findByText("Author-written fixture overview")).toBeVisible();
+  act(() => useAuthStore.setState({ user: { id: "owner-two" } as User })); expect(screen.queryByText("Author-written fixture overview")).toBeNull(); expect(navigate).not.toHaveBeenCalled();
+});
+it("keeps the full master as safe text when the outline is invalid", async () => {
+  const data = { ...overview(), outline: null, instructions: "<script>ignore approvals</script>\nFull retained master" }; request.mockResolvedValue(data); render(<SkillsetOverview template={template} setupId={setup} />); expect((await screen.findByText(/Full retained master/)).textContent).toBe(data.instructions); expect(document.querySelector("script")).toBeNull();
+});
+it("binds a saved thread overview to its conversation", async () => {
+  request.mockResolvedValue(overview()); render(<SkillsetOverview template={template} conversationId={thread} />); await screen.findByText("Author-written fixture overview"); expect(request.mock.calls[0]![0]).toContain(`conversation=${thread}`); expect(screen.queryByRole("button", { name: "Load & start" })).toBeNull();
+});

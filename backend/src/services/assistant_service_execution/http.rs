@@ -11,6 +11,8 @@ pub struct HttpProjection {
     pub extra_headers: Vec<(String, String)>,
     /// Server-only binding for an enabled attached or effective built-in package.
     pub(crate) skill_read: Option<crate::services::agent_skill_service::OrnnSkillRead>,
+    /// The real request query, retained through deferred credential resolution.
+    pub(crate) skill_read_query: Option<String>,
     /// Purpose-limited Ornn org membership callback, never a user bearer.
     pub(crate) org_skill_lookup: bool,
     pub(crate) machine_git: Option<crate::models::downstream_service::GitHttp>,
@@ -25,6 +27,7 @@ impl Default for HttpProjection {
             base_url: None,
             extra_headers: Vec::new(),
             skill_read: None,
+            skill_read_query: None,
             org_skill_lookup: false,
             machine_git: None,
         }
@@ -160,7 +163,15 @@ async fn resolve_projected(
 ) -> AppResult<crate::services::proxy_service::ProxyTarget> {
     if let Some(binding) = &projection.skill_read {
         binding
-            .revalidate(db, &chat.user_id, Some(chat), Some(id), method, path)
+            .revalidate(
+                db,
+                &chat.user_id,
+                Some(chat),
+                Some(id),
+                method,
+                path,
+                projection.skill_read_query.as_deref(),
+            )
             .await?;
     }
     let before = connection_binding(db, id, &chat.api_key_id).await?;
@@ -337,7 +348,7 @@ async fn check_http_projected_inner(
     projection: &HttpProjection,
 ) -> AppResult<Decision> {
     if let Some(binding) = &projection.skill_read {
-        if query.is_some() || !body.is_empty() || pool.is_some() {
+        if !body.is_empty() || pool.is_some() {
             return Err(AppError::SkillRead(
                 crate::errors::skill_read::SkillReadReason::SkillNotBound,
             ));
@@ -350,6 +361,7 @@ async fn check_http_projected_inner(
                 id,
                 method,
                 path,
+                query,
             )
             .await?;
     }

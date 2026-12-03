@@ -42,7 +42,7 @@ export interface AssistantSearch extends AccountPanelSearch {
   readonly proposal?: string;
   readonly draft?: boolean;
   readonly tour?: true;
-  readonly learnDraft?: string;
+  readonly from?: "learn";
   readonly agent?: string;
   readonly details?: AgentDetailsTab;
   /** Focus one connection in the agent Channels tab. */
@@ -74,6 +74,7 @@ function parseChatSearch(
   return {
     ...(launchedTemplate ? { template: launchedTemplate.slug } : {}),
     ...(template ? { skill: template.slug } : {}),
+    ...(template && search.from === "learn" ? { from: "learn" as const } : {}),
     ...(template && isSkillSetupId(search.skillSetup) ? { skillSetup: search.skillSetup } : {}),
     ...(typeof search.c === "string" && !linkedGroup ? { c: search.c } : {}),
     ...(typeof search.card === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(search.card)
@@ -85,9 +86,6 @@ function parseChatSearch(
       ? { draft: true }
       : {}),
     ...(search.tour === true || search.tour === "true" ? { tour: true as const } : {}),
-    ...((search.draft === true || search.draft === "true") && typeof search.learnDraft === "string" &&
-      /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(search.learnDraft)
-      ? { learnDraft: search.learnDraft } : {}),
     ...(typeof search.agent === "string" && search.agent
       ? { agent: search.agent }
       : {}),

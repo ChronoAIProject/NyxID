@@ -160,6 +160,7 @@ export function discardUnrelatedSkillSetup(path: string, search: string) {
   const pending = readPending();
   if (!pending) return;
   const params = new URLSearchParams(search);
+  if (path === "/testing/welcome" && params.get("skill") === pending.skill) return;
   const setup = path === "/assistant" ? skillSetupReturn(`${path}${search}`) :
     path === "/login" || path === "/register" ? skillSetupReturn(params.get("return_to") ?? undefined) : undefined;
   if (!matchesSetup(pending, setup)) clearPendingSkillSetup();

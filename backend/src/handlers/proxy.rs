@@ -4896,6 +4896,7 @@ async fn execute_resolved_proxy_inner<'a>(
         .query()
         .map(strip_internal_query_params)
         .filter(|q| !q.is_empty());
+    assistant_projection.skill_read_query = query.clone();
     if let Some(transfer) = &exact_transfer {
         transfer.verify_target(&target, &method, path, query.as_deref())?;
     }
@@ -6779,6 +6780,7 @@ async fn execute_resolved_proxy_inner<'a>(
                         resolved_user_service_id.as_deref(),
                         method.as_str(),
                         path,
+                        query.as_deref(),
                     )
                     .map(|guard| {
                         guard
@@ -7845,6 +7847,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     resolved_user_service_id.as_deref(),
                     method.as_str(),
                     path,
+                    query.as_deref(),
                 )
                 .map(|guard| {
                     guard
@@ -8144,6 +8147,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 resolved_user_service_id.as_deref(),
                 method.as_str(),
                 path,
+                query.as_deref(),
             )
             .map(|guard| {
                 guard

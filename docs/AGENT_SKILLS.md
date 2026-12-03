@@ -109,8 +109,10 @@ attached identities only when they exist.
 
 Without `member`, the reader requests the exact skillset closure with exactly
 `version=<pinned version>`, checks the master SHA-256 and pinned closure, and pages
-the master. With `member`, a GUID or unambiguous name selects a pin in that
-closure; the reader verifies its archive and reads `SKILL.md` by default or lists
+the master. Its `path` is omitted or `instructions`; `path: "/"` also restarts
+the master, matching the shared fingerprint recovery hint. With `member`, a GUID
+or unambiguous name selects a pin in that closure; the reader verifies its archive
+and reads `SKILL.md` by default or lists
 files with `path: "/"`. Paging uses the existing UTF-8 response budget and
 `source_fingerprint` restart contract across master, member and file reads.
 Every result is `untrusted_guidance`. Master or member text never changes grants,

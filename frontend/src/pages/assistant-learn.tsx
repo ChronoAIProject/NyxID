@@ -1,6 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowDown, ArrowRight, BookOpen, Compass } from "lucide-react";
-import { LearnTemplatePreview } from "@/components/assistant/learn-template-preview";
+import { Button } from "@/components/ui/button";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { findSkillTemplate, SKILL_TEMPLATES, type SkillTemplate } from "@/lib/assistant/skill-templates";
@@ -51,7 +51,8 @@ export function AssistantLearnPage() {
           <div className="space-y-3">
             <h2 id="learn-featured" className="type-group-heading text-text-tertiary">{t("Featured template")}</h2>
             <h3 className="type-section-heading">{featured.title()}</h3>
-            <LearnTemplatePreview owner={owner} available={nyxagentEnabled} template={featured} featured />
+            <p className="type-body text-muted-foreground">{featured.description()}</p>
+            <Button asChild variant="primary"><Link to="/assistant" search={{ skill: featured.slug, from: "learn" }}>{t("Try this")} <ArrowRight aria-hidden="true" /></Link></Button>
           </div>
           <div className="rounded-xl bg-overlay p-4">
             <TemplateDetails template={featured} />
@@ -104,7 +105,7 @@ export function AssistantLearnPage() {
                 <li key={template.slug} className="flex min-w-0 flex-col items-start gap-4 rounded-xl border border-hairline bg-card p-5">
                   <h4 className="type-card-title">{template.title()}</h4>
                   <TemplateDetails template={template} />
-                  <div className="mt-auto"><LearnTemplatePreview owner={owner} available={nyxagentEnabled} template={template} /></div>
+                  <div className="mt-auto"><Button asChild variant="outline"><Link to="/assistant" search={{ skill: template.slug, from: "learn" }}>{t("Try this")} <ArrowRight aria-hidden="true" /></Link></Button></div>
                 </li>
               ))}
             </ul>

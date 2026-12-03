@@ -2,6 +2,8 @@ import { Badge } from "@/components/ui/badge";
 import { useSkillPreview } from "@/hooks/use-agent-skills";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import type { SkillTemplate } from "@/lib/assistant/skill-templates";
+import type { z } from "zod";
+import type { skillPreviewSchema } from "@/schemas/agent-skills";
 import type { AgentSkill } from "@/schemas/agent-skills";
 import { SkillTemplateCard } from "./skill-template-card";
 
@@ -10,13 +12,14 @@ function isVerifiedTemplate(reference: AgentSkill | undefined, template: SkillTe
     reference.version === template.version && reference.sha256 === template.sha256);
 }
 
-export function SkillTemplateOverview({ template, verify = true }: {
+export function SkillTemplateOverview({ template, verify = true, verified }: {
   readonly template: SkillTemplate;
   readonly verify?: boolean;
+  readonly verified?: z.infer<typeof skillPreviewSchema>;
 }) {
   const { t } = useUiTranslation();
-  const preview = useSkillPreview(verify ? template.skillId : undefined, template.version);
-  const details = !preview.isError && isVerifiedTemplate(preview.data?.reference, template) ? preview.data : undefined;
+  const preview = useSkillPreview(verify && !verified ? template.skillId : undefined, template.version);
+  const details = verified ?? (!preview.isError && isVerifiedTemplate(preview.data?.reference, template) ? preview.data : undefined);
   if (details?.outline) {
     return <SkillTemplateCard name={template.title()} version={template.version} kind="skill"
       outline={details.outline} author={details.author} actions={false} />;

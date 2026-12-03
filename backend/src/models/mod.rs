@@ -312,3 +312,5 @@ pub mod channel_meta;
 pub mod nyxbot_response_read;
 
 pub mod zoho_lark_transfer;
+
+pub mod ornn_skillset;

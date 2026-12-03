@@ -104,3 +104,12 @@ mod tests {
         }
     }
 }
+
+/// Closed conflict diagnostics for native skillset attachment transactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillsetConflictReason {
+    SkillsetDifferentPin,
+    SkillsetCapacityFull,
+    SkillsRevisionConflict,
+}
