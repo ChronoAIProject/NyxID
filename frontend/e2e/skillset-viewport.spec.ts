@@ -27,10 +27,25 @@ async function capture(page: Page, info: TestInfo, label: string) {
   await info.attach(label + "-geometry", { path, contentType: "application/json" });
   await page.screenshot({ path: info.outputPath(label + ".png"), fullPage: false });
 }
+async function geometrySettles(page: Page) {
+  let previous = "";
+  let stableFrames = 0;
+  await expect.poll(async () => {
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    const measured = await geometry(page);
+    const current = JSON.stringify({
+      start: measured.start, summary: measured.summary, composer: measured.composer,
+      owners: measured.scrollOwners, transcript: measured.transcript,
+    });
+    stableFrames = current === previous ? stableFrames + 1 : 0;
+    previous = current;
+    return stableFrames;
+  }, { message: "scroll and overview geometry settles", timeout: 5000, intervals: [16, 32, 50] }).toBeGreaterThanOrEqual(3);
+}
 async function wheel(page: Page, delta: number) {
   await page.mouse.move(Math.min(page.viewportSize()!.width - 30, 900), 300);
   for (let i = 0; i < 5; i++) await page.mouse.wheel(0, delta);
-  await page.waitForTimeout(200); // Browser scroll and ResizeObserver delivery.
+  await geometrySettles(page);
 }
 async function wheelTo(page: Page, target: Locator) {
   await page.mouse.move(Math.min(page.viewportSize()!.width - 30, 900), 300);
@@ -40,7 +55,7 @@ async function wheelTo(page: Page, target: Locator) {
     const delta = box.y + box.height - page.viewportSize()!.height * 0.6;
     if (Math.abs(delta) < 20) break;
     await page.mouse.wheel(0, delta);
-    await page.waitForTimeout(200);
+    await geometrySettles(page);
   }
 }
 async function touchScroll(page: Page) {
@@ -63,7 +78,20 @@ for (const historyCount of [0, 40]) for (const viewport of [{ width: 1440, heigh
     await page.goto(`/assistant?skill=${claims.slug}&from=learn`);
     const overview = page.getByRole("region", { name: "Skillset overview", exact: true });
     await expect(overview.getByRole("heading", { name: "Members", exact: true })).toBeAttached();
+    if (viewport.width >= 768) {
+      await expect(page.getByRole("link", { name: "Learn", exact: true })).toHaveAttribute("aria-current", "page");
+      await expect(page.getByRole("button", { name: "Home", exact: true })).not.toHaveAttribute("aria-current", "page");
+    }
     await capture(page, info, "prestart-top");
+    if (viewport.width === 1440 && !diagnostic) {
+      const before = (await geometry(page)).scrollOwners[0]?.scrollTop ?? 0;
+      await page.mouse.move(viewport.width - 30, 300);
+      await page.mouse.wheel(0, 500);
+      await expect.poll(async () => (await geometry(page)).scrollOwners[0]?.scrollTop ?? 0,
+        { message: "right gutter wheel scrolls the full-width overview owner" }).toBeGreaterThan(before);
+      await geometrySettles(page);
+      await capture(page, info, "prestart-gutter-wheel");
+    }
     if (viewport.width === 390 && !diagnostic) {
       await touchScroll(page); await capture(page, info, "prestart-touch");
       expect((await geometry(page)).scrollOwners.some(owner => owner.scrollTop > 0)).toBe(true);
@@ -84,7 +112,7 @@ for (const historyCount of [0, 40]) for (const viewport of [{ width: 1440, heigh
     await expect(reply).toBeVisible(); await capture(page, info, "chat-collapsed");
     const summary = page.locator("details summary").filter({ hasText: "Workflow overview" });
     await summary.click(); await expect(overview.getByRole("heading", { name: "Members", exact: true })).toBeAttached();
-    await page.waitForTimeout(200); await capture(page, info, "chat-expanded");
+    await geometrySettles(page); await capture(page, info, "chat-expanded");
     if (!diagnostic) { await expect(summary).toBeInViewport(); await shellFits(page, true); }
     await wheel(page, -1400); await capture(page, info, "chat-overview-top");
     if (!diagnostic) await expect(overview.getByRole("heading", { name: "Audit research claims", exact: true })).toBeInViewport();

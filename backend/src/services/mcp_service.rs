@@ -3194,6 +3194,7 @@ pub fn generate_tool_definitions(
 /// as potentially destructive. Unknown names return `None`.
 pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde_json::Value> {
     let (read_only, destructive, open_world) = match name {
+        "nyxid__skillset_read" => (true, false, true),
         "nyxid__set_agent_operations" => (false, false, false),
         "nyxid__get_settings"
         | "nyxid__get_agent_operations"
@@ -12508,6 +12509,9 @@ mod tests {
 
     #[test]
     fn tool_annotations_cover_every_meta_tool_with_boolean_hints() {
+        let skillset = tool_annotations("nyxid__skillset_read", &[]).unwrap();
+        assert_eq!(skillset["readOnlyHint"], true);
+        assert_eq!(skillset["destructiveHint"], false);
         for tool in generate_tool_definitions(&[], None) {
             let annotations = tool_annotations(&tool.name, &[])
                 .unwrap_or_else(|| panic!("{} has no annotations", tool.name));

@@ -63,7 +63,7 @@ test.describe("fixture skillset journeys (controlled HTTP, no live Ornn or model
   test("a slow Start times out and reads back without a second launch", async ({ page }) => {
     let finish!: () => void; const gate = new Promise<void>((resolve) => { finish = resolve; }); const state = await fixture(page, { skillset: true, startGate: gate });
     try {
-      await page.goto(`/assistant?skill=${research.slug}&from=learn`); await page.getByRole("button", { name: "Load & start" }).click(); await expect(page).toHaveURL(new RegExp(`c=${threadId}`), { timeout: 35_000 }); expect(state.launches).toHaveLength(1); expect(state.attachments()).toBe(1);
+      await page.goto(`/assistant?skill=${research.slug}&from=learn`); await page.getByRole("button", { name: "Load & start" }).click(); await expect(page).toHaveURL(new RegExp(`c=${threadId}`), { timeout: 45_000 }); expect(state.launches).toHaveLength(1); expect(state.attachments()).toBe(1);
     } finally { finish(); }
   });
   test("a late Start response cannot open the previous account's thread", async ({ page }) => {

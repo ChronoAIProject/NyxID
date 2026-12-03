@@ -19,8 +19,8 @@ export function templateFailure(error: unknown, kind?: "skill" | "skillset"): Te
 }
 
 /** Abort covers both fetch and body reads; guards also fence fixture transports. */
-export async function templateRequest<T>(endpoint: string, controller: AbortController, guard: () => void, options: AssistantHttpRequest = {}): Promise<T> {
-  const timeout = setTimeout(() => controller.abort(new DOMException("Template request timed out", "TimeoutError")), 25_000);
+export async function templateRequest<T>(endpoint: string, controller: AbortController, guard: () => void, options: AssistantHttpRequest = {}, budgetMs = 25_000): Promise<T> {
+  const timeout = setTimeout(() => controller.abort(new DOMException("Template request timed out", "TimeoutError")), budgetMs);
   const authorityGuard = () => { guard(); controller.signal.throwIfAborted(); };
   try { return await assistantJson<T>(endpoint, { ...options, signal: controller.signal, authorityGuard }); }
   catch (error) { if (controller.signal.aborted) throw controller.signal.reason; throw error; }

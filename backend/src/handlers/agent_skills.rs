@@ -933,9 +933,7 @@ fn ornn_operation_allowed(
             && segments[2] == "skillsets"
             && segments[3].parse::<uuid::Uuid>().is_ok()
             && ((segments.len() == 4 && version_query)
-                || (segments.len() == 5
-                    && ((segments[4] == "closure" && version_query)
-                        || (segments[4] == "versions" && query.is_empty()))));
+                || (segments.len() == 5 && segments[4] == "closure" && version_query));
         return skillset_read
             || search_query
             || (segments.len() == 4
@@ -1147,17 +1145,14 @@ async fn template_overview_inner(
         .collection::<AssistantAgent>(AGENTS)
         .find_one(doc! {"user_id":owner,"kind":"nyxbot","destroyed_at":null})
         .await?;
-    let last_reply = if let Some(row) = row.as_ref().filter(|row| row.active_turn.is_none()) {
-        use crate::models::assistant_message::COLLECTION_NAME as MESSAGES;
-        state
-            .db
-            .collection::<mongodb::bson::Document>(MESSAGES)
-            .find_one(doc! {"user_id":owner,"conversation_id":&row.id,"role":"assistant"})
-            .sort(doc! {"seq":-1})
-            .projection(doc! {"error_code":1,"status":1})
-            .await?
+    let opening_cancelled = if let Some(row) = row.as_ref().filter(|row| {
+        row.active_turn.is_none()
+            && gallery::launch(row)
+                .is_some_and(|launch| launch.state() == GallerySkillState::Admitted)
+    }) {
+        gallery::opening_cancelled(&state.db, row).await?
     } else {
-        None
+        false
     };
     let launch = row.as_ref().map(|row: &AssistantConversation| {
         let launch = gallery::launch(row);
@@ -1173,14 +1168,7 @@ async fn template_overview_inner(
         } else {
             match launch.map(|v| v.state()) {
                 Some(GallerySkillState::Queued) if gallery::queued_opening(row) => "queued",
-                Some(GallerySkillState::Admitted)
-                    if last_reply.as_ref().is_some_and(|reply| {
-                        reply.get_str("error_code").ok() == Some("cancelled")
-                            || reply.get_str("status").ok() == Some("stopped")
-                    }) =>
-                {
-                    "cancelled"
-                }
+                Some(GallerySkillState::Admitted) if opening_cancelled => "cancelled",
                 Some(GallerySkillState::Admitted) => "settled",
                 Some(GallerySkillState::Cancelled) => "cancelled",
                 _ => "unavailable",

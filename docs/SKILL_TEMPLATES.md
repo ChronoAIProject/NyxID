@@ -205,7 +205,9 @@ The shared catalog `shared/nyxbot-skill-templates.json` supports `kind: "skill"`
 (the default when omitted) and `kind: "skillset"`. Skillset entries pin
 `skillsetId`, literal `version`, `digest` and `instructionsSha256`. They retain
 `legacySkill {skillId, version, sha256}` so existing `gallery_skill` threads,
-including queued opening turns, keep verifying. Slugs, titles, categories,
+including queued opening turns, keep verifying. The required top-level `skillId`
+and `sha256` mirror that legacy pin; top-level `version` is the skillset revision.
+The catalog validates these fields and all skillset pins before use. Slugs, titles, categories,
 positions and public URLs remain stable.
 
 A skillset is a real Ornn skillset with a versioned author-written master prompt
@@ -245,8 +247,10 @@ static template or generated starter.
 
 The optional `setup=<32 lowercase hex>` query reads the authenticated owner's
 deterministic launch. `launch` includes its conversation ID and `queued`,
-`running`, `settled`, `cancelled` or `unavailable` state. `conversation=<id>` binds
-the overview to that owner's persisted launch pin, including when the catalog
+`running`, `settled`, `cancelled` or `unavailable` state. Cancellation comes from
+the launch marker or the stopped opening reply matched to its event turn ID;
+a later stopped turn does not cancel the launch. Active work takes precedence.
+`conversation=<id>` binds the overview to that owner's persisted launch pin, including when the catalog
 changes. A `gallery_skill` thread returns `kind: "skill"` with its original pin;
 a `gallery_skillset` thread returns its original skillset identity. A missing or
 unverifiable launch never silently opens as usable work.
@@ -264,14 +268,17 @@ Conflicts return HTTP 409 with fixed `details.reason`: `skillset_different_pin`,
 `skillset_capacity_full` or `skills_revision_conflict`. The screen offers Skills
 management or a fresh read as appropriate. Readiness refusal uses the existing
 503 `security_readiness_unavailable`, a retryable temporary-unavailability state.
-All reads and Start have client timeouts, staged loading labels, Cancel and Retry.
+Overview reads have a 25-second client budget and Start has a 35-second client
+budget, allowing the 20-second server deadline to return a typed refusal. Both
+have staged loading labels, Cancel and Retry.
 Cancel stops waiting; it cannot claim to undo a dispatched mutation. After Cancel
 or a timeout during Start, the screen reads `overview?setup=…` to report whether
 that launch finished or remains pending.
 
-The thread retains a collapsible, launch-bound overview above its transcript and
-truthful workflow status derived from queued events, live activities and settled
-messages: queued, working, waiting for your reply, cancelled or failed with a
+The thread retains a collapsible, launch-bound overview above its transcript.
+It reads Ornn on first expansion and retains that loaded reader on later
+collapse/reopen. Its workflow status is derived from queued events, live activities
+and settled messages: queued, working, waiting for your reply, cancelled or failed with a
 reason. This is workflow progress; it does not create a single-skill run card for
 the skillset. The opening note tells NyxBot to read `nyxid__skillset_read`, ask for
 missing inputs and deliver in the transcript. Reload restores the same thread,
@@ -413,6 +420,5 @@ NYXID_SKILLSET_PIN_CLOSURE="$pin_dir/closure.json" \
 rm -r "$pin_dir"
 ```
 
-Apply the local build admission gate to the Cargo command where required. A
-missing GUID/hash, conflicting closure or disagreement between the two responses
+A missing GUID/hash, conflicting closure or disagreement between the two responses
 refuses the pin. Only verified published pins enter the shared production catalog.

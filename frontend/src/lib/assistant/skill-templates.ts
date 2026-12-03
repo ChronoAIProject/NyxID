@@ -99,6 +99,10 @@ export const SKILL_TEMPLATES = [
 
 export type SkillTemplate = (typeof SKILL_TEMPLATES)[number];
 
+export function isSkillsetTemplate(template: SkillTemplate | undefined): boolean {
+  return Boolean(template && "kind" in template && template.kind === "skillset");
+}
+
 export function findSkillTemplate(slug: unknown): SkillTemplate | undefined {
   return SKILL_TEMPLATES.find((template) => template.slug === slug);
 }

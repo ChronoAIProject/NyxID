@@ -1,6 +1,6 @@
 import { defineConfig } from "@playwright/test";
 import base from "./playwright.config";
-const port = 4793;
+const port = Number(process.env.NYXID_SKILLSET_E2E_PORT ?? 4793);
 export default defineConfig({
   ...base,
   workers: 1,

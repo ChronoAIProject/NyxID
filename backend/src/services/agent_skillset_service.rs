@@ -635,7 +635,7 @@ pub async fn remove(
     input: Selection,
 ) -> AppResult<()> {
     super::security_readiness_service::require_serving(db, READINESS).await?;
-    let pins = input
+    let requested = input
         .skillsets
         .into_iter()
         .map(SkillsetReference::from)
@@ -645,8 +645,47 @@ pub async fn remove(
             SkillsetConflictReason::SkillsRevisionConflict,
         ));
     }
-    if pins.iter().any(|pin| !agent.skillsets.contains(pin)) {
+    if requested.iter().any(|pin| {
+        !agent
+            .skillsets
+            .iter()
+            .any(|stored| same_identity(pin, stored))
+    }) {
         return Err(invalid());
+    }
+    let ids: BTreeSet<_> = requested
+        .iter()
+        .map(|pin| pin.skillset_id.clone())
+        .collect();
+    if ids.len() != requested.len() {
+        return Err(invalid());
+    }
+    // Retain the stored references and their order; the request only selects IDs.
+    let pins: Vec<_> = agent
+        .skillsets
+        .iter()
+        .filter(|pin| ids.contains(&pin.skillset_id))
+        .cloned()
+        .collect();
+    if pins.len() == agent.skillsets.len() {
+        let fence = if input.expected_revision == 0 {
+            vec![
+                doc! {"skills_revision":0},
+                doc! {"skills_revision":{"$exists":false}},
+            ]
+        } else {
+            vec![doc! {"skills_revision":input.expected_revision}]
+        };
+        let current = db
+            .collection::<mongodb::bson::Document>(COLLECTION_NAME)
+            .find_one(
+                doc! {"_id":&agent.id,"user_id":&agent.user_id,"destroyed_at":null,"$or":fence},
+            )
+            .projection(doc! {"_id":1})
+            .await?;
+        return current.map(|_| ()).ok_or(AppError::SkillsetConflict(
+            SkillsetConflictReason::SkillsRevisionConflict,
+        ));
     }
     let metadata = agent
         .skillset_metadata

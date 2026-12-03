@@ -97,8 +97,15 @@ pub(crate) fn launch(row: &AssistantConversation) -> Option<GalleryLaunch<'_>> {
 }
 
 static TEMPLATES: LazyLock<BTreeMap<String, Template>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../../shared/nyxbot-skill-templates.json"))
-        .expect("checked-in skill template catalog")
+    let templates: BTreeMap<String, Template> =
+        serde_json::from_str(include_str!("../../../shared/nyxbot-skill-templates.json"))
+            .expect("checked-in skill template catalog");
+    for template in templates.values() {
+        template
+            .validate_catalog_shape()
+            .expect("skill template catalog shape");
+    }
+    templates
 });
 
 #[cfg(test)]
@@ -140,6 +147,44 @@ pub(crate) fn conversation_id(owner: &str, slug: &str, setup_id: &str) -> AppRes
 }
 
 impl Template {
+    fn legacy_skill_id(&self) -> &str {
+        self.legacy_skill
+            .as_ref()
+            .map_or(self.skill_id.as_str(), |pin| pin.skill_id.as_str())
+    }
+
+    fn validate_catalog_shape(&self) -> AppResult<()> {
+        let invalid = || AppError::ValidationError("Invalid skill template catalog entry".into());
+        let hash = |value: &str| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        skills::literal(&self.skill_id, &self.version)?;
+        if !hash(&self.sha256) {
+            return Err(invalid());
+        }
+        if self.kind == TemplateKind::Skillset {
+            let id = self.skillset_id.as_deref().ok_or_else(invalid)?;
+            skills::literal(id, &self.version)?;
+            if !self.digest.as_deref().is_some_and(hash)
+                || !self.instructions_sha256.as_deref().is_some_and(hash)
+            {
+                return Err(invalid());
+            }
+            let legacy = self.legacy_skill.as_ref().ok_or_else(invalid)?;
+            skills::literal(&legacy.skill_id, &legacy.version)?;
+            if self.skill_id != legacy.skill_id
+                || self.sha256 != legacy.sha256
+                || !hash(&legacy.sha256)
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify(&self, reference: &SkillReference) -> AppResult<()> {
         let (id, version, sha256) = self
             .legacy_skill
@@ -318,6 +363,35 @@ pub(crate) fn opening_turn(row: &AssistantConversation) -> Option<GalleryLaunch<
     launch(row)
 }
 
+pub(crate) async fn opening_cancelled(
+    db: &Database,
+    row: &AssistantConversation,
+) -> AppResult<bool> {
+    use crate::models::assistant_message::COLLECTION_NAME as MESSAGES;
+    let messages = db.collection::<mongodb::bson::Document>(MESSAGES);
+    let opening = messages
+        .find_one(doc! {"user_id":&row.user_id,"conversation_id":&row.id,"role":"event"})
+        .sort(doc! {"seq":1})
+        .projection(doc! {"turn_id":1,"text":1})
+        .await?;
+    let Some(opening) = opening.filter(|message| {
+        message
+            .get_str("text")
+            .is_ok_and(|text| text.contains(NOTICE))
+    }) else {
+        return Ok(false);
+    };
+    let Ok(turn) = opening.get_str("turn_id") else {
+        return Ok(false);
+    };
+    let reply = messages.find_one(doc! {"user_id":&row.user_id,"conversation_id":&row.id,"role":"assistant","turn_id":turn})
+        .sort(doc! {"seq":-1}).projection(doc! {"error_code":1,"status":1}).await?;
+    Ok(reply.is_some_and(|reply| {
+        reply.get_str("error_code").ok() == Some("cancelled")
+            || reply.get_str("status").ok() == Some("stopped")
+    }))
+}
+
 pub(crate) async fn verify_opening_skillset(
     db: &Database,
     id: &str,
@@ -346,12 +420,12 @@ pub(crate) async fn verify_opening_pin(
     if !TEMPLATES.contains_key(skill)
         && !TEMPLATES
             .values()
-            .any(|template| template.skill_id == skill)
+            .any(|template| template.legacy_skill_id() == skill)
         && !agent.skills.iter().any(|pin| {
             pin.name == skill
                 && TEMPLATES
                     .values()
-                    .any(|template| template.skill_id == pin.skill_id)
+                    .any(|template| template.legacy_skill_id() == pin.skill_id)
         })
     {
         return Ok(());
@@ -421,6 +495,42 @@ mod tests {
 
     const SLUG: &str = "research-paper-writing-rigor";
     const SETUP_ID: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn committed_catalog_shape_and_skillset_pins_are_explicit() {
+        let catalog: BTreeMap<String, Template> =
+            serde_json::from_str(include_str!("../../../shared/nyxbot-skill-templates.json"))
+                .unwrap();
+        assert_eq!(catalog.len(), 7);
+        for template in catalog.values() {
+            template.validate_catalog_shape().unwrap();
+        }
+        let legacy = catalog.get(SLUG).unwrap();
+        let valid = serde_json::json!({"kind":"skillset","skillId":legacy.skill_id,"sha256":legacy.sha256,"title":"Fixture","version":"1.0","skillsetId":"30000000-0000-4000-8000-000000000001","digest":"a".repeat(64),"instructionsSha256":"b".repeat(64),"legacySkill":{"skillId":legacy.skill_id,"version":legacy.version,"sha256":legacy.sha256}});
+        serde_json::from_value::<Template>(valid.clone())
+            .unwrap()
+            .validate_catalog_shape()
+            .unwrap();
+        for field in ["skillsetId", "digest", "instructionsSha256", "legacySkill"] {
+            let mut invalid = valid.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<Template>(invalid)
+                    .unwrap()
+                    .validate_catalog_shape()
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut invalid = valid;
+        invalid["skillId"] = serde_json::json!("40000000-0000-4000-8000-000000000009");
+        assert!(
+            serde_json::from_value::<Template>(invalid)
+                .unwrap()
+                .validate_catalog_shape()
+                .is_err()
+        );
+    }
 
     fn reference(template: &Template) -> SkillReference {
         SkillReference {

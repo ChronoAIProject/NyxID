@@ -4,7 +4,7 @@ import type { ComponentProps } from "react";
 import { SKILL_TEMPLATES } from "@/lib/assistant/skill-templates";
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
-import { SkillsetOverview } from "./skillset-overview";
+import { PinnedSkillsetOverview, SkillsetOverview } from "./skillset-overview";
 const { request, navigate } = vi.hoisted(() => ({ request: vi.fn(), navigate: vi.fn() }));
 vi.mock("@tanstack/react-router", async (original) => ({
   ...await original<typeof import("@tanstack/react-router")>(),
@@ -54,7 +54,7 @@ it("Cancel after Start reads back an admitted launch without claiming rollback",
 it("a Start timeout also performs launch readback", async () => {
   let admitted = false;
   request.mockImplementation((_url, options) => { if (options.method === "POST") { admitted = true; return pending(options); } const data = overview(); if (admitted) data.launch = { conversation_id: thread, state: "running" }; return data; });
-  render(<SkillsetOverview template={template} setupId={setup} />); const start = await screen.findByRole("button", { name: "Load & start" }); vi.useFakeTimers(); fireEvent.click(start); await act(() => vi.advanceTimersByTimeAsync(25_001)); expect(navigate).toHaveBeenCalled();
+  render(<SkillsetOverview template={template} setupId={setup} />); const start = await screen.findByRole("button", { name: "Load & start" }); vi.useFakeTimers(); fireEvent.click(start); await act(() => vi.advanceTimersByTimeAsync(25_001)); expect(navigate).not.toHaveBeenCalled(); await act(() => vi.advanceTimersByTimeAsync(10_000)); expect(navigate).toHaveBeenCalled();
 });
 it("clears the previous owner's content immediately on account switch", async () => {
   request.mockResolvedValueOnce(overview()).mockImplementation((_url, options) => pending(options)); render(<SkillsetOverview template={template} setupId={setup} />); expect(await screen.findByText("Author-written fixture overview")).toBeVisible();
@@ -65,4 +65,25 @@ it("keeps the full master as safe text when the outline is invalid", async () =>
 });
 it("binds a saved thread overview to its conversation", async () => {
   request.mockResolvedValue(overview()); render(<SkillsetOverview template={template} conversationId={thread} />); await screen.findByText("Author-written fixture overview"); expect(request.mock.calls[0]![0]).toContain(`conversation=${thread}`); expect(screen.queryByRole("button", { name: "Load & start" })).toBeNull();
+});
+
+it("does not mount the pinned reader until first expansion and reuses it after collapse", async () => {
+  request.mockResolvedValue(overview());
+  const { container } = render(<PinnedSkillsetOverview template={template} conversationId={thread} />);
+  expect(request).not.toHaveBeenCalled();
+  const details = container.querySelector("details")!;
+  await act(async () => { details.open = true; fireEvent(details, new Event("toggle")); await new Promise((resolve) => setTimeout(resolve, 0)); });
+  await screen.findByText("Author-written fixture overview");
+  expect(request).toHaveBeenCalledTimes(1);
+  await act(async () => { details.open = false; fireEvent(details, new Event("toggle")); await new Promise((resolve) => setTimeout(resolve, 0)); });
+  await act(async () => { details.open = true; fireEvent(details, new Event("toggle")); await new Promise((resolve) => setTimeout(resolve, 0)); });
+  expect(request).toHaveBeenCalledTimes(1);
+});
+it("renders remote Markdown images as safe links without browser image fetches", async () => {
+  request.mockResolvedValue({ ...overview(), details: "## Details\n![Source image](https://example.test/tracking.png)\n\n[Unsafe link](javascript:alert(1))" });
+  render(<SkillsetOverview template={template} setupId={setup} />);
+  const link = await screen.findByRole("link", { name: "Source image" });
+  expect(link).toHaveAttribute("href", "https://example.test/tracking.png");
+  expect(document.querySelector("img")).toBeNull();
+  expect(screen.queryByRole("link", { name: "Unsafe link" })).toBeNull();
 });

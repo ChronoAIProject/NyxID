@@ -94,7 +94,9 @@ Only [template Start](SKILL_TEMPLATES.md#skillset-templates) adds a skillset.
 `GET /agents/{id}/skills` adds `skillsets` and `skillset_metadata` to the existing
 response. `PUT /agents/{id}/skillsets {expected_revision, skillsets}` accepts only
 an exact subset of the current references, allowing removal without an Ornn read.
-It cannot add or re-pin. The Skills panel shows Attached skillsets with name,
+Removal matches the stored skillset ID, version and digest, retaining stored
+metadata and order. An identical selection is a revision-checked no-op with no
+audit or revision increment. It cannot add or re-pin. The Skills panel shows Attached skillsets with name,
 revision, member counts and Remove. `set_agent_skills` retains its skill-only
 contract. Skillset writes require [fleet readiness](SECURITY_ROLLOUT_READINESS.md#skillset-template-readers-and-writers).
 The metadata-only `assistant_skillsets_updated` event appears in Skill History;
@@ -127,7 +129,7 @@ credential materialization and the final egress guard revalidate the actual quer
 live attachment, calling agent, thread/key/turn and owner connection. Removal and
 revocation take effect on the next read. Opening reads also recheck the launch's
 frozen reference; existing single-skill launches use the retained catalog
-`legacySkill` pin. Catalog preview reads may use read-only GET detail, versions
+`legacySkill` pin. Catalog preview reads may use read-only GET detail
 and closure routes for skillsets through the same signed-person Ornn adapter.
 Ornn `skillset_not_found`, `skillset_version_not_found` and `invalid_skillset`
 remain fixed adapter codes; provider prose is not exposed.

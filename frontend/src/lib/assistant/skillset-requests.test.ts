@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api-client";
-import { templateFailure } from "./skillset-requests";
+import { assistantJson } from "./assistant-http";
+vi.mock("./assistant-http", () => ({ assistantJson: vi.fn() }));
+import { templateFailure, templateRequest } from "./skillset-requests";
 describe("typed template failures", () => {
   it.each([
     [403, "forbidden", "ornn_principal_denied", "access"],
@@ -20,5 +22,23 @@ describe("typed template failures", () => {
     expect(templateFailure(error, "skill")).toBe("legacy");
     expect(templateFailure(error, "skillset")).toBe("retry");
     expect(templateFailure(new ApiError(404, { error: "not_found", error_code: 1004, message: "Fixture" }), "skill")).toBe("retry");
+  });
+});
+
+describe("template request deadlines", () => {
+  afterEach(() => vi.useRealTimers());
+  it.each([["overview", 25_000], ["Start", 35_000]] as const)("bounds %s at %sms including body reads", async (_label, budget) => {
+    vi.useFakeTimers();
+    vi.mocked(assistantJson).mockImplementation(async (_endpoint, options) => new Promise<never>((_resolve, reject) => {
+      options?.signal?.addEventListener("abort", () => reject(options.signal!.reason), { once: true });
+    }));
+    const controller = new AbortController();
+    const request = templateRequest("/fixture", controller, () => undefined, {}, budget);
+    const rejected = expect(request).rejects.toMatchObject({ name: "TimeoutError" });
+    await vi.advanceTimersByTimeAsync(budget - 1);
+    expect(controller.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await rejected;
+    expect(controller.signal.aborted).toBe(true);
   });
 });

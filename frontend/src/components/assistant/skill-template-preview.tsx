@@ -7,7 +7,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { useApplyTheme } from "@/hooks/use-theme";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { clearPendingSkillSetup } from "@/lib/assistant/skill-template-handoff";
-import { SKILL_TEMPLATES, type SkillTemplate } from "@/lib/assistant/skill-templates";
+import { SKILL_TEMPLATES, isSkillsetTemplate, type SkillTemplate } from "@/lib/assistant/skill-templates";
 
 declare module "@tanstack/react-router" {
   interface HistoryState {
@@ -34,7 +34,7 @@ export function SkillTemplatePreview({ template }: { readonly template?: SkillTe
         </header>
         <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center gap-6 px-5 py-10 sm:px-8">
           <h1 className="type-page-title">{t("NyxBot")}</h1>
-          <p className="type-body text-muted-foreground">{t("Pick a task to start its skill in a private NyxBot chat.")}</p>
+          <p className="type-body text-muted-foreground">{isSkillsetTemplate(template) ? t("Sign in to review this workflow in a private NyxBot chat. Nothing is added until you start it.") : t("Pick a task to start its skill in a private NyxBot chat.")}</p>
           <section aria-label={t("Skill templates")} className="grid gap-3 sm:grid-cols-2">
             {SKILL_TEMPLATES.map((entry) => (
               <div key={entry.slug} className={`rounded-xl border bg-card p-4 ${entry.slug === template?.slug ? "border-primary" : "border-hairline"}`}>
@@ -82,7 +82,7 @@ export function SkillTemplateAuthLayout({ template, children }: {
         }}>
           <DialogHeader className="pr-8">
             <DialogTitle>{t("Log in or create an account")}</DialogTitle>
-            <DialogDescription>{t("Continuing adds this skill to your personal NyxBot and starts it in a private chat.")}</DialogDescription>
+            <DialogDescription>{isSkillsetTemplate(template) ? t("Sign in to review this workflow in a private NyxBot chat. Nothing is added until you start it.") : t("Continuing adds this skill to your personal NyxBot and starts it in a private chat.")}</DialogDescription>
           </DialogHeader>
           <section aria-label={t("Selected template")} className="rounded-lg border border-hairline bg-overlay p-3">
             <h2 className="type-row-title">{template.title()}</h2>

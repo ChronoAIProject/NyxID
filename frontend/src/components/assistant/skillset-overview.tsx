@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import ReactMarkdown from "react-markdown";
+import { MarkdownContent } from "./blocks/text-block";
 import { z } from "zod";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -15,6 +15,16 @@ import { SkillTemplateOverview } from "./skill-template-overview";
 
 const startedSchema = z.object({ id: z.string().regex(/^nyxa-[0-9a-f]{32}$/) });
 type Phase = "loading" | "ready" | "starting" | "checking" | "cancelled" | "error";
+
+export function PinnedSkillsetOverview({ template, conversationId }: { readonly template: SkillTemplate; readonly conversationId: string }) {
+  const { t } = useUiTranslation();
+  const [visited, setVisited] = useState(false);
+  return <details className="rounded-xl border border-hairline bg-card p-4" onToggle={(event) => {
+    if (event.currentTarget.open) setVisited(true);
+  }}><summary className="cursor-pointer type-row-title">{t("Workflow overview")}</summary>
+    {visited && <div className="pt-4"><SkillsetOverview template={template} conversationId={conversationId} /></div>}
+  </details>;
+}
 
 export function SkillsetContent({ data }: { readonly data: SkillsetOverviewData }) {
   const { t } = useUiTranslation();
@@ -34,7 +44,7 @@ export function SkillsetContent({ data }: { readonly data: SkillsetOverviewData 
         </li>)}</ol>
       </div>
       {(data.outline.needs || data.outline.produces) && <dl className="space-y-2 type-body">{data.outline.needs && <div><dt className="type-row-title">{t("Needs")}</dt><dd className="text-muted-foreground">{data.outline.needs}</dd></div>}{data.outline.produces && <div><dt className="type-row-title">{t("Produces")}</dt><dd className="text-muted-foreground">{data.outline.produces}</dd></div>}</dl>}
-      {data.details && <div className="space-y-3 break-words type-body text-muted-foreground"><ReactMarkdown components={{ h2: (props) => <h3 className="type-card-title text-foreground">{props.children}</h3>, h3: (props) => <h4 className="type-row-title text-foreground">{props.children}</h4>, a: (props) => <a href={props.href} title={props.title} className="underline" target="_blank" rel="noreferrer">{props.children}</a> }}>{data.details}</ReactMarkdown></div>}
+      {data.details && <div className="space-y-3 break-words type-body text-muted-foreground"><MarkdownContent text={data.details} /></div>}
     </> : <pre className="whitespace-pre-wrap break-words font-sans type-body text-muted-foreground">{data.instructions}</pre>}
     <div className="space-y-3"><h3 className="type-card-title">{t("Members")}</h3><ul className="divide-y divide-hairline rounded-lg border border-hairline">{data.members.map((member) => <li key={member.skill_id} className="space-y-1 px-3 py-3"><p className="type-row-title">{member.name} <span className="type-secondary text-text-tertiary">{member.version}</span></p>{member.description && <p className="type-body text-muted-foreground">{member.description}</p>}</li>)}</ul><p className="type-secondary text-text-tertiary">{t("{{count}} transitive dependencies", { count: data.transitive_count })}</p></div>
   </section>;
@@ -111,7 +121,7 @@ export function SkillsetOverview({ template, setupId, conversationId, available 
     setPhase("starting"); setFailure(undefined); setReadbackEmpty(false);
     saveTemplateLaunch({ skill: template.slug, skillSetup: setupId }, owner);
     try {
-      const result = startedSchema.parse(await templateRequest(`/assistant/nyxagent/skill-templates/${template.slug}/start`, controller, guard, { method: "POST", body: { setup_id: setupId } }));
+      const result = startedSchema.parse(await templateRequest(`/assistant/nyxagent/skill-templates/${template.slug}/start`, controller, guard, { method: "POST", body: { setup_id: setupId } }, 35_000));
       guard(); await open(result.id);
     } catch (error) {
       if (!current()) return;

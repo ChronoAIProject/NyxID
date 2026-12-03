@@ -579,9 +579,11 @@ brings an unmounted row into view for a linked review card or a
 `#message-<id>` link. Shorter transcripts stay whole so find-in-page works.
 
 Workflow overviews use the transcript's existing scroll area and composer
-reservation. Interacting with the introduction pauses tail-follow before its
-content expands, keeping the reader's place. Windowed rows track changes to the
-introduction's height; sending a new message resumes ordinary tail-follow.
+reservation. Activating an overview summary pauses tail-follow before its content expands,
+keeping the reader's place. Growth while paused offers Jump to latest; unrelated
+introduction controls do not pause following. Windowed rows track changes to the
+introduction's height. An appended user message resumes ordinary tail-follow;
+loading an older history page preserves the reader's position.
 
 ## Optimistic user messages
 

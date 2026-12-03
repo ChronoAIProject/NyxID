@@ -666,7 +666,6 @@
   "OAuth app credentials saved": "OAuth 应用程序凭据已保存",
   "Off by default. Save bounded, redacted output from future commands in this conversation for up to 30 days. Output can contain private data.": "默认关闭。将此对话中后续命令的有限且已遮蔽的输出保存最多 30 天。输出可能包含私人数据。",
   "Older destroyed agents not shown.": "更早的已销毁智能体未显示。",
-  "Once added, the skill stays in your NyxBot’s Skills list, even if you leave the chat.": "添加后，即使离开对话，这项技能也会保留在 NyxBot 的技能列表中。",
   "One click and NyxBot takes it from there. These stay on your home page until you're done with them. New here? Take a quick tour of the screen first.": "只需点击一下，NyxBot 就会接手。这些建议会保留在你的主页上，直到你完成为止。第一次使用？先快速浏览一下界面吧。",
   "One click hands a step to NyxBot. Dismiss the ones you don't need.": "点击即可把这项任务交给 NyxBot。你可以关闭不需要的建议。",
   "One-time auth token": "一次性身份验证令牌",

@@ -42,6 +42,27 @@ fn fixture_pin() -> (SkillsetReference, Value, Value) {
     )
 }
 
+#[test]
+fn skillset_catalog_adapter_allows_only_consumed_read_routes() {
+    for route in [
+        format!("/api/v1/skillsets/{ID}?version=1.0"),
+        format!("/api/v1/skillsets/{ID}/closure?version=1.0"),
+    ] {
+        assert!(ornn_operation_allowed(
+            &http::Method::GET,
+            &route,
+            false,
+            false
+        ));
+    }
+    assert!(!ornn_operation_allowed(
+        &http::Method::GET,
+        &format!("/api/v1/skillsets/{ID}/versions"),
+        false,
+        false
+    ));
+}
+
 #[tokio::test]
 async fn native_skillset_read_reaches_real_proxy_and_egress_with_exact_query() {
     let f = orchestrator_fixture("skillset_proxy_egress").await;
@@ -241,6 +262,65 @@ async fn native_skillset_read_reaches_real_proxy_and_egress_with_exact_query() {
         .await
         .into_skill_read_result();
     assert!(removed.is_err());
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 4);
+    crate::test_utils::drop_test_database(&f.state.db).await;
+}
+
+#[tokio::test]
+async fn skillset_reads_need_no_cards_in_ask_every_time_or_webhook_changes() {
+    use crate::models::trigger_schedule::ConfirmationPolicy;
+    let f = orchestrator_fixture("skillset_read_policy").await;
+    let upstream = MockServer::start().await;
+    let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+    catalog.slug = "ornn-api".into();
+    catalog.base_url = upstream.uri();
+    catalog.identity_propagation_mode = "jwt".into();
+    f.state
+        .db
+        .collection::<crate::models::downstream_service::DownstreamService>(
+            crate::models::downstream_service::COLLECTION_NAME,
+        )
+        .insert_one(catalog)
+        .await
+        .unwrap();
+    let (pin, _, closure) = fixture_pin();
+    Mock::given(path(format!("/api/v1/skillsets/{ID}/closure")))
+        .and(query_param("version", "1.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":closure})))
+        .mount(&upstream)
+        .await;
+    Mock::given(path(format!(
+        "/api/v1/skills/{MEMBER}/versions/1.0/download"
+    )))
+    .respond_with(ResponseTemplate::new(200).set_body_bytes(archive()))
+    .mount(&upstream)
+    .await;
+    f.state.db.collection::<AssistantAgent>(AGENTS).update_one(doc! {"_id":&f.chat.agent_id},
+        doc! {"$set":{"skillsets":bson::to_bson(&vec![pin]).unwrap(),"access_mode_override":"ask_every_time"}}).await.unwrap();
+    let cards = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME);
+    let before = cards.count_documents(doc! {}).await.unwrap();
+    for policy in [None, Some(ConfirmationPolicy::Changes)] {
+        let mut chat = f.chat.clone();
+        chat.confirmation_policy = policy;
+        for arguments in [
+            json!({"skillset":ID}),
+            json!({"skillset":ID,"member":MEMBER}),
+        ] {
+            let (result, failed) =
+                assistant_team::execute_tool(&f.state, &chat, "nyxid__skillset_read", &arguments)
+                    .await;
+            assert!(!failed, "{policy:?}: {result}");
+            assert!(
+                result["content"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+            );
+            assert_eq!(cards.count_documents(doc! {}).await.unwrap(), before);
+        }
+    }
     assert_eq!(upstream.received_requests().await.unwrap().len(), 4);
     crate::test_utils::drop_test_database(&f.state.db).await;
 }
@@ -564,6 +644,35 @@ async fn removal_is_revision_checked_subset_only_and_audited_without_prose() {
         .await
         .is_err()
     );
+    let before_history = skills::history(&f.state.db, &agent)
+        .await
+        .unwrap()
+        .items
+        .len();
+    let mut display_only = pin.clone();
+    display_only.name = "older-display-name".into();
+    sets::remove(
+        &f.state.db,
+        &actor,
+        agent.clone(),
+        serde_json::from_value(json!({"expected_revision":4,"skillsets":[display_only,second]}))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let unchanged = team::agent(&f.state.db, &f.owner, &f.chat.agent_id)
+        .await
+        .unwrap();
+    assert_eq!(unchanged.skills_revision, 4);
+    assert_eq!(unchanged.skillsets, agent.skillsets);
+    assert_eq!(
+        skills::history(&f.state.db, &unchanged)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        before_history
+    );
     sets::remove(
         &f.state.db,
         &actor,
@@ -751,12 +860,45 @@ async fn overview_is_read_only_readback_is_owner_bound_and_conversation_pin_surv
         )
         .await
         .unwrap();
-    f.state.db.collection::<bson::Document>(crate::models::assistant_message::COLLECTION_NAME)
-        .insert_one(doc! {"_id":uuid::Uuid::new_v4().to_string(),"user_id":&f.owner,"conversation_id":&id,"role":"assistant","seq":1,"status":"stopped","error_code":"cancelled"}).await.unwrap();
+    let messages = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_message::COLLECTION_NAME);
+    messages.insert_many([
+        doc! {"_id":uuid::Uuid::new_v4().to_string(),"user_id":&f.owner,"conversation_id":&id,"role":"event","turn_id":"opening","seq":1,"text":gallery::NOTICE},
+        doc! {"_id":uuid::Uuid::new_v4().to_string(),"user_id":&f.owner,"conversation_id":&id,"role":"assistant","turn_id":"opening","seq":2,"status":"stopped","error_code":"cancelled"},
+    ]).await.unwrap();
     let overview = template_overview_inner(&f.state, &f.owner, slug, query())
         .await
         .unwrap();
     assert_eq!(overview["launch"]["state"], "cancelled");
+    messages
+        .update_one(
+            doc! {"conversation_id":&id,"role":"assistant","turn_id":"opening"},
+            doc! {"$set":{"status":"completed","error_code":null}},
+        )
+        .await
+        .unwrap();
+    messages.insert_one(doc! {"_id":uuid::Uuid::new_v4().to_string(),"user_id":&f.owner,"conversation_id":&id,"role":"assistant","turn_id":"later","seq":4,"status":"stopped","error_code":"cancelled"}).await.unwrap();
+    assert_eq!(
+        template_overview_inner(&f.state, &f.owner, slug, query())
+            .await
+            .unwrap()["launch"]["state"],
+        "settled"
+    );
+    threads
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$set":{"active_turn":bson::to_bson(&f.row.active_turn).unwrap()}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        template_overview_inner(&f.state, &f.owner, slug, query())
+            .await
+            .unwrap()["launch"]["state"],
+        "running"
+    );
     crate::test_utils::drop_test_database(&f.state.db).await;
 }
 
