@@ -114,6 +114,8 @@ pub(super) async fn start_guest_with_input(
         platform: platform.into(),
     });
     start.channel_context = Some(ChannelTurnContext {
+        source_message: None,
+        source_attachment_ids: Vec::new(),
         channel_guest: Some(*turn),
         meta_grant: None,
         text_completeness: None,

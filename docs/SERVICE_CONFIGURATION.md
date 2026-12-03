@@ -51,6 +51,110 @@ Linking never silently changes an
 unrelated requirement. Requirement mutations and linking serialize through the
 service row to prevent conflicting concurrent writes.
 
+## Managed APEX OAuth applications
+
+APEX is an optional managed OAuth profile on the existing provider. Platform
+Admins configure `apex_profile`, the write-only `apex_api_key`, and the provider's
+reusable signed client authentication settings. No new credential store or
+collection is used. `private_key_jwt` requires OAuth2, admin credentials, PKCE,
+and a validated protocol contract; the managed APEX profile is the supported
+contract. Confidential providers retain `client_secret_post` and `client_secret_basic`;
+explicit public PKCE uses `none` under the
+[managed OAuth contract](MANAGED_OAUTH_CONNECTORS.md#connecting).
+Unknown methods fail closed. The frontend provider editor is not an APEX
+management surface; incompatible edits are refused by the server.
+
+### Reusable signed client authentication
+
+Provider-level `client_assertion` contains optional `audience`, `lifetime_secs`
+(default 120, range 1–300), and server-owned `signing_kid`, `public_jwks` (at most
+eight) and `revision`. The private P-256 key is contextually encrypted in
+`client_signing_key_encrypted` using the existing provider field-version map.
+The common closed client-auth builder signs ES256 with `iss=sub=client_id`,
+`aud`, `iat`, `exp`, a UUIDv4 `jti` and the `kid` header. Code exchange and refresh
+share this builder. Inherited RFC 7009 Basic revocation uses client ID and secret;
+Stripe Apps token exchange/refresh retains its developer-secret Basic username.
+No-credential revocation fallback for ordinary providers remains supported.
+
+Authorization/token URLs and a configured assertion audience must be HTTPS in
+the effective stored configuration and at use. Only test builds permit HTTP on
+127.0.0.1. Bootstrap publication permits an unset audience; OAuth remains closed.
+Applying a managed profile without a PEM or explicit rotation/generation flag
+leaves a keyless provider keyless; its JWKS route returns 404. The profile can
+be applied first and the prepared identity imported later without rotation.
+An Admin generates a key only with `rotate_apex_signing_key`, or imports a single
+unencrypted PKCS#8 P-256 PEM through write-only `client_signing_key_pem` plus
+required `expected_signing_kid`. Import derives the public JWK and RFC 7638 kid
+server-side. Mismatched IDs, non-P-256/RSA/Ed25519, encrypted/public-only/multiple
+PEM blocks, trailing data and input above 8 KiB are refused without a write.
+Import and generation are alternative actions: with a PEM, the rotation flag
+permits replacement rather than generating another key. Same-key import alone
+is a storage no-op. A different existing key requires the rotation flag. Rotation
+retains previous public keys until `retire_apex_previous_keys` removes them.
+Private material is excluded from responses, Debug, errors, logs and audit.
+
+The single `client_assertion.revision` fences the entire application bundle,
+including imports, rotations, endpoint and contract changes. Pending states and
+transactional token installation observe it, and resource dispatch rechecks it.
+Every ordinary provider update observes profile absence; first activation matches
+the exact raw provider snapshot validated by that operation. Catalog Manager
+authorization carries its raw provider snapshot through the conditional write,
+including changes between permission checking and the service read. Neither direction
+can cross activation using a same-millisecond timestamp collision. Issued tokens
+bind provider/client/environment/catalog separately, preserving consent for
+same-client key rotations. Changing client ID or environment requires reconnect.
+
+### Application and resource contract
+
+`apex_profile` owns the environment, resource origin, token lifetime/refresh
+rules and per-catalog resource/scope ceilings. Each resource's defaults start
+scope resolution; additional scopes are added and explicit overrides replace
+those defaults. Provider-wide defaults never select APEX scopes. Every result
+must fit that resource's allowed list. A bootstrap profile permits `resources=[]`
+without an origin or token lifetime. Complete OAuth setup can retain empty GET
+allowlists for auth-only connections. No real harmless CPF/IRAS GET is established
+or seeded by this prototype. An optional reviewed fallback token lifetime is
+bounded to 86,400 seconds when the response omits expiry.
+
+The APEX allowlist contains exact **full upstream paths** at the configured
+origin. The live catalog policy matches **service-relative paths**, including
+catalog bases with path prefixes at whole segment boundaries. Catalog base,
+connection endpoint, profile and policy drift are rechecked before egress.
+Only reviewed harmless sandbox GETs without query/body are admitted; production
+resource dispatch stays closed independently of catalog policy. BYO, platform
+master-token binding, connection pools (including pools predating activation),
+node/WS/streaming transports and custom routes are refused. Pool refusal runs
+before APEX credential decryption/refresh or agency calls. Ordinary pools retain
+their existing behavior. Owner/org/agent admission remains required.
+
+The selected application API key is bound to the token's issuing application
+and supplies exactly one `x-apex-apikey` after header merges. Catalog/connection
+defaults cannot configure this header. Protected direct HTTP requests follow no
+redirect and use a single attempt. With no refresh token, the bearer is usable
+until actual expiry even if refresh is opted in, then enters expired/reconnect
+state. Disabled managed providers refuse refresh before credential decryption
+or token request construction. Supported refresh requires explicit opt-in and
+an actual refresh token. Remote APEX revocation is unavailable;
+`revocation_supported=true` is refused. Local disable/delete makes no revoke call.
+
+### Publication and setup
+
+The public route `/.well-known/apex/{provider_id}/jwks.json` serves public keys
+for an active managed provider with a signing key; client ID, application API key
+and resources are not required. Disabled providers return 404. Importing on a
+disabled generic OAuth2 row, converting it to managed signed auth and enabling
+it preserves its UUID and prepared key identity. Its incomplete OAuth and all
+agency dispatch remain closed. No generic JWKS route is provided.
+
+Provider responses derive `apex_setup` without storage: environment, current kid,
+published kids, JWKS publication, client ID/API key presence, audience presence,
+resource count, OAuth readiness, resource dispatch state and sandbox GET count.
+The [prototype guide](APEX_CONNECTOR_PROTOTYPE.md) gives the Admin API/CLI order.
+All API replicas/workers that materialize connections must run compatible
+binaries before managed credentials exist; older binaries are drained and kept
+out of service. Sandbox and production use distinct managed provider/application
+identities, keys, registrations, subscriptions and connection tokens.
+
 ## PostHog regional connections
 
 The Add Service dialog presents one PostHog card when the visible catalog has

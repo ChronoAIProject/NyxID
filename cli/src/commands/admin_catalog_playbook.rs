@@ -260,7 +260,8 @@ pub(super) fn report(
         "no_user_connections_and_existing_client_reentry; replacement_clear_activation_require_admin"
     };
     let client_ok = provider["has_client_id"] == true
-        && (provider["provider_type"] == "device_code" || provider["has_client_secret"] == true);
+        && (!super::admin_catalog::client_needs_secret(provider)
+            || provider["has_client_secret"] == true);
     let c1 = if oauth {
         item(client_ok, "managed_client_missing", !can_write)
     } else {

@@ -404,6 +404,7 @@ pub(crate) async fn dispatch(
                 false,
             )
             .with_model_tariff(plan.tariff.clone())?
+            .with_model_invocation_bound()
             .with_assistant_provenance(ctx.assistant_chat.is_some(), false, true);
             route_ctx
                 .set_requested_model(request.body.get("model").and_then(|model| model.as_str()));

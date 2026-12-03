@@ -205,6 +205,11 @@ fn forbid_fields(action: &str, fields: Vec<&'static str>) -> AppResult<()> {
 
 /// Catalog Managers may create OAuth, device-code and API-key providers.
 pub fn check_provider_create(body: &CreateProviderRequest) -> AppResult<()> {
+    if body.token_endpoint_auth_method.as_deref() == Some("none") {
+        return Err(AppError::Forbidden(
+            "Public OAuth clients require an Admin".into(),
+        ));
+    }
     if matches!(
         body.provider_type.as_str(),
         "oauth2" | "device_code" | "api_key"
@@ -232,6 +237,40 @@ pub async fn check_provider_update(
     provider: &ProviderConfig,
     body: &UpdateProviderRequest,
 ) -> AppResult<()> {
+    if body.client_assertion.is_some()
+        || body.client_signing_key_pem.is_some()
+        || body.expected_signing_kid.is_some()
+        || body.apex_profile.is_some()
+        || body.apex_api_key.is_some()
+        || body.rotate_apex_signing_key.is_some()
+        || body.retire_apex_previous_keys.is_some()
+    {
+        return Err(AppError::Forbidden(
+            "Managed APEX application configuration requires a platform Admin".into(),
+        ));
+    }
+    if provider.apex_profile.is_some() {
+        let fields = provider_update_fields(body);
+        if !fields.admin_only.is_empty()
+            || !fields.client_bound.is_empty()
+            || body.client_id.is_some()
+            || body.client_secret.is_some()
+            || body.default_scopes.is_some()
+            || body.supports_oauth_scopes.is_some()
+        {
+            return Err(AppError::Forbidden(
+                "Managed APEX authentication configuration requires a platform Admin".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if body.token_endpoint_auth_method.as_deref() == Some("none")
+        || provider.token_endpoint_auth_method == "none"
+    {
+        return Err(AppError::Forbidden(
+            "Public OAuth clients require an Admin".into(),
+        ));
+    }
     if provider.created_by == caller_id {
         return Ok(());
     }
@@ -350,6 +389,13 @@ struct ProviderUpdateFields {
 
 fn provider_update_fields(body: &UpdateProviderRequest) -> ProviderUpdateFields {
     let UpdateProviderRequest {
+        client_assertion,
+        client_signing_key_pem,
+        expected_signing_kid,
+        apex_profile,
+        apex_api_key,
+        rotate_apex_signing_key,
+        retire_apex_previous_keys,
         name: _,
         description: _,
         is_active,
@@ -381,6 +427,17 @@ fn provider_update_fields(body: &UpdateProviderRequest) -> ProviderUpdateFields 
         clear_client_credentials,
     } = body;
     let admin_only = [
+        client_assertion.as_ref().map(|_| "client_assertion"),
+        client_signing_key_pem
+            .as_ref()
+            .map(|_| "client_signing_key_pem"),
+        expected_signing_kid
+            .as_ref()
+            .map(|_| "expected_signing_kid"),
+        apex_profile.as_ref().map(|_| "apex_profile"),
+        apex_api_key.as_ref().map(|_| "apex_api_key"),
+        rotate_apex_signing_key.map(|_| "rotate_apex_signing_key"),
+        retire_apex_previous_keys.map(|_| "retire_apex_previous_keys"),
         is_active.map(|_| "is_active"),
         clear_client_credentials.map(|_| "clear_client_credentials"),
     ]

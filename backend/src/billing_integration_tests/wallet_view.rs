@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 mod credentials;
 mod no_provider;
+mod readiness;
 use no_provider::NoLago;
 
 const VIEW: &str = "/api/v1/billing/wallet/view";
@@ -62,6 +63,7 @@ async fn financial_state(db: &mongodb::Database) -> Vec<(&'static str, Vec<Docum
         "billing_wallet_refresh_requests",
         "billing_ledger",
         "billing_accounts",
+        "billing_wallet_setups",
     ] {
         let documents = db
             .collection::<Document>(collection)

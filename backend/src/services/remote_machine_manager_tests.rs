@@ -28,6 +28,263 @@ use crate::{
     test_utils::{connect_transaction_test_database, test_user},
 };
 
+#[tokio::test]
+async fn pause_recovery_review_delete_seals_pending_initialized_effect() {
+    let f = fixture("review_delete_pending").await;
+    let initialized = lifecycle::advance_runtime_generation(
+        &f.db,
+        &f.machine.node_id,
+        f.machine.revision,
+        0,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let deleting = delete_request(&f, &initialized).await;
+    let deleted = lifecycle::finalize_unallocated_delete(&f.db, &deleting.node_id)
+        .await
+        .unwrap()
+        .expect("unattempted generation can be deleted locally");
+    assert_eq!(deleted.resource_state, ResourceState::Deleted);
+    let effect =
+        f.db.collection::<MachineEffectOutbox>(OUTBOX)
+            .find_one(doc! {"_id":&f.effect.id})
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(effect.state.as_str(), "applied");
+    assert!(effect.submission.unwrap().cancelled_before_dispatch);
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_free_resumes_before_submission_pause_at_later_generations() {
+    use crate::services::remote_machine_runtime as runtime;
+    let f = fixture("review_free_resume_unsubmitted").await;
+    let initial = lifecycle::advance_runtime_generation(
+        &f.db,
+        &f.machine.node_id,
+        f.machine.revision,
+        0,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let stopping = pause_recovery_stop(&f, &initial).await;
+    f.manager.observe(&stopping).await.unwrap();
+    Mock::given(method("GET"))
+        .and(path(sandbox_path(&f.machine)))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&f.server)
+        .await;
+    for generation in [2, 3] {
+        let paused = current(&f).await;
+        let resuming = action_request(&f, &paused, LifecycleAction::Resume).await;
+        let advanced = lifecycle::advance_runtime_generation(
+            &f.db,
+            &resuming.node_id,
+            resuming.revision,
+            resuming.runtime_generation,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(advanced.runtime_generation, generation);
+        assert!(advanced.runtime_submission_started_at.is_none());
+        let stopping = pause_recovery_stop(&f, &advanced).await;
+        if generation == 2 {
+            f.manager.observe(&stopping).await.unwrap();
+        } else {
+            let effect =
+                f.db.collection::<MachineEffectOutbox>(OUTBOX)
+                    .find_one(doc! {"operation_id":&stopping.active_operation_id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+            f.manager.apply_effect(&effect).await.unwrap();
+        }
+        let paused = current(&f).await;
+        assert_eq!(paused.resource_state, ResourceState::Paused);
+        assert_eq!(paused.runtime_generation, generation);
+        assert_eq!(
+            paused.last_runtime_evidence.as_ref().unwrap().source,
+            "lifecycle-never-submitted"
+        );
+        assert!(runtime::has_verified_zero_runtime_stop(&paused));
+        assert!(lifecycle::can_resume_without_retained_workspace(&paused));
+    }
+    let requests = f.server.received_requests().await.unwrap();
+    assert!(
+        !requests.is_empty(),
+        "later-generation stop verifies live absence"
+    );
+    assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_old_replica_pending_successor_binds_its_new_node() {
+    let f = fixture("review_old_replica_pending").await;
+    let resuming = Box::pin(pending_resume_after_old_cutoff(&f)).await;
+    let effect = resume_effect(&f, &resuming).await;
+    assert!(f.manager.apply_effect(&effect).await.is_err());
+    f.db.collection::<Document>(crate::models::remote_machine::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&f.machine.node_id},
+            doc! {"$set":{"native_node_bound_generation":mongodb::bson::Bson::Null}},
+        )
+        .await
+        .unwrap();
+    let initialized = current(&f).await;
+    assert_eq!(initialized.runtime_generation, 2);
+    assert!(initialized.pod_uid.is_none());
+    assert!(initialized.native_node_name.is_some());
+    let mut successor = initialized.clone();
+    successor.pod_uid = Some(uuid::Uuid::new_v4().to_string());
+    f.server.reset().await;
+    mount_bound_resources(&f, &successor, false).await;
+    let mut pod =
+        controlled_allocation(&successor, "Pod", successor.sandbox_uid.as_deref().unwrap());
+    pod["metadata"]["uid"] = json!(successor.pod_uid);
+    pod["metadata"]["name"] = json!("pending-successor");
+    pod["spec"] = json!({"nodeName":null,"volumes":[{"name":"workspace","persistentVolumeClaim":{"claimName":successor.pvc_name}}]});
+    pod["status"] = json!({"phase":"Pending"});
+    Mock::given(method("GET")).and(path("/api/v1/namespaces/nyxid-machine/pods"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"kind":"PodList","apiVersion":"v1","metadata":{"resourceVersion":"17"},"items":[pod]})))
+        .with_priority(1).mount(&f.server).await;
+    f.manager.observe_resource(&initialized).await.unwrap();
+    let pending = current(&f).await;
+    assert_eq!(pending.native_node_bound_generation, Some(1));
+    assert_eq!(pending.native_node_name, initialized.native_node_name);
+    assert_eq!(pending.native_node_uid, initialized.native_node_uid);
+    f.server.reset().await;
+    successor.native_node_name = Some("node-b".into());
+    successor.native_node_uid = Some("uid-b".into());
+    mount_bound_resources(&f, &successor, false).await;
+    f.manager.observe_resource(&pending).await.unwrap();
+    let bound = current(&f).await;
+    assert!(bound.native_uncertainty.is_none());
+    assert_eq!(bound.native_node_name.as_deref(), Some("node-b"));
+    assert_eq!(bound.native_node_uid.as_deref(), Some("uid-b"));
+    assert_eq!(bound.native_node_bound_generation, Some(2));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_observer_refusal_finishes_its_dispatch() {
+    let f = fixture("review_observer_refusal").await;
+    let bound = bind_runtime(&f).await;
+    mount_bound_resources(&f, &bound, true).await;
+    Mock::given(method("PATCH")).and(path(sandbox_path(&bound)))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"kind":"Status","apiVersion":"v1","status":"Failure","code":403,
+            "reason":"QuotaExceeded","details":{"group":"agents.x-k8s.io","kind":"sandboxes","name":bound.sandbox_name},"message":"exceeded quota: private-detail"})))
+        .expect(1).mount(&f.server).await;
+    assert!(f.manager.observe_resource(&bound).await.is_err());
+    let effect =
+        f.db.collection::<MachineEffectOutbox>(OUTBOX)
+            .find_one(doc! {"_id":&f.effect.id})
+            .await
+            .unwrap()
+            .unwrap();
+    let submission = effect.submission.unwrap();
+    assert_eq!(submission.dispatches.len(), 2);
+    let refused = &submission.dispatches[1];
+    assert!(refused.completed_at.is_some());
+    assert!(!refused.cancelled_before_dispatch);
+    assert_eq!(
+        refused.refused_code.as_deref(),
+        Some("create_quota_exceeded")
+    );
+    assert!(refused.result_sandbox_uid.is_none());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_observer_diagnostic_uses_current_stopping_state() {
+    let f = fixture("review_observer_current_state").await;
+    let bound = bind_runtime(&f).await;
+    let stopping = pause_recovery_stop(&f, &bound).await;
+    f.server.reset().await;
+    mount_bound_resources(&f, &stopping, false).await;
+    Mock::given(method("PATCH"))
+        .and(path(sandbox_path(&stopping)))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&f.server)
+        .await;
+    let error = f.manager.observe_resource(&bound).await.unwrap_err();
+    assert_eq!(
+        super::pause_error_code(&error),
+        "pause_kubernetes_access_denied"
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_non_pause_effect_keeps_its_existing_error_code() {
+    let f = fixture("review_outbox_error").await;
+    Mock::given(method("GET"))
+        .and(path(sandbox_path(&f.machine)))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&f.server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(sandbox_path(&f.machine)))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&f.server)
+        .await;
+    assert!(f.manager.tick().await.is_err());
+    let effect =
+        f.db.collection::<MachineEffectOutbox>(OUTBOX)
+            .find_one(doc! {"_id":&f.effect.id})
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(effect.attempts, 1);
+    assert_eq!(effect.last_error.as_deref(), Some("sandbox_effect_pending"));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_local_zero_runtime_stop_rejects_uncertainty_and_nodes() {
+    let f = fixture("review_zero_runtime_guards").await;
+    let advanced = lifecycle::advance_runtime_generation(
+        &f.db,
+        &f.machine.node_id,
+        f.machine.revision,
+        0,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let stopping = pause_recovery_stop(&f, &advanced).await;
+    for field in ["native_uncertainty", "native_node_name", "native_node_uid"] {
+        let mut blocked = stopping.clone();
+        match field {
+            "native_uncertainty" => {
+                blocked.native_uncertainty = Some("retained-investigation".into())
+            }
+            "native_node_name" => blocked.native_node_name = Some("retained-node".into()),
+            _ => blocked.native_node_uid = Some("retained-uid".into()),
+        }
+        assert!(
+            !crate::services::remote_machine_runtime::finalize_never_submitted(
+                &f.db, None, &blocked
+            )
+            .await
+            .unwrap(),
+            "{field}"
+        );
+        assert_eq!(current(&f).await.resource_state, ResourceState::Stopping);
+    }
+    f.db.drop().await.unwrap();
+}
+
 struct Fixture {
     db: Database,
     server: MockServer,
@@ -472,13 +729,13 @@ async fn fixture_with_rollout(label: &str, enabled: bool) -> Fixture {
         .insert_one(test_user(&owner, UserType::Person))
         .await
         .unwrap();
-    if enabled {
+    {
         use crate::services::feature_flag_service::{self, FlagTarget, REMOTE_MACHINES_FLAG_KEY};
         feature_flag_service::set_platform_override(
             &db,
             REMOTE_MACHINES_FLAG_KEY,
             &FlagTarget::User(owner.clone()),
-            true,
+            enabled,
             &owner,
         )
         .await
@@ -4163,5 +4420,505 @@ async fn create_recovery_last_check_is_claimed_once_and_stops_without_evidence()
     assert_eq!(final_op.state.as_str(), "failed");
     assert_eq!(final_op.retry_count, 10);
     assert!(final_op.terminal_at.is_some());
+    f.db.drop().await.unwrap();
+}
+
+async fn pause_recovery_stop(f: &Fixture, machine: &ManagedMachine) -> ManagedMachine {
+    crate::services::remote_machine_runtime::safety_pause(
+        &f.db,
+        None,
+        machine,
+        "expansion_deadline_exceeded",
+    )
+    .await
+    .unwrap();
+    current(f).await
+}
+
+async fn pause_recovery_pending(f: &Fixture, workspace: bool) -> ManagedMachine {
+    let bound = bind_runtime(f).await;
+    f.db.collection::<Document>(crate::models::remote_machine::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&bound.node_id},
+            doc! {"$set":{"last_heartbeat_at":mongodb::bson::Bson::Null,
+            "native_node_name":mongodb::bson::Bson::Null,"native_node_uid":mongodb::bson::Bson::Null,
+            "native_node_bound_generation":mongodb::bson::Bson::Null,
+            "pvc_uid":if workspace {bound.pvc_uid.clone()} else {None},
+            "pvc_name":if workspace {bound.pvc_name.clone()} else {None}}},
+        )
+        .await
+        .unwrap();
+    let pending = current(f).await;
+    mount_bound_resources(f, &pending, false).await;
+    let mut pod = controlled_allocation(&pending, "Pod", pending.sandbox_uid.as_deref().unwrap());
+    pod["metadata"]["name"] = json!("pending-pod");
+    pod["metadata"]["uid"] = json!(pending.pod_uid);
+    pod["spec"] = json!({"nodeName":null,"volumes":[{"name":"workspace","persistentVolumeClaim":{"claimName":"workspace"}}]});
+    pod["status"] = json!({"phase":"Pending"});
+    Mock::given(method("GET")).and(path("/api/v1/namespaces/nyxid-machine/pods"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"17"},"items":[pod]})))
+        .with_priority(1).mount(&f.server).await;
+    f.manager.observe_resource(&pending).await.unwrap();
+    let saved = current(f).await;
+    assert!(saved.native_node_name.is_none());
+    assert!(!saved.native_observation.as_ref().unwrap().running);
+    saved
+}
+
+#[tokio::test]
+async fn pause_recovery_unscheduled_generation_resumes_with_or_without_initial_workspace() {
+    for workspace in [true, false] {
+        let f = fixture("pause_unscheduled_resume").await;
+        let pending = pause_recovery_pending(&f, workspace).await;
+        let stopping = pause_recovery_stop(&f, &pending).await;
+        f.server.reset().await;
+        mount_bound_resources(&f, &stopping, true).await;
+        f.manager.observe(&stopping).await.unwrap();
+        let paused = current(&f).await;
+        assert_eq!(paused.resource_state, ResourceState::Paused);
+        assert_eq!(paused.native_stop_unscheduled_generation, Some(1));
+        assert_eq!(
+            lifecycle::can_resume_without_retained_workspace(&paused),
+            !workspace
+        );
+        let resuming = action_request(&f, &paused, LifecycleAction::Resume).await;
+        let initialized = lifecycle::advance_runtime_generation(
+            &f.db,
+            &resuming.node_id,
+            resuming.revision,
+            1,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(initialized.predecessor_node_exempt_generation, Some(2));
+        assert_eq!(
+            initialized.workspace_unbound_exempt_generation,
+            (!workspace).then_some(2)
+        );
+        f.server.reset().await;
+        mount_bound_resources(&f, &initialized, true).await;
+        f.manager.require_workspace(&initialized).await.unwrap();
+        let initialized =
+            crate::services::remote_machine_runtime::mark_submission(&f.db, &initialized)
+                .await
+                .unwrap();
+        let mut successor = initialized.clone();
+        successor.pod_uid = Some(uuid::Uuid::new_v4().to_string());
+        successor.pvc_uid = Some(
+            paused
+                .pvc_uid
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        );
+        successor.pvc_name = Some("workspace".into());
+        successor.native_node_name = Some("new-node".into());
+        successor.native_node_uid = Some("new-node-uid".into());
+        f.server.reset().await;
+        mount_bound_resources(&f, &successor, false).await;
+        f.manager.observe(&initialized).await.unwrap();
+        let running = current(&f).await;
+        assert!(running.writer_admitted);
+        assert!(running.native_observation.as_ref().unwrap().running);
+        assert_eq!(running.native_node_bound_generation, Some(2));
+        assert!(running.native_uncertainty.is_none());
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pause_recovery_successor_pending_preserves_predecessor_and_binds_new_node() {
+    for stop_pending in [false, true] {
+        let f = fixture("pause_successor_pending").await;
+        let resuming = Box::pin(pending_resume_after_old_cutoff(&f)).await;
+        let effect = resume_effect(&f, &resuming).await;
+        assert!(f.manager.apply_effect(&effect).await.is_err());
+        let initialized = current(&f).await;
+        let mut successor = initialized.clone();
+        successor.pod_uid = Some(uuid::Uuid::new_v4().to_string());
+        successor.native_pod_name = Some("pending-successor".into());
+        f.server.reset().await;
+        mount_bound_resources(&f, &successor, false).await;
+        let mut pod =
+            controlled_allocation(&successor, "Pod", successor.sandbox_uid.as_deref().unwrap());
+        pod["metadata"]["uid"] = json!(successor.pod_uid);
+        pod["metadata"]["name"] = json!("pending-successor");
+        pod["spec"] = json!({"nodeName":null,"volumes":[{"name":"workspace","persistentVolumeClaim":{"claimName":successor.pvc_name}}]});
+        pod["status"] = json!({"phase":"Pending"});
+        Mock::given(method("GET")).and(path("/api/v1/namespaces/nyxid-machine/pods"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"kind":"PodList","apiVersion":"v1","metadata":{"resourceVersion":"17"},"items":[pod]})))
+            .with_priority(1).mount(&f.server).await;
+        f.manager.observe_resource(&initialized).await.unwrap();
+        let pending = current(&f).await;
+        assert_eq!(pending.native_node_name, initialized.native_node_name);
+        assert_eq!(pending.native_node_uid, initialized.native_node_uid);
+        assert_eq!(pending.native_node_bound_generation, Some(1));
+        f.server.reset().await;
+        if stop_pending {
+            let stopping = pause_recovery_stop(&f, &pending).await;
+            mount_bound_resources(&f, &stopping, true).await;
+            f.manager.observe(&stopping).await.unwrap();
+            assert_eq!(current(&f).await.resource_state, ResourceState::Paused);
+        } else {
+            successor.native_node_name = Some("node-b".into());
+            successor.native_node_uid = Some("uid-b".into());
+            mount_bound_resources(&f, &successor, false).await;
+            f.manager.observe_resource(&pending).await.unwrap();
+            let saved = current(&f).await;
+            assert!(saved.native_uncertainty.is_none());
+            assert_eq!(saved.native_node_name, successor.native_node_name);
+            assert_eq!(saved.native_node_uid, successor.native_node_uid);
+            assert_eq!(saved.native_node_bound_generation, Some(2));
+        }
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pause_recovery_legacy_and_unbound_workspace_exemptions_fail_closed() {
+    let f = fixture("pause_legacy_exemptions").await;
+    let resuming = Box::pin(pending_resume_after_old_cutoff(&f)).await;
+    let effect = resume_effect(&f, &resuming).await;
+    assert!(f.manager.apply_effect(&effect).await.is_err());
+    let initialized = current(&f).await;
+    mount_bound_resources(&f, &initialized, true).await;
+    let mut legacy = initialized.clone();
+    legacy.native_node_name = None;
+    legacy.native_node_uid = None;
+    legacy.predecessor_node_exempt_generation = None;
+    assert!(f.manager.require_resume_node_health(&legacy).await.is_err());
+    let mut broken = initialized.clone();
+    broken.pvc_uid = None;
+    broken.workspace_unbound_exempt_generation = None;
+    assert!(f.manager.require_workspace(&broken).await.is_err());
+    assert_eq!(
+        current(&f).await.native_uncertainty.as_deref(),
+        Some("workspace_binding_missing")
+    );
+    f.db.drop().await.unwrap();
+    let f = fixture("pause_exempt_owned_workspace").await;
+    let resuming = Box::pin(pending_resume_after_old_cutoff(&f)).await;
+    let effect = resume_effect(&f, &resuming).await;
+    assert!(f.manager.apply_effect(&effect).await.is_err());
+    let mut initialized = current(&f).await;
+    mount_bound_resources(&f, &initialized, true).await;
+    initialized.pvc_uid = None;
+    initialized.workspace_unbound_exempt_generation = Some(2);
+    assert!(f.manager.require_workspace(&initialized).await.is_err());
+    assert!(
+        current(&f).await.native_uncertainty.is_none(),
+        "owned PVC must be observed, never bypassed"
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_unknown_submission_never_creates_suspended_sandbox() {
+    let f = fixture("pause_unknown_dispatch").await;
+    Mock::given(method("GET"))
+        .and(path(sandbox_path(&f.machine)))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&f.server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(sandbox_path(&f.machine)))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&f.server)
+        .await;
+    assert!(f.manager.apply_effect(&f.effect).await.is_err());
+    let submitted = current(&f).await;
+    crate::services::remote_machine_runtime::safety_pause(
+        &f.db,
+        None,
+        &submitted,
+        "expansion_deadline_exceeded",
+    )
+    .await
+    .unwrap();
+    let stopping = current(&f).await;
+    let effect =
+        f.db.collection::<MachineEffectOutbox>(OUTBOX)
+            .find_one(doc! {"operation_id":&stopping.active_operation_id})
+            .await
+            .unwrap()
+            .unwrap();
+    let error = f.manager.apply_effect(&effect).await.unwrap_err();
+    assert_eq!(
+        super::pause_error_code(&error),
+        "pause_creation_result_unknown"
+    );
+    assert_eq!(current(&f).await.resource_state, ResourceState::Stopping);
+    assert!(f.manager.observe(&stopping).await.is_err());
+    assert_eq!(
+        f.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "PATCH")
+            .count(),
+        1
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_free_generation_one_never_dispatched_finishes_locally() {
+    let f = fixture("pause_free_before_dispatch").await;
+    let initialized = lifecycle::advance_runtime_generation(
+        &f.db,
+        &f.machine.node_id,
+        f.machine.revision,
+        0,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    crate::services::remote_machine_runtime::safety_pause(
+        &f.db,
+        None,
+        &initialized,
+        "expansion_deadline_exceeded",
+    )
+    .await
+    .unwrap();
+    let stopping = current(&f).await;
+    f.manager.observe(&stopping).await.unwrap();
+    let paused = current(&f).await;
+    assert_eq!(paused.resource_state, ResourceState::Paused);
+    assert!(crate::services::remote_machine_runtime::has_verified_zero_runtime_stop(&paused));
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_due_reservation_is_shared_and_generic_progress_preserves_blocker() {
+    use crate::models::remote_machine_operation::{COLLECTION_NAME as OPS, MachineOperation};
+    let f = fixture("pause_shared_backoff").await;
+    let bound = bind_runtime(&f).await;
+    let stopping = pause_recovery_stop(&f, &bound).await;
+    let op = stopping.active_operation_id.as_deref().unwrap();
+    let (one, two) = tokio::join!(
+        f.manager.reserve_pause_attempt(&stopping),
+        f.manager.reserve_pause_attempt(&stopping)
+    );
+    let (one, two) = (one.unwrap(), two.unwrap());
+    assert_ne!(
+        one.is_some(),
+        two.is_some(),
+        "only one replica can reserve the due attempt"
+    );
+    let reservation = one.or(two).unwrap();
+    assert!(
+        f.manager
+            .reserve_pause_attempt(&stopping)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    f.manager
+        .progress(op, "pause_kubernetes_access_denied")
+        .await
+        .unwrap();
+    f.manager
+        .finish_pause_attempt(&stopping, reservation, true)
+        .await
+        .unwrap();
+    let before =
+        f.db.collection::<MachineOperation>(OPS)
+            .find_one(doc! {"_id":op})
+            .await
+            .unwrap()
+            .unwrap();
+    for generic in ["runtime_evidence_pending", "sandbox_effect_pending"] {
+        f.manager.progress(op, generic).await.unwrap();
+    }
+    let saved =
+        f.db.collection::<MachineOperation>(OPS)
+            .find_one(doc! {"_id":op})
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        saved.error_code.as_deref(),
+        Some("pause_kubernetes_access_denied")
+    );
+    assert_eq!(saved.retry_count, 1);
+    assert_eq!(saved.next_attempt_at, before.next_attempt_at);
+    assert!(
+        lifecycle::safe_operation_view(&saved)
+            .error_message
+            .unwrap()
+            .contains("permissions")
+    );
+    for (retries, seconds) in [
+        (0, 10),
+        (4, 10),
+        (5, 20),
+        (6, 40),
+        (7, 80),
+        (8, 160),
+        (9, 300),
+        (200, 300),
+    ] {
+        assert_eq!(super::pause_backoff_seconds(retries), seconds);
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_scheduled_stop_reports_node_lease_and_inventory_blockers() {
+    for (resource, status, code) in [
+        ("node", 404, "pause_node_health_pending"),
+        ("node-name", 200, "pause_native_uncertainty"),
+        ("node", 403, "pause_kubernetes_access_denied"),
+        ("lease", 404, "pause_node_health_pending"),
+        ("lease", 403, "pause_kubernetes_access_denied"),
+        ("lease-expired", 200, "pause_node_health_pending"),
+        ("pv", 403, "pause_kubernetes_access_denied"),
+        ("pod", 200, "pause_pod_still_present"),
+        ("suspension", 200, "pause_suspension_unconfirmed"),
+    ] {
+        let f = fixture("pause_scheduled_blockers").await;
+        let bound = bind_runtime(&f).await;
+        mount_bound_resources(&f, &bound, false).await;
+        f.manager.observe(&bound).await.unwrap();
+        let stopping = pause_recovery_stop(&f, &current(&f).await).await;
+        f.server.reset().await;
+        mount_bound_resources(&f, &stopping, resource != "pod" && resource != "suspension").await;
+        let node = stopping.native_node_name.as_deref().unwrap();
+        let endpoint = match resource {
+            "node" | "node-name" => Some(format!("/api/v1/nodes/{node}")),
+            "lease" | "lease-expired" => Some(format!(
+                "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/{node}"
+            )),
+            "pv" => Some(format!(
+                "/api/v1/persistentvolumes/{}",
+                stopping.native_pv_name.as_deref().unwrap()
+            )),
+            _ => None,
+        };
+        if let Some(endpoint) = endpoint {
+            let response = if resource == "node-name" {
+                ResponseTemplate::new(200).set_body_json(json!({"kind":"Node","apiVersion":"v1", "metadata":{"name":"foreign-node","uid":stopping.native_node_uid,"resourceVersion":"1"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}))
+            } else if resource == "lease-expired" {
+                ResponseTemplate::new(200).set_body_json(json!({"kind":"Lease","apiVersion":"coordination.k8s.io/v1",
+                "metadata":{"name":node,"namespace":"kube-node-lease","uid":"lease","resourceVersion":"1","ownerReferences":[{"apiVersion":"v1","kind":"Node","name":node,"uid":stopping.native_node_uid}]},
+                "spec":{"holderIdentity":node,"renewTime":(Utc::now()-chrono::Duration::minutes(1)).to_rfc3339(),"leaseDurationSeconds":40}}))
+            } else {
+                ResponseTemplate::new(status).set_body_string("private-upstream")
+            };
+            Mock::given(method("GET"))
+                .and(path(endpoint))
+                .respond_with(response)
+                .with_priority(1)
+                .mount(&f.server)
+                .await;
+        }
+        if matches!(resource, "pod" | "suspension") {
+            let mut object = sandbox(&stopping, stopping.sandbox_uid.as_deref().unwrap());
+            object["spec"]["operatingMode"] = json!("Suspended");
+            object["spec"]
+                .as_object_mut()
+                .unwrap()
+                .remove("shutdownTime");
+            object["status"]["conditions"][1]["reason"] = json!("PodTerminating");
+            Mock::given(method("GET"))
+                .and(path(sandbox_path(&stopping)))
+                .respond_with(ResponseTemplate::new(200).set_body_json(object))
+                .with_priority(1)
+                .mount(&f.server)
+                .await;
+        }
+        if resource == "suspension" {
+            Mock::given(method("GET")).and(path("/api/v1/namespaces/nyxid-machine/pods"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"kind":"PodList","apiVersion":"v1","metadata":{"resourceVersion":"18"},"items":[]}))).with_priority(1).mount(&f.server).await;
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/api/v1/namespaces/nyxid-machine/pods/{}",
+                    stopping.native_pod_name.as_deref().unwrap()
+                )))
+                .respond_with(ResponseTemplate::new(404))
+                .with_priority(1)
+                .mount(&f.server)
+                .await;
+        }
+        let error = f.manager.observe(&stopping).await.unwrap_err();
+        assert_eq!(super::pause_error_code(&error), code, "{resource}");
+        let saved = current(&f).await;
+        assert_eq!(saved.resource_state, ResourceState::Stopping);
+        if resource == "node-name" {
+            assert_eq!(
+                saved.native_uncertainty.as_deref(),
+                Some("predecessor_node_identity_conflict")
+            );
+            f.server.reset().await;
+            mount_bound_resources(&f, &saved, true).await;
+            assert!(f.manager.observe(&saved).await.is_err());
+            assert_eq!(
+                current(&f).await.native_uncertainty,
+                saved.native_uncertainty,
+                "healthy retries never clear investigation"
+            );
+        } else {
+            assert!(saved.native_uncertainty.is_none(), "{resource}");
+        }
+        assert!(!crate::services::remote_machine_native::predecessor_stopped(&saved));
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pause_recovery_pre_sandbox_resume_recovers_lost_creation_response() {
+    use crate::services::{
+        remote_machine_operation_service as operations, remote_machine_runtime as runtime,
+    };
+    let f = fixture("pause_resume_lost_creation").await;
+    let initialized = lifecycle::advance_runtime_generation(
+        &f.db,
+        &f.machine.node_id,
+        f.machine.revision,
+        0,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    runtime::safety_pause(&f.db, None, &initialized, "expansion_deadline_exceeded")
+        .await
+        .unwrap();
+    let stopping = current(&f).await;
+    assert!(
+        runtime::finalize_never_submitted(&f.db, None, &stopping)
+            .await
+            .unwrap()
+    );
+    let paused = current(&f).await;
+    let resuming = action_request(&f, &paused, LifecycleAction::Resume).await;
+    let initialized = lifecycle::advance_runtime_generation(
+        &f.db,
+        &resuming.node_id,
+        resuming.revision,
+        resuming.runtime_generation,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let effect = resume_effect(&f, &initialized).await;
+    let marked = runtime::mark_submission(&f.db, &initialized).await.unwrap();
+    operations::begin_submission(&f.db, &marked, &effect)
+        .await
+        .unwrap();
+    let mut response = marked.clone();
+    response.sandbox_uid = Some(uuid::Uuid::new_v4().to_string());
+    mount_bound_resources(&f, &response, false).await;
+    f.manager.observe_resource(&marked).await.unwrap();
+    let recovered = current(&f).await;
+    assert_eq!(recovered.sandbox_uid, response.sandbox_uid);
+    assert!(recovered.native_uncertainty.is_none());
+    assert_eq!(recovered.runtime_generation, 2);
     f.db.drop().await.unwrap();
 }

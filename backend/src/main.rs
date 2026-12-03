@@ -34,6 +34,7 @@ mod startup_signal_tests;
 mod telemetry;
 mod telemetry_erasure_cli;
 mod turn_trace;
+mod unique_json;
 
 #[cfg(test)]
 mod test_utils;
@@ -569,6 +570,10 @@ async fn load_prepared_hmac_keyset(
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--invoice-pdf-worker") {
+        services::billing::invoice_pdf::worker();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--attachment-worker") {
         services::attachment_extraction::worker();
         return;
@@ -1241,26 +1246,6 @@ async fn server_run(cli: Cli) {
         db.clone(),
         Arc::new(config.clone()),
     ));
-    if config.billing_enabled {
-        if billing.lago_configured() {
-            match billing.backfill_existing_owner_wallets().await {
-                Ok(stats) => tracing::info!(
-                    scanned = stats.scanned,
-                    provisioned = stats.provisioned,
-                    existing = stats.existing,
-                    failed = stats.failed,
-                    "Billing wallet backfill complete"
-                ),
-                Err(error) => {
-                    tracing::warn!(error = %error, "Billing wallet backfill failed");
-                }
-            }
-        } else {
-            tracing::warn!(
-                "BILLING_ENABLED=true but Lago is not configured; billing wallet backfill skipped"
-            );
-        }
-    }
     let broker_policy_verified_at = tokio::time::Instant::now();
     let broker_policy = services::platform_settings_service::load_broker_policy(&db, &config)
         .await
@@ -1531,6 +1516,7 @@ async fn server_run(cli: Cli) {
         state.jobs.billing_reconcile.clone(),
     );
     state.billing.spawn_refresh_worker();
+    services::billing::wallet_setup::spawn(state.billing.clone(), state.db.clone());
     services::assistant_upload_retention::refresh(&state.db, &state.upload_retention)
         .await
         .expect("Upload retention policy");
@@ -2257,6 +2243,12 @@ async fn server_run(cli: Cli) {
         "Internal replica listener started"
     );
 
+    let _metrics = handlers::job_metrics::start(
+        std::env::var_os("METRICS_BIND_ADDR"),
+        shutdown_state.jobs.clone(),
+        shutdown_state.shutdown.clone(),
+    )
+    .await;
     let mut servers = shutdown_servers::Servers::new(
         shutdown_state.shutdown.clone(),
         listener,
@@ -2340,6 +2332,38 @@ async fn server_run(cli: Cli) {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), discord_worker).await;
 }
 
+/// Ordinary hooks execute at their own commit boundary. Optional retained
+/// recovery runs only after that work and cannot discard its returned receipts.
+pub(crate) async fn settle_shutdown_turns(
+    state: &AppState,
+) -> errors::AppResult<
+    Vec<(
+        models::assistant_conversation::AssistantConversation,
+        services::assistant_nyxagent::TurnError,
+    )>,
+> {
+    let settled =
+        services::shutdown::drain::settle_remaining_with(state, |row, error| async move {
+            if !services::execution_permission_dispatch::proposals::retained_turn(&row) {
+                handlers::assistant_team::after_turn_boxed(
+                    state.clone(),
+                    row,
+                    String::new(),
+                    Some(error),
+                )
+                .await;
+            }
+        })
+        .await;
+    if let Err(error) = handlers::assistant_team::recover_completion_handoffs(state).await {
+        tracing::warn!(
+            error_code = error.error_code(),
+            "Shutdown retained handoff recovery deferred"
+        );
+    }
+    settled
+}
+
 async fn finish_shutdown(
     state: &AppState,
     drain: &services::shutdown::drain::Drain,
@@ -2359,28 +2383,13 @@ async fn finish_shutdown(
         .await
         .is_ok();
     if stopped {
-        if let Ok(Ok(rows)) = tokio::time::timeout_at(
-            settle_deadline,
-            services::shutdown::drain::settle_remaining(state),
-        )
-        .await
+        if let Ok(Err(error)) =
+            tokio::time::timeout_at(settle_deadline, settle_shutdown_turns(state)).await
         {
-            // The transaction already persisted terminal state. Existing hooks
-            // publish channel/group/trigger delivery, under the same bound.
-            let deliveries = async {
-                use futures::StreamExt;
-                futures::stream::iter(rows)
-                    .for_each_concurrent(16, |(row, error)| {
-                        handlers::assistant_team::after_turn_boxed(
-                            state.clone(),
-                            row,
-                            String::new(),
-                            Some(error),
-                        )
-                    })
-                    .await;
-            };
-            let _ = tokio::time::timeout_at(settle_deadline, deliveries).await;
+            tracing::warn!(
+                error_code = error.error_code(),
+                "Shutdown turn settlement unavailable"
+            );
         }
     } else {
         tracing::warn!("Shutdown tasks did not stop before cleanup deadline");

@@ -11,7 +11,6 @@ import {
 } from "@/components/ui/grouped-dialog";
 import { withAccountPanelSearch } from "@/lib/assistant/account-panel-search";
 import { useChannelBots } from "@/hooks/use-channel-bots";
-import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
 import { confirmChanges } from "@/test-helpers/confirm-changes";
 import { DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import {
@@ -28,8 +27,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
+import { nyxAgentSettingsSchema } from "@/schemas/assistant-nyxagent";
 import { NyxBotSettingsContent } from "./nyxbot-settings-content";
 import { loadPersonalBindings } from "@/lib/platform-personal";
+import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
 
 vi.mock("@/hooks/use-nyxagent-live", () => ({ useNyxAgentLive: vi.fn() }));
 const summaryState = vi.hoisted(() => ({
@@ -85,6 +87,7 @@ const json = (value: unknown, status = 200) =>
     headers: { "content-type": "application/json" },
   });
 
+let organizations: {org_id:string;name:string;slug:string;role:"admin"|"member";can_edit:boolean;live_specialists:number;max_live_subagents:number}[];
 let settingsRead: "ready" | "pending" | "error";
 let saveError: boolean;
 let settings: Record<string, unknown>;
@@ -145,6 +148,7 @@ beforeEach(() => {
   });
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   writes = [];
+  organizations = [];
   settingsRead = "ready";
   saveError = false;
   settings = {
@@ -197,6 +201,13 @@ beforeEach(() => {
     const method = init.method ?? "GET";
     const body = init.body ? (JSON.parse(String(init.body)) as unknown) : null;
     if (method !== "GET") writes.push({ method, endpoint, body });
+    if (endpoint === "/assistant/nyxagent/settings/organizations") return json({organizations,max_live_subagents_limit:32});
+    const orgPut = /^\/assistant\/nyxagent\/settings\/organizations\/(.+)$/.exec(endpoint);
+    if (orgPut && method === "PUT") {
+      const org = organizations.find((entry) => entry.org_id === orgPut[1])!;
+      Object.assign(org,body);
+      return json(org);
+    }
     if (endpoint.startsWith("/assistant/nyxagent/agents")) {
       return json({
         agents: [
@@ -306,6 +317,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   client.clear();
+  vi.restoreAllMocks();
   globalThis.__nyxidAssistantHttpMock = undefined;
   useAuthStore.getState().setUser(null);
 });
@@ -1035,4 +1047,165 @@ it("gates built-in specialist settings and saves only the selected mode", async 
       ),
     ).toBe(true),
   );
+});
+
+function organizationFixtures() {
+  organizations = [
+    {org_id:"org-admin",name:"Metacortex",slug:"metacortex",role:"admin",can_edit:true,live_specialists:8,max_live_subagents:8},
+    {org_id:"org-other",name:"Other team",slug:"other",role:"admin",can_edit:true,live_specialists:2,max_live_subagents:8},
+    {org_id:"org-member",name:"Member team",slug:"member",role:"member",can_edit:false,live_specialists:3,max_live_subagents:8},
+  ];
+  useAuthStore.getState().setUser({...useAuthStore.getState().user!, capabilities:{enabled_features:[FEATURE_FLAG.ORG_AGENTS]}});
+}
+it("edits only the changed organization's limit through the shared save bar and keeps member limits read-only", async () => {
+  organizationFixtures();
+  const user = renderPage("tasks/organizations");
+  const field = await screen.findByRole("spinbutton", {name:"Metacortex: Maximum live specialists"});
+  expect(screen.queryByRole("spinbutton",{name:"Member team: Maximum live specialists"})).not.toBeInTheDocument();
+  expect(screen.getByText("Only organization admins can change this.")).toBeVisible();
+  const memberTitle = screen.getByText("Member team");
+  expect(memberTitle).toHaveClass("type-field-label", "text-muted-foreground");
+  const memberRow = memberTitle.closest("[data-grouped-row]")!;
+  const memberValue = within(memberRow as HTMLElement).getByText("8", { exact: true });
+  expect(memberValue).toHaveClass("w-20", "text-right", "type-input");
+  expect(field).toHaveClass("w-20", "text-right", "type-input");
+  fireEvent.change(field,{target:{value:"12"}});
+  await user.click(screen.getByRole("button",{name:"Save changes"}));
+  await confirmChanges();
+  await waitFor(() => expect(writes).toEqual([{method:"PUT",endpoint:"/assistant/nyxagent/settings/organizations/org-admin",body:{max_live_subagents:12}}]));
+  expect([...document.forms].every((form) => !form.parentElement?.closest("form"))).toBe(true);
+});
+it("warns below the live count and validates the organization ceiling", async () => {
+  organizationFixtures();
+  const user = renderPage("tasks/organizations");
+  const field = await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
+  fireEvent.change(field,{target:{value:"4"}});
+  expect(screen.getByText("Lower than the number already live (8). Existing specialists are kept; new ones can be created only after enough are destroyed.")).toBeVisible();
+  fireEvent.change(field,{target:{value:"0"}});
+  expect(screen.getByText("0 stops new specialists. Existing ones are kept.")).toBeVisible();
+  expect(screen.queryByText(/fewer than 0/)).not.toBeInTheDocument();
+  fireEvent.change(field,{target:{value:"33"}});
+  await user.click(screen.getByRole("button",{name:"Save changes"}));
+  await confirmChanges();
+  expect(await screen.findByText("Must be at most 32")).toBeVisible();
+  expect(writes).toEqual([]);
+});
+it("focuses the organization heading after a deep link renders", async () => {
+  organizationFixtures();
+  await userEvent.setup().keyboard("{Enter}");
+  renderPage("tasks/organizations");
+  await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
+  const heading=screen.getByRole("heading",{name:"Organization agents"});
+  await waitFor(() => expect(heading).toHaveFocus());
+  expect(heading).toHaveAttribute("tabindex", "-1");
+  expect(heading).toHaveClass("outline-none");
+});
+it.each([
+  {live:0, hint:"0 stops new specialists."},
+  {live:3, hint:"0 stops new specialists. Existing ones are kept."},
+])("explains a zero organization cap with $live live specialists", async ({live,hint}) => {
+  organizationFixtures();
+  organizations[0]!.live_specialists=live;
+  renderPage("tasks/organizations");
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
+  fireEvent.change(field,{target:{value:"0"}});
+  const message=screen.getByText(hint,{exact:true});
+  expect(message).toHaveAttribute("role","status");
+  expect(message).toBeVisible();
+});
+it("hides organization limits without memberships or the rollout flag", async () => {
+  useAuthStore.getState().setUser({...useAuthStore.getState().user!,capabilities:{enabled_features:[FEATURE_FLAG.ORG_AGENTS]}});
+  renderPage("tasks/organizations");
+  expect(await screen.findByText("No organizations available")).toBeVisible();
+  expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
+  act(() => {organizationFixtures();useAuthStore.getState().setUser({...useAuthStore.getState().user!,capabilities:{enabled_features:[]}});});
+  expect(screen.queryByRole("heading",{name:"Organization agents"})).not.toBeInTheDocument();
+});
+
+it("focuses cached organization deep links after dialog autofocus and keeps Enter on the reviewed save path", async () => {
+  organizationFixtures();
+  client.setQueryData(nyxBotQueryKeys.settings("owner"),nyxAgentSettingsSchema.parse(settings));
+  client.setQueryData(nyxBotQueryKeys.orgLimits("owner"),{organizations,max_live_subagents_limit:32});
+  const user=renderPage("tasks/organizations");
+  await waitFor(() => expect(screen.getByRole("heading",{name:"Organization agents"})).toHaveFocus());
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
+  fireEvent.change(field,{target:{value:"12"}});
+  await user.click(field);
+  await user.keyboard("{Enter}");
+  expect(writes).toEqual([]);
+  expect(await screen.findByRole("dialog", {name:"Review changes"})).toBeVisible();
+});
+
+it("preserves native Enter-to-review for personal limits", async () => {
+  const user=renderPage("tasks");
+  const field=await screen.findByRole("spinbutton",{name:"Live specialists"});
+  expect(screen.getByRole("form",{name:"Tasks & specialists"})).toBeInstanceOf(HTMLFormElement);
+  fireEvent.change(field,{target:{value:"12"}});
+  await user.click(field);
+  await user.keyboard("{Enter}");
+  expect(await screen.findByRole("dialog",{name:"Review changes"})).toBeVisible();
+  expect(writes).toEqual([]);
+  await confirmChanges();
+  await waitFor(() => expect(writes).toEqual([{method:"PUT",endpoint:"/assistant/nyxagent/settings",body:{max_live_subagents:12}}]));
+});
+it.each(["pending","error"] as const)("keeps organization forms available while personal settings are %s", async (state) => {
+  organizationFixtures();
+  settingsRead=state;
+  const user=renderPage("tasks/organizations");
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
+  expect(screen.queryByRole("form",{name:"Tasks & specialists"})).not.toBeInTheDocument();
+  expect([...document.forms].every((form) => !form.parentElement?.closest("form"))).toBe(true);
+  fireEvent.change(field,{target:{value:"12"}});
+  await user.click(field);
+  await user.keyboard("{Enter}");
+  expect(await screen.findByRole("dialog",{name:"Review changes"})).toBeVisible();
+  expect(writes).toEqual([]);
+});
+
+it("keeps zero and one organization caps and the personal range",async () => {
+  organizationFixtures();
+  organizations[0]!.live_specialists=1;
+  organizations[0]!.max_live_subagents=1;
+  organizations[1]!.live_specialists=0;
+  organizations[1]!.max_live_subagents=0;
+  renderPage("tasks/organizations");
+  expect(await screen.findByRole("spinbutton", {name:"Metacortex: Maximum live specialists"})).toHaveValue(1);
+  expect(screen.getByRole("spinbutton", {name:"Other team: Maximum live specialists"})).toHaveValue(0);
+  await go("tasks");
+  expect(await screen.findByText("0–32 · Your personal specialists. 0 stops new ones.")).toBeVisible();
+});
+
+it("refetches cached organization capacity on mounting settings and updates pristine fields",async () => {
+  organizationFixtures();
+  client.setDefaultOptions({queries:{retry:false,staleTime:60_000}});
+  organizations[0]={...organizations[0]!,live_specialists:1,max_live_subagents:1};
+  const fresh={organizations,max_live_subagents_limit:32};
+  client.setQueryData(nyxBotQueryKeys.orgLimits("owner"),{...fresh,organizations:organizations.map(org =>
+    org.org_id === "org-admin" ? {...org,max_live_subagents:2} : org)});
+  const read=vi.spyOn(nyxBotApi,"organizationLimits");
+  renderPage("tasks/organizations");
+  await waitFor(() => expect(screen.getByRole("spinbutton",{name:"Metacortex: Maximum live specialists"})).toHaveValue(1));
+  expect(read).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("button",{name:"Save changes"})).not.toBeInTheDocument();
+});
+
+it("preserves a dirty organization draft during capacity refresh and discards to the fresh cap",async () => {
+  organizationFixtures();
+  client.setDefaultOptions({queries:{retry:false,staleTime:60_000}});
+  organizations[0]={...organizations[0]!,live_specialists:1,max_live_subagents:1};
+  const fresh={organizations,max_live_subagents_limit:32};
+  client.setQueryData(nyxBotQueryKeys.orgLimits("owner"),{...fresh,organizations:organizations.map(org =>
+    org.org_id === "org-admin" ? {...org,max_live_subagents:2} : org)});
+  let finish!: (value:typeof fresh) => void;
+  const read=vi.spyOn(nyxBotApi,"organizationLimits").mockImplementationOnce(() => new Promise(resolve => {finish=resolve;}));
+  const user=renderPage("tasks/organizations");
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
+  expect(field).toHaveValue(2);
+  fireEvent.change(field,{target:{value:"4"}});
+  await waitFor(() => expect(read).toHaveBeenCalledOnce());
+  await act(async () => {finish(fresh);});
+  expect(field).toHaveValue(4);
+  await user.click(screen.getByRole("button",{name:"Discard"}));
+  await waitFor(() => expect(field).toHaveValue(1));
+  expect(writes).toEqual([]);
 });

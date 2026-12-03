@@ -38,12 +38,16 @@ impl Echo {
     }
 
     pub(crate) async fn start_with_sheets_values(values: Value) -> Self {
-        Self::start_with_response(None, Some(Arc::new(values.to_string()))).await
+        Self::start_with_response(None, Some(Arc::new(Mutex::new(values)))).await
+    }
+
+    pub(crate) async fn start_with_shared_sheets_values(values: Arc<Mutex<Value>>) -> Self {
+        Self::start_with_response(None, Some(values)).await
     }
 
     async fn start_with_response(
         denied_workbook: Option<&'static str>,
-        sheets_values: Option<Arc<String>>,
+        sheets_values: Option<Arc<Mutex<Value>>>,
     ) -> Self {
         let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let key = rcgen::generate_simple_self_signed(vec![
@@ -69,7 +73,14 @@ impl Echo {
         let client_builder: Arc<dyn Fn() -> reqwest::ClientBuilder + Send + Sync> =
             Arc::new(move || {
                 reqwest::Client::builder()
-                    .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
+                    .proxy(reqwest::Proxy::custom({
+                        let proxy_url = proxy_url.clone();
+                        move |url| {
+                            url.host_str()
+                                .filter(|host| host.ends_with("googleapis.com"))
+                                .map(|_| proxy_url.clone())
+                        }
+                    }))
                     .add_root_certificate(cert.clone())
             });
         let client = client_builder().build().unwrap();
@@ -146,9 +157,20 @@ impl Echo {
                         json!({"error":{"code":500,"status":"INTERNAL"}}).to_string()
                     } else if host == "sheets.googleapis.com"
                         && value["request"].as_str().unwrap().starts_with("GET ")
-                        && sheets_values.is_some()
+                        && let Some(sheets_values) = &sheets_values
                     {
-                        sheets_values.as_ref().unwrap().as_ref().clone()
+                        sheets_values.lock().unwrap().to_string()
+                    } else if host == "sheets.googleapis.com"
+                        && value["request"].as_str().unwrap().starts_with("PUT ")
+                        && let Some(sheets_values) = &sheets_values
+                    {
+                        let mut updated: Value = serde_json::from_slice(&body).unwrap();
+                        let mut cells = sheets_values.lock().unwrap();
+                        if updated.get("range").is_none() {
+                            updated["range"] = cells["range"].clone();
+                        }
+                        *cells = updated;
+                        json!({"updatedCells":2}).to_string()
                     } else {
                         value.to_string()
                     };
@@ -1699,6 +1721,7 @@ async fn workspace_platform_keys_are_rejected_before_target_selection_and_catalo
         assert!(matches!(effective_catalog_auth(&db, &service).await,
             Err(AppError::ValidationError(message)) if message == "Destination targets do not support platform keys"));
         let mut target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -1760,6 +1783,7 @@ fn user_owned_bearer_target_does_not_become_platform_by_catalog_category() {
     // master material. Catalog category/requirement flags alone do not select a key.
     assert!(service.credential_encrypted.is_empty());
     let mut target = ProxyTarget {
+        apex_binding: None,
         catalog_is_public: false,
         catalog_slug: None,
         execution_request: None,

@@ -277,7 +277,26 @@ pub(crate) fn apply_browser_session_cookies(
             domain,
         ),
     )?;
+    // Readable presentation hint, scoped to this host even before cookie
+    // isolation is activated. It carries no authentication material.
+    append_set_cookie(response_headers, app_entry_hint_cookie(secure, false))?;
     clear_legacy_auth_cookies(response_headers, secure, domain)
+}
+
+fn app_entry_hint_cookie(secure: bool, clear: bool) -> String {
+    let name = if secure {
+        "__Host-nyx_app_hint"
+    } else {
+        "nyxid_app_hint"
+    };
+    let value = if clear { "" } else { "1" };
+    let max_age = if clear {
+        0
+    } else {
+        token_service::SESSION_TTL_SECS
+    };
+    let secure_flag = if secure { "; Secure" } else { "" };
+    format!("{name}={value}; Path=/; SameSite=Lax; Max-Age={max_age}{secure_flag}")
 }
 
 fn looks_like_browser_request(headers: &HeaderMap) -> bool {
@@ -428,10 +447,6 @@ pub async fn register(
         None,
         None,
     );
-    if result.actually_created {
-        ensure_billing_wallet_after_user_create(&state, &result.user_id).await;
-    }
-
     let message = "Registration processed. You can now sign in.".to_string();
 
     // Telemetry: user.signed_up. Pre-auth path, so surface comes from
@@ -915,6 +930,7 @@ pub async fn logout(
             .parse()
             .map_err(|_| AppError::Internal("Failed to build cookie header".to_string()))?,
     );
+    append_set_cookie(&mut response_headers, app_entry_hint_cookie(secure, true))?;
     response_headers.append(
         header::SET_COOKIE,
         clear_cookie(ACCESS_TOKEN_COOKIE_NAME, "/", secure, domain)
@@ -1277,7 +1293,7 @@ pub async fn setup(
         None,
         None,
     );
-    ensure_billing_wallet_after_user_create(&state, &user_id).await;
+    record_billing_wallet_setup_after_user_create(&state, &user_id).await;
 
     tracing::info!(user_id = %user_id, email = %body.email, "Initial admin created via bootstrap");
 
@@ -1287,25 +1303,14 @@ pub async fn setup(
     }))
 }
 
-async fn ensure_billing_wallet_after_user_create(state: &AppState, user_id: &str) {
-    if !state.billing.billing_enabled() {
-        return;
-    }
-    if !state.billing.lago_configured() {
-        tracing::warn!(
-            user_id,
-            "Billing is enabled but Lago is not configured; new-user wallet provisioning skipped"
-        );
-        return;
-    }
-
-    if let Err(error) = state.billing.ensure_wallet(user_id).await {
-        tracing::warn!(
-            user_id,
-            error = %error,
-            "New-user billing wallet provisioning failed"
-        );
-    }
+async fn record_billing_wallet_setup_after_user_create(state: &AppState, user_id: &str) {
+    // Public/invited signup already committed its obligation with the user.
+    // Bootstrap and older writers also recover through durable discovery. All
+    // provider work belongs to the gated lifecycle worker, outside this request.
+    Box::pin(crate::services::billing::wallet_setup::after_human_login(
+        &state.db, user_id,
+    ))
+    .await;
 }
 
 /// POST /api/v1/auth/cli-token
@@ -1595,6 +1600,19 @@ mod tests {
         assert!(c.contains("Max-Age=3600"));
         assert!(c.contains("; Secure"));
         assert!(c.contains("Domain=.example.com"));
+    }
+
+    #[test]
+    fn app_entry_hint_is_readable_host_only_and_tracks_session_lifetime() {
+        let cookie = app_entry_hint_cookie(true, false);
+        assert!(cookie.starts_with("__Host-nyx_app_hint=1;"));
+        assert!(cookie.contains("; Secure"));
+        assert!(cookie.contains("; Path=/"));
+        assert!(cookie.contains(&format!("Max-Age={}", token_service::SESSION_TTL_SECS)));
+        assert!(!cookie.contains("HttpOnly"));
+        assert!(!cookie.contains("Domain="));
+        assert!(app_entry_hint_cookie(true, true).contains("Max-Age=0"));
+        assert!(app_entry_hint_cookie(false, false).starts_with("nyxid_app_hint=1;"));
     }
 
     #[test]

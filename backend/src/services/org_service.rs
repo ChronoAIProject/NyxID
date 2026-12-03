@@ -253,7 +253,7 @@ pub fn remote_credential_integrity_verification_opt_out(user: &User) -> bool {
 /// permanently undeletable, because the soft-deleted row stays in
 /// the collection forever.
 ///
-/// **Cascaded** (deleted alongside the org user record): memberships,
+/// **Cascaded** (deleted alongside the org user record): assistant settings, memberships,
 /// invites, decided approval requests (approved/rejected/expired),
 /// expired/revoked approval grants, soft-deleted blocker tombstones
 /// (user services, legacy service connections, API keys, service
@@ -698,6 +698,9 @@ pub async fn delete_org_user(
     // `/notifications/*` endpoint via `get_or_create_channel`.
     db.collection::<bson::Document>(crate::models::notification_channel::COLLECTION_NAME)
         .delete_many(doc! { "user_id": org_user_id })
+        .await?;
+    db.collection::<bson::Document>(crate::models::assistant_settings::COLLECTION_NAME)
+        .delete_one(doc! {"_id":org_user_id})
         .await?;
     // Cascade memberships
     crate::services::org_role_scope_service::delete_all_for_org(db, org_user_id).await?;

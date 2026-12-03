@@ -463,13 +463,116 @@ impl crate::services::assistant_nyxagent_runtime::OwnerTurnSettledHook for Owner
     }
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static OWNER_AFTER_TURN_FACTS: tokio::sync::mpsc::UnboundedSender<(String,String,Option<(String,String)>)>; }
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static OWNER_AFTER_TURN: tokio::sync::mpsc::UnboundedSender<(String, String, String)>; }
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static AFTER_TURN_ROUTING: tokio::sync::mpsc::UnboundedSender<(String,bool,Vec<(crate::models::assistant_conversation::ChannelOrigin,serde_json::Value)>)>; }
+
+#[cfg(test)]
+fn observe_after_turn_routing(
+    turn: &crate::models::assistant_conversation::ActiveTurn,
+    dedicated: bool,
+    destinations: Vec<crate::models::assistant_conversation::ChannelOrigin>,
+) {
+    if let Ok(witness) = AFTER_TURN_ROUTING.try_with(Clone::clone) {
+        let selected = destinations
+            .into_iter()
+            .map(|origin| {
+                let source = crate::services::channel_supplemental_delivery::ResultSource::capture(
+                    turn, &origin,
+                );
+                (
+                    origin,
+                    serde_json::to_value(source).expect("source metadata"),
+                )
+            })
+            .collect();
+        let _ = witness.send((turn.turn_id.clone(), dedicated, selected));
+    }
+}
+
 pub(crate) fn after_turn_boxed(
     state: AppState,
     row: AssistantConversation,
     text: String,
     error: Option<TurnError>,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-    Box::pin(async move { after_turn(&state, &row, &text, error.as_ref()).await })
+    Box::pin(async move {
+        if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {
+            if let Some(turn) = &row.active_turn {
+                run_pending_completion(&state, &row.user_id, &row.id, &turn.turn_id).await;
+            }
+            return;
+        }
+        after_turn(&state, &row, &text, error.as_ref()).await;
+    })
+}
+
+// The durable receipt supplies canonical output and only the routing view
+// captured by settlement. Retrying the hook uses existing per-source/turn
+// delivery identities; it never reopens provider or model execution.
+async fn run_pending_completion(state: &AppState, owner: &str, conversation: &str, turn: &str) {
+    use crate::services::assistant_completion_handoff as handoff;
+    let pending = match handoff::claim(&state.db, owner, conversation, turn).await {
+        Ok(Some(pending)) => pending,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(error_code = error.error_code(), "Post-turn claim deferred");
+            return;
+        }
+    };
+    #[cfg(test)]
+    crate::services::execution_permission_dispatch::proposals::resume_boundary(
+        &state.db,
+        &pending.row,
+        "after_completion_handoff_claim",
+    )
+    .await;
+    if !matches!(handoff::renew(&state.db, &pending).await, Ok(true)) {
+        return;
+    }
+    let error = handoff::canonical_error(&pending.message);
+    let work = after_turn(state, &pending.row, &pending.message.text, error.as_ref());
+    tokio::pin!(work);
+    let mut renewal = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(20),
+        Duration::from_secs(20),
+    );
+    loop {
+        tokio::select! {
+            biased;
+            _=renewal.tick()=> {
+                if !matches!(handoff::renew(&state.db,&pending).await,Ok(true)) {return;}
+            }
+            ()=&mut work=>break,
+        }
+    }
+    if let Err(error) = handoff::done(&state.db, &pending).await {
+        tracing::warn!(
+            error_code = error.error_code(),
+            "Post-turn receipt acknowledgement deferred"
+        );
+        if let Err(error) = handoff::defer(&state.db, &pending).await {
+            tracing::warn!(
+                error_code = error.error_code(),
+                "Post-turn claim deferral unavailable"
+            );
+        }
+    }
+}
+
+pub(crate) async fn recover_completion_handoffs(state: &AppState) -> AppResult<()> {
+    for (owner, conversation, turn) in
+        crate::services::assistant_completion_handoff::pending(&state.db).await?
+    {
+        run_pending_completion(state, &owner, &conversation, &turn).await;
+        crate::services::job_health::checkpoint(true);
+    }
+    Ok(())
 }
 
 /// Runs after a turn's reply is durable: report NyxBot-assigned specialist
@@ -481,6 +584,24 @@ pub(crate) async fn after_turn(
     text: &str,
     error: Option<&TurnError>,
 ) {
+    #[cfg(test)]
+    if let (Ok(witness), Some(turn)) = (
+        OWNER_AFTER_TURN.try_with(Clone::clone),
+        row.active_turn.as_ref(),
+    ) {
+        let _ = witness.send((row.id.clone(), turn.turn_id.clone(), text.to_owned()));
+    }
+    #[cfg(test)]
+    if let (Ok(witness), Some(turn)) = (
+        OWNER_AFTER_TURN_FACTS.try_with(Clone::clone),
+        row.active_turn.as_ref(),
+    ) {
+        let _ = witness.send((
+            row.id.clone(),
+            turn.turn_id.clone(),
+            error.map(|error| (error.code.to_owned(), error.stage.clone())),
+        ));
+    }
     if row.guest_model_setup {
         return;
     }
@@ -549,6 +670,8 @@ pub(crate) async fn after_turn(
         .and_then(|task| task.channel_source.as_ref())
         .is_some_and(|source| source.original_turn_id != turn.turn_id)
     {
+        #[cfg(test)]
+        observe_after_turn_routing(turn, true, Vec::new());
         // This settled continuation has its own fenced occurrence. Never send
         // it through a mutable home-thread target or the original stream claim.
         if crate::services::execution_permission_channel::deliveries::owns_result(row, turn) {
@@ -628,6 +751,17 @@ async fn deliver_settled_channel_result(
                 attachments: Vec::new(),
                 delegated: Vec::new(),
             });
+    #[cfg(test)]
+    {
+        // Observe the actual destinations consumed below, after reading the
+        // committed receipt, rather than an in-memory routing approximation.
+        let mut destinations = match &primary {
+            engine::PrimaryDestination::ChatUpdate { origins } => origins.clone(),
+            _ => Vec::new(),
+        };
+        destinations.extend(reply.post_turn_deliver_also.iter().cloned());
+        observe_after_turn_routing(turn, false, destinations);
+    }
     // Keep the answer destination in lockstep with the model note and image
     // delivery. Channel turns answer their admitted event; event turns wake
     // their bound chats (or the configured home chat).
@@ -2049,10 +2183,10 @@ async fn dispatch_specialists(
             ))
             .await?
             {
-                Err(TeamRefusal::LimitReached { limit }) => (
-                    json!({"error": "limit_reached", "limit": limit,
-                        "instructions": "Reuse or destroy a specialist first, or tell the user \
-                            they can raise the limit in NyxBot settings."}),
+                Err(TeamRefusal::LimitReached { limit, live }) => (
+                    limit_reached(state, owner, resource_owner, limit, live)
+                        .await?
+                        .0,
                     true,
                 ),
                 Err(TeamRefusal::NameTaken) => refusal(
@@ -3748,12 +3882,24 @@ pub struct ChannelLinkResponse {
 
 #[derive(Serialize)]
 pub struct AgentResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    guest_approval_refusals: Vec<GuestApprovalRefusalResponse>,
     guest_readiness: Option<crate::services::assistant_service_execution::GuestReadiness>,
     #[serde(flatten)]
     summary: team::AgentSummary,
     activity: Vec<crate::services::assistant_activity::ThreadActivity>,
     pending_acknowledgements: usize,
     channels: Vec<ChannelLinkResponse>,
+}
+
+#[derive(Serialize)]
+struct GuestApprovalRefusalResponse {
+    service_id: String,
+    service_name: String,
+    method: String,
+    path_template: Option<String>,
+    reason: String,
+    last_refused_at: chrono::DateTime<Utc>,
 }
 
 async fn agent_responses(
@@ -3807,6 +3953,7 @@ async fn agent_responses(
             })
             .collect();
         responses.push(AgentResponse {
+            guest_approval_refusals: Vec::new(),
             guest_readiness: None,
             pending_acknowledgements: summary.pending_requests.len(),
             channels: linked,
@@ -4042,6 +4189,54 @@ pub async fn grant_services(
     Ok(Json(json!({"services":services})))
 }
 
+/// Both creation surfaces derive scope from the resource owner, never the actor's settings.
+async fn limit_reached(
+    state: &AppState,
+    actor: &str,
+    owner: &str,
+    limit: i32,
+    live: u64,
+) -> AppResult<(Value, String)> {
+    use crate::services::{
+        assistant_links::AssistantPage, assistant_org_settings_service::limit_organization,
+    };
+    let org = limit_organization(&state.db, actor, owner).await?;
+    let can_change = org.as_ref().is_none_or(|org| org.can_edit);
+    let organization = org.map(|org| json!({"id":org.id,"name":org.name}));
+    let page = if organization.is_some() {
+        AssistantPage::OrganizationAgentLimits
+    } else {
+        AssistantPage::NyxBotSettings { section: None }
+    };
+    let url = page.url(&state.config.frontend_url);
+    let message = if let Some(org) = &organization {
+        format!(
+            "{} has reached its limit of live specialists ({limit}). An organization admin can raise it in NyxBot settings, or destroy a specialist.",
+            org["name"].as_str().unwrap_or(owner)
+        )
+    } else {
+        format!(
+            "You've reached your limit of live specialists ({limit}). Destroy a specialist, or raise your limit in NyxBot settings."
+        )
+    };
+    let instructions = match (organization.is_some(), can_change) {
+        (true, false) => {
+            "Reuse or destroy a specialist first, or give the user settings_url and ask them to have an organization Admin change the limit there."
+        }
+        (true, true) => {
+            "Reuse or destroy a specialist first, or give the user settings_url; an organization Admin changes the organization's limit there."
+        }
+        (false, _) => {
+            "Reuse or destroy a specialist first, or give the user settings_url to raise their personal limit in NyxBot settings."
+        }
+    };
+    let mut payload = json!({"error":"limit_reached","limit":limit,"live":live,"scope":if organization.is_some() {"organization"} else {"personal"},"can_change_limit":can_change,"settings_url":url,"instructions":instructions});
+    if let Some(org) = organization {
+        payload["organization"] = org;
+    }
+    Ok((payload, message))
+}
+
 /// The owner creates a specialist directly.
 pub async fn create_agent(
     State(state): State<AppState>,
@@ -4086,9 +4281,11 @@ pub async fn create_agent(
     ))
     .await?
     {
-        Err(TeamRefusal::LimitReached { limit }) => Err(AppError::Conflict(format!(
-            "You already have {limit} live agents; destroy one or raise the limit in settings"
-        ))),
+        Err(TeamRefusal::LimitReached { limit, live }) => Err(AppError::Conflict(
+            limit_reached(&state, &owner, &resource_owner, limit, live)
+                .await?
+                .1,
+        )),
         Err(TeamRefusal::NameTaken) => Err(AppError::Conflict(
             "A live agent already uses that name".into(),
         )),
@@ -4215,8 +4412,6 @@ pub async fn get_agent(
         .into_iter()
         .find(|row| row.summary.id == agent.id)
         .ok_or_else(|| AppError::NotFound("Agent not found".into()))?;
-    response.summary.can_govern &=
-        super::login_client_context::require_first_party_human(&auth).is_ok();
     let now = Utc::now();
     let threads = if response.summary.can_use {
         team::threads_for(&state.db, &owner, &agent, 100).await?
@@ -4237,6 +4432,28 @@ pub async fn get_agent(
                 "running": state.is_some(), "activity": activity})
         })
         .collect();
+    let human = super::login_client_context::require_first_party_human(&auth).is_ok();
+    response.summary.can_govern &= human;
+    if (response.summary.can_govern || (agent.user_id == owner && human))
+        && agent.destroyed_at.is_none()
+    {
+        response.guest_approval_refusals = agent
+            .guest_approval_refusals
+            .into_iter()
+            .filter(|(id, _)| {
+                agent.grants.service_ids.contains(id)
+                    || agent.grants.platform_service_ids.contains(id)
+            })
+            .map(|(service_id, row)| GuestApprovalRefusalResponse {
+                service_id,
+                service_name: row.service_name,
+                method: row.method,
+                path_template: row.path_template,
+                reason: row.reason,
+                last_refused_at: row.last_refused_at.to_chrono(),
+            })
+            .collect();
+    }
     let can_maintain = response.summary.can_maintain;
     let memory: Vec<MemoryNoteResponse> = agent
         .memory
@@ -4572,6 +4789,78 @@ impl SettingsResponse {
     }
 }
 
+#[derive(Serialize)]
+pub struct OrganizationLimitResponse {
+    org_id: String,
+    name: String,
+    slug: String,
+    role: &'static str,
+    can_edit: bool,
+    live_specialists: u64,
+    max_live_subagents: i32,
+}
+impl From<crate::services::assistant_org_settings_service::OrganizationLimit>
+    for OrganizationLimitResponse
+{
+    fn from(value: crate::services::assistant_org_settings_service::OrganizationLimit) -> Self {
+        Self {
+            org_id: value.org_id,
+            name: value.name,
+            slug: value.slug,
+            role: value.role,
+            can_edit: value.can_edit,
+            live_specialists: value.live_specialists,
+            max_live_subagents: value.max_live_subagents,
+        }
+    }
+}
+#[derive(Serialize)]
+pub struct OrganizationLimitsResponse {
+    organizations: Vec<OrganizationLimitResponse>,
+    max_live_subagents_limit: i32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationLimitRequest {
+    max_live_subagents: i32,
+}
+
+async fn require_org_settings(state: &AppState, auth: &AuthUser) -> AppResult<String> {
+    super::login_client_context::require_first_party_human(auth)?;
+    let actor = auth.user_id.to_string();
+    engine::require_enabled(&state.db, &actor).await?;
+    crate::services::org_agent_service::require_creation_enabled(&state.db, &actor).await?;
+    Ok(actor)
+}
+pub async fn get_organization_limits(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> AppResult<Json<OrganizationLimitsResponse>> {
+    let actor = require_org_settings(&state, &auth).await?;
+    let organizations =
+        crate::services::assistant_org_settings_service::list(&state.db, &actor).await?;
+    Ok(Json(OrganizationLimitsResponse {
+        organizations: organizations.into_iter().map(Into::into).collect(),
+        max_live_subagents_limit: crate::models::assistant_settings::MAX_LIVE_SUBAGENTS_LIMIT,
+    }))
+}
+pub async fn update_organization_limit(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(org_id): Path<String>,
+    Json(body): Json<OrganizationLimitRequest>,
+) -> AppResult<Json<OrganizationLimitResponse>> {
+    require_org_settings(&state, &auth).await?;
+    let entry = crate::services::assistant_org_settings_service::update(
+        &state.db,
+        &crate::services::audit_service::AuditActor::from_auth_user(&auth),
+        &org_id,
+        body.max_live_subagents,
+    )
+    .await?;
+    Ok(Json(entry.into()))
+}
+
 pub async fn get_settings(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -4773,29 +5062,77 @@ fn spawn_orphan_turn_sweep(state: AppState) {
     });
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static ORPHAN_AFTER_TURN: tokio::sync::mpsc::UnboundedSender<String>; }
+
+#[cfg(test)]
+pub(crate) async fn sweep_orphans_for_test(state: &AppState) -> AppResult<()> {
+    sweep_orphan_turns(state).await
+}
+
 async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
-    for row in crate::services::assistant_nyxagent::sweep_orphaned_turn_rows(&state.db).await? {
-        let stopped = row
-            .active_turn
-            .as_ref()
-            .is_some_and(|turn| turn.stop_requested);
-        if stopped {
-            super::assistant_nyxagent::survivor::cancel(state, &row).await;
+    let result = crate::services::assistant_nyxagent::sweep_orphaned_turn_rows_with(
+        &state.db,
+        |settled| async move {
+            let row = settled.row;
+            let stopped = row
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.stop_requested);
+            if stopped {
+                super::assistant_nyxagent::survivor::cancel(state, &row).await;
+            }
+            if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {
+                // Cancellation uses the actual committed snapshot. Only its
+                // pending post-turn hook is delegated to the independent pass.
+                return;
+            }
+            #[cfg(test)]
+            let swept_id = row.id.clone();
+            after_turn_boxed(
+                state.clone(),
+                row,
+                settled.text,
+                settled.error.or_else(|| {
+                    Some(if stopped {
+                        TurnError::internal("cancelled", "stop")
+                    } else {
+                        TurnError::internal("turn_lost", "sweep")
+                    })
+                }),
+            )
+            .await;
+            #[cfg(test)]
+            if let Ok(witness) = ORPHAN_AFTER_TURN.try_with(Clone::clone) {
+                let _ = witness.send(swept_id);
+            }
+            crate::services::job_health::checkpoint(true);
+        },
+    )
+    .await;
+    // Ordinary rows have reached their hooks before the cursor advances.
+    // Retained receipts remain durable for the independent recovery worker.
+    result.map(|_| ())
+}
+
+// Receipt recovery has its own worker so scan failures and slow retained hooks
+// cannot hold the ordinary orphan scheduler or its post-commit hooks.
+fn spawn_completion_handoff_sweep(state: AppState) {
+    state.shutdown.clone().spawn_worker(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(SWEEP_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let Some(_work) = state.shutdown.tick(&mut interval).await else {
+                break;
+            };
+            if let Err(error) = recover_completion_handoffs(&state).await {
+                tracing::warn!(
+                    error_code = error.error_code(),
+                    "Retained handoff recovery deferred"
+                );
+            }
         }
-        after_turn_boxed(
-            state.clone(),
-            row,
-            String::new(),
-            Some(if stopped {
-                TurnError::internal("cancelled", "stop")
-            } else {
-                TurnError::internal("turn_lost", "sweep")
-            }),
-        )
-        .await;
-        crate::services::job_health::checkpoint(true);
-    }
-    Ok(())
+    });
 }
 
 /// Background task: resolve watches (bots created from setup links, finished
@@ -4804,6 +5141,7 @@ async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
 /// is destroyed automatically.
 pub fn spawn_sweeps(state: AppState) {
     spawn_orphan_turn_sweep(state.clone());
+    spawn_completion_handoff_sweep(state.clone());
     super::assistant_nyxagent::survivor::spawn(state.clone());
     crate::services::assistant_cma_reservation_recovery::spawn_worker(state.clone());
     crate::services::assistant_notification_service::spawn_worker(state.clone());
@@ -5135,3 +5473,7 @@ mod future_size_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "assistant_org_settings_tests.rs"]
+mod organization_limits_tests;

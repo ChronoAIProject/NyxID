@@ -1,8 +1,10 @@
+import { BillingProfileFields, BillingProfileFeedback, BillingProfileStatus, PROFILE_SYNC_PENDING, useBillingProfileEditor } from "./billing-profile-fields";
 import { BILLING_FIELD_LABELS } from "@/lib/billing-sections";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { formatRelativeTime } from "@/lib/utils";
+import { translateErrorMessage } from "@/lib/error-messages";
 import { ApiError } from "@/lib/api-client";
 import { Label } from "@/components/ui/label";
 import { formatExactCredits, legacyCredits, hasCredits } from "@/lib/credits";
@@ -37,6 +39,7 @@ import {
 } from "@/components/ui/tooltip";
 
 interface BillingWalletActionsProps {
+  readonly ownerId?: string;
   readonly fundingOrgId?: string;
   readonly wallet: BillingWalletResponse | undefined;
   readonly loading: boolean;
@@ -56,6 +59,7 @@ interface BillingWalletActionsProps {
 
 /** Existing checkout and provisioning controls, shared by the balance summary. */
 export function BillingWalletActions({
+  ownerId,
   fundingOrgId,
   wallet,
   loading,
@@ -115,6 +119,7 @@ export function BillingWalletActions({
     );
   return (
     <AddCreditsDialog
+      ownerId={ownerId}
       fundingOrgId={fundingOrgId}
       offer={wallet.stripe_purchase_offer}
       billingReady={billingReady}
@@ -201,6 +206,7 @@ export function BillingWalletBreakdown({
 }
 
 function AddCreditsDialog({
+  ownerId,
   fundingOrgId,
   offer,
   purchaseAvailable,
@@ -210,6 +216,7 @@ function AddCreditsDialog({
   open: controlledOpen,
   onOpenChange,
 }: {
+  readonly ownerId?: string;
   readonly fundingOrgId?: string;
   readonly offer?: BillingWalletResponse["stripe_purchase_offer"];
   readonly purchaseAvailable: boolean;
@@ -262,6 +269,7 @@ function AddCreditsDialog({
         {fundingOrgId && mode === "transfer" && <TransferForm orgId={fundingOrgId} onClose={() => setOpen(false)} />}
         {fundingOrgId && mode === "link" && <FundingLinkPanel orgId={fundingOrgId} />}
         {mode === "buy" && <AddCreditsForm
+          ownerId={ownerId}
           offer={offer}
           purchaseAvailable={purchaseAvailable}
           pending={pending}
@@ -276,12 +284,14 @@ function AddCreditsDialog({
 // DialogContent mounts the form on each opening, including controlled opens.
 // Submission failures keep it mounted so the amount stays editable.
 function AddCreditsForm({
+  ownerId,
   offer,
   purchaseAvailable,
   pending,
   onTopUp,
   onCancel,
 }: {
+  readonly ownerId?: string;
   readonly pending: boolean;
   readonly onTopUp: (amountCredits: number) => Promise<void>;
   readonly onCancel: () => void;
@@ -289,6 +299,22 @@ function AddCreditsForm({
   readonly offer?: BillingWalletResponse["stripe_purchase_offer"];
 }) {
   useUiTranslation();
+  const editor = useBillingProfileEditor(ownerId);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [checkoutError, setCheckoutError] = useState<string>();
+  const busy = pending || editor.busy;
+  async function submit() {
+    setCheckoutError(undefined);
+    if (await editor.prepare()) {
+      try { await onTopUp(amount); }
+      catch (error) {
+        if (error instanceof ApiError && error.errorResponse.error === "billing_profile_sync_pending") {
+          setCheckoutError(PROFILE_SYNC_PENDING);
+          void editor.query.refetch();
+        } else setCheckoutError(translateErrorMessage(errorMessage(error, "Failed to create top-up checkout")));
+      }
+    }
+  }
   const minimum = Math.max(MIN_TOP_UP_CREDITS, offer?.minimum_credits ?? MIN_TOP_UP_CREDITS);
   const maximum = Math.min(MAX_TOP_UP_CREDITS, offer?.maximum_credits ?? MAX_TOP_UP_CREDITS);
   const unitMinor = offer?.unit_amount_minor ?? 100;
@@ -315,7 +341,7 @@ function AddCreditsForm({
                 variant={amount === quantityForBudget(preset) ? "secondary" : "outline"}
                 aria-pressed={amount === quantityForBudget(preset)}
                 size="sm"
-                disabled={pending || quantityForBudget(preset) < minimum || quantityForBudget(preset) > maximum}
+                disabled={busy || quantityForBudget(preset) < minimum || quantityForBudget(preset) > maximum}
                 onClick={() => setCredits(String(quantityForBudget(preset)))}
               >
                 {translateUi("US${{amount}}", { amount: formatNumber(preset) })}
@@ -333,7 +359,7 @@ function AddCreditsForm({
             step={1}
             value={credits}
             onChange={(event) => setCredits(event.target.value)}
-            disabled={pending}
+            disabled={busy}
             aria-describedby="topup-total"
           />
           <p
@@ -346,15 +372,23 @@ function AddCreditsForm({
             }) : "—"}
           </p>
         </div>
+        <details open={detailsOpen} onToggle={event => setDetailsOpen(event.currentTarget.open)} className="space-y-3 rounded-lg border border-border p-3">
+          <summary className="type-button cursor-pointer">{translateUi("Company / invoice details (optional)")}</summary>
+          {editor.query.data && <BillingProfileStatus profile={editor.query.data} />}
+          {editor.query.isLoading && <Skeleton className="h-20 w-full" />}
+          {!editor.query.isLoading && <BillingProfileFields form={editor.form} disabled={busy} />}
+        </details>
+        <BillingProfileFeedback editor={editor} />
+        {checkoutError && <p role="alert" className="type-secondary text-destructive">{checkoutError === PROFILE_SYNC_PENDING ? translateUi(PROFILE_SYNC_PENDING) : checkoutError}</p>}
         <p className="type-secondary text-muted-foreground">{translateUi("We'll hand you to Stripe to pay, then bring you back here. Credits land once the payment clears.")}</p>
       </div>
       <DialogFooter>
         <Button variant="outline" onClick={onCancel}>{translateUi("Cancel")}</Button>
         <Button
           variant="primary"
-          disabled={!purchaseAvailable || !amountValid || pending}
-          isLoading={pending}
-          onClick={() => void onTopUp(amount)}
+          disabled={!purchaseAvailable || !amountValid || busy || editor.query.isLoading}
+          isLoading={busy}
+          onClick={() => void submit()}
         >
           <ButtonIcon variant="primary">
             <ExternalLink className="h-3 w-3" />

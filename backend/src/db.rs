@@ -427,12 +427,23 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
             IndexModel::builder().keys(doc! {"kind":1,"status":1,"until":1}).build(),
         ]).await?;
     db.collection::<Document>(crate::models::nyxbot_channel::EVENTS_COLLECTION_NAME)
-        .create_index(
+        .create_indexes([
             IndexModel::builder()
                 .keys(doc! {"guest_setup_deadline":1})
                 .options(IndexOptions::builder().sparse(true).build())
                 .build(),
-        )
+            IndexModel::builder()
+                .keys(doc! { "accepted_answer.due": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .name("nyxbot_events_accepted_answer_due_v1".to_owned())
+                        .partial_filter_expression(
+                            doc! { "accepted_answer.due": { "$type": "date" } },
+                        )
+                        .build(),
+                )
+                .build(),
+        ])
         .await?;
     db.collection::<Document>("assistant_conversations")
         .create_index(
@@ -1822,6 +1833,10 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
                 .build(),
         )
         .await?;
+    crate::services::execution_permission_dispatch::proposals::ensure_owner_continuation_indexes(
+        db,
+    )
+    .await?;
     // ── approval_grants ──
     let approval_grants = db.collection::<mongodb::bson::Document>("approval_grants");
     approval_grants
@@ -3851,6 +3866,54 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         )
         .await?;
 
+    db.collection::<Document>(crate::models::billing_profile::COLLECTION_NAME)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"owner_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(crate::models::billing_fx::RATES)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"base_currency":1,"quote_currency":1,"effective_date":1})
+                .options(
+                    IndexOptions::builder()
+                        .unique(true)
+                        .partial_filter_expression(doc! {"automatic":true})
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(crate::models::billing_fx::SNAPSHOTS)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"lago_invoice_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(crate::models::billing_fx::SNAPSHOTS)
+        .create_index(IndexModel::builder().keys(doc! {"owner_id":1}).build())
+        .await?;
+    let setups = db.collection::<Document>(crate::models::billing_wallet_setup::COLLECTION_NAME);
+    setups
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"owner_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    setups
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"next_attempt_at":1,"_id":1})
+                .build(),
+        )
+        .await?;
     // ── billing_wallet ──
     let billing_wallet = db.collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME);
     billing_wallet

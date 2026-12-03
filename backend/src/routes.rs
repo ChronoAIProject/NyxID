@@ -1617,6 +1617,23 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/billing/config",
             get(handlers::admin_billing::get_config).put(handlers::admin_billing::put_config),
         )
+        .route(
+            "/billing/fx-rates",
+            get(handlers::admin_billing::list_fx_rates)
+                .post(handlers::admin_billing::create_fx_rate),
+        )
+        .route(
+            "/billing/fx-rates/{id}/supersede",
+            post(handlers::admin_billing::supersede_fx_rate),
+        )
+        .route(
+            "/billing/fx-snapshots/rederive",
+            post(handlers::admin_billing::rederive_fx),
+        )
+        .route(
+            "/billing/profiles/{owner_id}/release-tax-guard",
+            post(handlers::admin_billing::release_profile_tax_guard),
+        )
         .route("/billing/rates", get(handlers::admin_billing::get_rates))
         .route(
             "/billing/stripe/enroll",
@@ -2314,7 +2331,16 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/wallet",
             get(handlers::billing::get_wallet).post(handlers::billing::provision_wallet),
         )
+        .route(
+            "/profile",
+            get(handlers::billing::get_profile).put(handlers::billing::put_profile),
+        )
+        .route("/profile/sync", post(handlers::billing::sync_profile))
         .route("/wallet/view", get(handlers::billing::view_wallet))
+        .route(
+            "/wallet/readiness",
+            get(handlers::billing::wallet_readiness),
+        )
         .route("/topup", post(handlers::billing::create_topup))
         .route("/topups", get(handlers::billing::list_topups))
         .route(
@@ -2327,6 +2353,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/bill", get(handlers::billing::get_bill))
         .route("/invoices", get(handlers::billing::list_invoices))
+        .route(
+            "/invoices/{invoice_id}/pdf",
+            get(handlers::billing::invoice_pdf),
+        )
         .route("/benefits", get(handlers::billing_benefits::get))
         .route("/grants", get(handlers::billing_credits::user_list_grants))
         .route(
@@ -3292,6 +3322,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             delete(handlers::assistant_team::delete_memory),
         )
         .route(
+            "/nyxagent/settings/organizations",
+            get(handlers::assistant_team::get_organization_limits),
+        )
+        .route(
+            "/nyxagent/settings/organizations/{org_id}",
+            axum::routing::put(handlers::assistant_team::update_organization_limit),
+        )
+        .route(
             "/nyxagent/settings",
             get(handlers::assistant_team::get_settings)
                 .put(handlers::assistant_team::update_settings),
@@ -4168,6 +4206,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::oidc_discovery::oauth_authorization_server_metadata),
         )
         .route("/jwks.json", get(handlers::oidc_discovery::jwks))
+        .route(
+            "/apex/{provider_id}/jwks.json",
+            get(handlers::providers::apex_jwks),
+        )
         .route(
             "/oauth-protected-resource",
             get(handlers::oidc_discovery::oauth_protected_resource),

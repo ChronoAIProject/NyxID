@@ -395,6 +395,23 @@ per-item outcomes. A retry reads that receipt first, so it cannot bind twice,
 reset retention dates or change a committed result. Bound images use the same
 upstream capability negotiation and explicit fallback as browser images.
 
+The specialist-facing current-turn attachment listing adds `source_event_id`
+for each channel upload whose exact source remains in the turn's validated
+channel context. The consuming message's successful `media_bound` outcomes join
+each `upload_id` to its accepted event, independently for coalesced messages;
+the upload's media selector key is not an event ID. Earlier-bound Telegram
+owner uploads retain their exact upload UUIDs privately on their admitted source
+context (at most ten), intersected with the consuming message's bound attachments.
+The identifier joins the listing to the structured source reference described in
+[Callback acknowledgment](../CHANNEL_BOT_RELAY.md#callback-acknowledgment).
+`source_event_id` identifies the turn source message that delivers the upload.
+For Telegram quoted or external-reply files this is the replying message,
+rather than the message where the file is first posted. A busy queued Telegram
+context omits prepared-upload IDs because those unbound uploads are discarded.
+It confers no access. Browser listing bytes, stored attachment origins, public
+attachment DTOs and attachment/history tool contracts retain their existing
+shape. Guest turns retain their separate current-message input and tool limits.
+
 Discord uses its pinned CDN hosts; Slack uses its authenticated file endpoints;
 WhatsApp resolves the stored numeric media ID through Graph before a validated
 CDN download; X uses its live OAuth connection and pinned media hosts. No
@@ -620,6 +637,18 @@ newer releases require `rand_core` 0.10 stable, which conflicts with the existin
 `russh` prerelease pin. The parser runs only behind the worker limits; upgrade
 it with that dependency when the pins converge. PDF pages and DOCX paragraphs
 provide section offsets.
+
+PDF page resources use the nearest non-null `/Resources` dictionary on the page
+or its page-tree ancestors, including inline and indirect dictionaries.
+An absent ancestor type is allowed; an explicit type must be `/Pages`.
+The nearest dictionary supplies the whole resource scope; missing names do not
+fall through to older ancestors. Inherited inline dictionaries share one
+in-memory resource object across pages. Parent and resource-reference lookups
+permit at most 64 links and reject cycles, dangling references and malformed
+nearest dictionaries. These failures mark only the affected page unread and
+preserve valid pages; requesting that page through record-bound extraction
+retains the malformed-document refusal. A tree with no resources has an empty
+resource scope. Other inherited page attributes retain their existing behavior.
 
 On PDF pages with explicit ToUnicode maps, text extraction gives those maps
 precedence over glyph encodings and honors marked-content `ActualText`, including

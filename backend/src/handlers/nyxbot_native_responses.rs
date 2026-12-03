@@ -136,15 +136,7 @@ async fn accept(
     }
     let metadata = recovery::metadata(&request["metadata"])?;
     let event_id = activity["event_id"].as_str().unwrap_or_default();
-    if metadata.get("cmaeg.event").map(String::as_str) != Some(event_id)
-        || metadata.get("cmaeg.actor").map(String::as_str) != activity["actor"]["id"].as_str()
-        || metadata.get("cmaeg.channel").map(String::as_str)
-            != Some(&sha256_hex(row.gateway_channel_id.as_deref().unwrap_or_default())[..16])
-        || !metadata["cmaeg.partition"]
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
-        || metadata["cmaeg.partition"].len() != 16
-    {
+    if !relay_responses::matches_command(&metadata, row, activity, event_id) {
         return Err(AppError::ValidationError(
             "Invalid native command metadata".into(),
         ));
@@ -166,6 +158,11 @@ async fn accept(
     let now = Utc::now();
     let event_key = dispatch_identity::native_event(&response_id);
     let event = NyxbotEvent {
+        accepted_answer: if claim.is_some() {
+            relay_responses::accepted_answer(state, row, request, &response_id, event_id, now).await
+        } else {
+            None
+        },
         dispatch_identity: Some(dispatch_identity::admission(&row.id, idempotency)),
         trace_request_id: crate::turn_trace::ingress_request_id(),
         id: event_key.clone(),
@@ -410,6 +407,7 @@ async fn claim_message(
 pub(super) fn native_sender(activity: &Value) -> Sender<'_> {
     use crate::models::channel_thread::ThreadSenderKind as Kind;
     Sender {
+        source_message: None,
         truncated_original_bytes: None,
         guest_facts: Default::default(),
         guest_mode: None,

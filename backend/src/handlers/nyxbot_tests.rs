@@ -58,6 +58,8 @@ mod guest_model_tests;
 #[path = "nyxbot_guest_runtime_tests.rs"]
 mod guest_runtime_tests;
 
+#[path = "nyxbot_source_reference_tests.rs"]
+mod source_reference_tests;
 #[path = "nyxbot_turn_context_tests.rs"]
 mod turn_context_tests;
 
@@ -78,7 +80,7 @@ static RELAY_COMPLETIONS: std::sync::LazyLock<
     >,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-struct RelayCompletionGuard(RelayCompletionKey);
+pub(super) struct RelayCompletionGuard(RelayCompletionKey);
 
 impl Drop for RelayCompletionGuard {
     fn drop(&mut self) {
@@ -86,7 +88,7 @@ impl Drop for RelayCompletionGuard {
     }
 }
 
-fn watch_relay_callback(
+pub(super) fn watch_relay_callback(
     channel_id: &str,
     message_id: &str,
 ) -> (RelayCompletionGuard, tokio::sync::oneshot::Receiver<()>) {
@@ -480,6 +482,7 @@ async fn channel(state: &AppState, transport: &str) -> (NyxbotChannel, String) {
         gateway_native_delivery: None,
         gateway_intake: None,
         gateway_discord_connection: None,
+        gateway_discord_attempt: None,
         gateway_bot_mentions: Default::default(),
         gateway_threads: Default::default(),
         follow_capacity_revision: 0,
@@ -1884,6 +1887,7 @@ async fn inbound_of(
 
 fn admission(channel_id: &str, event_id: &str) -> NyxbotEvent {
     NyxbotEvent {
+        accepted_answer: None,
         dispatch_identity: None,
         trace_request_id: None,
         media: None,
@@ -2039,6 +2043,7 @@ async fn lost_chat_app_messages_are_reported_to_the_agent_once() {
     // Once a message reaches the agent again, the channel is healthy.
     let arrived = inbound(&state, &route_id, "7", "delivered", None, 0).await;
     let admitted = NyxbotEvent {
+        accepted_answer: None,
         dispatch_identity: None,
         trace_request_id: None,
         media: None,
@@ -3672,6 +3677,7 @@ fn telegram_mentions_and_replies_to_the_bot_are_recognised() {
             gateway_native_delivery: None,
             gateway_intake: None,
             gateway_discord_connection: None,
+            gateway_discord_attempt: None,
             gateway_bot_mentions: Default::default(),
             gateway_threads: Default::default(),
             follow_capacity_revision: 0,
@@ -5971,6 +5977,7 @@ async fn the_telegram_account_that_created_a_bot_through_nyxid_is_its_owner() {
             .is_empty()
     );
     let sender = |id: &'static str| Sender {
+        source_message: None,
         truncated_original_bytes: None,
         guest_facts: Default::default(),
         guest_mode: None,

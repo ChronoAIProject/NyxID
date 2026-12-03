@@ -1,3 +1,5 @@
+pub mod pricing_policy;
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 

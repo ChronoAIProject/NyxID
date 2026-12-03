@@ -8,6 +8,8 @@ import {
   type NotificationReadRequest,
 } from "@/schemas/assistant-notifications";
 
+const feedHeaders = { "X-NyxID-Chat-Capabilities": "agent-grants-v1" };
+
 export const NOTIFICATIONS_PATH = "/assistant/nyxagent/notifications";
 /** One page of the feed; the server caps requests at 50. */
 export const NOTIFICATIONS_PAGE_SIZE = 30;
@@ -36,17 +38,17 @@ export function notificationListQuery(params: NotificationListParams): string {
 export const notificationsApi = {
   async list(params: NotificationListParams = {}) {
     return notificationListSchema.parse(
-      await assistantJson(`${NOTIFICATIONS_PATH}?${notificationListQuery(params)}`),
+      await assistantJson(`${NOTIFICATIONS_PATH}?${notificationListQuery(params)}`, { headers: feedHeaders }),
     );
   },
   async summary() {
-    return notificationSummarySchema.parse(await assistantJson(`${NOTIFICATIONS_PATH}/summary`));
+    return notificationSummarySchema.parse(await assistantJson(`${NOTIFICATIONS_PATH}/summary`, { headers: feedHeaders }));
   },
   /** Idempotent; a 204 or a small JSON receipt are both accepted. */
   async markRead(body: NotificationReadRequest) {
     if ("ids" in body && body.ids.length > NOTIFICATION_READ_MAX_IDS) {
       throw new Error(`At most ${String(NOTIFICATION_READ_MAX_IDS)} notifications can be marked at once.`);
     }
-    await assistantJson(`${NOTIFICATIONS_PATH}/read`, { method: "POST", body });
+    await assistantJson(`${NOTIFICATIONS_PATH}/read`, { method: "POST", headers: feedHeaders, body });
   },
 };

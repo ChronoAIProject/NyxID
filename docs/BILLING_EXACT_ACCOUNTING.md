@@ -64,6 +64,10 @@ reconcile pass, one hour between attempts); the final quantity is preserved.
 Provider-delivery dead letters whose money settlement has completed are separate.
 
 Ordinary forwarding records the API process generation in its existing write.
+Fresh ordinary proxy, LLM gateway/provider, MCP and SSH-exec requests carry a
+shared in-process hold lease. Its last owner records database-time
+`forwarded_owner.exited_at`, fenced to that generation, when forwarded work ends
+without a durable final outcome. Every stream task retains its lease clone.
 The registry records database-time registration before serving and retains that
 time across heartbeats. Integrity classifies forwarded unfinished requests by
 ownership, final evidence and recovery protocol, with bounded row/request counts
@@ -84,12 +88,19 @@ provides a conservative hold-less lower bound. Overlapping funding and returned
 holds can undercount it. No payloads are read for that count.
 
 
-Ordinary unknown forwarded work with a positive reservation is ended only after its owning process generation
-is absent beyond the registry window and margin. Legacy work additionally predates
+Ordinary unknown forwarded work with a positive reservation is ended after its
+owning task records exit, or after its owning process generation is absent beyond
+the registry window and margin. Eligible ingresses include proxy, LLM gateway/provider,
+MCP, SSH exec, SSH tunnel and SSH web terminal. Tunnel/terminal sessions use only
+generation-death recovery; they do not arm the task lease. Legacy work additionally predates
 every live registration by an hour. Final quantities, final checkpoints and durable
-intents recover first; tagged pool/Realtime, managed/certified execution, runtime
-retain their own exits. A terminal transaction competes with the real
-finalizer and records a chained metadata audit; ordinary settlement then returns
+intents recover first; tagged pool/Realtime, managed/certified execution, runtime,
+voice and channel lifecycles retain their dedicated exits. The task-exit path
+promotes a final checkpoint immediately before considering unknown usage; an
+unresolved final checkpoint is never waived. A final checkpoint that wins the
+terminal race is promoted without the stale cutoff. A terminal transaction competes with the real
+finalizer and records a chained metadata audit with `exit_cause` equal to
+`owner_task_exited` or `owner_generation_absent`; ordinary settlement then returns
 unused holds. `stuck_requests::policy::unknown_consumption_policy` is the single
 charging choice: the default final zero waives genuinely unknown consumption.
 The owner chose this rule on 2026-11-15: settle recorded final usage, charge nothing
@@ -122,9 +133,12 @@ quantity, or an exactly recoverable old reservation, and leaves ambiguous old
 estimates unresolved. A paused owner
 that resumes after losing the terminal race cannot charge again; its unrecorded
 consumption may be waived. Healthy streams retain ownership without a new lifetime
-limit. Old replicas ignore the additive ownership/estimate fields and respect the
-existing terminal status; rollback needs no data conversion or operator step.
+limit. Task exit competes through the same terminal fence. Old replicas ignore
+the additive ownership/estimate fields, wait for generation death and respect the
+existing terminal status; rollback needs no migration, data conversion or operator
+step.
 
+The task-exit path publishes immediately; the sweep is its durable backstop.
 The sweep rotates wallet, grant and allowance candidate indexes, at most 100 rows
 and 50 requests in five seconds per pass, with a durable cursor per source.
 Once a held request is selected, its existing terminal transaction closes all
@@ -203,7 +217,25 @@ Ordinary and durable public/pool/managed admission commit total/rule holds, allo
 
 `revoke_requested_at` immediately fences new holds and unreserved extra usage. Existing holds and acquired durable locks finish. Finalization requires zero reservations and no resource lock, atomically captures exact remaining value as `terminal_amount`, and confirms the existing balanced `grant-revoked:{id}` journal movement once. Release, settlement and reconciliation retry it. Reclaim never debits another allocation or wallet. Expiry uses its own terminal movement and remains distinct from reclaim. Effective `held` includes unapplied extra lock commitments; raw `reserved` fields remain unchanged, including per-rule responses.
 
-Resource lock acquisition checks durable operation history and writes the usage row under its immutable invocation claim in the same transaction. Takeover drains locks for the usage, including exhausted resources, before recomputing coverage. Allowance and grant coverage comes from recorded histories, so a competing consumer reducing an extra operation cannot reduce wallet funding incorrectly. New admissions cannot create a hold without recoverable usage intent. Never-forwarded cancellation and abandonment commit the terminal meter transition and exact tax-inclusive wallet hold release in one transaction; benefit release then resumes through its existing operation locks and history. Old binaries retain the separate-write release gap during rollout or rollback. The account runner also compares reservation counters with live meter holds; it returns a persistent, unlocked wallet excess after two unchanged scheduled observations as described below.
+Resource lock acquisition checks durable operation history and writes the usage row under its immutable invocation claim in the same transaction. Takeover drains locks for the usage, including exhausted resources, before recomputing coverage. Allowance and grant coverage comes from recorded histories, so a competing consumer reducing an extra operation cannot reduce wallet funding incorrectly. New admissions cannot create a hold without recoverable usage intent. Dropping the last request owner before forwarding releases its hold immediately;
+the abandonment sweep remains the backstop. Never-forwarded cancellation and abandonment commit the terminal meter transition and exact tax-inclusive wallet hold release in one transaction; benefit release then resumes through its existing operation locks and history. Old binaries retain the separate-write release gap during rollout or rollback. The account runner also compares reservation counters with live meter holds; it returns a persistent, unlocked wallet excess after two unchanged scheduled observations as described below.
+
+Within one process, a fair queue sequences admission and wallet posting for the
+same wallet; different wallets and benefit settlement proceed independently. Queued callers hold no new
+financial claim, cancellation removes their participation, and the last
+participant removes the in-memory slot. Persisted resource locks and invocation
+fences remain authoritative across replicas and all other balance writers.
+
+After local queue admission, wallet, grant and allowance settlement-lock contention use a bounded
+1.5-second wait budget starting at the first contention result, with at
+most 16 attempts and jittered 5..80 ms backoff, helping existing operations before
+retrying. Active wallet locks continue to exclude other balance writers.
+Successful wallet helpers retry acquisition immediately within the same limits.
+Aborted-snapshot retries inside the driver also back off before reading again;
+successful first attempts add no sleep or database command. In-flight operations
+finish under their existing database timeouts. Expected
+recovery waits do not consume settlement attempts or cause dead-letter status; exhausted
+admission contention retains its existing retryable 409 response.
 
 Optional actor-scoped UUID submission keys freeze exact payloads and recipient/policy snapshots. Deterministic per-recipient IDs resume partial/concurrent retries without resetting spent, held or reclaimed state; a changed payload conflicts. Schedule periods preserve their existing deterministic identities, recipient cutoffs and frozen policies; every issuance gets fresh counters. Sparse pause/note edits do not re-resolve unchanged rules after catalog retirement.
 

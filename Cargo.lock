@@ -4390,6 +4390,7 @@ dependencies = [
  "nyxid-machine",
  "nyxid-service-adapters",
  "open",
+ "p256 0.13.2",
  "plist",
  "rand 0.10.4",
  "rand 0.8.6",

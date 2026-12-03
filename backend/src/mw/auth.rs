@@ -2704,6 +2704,8 @@ mod tests {
             "/api/v1/integrations/openclaw/mappings",
             "/api/v1/billing/wallet",
             "/api/v1/billing/wallet/view",
+            "/api/v1/billing/profile",
+            "/api/v1/billing/invoices/invoice-id/pdf",
             "/api/v1/oracle/pools",
             "/api/v1/ownership/service/id/authorization",
             "/api/v1/ownership/service/id/destinations",
@@ -3850,6 +3852,10 @@ mod tests {
         let provider_id = Uuid::new_v4().to_string();
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(ProviderConfig {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_encrypted: None,
+                apex_api_key_encrypted: None,
                 secret_context_versions: Default::default(),
                 id: provider_id.clone(),
                 slug: "delegated-provider".to_string(),

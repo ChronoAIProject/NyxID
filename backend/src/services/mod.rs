@@ -34,6 +34,7 @@ pub mod assistant_cma_reservation_recovery;
 pub mod assistant_cma_reservation_service;
 pub mod assistant_cma_sandbox_service;
 pub(crate) mod assistant_cma_slot_audit;
+pub(crate) mod assistant_completion_handoff;
 pub mod assistant_direct;
 pub mod assistant_engine_policy;
 pub mod assistant_engine_worker;
@@ -44,6 +45,7 @@ mod assistant_learning_record;
 pub mod assistant_links;
 pub mod assistant_memory_recovery;
 pub mod assistant_model_observer;
+pub mod assistant_org_settings_service;
 pub mod assistant_readiness_service;
 pub mod assistant_real_work;
 pub(crate) mod assistant_record_service;
@@ -399,6 +401,7 @@ pub(crate) mod channel_source_result;
 pub(crate) mod channel_turn_context;
 pub mod channel_turn_delivery;
 pub mod collaboration_group_service;
+pub mod guest_approval_refusal_service;
 pub mod provider_link_service;
 pub mod retired_service_service;
 pub mod service_history;
@@ -629,6 +632,7 @@ pub mod assistant_feedback_thread;
 #[cfg(test)]
 mod shared_agent_tests;
 
+pub(crate) mod accepted_answer_receipt;
 pub(crate) mod nyxbot_admission_service;
 pub(crate) mod nyxbot_event_record;
 pub(crate) mod nyxbot_gateway_source;
@@ -692,3 +696,15 @@ pub(crate) mod channel_meta_journal_erasure;
 pub mod channel_meta_management_service;
 
 pub mod zoho_lark_transfer;
+
+#[cfg(all(test, unix))]
+mod apex_live_app_tests;
+pub(crate) mod apex_oauth_service;
+pub(crate) mod client_assertion_service;
+pub(crate) mod oauth_client_auth;
+
+#[cfg(test)]
+mod apex_connector_integration_tests;
+
+#[cfg(test)]
+mod apex_connector_c2_tests;

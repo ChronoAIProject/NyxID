@@ -393,6 +393,7 @@ async fn scripted_windows_with_limit(
             Some(SERVER_TURN_POLICY),
             permit,
             Events {
+                inflight: None,
                 sender,
                 cursor: 0,
                 reset_notified: false,
@@ -932,6 +933,7 @@ async fn survivor_recovers_before_created_and_after_checkpoint_with_one_executio
                 Some(SERVER_TURN_POLICY),
                 permit,
                 Events {
+                    inflight: None,
                     sender,
                     cursor: 0,
                     checkpoint: None,
@@ -1011,8 +1013,10 @@ async fn survivor_recovers_before_created_and_after_checkpoint_with_one_executio
                 1
             );
             assert_eq!(
-                crate::services::assistant_service_execution::finish_model_attempt(
-                    &db, &reply_id, &row
+                finish_callback_attempt(
+                    &db,
+                    &reply_id,
+                    &engine::get(&db, OWNER, &row.id).await.unwrap()
                 )
                 .await
                 .unwrap()
@@ -1316,21 +1320,18 @@ async fn survivor_recovers_before_created_and_after_checkpoint_with_one_executio
                 .unwrap()
                 .unwrap();
             assert!(
-                crate::services::assistant_service_execution::finish_model_attempt(
-                    &db, &reply_id, &row
-                )
-                .await
-                .unwrap()
-                .is_none()
+                finish_callback_attempt(&db, &reply_id, &row)
+                    .await
+                    .unwrap()
+                    .is_none()
             );
-            assert_eq!(
-                crate::services::assistant_service_execution::finish_model_attempt(
-                    &db, &reply_id, &claimed
-                )
-                .await
-                .unwrap()
-                .as_deref(),
-                Some("review the connection")
+            // The original matched finalizer consumed this marker before the
+            // restart. Claim transfer cannot reactivate that already-used card.
+            assert!(
+                finish_callback_attempt(&db, &reply_id, &claimed)
+                    .await
+                    .unwrap()
+                    .is_none()
             );
             assert!(
                 restart::offer(&db, &claimed, restart::Loss::Shutdown(&intermediate.id))
@@ -1503,4 +1504,29 @@ async fn survivor_recovers_before_created_and_after_checkpoint_with_one_executio
         let _ = server.await;
         db.drop().await.unwrap();
     }
+}
+
+async fn finish_callback_attempt(
+    db: &mongodb::Database,
+    reply: &str,
+    row: &crate::models::assistant_conversation::AssistantConversation,
+) -> crate::errors::AppResult<Option<String>> {
+    let marker = db
+        .collection::<mongodb::bson::Document>(
+            crate::services::assistant_service_execution::COLLECTION,
+        )
+        .find_one(mongodb::bson::doc! {"_id":reply})
+        .await?
+        .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+    let generation = marker
+        .get_str("generation")
+        .map_err(|_| crate::errors::AppError::AssistantTurnRequired)?;
+    let key = row
+        .active_turn
+        .as_ref()
+        .and_then(|turn| turn.restart_admission.as_ref())
+        .and_then(|source| source.window.as_ref())
+        .map(|window| window.key.as_str());
+    crate::services::assistant_service_execution::finish_model_attempt(db, generation, row, key)
+        .await
 }

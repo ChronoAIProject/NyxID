@@ -10,11 +10,16 @@ const PAGE: i64 = 32;
 
 /// Bump only when the local inventory gains coverage. `INVENTORY_VERSION` is
 /// the durable domain shape and intentionally remains unchanged for old jobs.
-pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 7;
+pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 9;
 
 pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     use crate::models as m;
     let mut rows: Vec<(&'static str, Document)> = vec![
+        (m::billing_profile::COLLECTION_NAME, doc! {"owner_id":owner}),
+        (
+            m::billing_wallet_setup::COLLECTION_NAME,
+            doc! {"owner_id":owner},
+        ),
         (
             crate::services::browser_sso_rp::ENROLLMENTS,
             doc! {"user_id": owner},
@@ -239,6 +244,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         ),
         (
             m::permission_policy::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
+        (
+            m::guest_approval_refusal::COLLECTION_NAME,
             doc! {"user_id":owner},
         ),
         (

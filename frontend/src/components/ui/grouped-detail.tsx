@@ -85,7 +85,9 @@ export function GroupedDetail({
     return () => onActiveChange?.(false);
   }, [active, onActiveChange]);
   useEffect(() => {
-    if (!active || !page.current) return;
+    // Wait for the retained page's portal boundary before covering siblings.
+    // The initial inline render must not hide other dialogs outside its panel.
+    if (!active || !page.current || !container || !container.contains(page.current)) return;
     const previous =
       document.activeElement instanceof HTMLElement
         ? document.activeElement

@@ -4,7 +4,7 @@ import { useAppLanguage } from "../../i18n/LanguageProvider";
 import { translateApp } from "../../i18n/appTranslation";
 import { OnboardingReplay } from "./OnboardingReplay";
 import { useEffect, useRef, useState } from "react";
-import { Feather } from "@expo/vector-icons";
+import Feather from "@expo/vector-icons/Feather";
 import {
   Keyboard,
   LayoutAnimation,

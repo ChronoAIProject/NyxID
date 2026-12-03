@@ -890,6 +890,38 @@
       }
     }
   ],
+  "assistant_guest_approval_notifications": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "kind": "agent_update",
+      "source": {
+        "type": "agent_grants",
+        "id": "fixture-value",
+        "agent_id": "agent",
+        "refusal_service_id": "service"
+      },
+      "source_key": "fixture-value",
+      "coalesced": true,
+      "unread": true,
+      "count": 1,
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "updated_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "expires_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
   "assistant_invocation_turns": [
     {
       "_id": "fixture-value",
@@ -1394,6 +1426,98 @@
         }
       },
       "revoked": false
+    }
+  ],
+  "billing_invoice_fx_snapshots": [
+    {
+      "_id": "fixture-snapshot",
+      "owner_id": "fixture-owner",
+      "lago_invoice_id": "fixture-invoice",
+      "invoice_number": "SYNTHETIC-1",
+      "issuing_date": "2026-11-01",
+      "applied_sg_tax_codes": [
+        "sg_gst_9"
+      ],
+      "current": {
+        "fx_rate_id": "fixture-rate",
+        "sgd": {
+          "currency": "SGD",
+          "fx_rate_id": "fixture-rate",
+          "fx_rate": "1.345",
+          "fx_effective_date": "2026-11-01",
+          "fx_source": "Synthetic independent fixture",
+          "rounding_mode": "half_up_per_line",
+          "subtotal_cents": 1345,
+          "tax_cents": 121,
+          "rounding_adjustment_cents": 0,
+          "total_cents": 1466,
+          "prepaid_credits_applied_cents": 1345,
+          "amount_due_cents": 0
+        },
+        "usd": {
+          "subtotal": {
+            "$numberDecimal": "10"
+          },
+          "tax_total": {
+            "$numberDecimal": "0.9"
+          },
+          "total": {
+            "$numberDecimal": "10.9"
+          },
+          "prepaid_credits_applied": {
+            "$numberDecimal": "10"
+          },
+          "amount_due": {
+            "$numberDecimal": "0"
+          }
+        },
+        "computed_at": {
+          "$date": {
+            "$numberLong": "1700000000000"
+          }
+        },
+        "correction_reason": null
+      },
+      "history": [],
+      "revision": 1
+    }
+  ],
+  "billing_profiles": [
+    {
+      "_id": "fixture-profile",
+      "owner_id": "fixture-owner",
+      "version": 1,
+      "customer_type": "company",
+      "legal_name": "Synthetic Company",
+      "registration_number": "202600001A",
+      "tax_id": "M90000001A",
+      "address": {
+        "line1": "1 Synthetic Street",
+        "line2": "Unit 01",
+        "city": "Singapore",
+        "state": "Singapore",
+        "postal_code": "123456",
+        "country": "SG"
+      },
+      "source": "user_profile",
+      "updated_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "lago_sync_status": "synced",
+      "lago_synced_version": 1,
+      "lago_synced_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "stripe_synced_version": 0,
+      "sync_claim_id": null,
+      "sync_claim_until": null,
+      "sync_retry_count": 0,
+      "sync_next_retry_at": null,
+      "lago_sync_error": null
     }
   ],
   "billing_wallet": [

@@ -768,6 +768,10 @@ pub struct AppConfig {
     pub lago_payment_provider_code: Option<String>,
     /// Lago webhook secret for later phases. Redacted from Debug.
     pub lago_webhook_secret: Option<String>,
+    pub billing_fx_max_age_days: u32,
+    pub billing_sg_gst_tax_codes: Vec<String>,
+    pub billing_sg_entity_codes: Vec<String>,
+    pub lago_file_origin_allowlist: Vec<String>,
     pub billing_reconcile_interval_secs: u64,
     pub billing_rate_cache_ttl_secs: u64,
     pub billing_reservation_abandon_secs: u64,
@@ -1883,6 +1887,10 @@ impl AppConfig {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            billing_fx_max_age_days: env::var("BILLING_FX_MAX_AGE_DAYS").ok().map(|v|v.parse::<u32>().expect("invalid BILLING_FX_MAX_AGE_DAYS")).unwrap_or(90),
+            billing_sg_gst_tax_codes: env::var("BILLING_SG_GST_TAX_CODES").unwrap_or_else(|_|"sg_gst_9".into()).split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),
+            billing_sg_entity_codes: env::var("BILLING_SG_ENTITY_CODES").unwrap_or_default().split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),
+            lago_file_origin_allowlist: env::var("LAGO_FILE_ORIGIN_ALLOWLIST").unwrap_or_default().split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),
             billing_reconcile_interval_secs: env::var("BILLING_RECONCILE_INTERVAL_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -2508,6 +2516,10 @@ mod tests {
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,
             lago_webhook_secret: None,
+            billing_fx_max_age_days: 90,
+            billing_sg_gst_tax_codes: vec!["sg_gst_9".into()],
+            billing_sg_entity_codes: vec![],
+            lago_file_origin_allowlist: vec![],
             billing_reconcile_interval_secs: 300,
             billing_rate_cache_ttl_secs: 900,
             billing_reservation_abandon_secs: 600,

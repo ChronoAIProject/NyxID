@@ -594,6 +594,16 @@ function AgentDetailsContent({
                           <ApprovalBehaviorForm agent={agent} />
                           {agent.kind === "specialist" ? (
                             <>
+                              {(agent.owner_kind !== "org" || agent.org_role === "admin") && Boolean(agent.guest_approval_refusals?.length) && (
+                                <GroupedList title={translateUi("Guest calls refused for approval")} footer={translateUi("To allow an operation, add an auto-allow rule for it on the connection or change the connection owner’s approval setting.")}>
+                                  {agent.guest_approval_refusals?.map((refusal) => (
+                                    <GroupedRow key={refusal.service_id} title={refusal.service_name}
+                                      description={`${refusal.method} ${refusal.path_template ?? translateUi("Unlisted route")} · ${guestApprovalReason(refusal.reason)}`}
+                                      accessory={<time dateTime={refusal.last_refused_at}>{formatDateTime(refusal.last_refused_at)}</time>}
+                                    />
+                                  ))}
+                                </GroupedList>
+                              )}
                               {agent.owner_kind === "org" && agent.can_maintain === false ? (
                                 <ReadOnlyGrants agent={agent} requestMode={requestMode} />
                               ) : <GrantsForm
@@ -1252,6 +1262,16 @@ function ApprovalSummary({ agent }: { readonly agent: AssistantAgent }) {
       </span>
     </GroupedDisclosure>
   );
+}
+
+function guestApprovalReason(reason: string) {
+  switch (reason) {
+    case "writes_only": return translateUi("Writes only");
+    case "all_requests": return translateUi("All requests");
+    case "service_rule": return translateUi("Service approval rule");
+    case "owner_grant": return translateUi("Only the owner can use this approval");
+    default: return translateUi("Approval required");
+  }
 }
 
 function ReadOnlyGrants({ agent, requestMode }: { readonly agent: AssistantAgent; readonly requestMode?: "denied" | "routed_to_nyxbot" }) {

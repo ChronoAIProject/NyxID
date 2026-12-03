@@ -73,7 +73,7 @@ pub mod connections;
 pub mod consent;
 pub mod credential_accept;
 #[cfg(test)]
-mod credential_record_fixtures;
+pub(crate) mod credential_record_fixtures;
 pub mod credential_verification;
 pub mod delegation;
 pub mod demo;
@@ -85,6 +85,7 @@ pub mod endpoints;
 pub mod exact_service_approvals;
 pub mod health;
 pub mod invite_codes;
+pub(crate) mod job_metrics;
 #[cfg(test)]
 mod key_authority_audit_tests;
 pub mod key_updates;

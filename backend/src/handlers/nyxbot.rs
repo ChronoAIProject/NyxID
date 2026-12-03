@@ -3110,6 +3110,7 @@ impl std::fmt::Display for InboundReply {
 
 #[derive(Clone)]
 struct Sender<'a> {
+    source_message: Option<crate::models::assistant_conversation::ChannelSourceMessage>,
     truncated_original_bytes: Option<usize>,
     guest_facts: crate::services::channel_guest_access::transport::TransportFacts<'a>,
     guest_mode: Option<crate::services::channel_guest_access::HostedAdmission>,
@@ -3949,7 +3950,9 @@ async fn start_chat_turn(
         original_bytes,
         sender.truncated_original_bytes.is_some(),
     );
-    let source_context = crate::models::assistant_conversation::ChannelTurnContext {
+    let mut source_context = crate::models::assistant_conversation::ChannelTurnContext {
+        source_message: sender.source_message.clone(),
+        source_attachment_ids: Vec::new(),
         meta_grant,
         text_completeness: Some(completeness),
         channel_guest: channel_guest.clone(),
@@ -4079,6 +4082,12 @@ async fn start_chat_turn(
         note.push(' ');
         note.push_str(&telegram_input.note);
     }
+    source_context.source_attachment_ids = telegram_input
+        .uploads
+        .iter()
+        .take(10)
+        .map(|upload| upload.id().to_owned())
+        .collect();
     let start = TurnStart {
         title_language: None,
         automation_work: None,
@@ -4216,6 +4225,8 @@ async fn start_chat_turn(
                 sender.truncated_original_bytes.is_some(),
             );
             let mut source_context = source_context;
+            // Earlier-prepared uploads were dropped with the failed turn start.
+            source_context.source_attachment_ids.clear();
             source_context.text_completeness = Some(completeness);
             let mut event = queued_channel_message(&body, original_bytes);
             event.question_key = question_key;
@@ -4436,7 +4447,7 @@ async fn final_reply(
                                 error.code,
                             ) && let Some(message) = event["error"]["message"].as_str()
                             {
-                                error.message = message.to_owned();
+                                error.message = message.into();
                             }
                             if error.code == "capacity_exceeded" {
                                 error.metadata = Some(Box::new(
@@ -5616,6 +5627,7 @@ async fn custom_responses(
     };
     let now = Utc::now();
     let event = NyxbotEvent {
+        accepted_answer: None,
         dispatch_identity: Some(dispatch_identity::admission(&binding.id, idempotency)),
         trace_request_id: crate::turn_trace::ingress_request_id(),
         source_media_declared: None,
@@ -5709,6 +5721,7 @@ async fn custom_responses(
         return provider_refusal::error(error);
     }
     let sender = Sender {
+        source_message: None,
         truncated_original_bytes: None,
         guest_facts: Default::default(),
         guest_mode: None,
@@ -6090,6 +6103,12 @@ async fn responses_with_producers_impl(
         ChronoDuration::hours(EVENT_RETENTION_HOURS)
     };
     let admitted = NyxbotEvent {
+        accepted_answer: if activity["source"]["type"] == "nyxid_relay" {
+            relay_responses::accepted_answer(&state, &row, &request, &response_id, &event_id, now)
+                .await
+        } else {
+            None
+        },
         dispatch_identity: Some(dispatch_identity::admission(&row.id, idempotency)),
         trace_request_id: crate::turn_trace::ingress_request_id(),
         media,
@@ -6292,7 +6311,9 @@ async fn responses_with_producers_impl(
         {
             Ok(Some(mapping)) => {
                 mapped = true;
-                if relay_responses::accepts_prefix(&state, &row, &request, prepared.discovery).await
+                if admitted.accepted_answer.is_some()
+                    || relay_responses::accepts_prefix(&state, &row, &request, prepared.discovery)
+                        .await
                 {
                     Some(
                         crate::services::nyxbot_response_recovery::Payload::new(
@@ -6314,7 +6335,8 @@ async fn responses_with_producers_impl(
             }
         }
     } else if retry_prefix.is_some()
-        && relay_responses::accepts_prefix(&state, &row, &request, None).await
+        && (admitted.accepted_answer.is_some()
+            || relay_responses::accepts_prefix(&state, &row, &request, None).await)
     {
         retry_prefix
     } else {
@@ -6414,6 +6436,7 @@ async fn dispatch_relay_response(
         activity,
         context["event_ref"].as_str(),
         &Sender {
+            source_message: None,
             truncated_original_bytes: None,
             guest_facts: Default::default(),
             guest_mode: None,
@@ -6908,6 +6931,25 @@ async fn gateway_inbound_inner(
         )
     };
     let mut sender = sender.clone();
+    sender.source_message = if activity["source"]["type"] == "nyxid_relay"
+        && activity["source"]["route_id"].as_str() == row.route_id.as_deref()
+        && activity["source"]["platform"]
+            .as_str()
+            .is_some_and(|platform| {
+                canonical_platform(platform) == canonical_platform(&row.platform)
+            }) {
+        crate::services::channel_turn_context::relay_source_message(
+            &state.db,
+            row,
+            activity["event_id"].as_str().unwrap_or_default(),
+            conversation["id"].as_str().unwrap_or_default(),
+            sender.id,
+            thread_id,
+        )
+        .await
+    } else {
+        None
+    };
     if native_evidence
         .as_ref()
         .is_some_and(|evidence| evidence.guest_sender_verified)
@@ -7545,6 +7587,21 @@ pub async fn relay_callback(
         }
     };
     let source_unavailable = sender.hosted_guest_selector_unavailable;
+    let source_message = if payload["activity"]["reply_supported"] != false {
+        crate::services::channel_turn_context::relay_source_message(
+            &state.db,
+            &row,
+            &claims.message_id,
+            payload["conversation"]["platform_id"]
+                .as_str()
+                .unwrap_or_default(),
+            &sender.sender_platform_id,
+            payload["thread_id"].as_str(),
+        )
+        .await
+    } else {
+        None
+    };
     let mut sender_id = sender.sender_platform_id;
     let mut display = sender.sender_display_name;
     // Dedup redeliveries of the same inbound message.
@@ -7641,6 +7698,7 @@ pub async fn relay_callback(
         ChronoDuration::hours(EVENT_RETENTION_HOURS)
     };
     let admitted = NyxbotEvent {
+        accepted_answer: None,
         dispatch_identity: None,
         trace_request_id: crate::turn_trace::ingress_request_id(),
         media,
@@ -7939,6 +7997,7 @@ pub async fn relay_callback(
                 }
             };
             let sender = Sender {
+                source_message,
                 truncated_original_bytes,
                 guest_facts: Default::default(),
                 guest_mode: None,
@@ -8067,6 +8126,14 @@ pub use chats::{list_channel_chats, update_channel_chat};
 #[cfg(test)]
 #[path = "nyxbot_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn watch_relay_callback_for_test(
+    channel_id: &str,
+    message_id: &str,
+) -> (impl Send, tokio::sync::oneshot::Receiver<()>) {
+    tests::watch_relay_callback(channel_id, message_id)
+}
 
 #[path = "nyxbot_images.rs"]
 pub(crate) mod images;

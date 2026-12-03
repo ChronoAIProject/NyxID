@@ -25,6 +25,8 @@ import "./app.css";
 import { installNyxbotErrorFallback } from "./lib/assistant/error-telemetry";
 import { installCrashReporting, crashRootOptions } from "./lib/crash-reporting/install";
 import { subscribeCrashPermission } from "./lib/crash-reporting/permission-refresh";
+import { hasAppEntryHint } from "./lib/app-entry-hint";
+import { SessionRestore } from "./components/auth/session-restore";
 
 installCrashReporting();
 installNyxbotErrorFallback();
@@ -69,6 +71,7 @@ function isLoginApprovalPage() {
 
 function Root() {
   const [ready, setReady] = useState(false);
+  const [retryingSession, setRetryingSession] = useState(false);
   const initialHref = useRef(window.location.href);
   const checkedInitialReturn = useRef(false);
   const [agentKeyLogin, setAgentKeyLogin] = useState(isLoginApprovalPage);
@@ -149,6 +152,9 @@ function Root() {
   // - Unauthenticated user on protected route → login
   useEffect(() => {
     if (!ready) return;
+    // A presentation hint can open the shell while offline, but cannot grant
+    // identity. A transient check failure keeps this retry surface in place.
+    if (!isAuthenticated && hasAppEntryHint()) return;
     const initialReturn = !checkedInitialReturn.current && window.location.href === initialHref.current;
     checkedInitialReturn.current = true;
     const path = window.location.pathname;
@@ -192,8 +198,13 @@ function Root() {
 
   // Only block rendering on auth for protected routes.
   // Public routes (landing, login, register, etc.) render immediately.
-  if (!ready) {
-    if (!isPublicPath(window.location.pathname) || isSessionResumeLogin(window.location)) return null;
+  const protectedEntry = !isPublicPath(window.location.pathname);
+  if ((!ready && (protectedEntry || isSessionResumeLogin(window.location))) ||
+      (protectedEntry && !isAuthenticated && hasAppEntryHint())) {
+    return <SessionRestore failed={ready} retrying={retryingSession} onRetry={() => {
+      setRetryingSession(true);
+      void useAuthStore.getState().checkAuth().finally(() => setRetryingSession(false));
+    }} />;
   }
 
   return (

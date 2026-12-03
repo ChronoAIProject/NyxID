@@ -51,6 +51,19 @@ use crate::turn_trace::{GuestServiceFailure, Stage};
 #[path = "proxy_ingress.rs"]
 pub(crate) mod ingress;
 
+fn execution_proxy_path(
+    auth: &AuthUser,
+    path: &str,
+) -> AppResult<crate::services::proxy_authorization::CanonicalPath> {
+    crate::services::execution_permission_dispatch::effect_path(
+        path,
+        None,
+        auth.execution_permission.as_deref(),
+        Some(path),
+    )
+    .and_then(|path| path.ok_or_else(|| AppError::BadRequest("Ambiguous proxy path".into())))
+}
+
 #[path = "proxy_shared_connect.rs"]
 mod shared_connect;
 
@@ -3470,8 +3483,7 @@ async fn preflight_proxy_deny_before_resolution(
             scope_id,
             catalog,
         ) {
-            let canonical =
-                crate::services::proxy_authorization::CanonicalPath::from_rest_decoded(path)?;
+            let canonical = execution_proxy_path(auth_user, path)?;
             crate::services::agent_operation_scope_service::authorize(
                 &auth_user.assistant_operation_scopes,
                 scope_id,
@@ -3931,8 +3943,7 @@ async fn resolve_proxy_execution_inner(
         }
 
         if !pre.target.service.destination_targets.is_empty() {
-            let canonical =
-                crate::services::proxy_authorization::CanonicalPath::from_rest_decoded(path)?;
+            let canonical = execution_proxy_path(auth_user, path)?;
             crate::services::destination_routing::resolve_target(
                 &mut pre.target,
                 request.method().as_str(),
@@ -4625,8 +4636,7 @@ async fn execute_resolved_proxy_inner<'a>(
         operation_catalog_id,
     );
     let scoped_forward_path = if operation_scoped {
-        let canonical =
-            crate::services::proxy_authorization::CanonicalPath::from_rest_decoded(path)?;
+        let canonical = execution_proxy_path(auth_user, path)?;
         crate::services::agent_operation_scope_service::authorize(
             &auth_user.assistant_operation_scopes,
             operation_scope_id,
@@ -4647,8 +4657,7 @@ async fn execute_resolved_proxy_inner<'a>(
     };
     let tool_operation =
         if target.service.offering_kind == crate::models::downstream_service::OfferingKind::Tool {
-            let canonical =
-                crate::services::proxy_authorization::CanonicalPath::from_rest_decoded(path)?;
+            let canonical = execution_proxy_path(auth_user, path)?;
             crate::services::tool_publication_service::gate(
                 &state.db,
                 &target.service,
@@ -4663,8 +4672,7 @@ async fn execute_resolved_proxy_inner<'a>(
     let canonical_forward_path = if target.service.proxy_operation_policy.is_some()
         || !target.service.destination_targets.is_empty()
     {
-        let canonical_path =
-            crate::services::proxy_authorization::CanonicalPath::from_rest_decoded(path)?;
+        let canonical_path = execution_proxy_path(auth_user, path)?;
         Some(crate::services::destination_routing::resolve_target(
             &mut target,
             request.method().as_str(),
@@ -4674,10 +4682,20 @@ async fn execute_resolved_proxy_inner<'a>(
     } else {
         None
     };
-    let path = canonical_forward_path
-        .as_deref()
-        .or(scoped_forward_path.as_deref())
-        .unwrap_or(path);
+    let path = if auth_user
+        .execution_permission
+        .as_ref()
+        .is_some_and(|context| context.retains_path(path))
+    {
+        // Resolve the live policy and destination above, but replay the exact
+        // prepared bytes. Validation never decodes/re-encodes the retained URL.
+        path
+    } else {
+        canonical_forward_path
+            .as_deref()
+            .or(scoped_forward_path.as_deref())
+            .unwrap_or(path)
+    };
     let mut destination_audit = crate::services::destination_routing::DestinationAudit::new(
         &state.db,
         audit_service::AuditActor::from_auth_user(auth_user),
@@ -5017,10 +5035,12 @@ async fn execute_resolved_proxy_inner<'a>(
             "Operation scopes, guest and webhook calls forbid method overrides".into(),
         ));
     }
+    // Match the admitted capture, before policy forwarding re-encodes it.
+    // Retained MCP captures keep their original typed-argument provenance.
     let operation_path = if operation_scoped {
-        Some(crate::services::proxy_authorization::CanonicalPath::from_mcp_built(path)?)
+        Some(execution_proxy_path(auth_user, requested_path)?)
     } else {
-        crate::services::proxy_authorization::CanonicalPath::from_mcp_built(path).ok()
+        execution_proxy_path(auth_user, requested_path).ok()
     };
     use crate::services::channel_guest_access::{guest_tools, policy as guest_data_policy};
     let channel_guest_chat = auth_user
@@ -5284,6 +5304,7 @@ async fn execute_resolved_proxy_inner<'a>(
         )
         .unwrap_or_default();
         let mut permission_path = path.to_owned();
+        let mut permission_rest_path = Some(requested_path);
         let mut permission_method = method_str.as_str();
         let mut permission_headers = all_headers.clone();
         if target.service.slug == "llm-openai-codex"
@@ -5298,6 +5319,7 @@ async fn execute_resolved_proxy_inner<'a>(
             let translated =
                 chatgpt_translator::ChatgptTranslator.translate_request(path, &body)?;
             permission_path = translated.path;
+            permission_rest_path = None;
             permission_method = "POST";
             permission_body = serde_json::to_vec(&translated.body)
                 .map_err(|_| AppError::BadRequest("Invalid model request".into()))?
@@ -5312,6 +5334,7 @@ async fn execute_resolved_proxy_inner<'a>(
             &mut target,
             permission_method,
             &permission_path,
+            permission_rest_path,
             query.as_deref(),
             &permission_body,
             &permission_headers,
@@ -5487,11 +5510,22 @@ async fn execute_resolved_proxy_inner<'a>(
             &operation,
         );
 
-    crate::services::agent_operation_scope_service::check_guest_approval(
+    if let Err(error) = crate::services::agent_operation_scope_service::check_guest_approval(
         (operation_guest || channel_guest_sheets.is_some()) && channel_guest_skill.is_none(),
         &approval_outcome,
-    )
-    .inspect_err(|_| {
+    ) {
+        if !matches!(approval_outcome, approval_service::ApprovalOutcome::Denied) {
+            Box::pin(crate::services::guest_approval_refusal_service::record(
+                &state.db,
+                auth_user.assistant_chat.as_deref(),
+                resolved_user_service_id.as_deref(),
+                service_id,
+                &target.service.name,
+                &operation,
+                &approval_outcome,
+            ))
+            .await;
+        }
         if org_channel_guest {
             let reason = if matches!(approval_outcome, approval_service::ApprovalOutcome::Denied) {
                 GuestServiceFailure::ApprovalDenied
@@ -5500,7 +5534,8 @@ async fn execute_resolved_proxy_inner<'a>(
             };
             reason.record(Stage::Proxy, Some(403));
         }
-    })?;
+        return Err(error);
+    }
     if scheduled_api_key_id.is_some()
         && matches!(&approval_outcome,approval_service::ApprovalOutcome::NeedsApproval(pending) if pending.resolution.fresh_decision)
     {
@@ -5766,6 +5801,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     Some(&state.connection_expiry_notifier),
                     state.platform_user_rate_limit,
                 )
+                .with_pool()
                 .with_assistant_access(auth_user.org_agent_access.as_deref()),
             )
         })
@@ -5790,6 +5826,7 @@ async fn execute_resolved_proxy_inner<'a>(
         }
         resolved.target.require_credential_materialized()?;
         target.credential = resolved.target.credential;
+        target.apex_binding = resolved.target.apex_binding;
         target.credential_deferred = false;
         if auth_user
             .assistant_agent_owner_id
@@ -6153,7 +6190,26 @@ async fn execute_resolved_proxy_inner<'a>(
         .await?
     };
 
-    let mut billing_ctx = billing_ctx.with_request_body(body.as_deref());
+    let mut billing_ctx = if (billing_ctx.capture_tokens
+        || billing_ctx
+            .resale
+            .as_ref()
+            .is_some_and(|spec| spec.metric.is_token_family()))
+        && !is_ws
+    {
+        billing_ctx.with_llm_request_bound(
+            method.as_str(),
+            path,
+            body.as_deref(),
+            all_headers
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|h| h.parse().ok()),
+            state.config.llm_max_body_size,
+        )
+    } else {
+        billing_ctx.with_request_body(body.as_deref())
+    };
     billing_ctx.pool_attempt = pool_accounting.as_ref().map(|ctx| ctx.metadata.clone());
     if let Some(dispatch) = &publication_dispatch {
         // Admission and approval have finished. Fence the owner, invocation and
@@ -6234,6 +6290,11 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     };
 
+    let metered = if !is_ws {
+        metered.with_hold_lease(&state.db)
+    } else {
+        metered
+    };
     let durable_reservation = if let Some(api_key_id) = scheduled_api_key_id {
         let grant_id = match durable_grant_id.as_deref() {
             Some(grant_id) => grant_id,
@@ -6386,6 +6447,11 @@ async fn execute_resolved_proxy_inner<'a>(
             // If this is a WS upgrade request, branch into the WS path now that
             // target, credentials, and identity headers are fully resolved.
             if let Some(ws_request) = ws_request {
+                if target.apex_binding.is_some() {
+                    return Err(AppError::Forbidden(
+                        "APEX does not support WebSocket transport".into(),
+                    ));
+                }
                 if target.auth_method == nyxid_service_adapters::ifttt_mcp::AUTH_METHOD {
                     return Err(AppError::BadRequest(
                         "IFTTT OAuth does not support WebSocket upgrades".into(),
@@ -10967,25 +11033,22 @@ mod tests {
             lago_resale_metric_code: Some("resale_tokens".to_string()),
         };
 
-        MeteredProxyContext {
-            funded: false,
-            route: Some(BillingRouteContext::new(
-                crate::services::billing::BillingIngress::Proxy,
-                "request-1".to_string(),
-                "owner-1".to_string(),
-                "actor-1".to_string(),
-                None,
-                Some("user-service-1".to_string()),
-                Some("catalog-1".to_string()),
-                Some("llm-openai".to_string()),
-                NodeIntent::Direct,
-                "bearer".to_string(),
-                credential_class,
-                BillingMetric::Bytes,
-                Some(&billing),
-                true,
-            )),
-        }
+        MeteredProxyContext::from_route(&BillingRouteContext::new(
+            crate::services::billing::BillingIngress::Proxy,
+            "request-1".to_string(),
+            "owner-1".to_string(),
+            "actor-1".to_string(),
+            None,
+            Some("user-service-1".to_string()),
+            Some("catalog-1".to_string()),
+            Some("llm-openai".to_string()),
+            NodeIntent::Direct,
+            "bearer".to_string(),
+            credential_class,
+            BillingMetric::Bytes,
+            Some(&billing),
+            true,
+        ))
     }
 
     #[test]
@@ -11669,6 +11732,7 @@ mod tests {
 
     pub(super) fn make_target(base_url: &str) -> proxy_service::ProxyTarget {
         proxy_service::ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,

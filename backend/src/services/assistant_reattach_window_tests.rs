@@ -64,6 +64,7 @@ async fn install(state: &AppState, row: &AssistantConversation, key: &str) -> Do
         Utc::now() + chrono::Duration::minutes(5),
         Some(encrypted),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -539,7 +540,7 @@ async fn restarted_window_replaces_input_and_marker_together_in_both_directions(
             .collection::<Document>(COLLECTION_NAME)
             .update_one(
                 doc! {"_id":&row.id,"active_turn.restart_admission.window.key":&previous},
-                restarted_window(next, input),
+                restarted_window(&old, next, input).unwrap(),
             )
             .await
             .unwrap();

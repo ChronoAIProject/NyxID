@@ -4656,7 +4656,20 @@ async fn authorize_mcp_operation(
     let pending = match approval_outcome {
         // An approval the owner granted for their own requests is theirs: a
         // guest in the same chat shares the chat's key, not the approval.
-        approval_service::ApprovalOutcome::Allowed { required: true } if guest_turn(auth) => {
+        approval_service::ApprovalOutcome::Allowed { required: true }
+        | approval_service::ApprovalOutcome::NeedsApproval(_)
+            if guest_turn(auth) =>
+        {
+            Box::pin(crate::services::guest_approval_refusal_service::record(
+                &state.db,
+                auth.chat.as_ref(),
+                target.connection_id.as_deref(),
+                &target.service_id,
+                &target.service_name,
+                operation,
+                &approval_outcome,
+            ))
+            .await;
             return Err(guest_service_failure(
                 auth,
                 GuestServiceFailure::ApprovalRequired,
@@ -4688,15 +4701,6 @@ async fn authorize_mcp_operation(
                 auth,
                 GuestServiceFailure::ApprovalDenied,
                 tool_result(request_id, "Operation denied by approval policy", true),
-            ));
-        }
-        // Nobody but the owner asks the owner to approve: a guest's request
-        // would look like the owner's own.
-        approval_service::ApprovalOutcome::NeedsApproval(_) if guest_turn(auth) => {
-            return Err(guest_service_failure(
-                auth,
-                GuestServiceFailure::ApprovalRequired,
-                guest_refused(request_id),
             ));
         }
         approval_service::ApprovalOutcome::NeedsApproval(pending) => pending,
@@ -8030,11 +8034,14 @@ async fn execute_ssh_command_internal(
         None,
         false,
     );
-    let metered = state.billing.open(&billing_ctx).await?;
-    let request_len = command.len() as i64;
-
-    // Session limiting
+    // Session limiting must precede billing admission.
     let session_guard = state.ssh_session_manager.try_acquire(user_id).await?;
+    let metered = state
+        .billing
+        .open(&billing_ctx)
+        .await?
+        .with_hold_lease(&state.db);
+    let request_len = command.len() as i64;
 
     // Generate ephemeral SSH credentials (key + cert as strings, no files)
     let ephemeral = super::ssh_web_terminal::generate_ephemeral_credentials(

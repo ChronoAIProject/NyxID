@@ -535,6 +535,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Work (a): finite managed-provider setup progress and terminal result, not an idle subscription.",
     ),
     (
+        "handlers/job_metrics.rs",
+        "start",
+        "tokio::spawn",
+        1,
+        "Server owns an AbortOnDropHandle. The metrics listener reads memory during drain and closes on the runtime stop token. Scrapes hold no execution or cleanup work.",
+    ),
+    (
         "handlers/llm_gateway.rs",
         "build_filtered_response",
         "body_stream",
@@ -733,6 +740,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "main.rs",
         "server_run",
+        "services::billing::wallet_setup::spawn",
+        1,
+        "Personal wallet lifecycle wrapper enters shutdown Runtime; discovery stops at owner boundaries while the current fenced provisioning protocol finishes.",
+    ),
+    (
+        "main.rs",
+        "server_run",
         "services::billing::usage_rollup::spawn_worker",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
@@ -808,6 +822,20 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "The turn awaits the renderer. Dropping the render future kills the process group, and the child uses kill_on_drop.",
     ),
     (
+        "services/billing/invoice_pdf.rs",
+        "render",
+        "method::spawn",
+        1,
+        "The request awaits this invoice renderer inside an eight-second timeout; its child uses kill_on_drop and the worker has CPU/memory limits.",
+    ),
+    (
+        "services/billing/mod.rs",
+        "spawn_refresh_worker",
+        "funding_links::spawn",
+        1,
+        "Funding-link wrapper enters shutdown Runtime; each tick holds a background work guard and stops admitting work during drain.",
+    ),
+    (
         "services/attachment_extraction.rs",
         "run_worker",
         "method::spawn",
@@ -841,13 +869,6 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "tokio::task::spawn_blocking",
         1,
         "Awaited CPU/parsing/hash work under its request or worker; no independent durable ownership or external effect. Hard deadline bounds runtime teardown.",
-    ),
-    (
-        "services/billing/mod.rs",
-        "spawn_refresh_worker",
-        "funding_links::spawn",
-        1,
-        "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
     ),
     (
         "services/chatgpt_translator.rs",

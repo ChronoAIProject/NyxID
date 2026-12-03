@@ -60,6 +60,7 @@ interface FlowProps {
    * `credential_mode` and the user's choice of app.
    */
   readonly ownOAuthApp?: boolean;
+  readonly publicOAuthClient?: boolean;
   /** Admin-provided docs URL rendered in the OAuth-credentials step. */
   readonly documentationUrl?: string;
   /**
@@ -193,9 +194,9 @@ async function createPlaceholderKey(
   } else {
     const trimmedClientId = oauthClientId?.trim();
     const trimmedClientSecret = oauthClientSecret?.trim();
-    if (trimmedClientId && trimmedClientSecret) {
+    if (trimmedClientId) {
       body.oauth_client_id = trimmedClientId;
-      body.oauth_client_secret = trimmedClientSecret;
+      body.oauth_client_secret = trimmedClientSecret ?? "";
     }
   }
   try {
@@ -557,6 +558,7 @@ export function OAuthFlow({
   endpointUrl,
   pairingId,
   ownOAuthApp = false,
+  publicOAuthClient = false,
   documentationUrl,
   scopeOverride,
   reconnectKeyId,
@@ -861,7 +863,7 @@ export function OAuthFlow({
 
   function saveUserCredentials() {
     const copyMode = !!copyFromKeyId;
-    if (!copyMode && (!clientId.trim() || !clientSecret.trim())) return;
+    if (!copyMode && (!clientId.trim() || (!publicOAuthClient && !clientSecret.trim()))) return;
     // Multi-connection: do NOT call `PUT /providers/{id}/credentials`.
     // The new flow writes the Custom App credentials onto the new
     // `UserApiKey` itself (via `POST /keys` carrying `oauth_client_id`
@@ -1121,7 +1123,7 @@ export function OAuthFlow({
               ? translateUi("OAuth app credentials")
               : translateUi("Paste your OAuth app credentials")}
           </h3>
-          <p className="text-14 text-muted-foreground">{translateUi("Register your own OAuth app with the provider and paste its Client ID and Client Secret.")}</p>
+          <p className="text-14 text-muted-foreground">{translateUi(publicOAuthClient ? "This service requires your own OAuth app credentials." : "Register your own OAuth app with the provider and paste its Client ID and Client Secret.")}</p>
           {documentationUrl ? (
             <a
               href={documentationUrl}
@@ -1193,7 +1195,7 @@ export function OAuthFlow({
                 autoComplete="off"
               />
             </div>
-            <div className="flex flex-col gap-1.5">
+            {!publicOAuthClient && <div className="flex flex-col gap-1.5">
               <Label htmlFor="pair-aikey-oauth-client-secret">{translateUi("Client Secret")}</Label>
               <Input
                 id="pair-aikey-oauth-client-secret"
@@ -1204,7 +1206,7 @@ export function OAuthFlow({
                 }}
                 autoComplete="off"
               />
-            </div>
+            </div>}
           </div>
         ) : null}
 
@@ -1214,7 +1216,7 @@ export function OAuthFlow({
           variant="primary"
           onClick={saveUserCredentials}
           disabled={
-            !copyModeActive && (!clientId.trim() || !clientSecret.trim())
+            !copyModeActive && (!clientId.trim() || (!publicOAuthClient && !clientSecret.trim()))
           }
         >
           {copyModeActive ? translateUi("Continue with existing credentials") : translateUi("Save and continue")}

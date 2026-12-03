@@ -293,6 +293,7 @@ fn nyxbot_profile(owner: &str, model: String) -> AssistantAgent {
         model,
         owner_model_route: None,
         guest_model_notices: Default::default(),
+        guest_approval_refusals: Default::default(),
         access_mode_override: None,
         home_conversation_id: None,
         memory: Vec::new(),
@@ -1438,10 +1439,15 @@ impl std::fmt::Debug for CreateRequest {
     }
 }
 
+/// The capacity predicate shared by transactional creation and settings counts.
+pub fn live_specialists_filter(owner: &str) -> bson::Document {
+    doc! {"user_id":owner,"kind":"specialist","destroyed_at":bson::Bson::Null}
+}
+
 /// Typed refusal the tools render for the model.
 #[derive(Debug)]
 pub enum TeamRefusal {
-    LimitReached { limit: i32 },
+    LimitReached { limit: i32, live: u64 },
     NameTaken,
 }
 
@@ -1654,6 +1660,7 @@ async fn create_specialist_inner(
         model,
         owner_model_route: None,
         guest_model_notices: Default::default(),
+        guest_approval_refusals: Default::default(),
         access_mode_override: None,
         home_conversation_id: None,
         memory: Vec::new(),
@@ -1718,12 +1725,11 @@ async fn create_specialist_inner(
                         .session(&mut *session).await?;
                 }
                 let live = collection
-                    .count_documents(doc! {"user_id": &agent.user_id, "kind": "specialist",
-                    "destroyed_at": bson::Bson::Null})
+                    .count_documents(live_specialists_filter(&agent.user_id))
                     .session(&mut *session)
                     .await?;
                 if live >= limit.max(0) as u64 {
-                    return Ok(Err(TeamRefusal::LimitReached { limit }));
+                    return Ok(Err(TeamRefusal::LimitReached { limit, live }));
                 }
                 if collection
                     .find_one(doc! {"user_id": &agent.user_id, "kind": "specialist",
@@ -2455,6 +2461,7 @@ pub async fn apply_grants_in_session(
         }
     }
     for id in &removed {
+        agent.guest_approval_refusals.remove(id);
         agent.guest_operation_scopes.remove(id);
         // Retain the revision tombstone to reject stale requests after regrant.
         if let Some(revision) = agent.guest_operation_scope_revisions.get_mut(id) {
@@ -2469,6 +2476,12 @@ pub async fn apply_grants_in_session(
     };
     let mut set = doc! {"grants": encode(bson::to_bson(&agent.grants))?,
     "guest_access": encode(bson::to_bson(&agent.guest_access))?, "updated_at": bson::DateTime::now()};
+    if !removed.is_empty() {
+        set.insert(
+            "guest_approval_refusals",
+            encode(bson::to_bson(&agent.guest_approval_refusals))?,
+        );
+    }
     set.insert(
         "guest_operation_scopes",
         encode(bson::to_bson(&agent.guest_operation_scopes))?,
@@ -2632,10 +2645,12 @@ pub async fn destroy(db: &Database, owner: &str, agent_id: &str) -> AppResult<As
                 db.collection::<bson::Document>(crate::models::channel_adapter::BINDINGS).update_many(doc!{"agent_id":&agent.id,"enabled":true},doc!{"$set":{"enabled":false},"$inc":{"revision":1}}).session(&mut *session).await?;
                 super::assistant_agent_learning::destroyed_in_session(db, &agent.id, session)
                     .await?;
-                db.collection::<bson::Document>(crate::models::assistant_notification::COLLECTION_NAME)
+                for collection in [crate::models::assistant_notification::COLLECTION_NAME, crate::models::guest_approval_refusal::COLLECTION_NAME] {
+                db.collection::<bson::Document>(collection)
                     .delete_many(doc! {"source.agent_id": &agent.id})
                     .session(&mut *session)
                     .await?;
+                }
                 Box::pin(super::machine_access_service::destroyed_in_session(
                     db, &mut agent, session,
                 ))
@@ -2775,9 +2790,14 @@ pub async fn purge(db: &Database, owner: &str, agent_id: &str) -> AppResult<()> 
     }
     // Clean derived authoring claims before the parent so a failed cleanup
     // remains retryable through the existing destroyed-agent purge endpoint.
-    db.collection::<bson::Document>(crate::models::assistant_notification::COLLECTION_NAME)
-        .delete_many(doc! {"source.agent_id": &agent.id})
-        .await?;
+    for collection in [
+        crate::models::assistant_notification::COLLECTION_NAME,
+        crate::models::guest_approval_refusal::COLLECTION_NAME,
+    ] {
+        db.collection::<bson::Document>(collection)
+            .delete_many(doc! {"source.agent_id": &agent.id})
+            .await?;
+    }
     db.collection::<bson::Document>(
         crate::models::assistant_agent_learning::AUTHORED_CLAIMS_COLLECTION_NAME,
     )

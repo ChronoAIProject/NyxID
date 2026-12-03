@@ -790,6 +790,11 @@ old and new ingress readers. See [Discord intake health](CHANNEL_BOT_RELAY.md#di
 `channel:discord-gateway` controls NyxID's relay WebSocket ingress.
 `nyxbot:gateway-discord` selects **native Discord** only after authenticated
 `/channel-capabilities` discovery and a bot-token `/users/@me` identity check.
+Before creating the native source, NyxID also reads `/applications/@me` with the
+bot token and verifies the application ID and Message Content entitlement. Either
+application flag, `GATEWAY_MESSAGE_CONTENT` (bit 18) or
+`GATEWAY_MESSAGE_CONTENT_LIMITED` (bit 19), qualifies. A definite refusal
+records `discord_message_content_required` through the relay fallback path.
 The source uses intents `37377`, and passes `discord_bot_token` plus the dedicated
 provider `agent_key`. `gateway_bot_mentions` stays off. Upstream group intake is
 broad enough for followed threads; NyxID's local policy decides whether to act.
@@ -1118,6 +1123,42 @@ coverage gap. Trace metadata contains stage, outcome and timing when recorded.
 It cannot recover tool arguments, tool results or message content. Preserve
 any confirmed send and recorded failed turn, and leave the historical cause
 unresolved when the retained evidence cannot establish it.
+
+### Gateway receipts for the primary answer
+
+Receipt admission first checks the heartbeat's 15-second in-process readiness
+snapshot for `nyxbot:accepted-answer-receipts-v1`. When ready, NyxID checks
+`source_features` from the authenticated `GET /channel-capabilities` response.
+Channels using the same Gateway base URL share the cached discovery result.
+An admission with `accepted_answer_delivery_receipts_v1` retains the original
+Gateway channel, binding, consumer key identity, event, accepted response and
+item. The encrypted recovery payload retains the committed message. On the
+original response and SSE recovery, only the primary assistant
+`response.output_item.done` carries `item.cmaeg_delivery: "primary_v1"`.
+The created frame retains the admitted thread choice. Working acknowledgements,
+tool results, attachments and supplemental posts use their own delivery paths.
+
+When the local sender owns a late primary, it posts `response_id`, `item_id`
+and the committed `message` to
+`POST /v1/reply-targets/{reply_target_ref}/accepted-answer`. The Gateway binds
+the first payload to the original target. An exact 409 `routed_reply_in_progress`
+uses the existing preparation lease and honors `Retry-After`. Reconciliation
+uses the same sealed target and bytes within the original deadline. Replay of a
+locally owned answer stays empty.
+
+Every 15 seconds a separate worker selects up to 32 unexpired events in due-time
+order. The `nyxbot_events_accepted_answer_due_v1` partial index covers events
+with a BSON date in `accepted_answer.due`. The worker claims each event and reads
+`POST /v1/accepted-answer-receipts/lookup` with the current consumer bearer.
+It checks the echoed `channel_id`, `binding_id`, `event_id`, `response_id` and
+`item_id`, validates the dispatch, outcome and reason together, and records a
+terminal result once. Revocation, a conflicting identity or result, an invalid
+request, and expiry end the lookup. Absence (`404 answer_receipt_absent`) and
+transient failures, including `503 answer_receipt_unavailable`, defer the next
+lookup by 15, 30, 60, 120, then 300 seconds within the 24-hour response window.
+A lost response or expired worker lease resumes observation. Lookup has no
+send, admission, or provider-turn effects. Gateways without the advertised
+feature retain the existing delivery behavior.
 
 ### Reply-target receipts and dispatch lookup
 
@@ -1744,14 +1785,18 @@ delivery or sets `gateway_response_id`; dispatch lookup remains
 `stored_response: false`.
 
 For these mapped events, valid exact four-key `cmaeg.*` metadata, a binding and
-the existing `response_recovery_providers: ["nyxbot"]` advertisement enable
+either the existing `response_recovery_providers: ["nyxbot"]` advertisement or a
+negotiated primary receipt enable
 `X-CMA-Response-ID` and a `response.created` first frame with SSE id `0`,
 `sequence_number: 0`, status `queued`, object `response`, empty output, stable
 `conversation.id` and original metadata. The resolved `thread_reply` choice is
 frozen before acceptance and retained on both original and replayed created
 frames. A mapped turn snapshot carries that same marker while running and after
 settlement, including when its completed output is empty. The live stream still
-carries its answer and completion. A replica consumer drops after acceptance; NyxID's existing late sender delivers turn
+carries its answer and completion. With negotiated primary receipts, a mapped
+turn whose live stream owns the committed answer also retains its encrypted
+output for that original command. An alias or locally owned send reads empty
+output. A replica consumer drops after acceptance; NyxID's existing late sender delivers turn
 answers to the original thread target. Requests without this negotiated prefix
 retain legacy prefix bytes; their mapping echoes only bounded original strings
 from the four allowed metadata keys.
@@ -1911,7 +1956,7 @@ thread path retains its existing stream/late-send routing contract so its
 resolved `thread_reply` choice cannot change after the first durable frame.
 
 Stored-output capability discovery follows the owner flag check; conforming
-metadata-only admissions also use this same bounded in-process cache (64 gateway bases) with one refresh in flight per base. Positive results
+metadata-only admissions also use this same bounded in-process cache (64 Gateway/channel pairs) with one refresh in flight per pair. Positive results
 last five minutes, explicit negatives thirty seconds, and transport/HTTP errors
 only one second. A cache miss is best effort and bounded to two seconds: an
 unavailable capability endpoint leaves the legacy path available within CMA’s

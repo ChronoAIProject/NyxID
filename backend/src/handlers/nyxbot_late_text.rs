@@ -127,16 +127,31 @@ pub(super) async fn send(
             })
         };
         if d.transport == "gateway" {
-            let hash = request_hash(d, part.text.as_deref().unwrap_or_default());
+            let body = gateway_request(
+                state,
+                event,
+                d,
+                channel,
+                part.text.as_deref().unwrap_or_default(),
+            )
+            .await?;
+            let hash = sha256_hex(body.to_string());
             preparation::gateway::plan(&state.db, &event.id, claim, &hash).await?;
             let deadline = d
                 .target_expires_at
                 .unwrap_or(event.expires_at)
                 .min(event.expires_at)
+                .min(
+                    event
+                        .accepted_answer
+                        .as_ref()
+                        .map_or(event.expires_at, |a| a.expires_at),
+                )
                 .min(Utc::now() + ChronoDuration::hours(24));
             if deadline <= Utc::now()
                 || (d.target_ciphertext.is_none()
-                    && event.created_at + ChronoDuration::minutes(29) <= Utc::now())
+                    && (event.accepted_answer.is_some()
+                        || event.created_at + ChronoDuration::minutes(29) <= Utc::now()))
             {
                 preparation::gateway::record(
                     &state.db,
@@ -154,17 +169,18 @@ pub(super) async fn send(
                 .await?;
                 return Ok(None);
             }
+            if let Some(a) = &event.accepted_answer {
+                primary::schedule(
+                    &state.db,
+                    &event.id,
+                    &a.answer.response_id,
+                    &a.answer.item_id,
+                )
+                .await?;
+            }
             let result = preparation::with_effect(
                 guard,
-                dispatch_occurrence(
-                    state,
-                    event,
-                    d,
-                    channel,
-                    conversation,
-                    part.text.as_deref().unwrap_or_default(),
-                    deadline,
-                ),
+                dispatch_occurrence(state, event, d, channel, &body, deadline),
             )
             .await;
             // HTTP failures are classified at the transport boundary. Local
@@ -291,12 +307,30 @@ async fn send_part(
     })
 }
 
-fn request_hash(d: &ChannelTurnDelivery, text: &str) -> String {
+async fn gateway_request(
+    state: &AppState,
+    event: &NyxbotEvent,
+    d: &ChannelTurnDelivery,
+    channel: &NyxbotChannel,
+    text: &str,
+) -> AppResult<Value> {
+    if let Some(accepted) = &event.accepted_answer {
+        let body = primary::committed(
+            &state.db,
+            &state.encryption_keys,
+            channel,
+            event,
+            accepted,
+            primary::Commit::Late(text),
+        )
+        .await?;
+        return body.accepted_request(&accepted.answer);
+    }
     let mut body = json!({"text":text});
     if d.origin.thread.is_some() {
         body["thread_reply"] = json!(true);
     }
-    sha256_hex(body.to_string())
+    Ok(body)
 }
 
 pub(super) async fn resume_receipt(state: &AppState, event: &NyxbotEvent) -> AppResult<()> {
@@ -355,28 +389,45 @@ pub(super) async fn resume_receipt(state: &AppState, event: &NyxbotEvent) -> App
     if eligible(state, event, d, &conversation).await?.is_none() {
         return terminal("gateway_reply_authority_changed").await;
     }
-    let Some(message) = state.db.collection::<AssistantMessage>(MESSAGES).find_one(doc! {
+    let body = if let Some(accepted) = &event.accepted_answer {
+        if !accepted.matches_channel(channel) || accepted.expires_at <= Utc::now() {
+            return terminal("gateway_reply_authority_changed").await;
+        }
+        let payload = primary::committed(
+            &state.db,
+            &state.encryption_keys,
+            channel,
+            event,
+            accepted,
+            primary::Commit::Frozen,
+        )
+        .await?;
+        payload.accepted_request(&accepted.answer)?
+    } else {
+        let Some(message) = state.db.collection::<AssistantMessage>(MESSAGES).find_one(doc! {
         "_id":&saved.message_id,"user_id":crate::services::org_channel_service::event_actor(event),
         "conversation_id":conversation_id,"turn_id":&event.turn_id,"role":"assistant",
     }).await? else { return terminal("gateway_reply_source_unavailable").await; };
-    let Some(notice) = &saved.notice else {
-        return terminal("gateway_reply_plan_changed").await;
+        let Some(notice) = &saved.notice else {
+            return terminal("gateway_reply_plan_changed").await;
+        };
+        let report = super::super::images::ImageReport {
+            attempted: notice.attempted,
+            sent: notice.sent,
+            failed: notice.failed,
+            unknown: notice.unknown,
+            skipped: notice.skipped,
+            unsupported: notice.unsupported,
+            app_visible: notice.app_visible,
+            automation: notice.automation,
+            ..Default::default()
+        };
+        let text = super::super::images::append_failure(&settled_answer(&message, d), &report);
+        gateway_request(state, event, d, channel, &text).await?
     };
-    let report = super::super::images::ImageReport {
-        attempted: notice.attempted,
-        sent: notice.sent,
-        failed: notice.failed,
-        unknown: notice.unknown,
-        skipped: notice.skipped,
-        unsupported: notice.unsupported,
-        app_visible: notice.app_visible,
-        automation: notice.automation,
-        ..Default::default()
-    };
-    let text = super::super::images::append_failure(&settled_answer(&message, d), &report);
     if saved.gateway_request_version != Some(1)
         || d.target_ciphertext.is_none()
-        || saved.gateway_request_hash.as_deref() != Some(request_hash(d, &text).as_str())
+        || saved.gateway_request_hash.as_deref() != Some(sha256_hex(body.to_string()).as_str())
     {
         return terminal("gateway_reply_plan_changed").await;
     }
@@ -410,15 +461,7 @@ pub(super) async fn resume_receipt(state: &AppState, event: &NyxbotEvent) -> App
     };
     let reply = preparation::with_effect(
         guard,
-        dispatch_occurrence(
-            state,
-            event,
-            d,
-            channel,
-            &conversation,
-            &text,
-            wait.deadline,
-        ),
+        dispatch_occurrence(state, event, d, channel, &body, wait.deadline),
     )
     .await
     .unwrap_or_else(|_| preparation::gateway::unknown(wait.observation.clone()));
