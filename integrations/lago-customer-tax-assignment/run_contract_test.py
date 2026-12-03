@@ -46,12 +46,19 @@ def utc():
 def save():
     (args.output / "result.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
 def guard():
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True)
     if sha != args.expected_sha or dirty:
         raise RuntimeError("exact source pin/clean-tree guard failed")
-    if hashlib.sha256(args.rust_binary.read_bytes()).hexdigest() != args.rust_binary_sha256:
+    if file_sha256(args.rust_binary) != args.rust_binary_sha256:
         raise RuntimeError("Rust binary fingerprint changed")
 
 def run(label, command, timeout=300, sensitive=False, safe_output=None, cwd=None, child_env=None):

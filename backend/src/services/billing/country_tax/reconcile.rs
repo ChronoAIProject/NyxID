@@ -579,11 +579,7 @@ async fn evaluate(
     let valid = definition.as_ref().is_some_and(|t| {
         t["code"] == code
             && t.get("rate")
-                .and_then(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .or_else(|| Some(v.to_string()))
-                })
+                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
                 .and_then(|s| s.parse::<Credits>().ok())
                 == p.expected_rate_percent
     });
