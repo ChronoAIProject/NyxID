@@ -2930,10 +2930,10 @@ Register a new provider configuration. OAuth2 providers require additional field
 | `revocation_url`    | string   | No       | Deprecated RFC 7009 alias; mapped to `revocation` when the structured field is omitted |
 | `default_scopes`    | string[] | No       | Default OAuth2 scopes to request                                     |
 | `client_id`         | string   | OAuth2   | OAuth2 client ID (required for `oauth2` type, encrypted at rest)     |
-| `client_secret`     | string   | OAuth2   | OAuth2 client secret (required for `oauth2` type, encrypted at rest) |
+| `client_secret`     | string   | OAuth2   | Confidential OAuth2 client secret (encrypted at rest); omitted for explicit public PKCE clients |
 | `supports_pkce`     | boolean  | No       | Whether the provider supports PKCE (default: `false`)                |
 | `authorization_nonce_required` | boolean | No | Default `false`; generate a fresh nonce for each hosted OAuth2 authorization-code attempt. See the hosted nonce contract below. |
-| `token_endpoint_auth_method` | string | No | `client_secret_post` (default) or `client_secret_basic`             |
+| `token_endpoint_auth_method` | string | No | `client_secret_post` (default), `client_secret_basic`, or public PKCE `none`; see [managed OAuth connectors](MANAGED_OAUTH_CONNECTORS.md#connecting) |
 | `extra_auth_params` | object   | No       | Extra authorization URL parameters (e.g., `{"access_type": "offline"}`) |
 | `device_code_url`   | string   | device_code | Device authorization endpoint (required for `device_code` type)   |
 | `device_token_url`  | string   | device_code | Device token polling endpoint (required for `device_code` type)   |
@@ -3079,9 +3079,10 @@ Update a provider configuration. Only the provided fields are updated (partial u
 | `default_scopes`    | string[] | No       | Default OAuth2 scopes                                |
 | `client_id`         | string   | No       | OAuth2 client ID (encrypted at rest)                 |
 | `client_secret`     | string   | No       | OAuth2 client secret (encrypted at rest)             |
+| `clear_client_credentials` | boolean | No | Explicitly clear the stored platform client ID and secret. Public clients and clearing another creator’s provider require Admin authority; cannot be combined with `client_id` or `client_secret`. |
 | `supports_pkce`     | boolean  | No       | PKCE support flag                                    |
 | `authorization_nonce_required` | boolean | No | Set or clear the hosted OAuth2 authorization nonce capability. Omission preserves the stored setting. |
-| `token_endpoint_auth_method` | string | No | `client_secret_post`, `client_secret_basic`, or managed APEX `private_key_jwt` |
+| `token_endpoint_auth_method` | string | No | `client_secret_post`, `client_secret_basic`, public PKCE `none`, or managed APEX `private_key_jwt` |
 | `client_assertion` | object | No | Platform Admin only; reusable ES256 settings: optional HTTPS `audience`, `lifetime_secs` 1–300 (default 120). Only `audience` and `lifetime_secs` are accepted; unknown fields, including server-owned `signing_kid`, `public_jwks` and `revision`, are rejected. Currently requires managed APEX. |
 | `client_signing_key_pem` | string | No | Write-only platform Admin single unencrypted PKCS#8 P-256 PEM, at most 8 KiB. Requires `expected_signing_kid`; never returned/logged/audited. |
 | `expected_signing_kid` | string | No | Required with PEM import; must match the server-derived RFC 7638 thumbprint. |

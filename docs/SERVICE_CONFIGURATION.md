@@ -58,7 +58,9 @@ Admins configure `apex_profile`, the write-only `apex_api_key`, and the provider
 reusable signed client authentication settings. No new credential store or
 collection is used. `private_key_jwt` requires OAuth2, admin credentials, PKCE,
 and a validated protocol contract; the managed APEX profile is the supported
-contract. Other providers retain `client_secret_post` and `client_secret_basic`.
+contract. Confidential providers retain `client_secret_post` and `client_secret_basic`;
+explicit public PKCE uses `none` under the
+[managed OAuth contract](MANAGED_OAUTH_CONNECTORS.md#connecting).
 Unknown methods fail closed. The frontend provider editor is not an APEX
 management surface; incompatible edits are refused by the server.
 

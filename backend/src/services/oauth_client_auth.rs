@@ -15,6 +15,7 @@ pub(crate) enum AuthPurpose {
 pub(crate) enum ClientAuthMethod {
     SecretPost,
     SecretBasic,
+    PublicNone,
     PrivateKeyJwt,
 }
 impl ClientAuthMethod {
@@ -22,9 +23,32 @@ impl ClientAuthMethod {
         match value {
             "client_secret_post" => Ok(Self::SecretPost),
             "client_secret_basic" => Ok(Self::SecretBasic),
+            "none" => Ok(Self::PublicNone),
             "private_key_jwt" => Ok(Self::PrivateKeyJwt),
             _ => Err(AppError::ValidationError(
                 "Unsupported OAuth client authentication method".into(),
+            )),
+        }
+    }
+    pub(crate) fn validate_configuration(
+        self,
+        provider_type: &str,
+        supports_pkce: bool,
+        has_secret: bool,
+    ) -> AppResult<()> {
+        match self {
+            Self::SecretPost | Self::SecretBasic => Ok(()),
+            Self::PublicNone if provider_type == "oauth2" && supports_pkce && !has_secret => Ok(()),
+            Self::PublicNone => Err(AppError::ValidationError(
+                "Public OAuth clients require oauth2, PKCE and no client secret".into(),
+            )),
+            // Provider updates additionally enforce the APEX contract through
+            // configure_update; every signed request enforces validate_method.
+            Self::PrivateKeyJwt if provider_type == "oauth2" && supports_pkce && !has_secret => {
+                Ok(())
+            }
+            Self::PrivateKeyJwt => Err(AppError::ValidationError(
+                "Signed OAuth clients require oauth2, PKCE and no client secret".into(),
             )),
         }
     }
@@ -36,6 +60,14 @@ impl ClientAuthMethod {
     ) -> AppResult<()> {
         match self {
             Self::SecretBasic => {}
+            Self::PublicNone => {
+                self.validate_configuration(
+                    &provider.provider_type,
+                    provider.supports_pkce,
+                    provider.client_secret_encrypted.is_some(),
+                )?;
+                params.push(oauth_flow::client_id_form_field(provider, &creds.client_id));
+            }
             Self::SecretPost => {
                 params.push(oauth_flow::client_id_form_field(provider, &creds.client_id));
                 if let Some(secret) = &creds.client_secret {
@@ -209,6 +241,48 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn public_none_uses_the_shared_builder_without_sending_any_secret() {
+        use mongodb::bson::{self, doc};
+        let mut provider: ProviderConfig = bson::from_document(doc! {
+            "_id":"public-fixture","slug":"public-fixture","name":"Public fixture",
+            "provider_type":"oauth2","credential_mode":"admin","supports_pkce":true,
+            "token_endpoint_auth_method":"none","is_active":true,
+            "created_by":"fixture","created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+        }).unwrap();
+        let creds = ResolvedOAuthCredentials {
+            client_id: "fake-public-client".to_owned().into(),
+            client_secret: Some("fake-must-not-be-sent".to_owned().into()),
+            signing_key: None,
+            app_source: super::super::oauth_app_source::OAuthAppSource::Platform,
+            credential_user_id: None,
+        };
+        let request = token_request_with_trailing_params(
+            &provider,
+            &creds,
+            "https://fixture.example/token",
+            &[("grant_type".into(), "authorization_code".into())],
+            &[("code_verifier".into(), "fake-verifier".into())],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        assert!(
+            !request
+                .headers()
+                .contains_key(reqwest::header::AUTHORIZATION)
+        );
+        let fields: std::collections::HashMap<_, _> =
+            url::form_urlencoded::parse(request.body().unwrap().as_bytes().unwrap())
+                .into_owned()
+                .collect();
+        assert_eq!(fields["client_id"], "fake-public-client");
+        assert_eq!(fields["code_verifier"], "fake-verifier");
+        assert!(!fields.contains_key("client_secret"));
+        provider.supports_pkce = false;
+        assert!(token_request(&provider, &creds, "https://fixture.example/token", &[]).is_err());
     }
 
     #[test]

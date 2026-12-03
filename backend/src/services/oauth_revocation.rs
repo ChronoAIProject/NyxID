@@ -241,7 +241,11 @@ async fn revoke_rfc7009_token(
             ) else {
                 return Some(TokenOutcome::Skipped("unsupported_auth"));
             };
-            Rfc7009Auth::Inherited(method)
+            if method == super::oauth_client_auth::ClientAuthMethod::PublicNone {
+                Rfc7009Auth::ClientId
+            } else {
+                Rfc7009Auth::Inherited(method)
+            }
         }
         "none" => Rfc7009Auth::None,
         "client_id" => Rfc7009Auth::ClientId,
@@ -817,6 +821,38 @@ mod tests {
                 assert_eq!(server.receiver.recv().await.unwrap().method, Method::POST);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn public_oauth_revocation_inherits_client_id_only() {
+        let mut server = spawn_server(StatusCode::OK, Vec::new()).await;
+        let mut provider = provider(
+            "rfc7009",
+            format!("{}/revoke", server.base_url),
+            "inherit",
+            false,
+        );
+        provider.token_endpoint_auth_method = "none".into();
+        let mut creds = credentials();
+        creds.client_secret = None;
+        let outcome = revoke_remote(request(
+            &provider,
+            RevocationScope::Token,
+            Some(creds),
+            Some("access-token"),
+            None,
+        ))
+        .await;
+        assert_eq!(outcome.access, Some(TokenOutcome::Delivered));
+        let captured = server.receiver.recv().await.unwrap();
+        assert!(
+            !captured
+                .headers
+                .contains_key(reqwest::header::AUTHORIZATION)
+        );
+        let fields = form_fields(&captured.body);
+        assert_eq!(fields["client_id"], "client-id");
+        assert!(!fields.contains_key("client_secret"));
     }
 
     #[tokio::test]

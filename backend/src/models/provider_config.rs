@@ -242,7 +242,8 @@ pub struct ProviderConfig {
     #[serde(default = "default_credential_mode")]
     pub credential_mode: String,
     /// How client credentials are sent to the token endpoint:
-    /// "client_secret_post" (request body, default) | "client_secret_basic" (HTTP Basic Auth)
+    /// "client_secret_post" (default) | "client_secret_basic" | "none"
+    /// (public OAuth2 clients, requires PKCE and no client secret).
     #[serde(default = "default_token_endpoint_auth_method")]
     pub token_endpoint_auth_method: String,
 

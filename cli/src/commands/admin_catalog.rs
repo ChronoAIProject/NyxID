@@ -114,7 +114,7 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
             let client = if client_required_at_creation(&body) {
                 if client_id_env.is_some()
                     && client_secret_env.is_none()
-                    && body["provider_type"] != "device_code"
+                    && client_needs_secret(&body)
                 {
                     bail!("--client-id-env needs --client-secret-env");
                 }
@@ -125,7 +125,7 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
                 }
                 let (id, secret) = read_client(
                     &text(&body, "slug"),
-                    body["provider_type"] != "device_code",
+                    client_needs_secret(&body),
                     &redirect_uri(&auth)?,
                     client_id_env.as_deref(),
                     client_secret_env.as_deref(),
@@ -177,7 +177,7 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
             let client = if with_client {
                 api.require_credential_transport()?;
                 Some(read_client_values(
-                    current["provider_type"] != "device_code",
+                    client_needs_secret(&effective),
                     client_id_env.as_deref(),
                     client_secret_env.as_deref(),
                 )?)
@@ -520,7 +520,7 @@ pub async fn run_catalog(command: AdminCatalogCommands) -> Result<()> {
             let mut clients = clients_from_env(&manifest)?;
             if let Some(id_env) = client_id_env.as_deref() {
                 let desired = &manifest.providers[0];
-                let needs_secret = desired["provider_type"] != "device_code";
+                let needs_secret = client_needs_secret(desired);
                 if needs_secret && client_secret_env.is_none() {
                     bail!("--client-id-env needs --client-secret-env");
                 }
@@ -1815,7 +1815,7 @@ async fn set_client(
     client_secret_env: Option<&str>,
 ) -> Result<Value> {
     let slug = text(provider, "slug");
-    let needs_secret = provider["provider_type"] != "device_code";
+    let needs_secret = client_needs_secret(provider);
     api.require_credential_transport()?;
     let (client_id, client_secret) = read_client(
         &slug,
@@ -1959,7 +1959,7 @@ fn clients_from_env(manifest: &Manifest) -> Result<Clients> {
                 slug,
                 ClientSource::Environment {
                     id,
-                    secret: (desired["provider_type"] != "device_code").then_some(secret),
+                    secret: client_needs_secret(desired).then_some(secret),
                     prompt_redirect: None,
                 },
             )
@@ -2019,9 +2019,16 @@ fn env_secret(name: &str) -> Result<Zeroizing<String>> {
     Ok(value)
 }
 
+pub(super) fn client_needs_secret(provider: &Value) -> bool {
+    provider["provider_type"] != "device_code"
+        && !(provider["provider_type"] == "oauth2"
+            && provider["token_endpoint_auth_method"] == "none"
+            && provider["supports_pkce"] == true)
+}
+
 fn client_configured(provider: &Value) -> bool {
     provider["has_client_id"] == true
-        && (provider["provider_type"] == "device_code" || provider["has_client_secret"] == true)
+        && (!client_needs_secret(provider) || provider["has_client_secret"] == true)
 }
 
 fn client_status(provider: &Value) -> &'static str {
@@ -2221,7 +2228,7 @@ fn provider_wizard(current: Option<&Value>) -> Result<Value> {
     }
     provider["token_endpoint_auth_method"] = ask_choice(
         "Token endpoint authentication",
-        &["client_secret_post", "client_secret_basic"],
+        &["client_secret_post", "client_secret_basic", "none"],
         had("token_endpoint_auth_method")
             .as_deref()
             .unwrap_or("client_secret_post"),
@@ -3217,6 +3224,42 @@ mod tests {
             std::env::remove_var("NYXID_TEST_ZOHO_SECRET");
         }
         result.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn public_oauth_set_credentials_sends_id_without_a_secret() {
+        let _guard = env_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let server = MockServer::start().await;
+        let mut provider = provider_row(false);
+        provider["token_endpoint_auth_method"] = "none".into();
+        provider["supports_pkce"] = true.into();
+        listing(&server, json!([provider.clone()]), json!([])).await;
+        provider["has_client_id"] = true.into();
+        Mock::given(method("PUT"))
+            .and(path(
+                "/api/v1/providers/11111111-1111-4111-8111-111111111111",
+            ))
+            .and(body_json(json!({"client_id": "public-id"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(provider.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        unsafe {
+            std::env::set_var("NYXID_TEST_PUBLIC_ID", "public-id");
+        }
+        let result = run_provider(AdminProviderCommands::SetCredentials {
+            provider: "zoho-mail".into(),
+            client_id_env: Some("NYXID_TEST_PUBLIC_ID".into()),
+            client_secret_env: None,
+            auth: mock_auth(server.uri()),
+        })
+        .await;
+        unsafe {
+            std::env::remove_var("NYXID_TEST_PUBLIC_ID");
+        }
+        result.unwrap();
+        assert!(client_configured(&provider));
     }
 
     #[test]

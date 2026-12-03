@@ -567,13 +567,12 @@ pub async fn create_provider(
         .token_endpoint_auth_method
         .as_deref()
         .unwrap_or("client_secret_post");
-    let valid_auth_methods = ["client_secret_post", "client_secret_basic"];
-    if !valid_auth_methods.contains(&token_endpoint_auth_method) {
-        return Err(AppError::ValidationError(format!(
-            "token_endpoint_auth_method must be one of: {}",
-            valid_auth_methods.join(", ")
-        )));
-    }
+    crate::services::oauth_flow::validate_client_authentication(
+        &body.provider_type,
+        token_endpoint_auth_method,
+        body.supports_pkce.unwrap_or(false),
+        body.client_secret.is_some(),
+    )?;
 
     provider_service::validate_oauth_request_options(
         body.token_request_encoding.as_deref(),
@@ -621,12 +620,12 @@ pub async fn create_provider(
                     "client_id is required for OAuth2 providers in admin mode".to_string(),
                 ));
             }
-            if !has_client_secret {
+            if !has_client_secret && token_endpoint_auth_method != "none" {
                 return Err(AppError::ValidationError(
                     "client_secret is required for OAuth2 providers in admin mode".to_string(),
                 ));
             }
-        } else if has_client_id != has_client_secret {
+        } else if token_endpoint_auth_method != "none" && has_client_id != has_client_secret {
             return Err(AppError::ValidationError(
                 "OAuth2 admin fallback credentials must include both client_id and client_secret"
                     .to_string(),

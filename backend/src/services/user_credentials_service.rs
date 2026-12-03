@@ -337,6 +337,10 @@ pub fn provider_has_admin_oauth_credentials(provider: &ProviderConfig) -> bool {
                         .as_ref()
                         .is_some_and(|p| !p.resources.is_empty())
             }
+            Ok(super::oauth_client_auth::ClientAuthMethod::PublicNone) => {
+                provider.client_id_encrypted.is_some()
+                    && super::oauth_flow::is_public_oauth_client(provider)
+            }
             Ok(_) => {
                 provider.client_id_encrypted.is_some() && provider.client_secret_encrypted.is_some()
             }
@@ -728,6 +732,22 @@ mod tests {
     #[test]
     fn provider_has_admin_oauth_credentials_oauth2_missing_secret() {
         let provider = make_provider("oauth2", true, false);
+        assert!(!super::provider_has_admin_oauth_credentials(&provider));
+    }
+
+    #[test]
+    fn public_oauth_managed_readiness_requires_id_and_pkce() {
+        let mut provider = make_provider("oauth2", true, false);
+        provider.token_endpoint_auth_method = "none".into();
+        provider.supports_pkce = true;
+        assert!(super::provider_has_admin_oauth_credentials(&provider));
+        provider.supports_pkce = false;
+        assert!(!super::provider_has_admin_oauth_credentials(&provider));
+        provider.supports_pkce = true;
+        provider.client_secret_encrypted = Some(vec![1]);
+        assert!(!super::provider_has_admin_oauth_credentials(&provider));
+        provider.client_secret_encrypted = None;
+        provider.client_id_encrypted = None;
         assert!(!super::provider_has_admin_oauth_credentials(&provider));
     }
 
