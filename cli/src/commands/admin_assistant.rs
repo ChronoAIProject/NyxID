@@ -33,6 +33,9 @@ pub fn parse_skill(value: &str) -> Result<String, String> {
 
 pub async fn run(command: AdminAssistantCommands) -> Result<()> {
     match command {
+        AdminAssistantCommands::SkillTemplates { command } => {
+            super::admin_skill_templates::run(command).await
+        }
         AdminAssistantCommands::SystemSkills { command } => {
             let (value, output) = match command {
                 SystemSkillsCommands::Show { auth } => {

@@ -408,6 +408,11 @@ pub enum AdminCommands {
 
 #[derive(Subcommand)]
 pub enum AdminAssistantCommands {
+    /// Review, reconcile and publish the database-backed Learn catalog
+    SkillTemplates {
+        #[command(subcommand)]
+        command: crate::commands::admin_skill_templates::Commands,
+    },
     /// Admin-selected public built-in skills for every agent
     SystemSkills {
         #[command(subcommand)]
