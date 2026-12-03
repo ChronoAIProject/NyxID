@@ -13,7 +13,7 @@ use crate::{
     services::{
         billing::{
             lago_client::{LagoApi, LagoTaxConfig},
-            profile, provisioning, taxes,
+            provisioning, taxes,
         },
         transaction_service,
     },

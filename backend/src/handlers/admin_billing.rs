@@ -7,7 +7,7 @@ use crate::services::billing::config::{
 };
 use crate::{
     AppState,
-    errors::AppResult,
+    errors::{AppError, AppResult},
     handlers::admin_helpers::{require_admin, require_admin_or_operator},
     mw::auth::AuthUser,
 };

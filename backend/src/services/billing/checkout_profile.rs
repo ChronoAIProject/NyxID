@@ -633,7 +633,7 @@ pub(super) async fn after_settlement(
             )
             .await?;
         }
-        Ok(())
+        Ok::<(), AppError>(())
     };
     // Credits are already durable. A metadata failure or stalled dependency
     // cannot turn a successful settlement into a failed webhook response.

@@ -3886,7 +3886,7 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
                 .keys(doc! {"status":1,"next_retry_at":1,"_id":1})
                 .options(
                     IndexOptions::builder()
-                        .name("billing_country_tax_due".into())
+                        .name("billing_country_tax_due".to_owned())
                         .build(),
                 )
                 .build(),
