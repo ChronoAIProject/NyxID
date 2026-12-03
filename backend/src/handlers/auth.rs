@@ -277,7 +277,26 @@ pub(crate) fn apply_browser_session_cookies(
             domain,
         ),
     )?;
+    // Readable presentation hint, scoped to this host even before cookie
+    // isolation is activated. It carries no authentication material.
+    append_set_cookie(response_headers, app_entry_hint_cookie(secure, false))?;
     clear_legacy_auth_cookies(response_headers, secure, domain)
+}
+
+fn app_entry_hint_cookie(secure: bool, clear: bool) -> String {
+    let name = if secure {
+        "__Host-nyx_app_hint"
+    } else {
+        "nyxid_app_hint"
+    };
+    let value = if clear { "" } else { "1" };
+    let max_age = if clear {
+        0
+    } else {
+        token_service::SESSION_TTL_SECS
+    };
+    let secure_flag = if secure { "; Secure" } else { "" };
+    format!("{name}={value}; Path=/; SameSite=Lax; Max-Age={max_age}{secure_flag}")
 }
 
 fn looks_like_browser_request(headers: &HeaderMap) -> bool {
@@ -915,6 +934,7 @@ pub async fn logout(
             .parse()
             .map_err(|_| AppError::Internal("Failed to build cookie header".to_string()))?,
     );
+    append_set_cookie(&mut response_headers, app_entry_hint_cookie(secure, true))?;
     response_headers.append(
         header::SET_COOKIE,
         clear_cookie(ACCESS_TOKEN_COOKIE_NAME, "/", secure, domain)
@@ -1530,6 +1550,19 @@ mod tests {
         assert!(c.contains("Max-Age=3600"));
         assert!(c.contains("; Secure"));
         assert!(c.contains("Domain=.example.com"));
+    }
+
+    #[test]
+    fn app_entry_hint_is_readable_host_only_and_tracks_session_lifetime() {
+        let cookie = app_entry_hint_cookie(true, false);
+        assert!(cookie.starts_with("__Host-nyx_app_hint=1;"));
+        assert!(cookie.contains("; Secure"));
+        assert!(cookie.contains("; Path=/"));
+        assert!(cookie.contains(&format!("Max-Age={}", token_service::SESSION_TTL_SECS)));
+        assert!(!cookie.contains("HttpOnly"));
+        assert!(!cookie.contains("Domain="));
+        assert!(app_entry_hint_cookie(true, true).contains("Max-Age=0"));
+        assert!(app_entry_hint_cookie(false, false).starts_with("nyxid_app_hint=1;"));
     }
 
     #[test]

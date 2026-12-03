@@ -60,6 +60,8 @@ mod guest_model_tests;
 #[path = "nyxbot_guest_runtime_tests.rs"]
 mod guest_runtime_tests;
 
+#[path = "nyxbot_source_reference_tests.rs"]
+mod source_reference_tests;
 #[path = "nyxbot_turn_context_tests.rs"]
 mod turn_context_tests;
 
@@ -6003,6 +6005,7 @@ async fn the_telegram_account_that_created_a_bot_through_nyxid_is_its_owner() {
             .is_empty()
     );
     let sender = |id: &'static str| Sender {
+        source_message: None,
         truncated_original_bytes: None,
         guest_facts: Default::default(),
         guest_mode: None,

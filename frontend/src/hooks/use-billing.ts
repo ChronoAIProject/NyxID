@@ -1,8 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/stores/auth-store";
-import { api } from "@/lib/api-client";
+import { api, apiFetch } from "@/lib/api-client";
 import {
   type BillingWalletResponse,
+  type BillingProfile,
+  type BillingProfileUpdate,
+  billingProfileSchema,
+  billingProfileUpdateSchema,
   type TopUpHistoryResponse,
   type BillingUsagePeriod,
   type BillingUsageResponse,
@@ -64,6 +68,47 @@ export function useBillingWallet(ownerId?: string) {
   });
 }
 
+export const BILLING_PROFILE_KEY = ["billing", "profile"] as const;
+export function useBillingProfile(ownerId?: string, enabled = true) {
+  const userId = useAuthStore((state) => state.user?.id);
+  return useQuery({
+    queryKey: ownerKey([...BILLING_PROFILE_KEY, userId], ownerId),
+    queryFn: async () => checkedOwner(billingProfileSchema.parse(
+      await api.get<unknown>(billingOwnerPath("/billing/profile", ownerId)),
+    ), ownerId),
+    enabled,
+    retry: false,
+  });
+}
+export function useUpdateBillingProfile(ownerId?: string) {
+  const userId = useAuthStore((state) => state.user?.id);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (body: BillingProfileUpdate): Promise<BillingProfile> => {
+      const profile = checkedOwner(billingProfileSchema.parse(
+        await api.put<unknown>(billingOwnerPath("/billing/profile", ownerId), billingProfileUpdateSchema.parse(body)),
+      ), ownerId);
+      // Return the retained winner too, so callers never reset an editor from
+      // an older acknowledgment after another editor has advanced the cache.
+      return queryClient.setQueryData<BillingProfile>(ownerKey([...BILLING_PROFILE_KEY, userId], ownerId), previous =>
+        previous && previous.version > profile.version ? previous : profile)!;
+    },
+    onSuccess: (profile) => queryClient.setQueryData<BillingProfile>(ownerKey([...BILLING_PROFILE_KEY, userId], ownerId), previous =>
+      previous && previous.version > profile.version ? previous : profile),
+  });
+}
+export function useSyncBillingProfile(ownerId?: string) {
+  const userId = useAuthStore((state) => state.user?.id);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (): Promise<BillingProfile> => checkedOwner(
+      billingProfileSchema.parse(await api.post<unknown>(billingOwnerPath("/billing/profile/sync", ownerId))), ownerId,
+    ),
+    onSuccess: (profile) => queryClient.setQueryData<BillingProfile>(ownerKey([...BILLING_PROFILE_KEY, userId], ownerId), previous =>
+      previous && previous.version > profile.version ? previous : profile),
+  });
+}
+
 export function useProvisionBillingWallet() {
   const userId = useAuthStore((state) => state.user?.id);
   const queryClient = useQueryClient();
@@ -76,6 +121,7 @@ export function useProvisionBillingWallet() {
     },
     onSuccess: (wallet, body) => {
       queryClient.setQueryData(ownerKey([...BILLING_WALLET_KEY, userId], body?.owner_id), wallet);
+      void queryClient.invalidateQueries({ queryKey: BILLING_PROFILE_KEY });
       void queryClient.invalidateQueries({ queryKey: BILLING_USAGE_KEY });
       void queryClient.invalidateQueries({ queryKey: BILLING_BILL_KEY });
       void queryClient.invalidateQueries({ queryKey: BILLING_INVOICES_KEY });
@@ -133,13 +179,34 @@ export function useTopUpHistory(page = 1, perPage = 10, period = "all", ownerId?
   });
 }
 
-/** Resolve the signed receipt URL for an invoice and open it in a new tab. */
+/** Authenticated blob download avoids opening a popup after asynchronous work. */
+export async function downloadUsageInvoice(lagoInvoiceId: string, ownerId?: string): Promise<void> {
+  const path = `/billing/invoices/${encodeURIComponent(lagoInvoiceId)}`;
+  // This read never opts into creditsDenial: every PDF error is inline only.
+  const response = await apiFetch(billingOwnerPath(`${path}/pdf`, ownerId));
+  const blob = await response.blob();
+  if (!response.headers.get("Content-Type")?.toLowerCase().startsWith("application/pdf"))
+    throw new Error("The receipt could not be downloaded. Try again shortly.");
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `invoice-${lagoInvoiceId}.pdf`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+/** Credit/top-up invoices keep their existing original-document endpoint. */
 export async function openInvoiceReceipt(lagoInvoiceId: string, ownerId?: string): Promise<void> {
-  const response = await api.get<unknown>(
-    billingOwnerPath(`/billing/invoices/${encodeURIComponent(lagoInvoiceId)}/download`, ownerId),
-  );
+  const url = await originalInvoiceReceiptUrl(lagoInvoiceId, ownerId);
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+export async function originalInvoiceReceiptUrl(lagoInvoiceId: string, ownerId?: string): Promise<string> {
+  const response = await api.get<unknown>(billingOwnerPath(`/billing/invoices/${encodeURIComponent(lagoInvoiceId)}/download`, ownerId));
   const { file_url } = invoiceDownloadResponseSchema.parse(response);
-  window.open(file_url, "_blank", "noopener,noreferrer");
+  const url = new URL(file_url);
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("The receipt could not be downloaded. Try again shortly.");
+  return url.href;
 }
 
 export async function createStripePortal(ownerId?: string): Promise<string> {

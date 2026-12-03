@@ -265,6 +265,7 @@
   "Invite code has already been redeemed": "邀请码已被兑换",
   "Invite code has been deactivated": "邀请码已被停用",
   "Invite code has been used up": "邀请码的使用次数已用完",
+  "Invoice PDF is temporarily unavailable. Retry or download the original invoice.": "发票 PDF 暂时不可用。请重试或下载原始发票。",
   "Live reply interrupted": "实时回复已中断",
   "Load failed": "无法连接到 NyxID。请检查网络连接后重试。",
   "Login code expired": "登录码已过期",

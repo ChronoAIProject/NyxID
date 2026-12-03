@@ -57,8 +57,8 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 
 #[tokio::test]
 async fn revisions_six_and_seven_completed_jobs_reconcile_combined_inventory_once() {
-    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 7);
-    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 8);
+    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 8);
+    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 9);
     let (db, first_owner) = tests::fixture().await;
     let second_owner = uuid::Uuid::new_v4().to_string();
     db.collection::<User>(USERS)
@@ -127,6 +127,13 @@ async fn revisions_six_and_seven_completed_jobs_reconcile_combined_inventory_onc
         bystanders.push((collection, bystander));
     }
 
+    let profiles = db.collection::<Document>(crate::models::billing_profile::COLLECTION_NAME);
+    for owner in &owners {
+        profiles.insert_one(doc!{"_id":uuid::Uuid::new_v4().to_string(),"owner_id":owner,"legal_name":"Erase synthetic buyer"}).await.unwrap();
+    }
+    let profile_bystander = doc! {"_id":uuid::Uuid::new_v4().to_string(),"owner_id":&other,"legal_name":"Preserve synthetic buyer"};
+    profiles.insert_one(&profile_bystander).await.unwrap();
+
     // Each claim repairs exactly one historical job through the real worker.
     for _ in &owners {
         assert!(
@@ -149,12 +156,25 @@ async fn revisions_six_and_seven_completed_jobs_reconcile_combined_inventory_onc
         );
         assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 1);
     }
+    for owner in &owners {
+        assert_eq!(
+            profiles
+                .count_documents(doc! {"owner_id":owner})
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    assert_eq!(
+        profiles.find_one(doc! {"owner_id":&other}).await.unwrap(),
+        Some(profile_bystander)
+    );
     let jobs = db.collection::<Document>(JOBS);
     let admission = db.collection::<Document>(super::super::erasure_admission::COLLECTION);
     let mut snapshots = Vec::new();
     for (job_id, owner) in job_ids.iter().zip(&owners) {
         let repaired = jobs.find_one(doc! {"_id": job_id}).await.unwrap().unwrap();
-        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(8));
+        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(9));
         assert_eq!(repaired.get_str("status"), Ok("complete"));
         let fence = admission
             .find_one(doc! {"_id": owner})

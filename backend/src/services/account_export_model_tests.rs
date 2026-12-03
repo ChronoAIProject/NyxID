@@ -329,6 +329,10 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "authorization_codes" => {
             roundtrip::<crate::models::authorization_code::AuthorizationCode>(row)
         }
+        "billing_invoice_fx_snapshots" => {
+            roundtrip::<crate::models::billing_fx::BillingInvoiceFxSnapshot>(row)
+        }
+        "billing_profiles" => roundtrip::<crate::models::billing_profile::BillingProfile>(row),
         "billing_wallet" => roundtrip::<crate::models::billing_wallet::BillingWallet>(row),
         "catalog_delegation_grants" => {
             roundtrip::<crate::models::catalog_delegation_grant::CatalogDelegationGrant>(row)
