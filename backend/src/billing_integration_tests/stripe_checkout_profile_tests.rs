@@ -1990,7 +1990,7 @@ async fn stripe_org_checkout_actor_demotion_or_removal_refuses_capture() {
             created_at: Utc::now(),
             revoked_at: None,
         };
-        f.db.collection("org_memberships")
+        f.db.collection::<crate::models::org_membership::OrgMembership>("org_memberships")
             .insert_one(&membership)
             .await
             .unwrap();
