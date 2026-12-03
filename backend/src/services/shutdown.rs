@@ -530,9 +530,28 @@ impl Runtime {
         F::Output: Send + 'static,
     {
         let (work, id) = self.insert(&mut self.state(), kind);
+        // Reuse the task-local wrapper code across test futures. Keeping F
+        // concrete through both scopes expands every spawned test future again.
+        #[cfg(test)]
+        let future: std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>> = Box::pin(future);
         #[cfg(test)]
         let future = super::assistant_engine_worker::TEST_WORKER
             .scope(super::assistant_engine_worker::instance(), future);
+        #[cfg(test)]
+        let future = {
+            let target_client = super::proxy_service::TARGET_HTTP_CLIENT_BUILDER
+                .try_with(Clone::clone)
+                .ok();
+            async move {
+                if let Some(client) = target_client {
+                    super::proxy_service::TARGET_HTTP_CLIENT_BUILDER
+                        .scope(client, future)
+                        .await
+                } else {
+                    future.await
+                }
+            }
+        };
         let future = Box::pin(future);
         let task = tokio::spawn(async move {
             let _work = work;

@@ -128,19 +128,26 @@ async fn agent_reports_legacy_credential_count_and_warns_once_at_start() {
             .expect(2..)
             .mount_as_scoped(&server)
             .await;
-        let mut agent = harness.node_command("start").spawn().unwrap();
-        tokio::time::timeout(Duration::from_secs(30), connections.wait_until_satisfied())
-            .await
-            .expect("agent must retry the local connection");
+        // Drain logging independently of the connection expectation. A pipe
+        // can fill with the startup warning and block the reconnect worker.
+        let log_file = tempfile::NamedTempFile::new().unwrap();
+        let mut agent = harness
+            .node_command("start")
+            .stdout(log_file.as_file().try_clone().unwrap())
+            .stderr(log_file.as_file().try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let connected =
+            tokio::time::timeout(Duration::from_secs(30), connections.wait_until_satisfied()).await;
         agent.start_kill().unwrap();
-        let output = agent.wait_with_output().await.unwrap();
-        let log = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        agent.wait().await.unwrap();
+        let log = std::fs::read_to_string(log_file.path()).unwrap();
         assert!(!log.contains(&harness.credential_value));
         assert!(!log.contains(legacy["header_value_encrypted"].as_str().unwrap()));
+        assert!(
+            connected.is_ok(),
+            "agent must retry the local connection: {log}"
+        );
         let warnings: Vec<_> = log
             .lines()
             .filter(|line| line.contains("legacy (unbound)"))

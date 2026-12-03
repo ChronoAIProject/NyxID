@@ -6,6 +6,10 @@ use crate::models::usage_meter::COLLECTION_NAME as USAGE_METER;
 use chrono::Utc;
 use mongodb::bson::{self, Bson, doc};
 use serde_json::Value;
+
+// Match the public listener's budget, including calls that bypass its extractor.
+pub(crate) const MAX_BILLING_WEBHOOK_BODY_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LagoWebhookAction {
     WalletRefreshed,
@@ -577,7 +581,8 @@ async fn apply_provider_snapshot(
     // Reservation/settlement counters may advance while Lago is read. Use the
     // current pending amount below; only provider-visible acknowledgements and
     // balance changes invalidate the read. Millisecond comparison matches BSON.
-    if wallet.snapshot_generation != snapshot.snapshot_generation
+    if wallet.active_wallet_transfer.is_some()
+        || wallet.snapshot_generation != snapshot.snapshot_generation
         || wallet.balance_credits != snapshot.balance_credits
         || wallet.balance_synced_at.timestamp_millis()
             != snapshot.balance_synced_at.timestamp_millis()
@@ -819,6 +824,7 @@ mod tests {
         BillingWallet {
             snapshot_generation: 0,
             tax_generation: 0,
+            stripe_enrollment: None,
             tax_guard_token: None,
             id: Uuid::new_v4().to_string(),
             owner_id: owner_id.to_string(),
@@ -830,6 +836,8 @@ mod tests {
             reserved_credits: crate::models::credits::Credits::from_whole(0),
             pending_lago_debits: crate::models::credits::Credits::from_whole(pending_lago_debits),
             pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+            pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+            active_wallet_transfer: None,
             has_payment_instrument: false,
             overdraft_cap_credits: crate::models::credits::Credits::from_whole(0),
             suspended: false,
@@ -858,6 +866,8 @@ mod tests {
             actor_user_id: owner_id.to_string(),
             api_key_id: None,
             assistant_source: None,
+            turn_usage: None,
+            requested_model_label: None,
             user_service_id: None,
             service_id: Some("svc-1".to_string()),
             service_slug: Some("svc".to_string()),
@@ -1249,11 +1259,15 @@ mod tests {
     ) -> crate::models::billing_wallet::PurchasedCreditExpiryOperation {
         let now = Utc::now();
         let operation = crate::models::billing_wallet::PurchasedCreditExpiryOperation {
+            provider_targeted: false,
+
             operation_id: "expiry".into(),
             processing_token: "worker".into(),
             lease_until: now + Duration::minutes(10),
             amount: crate::models::credits::Credits::from_whole(1),
             items: vec![crate::models::billing_wallet::PurchasedCreditExpiryItem {
+                transferred_lot_id: None,
+
                 lago_purchase_transaction_id: "purchase".into(),
                 reference_id: "purchase".into(),
                 amount: crate::models::credits::Credits::from_whole(1),

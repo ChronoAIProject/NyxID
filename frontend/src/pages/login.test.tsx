@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LoginPage } from "./login";
 
 const { storeState } = vi.hoisted(() => ({
-  storeState: { mfaRequired: false },
+  storeState: { mfaRequired: false, mfaToken: null as string | null, sessionVerificationUnavailable: false, checkAuth: vi.fn() },
 }));
 
 // Stub children so we can assert WHICH one renders and WITH WHAT props.
@@ -28,13 +28,15 @@ vi.mock("@/components/auth/web-device-login", () => ({
 }));
 
 vi.mock("@/stores/auth-store", () => ({
-  useAuthStore: (selector: (s: { mfaRequired: boolean }) => unknown) =>
-    selector({ mfaRequired: storeState.mfaRequired }),
+  useAuthStore: (selector: (s: typeof storeState) => unknown) =>
+    selector(storeState),
 }));
 
 beforeEach(() => {
   vi.clearAllMocks();
   storeState.mfaRequired = false;
+  storeState.mfaToken = null;
+  storeState.sessionVerificationUnavailable = false;
   window.history.pushState({}, "", "/login");
 });
 
@@ -43,6 +45,14 @@ afterEach(() => {
 });
 
 describe("LoginPage", () => {
+  it("shows verification retry while the issuer is unavailable", () => {
+    storeState.sessionVerificationUnavailable = true;
+    render(<LoginPage />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Your session cannot be verified right now.");
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    expect(screen.queryByTestId("auth-flow")).not.toBeInTheDocument();
+  });
+
   it("uses cookie MFA after a social callback even when password MFA state is stale", () => {
     storeState.mfaRequired = true;
     window.history.pushState({}, "", "/login?mfa=required&return_to=%2Fdashboard");
@@ -113,8 +123,11 @@ describe("LoginPage", () => {
     });
   });
 
-  it("renders MfaVerifyForm (not AuthFlow) when mfaRequired is true, passing returnTo", () => {
+  it.each([["legacy-password-proof", false], [null, true]])(
+    "renders MFA with the body or cookie challenge when the store has %p",
+    (token, cookieChallenge) => {
     storeState.mfaRequired = true;
+    storeState.mfaToken = token;
     window.history.pushState({}, "", "/login?return_to=%2Fdashboard");
 
     render(<LoginPage />);
@@ -123,7 +136,7 @@ describe("LoginPage", () => {
     const form = screen.getByTestId("mfa-verify-form");
     expect(JSON.parse(form.dataset.props ?? "{}")).toEqual({
       returnTo: "/dashboard",
-      cookieChallenge: false,
+      cookieChallenge,
     });
     expect(JSON.parse(screen.getByTestId("web-device-login").dataset.props ?? "{}")).toEqual({
       allowAppHandoff: true,

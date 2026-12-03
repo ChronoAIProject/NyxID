@@ -31,10 +31,10 @@ struct Observation {
 
 #[derive(Serialize)]
 pub(crate) struct JobStatus {
-    status: &'static str,
-    heartbeat_at: Option<DateTime<Utc>>,
-    last_success_at: Option<DateTime<Utc>>,
-    last_failure_at: Option<DateTime<Utc>>,
+    pub(crate) status: &'static str,
+    pub(crate) heartbeat_at: Option<DateTime<Utc>>,
+    pub(crate) last_success_at: Option<DateTime<Utc>>,
+    pub(crate) last_failure_at: Option<DateTime<Utc>>,
 }
 
 impl Job {

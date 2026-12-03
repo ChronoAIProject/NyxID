@@ -354,7 +354,7 @@ After your bot is active, map a conversation to an agent:
 Agents must return HTTP 202 to the callback immediately and post their reply separately:
 
 ```bash
-POST https://nyx.chrono-ai.fun/api/v1/channel-relay/reply
+POST https://api.nyxid.ai/api/v1/channel-relay/reply
 Authorization: Bearer nyxid_ag_YOUR_KEY
 Content-Type: application/json
 

@@ -46,9 +46,12 @@ pub mod auth_device;
 pub mod billing;
 pub mod billing_credit_schedules;
 pub mod billing_credits;
+pub mod billing_funding_links;
+pub mod billing_transfers;
 pub(crate) mod body_limit;
 pub mod brand_icons;
 pub mod broker_bindings;
+pub mod browser_sso;
 pub mod catalog;
 pub(crate) mod catalog_authority;
 pub mod channel_bots;
@@ -70,7 +73,7 @@ pub mod connections;
 pub mod consent;
 pub mod credential_accept;
 #[cfg(test)]
-mod credential_record_fixtures;
+pub(crate) mod credential_record_fixtures;
 pub mod credential_verification;
 pub mod delegation;
 pub mod demo;
@@ -171,6 +174,8 @@ pub mod assistant_feedback;
 #[cfg(test)]
 mod assistant_feedback_tests;
 pub mod assistant_group;
+mod assistant_group_task_worker;
+pub mod assistant_group_tasks;
 pub mod assistant_notifications;
 pub mod assistant_nyxagent;
 pub mod assistant_onboarding;
@@ -263,3 +268,5 @@ pub mod platform_models;
 
 pub mod channel_meta;
 pub mod crash_reports;
+
+pub mod zoho_lark_transfer;

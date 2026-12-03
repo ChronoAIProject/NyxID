@@ -21,6 +21,7 @@ export const assistantContextSchema = z.object({
   conversation_id: z.string(),
   agent_id: z.string().nullable().optional(),
   binding_state: z.string(),
+  session_input_chars: z.number().int().nonnegative().nullish(),
   reset_reason: z.string().nullable().optional(),
   reset_at: z.string().nullable().optional(),
   active_turn_id: z.string().nullable().optional(),

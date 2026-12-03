@@ -108,7 +108,7 @@ nyxid api-key update "$CLAUDE_KEY" \
 Claude Code uses the Anthropic SDK natively. Set the standard SDK environment variables to redirect it through NyxID's Anthropic proxy:
 
 ```bash
-export ANTHROPIC_BASE_URL="https://nyx-api.chrono-ai.fun/api/v1/llm/anthropic"
+export ANTHROPIC_BASE_URL="https://api.nyxid.ai/api/v1/llm/anthropic"
 export ANTHROPIC_API_KEY="nyx_..."   # the claude-coding key
 ```
 
@@ -118,7 +118,7 @@ For project-scoped variables (recommended), use `direnv`:
 
 ```bash
 # .envrc in the project directory
-export ANTHROPIC_BASE_URL="https://nyx-api.chrono-ai.fun/api/v1/llm/anthropic"
+export ANTHROPIC_BASE_URL="https://api.nyxid.ai/api/v1/llm/anthropic"
 export ANTHROPIC_API_KEY="nyx_claude_..."
 ```
 
@@ -170,7 +170,7 @@ Same procedure as Part 1, Step 3 — pick `OpenAI` in the **Service Scope** card
 Codex uses the OpenAI API natively. Point it at NyxID's OpenAI-compatible gateway:
 
 ```bash
-export OPENAI_BASE_URL="https://nyx-api.chrono-ai.fun/api/v1/llm/gateway/v1"
+export OPENAI_BASE_URL="https://api.nyxid.ai/api/v1/llm/gateway/v1"
 export OPENAI_API_KEY="nyx_..."   # the codex-work key
 ```
 

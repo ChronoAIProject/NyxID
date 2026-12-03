@@ -359,6 +359,7 @@ pub(crate) async fn chat_for_row(
 fn orchestrator_chat() -> acks::ChatAuthority {
     acks::ChatAuthority {
         key_version: 0,
+        turn_usage: None,
         voice_parent_conversation_id: None,
         channel_guest: None,
         platform_model_context: None,
@@ -1393,7 +1394,7 @@ async fn native_inventory(full: bool) {
         adapters["setup_url"]
             .as_str()
             .unwrap()
-            .ends_with("/assistant?panel=nyxbot")
+            .ends_with("/assistant?panel=nyxbot&panelTab=channels%2Fadapters")
     );
     let profiles = adapters["adapters"].as_array().unwrap();
     for expected in [

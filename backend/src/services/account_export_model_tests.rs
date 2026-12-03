@@ -272,6 +272,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "assistant_group_requests" => {
             roundtrip::<crate::models::assistant_group::GroupRequest>(row)
         }
+        "assistant_group_tasks" => roundtrip::<crate::models::assistant_group_task::GroupTask>(row),
         "assistant_groups" => roundtrip::<crate::models::assistant_group::AssistantGroup>(row),
         "assistant_invocation_turns" => {
             roundtrip::<crate::models::assistant_invocation::InvocationTurn>(row)
@@ -291,7 +292,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         }
         "assistant_notification_push_budgets" => roundtrip::<PushBudget>(row),
         "assistant_notification_push_sources" => roundtrip::<PushSource>(row),
-        "assistant_notifications" => {
+        "assistant_notifications" | "assistant_guest_approval_notifications" => {
             roundtrip::<crate::models::assistant_notification::AssistantNotification>(row)
         }
         "assistant_onboarding" => {
@@ -376,6 +377,8 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         }
         "cli_pairings" => roundtrip::<crate::models::cli_pairing::CliPairing>(row),
         "connect_links" => roundtrip::<crate::models::connect_link::ConnectLink>(row),
+        "browser_sso_enrollments" => roundtrip::<crate::services::browser_sso_rp::Enrollment>(row),
+        "browser_sso_grants" => roundtrip::<crate::services::browser_sso_provider::Grant>(row),
         "consents" => roundtrip::<crate::models::consent::Consent>(row),
         "credit_grants" => roundtrip::<crate::models::credit_grant::CreditGrant>(row),
         "credit_schedule_recipients" => {
@@ -403,6 +406,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "lark_base_write_photos" => {
             roundtrip::<crate::models::lark_base_write_photo::LarkBaseWritePhoto>(row)
         }
+        "zoho_lark_transfers" => roundtrip::<crate::models::zoho_lark_transfer::Transfer>(row),
         "lark_base_writes" => roundtrip::<crate::models::lark_base_write::LarkBaseWrite>(row),
         "login_approvals" => roundtrip::<crate::models::login_approval::LoginApproval>(row),
         "login_codes" => roundtrip::<crate::models::login_code::LoginCode>(row),
@@ -609,6 +613,21 @@ fn inputs() -> &'static BTreeMap<String, Vec<Document>> {
 pub(super) fn model_fixture(collection: &str) -> Document {
     stored_fixture(collection, &inputs()[collection][0])
         .unwrap_or_else(|error| panic!("{collection}: {error}"))
+}
+
+#[test]
+fn cma_creation_export_excludes_covered_recovery_identity() {
+    const COLLECTION: &str = "assistant_cma_creations";
+    let mut input = inputs()[COLLECTION][0].clone();
+    input.insert("covered_key", "private-covered-key");
+    let stored = stored_fixture(COLLECTION, &input).unwrap();
+    assert_eq!(
+        stored.get_str("covered_key").unwrap(),
+        "private-covered-key"
+    );
+    let exported = safe_item(&stored, fields_for(COLLECTION).unwrap());
+    assert!(!exported.as_object().unwrap().contains_key("covered_key"));
+    assert!(!exported.to_string().contains("private-covered-key"));
 }
 
 #[test]
@@ -1341,4 +1360,49 @@ fn crash_reports_export_metadata_without_frames_or_delivery_state() {
     }
     assert_eq!(item.as_object().unwrap().len(), 5);
     assert_eq!(item["report"].as_object().unwrap().len(), 8);
+}
+
+#[test]
+fn zoho_lark_transfer_modern_and_legacy_exports_keep_only_four_owner_fields() {
+    const COLLECTION: &str = "zoho_lark_transfers";
+    let fields = fields_for(COLLECTION).unwrap();
+    assert_eq!(fields, &["user_id", "state", "created_at", "updated_at"]);
+    assert!(matches!(
+        personal_data_registry::find(COLLECTION)
+            .unwrap()
+            .export_selector,
+        personal_data_registry::ExportSelector::Person("user_id")
+    ));
+    let rows = &inputs()[COLLECTION];
+    assert!(rows.iter().any(|row| !row.contains_key("resource_key")));
+    assert!(
+        rows.iter()
+            .any(|row| row.get_document("resource_identity").is_ok()
+                && row.get_str("resource_key").is_ok())
+    );
+    for input in rows {
+        let stored = stored_fixture(COLLECTION, input).unwrap();
+        let exported = safe_item(&stored, fields);
+        let object = exported.as_object().unwrap();
+        assert_eq!(object.len(), 4);
+        for field in fields {
+            assert!(object.contains_key(*field));
+        }
+        assert_eq!(exported["user_id"], stored.get_str("user_id").unwrap());
+        for omitted in [
+            "resource_identity",
+            "resource_key",
+            "scope_key",
+            "scope",
+            "review",
+            "confirmation",
+            "attempt",
+            "file_token",
+        ] {
+            assert!(
+                !object.contains_key(omitted),
+                "internal archive field {omitted} must stay private"
+            );
+        }
+    }
 }

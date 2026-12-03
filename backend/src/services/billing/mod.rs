@@ -6,6 +6,7 @@ pub mod config;
 mod diagnostic_tests;
 mod diagnostic_text;
 pub mod funding;
+pub mod funding_links;
 pub mod grants;
 mod hold_conservation;
 pub mod lago_client;
@@ -22,6 +23,7 @@ mod plan_sync;
 pub mod pool_attempt;
 pub mod pricing;
 pub mod provisioning;
+pub mod purchases;
 pub(crate) mod rate_cache;
 pub(crate) mod realtime_usage;
 pub mod reconcile;
@@ -35,10 +37,12 @@ pub mod sandbox_runtime;
 mod sandbox_runtime_math;
 pub mod sandbox_settings;
 pub mod schedules;
+pub mod stripe;
 pub(crate) mod stuck_requests;
 mod targets;
 pub mod taxes;
 pub mod topup_expiry;
+pub mod transfers;
 pub(crate) mod usage_checkpoint;
 pub(crate) mod usage_comparison;
 pub(crate) mod usage_delivery;
@@ -222,8 +226,45 @@ pub async fn startup_diagnostics(
     items.extend(reconcile_status::diagnostics(db).await);
     items.extend(usage_comparison::diagnostics(db).await?);
     items.extend(topup_expiry::unresolved_diagnostics(db).await?);
+    items.extend(purchases::diagnostics(db).await?);
     items.extend(hold_conservation::diagnostics(db).await?);
     items.extend(stuck_requests::diagnostics(db).await?);
+    let transfers = db.collection::<crate::models::billing_credit_transfer::BillingCreditTransfer>(
+        crate::models::billing_credit_transfer::COLLECTION_NAME,
+    );
+    let now = Utc::now();
+    let mut stuck=transfers.find(doc! {"$or":[{"status":"manual_review_required"},
+        {"status":{"$in":["source_held","provider_committed"]},"$or":[{"recovery_attempts":{"$gte":5}},{"created_at":{"$lte":mongodb::bson::DateTime::from_chrono(now-chrono::Duration::minutes(30))}}]}]})
+        .limit(50).await?;
+    while let Some(transfer) = stuck.try_next().await? {
+        items.push(BillingStartupDiagnostic {
+            severity: DiagnosticSeverity::Action,
+            technical_details: None,
+            code:"billing_credit_transfer_recovery".into(),summary:"Credit transfer needs operator attention".into(),
+            detail:format!("Transfer {} ({:?}), {} recovery attempts",transfer.id,transfer.status,transfer.recovery_attempts),
+            remediation:"Inspect the immutable provider receipt and the wallet holds. Resolve recovery before releasing funds.".into(),
+            detected_at:transfer.updated_at,
+        });
+    }
+    let mut blocked=db.collection::<crate::models::billing_transferred_purchase_lot::BillingTransferredPurchaseLot>(
+        crate::models::billing_transferred_purchase_lot::COLLECTION_NAME)
+        .find(doc! {"expiry_blocked_at":{"$type":"date"},"$expr":{"$lt":["$expired_credits","$amount"]}}).limit(50).await?;
+    while let Some(lot) = blocked.try_next().await? {
+        items.push(BillingStartupDiagnostic {
+            severity: DiagnosticSeverity::Action,
+            technical_details: None,
+            code: "billing_transferred_purchase_expiry".into(),
+            summary: "Transferred purchase expiry is blocked".into(),
+            detail: format!(
+                "Transferred purchase lot {} for owner {}",
+                lot.id, lot.owner_id
+            ),
+            remediation:
+                "Restore the targeted expiry provider capability and verify purchase provenance."
+                    .into(),
+            detected_at: lot.expiry_blocked_at.unwrap_or(now),
+        });
+    }
     Ok(items)
 }
 
@@ -233,6 +274,7 @@ pub struct BillingService {
     config: Arc<AppConfig>,
     owner_resolver: BillingOwnerResolver,
     lago: Option<Arc<dyn LagoApi>>,
+    stripe: Option<stripe::Stripe>,
     #[cfg(test)]
     pub(crate) settlement_gate: Option<Arc<SettlementGate>>,
     #[cfg(test)]
@@ -265,10 +307,27 @@ impl SettlementGate {
 
 impl BillingService {
     pub fn new(db: DbHandle, config: Arc<AppConfig>) -> Self {
+        let stripe = config
+            .billing_stripe_purchases
+            .clone()
+            .and_then(
+                |settings| match stripe::Stripe::new(settings, &config.frontend_url) {
+                    Ok(client) => Some(client),
+                    Err(error) => {
+                        tracing::error!(%error, "Stripe billing configuration is incomplete");
+                        None
+                    }
+                },
+            );
         let lago = match (&config.lago_api_url, &config.lago_api_key) {
             (Some(url), Some(key)) => match LagoClient::new(url.clone(), key.clone()) {
                 Ok(client) => Some(Arc::new(
-                    client.with_payment_provider_code(config.lago_payment_provider_code.clone()),
+                    client
+                        .with_payment_provider_code(config.lago_payment_provider_code.clone())
+                        .with_credit_period_config(
+                            stripe.as_ref().map(stripe::Stripe::credit_period_config),
+                        )
+                        .with_wallet_transfers(config.lago_wallet_transfer_v1),
                 ) as Arc<dyn LagoApi>),
                 Err(error) => {
                     tracing::warn!(error = %error, "Lago billing client is not configured");
@@ -281,6 +340,7 @@ impl BillingService {
         Self {
             db: db.clone(),
             config,
+            stripe,
             owner_resolver: BillingOwnerResolver::new(db),
             lago,
             #[cfg(test)]
@@ -301,6 +361,7 @@ impl BillingService {
             config,
             owner_resolver: BillingOwnerResolver::new(db),
             lago: Some(lago),
+            stripe: None,
             settlement_gate: None,
             before_send_gate: None,
         }
@@ -403,10 +464,12 @@ impl BillingService {
             return;
         }
         webhook::spawn_refresh_worker(self.db.clone(), self.lago.clone());
+        funding_links::spawn(self.db.clone(), self.lago.clone());
     }
 
     pub fn reconciler(&self) -> reconcile::BillingReconciler {
         reconcile::BillingReconciler::new(self.db.clone(), self.lago.clone(), self.config.clone())
+            .with_stripe(self.stripe.clone())
     }
 
     /// Overdraft cap for newly provisioned wallets: the global admin default,
@@ -492,6 +555,19 @@ impl BillingService {
                 "Lago client is not configured".to_string(),
             )
         })?;
+        if let Some(wallet) = self.get_wallet(owner_id).await?
+            && wallet.stripe_enrollment.is_some()
+        {
+            return purchases::create(
+                &self.db,
+                lago,
+                self.stripe_client()?,
+                &wallet,
+                amount_credits,
+                idempotency_key,
+            )
+            .await;
+        }
         let cap = self.default_overdraft_cap().await?;
         provisioning::create_topup_checkout(
             &self.db,
@@ -506,6 +582,137 @@ impl BillingService {
             idempotency_key,
         )
         .await
+    }
+
+    fn stripe_client(&self) -> AppResult<&stripe::Stripe> {
+        self.stripe.as_ref().ok_or_else(|| {
+            crate::errors::AppError::BillingNotConfigured("Stripe billing is unavailable".into())
+        })
+    }
+
+    pub fn stripe_purchase_offer(
+        &self,
+        wallet: &BillingWallet,
+    ) -> Option<purchases::PurchaseOffer> {
+        let enrollment = wallet.stripe_enrollment.as_ref()?;
+        let stripe = self.stripe.as_ref()?;
+        (enrollment.stripe_account_id == stripe.settings.account_id
+            && enrollment.livemode == stripe.settings.mode.livemode())
+        .then(|| purchases::offer(stripe))
+    }
+
+    pub async fn enroll_stripe_wallet(
+        &self,
+        owner_id: &str,
+        customer_id: &str,
+        actor: &crate::services::audit_service::AuditActor,
+        audit_key: &[u8],
+    ) -> AppResult<()> {
+        let stripe = self.stripe_client()?;
+        let lago = self.lago.as_deref().ok_or_else(|| {
+            crate::errors::AppError::BillingNotConfigured("Lago client is not configured".into())
+        })?;
+        let wallet = self
+            .get_wallet(owner_id)
+            .await?
+            .ok_or_else(|| crate::errors::AppError::NotFound("Billing wallet not found".into()))?;
+        purchases::enroll_wallet(
+            &self.db,
+            lago,
+            stripe,
+            wallet,
+            customer_id,
+            actor,
+            audit_key,
+        )
+        .await
+    }
+
+    pub async fn stripe_portal(&self, owner_id: &str) -> AppResult<String> {
+        let stripe = self.stripe_client()?;
+        let lago = self.lago.as_deref().ok_or_else(|| {
+            crate::errors::AppError::BillingNotConfigured("Lago client is not configured".into())
+        })?;
+        let wallet = self
+            .get_wallet(owner_id)
+            .await?
+            .ok_or_else(|| crate::errors::AppError::NotFound("Billing wallet not found".into()))?;
+        let customer_id = purchases::verify_wallet(lago, stripe, &wallet).await?;
+        stripe.portal(owner_id, &customer_id).await
+    }
+
+    pub async fn stripe_reversals(
+        &self,
+        order_id: &str,
+    ) -> AppResult<Vec<crate::models::billing_topup_session::StripeReversal>> {
+        purchases::reversals::list(&self.db, order_id).await
+    }
+
+    pub async fn resolve_stripe_reversal(
+        &self,
+        order_id: &str,
+        provider_id: &str,
+        resolution: purchases::reversals::Resolution,
+        actor: &crate::services::audit_service::AuditActor,
+        audit_key: &[u8],
+    ) -> AppResult<()> {
+        let stripe = self.stripe_client()?;
+        let lago = self.lago.as_deref().ok_or_else(|| {
+            crate::errors::AppError::BillingNotConfigured("Lago client is not configured".into())
+        })?;
+        purchases::reversals::resolve(
+            &self.db,
+            lago,
+            stripe,
+            order_id,
+            provider_id,
+            resolution,
+            purchases::reversals::ReversalAudit {
+                actor,
+                key: audit_key,
+            },
+        )
+        .await
+    }
+
+    pub async fn stripe_purchase_document(
+        &self,
+        owner_id: &str,
+        order_id: &str,
+    ) -> AppResult<String> {
+        purchases::document(&self.db, self.stripe_client()?, owner_id, order_id).await
+    }
+
+    pub async fn acknowledge_stripe_finance_correction(
+        &self,
+        order_id: &str,
+        provider_id: &str,
+        input: purchases::reversals::FinanceCorrection,
+        actor: &crate::services::audit_service::AuditActor,
+        audit_key: &[u8],
+    ) -> AppResult<()> {
+        purchases::reversals::acknowledge_finance_correction(
+            &self.db,
+            order_id,
+            provider_id,
+            input,
+            actor,
+            audit_key,
+        )
+        .await
+    }
+
+    pub async fn stripe_billing_webhook(&self, signature: &str, body: &[u8]) -> AppResult<()> {
+        let lago = self.lago.as_deref().ok_or_else(|| {
+            crate::errors::AppError::BillingNotConfigured("Lago client is not configured".into())
+        })?;
+        purchases::handle_event(&self.db, lago, self.stripe_client()?, signature, body).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stripe(mut self, stripe: stripe::Stripe) -> Self {
+        self.stripe = Some(stripe);
+        self
     }
 
     pub async fn backfill_existing_owner_wallets(
@@ -1927,6 +2134,7 @@ mod tests {
         grants::issue_grants(
             &db,
             grants::IssueCreditGrantInput {
+                allow_org_transfer: false,
                 amount: None,
                 service_limits: Vec::new(),
                 request_id: None,
@@ -2552,6 +2760,7 @@ mod tests {
             .insert_one(BillingWallet {
                 snapshot_generation: 0,
                 tax_generation: 0,
+                stripe_enrollment: None,
                 tax_guard_token: None,
                 id: format!("wallet-{owner_id}"),
                 owner_id: owner_id.to_string(),
@@ -2563,6 +2772,8 @@ mod tests {
                 reserved_credits: crate::models::credits::Credits::from_whole(0),
                 pending_lago_debits: crate::models::credits::Credits::from_whole(0),
                 pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+                pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+                active_wallet_transfer: None,
                 has_payment_instrument: false,
                 overdraft_cap_credits: crate::models::credits::Credits::from_whole(0),
                 suspended: false,
@@ -2604,3 +2815,49 @@ mod allocation_policy_tests;
 
 #[cfg(test)]
 mod plan_writers_tests;
+
+/// Snapshot only identifiers exposed by the owner's thread history.
+pub(crate) fn turn_usage_identity(
+    row: &crate::models::assistant_conversation::AssistantConversation,
+) -> Option<Box<crate::models::usage_meter::TurnUsageIdentity>> {
+    let turn = row.active_turn.as_ref()?;
+    if super::channel_guest_access::is_hosted_conversation(&row.id)
+        || row.meta_grant.is_some()
+        || row.guest_model_setup
+        || row.group_id.is_some()
+        || row.collaboration.is_some()
+        || row.platform_thread.is_some()
+        || turn.channel_guest.is_some()
+        || row
+            .channel
+            .as_ref()
+            .is_some_and(|channel| channel.org_execution.is_some())
+    {
+        return None;
+    }
+    let model_label = match row.model.as_str() {
+        "nyxagent/chat" => Some("Default model".into()),
+        model if super::assistant_nyxagent::valid_legacy_model(model) => {
+            model.strip_prefix("nyxagent/").map(str::to_owned)
+        }
+        model if super::assistant_platform_model::valid_id(model) => Some(model.into()),
+        _ => None,
+    };
+    Some(Box::new(crate::models::usage_meter::TurnUsageIdentity {
+        conversation_id: row
+            .voice_parent_conversation_id
+            .as_ref()
+            .unwrap_or(&row.id)
+            .clone(),
+        turn_id: turn.turn_id.clone(),
+        agent_id: row.agent_id.clone(),
+        run_id: turn
+            .automation_work
+            .as_ref()
+            .map(|work| work.run_id.clone())
+            .or_else(|| turn.trigger_run_id.clone()),
+        model_label,
+    }))
+}
+
+pub mod work_export;

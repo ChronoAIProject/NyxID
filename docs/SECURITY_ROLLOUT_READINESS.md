@@ -238,6 +238,7 @@ feature flags requires deployment readiness:
 | `permissions:execution-authoring-v1` | Part A assistant MCP/proxy proposal readers/writers, human decisions, retained-effect resume and legacy decision refusal. Every live writer must advertise support before activation. |
 | `permissions:execution-authoring-v2` | B1 personal external-key, standalone LLM, native-key, watch and human voice-task proposals. Default connected waits never become background work; external background execution requires explicit async opt-in. Required for person/org/global activation alongside the existing capabilities. |
 | `permissions:execution-authoring-private-conversations-v1` | Optional v3 assistant proposal reader/writer and explicit across-private-conversations choice. Gates v3 creation, decisions, resume and send; does not become a prerequisite for existing cohort activation or v1/v2 sources. Every live reader and worker must advertise support. |
+| `permissions:execution-owner-continuation-v3` | Optional personal owner private/channel success-to-model handoff with independent original decision proofs, atomically joined handoffs, receipt reconciliation and v2 original-root covered-dispatch evidence. Gates eligible fresh personal owner root evidence, continuation-capable retained dispatch and atomic release after model preparation. Version-0 original/prospective-union intent and mixed-wake refusal commit with normal named-event admission before optional readiness work; only observed readiness promotes/joins an eligible v3 handoff. Fresh otherwise authorized effects on prior v2-marked or unmarked legacy roots retain one-send receipt-only behavior while optional readiness is unavailable; existing positive pending continuations refuse. Every reader, admission, dispatch, settlement and recovery worker must support v3; v1/v2 support is insufficient. Startup installs the versioned release indexes before advertisement. Disable execution cohorts and drain/cancel pending continuations and marked original tasks on upgraded workers before binary rollback; old binaries must not rejoin activated work. See [exact resume and recovery](EXECUTION_PERMISSIONS.md#exact-resume-and-recovery). |
 | `permissions:execution-enrollment-v1` | Broad enrollment snapshot, scoped hints and live admission integration. Advertised by production heartbeats with complete auth/admission and Phase B integration. Required for global/org activation and clear-that-enables. |
 | `assistant:org-instruction-v1` | Exact owner instruction or a single-use owner card before covered org credential effects, in every access mode. |
 | `assistant:hosted-connect-intent-v1` | New assistant MCP and Plugins links persist immutable personal/platform intent; completion always enforces an existing lock. |
@@ -465,6 +466,35 @@ floor above still applies. Rollback disables guests and drains/settles work on u
 binaries before downgrade. Cap-free spend and all legacy settings remain retained;
 old code may refuse above-cap admissions or changed digests. Never reset spend or
 silently regenerate legacy authority to make rollback permissive.
+
+## Personal approval rules
+
+`approvals:personal-rules-v1` advertises key-aware personal readers, exact policy
+editing, revision checks, disabling and atomic/clearable policy durations.
+The capability participates in the normal fleet observation and durable activation
+protocol described above.
+
+Before authoring new personal fields, upgrade every serving replica and worker and
+retire older generations. `GET /api/v1/approvals/capabilities` exposes
+`personal_rules`, which reflects the serving assessment.
+Until readiness is reported, NyxBot keeps basic protections, ordinary edits and
+removal available but disables key limits, disabling and per-policy days. An old
+server returns 404 for this endpoint and the UI treats those newer controls as
+unavailable; it must never send key-limited Allow, disable or per-policy-day
+payloads based on a version string or a cached assumption. Updated backend writers independently require the
+same fleet capability. Invalid data fails validation without policy/grant changes.
+
+This is a reader/writer rollout, not a data migration. Existing policies, grants,
+pending requests, history and connections remain stored and keep working.
+Legacy clients keep their semantics: `default_effect: null` without
+`expected_revision` leaves the fallback unchanged, a default-only create remains
+valid, and DELETE without `expected_revision` still revokes every grant for the
+service and expires pending grant-mode requests.
+Do not restart an older binary after authoring new policy fields: it cannot enforce
+those fields or carry personal rule membership through Agent Key rotation, even
+though updated replicas detect its missing capability. Disable
+new authoring and drain all readers before any coordinated rollback that removes
+or converts the new policy data. No rollout tool mutates policy or connections.
 
 ## Billing usage receipt continuity
 

@@ -547,3 +547,76 @@ async fn stale_callback_never_forwards_a_claim_or_adopts_an_ambient_turn() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn skill_preload_serializes_metadata_and_scopes_child_proxy_for_each_outcome() {
+    let root = TurnContext::for_turn(&Uuid::new_v4().to_string()).unwrap();
+    for outcome in [Outcome::Completed, Outcome::Failed] {
+        CAPTURE
+            .scope(std::sync::Mutex::new(vec![]), async {
+                let mut preload = Operation::start(Some(root), Stage::SkillPreload);
+                let context = preload.context().unwrap();
+                scope(Some(context), async {
+                    let mut proxy = Operation::start(TurnContext::current(), Stage::Proxy);
+                    proxy.finish(outcome, None, None);
+                })
+                .await;
+                preload.finish(outcome, None, None);
+                CAPTURE.with(|rows| {
+                    let rows = rows.lock().unwrap();
+                    assert_eq!(rows.len(), 4);
+                    let mut bytes = Vec::with_capacity(MAX_RECORD_BYTES);
+                    let decoded: Vec<serde_json::Value> = rows
+                        .iter()
+                        .map(|row| {
+                            assert!(encode(row, &mut bytes));
+                            serde_json::from_slice(&bytes).unwrap()
+                        })
+                        .collect();
+                    for index in [0, 3] {
+                        assert_eq!(decoded[index]["stage"], "skill_preload");
+                        assert_eq!(decoded[index]["span_id"], format!("{:016x}", context.span));
+                        assert_eq!(
+                            decoded[index]["parent_span_id"],
+                            format!("{:016x}", root.span)
+                        );
+                    }
+                    assert_eq!(decoded[0]["phase"], "start");
+                    assert_eq!(decoded[3]["phase"], "end");
+                    assert_eq!(
+                        decoded[3]["outcome"],
+                        serde_json::to_value(outcome).unwrap()
+                    );
+                    assert!(decoded[3]["duration_ms"].is_u64());
+                    assert_eq!(decoded[1]["span_id"], decoded[2]["span_id"]);
+                    assert_ne!(decoded[1]["span_id"], decoded[0]["span_id"]);
+                    for index in [1, 2] {
+                        assert_eq!(decoded[index]["stage"], "proxy");
+                        assert_eq!(decoded[index]["parent_span_id"], decoded[0]["span_id"]);
+                    }
+                    for row in &decoded {
+                        for key in row.as_object().unwrap().keys() {
+                            assert!(matches!(
+                                key.as_str(),
+                                "schema_version"
+                                    | "target"
+                                    | "service"
+                                    | "instance_id"
+                                    | "timestamp"
+                                    | "turn_id"
+                                    | "trace_id"
+                                    | "span_id"
+                                    | "parent_span_id"
+                                    | "request_id"
+                                    | "phase"
+                                    | "stage"
+                                    | "duration_ms"
+                                    | "outcome"
+                            ));
+                        }
+                    }
+                });
+            })
+            .await;
+    }
+}

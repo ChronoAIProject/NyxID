@@ -660,6 +660,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discord_watched_link_requires_message_content_before_saving_bot() {
+        use crate::services::{
+            channel_adapters::discord::DiscordAdapter, channel_bot_service,
+            channel_platform::RegistrationValues, nyxbot_gateway_source as native,
+        };
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, path},
+        };
+        let db = connect_transaction_test_database("discord_watched_intent").await;
+        let state = test_app_state(db);
+        let actor = uuid::Uuid::new_v4().to_string();
+        state
+            .db
+            .collection(crate::models::user::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_user(
+                &actor,
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        let link = links::create(
+            &state.db,
+            &state.encryption_keys,
+            links::CreateInput {
+                owner: actor.clone(),
+                actor: actor.clone(),
+                platform: "discord".into(),
+                label: "Chat".into(),
+                requested_by: None,
+                app_id: None,
+                callback_url: None,
+                webhook_url: None,
+                expires_in: None,
+            },
+        )
+        .await
+        .unwrap();
+        let server = MockServer::start().await;
+        native::TEST_DISCORD_BASES
+            .lock()
+            .unwrap()
+            .insert(link.link.id.clone(), server.uri());
+        Mock::given(path("/users/@me"))
+            .and(header("authorization", "Bot fixture-token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id":"100","username":"bot","bot":true})),
+            )
+            .mount(&server)
+            .await;
+        let adapter = DiscordAdapter::with_fixture_url(server.uri());
+        let public_key = "a".repeat(64);
+        let fields = RegistrationValues(std::collections::BTreeMap::from([
+            ("bot_token", "Bot fixture-token"),
+            ("public_key", public_key.as_str()),
+        ]));
+        state
+            .db
+            .collection::<bson::Document>(crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME)
+            .insert_one(
+                bson::doc! {"user_id":&actor,"kind":"channel_bot","status":"pending",
+                "platform":"discord","connect_link_id": &link.link.id},
+            )
+            .await
+            .unwrap();
+        for (application, expected) in [
+            (serde_json::json!({"id":"100","flags":1 << 15}), "disabled"),
+            (serde_json::json!({"id":"100"}), "unavailable"),
+            (
+                serde_json::json!({"id":"999","flags":1 << 18}),
+                "unavailable",
+            ),
+            (serde_json::json!({"id":"100","flags":1 << 19}), "enabled"),
+        ] {
+            let _response = Mock::given(path("/applications/@me"))
+                .and(header("authorization", "Bot fixture-token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(application))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let claim = links::claim(&state.db, &actor, &link.token, "manual")
+                .await
+                .unwrap();
+            let result = channel_bot_service::create_bot_linked(
+                &state.db,
+                &state.config,
+                &state.encryption_keys,
+                &state.http_client,
+                &adapter,
+                &actor,
+                &actor,
+                Some("Chat"),
+                &fields,
+                Some(&claim),
+            )
+            .await;
+            if expected == "enabled" {
+                assert_eq!(result.unwrap().bot.id, link.link.id);
+            } else {
+                assert!(match result {
+                    Err(AppError::ValidationError(message)) =>
+                        expected == "disabled" && message.contains("Message Content Intent"),
+                    Err(AppError::ChannelPlatformError(_)) => expected == "unavailable",
+                    _ => false,
+                });
+                assert!(
+                    links::get(&state.db, &link.link.id)
+                        .await
+                        .unwrap()
+                        .bot_id
+                        .is_none()
+                );
+                links::release(&state.db, &claim, true).await.unwrap();
+            }
+        }
+        native::TEST_DISCORD_BASES
+            .lock()
+            .unwrap()
+            .remove(&link.link.id);
+        state.db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn channel_link_managed_stream_reports_errors_and_releases_claim() {
         use axum::body::to_bytes;
         let db = connect_transaction_test_database("channel_link_managed_stream").await;

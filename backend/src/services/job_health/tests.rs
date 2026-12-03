@@ -35,6 +35,116 @@ fn sample(text: &str, name: &str) -> f64 {
         .unwrap()
 }
 
+async fn scrape_samples(
+    jobs: &Arc<Jobs>,
+    runtime: &Runtime,
+) -> std::collections::BTreeMap<String, f64> {
+    scrape(jobs, runtime)
+        .await
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let (series, value) = line.split_once(' ').unwrap();
+            (series.to_owned(), value.parse().unwrap())
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn metrics_export_all_fixed_series_and_retain_failures_across_scrapes() {
+    let config = test_app_config();
+    let jobs = Arc::new(Jobs::new(&config));
+    let runtime = Runtime::default();
+    let initial = scrape_samples(&jobs, &runtime).await;
+    assert_eq!(initial.len(), 46);
+    assert_eq!(initial["nyxid_draining"], 0.0);
+    for job in [
+        "turn_sweep",
+        "schedules",
+        "billing_reconcile",
+        "channel_polls",
+        "chain_verify",
+    ] {
+        let enabled = job != "chain_verify";
+        let state = if enabled { "starting" } else { "disabled" };
+        assert_eq!(
+            initial[&format!(r#"nyxid_job_enabled{{worker="{job}"}}"#)],
+            f64::from(enabled)
+        );
+        for label in ["starting", "live", "failed", "stale", "disabled"] {
+            assert_eq!(
+                initial[&format!(r#"nyxid_job_state{{worker="{job}",state="{label}"}}"#)],
+                f64::from(state == label)
+            );
+        }
+        for field in ["heartbeat", "last_success", "last_failure"] {
+            assert_eq!(
+                initial[&format!(r#"nyxid_job_{field}_timestamp_seconds{{worker="{job}"}}"#)],
+                0.0
+            );
+        }
+    }
+    let worker = &jobs.billing_reconcile;
+    worker.finish(false);
+    let failure = worker.status().last_failure_at.unwrap();
+    worker.progress();
+    worker
+        .observe(async {
+            skipped();
+            Ok::<_, ()>(())
+        })
+        .await
+        .unwrap();
+    let recovered = scrape_samples(&jobs, &runtime).await;
+    assert_eq!(
+        recovered[r#"nyxid_job_state{worker="billing_reconcile",state="live"}"#],
+        1.0
+    );
+    assert_eq!(
+        recovered[r#"nyxid_job_state{worker="billing_reconcile",state="starting"}"#],
+        0.0
+    );
+    assert_eq!(
+        recovered[r#"nyxid_job_state{worker="billing_reconcile",state="failed"}"#],
+        0.0
+    );
+    assert_eq!(
+        recovered[r#"nyxid_job_last_failure_timestamp_seconds{worker="billing_reconcile"}"#],
+        failure.timestamp_millis() as f64 / 1000.0
+    );
+    assert_eq!(
+        recovered[r#"nyxid_job_last_success_timestamp_seconds{worker="billing_reconcile"}"#],
+        0.0
+    );
+    worker.finish(false);
+    jobs.turn_sweep.finish(true);
+    runtime.begin_drain();
+    let failed = scrape_samples(&jobs, &runtime).await;
+    assert_eq!(failed["nyxid_draining"], 1.0);
+    assert_eq!(
+        failed[r#"nyxid_job_state{worker="billing_reconcile",state="failed"}"#],
+        1.0
+    );
+    assert_eq!(
+        failed[r#"nyxid_job_state{worker="billing_reconcile",state="live"}"#],
+        0.0
+    );
+    assert_eq!(
+        failed[r#"nyxid_job_last_success_timestamp_seconds{worker="turn_sweep"}"#],
+        jobs.turn_sweep
+            .status()
+            .last_success_at
+            .unwrap()
+            .timestamp_millis() as f64
+            / 1000.0
+    );
+    let restarted = Arc::new(Jobs::new(&config));
+    assert_eq!(
+        scrape_samples(&restarted, &Runtime::default()).await,
+        initial
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
     let mut config = test_app_config();
@@ -301,14 +411,14 @@ async fn stopped_worker_goes_stale_even_while_scraped_and_another_replica_runs()
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     let heartbeat = jobs.chain_verify.status().heartbeat_at;
-    for seconds in (10..=60).step_by(10) {
+    for seconds in (10..=80).step_by(10) {
         tokio::time::advance(Duration::from_secs(10)).await;
         other_replica.chain_verify.finish(true);
         let status = jobs.snapshot();
         assert_eq!(status["chain_verify"].last_success_at, Some(last_success));
         assert_eq!(
             status["chain_verify"].status,
-            if seconds == 60 { "stale" } else { "live" }
+            if seconds >= 60 { "stale" } else { "live" }
         );
         let text = scrape(&jobs, &Runtime::default()).await;
         assert_eq!(
@@ -316,7 +426,7 @@ async fn stopped_worker_goes_stale_even_while_scraped_and_another_replica_runs()
                 &text,
                 "nyxid_job_state{worker=\"chain_verify\",state=\"stale\"}"
             ),
-            f64::from(seconds == 60)
+            f64::from(seconds >= 60)
         );
         assert_eq!(
             sample(

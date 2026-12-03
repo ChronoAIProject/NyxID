@@ -794,6 +794,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Work (a): bounded result/transfer body; middleware retains work through EOF/Drop.",
     ),
     (
+        "services/assistant_tool_files.rs",
+        "retain_cma_mp4",
+        "tokio::task::spawn_blocking",
+        1,
+        "Awaited CPU/parsing/hash work under its request or worker; no independent durable ownership or external effect. Hard deadline bounds runtime teardown.",
+    ),
+    (
         "services/assistant_upload_service/pdf_renderer.rs",
         "render_with",
         "method::spawn",
@@ -801,15 +808,22 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "The turn awaits the renderer. Dropping the render future kills the process group, and the child uses kill_on_drop.",
     ),
     (
+        "services/billing/mod.rs",
+        "spawn_refresh_worker",
+        "funding_links::spawn",
+        1,
+        "Funding-link wrapper enters shutdown Runtime; each tick holds a background work guard and stops admitting work during drain.",
+    ),
+    (
         "services/attachment_extraction.rs",
-        "extract_deadline",
+        "run_worker",
         "method::spawn",
         1,
         "Extraction subprocess owned/awaited by its request with kill_on_drop; no independent database claim or provider effect.",
     ),
     (
         "services/attachment_extraction.rs",
-        "extract_deadline",
+        "run_worker",
         "tokio::task::spawn_blocking",
         1,
         "Awaited CPU/parsing/hash work under its request or worker; no independent durable ownership or external effect. Hard deadline bounds runtime teardown.",

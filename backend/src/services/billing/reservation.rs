@@ -121,6 +121,9 @@ pub async fn gate_and_reserve(
     let layers = estimate_layer_reservations(db, ctx, rate_cache_ttl_secs).await?;
     // Best effort before the transaction: benefit-only admissions must survive
     // tax provider outages. Wallet funding checks freshness in the transaction.
+    if wallet.stripe_enrollment.is_some() {
+        super::purchases::ensure_usage_period(db, lago, &wallet).await?;
+    }
     let _ = super::taxes::ensure_fresh(db, lago, &wallet, rate_cache_ttl_secs).await;
     let result = if ctx.managed_admission.is_some() {
         crate::services::managed_execution_service::validate_reserved_rates(ctx, &layers)?;
@@ -171,7 +174,8 @@ pub async fn try_reserve_prepaid(
                                 {
                                     "$add": [
                                         "$pending_lago_debits",
-                                        { "$ifNull": ["$pending_topup_expiry_credits", 0_i64] }
+                                        { "$ifNull": ["$pending_topup_expiry_credits", 0_i64] },
+                                        { "$ifNull": ["$pending_transfer_out_credits", 0_i64] }
                                     ]
                                 }
                             ]
@@ -1418,6 +1422,7 @@ mod tests {
         BillingWallet {
             snapshot_generation: 0,
             tax_generation: 0,
+            stripe_enrollment: None,
             tax_guard_token: None,
             id: Uuid::new_v4().to_string(),
             owner_id: owner_id.to_string(),
@@ -1429,6 +1434,8 @@ mod tests {
             reserved_credits: crate::models::credits::Credits::from_whole(0),
             pending_lago_debits: crate::models::credits::Credits::from_whole(0),
             pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+            pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+            active_wallet_transfer: None,
             has_payment_instrument: false,
             overdraft_cap_credits: crate::models::credits::Credits::from_whole(0),
             suspended: false,

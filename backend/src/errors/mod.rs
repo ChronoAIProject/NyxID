@@ -238,6 +238,9 @@ pub enum AppError {
     #[error("Attachment expired per retention policy. Upload it again to continue.")]
     AssistantAttachmentExpired,
 
+    #[error("Attachment extraction is unavailable. Try again.")]
+    AttachmentExtractionUnavailable,
+
     #[error("Grant cascade confirmation required")]
     GrantCascadeConfirmationRequired(Box<GrantCascadePayload>),
 
@@ -514,6 +517,11 @@ pub enum AppError {
         "workspace_destinations_not_activated (12300): Google Docs, Sheets, and Slides routing is not activated for this service. Startup reconciliation did not complete for this catalog row; check the server log for 'Google editor destinations were not activated' and the service's policy, destination map, and provider requirement."
     )]
     WorkspaceDestinationsNotActivated,
+
+    #[error(
+        "Lark Drive is temporarily unavailable. No file was uploaded. Review the transfer again before retrying."
+    )]
+    LarkTransferUnavailable,
 
     #[error("WebSocket proxy downstream error: {0}")]
     WsProxyDownstream(String),
@@ -902,6 +910,9 @@ pub enum AppError {
     #[error("Billing is not configured: {0}")]
     BillingNotConfigured(String),
 
+    #[error("Credit transfer unavailable: {0}")]
+    CreditTransferUnsupported(String),
+
     #[error("Billing provider unavailable: {0}")]
     BillingProviderUnavailable(String),
 
@@ -923,6 +934,9 @@ pub enum AppError {
 
     #[error("Billing wallet suspended")]
     WalletSuspended,
+
+    #[error("Billing wallet is held for payment review")]
+    WalletPaymentReview,
 }
 
 impl AppError {
@@ -984,12 +998,14 @@ impl AppError {
             Self::VoiceProviderUnavailable | Self::MonitoringUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
+            Self::CreditTransferUnsupported(_) => StatusCode::NOT_IMPLEMENTED,
             Self::ToolOperationNotPublished => StatusCode::NOT_FOUND,
             Self::AssistantTurnRequired => StatusCode::CONFLICT,
             Self::AssistantModelUnavailable => StatusCode::BAD_REQUEST,
             Self::AssistantModelAuthorityChanged => StatusCode::FORBIDDEN,
             Self::OrgAgentAccessAuthoringUnavailable => StatusCode::FORBIDDEN,
             Self::AssistantAttachmentExpired => StatusCode::GONE,
+            Self::AttachmentExtractionUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::ServiceConcurrencyLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::RateLimited | Self::RateLimitedWithRetry { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::MfaRequired { .. } | Self::MfaStepUpRequired => StatusCode::FORBIDDEN,
@@ -1058,6 +1074,7 @@ impl AppError {
             Self::NodeHttpSignatureUnsupported => StatusCode::BAD_GATEWAY,
             Self::NodeCredentialDestinationMismatch => StatusCode::FORBIDDEN,
             Self::WorkspaceDestinationsNotActivated => StatusCode::SERVICE_UNAVAILABLE,
+            Self::LarkTransferUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::WsProxyDownstream(_) => StatusCode::BAD_GATEWAY,
             Self::ClientDisconnected => client_closed_request(),
             Self::PendingCredentialDecryptFailed(_) => StatusCode::BAD_REQUEST,
@@ -1194,6 +1211,7 @@ impl AppError {
             | Self::BillingProviderUnavailable(_)
             | Self::PlanEntitlementRequired(_)
             | Self::WalletSuspended => StatusCode::PAYMENT_REQUIRED,
+            Self::WalletPaymentReview => StatusCode::CONFLICT,
             Self::AnonymousIncompatibleBilling(_) => StatusCode::BAD_REQUEST,
             Self::PoolAttemptTransport(PoolAttemptTransportKind::ResolutionUnavailable) => {
                 StatusCode::BAD_GATEWAY
@@ -1240,6 +1258,7 @@ impl AppError {
             Self::DiagnosticNotReady => 13302,
             Self::CrashReportingUnavailable => 13400,
             Self::CrashReportConsentRequired => 13401,
+            Self::CreditTransferUnsupported(_) => 13600,
             Self::ToolOperationNotPublished => 12700,
             Self::ManagedExecutionPending(_) => 12800,
             Self::ErasurePreparing => 12801,
@@ -1249,6 +1268,7 @@ impl AppError {
             Self::AssistantModelAuthorityChanged => 12104,
             Self::OrgAgentAccessAuthoringUnavailable => 12105,
             Self::AssistantAttachmentExpired => 12101,
+            Self::AttachmentExtractionUnavailable => 12106,
             Self::ServiceConcurrencyLimited => 12600,
             Self::RateLimited | Self::RateLimitedWithRetry { .. } => 1005,
             Self::Internal(_) | Self::PoolAttemptTransport(_) => 1006,
@@ -1326,6 +1346,7 @@ impl AppError {
             Self::NodeHttpSignatureUnsupported => 8013,
             Self::NodeCredentialDestinationMismatch => 8014,
             Self::WorkspaceDestinationsNotActivated => 12300,
+            Self::LarkTransferUnavailable => 13500,
             Self::PendingCredentialDecryptFailed(_) => PENDING_CREDENTIAL_DECRYPT_FAILED_CODE,
             Self::PendingCredentialVersionUnsupported(_) => {
                 PENDING_CREDENTIAL_VERSION_UNSUPPORTED_CODE
@@ -1461,6 +1482,7 @@ impl AppError {
             Self::PlanEntitlementRequired(_) => 11303,
             Self::AnonymousIncompatibleBilling(_) => 11304,
             Self::WalletSuspended => 11307,
+            Self::WalletPaymentReview => 11308,
             Self::GrantCascadeConfirmationRequired(_) => 11500,
         }
     }
@@ -1545,12 +1567,14 @@ impl AppError {
             Self::DiagnosticNotReady => "diagnostic_not_ready",
             Self::CrashReportingUnavailable => "crash_reporting_unavailable",
             Self::CrashReportConsentRequired => "crash_report_consent_required",
+            Self::CreditTransferUnsupported(_) => "credit_transfer_unsupported",
             Self::ToolOperationNotPublished => "tool_operation_not_published",
             Self::AssistantTurnRequired => "assistant_turn_required",
             Self::AssistantModelUnavailable => "model_unavailable",
             Self::AssistantModelAuthorityChanged => "model_authority_changed",
             Self::OrgAgentAccessAuthoringUnavailable => "org_agent_access_authoring_unavailable",
             Self::AssistantAttachmentExpired => "attachment_expired",
+            Self::AttachmentExtractionUnavailable => "attachment_extraction_unavailable",
             Self::GrantCascadeConfirmationRequired(_) => "grant_cascade_confirmation_required",
             Self::ServiceConcurrencyLimited => "service_concurrency_limited",
             Self::RateLimited | Self::RateLimitedWithRetry { .. } => "rate_limited",
@@ -1629,6 +1653,7 @@ impl AppError {
             Self::NodeHttpSignatureUnsupported => "node_http_signature_unsupported",
             Self::NodeCredentialDestinationMismatch => "node_credential_destination_mismatch",
             Self::WorkspaceDestinationsNotActivated => "workspace_destinations_not_activated",
+            Self::LarkTransferUnavailable => "lark_transfer_unavailable",
             Self::WsProxyDownstream(_) => "ws_proxy_downstream",
             Self::ClientDisconnected => "client_disconnected",
             Self::PendingCredentialDecryptFailed(_) => "pending_credential_decrypt_failed",
@@ -1774,6 +1799,7 @@ impl AppError {
             Self::PlanEntitlementRequired(_) => "plan_entitlement_required",
             Self::AnonymousIncompatibleBilling(_) => "anonymous_incompatible_billing",
             Self::WalletSuspended => "wallet_suspended",
+            Self::WalletPaymentReview => "wallet_payment_review",
         }
     }
 }

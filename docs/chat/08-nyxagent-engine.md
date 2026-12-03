@@ -102,8 +102,16 @@ failed turns accumulates; a successful turn starts a new window), a
 500-character output excerpt, the outcome and error code, and the last
 successful turn and time. Guest turns never write it. `GET
 …/conversations/{id}/context` returns the checkpoint, the live turn's running
-actions, the binding state and the last reset reason; the browser's Working
-context sheet shows them.
+actions, the binding state, the last reset reason and `session_input_chars`; the
+browser's Working context sheet shows them. `session_input_chars` counts the
+Unicode characters NyxID has sent in the current upstream session: the initial
+instructions, including any recap, plus the text parts of accepted requests.
+It excludes images, replies and upstream tool exchanges. It is a size
+indicator, not the upstream context window or a billing figure. It travels in
+the fenced instruction binding, refusal retries don't add to it, and it returns
+to zero when the binding is cleared. It is `null` for a session NyxID has not
+measured (legacy or mismatched binding metadata, or a count above the 32-bit
+range).
 
 After a reset (failed or stopped turn, recovery, instruction, model, audience
 or credential change), the next turn receives a bounded **Previous context
@@ -386,6 +394,10 @@ handled by that specialist alone: an ungranted call returns `missing_access`
 (no card, no NyxBot event, a link to the agent's details) and the specialist
 continues; the owner grants access in the agent's details. See
 [NyxBot orchestrator §8](09-nyxbot-orchestrator.md#8-permission-requests-specialist--nyxbot).
+
+The personal NyxBot attachment archive uses a one-use owner action card in
+every access mode. The tool's selectors, private byte handling and receipt
+are documented in [API discovery](../API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive).
 
 Every owner has one persistent **NyxBot** agent. The workspace access mode is
 selected in NyxBot settings and is visible in the composer toolbars; an agent may have its own override, shown on the agent page and in its
@@ -711,6 +723,9 @@ prevent an old button's second click from deciding the next card.
 Allowed, used, denied, expired, bypassed and orchestrator-owned requests remain
 in history. Publication recovery belongs there too; it is not a new pending
 decision. Full access retains the organization-instruction and delegation floors.
+The personal attachment archive also retains its typed mandatory owner card;
+its visibility, legacy-card compatibility and decision floor are specified in
+[Archive one Zoho Mail attachment in Lark Drive](../API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive).
 Settled proxy approvals return to their creation timestamp, so old denials do not
 follow later replies. Deep links reveal pending cards in the stack and settled
 cards through the existing transcript navigation. This changes presentation only;
@@ -721,7 +736,7 @@ projected reads only when the page holds such a message. Full-access
 authored publication uses the same leased publication-and-pin core, under the
 chat owner's signed identity, and links the persisted proposal for inspection or discard.
 Switching to Full access retires ordinary pending owner confirmations, respecting agent
-overrides; org_connection and shared delegation cards remain pending. Policy writes and an idempotent startup sweep visit only pending owner
+overrides; org_connection, shared delegation and mandatory archive cards remain pending. Policy writes and an idempotent startup sweep visit only pending owner
 action rows and chat-key approvals in bounded batches, resolving each user/agent's
 mode once. History, group and voice reads do not retire asks or re-read mode policy
 for retirement. Approval expiry uses the approval service's pending status guard,
@@ -826,6 +841,15 @@ that stream is open, the two-second poll (while a turn runs or a pending card
 exists) becomes a 30-second backstop, and without it the two-second poll
 applies. The index refreshes at settlement/count changes, mutations and live
 events; it does not poll every two seconds.
+
+Native chat cards show a busy state for the selected decision and display a
+failed decision beside its buttons so the owner can retry. A successful decision
+response immediately updates the native acknowledgement or removes the proxy
+request from the pending cards. History and index refresh separately; their
+failure does not undo the accepted decision, report its write as failed, or keep
+other cards locked. Pre-decision history reads are invalidated before applying
+the response, and late responses cannot update a different conversation or
+account. Allow records permission; it does not report the action as completed.
 
 The refusal tells the model to retry after approval, and NyxAgent cannot wait for
 the decision inside its own turn, so the turn that requested the card ends before
@@ -998,7 +1022,7 @@ Native team tools use the `nyxid__` prefix. The authoritative registry is
 `backend/src/services/assistant_team_tools.rs`: `TOOL_NAMES` are NyxBot's tools
 (specialists, personal and collaboration groups, channel bots and chats,
 schedules, sharing, operation and skill management, learning, `settings_link`,
-`update_settings`, and setup links and guides such as `channel_bot_setup_link`,
+`get_settings`, `update_settings`, and setup links and guides such as `channel_bot_setup_link`,
 `channel_setup_guide`, `machine_setup_link` and `machine_pair`);
 `AGENT_TOOL_NAMES` are available to every agent (`task_status`, memory,
 `post_to_chat`, machine, operation and skill tools). A name can appear in both:
@@ -1401,6 +1425,11 @@ exclusions. Inbound media and rollback completion gates remain defined in
 Both NyxBot and specialist base instructions favor the shortest sufficient
 authorized path to a completed answer. Reuse available tool schemas and current
 skill guidance; discover missing operations and read only relevant skill files.
+When a direct operation is absent and current evidence does not settle
+availability, search authorized skills and discover a suitable execution tool or
+worker before refusing. Capability questions remain discovery-only, and the
+agent reports the missing stage. This does not require extra lookups when
+existing evidence already answers the question.
 Known resource/source IDs bypass another search. Follow needed pagination and
 stop when the evidence answers the request. Changeable facts require current
 evidence, and missing or conflicting evidence must be reported. Provider-specific
@@ -1694,6 +1723,18 @@ of settling as `turn_lost`. See
 [graceful drain](../DEPLOYMENT.md#rolling-deploys-and-graceful-drain).
 Delete stops and cancels before removing the row, and a late worker settlement against
 the deleted row is a quiet no-op. All late settlement is fenced by the exact turn ID.
+Retained execution-permission turns also bind their original worker, including
+legacy turns without an execution attempt, and the complete admitted decision
+proof before message settlement. A changed worker or decision set relinquishes
+settlement without a reply or after-turn queue work. Permission authority refusal
+is distinct from explicit human Stop and cannot cancel conversation machine jobs.
+Lease loss reports `turn_lost`/`lease_expiry`; only a persisted Stop authorizes
+driver job cleanup. Scoped automation Stop cleanup stays with the handler's
+protected job set through node cancellation. Retained stream checkpoints bind
+the admitted identity during writes and again during final text recovery, so
+changed decisions cannot publish an obsolete checkpoint through failure fallback.
+Ordinary stream checkpoints and restart behavior retain their existing contract. See
+[exact resume and recovery](../EXECUTION_PERMISSIONS.md#exact-resume-and-recovery).
 
 A detached task owns the shared
 `DirectChatPermit`, upstream stream and settlement. Browser SSE is a broadcast
@@ -1715,8 +1756,14 @@ safe for subscribers into `active_turn.reply` at most once a second. Writes
 coalesce through a watch channel, are bounded by the relay's output limit,
 and fence the owner, turn ID, Stop flag and increasing text cursor. Database
 delays cannot block the token reader. Settlement removes the checkpoint with
-the active turn; forced Stop and orphan reclamation retain its partial text.
+the active turn; forced Stop and orphan reclamation retain only authorized
+partial text. Retained permission checkpoints additionally follow
+[exact resume and recovery](../EXECUTION_PERMISSIONS.md#exact-resume-and-recovery).
 Only transcript history includes the checkpoint, not the conversation index.
+History projects retained text and cursor together only when the checkpoint and
+any replay window match the complete authority on that saved turn snapshot.
+Reconnect and activity projection apply the same validation; an obsolete
+fragment cannot seed a replay cursor or a failed terminal transcript.
 The POST response also identifies its conversation in `X-NyxID-Conversation-Id`,
 so a new thread remains recoverable if its first SSE event is lost.
 
@@ -1815,6 +1862,66 @@ The survivor takes over the turn's capacity slot and attaches to the existing
 upstream execution: it looks up the background response by the saved window key
 and continues reading its events after the saved reply checkpoint. The first
 handoff emits a `turn.notice` with code `continued_after_restart`.
+For retained permission turns, both the restart offer and successor claim
+transaction verify the original worker and exact decision proofs before
+transferring the saved checkpoint and encrypted replay-window authority to the
+new epoch/claim. The survivor restores text, upstream cursor and replay input
+only from that validated transfer, including its direct terminal/deadline
+settlement path. An incompatible or historical unproved retained window remains
+unavailable for replay, even if it has no saved text. With exact current admitted
+authority, its offer/claim records local recovery unavailability and discards
+reply/cursor and encrypted replay material. The normal runner or survivor settles
+an empty `outcome_unknown` receipt without model I/O; unrelated earlier and later
+orphans still reach settlement and `after_turn`. Retained budget retries also
+bind lookup, refusal retry, key rotation, confirmation, continuation,
+replacement-window authoring, late acceptance and the actual next model send
+to the original decisions and exact saved window. Valid absence recovery carries
+the freshly sealed successor key into its next continuation. Foreground retries
+retain an explicit no-window expectation; a proved background refusal can clear
+that expectation only in the transaction authorizing the downgrade. Saved window
+proofs bind the actual key; older unkeyed retained proofs take the empty local
+terminal path. In-flight cleanup cannot cancel or acknowledge a replacement
+request. Normal reconnect, checkpoint storage/history and terminal retry also
+bind the producing request and known response; a replacement under the same
+worker/attempt cannot inherit its output or final handoff. Authorized rotation
+transfers the saved prefix explicitly. Retained database proof deadlines and
+typed failures stay operational through image/card fallback, while genuine
+same-window transport recovery and acknowledged never-dispatched recovery keep
+their supported paths. Live text publication validates every retained frame against its producing
+request and current admitted authority. Unconfirmed retained settlement withholds
+terminal content and success frames. Terminal publication uses the exact durable
+completion; pending post-turn routing work on that message lets normal, survivor,
+shutdown and per-row orphan recovery share canonical text/error and leased hook
+ownership independently of transport delivery. The routing view contains no
+private replay input or event text. Ordinary enrolled key transitions preserve
+authorized prefix text while clearing the predecessor's cursor. The checkpoint
+writer keeps accepting authorized successor output after a predecessor write
+loses its request-key comparison. Ordinary lookup preparation can retry a
+transient local failure within the existing recovery bound; retained preparation
+failure keeps its operational disposition and does not order cancellation.
+Model callback finalization binds its captured generation and actual request
+key. Authorized offers, claims and foreground downgrade transfer only live
+marker scope; a consumed marker stays inactive. Compatible pre-generation
+ordinary markers can retain a historically correlated pending card under exact
+scope and claim checks. Conversation-key HTTP callback authentication alone
+cannot establish a new producing-generation association; the durable pending
+card remains visible and decidable by the owner. An uncorrelated refused callback
+leaves the model turn failed instead of substituting a confirmation-card result.
+The owner can decide the pending card and resume under its exact consent. See the
+exact recovery contract below for claim, crash and idempotent hook semantics. Retained scope survives downgrade and event classification loss only to
+require stricter proof, never to grant model execution. A sorted orphan row that
+loses ownership between scan and offer is skipped without losing earlier or later
+completed rows' post-turn hooks; operational read failures remain errors. See
+[exact resume and recovery](../EXECUTION_PERMISSIONS.md#exact-resume-and-recovery).
+
+Ordinary shutdown hooks run at each committed row before optional retained
+receipt recovery. Ordinary orphan selection and post-turn hooks have a separate
+worker from retained receipt recovery, so an unrelated scan failure or stalled
+retained hook cannot hold them. Stopped enrolled rows still cancel their
+admitted upstream window from the committed snapshot. A reclaimed routing view
+keeps each event's destinations joined to its source identifiers without private
+event text. Required invocation hooks acknowledge their exact result message
+durably before a retained post-turn handoff is marked complete.
 
 Turn survival keeps the no-replay guarantee. The survivor sends the request again
 only when NyxAgent's answer proves the original was never admitted or never
@@ -1853,6 +1960,7 @@ separate stable session instructions from volatile turn facts:
 | Current setup-handoff client capability | Input context |
 | Current upload listing, expired uploads and image fallback notices | Input context |
 | Event-turn payload and automatic continuation request | Input, as before |
+| Successful retained owner-operation continuation | Original human task input and quoted operation results; see [permission resume](../EXECUTION_PERMISSIONS.md#exact-resume-and-recovery) |
 | Bounded prior-history recap | Initial instructions after a reset only |
 
 First-party human clients advertise setup-card support on `POST /turns` through
@@ -1957,10 +2065,11 @@ At a continuation boundary, the held tail is flushed with the same two-newline
 separator used in persisted text, preventing a contiguous cross-response secret.
 
 First-byte deadline is 30 seconds including request setup. At expiry only, NyxID
-checks the same live turn/key for tool activity started since this upstream
-request. If present, the same pending request/body gets up to 610 seconds from
-request dispatch (the existing no-progress bound), without replay or a new
-attempt. Prior-continuation activity does not extend a later request. No activity
+checks the same live turn/key for tool activity started after this upstream
+request's transport watermark and no later than the original first-byte deadline.
+If present, the same pending request/body gets up to 610 seconds from request
+dispatch (the existing no-progress bound), without replay or a new attempt.
+Prior-continuation activity does not extend a later request. No activity
 or an unavailable evidence read retains the short timeout. The whole-turn cap
 and Stop watcher still apply; ordinary streaming adds no reads. Idle timeout is
 120 seconds (upstream keepalive is 15 seconds). Turn execution is capped at
@@ -1971,6 +2080,9 @@ recognized events, invalid IDs, or nonmonotonic recognized sequence numbers fail
 closed. Cached upstream replay may contain only a terminal response, so terminal
 output is authoritative. Returned `conversation.id` and `response.id` are always
 stored on success. Locally guessing the first session ID is incorrect.
+An authorized recovery POST can accept a valid terminal-only cached response
+under its exact saved request key. Event replay readers retain their known
+response-ID requirement.
 
 NyxAgent can discard a partial model attempt after a successful retry. NyxID
 applies `response.output_text.done` at its output and content index and clears
@@ -2439,6 +2551,15 @@ Thinking uses the same model mutation and validation as direct selection.
   acting person (scope `conversation` or `agent`, old and new model).
 - Model selection is human-only on these routes (conversation keys are refused);
   only agent maintainers may change an agent's model.
+
+### Read usage for a turn
+
+`GET /api/v1/billing/usage/turns` accepts the same owner and time window as
+billing usage. In `groups`, select the conversation and turn IDs from history.
+The group reports the selected profile, model calls, input, cached and output
+tokens, exact credits and tool calls by service. A null turn ID collects usage
+without a retained owner-visible turn identity. The endpoint reads finalized
+billing evidence, so a running or unsettled turn can still accrue usage.
 
 ### User context reset semantics
 
@@ -2946,3 +3067,37 @@ provider results and uncertain outcomes retain their existing receipt handling;
 settlement still marks every delivered request individually. This presentation
 also applies to queued wakes written by older replicas, without changing their
 stored identities or authority.
+
+### Owner settings tools and live updates
+
+NyxBot alone exposes `nyxid__get_settings`, `nyxid__update_settings` and
+`nyxid__settings_link`; specialists and guests cannot use this owner lane.
+`get_settings` is Read and returns panel settings, numeric server bounds and
+section URLs, without voice preferences or the legacy approval switch. The
+`settings_link` accepts optional `section` for NyxBot settings, Account Settings
+(and its existing category areas), agent details, Billing and Usage. Each area has
+a closed vocabulary drift-tested against the frontend; cross-area and unknown
+sections reject validation. Agent details accepts only `overview`, `grants`,
+`skills`, `memory` and `channels`. Account settings includes `notifications`;
+its editor loads on first visit and bare notifications links retain
+`/approvals/settings`. Omitting section preserves the existing destination.
+Sections add links only: account security, profile, billing and agent overrides
+keep their existing human actions. Pages contain related forms or lists; short
+choices edit inline. Permissions includes specialist requests, Tasks all five
+limits plus the human-only, feature-gated built-in specialist skills preference, and Automations timezone/budgets. Removed section IDs reject tool
+validation; old browser URLs normalize to a surviving ancestor. See the
+[frontend navigation contract](05-frontend-ui.md#account-and-billing-section-navigation).
+
+`update_settings` is a Change under the existing permission classifier. It
+accepts a nonempty partial panel patch, uses REST validation and server bounds,
+and audits actual changes through the shared settings audit service. See the
+[orchestrator contract](09-nyxbot-orchestrator.md#owner-settings-tool-contract)
+for fields, sparse push updates and authority restrictions. Only owner-requested
+changes belong in the prompt. NyxBot can tighten its approval mode or deny
+specialist requests; widening authority returns a stable error and owner page
+URL before any write or confirmation card. Per-agent overrides remain human-only.
+
+The owner live stream watches `assistant_settings` and emits an identifier-free
+`settings` frame only to that row's owner. The frontend invalidates the owner
+settings query, preserving dirty drafts while refreshing pristine fields. This
+also covers a panel opened over a workspace page without an active chat.

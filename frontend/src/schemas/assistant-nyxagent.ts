@@ -1,4 +1,5 @@
 import { historyEnum, isolateHistoryItems } from "./assistant-history-compat";
+import { groupTaskProposalSchema } from "./group-task";
 import { discordIntakeSchema } from "./channel-bot-health";
 import { executionProposalSchema } from "./execution-proposal";
 import { collaborationGroupSchema, collaborationDecisionSchema } from "./collaboration-group";
@@ -156,6 +157,10 @@ export const nyxAgentConversationSchema = z.object({
   agent: nyxAgentConversationAgentSchema.nullable().default(null),
   /** Wake-up events queued for this thread's next turn. */
   pending_events: z.number().int().nonnegative().default(0),
+  gallery_skill: z.object({
+    slug: z.string(),
+    state: z.enum(["queued", "admitted", "cancelled", "unavailable"]),
+  }).optional(),
   /** Set on threads that answer one of the user's channel bots. */
   channel: nyxAgentChannelOriginSchema.nullable().default(null),
 });
@@ -268,6 +273,7 @@ export type NyxAgentAccessMode = z.infer<typeof nyxAgentAccessModeSchema>;
 
 /** Why an action card was raised: its risk, the access mode that asked, and which policy. */
 export const nyxAgentActionConfirmationSchema = z.object({
+  mandatory: z.literal("zoho_lark_archive").nullish().catch(undefined),
   image_publication: z.object({
     draft_id: z.string().uuid(), company: z.string(), company_url: z.string().url().nullish(), caption: z.string(),
     attachment_id: z.string().uuid(), conversation_id: z.string(),
@@ -622,6 +628,14 @@ export const assistantAgentSchema = z.object({
   machines: z.array(z.string()).optional(),
   logins: z.array(z.string()).optional(),
   account_read: z.boolean().default(false),
+  guest_approval_refusals: z.array(z.object({
+    service_id: z.string(),
+    service_name: z.string(),
+    method: z.string(),
+    path_template: z.string().nullable(),
+    reason: z.string(),
+    last_refused_at: z.string(),
+  })).optional(),
   /** What guests (other members of the agent's chats) may do with each service. */
   guest_access: z.record(z.string(), assistantGuestAccessSchema.catch("use")).default({}),
   pending_requests: z.array(assistantAgentRequestSchema).default([]),
@@ -994,6 +1008,7 @@ export type AssistantGroup = z.infer<typeof assistantGroupSchema>;
 export const assistantGroupListSchema = z.object({ groups: z.array(assistantGroupSchema) });
 
 export const assistantGroupMessageSchema = z.object({
+  task_proposal: groupTaskProposalSchema.optional().catch(undefined),
   requester_user_id: z.string().optional(),
   execution_mode: z.enum(["owner", "org_member", "shared", "guest"]).optional(),
   feedback: z.object({ vote: z.enum(["up", "down"]), comment: z.string().nullable().optional(), updated_at: z.string().optional() }).nullable().optional(),
@@ -1034,6 +1049,7 @@ export const assistantGroupPendingActionSchema = z.object({
 export type AssistantGroupPendingAction = z.infer<typeof assistantGroupPendingActionSchema>;
 
 export const assistantGroupMessagesSchema = z.object({
+  task_proposal_messages: z.array(assistantGroupMessageSchema).optional(),
   collaboration_decisions: z.array(collaborationDecisionSchema).optional(),
   group: assistantGroupSchema,
   pending_actions: z.array(assistantGroupPendingActionSchema).default([]),

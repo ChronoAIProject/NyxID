@@ -4436,7 +4436,7 @@ async fn final_reply(
                                 error.code,
                             ) && let Some(message) = event["error"]["message"].as_str()
                             {
-                                error.message = message.to_owned();
+                                error.message = message.into();
                             }
                             if error.code == "capacity_exceeded" {
                                 error.metadata = Some(Box::new(
@@ -5616,6 +5616,7 @@ async fn custom_responses(
     };
     let now = Utc::now();
     let event = NyxbotEvent {
+        accepted_answer: None,
         dispatch_identity: Some(dispatch_identity::admission(&binding.id, idempotency)),
         trace_request_id: crate::turn_trace::ingress_request_id(),
         source_media_declared: None,
@@ -6090,6 +6091,12 @@ async fn responses_with_producers_impl(
         ChronoDuration::hours(EVENT_RETENTION_HOURS)
     };
     let admitted = NyxbotEvent {
+        accepted_answer: if activity["source"]["type"] == "nyxid_relay" {
+            relay_responses::accepted_answer(&state, &row, &request, &response_id, &event_id, now)
+                .await
+        } else {
+            None
+        },
         dispatch_identity: Some(dispatch_identity::admission(&row.id, idempotency)),
         trace_request_id: crate::turn_trace::ingress_request_id(),
         media,
@@ -6292,7 +6299,9 @@ async fn responses_with_producers_impl(
         {
             Ok(Some(mapping)) => {
                 mapped = true;
-                if relay_responses::accepts_prefix(&state, &row, &request, prepared.discovery).await
+                if admitted.accepted_answer.is_some()
+                    || relay_responses::accepts_prefix(&state, &row, &request, prepared.discovery)
+                        .await
                 {
                     Some(
                         crate::services::nyxbot_response_recovery::Payload::new(
@@ -6314,7 +6323,8 @@ async fn responses_with_producers_impl(
             }
         }
     } else if retry_prefix.is_some()
-        && relay_responses::accepts_prefix(&state, &row, &request, None).await
+        && (admitted.accepted_answer.is_some()
+            || relay_responses::accepts_prefix(&state, &row, &request, None).await)
     {
         retry_prefix
     } else {
@@ -7641,6 +7651,7 @@ pub async fn relay_callback(
         ChronoDuration::hours(EVENT_RETENTION_HOURS)
     };
     let admitted = NyxbotEvent {
+        accepted_answer: None,
         dispatch_identity: None,
         trace_request_id: crate::turn_trace::ingress_request_id(),
         media,
@@ -8067,6 +8078,14 @@ pub use chats::{list_channel_chats, update_channel_chat};
 #[cfg(test)]
 #[path = "nyxbot_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn watch_relay_callback_for_test(
+    channel_id: &str,
+    message_id: &str,
+) -> (impl Send, tokio::sync::oneshot::Receiver<()>) {
+    tests::watch_relay_callback(channel_id, message_id)
+}
 
 #[path = "nyxbot_images.rs"]
 pub(crate) mod images;

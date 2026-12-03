@@ -22,6 +22,7 @@ export const NOTIFICATION_SOURCE_TYPES = [
   "conversation",
   "group",
   "channel_chat",
+  "agent_grants",
   "collaboration_group",
   "trigger",
 ] as const;

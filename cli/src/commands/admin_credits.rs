@@ -72,6 +72,7 @@ pub async fn run(command: AdminCreditsCommands) -> Result<()> {
             request_id,
             service,
             all_services,
+            allow_org_transfer,
             expires_at,
             reason,
             yes,
@@ -121,7 +122,7 @@ pub async fn run(command: AdminCreditsCommands) -> Result<()> {
                 confirm_grant(&amount, std::io::stdin().lock(), std::io::stderr().lock())?;
             }
             // Old replicas require amount_credits; omit it so they reject this retry-safe payload.
-            let body = json!({
+            let mut body = json!({
                 "amount": amount,
                 "request_id": request_id,
                 "target_kind": "selected_users",
@@ -133,6 +134,9 @@ pub async fn run(command: AdminCreditsCommands) -> Result<()> {
                 "expires_at": expires_at.map(support::rfc3339),
                 "reason": reason
             });
+            if allow_org_transfer {
+                body["allow_org_transfer"] = json!(true);
+            }
             announce_request(&request_id, auth.output, std::io::stderr().lock())?;
             let mut result: Value = api
                 .post("/admin/credits/grants", &body)
@@ -281,6 +285,7 @@ mod tests {
                 request_id: None,
                 service: vec![ID.into()],
                 all_services: false,
+                allow_org_transfer: false,
                 expires_at: None,
                 reason: "Pilot".into(),
                 yes,
@@ -297,6 +302,7 @@ mod tests {
                 request_id: Some(request_id.into()),
                 service: vec![],
                 all_services: true,
+                allow_org_transfer: false,
                 expires_at: None,
                 reason: "Pilot".into(),
                 yes: true,

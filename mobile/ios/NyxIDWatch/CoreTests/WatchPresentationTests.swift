@@ -3,6 +3,33 @@ import XCTest
 
 @testable import NyxIDWatchCore
 
+final class WatchInputModeTests: XCTestCase {
+  func testDictationAndExistingTextTurnsStaySilent() {
+    for foreground in [false, true] {
+      for headphones in [false, true] {
+        XCTAssertFalse(WatchInputMode.dictation.readsReply(
+          submittedIn: .voice, foreground: foreground, headphones: headphones, backgroundReplies: true))
+        XCTAssertFalse(WatchInputMode.voice.readsReply(
+          submittedIn: .dictation, foreground: foreground, headphones: headphones, backgroundReplies: true))
+      }
+    }
+  }
+
+  func testExplicitVoiceReadsOnTheActiveWatch() {
+    XCTAssertTrue(WatchInputMode.voice.readsReply(
+      submittedIn: .voice, foreground: true, headphones: false, backgroundReplies: false))
+  }
+
+  func testBackgroundVoiceRequiresHeadphonesAndPreference() {
+    XCTAssertFalse(WatchInputMode.voice.readsReply(
+      submittedIn: .voice, foreground: false, headphones: false, backgroundReplies: true))
+    XCTAssertFalse(WatchInputMode.voice.readsReply(
+      submittedIn: .voice, foreground: false, headphones: true, backgroundReplies: false))
+    XCTAssertTrue(WatchInputMode.voice.readsReply(
+      submittedIn: .voice, foreground: false, headphones: true, backgroundReplies: true))
+  }
+}
+
 final class RelativeTimeTests: XCTestCase {
   private var calendar: Calendar {
     var calendar = Calendar(identifier: .gregorian)

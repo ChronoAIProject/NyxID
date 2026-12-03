@@ -1888,6 +1888,7 @@ async fn curation_router_rejects_other_credential_classes_and_live_grant_changes
             mfa_method: None,
             mfa_assured: Some(false),
             mfa_exemption: None,
+            federation: None,
             id: Uuid::new_v4().to_string(),
             user_id: f.owner.clone(),
             token_hash: hash_token(&session_token),

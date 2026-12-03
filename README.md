@@ -218,7 +218,7 @@ After the CLI is installed, choose where it should log in:
 
 Start using NyxID in under a minute — no Docker, no setup.
 
-1. Open **[nyx.chrono-ai.fun/register](https://nyx.chrono-ai.fun/register)** in a new tab (Cmd/Ctrl-click, or right-click → Open Link in New Tab) so you can keep this checklist open.
+1. Open **[nyxid.ai/register](https://nyxid.ai/register)** in a new tab (Cmd/Ctrl-click, or right-click → Open Link in New Tab) so you can keep this checklist open.
 2. Sign up with Google, GitHub, or Apple
 3. Open `AI Services`, add and connect your first external service, and run the API Usage verification curl
 4. After the service is verified, wire your AI tool to NyxID's MCP endpoint

@@ -3,20 +3,20 @@ title: Sign up & sign in
 description: Create a NyxID account with Google, GitHub, or Apple, and find Assistant and Studio.
 ---
 
-NyxID is available as a hosted service at `https://nyx.chrono-ai.fun` (no setup required) or self-hosted via Docker. This page covers the hosted path. For self-host, bring up the stack first — see the self-host setup guide — then use the sign-in methods your administrator enabled.
+NyxID is available as a hosted service at `https://nyxid.ai` (no setup required) or self-hosted via Docker. This page covers the hosted path. For self-host, bring up the stack first — see the self-host setup guide — then use the sign-in methods your administrator enabled.
 
 ## Create an account
 
 Hosted sign-up is open. You can register without an invite code.
 
-1. Open the [hosted registration page](https://nyx.chrono-ai.fun/register).
+1. Open the [hosted registration page](https://nyxid.ai/register).
 2. Choose **Google**, **GitHub**, or **Apple** and sign in with that provider.
 
 On a self-hosted instance, enter an invite code if prompted. If the instance offers email and password registration, follow its email verification instructions.
 
 ## Sign in
 
-Return visits: open **[nyx.chrono-ai.fun](https://nyx.chrono-ai.fun)** and use the same sign-in method you registered with. NyxID keeps your session alive with a rotating refresh token (7-day TTL). When the session expires you are redirected back to the login page.
+Return visits: open **[nyxid.ai](https://nyxid.ai)** and use the same sign-in method you registered with. NyxID keeps your session alive with a rotating refresh token (7-day TTL). When the session expires you are redirected back to the login page.
 
 ### Forgot password
 

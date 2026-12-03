@@ -520,7 +520,7 @@ fn insufficient_credits_is_a_stable_terminal_code() {
     let error = TurnError::new("insufficient_credits");
     assert_eq!(error.code, "insufficient_credits");
     assert_eq!(
-        error.message,
+        error.message.as_ref(),
         "There aren't enough credits to run this turn."
     );
     for (status, bound) in [
@@ -543,7 +543,7 @@ fn insufficient_credits_is_a_stable_terminal_code() {
     let error = result.error.unwrap();
     assert_eq!(error.code, "insufficient_credits");
     assert_eq!(
-        error.message,
+        error.message.as_ref(),
         "There aren't enough credits to run this turn."
     );
     assert_eq!(result.text, "partial");
@@ -903,6 +903,29 @@ fn handoff_cards_are_offered_only_in_direct_specialist_user_turns() {
     row.shared_agent_thread = false;
     row.agent_owner_id = Some("organization".into());
     assert!(!handoff_thread_eligible(&row));
+}
+
+#[test]
+fn capability_refusal_guidance_searches_authorized_procedures_without_starting_work() {
+    let mut row = stale_test_row(Utc::now());
+    for role in [AgentRole::Orchestrator, AgentRole::Subagent] {
+        row.role = role;
+        for guest in [false, true] {
+            row.guest_turn = guest;
+            let prompt = base_prompt(&row, None);
+            for required in [
+                "Before refusing because no direct operation exists, search authorized skills",
+                "discover a suitable execution tool or worker",
+                "unless current evidence already settles availability",
+                "Keep capability questions discovery-only; report the missing stage",
+                "These rules never extend guest access, grants or approval authority",
+            ] {
+                assert!(prompt.contains(required), "{required}");
+            }
+            assert!(!TASK_COMPLETION_PROMPT.contains("CMA"));
+            assert!(!TASK_COMPLETION_PROMPT.contains("cma_guide"));
+        }
+    }
 }
 
 #[test]
@@ -1628,6 +1651,7 @@ fn live_turn_expires_at_the_exact_ttl_boundary() {
 
 fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
     AssistantConversation {
+        gallery_skill: None,
         meta_grant: None,
         title_language: None,
         automation_v2: false,
@@ -1660,6 +1684,11 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         credential_api_key_id: "key".into(),
         message_count: 0,
         active_turn: Some(ActiveTurn {
+            execution_permission_resume: false,
+            background_refusal: None,
+            execution_local_retirements: None,
+            execution_local_only: false,
+            group_task_source: None,
             restart_offer: None,
             restart_eligibility: None,
             restart_admission: None,
@@ -2819,6 +2848,7 @@ async fn restart_offer_keeps_one_logical_turn_and_fences_competing_survivors_and
             None,
             permit,
             crate::services::assistant_nyxagent_runtime::Events {
+                inflight: None,
                 sender,
                 cursor: 0,
                 reset_notified: false,
@@ -2848,6 +2878,7 @@ async fn restart_offer_keeps_one_logical_turn_and_fences_competing_survivors_and
         &row,
         &window_key,
         window_deadline,
+        None,
         None,
         None,
     )
@@ -3127,7 +3158,7 @@ async fn late_worker_cannot_renew_checkpoint_replace_or_finish_successor_attempt
     let now = Utc::now();
     let deadline = now + chrono::Duration::seconds(60);
     assert!(
-        observation::attempt(&db, &first, "old-window", deadline, None, None)
+        observation::attempt(&db, &first, "old-window", deadline, None, None, None)
             .await
             .is_err()
     );
@@ -3138,7 +3169,7 @@ async fn late_worker_cannot_renew_checkpoint_replace_or_finish_successor_attempt
         .await
         .unwrap();
     observation::first_output(&db, &first).await.unwrap();
-    observation::accepted(&db, &first).await.unwrap();
+    observation::accepted(&db, &first, None).await.unwrap();
     assert!(!mark_queued(&db, &first, now, deadline).await.unwrap());
     assert!(mark_queued(&db, &current, now, deadline).await.unwrap());
     mark_dequeued(&db, &first).await.unwrap();
@@ -8178,9 +8209,10 @@ async fn capacity_wait_metadata_survives_reload_notice_claims_and_audits_are_ded
                 .capacity_wait_note_origin
                 .is_none()
         );
-        let first_attempt = observed::attempt(&db, &row, "first-window", Utc::now(), None, None)
-            .await
-            .unwrap();
+        let first_attempt =
+            observed::attempt(&db, &row, "first-window", Utc::now(), None, None, None)
+                .await
+                .unwrap();
         assert_eq!(first_attempt, 1);
         let run_id = Uuid::new_v4().to_string();
         db.collection::<bson::Document>(crate::models::trigger_run::COLLECTION_NAME)
@@ -8256,14 +8288,14 @@ async fn capacity_wait_metadata_survives_reload_notice_claims_and_audits_are_ded
             );
             assert_eq!(usize::from(a.unwrap()) + usize::from(b.unwrap()), 1);
             assert_eq!(
-                observed::attempt(&db, &row, "first-window", Utc::now(), None, None)
+                observed::attempt(&db, &row, "first-window", Utc::now(), None, None, None)
                     .await
                     .unwrap(),
                 2
             );
             if !fail {
-                observed::accepted(&db, &row).await.unwrap();
-                observed::accepted(&db, &row).await.unwrap();
+                observed::accepted(&db, &row, None).await.unwrap();
+                observed::accepted(&db, &row, None).await.unwrap();
                 assert!(!observed::claim_notice(&db, &row, Utc::now()).await.unwrap());
                 assert!(
                     !get(&db, "owner", &row.id)
@@ -8420,7 +8452,7 @@ async fn admission_acknowledgement_covers_slow_connect_but_never_accepted_stoppe
             .await
             .unwrap();
         if mode == "accepted" {
-            observed::accepted(&db, &row).await.unwrap();
+            observed::accepted(&db, &row, None).await.unwrap();
         }
         let note = observed::acknowledge(&db, &row, now).await.unwrap();
         assert_eq!(note.is_some(), matches!(mode, "owner" | "guest"), "{mode}");
@@ -8448,7 +8480,7 @@ async fn admission_acknowledgement_covers_slow_connect_but_never_accepted_stoppe
                 observed::claim_notice(&db, &row, now)
             );
             assert_eq!(usize::from(a.unwrap()) + usize::from(b.unwrap()), 1);
-            observed::accepted(&db, &row).await.unwrap();
+            observed::accepted(&db, &row, None).await.unwrap();
             assert!(
                 observed::acknowledge(&db, &row, now)
                     .await
@@ -8517,7 +8549,7 @@ async fn capacity_waits_accumulate_without_execution_time_and_acceptance_is_idem
         )
         .await
         .unwrap();
-    observed::accepted(&db, &row).await.unwrap(); // Common, non-transactional path.
+    observed::accepted(&db, &row, None).await.unwrap(); // Common, non-transactional path.
     let now = Utc::now();
     let deadline =
         now + chrono::Duration::from_std(engine_policy::INTERACTIVE_CAPACITY_BUDGET).unwrap();
@@ -8530,8 +8562,8 @@ async fn capacity_waits_accumulate_without_execution_time_and_acceptance_is_idem
         )
         .await
         .unwrap();
-        observed::accepted(&db, &row).await.unwrap();
-        observed::accepted(&db, &row).await.unwrap();
+        observed::accepted(&db, &row, None).await.unwrap();
+        observed::accepted(&db, &row, None).await.unwrap();
     }
     let saved = get(&db, "owner", &row.id).await.unwrap();
     let turn = saved.active_turn.as_ref().unwrap();
@@ -8697,7 +8729,7 @@ fn guest_1995_route_refusal_copy_requires_current_exact_failure_evidence() {
     let mapped = attribute(&error, turn, now);
     assert_eq!(mapped.code, "guest_model_route_required");
     assert_eq!(
-        mapped.message,
+        mapped.message.as_ref(),
         "This assistant can't answer right now. Please try again later."
     );
     assert_eq!(mapped.upstream_code.as_deref(), Some("turn_failed"));

@@ -773,6 +773,7 @@
   "Save new view": "Save new view",
   "Save this now. The full secret is only shown here once. Scoped to": "Save this now. The full secret is only shown here once. Scoped to",
   "Saved #": "Saved #",
+  "Saved logins could not be loaded.": "Saved logins could not be loaded.",
   "Saved order position {{value1}}; {{value2}}": "Saved order position {{value1}}; {{value2}}",
   "Saving named views requires the updated server.": "Saving named views requires the updated server.",
   "Scale": "Scale",

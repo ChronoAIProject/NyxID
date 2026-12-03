@@ -65,15 +65,17 @@ pub enum SourceType {
     /// A channel-bot chat. `id` is its conversation id for personal routes,
     /// or its public provider thread id for organization routes.
     ChannelChat,
+    AgentGrants,
     CollaborationGroup,
     Trigger,
 }
 
 impl SourceType {
-    pub const ALL: [SourceType; 5] = [
+    pub const ALL: [SourceType; 6] = [
         Self::Conversation,
         Self::Group,
         Self::ChannelChat,
+        Self::AgentGrants,
         Self::CollaborationGroup,
         Self::Trigger,
     ];
@@ -83,6 +85,7 @@ impl SourceType {
             Self::Conversation => "conversation",
             Self::Group => "group",
             Self::ChannelChat => "channel_chat",
+            Self::AgentGrants => "agent_grants",
             Self::CollaborationGroup => "collaboration_group",
             Self::Trigger => "trigger",
         }
@@ -126,6 +129,8 @@ pub struct NotificationSource {
     pub trigger_id: Option<String>,
     #[serde(default)]
     pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_service_id: Option<String>,
     /// Automation rows: the trigger run; decision rows: the run the card belongs to.
     #[serde(default)]
     pub run_id: Option<String>,

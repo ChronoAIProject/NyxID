@@ -4,8 +4,8 @@ use crate::models::credits::Credits;
 pub const CREDIT_MICROS: i64 = 1_000_000;
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
-use mongodb::bson::{self, Bson, doc};
-use mongodb::options::{FindOneAndUpdateOptions, ReturnDocument};
+use mongodb::bson::{self, Bson, Document, doc};
+use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
 use crate::errors::{AppError, AppResult};
@@ -53,6 +53,9 @@ pub fn service_scope_applies(
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct IssueCreditGrantInput {
+    // Preserve legacy retry payloads when no new consent was requested.
+    #[serde(skip_serializing_if = "is_false")]
+    pub allow_org_transfer: bool,
     pub amount_credits: i64,
     pub target_kind: BillingTargetKind,
     pub target_user_ids: Vec<String>,
@@ -68,11 +71,18 @@ pub struct IssueCreditGrantInput {
     pub request_id: Option<String>,
 }
 
+pub(super) fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 pub async fn issue_grants(
     db: &mongodb::Database,
     input: IssueCreditGrantInput,
 ) -> AppResult<Vec<CreditGrant>> {
     super::exact_migration::require_ready(db).await?;
+    if input.allow_org_transfer {
+        validate_org_transfer_policy(db, input.target_kind, &input.target_user_ids).await?;
+    }
     if input.amount.is_none() && !(1..=MAX_GRANT_CREDITS).contains(&input.amount_credits) {
         return Err(AppError::ValidationError(format!(
             "amount_credits must be between 1 and {MAX_GRANT_CREDITS}"
@@ -160,6 +170,9 @@ pub async fn issue_grants(
             status: CreditGrantStatus::Active,
             issued_ledgered_at: None,
             terminal_ledgered_at: None,
+            allow_org_transfer: input.allow_org_transfer,
+            transfer_origin: None,
+            transferred_out: crate::models::credits::Credits::ZERO,
             terminal_amount: Credits::ZERO,
             active_settlement: None,
             created_at: now,
@@ -172,6 +185,7 @@ pub async fn issue_grants(
         })
         .collect();
 
+    disable_org_transfer_for_org_recipients(db, &mut grants).await?;
     if retryable {
         for chunk in grants.chunks(super::schedules::DISBURSEMENT_CHUNK) {
             super::schedules::insert_grant_chunk(db, chunk).await?;
@@ -246,6 +260,65 @@ fn decode_issue_snapshot(
     ))
 }
 
+pub(super) async fn validate_org_transfer_policy(
+    db: &mongodb::Database,
+    kind: BillingTargetKind,
+    recipients: &[String],
+) -> AppResult<()> {
+    if kind != BillingTargetKind::SelectedUsers {
+        return Err(AppError::ValidationError(
+            "Transferable grants require individually selected personal recipients".into(),
+        ));
+    }
+    for chunk in recipients.chunks(500) {
+        if db
+            .collection::<Document>(USERS)
+            .find_one(doc! {"_id":{"$in":chunk},"user_type":"org"})
+            .await?
+            .is_some()
+        {
+            return Err(AppError::ValidationError(
+                "Organization recipients cannot receive transferable grants".into(),
+            ));
+        }
+    }
+    crate::services::security_readiness_service::require_serving(db, super::transfers::READINESS)
+        .await
+}
+
+pub(super) async fn disable_org_transfer_for_org_recipients(
+    db: &mongodb::Database,
+    grants: &mut [CreditGrant],
+) -> AppResult<()> {
+    let ids: Vec<_> = grants
+        .iter()
+        .filter(|grant| grant.allow_org_transfer)
+        .map(|grant| grant.recipient_user_id.clone())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut orgs = std::collections::HashSet::new();
+    for chunk in ids.chunks(500) {
+        let mut cursor = db
+            .collection::<bson::Document>(USERS)
+            .find(doc! {"_id":{"$in":chunk},"user_type":"org"})
+            .projection(doc! {"_id":1})
+            .await?;
+        while let Some(user) = cursor.try_next().await? {
+            if let Ok(id) = user.get_str("_id") {
+                orgs.insert(id.to_owned());
+            }
+        }
+    }
+    for grant in grants {
+        if orgs.contains(&grant.recipient_user_id) {
+            grant.allow_org_transfer = false;
+        }
+    }
+    Ok(())
+}
+
 pub async fn list_grants(
     db: &mongodb::Database,
     recipient_user_id: Option<&str>,
@@ -298,65 +371,108 @@ pub async fn list_active_for_user(
         .map_err(Into::into)
 }
 
+/// Reclaim a root allocation and every unspent one-hop contribution under
+/// the same transaction. Updating the root first serializes with a concurrent
+/// contribution, even when the root became consumed by a full transfer.
+async fn request_reclaim_tree(
+    db: &mongodb::Database,
+    grant_id: &str,
+    actor: Option<&str>,
+    immediate: bool,
+) -> AppResult<Vec<CreditGrant>> {
+    use crate::services::transaction_service;
+    let context = (grant_id.to_owned(), actor.map(str::to_owned));
+    transaction_service::run_db_only(db, &context, |session, context| {
+        let db = db.clone();
+        Box::pin(async move {
+            let now = bson::DateTime::now();
+            let grants = db.collection::<CreditGrant>(CREDIT_GRANTS);
+            let root = grants
+                .find_one(doc! {"_id": &context.0})
+                .session(&mut *session)
+                .await?
+                .ok_or_else(|| AppError::NotFound("Credit allocation not found".into()))?;
+            let mut filter = doc! {
+                "$or": [{"_id": &context.0}, {"transfer_origin.source_grant_id": &context.0}],
+                "status": "active"
+            };
+            // Immediate reclaim may not leave a partial tree. Read actual
+            // holds under the same snapshot that fences the root and children.
+            let mut cursor = grants.find(filter.clone()).session(&mut *session).await?;
+            let mut affected = Vec::new();
+            while let Some(grant) = cursor.next(&mut *session).await.transpose()? {
+                if immediate
+                    && (grant.reserved != Credits::ZERO || grant.active_settlement.is_some())
+                {
+                    return Err(AppError::BadRequest(
+                        "credit grant is not active or has an in-flight settlement".into(),
+                    ));
+                }
+                affected.push(grant);
+            }
+            if affected.is_empty() {
+                return if immediate {
+                    Err(AppError::BadRequest(
+                        "credit grant is not active or has an in-flight settlement".into(),
+                    ))
+                } else {
+                    Ok(Vec::new())
+                };
+            }
+            // The explicit write on a consumed root is essential. A transfer
+            // always writes the root and cannot create a child after reclaim.
+            if root.status == CreditGrantStatus::Consumed {
+                grants
+                    .update_one(
+                        doc! {"_id": &context.0},
+                        doc! {"$inc":{"reclaim_revision":1_i64}},
+                    )
+                    .session(&mut *session)
+                    .await?;
+            }
+            if immediate {
+                grants.update_many(filter, vec![doc! {"$set":{
+                    "status":"revoked","terminal_amount":"$remaining","remaining":Credits::ZERO,
+                    "reserved":Credits::ZERO,"revoked_at":now,"updated_at":now
+                }}]).session(&mut *session).await?;
+            } else {
+                filter.insert("revoke_requested_at", Bson::Null);
+                grants.update_many(filter, doc! {"$set":{
+                    "revoke_requested_at":now,"revoke_requested_by":&context.1,"updated_at":now
+                }}).session(&mut *session).await?;
+            }
+            Ok(affected)
+        })
+    })
+    .await
+}
+
 pub async fn revoke_grant_immediate(
     db: &mongodb::Database,
     grant_id: &str,
 ) -> AppResult<CreditGrant> {
     super::exact_migration::require_ready(db).await?;
-    let now = Utc::now();
-    let previous = db
-        .collection::<CreditGrant>(CREDIT_GRANTS)
-        .find_one_and_update(
-            doc! {
-                "_id": grant_id,
-                "status": "active",
-                "reserved": Credits::ZERO,
-                "$or": [
-                    { "active_settlement": Bson::Null },
-                    { "active_settlement": { "$exists": false } },
-                ],
-            },
-            vec![doc! {
-                "$set": {
-                    "status": "revoked",
-                    "terminal_amount": "$remaining",
-                    "remaining": Credits::ZERO,
-                    "reserved": Credits::ZERO,
-                    "revoked_at": bson::DateTime::from_chrono(now),
-                    "updated_at": bson::DateTime::from_chrono(now),
-                }
-            }],
+    let affected = request_reclaim_tree(db, grant_id, None, true).await?;
+    for grant in affected {
+        if super::ledger::record_grant_event(
+            db,
+            BillingLedgerEventType::GrantRevoked,
+            &grant.recipient_user_id,
+            &grant.id,
+            grant.remaining.max(Credits::ZERO),
+            None,
+            format!("grant-revoked:{}", grant.id),
         )
-        .with_options(
-            FindOneAndUpdateOptions::builder()
-                .return_document(ReturnDocument::Before)
-                .build(),
-        )
-        .await?
-        .ok_or_else(|| {
-            AppError::BadRequest(
-                "credit grant is not active or has an in-flight settlement".to_string(),
-            )
-        })?;
-    let revoked_amount = previous.remaining.max(Credits::ZERO);
-    if super::ledger::record_grant_event(
-        db,
-        BillingLedgerEventType::GrantRevoked,
-        &previous.recipient_user_id,
-        &previous.id,
-        revoked_amount,
-        None,
-        format!("grant-revoked:{}", previous.id),
-    )
-    .await
-        && let Err(error) = mark_terminal_ledgered(db, &previous.id, Utc::now()).await
-    {
-        tracing::warn!(grant_id = %previous.id, %error, "grant revocation ledger marker will retry");
+        .await
+            && let Err(error) = mark_terminal_ledgered(db, &grant.id, Utc::now()).await
+        {
+            tracing::warn!(grant_id = %grant.id, %error, "grant revocation ledger marker will retry");
+        }
     }
     db.collection::<CreditGrant>(CREDIT_GRANTS)
-        .find_one(doc! { "_id": grant_id })
+        .find_one(doc! {"_id":grant_id})
         .await?
-        .ok_or_else(|| AppError::Internal("revoked credit grant disappeared".to_string()))
+        .ok_or_else(|| AppError::Internal("revoked credit grant disappeared".into()))
 }
 
 pub async fn request_revoke_grant(
@@ -365,17 +481,12 @@ pub async fn request_revoke_grant(
     actor: Option<&str>,
 ) -> AppResult<CreditGrant> {
     super::exact_migration::require_ready(db).await?;
-    let now = Utc::now();
+    let affected = request_reclaim_tree(db, grant_id, actor, false).await?;
+    for grant in affected {
+        finalize_reclaim(db, &grant.id).await?;
+    }
     db.collection::<CreditGrant>(CREDIT_GRANTS)
-        .update_one(
-            doc! { "_id": grant_id, "status": "active", "revoke_requested_at": Bson::Null },
-            doc! { "$set": { "revoke_requested_at": bson::DateTime::from_chrono(now),
-            "revoke_requested_by": actor, "updated_at": bson::DateTime::from_chrono(now) } },
-        )
-        .await?;
-    finalize_reclaim(db, grant_id).await?;
-    db.collection::<CreditGrant>(CREDIT_GRANTS)
-        .find_one(doc! { "_id": grant_id })
+        .find_one(doc! {"_id": grant_id})
         .await?
         .ok_or_else(|| AppError::NotFound("Credit allocation not found".into()))
 }
@@ -554,8 +665,7 @@ pub async fn recover_unledgered_events(
         .collection::<bson::Document>(CREDIT_GRANTS)
         .find(doc! {
             "$or": [
-                { "issued_ledgered_at": Bson::Null },
-                { "issued_ledgered_at": { "$exists": false } },
+                { "issued_ledgered_at": Bson::Null, "transfer_origin": Bson::Null },
                 {
                     "status": { "$in": ["expired", "revoked"] },
                     "$or": [
@@ -580,6 +690,7 @@ pub async fn recover_unledgered_events(
             .unit(async {
                 let grant: CreditGrant = recovery_batch::decode(&raw)?;
                 if grant.issued_ledgered_at.is_none()
+                    && grant.transfer_origin.is_none()
                     && super::ledger::record_grant_event(
                         db,
                         BillingLedgerEventType::GrantIssued,
@@ -866,6 +977,7 @@ mod tests {
     #[test]
     fn issue_validation_enforces_bounds_and_target_shape() {
         let base = IssueCreditGrantInput {
+            allow_org_transfer: false,
             amount: None,
             service_limits: Vec::new(),
             request_id: None,
@@ -890,6 +1002,7 @@ mod tests {
         );
         assert!(
             validate_issue_input(&IssueCreditGrantInput {
+                allow_org_transfer: false,
                 target_kind: BillingTargetKind::AllUsers,
                 ..base
             })
@@ -917,6 +1030,7 @@ mod tests {
         let grants = issue_grants(
             &db,
             IssueCreditGrantInput {
+                allow_org_transfer: false,
                 amount: None,
                 service_limits: Vec::new(),
                 request_id: None,
@@ -971,6 +1085,7 @@ mod tests {
         let grants = issue_grants(
             &db,
             IssueCreditGrantInput {
+                allow_org_transfer: false,
                 amount: None,
                 service_limits: Vec::new(),
                 request_id: None,
@@ -1061,6 +1176,9 @@ mod tests {
             status: CreditGrantStatus::Active,
             issued_ledgered_at: Some(now),
             terminal_ledgered_at: None,
+            allow_org_transfer: false,
+            transfer_origin: None,
+            transferred_out: crate::models::credits::Credits::ZERO,
             terminal_amount: Credits::ZERO,
             active_settlement: None,
             created_at: now - chrono::Duration::days(1),
@@ -1146,6 +1264,9 @@ mod tests {
                 status: CreditGrantStatus::Active,
                 issued_ledgered_at: Some(now),
                 terminal_ledgered_at: None,
+                allow_org_transfer: false,
+                transfer_origin: None,
+                transferred_out: crate::models::credits::Credits::ZERO,
                 terminal_amount: Credits::ZERO,
                 active_settlement: None,
                 created_at: now - chrono::Duration::days(1),
@@ -1211,6 +1332,9 @@ mod tests {
                 status: CreditGrantStatus::Revoked,
                 issued_ledgered_at: None,
                 terminal_ledgered_at: None,
+                allow_org_transfer: false,
+                transfer_origin: None,
+                transferred_out: crate::models::credits::Credits::ZERO,
                 terminal_amount: crate::models::credits::Credits::from_micros(2_500_000),
                 active_settlement: None,
                 created_at: now - chrono::Duration::minutes(1),

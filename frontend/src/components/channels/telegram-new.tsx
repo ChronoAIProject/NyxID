@@ -38,6 +38,7 @@ function creationUrlForManager(url: string, managerUsername: string | null | und
 export function TelegramNew({
   label,
   orgId,
+  expectedOwnerId,
   requestId,
   fullPage = false,
   stayInPlace = false,
@@ -47,6 +48,7 @@ export function TelegramNew({
 }: {
   readonly label: string;
   readonly orgId: string | null;
+  readonly expectedOwnerId?: string;
   readonly requestId?: string;
   readonly fullPage?: boolean;
   readonly stayInPlace?: boolean;
@@ -55,7 +57,7 @@ export function TelegramNew({
   readonly onConnected: (id: string, username?: string | null) => void;
 }) {
   useUiTranslation();
-  const { configuration, begin, launch, creationLink, regenerateUsername, cancel, connect, getCurrentConfiguration, getRecoveryGeneration } =
+  const { configuration, begin, launch, creationLink, regenerateUsername, cancel, connect, getCurrentRequest, getCurrentConfiguration, getRecoveryGeneration } =
     useTelegramNew(requestId);
   const link = useChannelConnectLinkContext();
   const actor = useAuthStore((state) => state.user?.id);
@@ -69,6 +71,9 @@ export function TelegramNew({
     url: string;
   } | null>(null);
   const request = configuration.data?.request;
+  const ownerMatches = (value: typeof request) => !expectedOwnerId || value?.owner_user_id === expectedOwnerId;
+  const ownerMismatch = Boolean(request && !ownerMatches(request));
+  const [responseOwnerMismatch, setResponseOwnerMismatch] = useState(false);
   const managerUsername = configuration.data?.manager_username;
   const recoveryReadsReady = configuration.isSuccess && configuration.data.available && !link?.recoveryUnavailable
     && (!link?.isRecoveryCurrent || Boolean(request && link.isRecoveryCurrent(request.id, configuration.data.hostedRecoveryGeneration)));
@@ -85,7 +90,7 @@ export function TelegramNew({
   const [recovery, setRecovery] = useState<{ actor: string; requestId?: string; linkId?: string; id: string; revision: number; generation: string; username?: string; url: string } | null>(null);
   const currentRecoveryUrl = recovery && recoveryReadsReady && recovery.generation === getRecoveryGeneration()
     ? creationUrlForManager(recovery.url, managerUsername) : undefined;
-  const recoveryMatchesRequest = recovery && request && currentRecoveryUrl
+  const recoveryMatchesRequest = recovery && request && ownerMatches(request) && currentRecoveryUrl
     && recovery.actor === actor && recovery.requestId === requestId && recovery.linkId === link?.id
     && recovery.id === request.id && recovery.revision === request.revision
     && (!recovery.username || request.username_suggestions?.includes(recovery.username))
@@ -138,15 +143,17 @@ export function TelegramNew({
   useEffect(() => {
     if (
       request?.status === "connected" &&
+      (!expectedOwnerId || request.owner_user_id === expectedOwnerId) &&
       request.channel_bot_id &&
       completed.current !== request.id
     ) {
       completed.current = request.id;
       onConnected(request.channel_bot_id, request.bot_username);
     }
-  }, [request, onConnected]);
+  }, [request, onConnected, expectedOwnerId]);
 
   async function prepare() {
+    if (configuration.isPending || pending || (getCurrentRequest() && !ownerMatches(getCurrentRequest()))) return;
     // Opening the tab in the click preserves browser popup permission across the API call.
     const tab = window.open("about:blank", "_blank");
     if (tab) tab.opener = null;
@@ -163,10 +170,15 @@ export function TelegramNew({
           ? await launch.mutateAsync(request.id)
           : await begin.mutateAsync({
               label,
-              target_org_id: orgId ?? undefined,
+              target_org_id: expectedOwnerId ?? orgId ?? undefined,
               auto_connect: true,
             });
       if (!active.current || !actor || currentActor.current !== actor) {
+        tab?.close();
+        return;
+      }
+      if (!ownerMatches(result.request)) {
+        setResponseOwnerMismatch(true);
         tab?.close();
         return;
       }
@@ -184,6 +196,7 @@ export function TelegramNew({
 
   async function openCreationForm(index = 0) {
     if (!request?.can_open_creation_form || request.setup_notice || request.status !== "waiting_bot"
+      || !ownerMatches(request) || !ownerMatches(getCurrentRequest())
       || pending || !actor || !recoveryReadsReady || !managerUsername || !(Date.parse(request.expires_at) > Date.now())) return;
     const captured = request;
     const context = recoveryContext.current;
@@ -199,6 +212,7 @@ export function TelegramNew({
       const checkedAt = Date.now();
       if (!active.current || currentActor.current !== actor || recoveryContext.current !== context
         || getRecoveryGeneration() !== generation
+        || !ownerMatches(latest) || !ownerMatches(result.request)
         || !matchesLiveCreationRequest(latest, captured, checkedAt)
         || !matchesLiveCreationRequest(result.request, captured, checkedAt)) {
         tab?.close();
@@ -224,7 +238,7 @@ export function TelegramNew({
   }
 
   async function regenerate() {
-    if (!request || pending) return;
+    if (!request || pending || !ownerMatches(request) || !ownerMatches(getCurrentRequest())) return;
     creationLink.reset();
     setRecovery(null);
     try { await regenerateUsername.mutateAsync(request.id); } catch { /* Displayed below. */ }
@@ -236,12 +250,13 @@ export function TelegramNew({
   }
 
   async function finishLegacyRequest() {
-    if (!request) return;
+    if (!request || !ownerMatches(request) || !ownerMatches(getCurrentRequest())) return;
     try {
       const result = await connect.mutateAsync(request);
       if (
         active.current &&
         currentActor.current === actor &&
+        ownerMatches(result) &&
         result.status === "connected" &&
         result.channel_bot_id
       )
@@ -264,6 +279,15 @@ export function TelegramNew({
           variant="outline"
           onClick={() => void checkProgress()}
         >{translateUi("Check progress")}</Button>
+      </div>
+    );
+  if (ownerMismatch || responseOwnerMismatch)
+    return (
+      <div className="space-y-3 type-secondary">
+        <p role="status">{translateUi("An existing Telegram setup belongs to a different account or organization. Open it separately to manage it, or choose another platform here. This agent’s organization has not changed.")}</p>
+        <Button asChild variant="outline">
+          <a href="/channel-bots?connect=telegram-new" target="_blank" rel="noopener noreferrer">{translateUi("Open existing Telegram setup")}</a>
+        </Button>
       </div>
     );
   if (!configuration.data?.available && !request?.setup_notice)
@@ -474,6 +498,7 @@ export function TelegramNew({
               size="sm"
               disabled={pending}
               onClick={() => {
+                if (!ownerMatches(request) || !ownerMatches(getCurrentRequest())) return;
                 void cancel
                   .mutateAsync(request.id)
                   .then(async () => {

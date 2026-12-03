@@ -1,4 +1,6 @@
 use super::*;
+#[path = "trigger_group_task_route_tests.rs"]
+mod group_task_routes;
 #[path = "trigger_model_scope_tests.rs"]
 mod model_scope_tests;
 #[path = "trigger_notification_tests.rs"]
@@ -60,11 +62,14 @@ async fn setup_with_discovery(
             let reply = reply.clone();
             async move {
                 let background = body["background"] == true;
+                let session = body["conversation"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("conv_{}", Uuid::new_v4().simple()));
                 sink.lock().await.push(Call {
                     authorization: headers["authorization"].to_str().unwrap().into(),
                     body,
                 });
-                let session = format!("conv_{}", Uuid::new_v4().simple());
                 let response = format!("resp_{}_{}", &session[5..], Uuid::new_v4().simple());
                 let stream = async_stream::stream! {
                     if background {
@@ -248,6 +253,136 @@ async fn completed(state: &AppState, trigger: &Trigger) -> TriggerRun {
     })
     .await
     .unwrap()
+}
+
+async fn completed_context_run(
+    state: &AppState,
+    trigger: &Trigger,
+    calls: &Calls,
+) -> (AssistantConversation, Value, u32) {
+    let run = schedules::enqueue_now(&state.db, trigger).await.unwrap();
+    let job = schedules::claim(&state.db, &run.id, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    Box::pin(run_job_once(state, &job)).await.unwrap();
+    let projected = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Some(trigger) = state
+                .db
+                .collection::<Trigger>(TRIGGERS)
+                .find_one(doc! {"_id": &trigger.id, "schedule_state.last_run._id": &run.id})
+                .await
+                .unwrap()
+            {
+                break trigger.schedule_state.last_run.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        projected.outcome,
+        RunOutcome::Completed,
+        "{:?}",
+        projected.reason
+    );
+    let thread = projected.thread_id.unwrap();
+    let summary = engine::checkpoint_summary(&state.db, OWNER, &thread)
+        .await
+        .unwrap();
+    let row = summary.conversation.clone();
+    let context = crate::handlers::assistant_nyxagent::ContextResponse::from(summary);
+    let mut calls = calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    (
+        row,
+        calls.pop().unwrap().body,
+        context.session_input_chars.unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn schedule_context_new_starts_each_run_without_prior_session_or_recap() {
+    let (state, calls, server) = setup_reply("schedule_ctx_new", "Earlier report result").await;
+    let agent = specialist(&state).await;
+    team::remember(&state.db, OWNER, &agent.id, "Include local dates", None)
+        .await
+        .unwrap();
+    let trigger = automation(&state, &agent.id, Some(ThreadPolicy::New)).await;
+    let (first, _, _) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    let (second, body, chars) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    assert_ne!(first.id, second.id);
+    assert_ne!(first.nyxagent_session_id, second.nyxagent_session_id);
+    assert!(body.get("conversation").is_none());
+    let instructions = body["instructions"].as_str().unwrap();
+    let input = body["input"].as_str().unwrap();
+    assert!(!instructions.contains("Previous context (after reset)"));
+    assert!(
+        !instructions.contains("Earlier report result") && !input.contains("Earlier report result")
+    );
+    assert!(input.contains("Include local dates"));
+    assert_eq!(
+        chars as usize,
+        instructions.chars().count() + input.chars().count()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn schedule_context_dedicated_resumes_then_starts_fresh_after_owner_reset() {
+    let (state, calls, server) =
+        setup_reply("schedule_ctx_dedicated", "Earlier report result").await;
+    let agent = specialist(&state).await;
+    let trigger = automation(&state, &agent.id, None).await;
+    let (first, _, initial_chars) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    team::remember(&state.db, OWNER, &agent.id, "Use local dates", None)
+        .await
+        .unwrap();
+    let (second, resumed, chars) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    assert_eq!(first.id, second.id);
+    assert_eq!(
+        resumed["conversation"].as_str().unwrap(),
+        first.nyxagent_session_id.as_deref().unwrap()
+    );
+    assert!(
+        !resumed["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Previous context (after reset)")
+    );
+    let input = resumed["input"].as_str().unwrap();
+    assert!(input.contains("Use local dates"));
+    assert_eq!(
+        chars as usize,
+        initial_chars as usize + input.chars().count()
+    );
+
+    engine::reset_context(&state.db, OWNER, &first.id)
+        .await
+        .unwrap();
+    let summary = engine::checkpoint_summary(&state.db, OWNER, &first.id)
+        .await
+        .unwrap();
+    assert!(summary.checkpoint.is_none());
+    assert_eq!(
+        crate::handlers::assistant_nyxagent::ContextResponse::from(summary).session_input_chars,
+        Some(0)
+    );
+    let (third, fresh, chars) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    assert_eq!(first.id, third.id);
+    assert!(fresh.get("conversation").is_none());
+    let prompt = fresh["instructions"].as_str().unwrap();
+    let input = fresh["input"].as_str().unwrap();
+    assert!(!prompt.contains("Previous context (after reset)"));
+    assert!(!prompt.contains("Earlier report result") && !input.contains("Earlier report result"));
+    assert!(input.contains("Use local dates"));
+    assert_eq!(
+        chars as usize,
+        prompt.chars().count() + input.chars().count()
+    );
+    server.abort();
 }
 
 #[tokio::test]
@@ -673,33 +808,47 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
             .unwrap(),
         10000
     );
+    state
+        .db
+        .collection::<Document>(schedules::WORK)
+        .insert_one(
+            doc! { "_id": "group-task:due", schedules::GROUP_TASK_AT: schedules::date(now) },
+        )
+        .await
+        .unwrap();
     let explain = state
         .db
         .run_command(doc! {
             "explain": {
-                "find": schedules::WORK,
-                "filter": { "at": {"$lte":schedules::date(now)} },
-                "projection": { "_id": 1, "at": 1 },
-                "sort": { "at": 1, "_id": 1 },
+                "aggregate": schedules::WORK,
+                "pipeline": schedules::due_pipeline(now),
+                "cursor": {},
                 "hint": "trigger_work_due",
             },
             "verbosity": "executionStats",
         })
         .await
         .unwrap();
-    let stats = explain.get_document("executionStats").unwrap();
-    assert_eq!(stats.get_i32("totalDocsExamined").unwrap(), 0);
-    assert!(stats.get_i32("totalKeysExamined").unwrap() <= 2);
-    eprintln!(
-        "S7 covering explain: {}",
-        serde_json::to_string(stats).unwrap()
-    );
+    let explain = serde_json::to_value(explain).unwrap();
+    for cursor in [
+        "/stages/0/$cursor",
+        "/stages/1/$unionWith/pipeline/0/$cursor",
+    ] {
+        let cursor = explain.pointer(cursor).expect("discovery cursor");
+        let plan = &cursor["queryPlanner"]["winningPlan"];
+        assert!(plan.to_string().contains("PROJECTION_COVERED"));
+        let stats = &cursor["executionStats"];
+        assert_eq!(stats["nReturned"], 1);
+        assert_eq!(stats["totalDocsExamined"], 0);
+        assert_eq!(stats["totalKeysExamined"], 1);
+        eprintln!("S7 covering explain: {stats}");
+    }
     let start = std::time::Instant::now();
     for _ in 0..100 {
-        assert_eq!(schedules::due(&state.db, now).await.unwrap().len(), 1);
+        assert_eq!(schedules::due(&state.db, now).await.unwrap().len(), 2);
     }
     eprintln!(
-        "S7 discovery at 10000 active schedules / 1 due: {:.3} ms/query",
+        "S7 discovery at 10000 active schedules / 1 due schedule and 1 due group task: {:.3} ms/query",
         start.elapsed().as_secs_f64() * 10.0
     );
     let start = std::time::Instant::now();
@@ -741,6 +890,12 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
     schedules::reschedule(&state.db, &claim, Some(now + Duration::days(1)))
         .await
         .unwrap();
+    state
+        .db
+        .collection::<Document>(schedules::WORK)
+        .delete_one(doc! { "_id": "group-task:due" })
+        .await
+        .unwrap();
     let start = std::time::Instant::now();
     for _ in 0..100 {
         assert_eq!(tick(&state).await.unwrap(), 0);
@@ -748,16 +903,6 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
     eprintln!(
         "S7 idle tick at 10000 schedules: {:.3} ms/tick (one covered query)",
         start.elapsed().as_secs_f64() * 10.0
-    );
-    let plan = explain
-        .get_document("queryPlanner")
-        .unwrap()
-        .get_document("winningPlan")
-        .unwrap();
-    assert!(
-        serde_json::to_string(plan)
-            .unwrap()
-            .contains("PROJECTION_COVERED")
     );
     server.abort();
 }
@@ -860,6 +1005,7 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
     assert!(key.allowed_platform_service_ids.is_empty());
     let chat = ChatAuthority {
         key_version: 0,
+        turn_usage: None,
         voice_parent_conversation_id: None,
         channel_guest: None,
         platform_model_context: None,
@@ -903,6 +1049,7 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
     assert!(refused);
     let guest = ChatAuthority {
         key_version: 0,
+        turn_usage: None,
         voice_parent_conversation_id: None,
         channel_guest: None,
         platform_model_context: None,
@@ -2983,6 +3130,16 @@ async fn nyxagent_route_group_rejects_developer_apps_and_accepts_first_party_cli
             "/api/v1/assistant/nyxagent/agents",
             json!({ "name": "untrusted", "description": "No authority" }),
         ),
+        (
+            "GET",
+            "/api/v1/assistant/nyxagent/groups/nyxg-fixture/tasks",
+            Value::Null,
+        ),
+        (
+            "PATCH",
+            "/api/v1/assistant/nyxagent/groups/nyxg-fixture/tasks/example",
+            json!({ "action": "complete" }),
+        ),
     ] {
         for scheme in ["Bearer", "DPoP"] {
             let response = app
@@ -3341,6 +3498,42 @@ async fn schedule_history_counter_tracks_inserts_and_trims_only_excess() {
         1000
     );
     server.abort();
+}
+
+#[test]
+fn pause_notice_links_resume_to_automations_workspace() {
+    for code in [
+        "insufficient_credits",
+        "wallet_suspended",
+        "plan_entitlement_required",
+        "credential_invalid",
+        "model_unavailable",
+        "model_not_configured",
+        "unknown",
+    ] {
+        let notice = schedules::pause_notice(code, "https://example.com/");
+        assert!(notice.contains(
+            "After fixing it, open https://example.com/assistant/automations and select Resume."
+        ));
+        assert_eq!(
+            notice
+                .matches("https://example.com/assistant/automations")
+                .count(),
+            1
+        );
+        if matches!(
+            code,
+            "insufficient_credits" | "wallet_suspended" | "plan_entitlement_required"
+        ) {
+            assert!(
+                notice.contains("https://example.com/assistant?panel=billing&panelTab=overview")
+            );
+            assert!(!notice.contains("panel=nyxbot"));
+        } else {
+            assert!(notice.contains("https://example.com/assistant?panel=nyxbot"));
+            assert!(!notice.contains("panel=nyxbot&panelTab="));
+        }
+    }
 }
 
 #[test]

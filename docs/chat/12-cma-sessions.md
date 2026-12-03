@@ -513,6 +513,23 @@ creation material and slot. Each newly recognized refusal that releases a slot
 writes `cma_sandbox_creation_refused` with the owner, local reservation and HTTP
 status in the settlement transaction.
 
+CMA's authentication layer can mark a pre-handler store failure on a
+slot-allocating `POST /api/v1/agents` or `POST /api/v1/sandboxes`.
+NyxID checks the response from the verified destination for that POST. It
+requires exactly one `CMA-Create-Attempt: not-admitted-v1` header and HTTP
+503. The complete JSON body must have unique keys, numeric `status` 503,
+`type` equal to `https://spec.chrono-ai.fun/cma/1.0/problems/store-failed`,
+and `code` equal to `store_failed`. Each of `id`, `operation_id`, `agent_id`
+and `sandbox_id` must be absent or null.
+
+This evidence covers only the physical POST that received it. Settlement
+requires a previously undispatched pending creation that is now unknown,
+exactly one revision later, with no receipt on the creation or reservation.
+A lost first response followed by a marked refusal leaves the slot held for
+recovery. CMA omits the marker by default
+(`CHRONO_CREATE_REFUSAL_EVIDENCE_ENABLED=false`). Older NyxID replicas keep
+the marked response unknown as well.
+
 ### Sandbox trust confirmation and stranded requests
 
 CMA's exact `409 trust_confirmation_required` problem for `POST /api/v1/sandboxes`

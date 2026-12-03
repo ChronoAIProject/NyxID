@@ -27,6 +27,24 @@ function actions(overrides: Partial<React.ComponentProps<typeof BillingWalletAct
 }
 
 describe("Add credits for the USD 1 whole-credit wallet", () => {
+  it("converts USD budgets using the Stripe offer and resets to USD 20 on reopening", async () => {
+    const user = userEvent.setup();
+    const onTopUp = vi.fn().mockResolvedValue(undefined);
+    render(actions({ onTopUp, wallet: billingWallet({ stripe_funded: true,
+      stripe_purchase_offer: { unit_amount_minor: 80, minimum_credits: 13, maximum_credits: 500 } }) }));
+    await user.click(screen.getByRole("button", { name: "Add credits" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByRole("spinbutton")).toHaveValue(25);
+    expect(dialog.getByText("25 credits · Subtotal: USD 20.00")).toBeVisible();
+    expect(dialog.getByText(/Top-ups are untaxed prepayments/)).toBeVisible();
+    await user.click(dialog.getByRole("button", { name: "US$50" }));
+    await user.click(dialog.getByRole("button", { name: "Continue to payment" }));
+    expect(onTopUp).toHaveBeenLastCalledWith(62);
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "Add credits" }));
+    expect(screen.getByRole("spinbutton")).toHaveValue(25);
+  });
+
   it("selects US$20 and sends the exact whole-credit quantity for each dollar preset", async () => {
     const user = userEvent.setup();
     const onTopUp = vi.fn().mockResolvedValue(undefined);

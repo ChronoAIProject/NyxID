@@ -63,7 +63,7 @@ The closed schema contains:
 | `span_id`, `parent_span_id` | Nonzero lowercase 16hex ID; parent is optional. |
 | `request_id` | Server-issued UUID v4 for this operation; arbitrary upstream request IDs are excluded. |
 | `phase` | `start`, `end`, `link`, `milestone`. |
-| `stage` | `ingress`, `admission`, `execution`, `capacity_wait`, `engine`, `first_output`, `mcp`, `proxy`, `proxy_headers`, `proxy_body`, `node_headers`, `channel`, `channel_part`, `replay`, `gateway`. |
+| `stage` | `ingress`, `admission`, `execution`, `capacity_wait`, `skill_preload`, `engine`, `runtime_prepare`, `runtime_start`, `model`, `first_output`, `tool`, `mcp`, `proxy`, `proxy_headers`, `proxy_body`, `node_headers`, `channel`, `channel_part`, `replay`, `gateway`, `platform`. The reader also accepts counterpart service stages: NyxAgent runtime preparation/start, model and tool operations, and CMA platform delivery. |
 | `outcome` | `completed`, `failed`, `cancelled`, `unknown`, `streamed`, `silent`, `confirmed`, `rejected`. Optional on nonterminal records. |
 | `duration_ms`, `http_status`, `error_code`, `part_index` | Optional bounded unsigned numbers. Duration is omitted when unmeasured. |
 | `ingress_request_id`, `related_turn_id` | Optional server-issued UUID links; no source capability/platform ID. |
@@ -90,6 +90,18 @@ terminal milestones even across detached streaming tasks. `node_headers` ends
 at node response headers (or the buffered response), not at a streaming body's
 EOF; the enclosing proxy/engine span and relay diagnostic measure consumption.
 Node internals are not claimed as instrumented.
+
+`skill_preload` emits metadata-only start/end spans around live Ornn skill
+preloading before engine dispatch, for owner turns and enrolled channel guest
+skill turns. A successful outer preload result (`Ok(Ok(_))`) finishes as
+`completed`; an outer error or the 30-second timeout finishes as `failed`.
+Completed preparation can contain the existing unavailable notice for an
+individual skill; it does not certify that every source loaded. Child `proxy`
+operations inherit the preload context. Their durations overlap the enclosing preload and must not be
+summed. No skill bodies, paths or source content enter these records. Counterpart
+NyxAgent `runtime_prepare` and `runtime_start` spans describe runtime setup
+separately from model inference (`model`); their availability depends on the
+counterpart release.
 
 Capacity-wait and first-output timings reuse existing turn observations.
 `gateway` ends after its bounded response body. A successful gateway HTTP
@@ -118,6 +130,12 @@ spans. Missing counterparts, root/terminal records, ingress links and malformed
 or truncated input are shown as partial coverage. Channel milestones are kept
 separate from HTTP transport outcomes. No records means unavailable coverage.
 The reader discards unrecognized fields and never echoes invalid input.
+RFC3339 timestamps accept one through nine fractional digits with `Z` or a
+numeric timezone offset on Python 3.9 and newer. The reader normalizes them to
+UTC at microsecond precision, truncating sub-microsecond digits. Non-string,
+malformed or more-than-nine-digit timestamps are rejected consistently across
+Python versions. Elapsed time continues to use recorded monotonic `duration_ms`;
+rendered wall-clock timestamps do not determine durations.
 
 Bounds: 2 KiB per line, 20,000 selected records, a 20,000-record ingress cache,
 1,000,000 lines and 128 MiB scanned per invocation. Export a narrower window if

@@ -4,6 +4,7 @@ use super::*;
 /// target and its fresh authoritative resolution. Never constructed from input.
 pub struct HttpProjection {
     pub apply_agent_override: bool,
+    pub(crate) archive_leg: bool,
     pub(crate) destructive: bool,
     pub replace_headers: bool,
     pub base_url: Option<String>,
@@ -18,6 +19,7 @@ impl Default for HttpProjection {
     fn default() -> Self {
         Self {
             apply_agent_override: true,
+            archive_leg: false,
             destructive: false,
             replace_headers: false,
             base_url: None,
@@ -461,6 +463,7 @@ async fn check_http_projected_inner(
             &chat.user_id,
             connection,
             &target.service,
+            auth.api_key_id.as_deref(),
         )
         .await?;
         if id
@@ -665,7 +668,7 @@ async fn check_http_projected_inner(
             crate::services::assistant_nyxagent::identifier(&target.service.slug)
         )
     };
-    let mut decision = check(
+    let mut decision = Box::pin(check_inner(
         &state.db,
         &state.node_ws_manager,
         chat,
@@ -687,7 +690,9 @@ async fn check_http_projected_inner(
                 .get("content-type")
                 .and_then(|value| value.to_str().ok()),
         )),
-    )
+        false,
+        projection.archive_leg,
+    ))
     .await?;
     if projection.skill_read.is_some()
         && let Some(admission) = decision.admission.as_mut()
@@ -697,10 +702,9 @@ async fn check_http_projected_inner(
     if let Some(binding) = consent_binding.as_deref() {
         validate_model_consent_snapshot(&state.db, decision.admission.as_ref(), binding).await?;
     }
-    if chat.turn_live && model_transport {
-        super::bootstrap::observe_model_callback(&state.db, chat, decision.refusal.as_ref())
-            .await?;
-    }
+    // An authenticated callback does not prove which model generation produced
+    // it. Keep its durable card/refusal, but do not set or clear a generation's
+    // fallback marker from the currently live window/authority snapshot.
     if let Some(admission) = decision.admission.as_ref().filter(|_| {
         raw_inference
             && !model_consent

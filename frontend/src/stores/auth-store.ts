@@ -63,6 +63,7 @@ interface AuthState {
   readonly user: User | null;
   readonly isAuthenticated: boolean;
   readonly isLoading: boolean;
+  readonly sessionVerificationUnavailable: boolean;
   readonly mfaRequired: boolean;
   readonly mfaToken: string | null;
 }
@@ -87,6 +88,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   user: null,
   isAuthenticated: false,
   isLoading: true,
+  sessionVerificationUnavailable: false,
   mfaRequired: false,
   mfaToken: null,
 
@@ -168,6 +170,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       set({
         user,
         isAuthenticated: true,
+        sessionVerificationUnavailable: false,
         ...(!isCurrent && { isLoading: false }),
         mfaRequired: false,
         mfaToken: null,
@@ -191,9 +194,13 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           useAssistantPinsStore.getState().bindAccount(null);
           transitionAssistantIdentity(null);
         }
-        set({ user: null, isAuthenticated: false, isLoading: false });
+        set({ user: null, isAuthenticated: false, isLoading: false, sessionVerificationUnavailable: false });
       } else {
-        set({ isLoading: false });
+        set({
+          isLoading: false,
+          sessionVerificationUnavailable: error instanceof ApiError
+            && error.status === 503 && error.errorResponse.error === "oauth_authority_unavailable",
+        });
       }
       if (requireSession) throw error;
       return false;

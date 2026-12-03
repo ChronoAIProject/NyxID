@@ -192,7 +192,8 @@ pub async fn revoke(
         return Err(AppError::LoginCodeInvalid);
     }
     if let Some(session) = &row.session_id {
-        token_service::revoke_session(db, session, mcp).await?;
+        token_service::revoke_session(db, session, token_service::RevocationReason::Security, mcp)
+            .await?;
     }
     if let Some(child) = &row.credential_id {
         credentials::revoke(db, child, CredentialRevokedReason::WebRevoke).await?;

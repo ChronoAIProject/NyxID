@@ -172,6 +172,10 @@ export function notificationSentence(item: AssistantNotification) {
         : translateUi("needs your decision in");
       break;
     case "agent_update":
+      if (item.reason === "guest_approval_required") {
+        action = translateUi("could not make a guest call to");
+        break;
+      }
       action =
         item.outcome === "failed"
           ? translateUi("could not finish in")

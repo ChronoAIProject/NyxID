@@ -41,6 +41,7 @@ async fn admitted(state: &AppState) -> AssistantConversation {
 async fn install(state: &AppState, row: &AssistantConversation, key: &str) -> Document {
     let binding = InstructionBinding {
         session_id: "session".into(),
+        session_input_chars: None,
         fingerprint: "fingerprint".into(),
         marker: Some("test-marker".into()),
         guest: false,
@@ -62,6 +63,7 @@ async fn install(state: &AppState, row: &AssistantConversation, key: &str) -> Do
         key,
         Utc::now() + chrono::Duration::minutes(5),
         Some(encrypted),
+        None,
         None,
     )
     .await
@@ -538,7 +540,7 @@ async fn restarted_window_replaces_input_and_marker_together_in_both_directions(
             .collection::<Document>(COLLECTION_NAME)
             .update_one(
                 doc! {"_id":&row.id,"active_turn.restart_admission.window.key":&previous},
-                restarted_window(next, input),
+                restarted_window(&old, next, input).unwrap(),
             )
             .await
             .unwrap();

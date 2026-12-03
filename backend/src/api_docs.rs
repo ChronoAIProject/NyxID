@@ -157,10 +157,23 @@
         crate::handlers::api_keys::reauthorize_durable_grants,
         // Billing
         crate::handlers::billing::get_usage,
+        crate::handlers::billing::get_turn_usage,
+        crate::handlers::billing::work_export::export,
         crate::handlers::billing::get_wallet,
         crate::handlers::billing::view_wallet,
         crate::handlers::billing::provision_wallet,
         crate::handlers::billing::create_topup,
+        crate::handlers::billing_transfers::create,
+        crate::handlers::billing_transfers::sources,
+        crate::handlers::billing_transfers::list,
+        crate::handlers::billing_transfers::detail,
+        crate::handlers::billing_funding_links::list,
+        crate::handlers::billing_funding_links::create,
+        crate::handlers::billing_funding_links::update,
+        crate::handlers::billing_funding_links::attach,
+        crate::handlers::billing_funding_links::pause,
+        crate::handlers::billing_funding_links::resume,
+        crate::handlers::billing_funding_links::disconnect,
         crate::handlers::billing::list_topups,
         crate::handlers::billing::download_invoice,
         crate::handlers::billing::get_bill,
@@ -191,6 +204,25 @@
     ),
     components(
         schemas(
+            crate::handlers::billing_transfers::CreateTransferRequest,
+            crate::handlers::billing_transfers::TransferResponse,
+            crate::handlers::billing_transfers::TransferGrantSource,
+            crate::handlers::billing_transfers::TransferWalletSource,
+            crate::handlers::billing_transfers::TransferSourcesResponse,
+            crate::handlers::billing_transfers::TransferListResponse,
+            crate::handlers::billing_funding_links::FundingTermsRequest,
+            crate::handlers::billing_funding_links::CreateLinkRequest,
+            crate::handlers::billing_funding_links::UpdateLinkRequest,
+            crate::handlers::billing_funding_links::RevisionRequest,
+            crate::handlers::billing_funding_links::AttachRequest,
+            crate::handlers::billing_funding_links::FundingLinkResponse,
+            crate::handlers::billing_funding_links::LinkListResponse,
+            crate::models::billing_credit_transfer::CreditTransferSourceKind,
+            crate::models::billing_credit_transfer::CreditTransferTriggerKind,
+            crate::models::billing_credit_transfer::CreditTransferStatus,
+            crate::models::billing_funding_link::FundingLinkStatus,
+            crate::models::billing_funding_link::FundingLinkPeriodKind,
+
             crate::models::service_billing::OperationPrice,
             crate::services::inference_service::OperationPricingView,
             crate::services::inference_service::LanePricingView,
@@ -433,6 +465,39 @@ impl utoipa::Modify for SecurityAddon {
 mod tests {
     use super::*;
     use utoipa::OpenApi;
+
+    #[test]
+    fn organization_funding_routes_are_in_generated_openapi() {
+        let document = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let paths = &document["paths"];
+        for action in ["attach", "pause", "resume", "disconnect"] {
+            let endpoint = format!("/api/v1/billing/funding-links/{{id}}/{action}");
+            let operation = &paths[endpoint]["post"];
+            assert!(
+                operation["requestBody"]["content"]["application/json"].is_object(),
+                "{action}"
+            );
+            assert!(operation["security"].is_array(), "{action}");
+        }
+        let history = &paths["/api/v1/billing/transfers"]["get"]["parameters"];
+        for name in [
+            "owner_id",
+            "destination_org_id",
+            "mine_only",
+            "period",
+            "page",
+            "per_page",
+        ] {
+            assert!(
+                history
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|parameter| parameter["name"] == name),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn platform_key_and_lane_contracts_are_in_generated_openapi() {

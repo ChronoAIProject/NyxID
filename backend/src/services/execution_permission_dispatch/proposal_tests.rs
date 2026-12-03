@@ -139,7 +139,30 @@ async fn resume(f: &Fixture, row: &AssistantConversation) -> String {
         f.state.clone(),
         test_utils::test_auth_user(&f.owner),
     );
-    proposals::resume_turn(&f.state, egress.as_ref(), row)
+    let credential = load_credential(f, row).await;
+    let outcome = proposals::resume_turn(&f.state, egress.as_ref(), row, &credential)
+        .await
+        .unwrap()
+        .unwrap();
+    // These are retained-effect tests, not model-runner acceptance. Consume
+    // the handoff so their explicit receipt settlement keeps its old meaning.
+    // The owner runner journeys exercise the actual model launch separately.
+    if let proposals::ResumeOutcome::Continue(continuation) = &outcome {
+        assert!(
+            continuation
+                .release(&f.state, row, &credential)
+                .await
+                .unwrap()
+        );
+    }
+    outcome.into_text()
+}
+
+async fn load_credential(
+    f: &Fixture,
+    row: &AssistantConversation,
+) -> credentials::AssistantCredential {
+    credentials::load_for_conversation(&f.state.db, &f.state.encryption_keys, &row.user_id, &row.id)
         .await
         .unwrap()
         .unwrap()
@@ -352,7 +375,20 @@ async fn execution_proposal_twenty_duplicate_decisions_and_resumes_send_once_eve
         (0..20).map(|_| proposals::decide(&f.state, &f.owner, &request.id, &input)),
     )
     .await;
-    assert!(results.iter().all(Result::is_ok));
+    let errors: Vec<_> = results
+        .iter()
+        .enumerate()
+        .filter_map(|(contender, result)| {
+            result
+                .as_ref()
+                .err()
+                .map(|error| (contender, error.status_code().as_u16(), error.error_code()))
+        })
+        .collect();
+    assert!(
+        results.iter().all(Result::is_ok),
+        "decide contenders (index,http,code): {errors:?}"
+    );
     assert_eq!(count(&f, "approval_grants").await, 1);
     let _ = f.call("/proxy/s/execution-fixture/status").await;
     assert!(
@@ -365,12 +401,27 @@ async fn execution_proposal_twenty_duplicate_decisions_and_resumes_send_once_eve
         f.state.clone(),
         test_utils::test_auth_user(&f.owner),
     );
+    let credential = load_credential(&f, &resumed).await;
     let results = futures::future::join_all(
-        (0..20).map(|_| proposals::resume_turn(&f.state, egress.as_ref(), &resumed)),
+        (0..20).map(|_| proposals::resume_turn(&f.state, egress.as_ref(), &resumed, &credential)),
     )
     .await;
-    assert!(results.iter().all(Result::is_ok));
-    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    let errors: Vec<_> = results
+        .iter()
+        .enumerate()
+        .filter_map(|(contender, result)| {
+            result
+                .as_ref()
+                .err()
+                .map(|error| (contender, error.status_code().as_u16(), error.error_code()))
+        })
+        .collect();
+    let provider_attempts = f.server.received_requests().await.unwrap().len();
+    assert!(
+        results.iter().all(Result::is_ok),
+        "resume contenders (index,http,code): {errors:?}; provider_attempts={provider_attempts}"
+    );
+    assert_eq!(provider_attempts, 1);
     let _ = f.call("/proxy/s/execution-fixture/status").await;
     assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
     f.cleanup().await;
@@ -1472,6 +1523,94 @@ async fn execution_proposal_recovers_a_matching_operation_reservation_before_sen
 }
 
 #[tokio::test]
+async fn fresh_keyed_ask_uses_ordinary_approval_without_an_execution_proposal() {
+    use crate::services::approval_service;
+    for global in [false, true] {
+        let (f, _) = assistant_for_cohort("fresh_keyed_ask_proposal_floor", global).await;
+        assistant_settings_service::update(
+            &f.state.db,
+            &f.owner,
+            assistant_settings_service::Update {
+                access_mode: Some(AccessMode::Autopilot),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        f.state
+            .db
+            .collection::<Document>("service_approval_configs")
+            .update_one(
+                doc! {"user_id":&f.owner,"service_id":&f.catalog},
+                doc! {"$set":{
+                    "approval_required":false,"rules":[{
+                        "methods":["POST"],"resource_pattern":"*","verbs":[],
+                        "effect":"require_approval","mode":"per_request","api_key_ids":[&f.key]
+                    }]
+                }},
+            )
+            .await
+            .unwrap();
+        let auth = f.auth().await;
+        assert!(auth.execution_permission.is_some());
+        assert_eq!(
+            crate::services::assistant_acknowledgement_service::effective_access_mode(
+                &f.state.db,
+                auth.assistant_chat.as_ref().unwrap(),
+            )
+            .await
+            .unwrap(),
+            AccessMode::Autopilot
+        );
+        {
+            let call = write_call(&f);
+            tokio::pin!(call);
+            let pending = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::select! {
+                    response = &mut call => panic!("fresh approval must wait without a proposal: {response:?}"),
+                    pending = async {
+                        loop {
+                            if let Some(request) = f.state.db.collection::<ApprovalRequest>("approval_requests")
+                                .find_one(doc! {"status":"pending","execution_proposal":null}).await.unwrap() {
+                                break request;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                    } => pending,
+                }
+            }).await.expect("ordinary fresh approval request");
+            assert!(pending.fresh_decision);
+            assert_eq!(pending.caller_api_key_id.as_deref(), Some(f.key.as_str()));
+            assert_eq!(count(&f, "approval_requests").await, 1);
+            assert!(f.server.received_requests().await.unwrap().is_empty());
+            approval_service::process_decision(
+                &f.state.db,
+                &f.state.config,
+                &f.state.http_client,
+                None,
+                None,
+                &pending.id,
+                false,
+                None,
+                None,
+                "web",
+            )
+            .await
+            .unwrap();
+            let (status, _) = tokio::time::timeout(std::time::Duration::from_secs(10), &mut call)
+                .await
+                .unwrap();
+            assert!(!status.is_success());
+        }
+        assert_eq!(count(&f, "approval_grants").await, 0);
+        assert_eq!(count(&f, "approval_requests").await, 1);
+        assert!(f.server.received_requests().await.unwrap().is_empty());
+        crate::services::security_readiness_service::stop_test_replica(&f.state.db).await;
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
 async fn execution_proposal_personal_policy_coverage_never_satisfies_an_org_or_other_actor_review()
 {
     use crate::models::service_approval_config::{ApprovalEffect, ApprovalMode};
@@ -1486,6 +1625,8 @@ async fn execution_proposal_personal_policy_coverage_never_satisfies_an_org_or_o
         ApprovalOutcome::NeedsApproval(PendingApproval {
             options: Default::default(),
             resolution: ApprovalResolution {
+                global_mode: None,
+                fresh_decision: false,
                 org_config: None,
                 connection_id: None,
                 required: true,
@@ -1509,7 +1650,15 @@ async fn execution_proposal_personal_policy_coverage_never_satisfies_an_org_or_o
         ),
         ApprovalOutcome::Allowed { required: false }
     ));
-    for outcome in [pending(&f.owner, true), pending("another-person", false)] {
+    let mut fresh = pending(&f.owner, false);
+    if let ApprovalOutcome::NeedsApproval(pending) = &mut fresh {
+        pending.resolution.fresh_decision = true;
+    }
+    for outcome in [
+        pending(&f.owner, true),
+        pending("another-person", false),
+        fresh,
+    ] {
         assert!(matches!(
             approval_outcome(Some(&context), &f.owner, Some(&f.connection), outcome),
             ApprovalOutcome::NeedsApproval(_)

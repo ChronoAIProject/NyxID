@@ -523,6 +523,8 @@ async fn benefit_hold_repair_expired_grant_finishes_and_owner_needs_no_wallet() 
     crate::services::billing::grants::issue_grants(
         &f.db,
         crate::services::billing::grants::IssueCreditGrantInput {
+            allow_org_transfer: false,
+
             amount_credits: 1,
             target_kind: crate::models::billing_target::BillingTargetKind::SelectedUsers,
             target_user_ids: vec![owner],

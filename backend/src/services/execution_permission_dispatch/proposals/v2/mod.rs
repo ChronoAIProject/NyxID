@@ -72,6 +72,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         );
         return Ok(None);
     }
+    let mut endpoint_row = None;
     let endpoint_digest = if let Some(id) = effect
         .endpoint
         .filter(|id| *id != crate::services::mcp_service::GENERIC_PROXY_ENDPOINT_ID)
@@ -94,7 +95,9 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
             );
             return Ok(None);
         }
-        Some(endpoint_digest(&row)?)
+        let digest = endpoint_digest(&row)?;
+        endpoint_row = Some(row);
+        Some(digest)
     } else {
         None
     };
@@ -228,10 +231,10 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
             ),
         )
         && !sensitive_inputs(effect);
-    let compiled = scope(effect, reusable).or_else(|error| {
+    let compiled = scope(effect, context, endpoint_row.as_ref(), reusable).or_else(|error| {
         if reusable {
             reusable = false;
-            scope(effect, false)
+            scope(effect, context, endpoint_row.as_ref(), false)
         } else {
             Err(error)
         }
@@ -267,6 +270,13 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         satisfies: effect.floors.to_vec(),
         revision: 1,
     };
+    if !scope_covers(context, effect, &contract)? {
+        tracing::info!(
+            reason = "scope_not_representable",
+            "Execution proposal uses legacy prompts"
+        );
+        return Ok(None);
+    }
     let authority_digest = snapshot.digest();
     let locator = locator(context, chat)?;
     let source_digest = fingerprint(
@@ -370,6 +380,10 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         None
     };
     let request = ApprovalRequest {
+        fresh_decision: false,
+        caller_api_key_id: None,
+        approval_protocol: None,
+        grant_expiry_days_snapshot: None,
         org_policy: None,
         activity_outcome: None,
         activity_execution: None,
@@ -389,7 +403,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         requester_type: "api_key".into(),
         requester_id: key_row.id.clone(),
         requester_label: Some(label(&key_row.name)),
-        operation_summary: format!("{} {}", effect.method, label(effect.path)),
+        operation_summary: operation_label(effect.method, effect.path),
         action_description: Some("Review an execution permission".into()),
         http_method: Some(effect.method.into()),
         resource: Some(label(effect.path)),

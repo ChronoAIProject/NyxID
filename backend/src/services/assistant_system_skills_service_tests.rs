@@ -1643,6 +1643,8 @@ async fn nyxbot_and_specialist_read_same_proxy_key_without_ornn_grant_and_previe
             .insert_one(
                 crate::models::service_approval_config::ServiceApprovalConfig {
                     approvers: Default::default(),
+                    disabled: false,
+                    grant_expiry_days: None,
                     id: uuid::Uuid::new_v4().to_string(),
                     user_id: f.owner.clone(),
                     service_id: service.id.clone(),
@@ -2376,6 +2378,7 @@ async fn flag_lookup_failure_preserves_runtime_availability_without_guidance() {
     assert!(guidance_flags(db, &f.owner, false).await.is_err());
     let (sender, _) = tokio::sync::broadcast::channel(32);
     let mut events = runtime::Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -2455,6 +2458,7 @@ async fn malformed_platform_configuration_fails_runtime_preparation_before_egres
     .unwrap();
     let (sender, _) = tokio::sync::broadcast::channel(32);
     let mut events = runtime::Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -2632,6 +2636,8 @@ async fn catalog_pin_dispatch_check(via_node: bool) {
         db.collection(crate::models::service_approval_config::COLLECTION_NAME)
             .insert_one(ServiceApprovalConfig {
                 approvers: Default::default(),
+                disabled: false,
+                grant_expiry_days: None,
                 id: uuid::Uuid::new_v4().to_string(),
                 user_id: f.owner.clone(),
                 service_id: catalog.id.clone(),
@@ -3080,6 +3086,20 @@ async fn flag_off_settings_omit_mode_from_all_response_surfaces() {
     .unwrap();
     assert!(
         list["limits"]
+            .get("system_skills_for_specialists")
+            .is_none()
+    );
+    let (read, error) =
+        assistant_team::execute_tool(&f.state, &f.chat, "nyxid__get_settings", &json!({})).await;
+    assert!(!error, "{read}");
+    assert!(read.get("system_skills_for_specialists").is_none());
+    assert!(
+        read["limits"]
+            .get("system_skills_for_specialists")
+            .is_none()
+    );
+    assert!(
+        super::super::assistant_team_tools::schema("update_settings")["properties"]
             .get("system_skills_for_specialists")
             .is_none()
     );

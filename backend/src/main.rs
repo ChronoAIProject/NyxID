@@ -34,6 +34,7 @@ mod startup_signal_tests;
 mod telemetry;
 mod telemetry_erasure_cli;
 mod turn_trace;
+mod unique_json;
 
 #[cfg(test)]
 mod test_utils;
@@ -494,6 +495,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Create or disable the environment-managed browser SSO registration.
+    BrowserSsoClient {
+        #[arg(long)]
+        disable: bool,
+    },
+    /// Bind an upstream subject to an existing local person.
+    BrowserSsoEnroll {
+        #[arg(long)]
+        subject: uuid::Uuid,
+        #[arg(long)]
+        user: uuid::Uuid,
+        #[arg(long)]
+        remove: bool,
+    },
     /// Authenticate with a NyxID server and print an access token.
     Login(login_cli::LoginArgs),
     /// SSH client helper commands for certificate issuance and ProxyCommand integration.
@@ -658,6 +673,9 @@ async fn server_run(cli: Cli) {
     let db = db::create_connection(&config)
         .await
         .expect("Failed to connect to database");
+    let browser_cutover = mw::browser_cookies::resolve_configuration(&db, &mut config)
+        .await
+        .expect("Failed to resolve browser cookie configuration");
     #[cfg(all(test, unix))]
     startup_signal_tests::at_step("database_ready").await;
     if let Some(signals) = &startup_signals
@@ -693,6 +711,35 @@ async fn server_run(cli: Cli) {
             .await
             .expect("Key lifecycle initialization fence changed");
         return;
+    }
+    match post_db_command.as_ref() {
+        Some(Commands::BrowserSsoClient { disable }) => {
+            let result = services::browser_sso_provider::provision(&db, &config, *disable).await;
+            initialization
+                .finish(&db)
+                .await
+                .expect("Key lifecycle initialization fence changed");
+            result.expect("Could not provision browser SSO client");
+            return;
+        }
+        Some(Commands::BrowserSsoEnroll {
+            subject,
+            user,
+            remove,
+        }) => {
+            let result = async {
+                services::browser_sso_rp::initialize(&db, &config).await?;
+                services::browser_sso_rp::enroll(&db, &config, *subject, *user, *remove).await
+            }
+            .await;
+            initialization
+                .finish(&db)
+                .await
+                .expect("Key lifecycle initialization fence changed");
+            result.expect("Could not change browser SSO enrollment");
+            return;
+        }
+        _ => {}
     }
     services::platform_help_service::ensure(&db)
         .await
@@ -766,6 +813,18 @@ async fn server_run(cli: Cli) {
             .expect("Key lifecycle initialization fence changed");
         return;
     }
+
+    // Only serving startup activates browser cutover and SSO runtime indexes.
+    // Maintenance commands above retain read-only configuration validation.
+    mw::browser_cookies::initialize_resolved(&db, &mut config, browser_cutover)
+        .await
+        .expect("Failed to initialize browser cookie cutover");
+    services::browser_sso_provider::initialize(&db, &config)
+        .await
+        .expect("Failed to initialize browser SSO provider");
+    services::browser_sso_rp::initialize(&db, &config)
+        .await
+        .expect("Failed to initialize browser SSO relying party");
 
     let jobs = Arc::new(services::job_health::Jobs::new(&config));
     services::billing::exact_migration::spawn(db.clone(), config.billing_exact_cutover_drained);
@@ -2296,6 +2355,38 @@ async fn server_run(cli: Cli) {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), discord_worker).await;
 }
 
+/// Ordinary hooks execute at their own commit boundary. Optional retained
+/// recovery runs only after that work and cannot discard its returned receipts.
+pub(crate) async fn settle_shutdown_turns(
+    state: &AppState,
+) -> errors::AppResult<
+    Vec<(
+        models::assistant_conversation::AssistantConversation,
+        services::assistant_nyxagent::TurnError,
+    )>,
+> {
+    let settled =
+        services::shutdown::drain::settle_remaining_with(state, |row, error| async move {
+            if !services::execution_permission_dispatch::proposals::retained_turn(&row) {
+                handlers::assistant_team::after_turn_boxed(
+                    state.clone(),
+                    row,
+                    String::new(),
+                    Some(error),
+                )
+                .await;
+            }
+        })
+        .await;
+    if let Err(error) = handlers::assistant_team::recover_completion_handoffs(state).await {
+        tracing::warn!(
+            error_code = error.error_code(),
+            "Shutdown retained handoff recovery deferred"
+        );
+    }
+    settled
+}
+
 async fn finish_shutdown(
     state: &AppState,
     drain: &services::shutdown::drain::Drain,
@@ -2315,28 +2406,13 @@ async fn finish_shutdown(
         .await
         .is_ok();
     if stopped {
-        if let Ok(Ok(rows)) = tokio::time::timeout_at(
-            settle_deadline,
-            services::shutdown::drain::settle_remaining(state),
-        )
-        .await
+        if let Ok(Err(error)) =
+            tokio::time::timeout_at(settle_deadline, settle_shutdown_turns(state)).await
         {
-            // The transaction already persisted terminal state. Existing hooks
-            // publish channel/group/trigger delivery, under the same bound.
-            let deliveries = async {
-                use futures::StreamExt;
-                futures::stream::iter(rows)
-                    .for_each_concurrent(16, |(row, error)| {
-                        handlers::assistant_team::after_turn_boxed(
-                            state.clone(),
-                            row,
-                            String::new(),
-                            Some(error),
-                        )
-                    })
-                    .await;
-            };
-            let _ = tokio::time::timeout_at(settle_deadline, deliveries).await;
+            tracing::warn!(
+                error_code = error.error_code(),
+                "Shutdown turn settlement unavailable"
+            );
         }
     } else {
         tracing::warn!("Shutdown tasks did not stop before cleanup deadline");
@@ -3221,6 +3297,7 @@ mod tests {
                 balance_credits: None,
                 dedupe_key: None,
                 wallet_id: None,
+                stripe_payment: None,
                 created_at: chrono::Utc::now(),
             },
             old.billing_ledger().as_slice(),

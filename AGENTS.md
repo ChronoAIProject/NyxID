@@ -116,6 +116,7 @@ Strict separation: `handlers/` -> `services/` -> `models/`
 - 11200-11207 auth-device login: 11200 `AuthDeviceCodeNotFound`, 11201 `AuthDeviceCodeExpired`, 11202 `AuthDeviceCodePending`, 11203 `AuthDeviceCodeSlowDown`, 11204 `AuthDeviceCodeDenied`, 11205 `AuthDeviceCodeAlreadyDelivered`, 11206 `AuthDeviceCodeRateLimited`, 11207 `AuthDeviceUserCodeInvalid`
 - 11300-11305 connect links: 11300 `ConnectLinkNotFound`, 11301 `ConnectLinkExpired`, 11302 `ConnectLinkAlreadyCompleted`, 11303 `ConnectLinkCancelled`, 11304 `ConnectLinkRateLimited`, 11305 `ConnectLinkCompletionInProgress`
 - 11300-11304, 11307 billing (numbers shared with connect links above, which is accepted (#2329); distinguish by the response `error` key): 11300 `InsufficientCredits` (`insufficient_credits`), 11301 `BillingNotConfigured` (`billing_not_configured`), 11302 `BillingProviderUnavailable` (`billing_provider_unavailable`), 11303 `PlanEntitlementRequired` (`plan_entitlement_required`), 11307 `WalletSuspended` (`wallet_suspended`), all HTTP 402; 11304 `AnonymousIncompatibleBilling` (`anonymous_incompatible_billing`, HTTP 400). CMA's unbilled quote exclusion also matches the exact message (`docs/CMA_BILLING.md`).
+- 11308 `WalletPaymentReview` (HTTP 409, `wallet_payment_review`): the wallet is held while a Stripe payment mismatch or reversal is reviewed.
 - 11500 `GrantCascadeConfirmationRequired` (HTTP 409)
 - 11600-11606 triggers: 11600 `TriggerNotFound`, 11601 `TriggerSecretInvalid`, 11602 `TriggerRateLimited`, 11603 `TriggerPayloadTooLarge`, 11604 `TriggerDeliveryUnsupported`, 11605 `TriggerDeliveryFailed`, 11606 `TriggerDeliveryRecordNotFound`
 - 11700 `RequestBodyTooLarge` (HTTP 413): a bounded proxy or forwarding ingress exceeded its configured byte limit
@@ -127,6 +128,7 @@ Strict separation: `handlers/` -> `services/` -> `models/`
 - 12103 `AssistantModelUnavailable` (HTTP 400, `model_unavailable`): a NyxBot model selection names a model NyxAgent's live list does not offer; turn-time upstream model rejections settle with the same `model_unavailable` code.
 - 12104 `AssistantModelAuthorityChanged` (HTTP 403, `model_authority_changed`): an admitted model connection or execution authority changed; review completed actions before retrying. Action access-mode changes alone do not revoke model consent.
 - 12105 `OrgAgentAccessAuthoringUnavailable` (HTTP 403, `org_agent_access_authoring_unavailable`): the rollout flag or fleet readiness prevents changes to specialist access lists.
+- 12106 `AttachmentExtractionUnavailable` (HTTP 503, `attachment_extraction_unavailable`): the attachment extraction worker failed to start, exchange or finish, or ran out of memory; retry the upload. Real parser refusals keep HTTP 400. Not counted by the client refusal throttle.
 - 12200 `AdminUsageQueryTimeout` (HTTP 503): bounded admin usage aggregation timed out; retry with a narrower window or filters.
 - 12300 `WorkspaceDestinationsNotActivated` (HTTP 503): incomplete automatic Drive/Workspace editor reconciliation; excluded from proxy-fault telemetry
 - 12400-12422 machine nodes: 12400 `MachineCapabilityDisabled`, 12401 `MachineNotAllowed`, 12402 `MachinePathOutsideRoots`, 12403 `MachineJobNotFound`, 12404 `MachineConfirmationPending`, 12405 `MachineConfirmationDeclined`, 12406 `MachineComputerUnavailable`, 12407 `MachineLimitExceeded`, 12408 `MachineOwnerInControl`, 12409 `MachineNotIsolated`, 12410 `MachineLoginNotFound`, 12411 `MachineLoginOriginMismatch`, 12412 `MachineLoginWrongField`, 12413 `MachineBrowserUnavailable`, 12414 `MachineDriverRestarting`, 12415 `MachineComputerPermissionMissing`, 12416 `MachineComputerToolUnsupported`, 12417 `MachineDisplayUnavailable`, 12418 `MachineTurnStopped`, 12419 `MachineAuthorityUnsupported`, 12420 `MachinePermissionRevoked`, 12421 `MachineAuthorityStale`, 12422 `MachineAuthorityBusy`. Nodes also use 12419 for `separated_context_unavailable` and 12421 for `context_quarantine_pending`.
@@ -139,6 +141,8 @@ Strict separation: `handlers/` -> `services/` -> `models/`
 - 13301 `MonitoringNotConfigured` (HTTP 404, `monitoring_not_configured`): `CHRONO_PROBE_URL` is unset or invalid; monitoring UI stays hidden.
 - 13302 `DiagnosticNotReady` (HTTP 409, `diagnostic_not_ready`, `Retry-After: 1`): a diagnostic handle is not ready for redemption; retry without treating it as a server fault.
 - 13400-13401 crash reporting: 13400 `CrashReportingUnavailable` (HTTP 404, `crash_reporting_unavailable`); 13401 `CrashReportConsentRequired` (HTTP 403, `crash_report_consent_required`).
+- 13500 `LarkTransferUnavailable` (HTTP 503, `lark_transfer_unavailable`): a proven connection refusal for the fixed direct Lark Upload All request sent no upload bytes; review the transfer again before retrying. Excluded from proxy-fault telemetry.
+- 13600 `CreditTransferUnsupported` (HTTP 501, `credit_transfer_unsupported`): the compatible atomic purchased transfer and targeted lot expiry capability is unavailable.
 - 12500-12502 assistant voice: 12500 `VoiceQueueFull` (HTTP 429), 12501 `VoiceProviderUnavailable` (HTTP 503), 12502 `VoiceApprovalUnsupported` (HTTP 403).
 
 ### 4. Frontend Patterns
@@ -839,7 +843,7 @@ Approvals for both engines. Setup/pairing stay in `AssistantShell`; the desktop 
 standalone under `/assistant/machines/{id}/desktop`. Studio Nodes shows only a
 read-only machine summary linking to assistant settings; Developer → Triggers
 retains secrets/replay. `/automations` redirects with `setup` and `agent` intact.
-Account data (Settings with all seven tabs, Billing & Usage when available, and
+Account data (Settings with seven categories, Billing & Usage when available, and
 NyxBot settings for the NyxAgent engine) opens as URL-driven modals over the
 current assistant view using `?panel=` and namespaced `panelTab`/filter keys,
 never as in-shell pages. The assistant has no desktop top bar: the sidebar column
@@ -854,6 +858,18 @@ connection/setup flows keep their existing presentation. Studio `/settings` and
 `/billing` remain available. Lago checkout returns to `/billing` (as configured in
 `docs/LAGO_SETUP.md`), even when started in the assistant.
 Server-generated browser URLs use `services::assistant_links::AssistantPage`.
+Account Settings uses a sidebar and content pane at >=42rem available width,
+with Profile, Security, Sessions, Notifications and Privacy above Display and MCP;
+smaller layouts use a summary root and retained drill-in pages. Notifications
+mounts lazily on first visit. NyxBot settings has Permissions, Tasks & specialists
+(including human-only, feature-gated built-in specialist skills), Automations,
+Notifications and Chats & channels. Billing & Usage retains its tabs with focused
+detail pages; organization funding lives on `billing/topup` and root Add credits
+keeps personal-wallet readiness independent of usage-history loading. The settings
+tools read settings, update only safe owner-requested fields, and link sections;
+authority widening is refused atomically. Agent Details keeps its five canonical
+tabs (`overview`, `grants`, `skills`, `memory`, `channels`) and its machine links.
+See `docs/chat/05-frontend-ui.md` and `docs/chat/09-nyxbot-orchestrator.md`.
 Machine web tasks use `nyx__machine_browser`; secure browser DevTools and arbitrary script evaluation are disabled. The separate dev browser is for debugging and has no saved-login access. Explicit NyxAgent budget/time errors continue the same session under `max_auto_continuations`; Stop must fence the turn and cancel node jobs/gateway work. Machine error codes 12413–12418 distinguish browser/driver/display/restart/stop states.
 
 Machine updates: `machine_update_service` owns durable policy/attempt/watch state;
@@ -980,3 +996,5 @@ Organization specialist use and maintenance follow independent per-person lists 
 Gateway reply-target retries (#2566) accept exact 409 `routed_reply_in_progress`, any 5xx, no HTTP response, and unreadable/unparseable 2xx; only the exact 409 proves admission. A 2xx with valid JSON and an explicit unconfirmed, missing or unknown outcome is terminal. Reuse the event preparation claim, frozen request/target/key and bounded deadline, with outer `unknown` plus a pending receipt marker. Write receipt marker v2, upgrade v1 on acquire, and recover stale `sending` only with the committed target and frozen request hash v1, anchored on original `checked_at`. Every pending receipt lookup is `started`; terminal uncertainty is `unconfirmed`. Legacy unkeyed operations and other transports never re-ask uncertain outcomes. Provider POST admission records at most 32 `dispatch_identity.keys` aliases; lookup is observational, including auth (no key touch or org cleanup), and is the only reader of automatic `nyxbot:gateway-reply-arbitration-v1` readiness. Replay and the effect barrier contend atomically, including `preparing_text`; local ownership returns empty completed recovery. See `docs/CHANNEL_EVENT_GATEWAY.md#reply-target-receipts-and-dispatch-lookup`.
 
 Relay admissions without stored turn output (including followed threads) retain a 24-hour, versioned event `response_read` mapping and the resolved `thread_reply` choice. GET/events/repeated POST observe turn settlement with empty completed output; never set `gateway_response_id`, claim replay/stream ownership or change turn delivery through these reads. Valid four-key metadata plus a binding and existing gateway recovery advertisement enable the queued id/sequence-0 acceptance prefix and `X-CMA-Response-ID`; preserve `thread_reply` on original and replayed created frames. No-turn replies under that prefix retain the existing encrypted `Payload` separately on the event: only the original command exposes that output and only the gateway parent delivers it; NyxID's sender never sends it. Aliases remain empty. For fixed refusals on prepared org threads, bind the exact text and source to the terminal no-turn event. Both gateway consumers must claim the same notice receipt and recheck live sender, binding, route and thread access. Guest wallet, credit and service grants do not gate a fixed notice. No new readiness capability or backfill. See `docs/CHANNEL_EVENT_GATEWAY.md#locally-delivered-response-lifecycle-2588`.
+
+Organization credit funding: purchased transfers require the pinned atomic Lago `wallet-transfer-v1` overlay; never substitute generic void/grant operations. Enable `experimental:org-credit-funding` and issuer `allow_org_transfer` only after automatic fleet convergence activates `billing:org-credit-funding-v1`. See [the funding contract](docs/plans/org-credit-funding.md).

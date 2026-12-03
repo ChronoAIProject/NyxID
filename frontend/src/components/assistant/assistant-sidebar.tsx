@@ -42,7 +42,6 @@ import { ChatKindIcon } from "@/components/assistant/nyxbot-channel-chats";
 import type { AssistantAgent, AssistantGroup } from "@/schemas/assistant-nyxagent";
 import {
   Activity,
-  Box,
   Building2,
   ChevronRight,
   ChevronsUpDown,
@@ -403,7 +402,7 @@ export interface SidebarAgents {
   /** Open an agent's details sheet; the row's hover menu offers it. */
   readonly onAgentDetails?: (agentId: string) => void;
   /** Create an agent: personal, or owned by an organization. */
-  readonly onNewAgent: (owner: "personal" | "org") => void;
+  readonly onNewAgent: (owner: "personal" | "org", opener?: HTMLElement | null) => void;
   /** Offer organization ownership in "Create agent". */
   readonly canCreateOrgAgent?: boolean;
   /** The NyxBot home is open. */
@@ -421,7 +420,7 @@ export interface SidebarGroups {
   readonly selectedGroupId?: string;
   readonly loading?: boolean;
   readonly onSelectGroup: (groupId: string) => void;
-  readonly onNewGroup: () => void;
+  readonly onNewGroup: (opener?: HTMLElement | null) => void;
   /** Crews with unread notifications; collaboration groups keep their own badge. */
   readonly unreadGroupIds?: ReadonlySet<string>;
 }
@@ -947,17 +946,20 @@ function CreateAgentMenu({
   compact = false,
 }: {
   readonly agents: SidebarAgents;
-  readonly onNewCrew?: () => void;
+  readonly onNewCrew?: (opener?: HTMLElement | null) => void;
   /** An icon button for the sidebar rail. */
   readonly compact?: boolean;
 }) {
   useUiTranslation();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const openingDialog = useRef(false);
   return (
     <>
-      <DropdownMenu>
+      {/* Creation opens a modal dialog; the menu must not retain a second pointer lock. */}
+      <DropdownMenu modal={false} onOpenChange={open => { if (open) openingDialog.current = false; }}>
         <DropdownMenuTrigger asChild>
           {compact ? (
-            <button data-icon-button=""
+            <button ref={trigger} data-icon-button=""
               data-tour="create-agent"
               type="button"
               aria-label={translateUi("Create new agent")}
@@ -969,6 +971,7 @@ function CreateAgentMenu({
           ) : (
             /* Styled like a Workspace destination. */
             <button
+              ref={trigger}
               type="button"
               // The dialogs are rendered by this sidebar; closing the mobile
               // drawer would unmount them.
@@ -981,15 +984,15 @@ function CreateAgentMenu({
             </button>
           )}
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" side={compact ? "right" : undefined} className="min-w-[200px]">
-          <DropdownMenuItem onSelect={() => agents.onNewAgent("personal")}>
+        <DropdownMenuContent align="start" side={compact ? "right" : undefined} className="min-w-[200px]" onCloseAutoFocus={event => { if (openingDialog.current) event.preventDefault(); }}>
+          <DropdownMenuItem onSelect={() => { openingDialog.current = true; agents.onNewAgent("personal", trigger.current); }}>
             <User aria-hidden="true" />{translateUi("Personal agent")}</DropdownMenuItem>
           {agents.canCreateOrgAgent ? (
-            <DropdownMenuItem onSelect={() => agents.onNewAgent("org")}>
+            <DropdownMenuItem onSelect={() => { openingDialog.current = true; agents.onNewAgent("org", trigger.current); }}>
               <Building2 aria-hidden="true" />{translateUi("Organization agent")}</DropdownMenuItem>
           ) : null}
           {onNewCrew ? (
-            <DropdownMenuItem onSelect={onNewCrew}>
+            <DropdownMenuItem onSelect={() => { openingDialog.current = true; onNewCrew(trigger.current); }}>
               <Users aria-hidden="true" />{translateUi("Crew")}</DropdownMenuItem>
           ) : null}
         </DropdownMenuContent>
@@ -1099,7 +1102,6 @@ export function AssistantSidebar({
   );
   const counts = useAssistantWorkspaceCounts();
   const workspacePreview = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_PREVIEW);
-  const cmaEnabled = useFeature(FEATURE_FLAG.ASSISTANT_CMA_SANDBOXES);
   const pluginsActive = activeView === "plugins";
   const approvalsActive = activeView === "approvals";
   const [deleteTarget, setDeleteTarget] = useState<Conversation | undefined>();
@@ -1262,7 +1264,6 @@ export function AssistantSidebar({
               get label() { return translateUi("Machines"); },
               icon: MachinesGlyph,
             },
-            ...(cmaEnabled ? [{ view: "sandboxes", to: "/assistant/sandboxes", label: "Sandboxes", icon: Box }] as const : []),
           ] as const
         ).map((item) => (
           <Link
@@ -1531,13 +1532,11 @@ function SidebarRail({
 }) {
   useUiTranslation();
   const homeActive = agents ? Boolean(agents.homeActive) : false;
-  const cmaEnabled = useFeature(FEATURE_FLAG.ASSISTANT_CMA_SANDBOXES);
   const iconClass = (active: boolean) => cn("h-4 w-4", active && "text-nyx-secondary-400");
   const linkClass = (active: boolean) => cn(RAIL_BUTTON, active && "bg-overlay-strong text-foreground");
   const destinations = [
     { view: "automations", to: "/assistant/automations", get label() { return translateUi("Automations"); }, icon: AutomationsGlyph },
     { view: "machines", to: "/assistant/machines", get label() { return translateUi("Machines"); }, icon: MachinesGlyph },
-    ...(cmaEnabled ? [{ view: "sandboxes", to: "/assistant/sandboxes", label: "Sandboxes", icon: Box }] as const : []),
     { view: "plugins", to: "/assistant/plugins", label: "Plugins", icon: PluginsGlyph },
   ] as const;
   const liveAgents = (agents?.agents ?? []).filter((agent) => agent.status !== "destroyed");

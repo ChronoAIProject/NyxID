@@ -80,6 +80,7 @@ impl AppError {
             | Self::AssistantTurnActive
             | Self::VoiceQueueFull
             | Self::VoiceProviderUnavailable
+            | Self::AttachmentExtractionUnavailable
             | Self::MonitoringUnavailable
             | Self::MonitoringNotConfigured
             | Self::DiagnosticNotReady
@@ -147,6 +148,7 @@ impl AppError {
             | Self::NodeCredentialDestinationMismatch
             | Self::NodeHttpSignatureUnsupported
             | Self::WorkspaceDestinationsNotActivated
+            | Self::LarkTransferUnavailable
             | Self::WsProxyDownstream(_)
             | Self::ClientDisconnected
             | Self::PendingCredentialPubkeyAwaiting(_)
@@ -256,10 +258,12 @@ impl AppError {
             | Self::InsufficientCredits
             | Self::BillingNotConfigured(_)
             | Self::BillingProviderUnavailable(_)
+            | Self::CreditTransferUnsupported(_)
             | Self::ManagedExecutionPending(_)
             | Self::ErasurePreparing
             | Self::PlanEntitlementRequired(_)
-            | Self::WalletSuspended => false,
+            | Self::WalletSuspended
+            | Self::WalletPaymentReview => false,
         };
         counted
             && self.status_code().is_client_error()
@@ -283,6 +287,7 @@ mod tests {
             AppError::AssistantTurnActive,
             AppError::VoiceQueueFull,
             AppError::VoiceProviderUnavailable,
+            AppError::AttachmentExtractionUnavailable,
             AppError::MonitoringUnavailable,
             AppError::MonitoringNotConfigured,
             AppError::DiagnosticNotReady,
@@ -333,6 +338,7 @@ mod tests {
             AppError::NodeHttpSignatureUnsupported,
             AppError::NodeCredentialDestinationMismatch,
             AppError::WorkspaceDestinationsNotActivated,
+            AppError::LarkTransferUnavailable,
             AppError::WsProxyDownstream("synthetic".into()),
             AppError::ClientDisconnected,
             AppError::PendingCredentialPubkeyAwaiting("synthetic".into()),

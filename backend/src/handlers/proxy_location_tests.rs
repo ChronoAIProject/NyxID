@@ -187,8 +187,14 @@ async fn check_locations(node_routed: bool) {
             .unwrap();
             let store = CredentialStore::from_config_with_backend(&config, &backend).unwrap();
             node_tasks = Some(
-                start_node_executor_with_credentials(state.clone(), &node, store, cases.len())
-                    .await,
+                start_node_executor_with_credentials(
+                    state.clone(),
+                    &node,
+                    store,
+                    cases.len(),
+                    None,
+                )
+                .await,
             );
         }
         for (case, status, _, expected) in &cases {

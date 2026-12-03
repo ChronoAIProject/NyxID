@@ -613,7 +613,7 @@ fn ranking_stages(params: &UsageParams) -> Vec<Document> {
     ]
 }
 
-fn query_error(error: mongodb::error::Error) -> AppError {
+pub(crate) fn query_error(error: mongodb::error::Error) -> AppError {
     if matches!(error.kind.as_ref(), mongodb::error::ErrorKind::Command(command) if command.code == 50)
     {
         AppError::AdminUsageQueryTimeout

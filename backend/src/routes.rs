@@ -657,8 +657,13 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/disable", post(handlers::mfa::disable));
 
     let auth_routes = Router::new()
+        .route("/browser-sso/start", get(handlers::browser_sso::start))
+        .route(
+            "/browser-sso/callback",
+            get(handlers::browser_sso::callback),
+        )
         .route("/register", post(handlers::auth::register))
-        .route("/login", post(handlers::auth::login))
+        .route("/login", post(handlers::auth::login_http))
         .route("/logout", post(handlers::auth::logout))
         .route("/refresh", post(handlers::auth::refresh))
         .route("/cli-token", post(handlers::auth::cli_token))
@@ -967,6 +972,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/callback/continuation/{id}",
             post(handlers::user_tokens::preview_connector_continuation),
+        )
+        .route(
+            "/callback/continuation/{id}/resume",
+            get(handlers::user_tokens::resume_connector_continuation),
         )
         .route(
             "/callback/continuation/{id}/confirm",
@@ -1606,6 +1615,22 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/billing/rates", get(handlers::admin_billing::get_rates))
         .route(
+            "/billing/stripe/enroll",
+            post(handlers::admin_billing::enroll_stripe_wallet),
+        )
+        .route(
+            "/billing/stripe/purchases/{purchase_id}/reversals",
+            get(handlers::admin_billing::list_stripe_reversals),
+        )
+        .route(
+            "/billing/stripe/purchases/{purchase_id}/reversals/{provider_id}",
+            post(handlers::admin_billing::resolve_stripe_reversal),
+        )
+        .route(
+            "/billing/stripe/purchases/{purchase_id}/reversals/{provider_id}/finance-correction",
+            put(handlers::admin_billing::acknowledge_stripe_finance_correction),
+        )
+        .route(
             "/billing/cma-rate-cards",
             get(handlers::admin_sandbox_rates::list).post(handlers::admin_sandbox_rates::publish),
         )
@@ -1809,6 +1834,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route_layer(axum::Extension(crate::mw::auth::OAuthConsentRoute))
         .route("/par", post(handlers::oauth::pushed_authorization_request))
         .route("/token", post(handlers::oauth::token))
+        .route("/browser-sso/status", post(handlers::browser_sso::status))
         .route(
             "/bindings",
             get(handlers::oauth::list_bindings_by_external_subject),
@@ -1871,6 +1897,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
 
     // Approval management (human-only; status polling is in api_v1_delegated)
     let approval_routes = Router::new()
+        .route(
+            "/capabilities",
+            get(handlers::approvals::authoring_capabilities),
+        )
         .route(
             "/requests",
             get(handlers::approvals::list_requests).post(handlers::approvals::create_request),
@@ -2237,9 +2267,45 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         );
 
     let billing_routes = Router::new()
+        .route(
+            "/funding-links",
+            get(handlers::billing_funding_links::list)
+                .post(handlers::billing_funding_links::create),
+        )
+        .route(
+            "/funding-links/{id}",
+            put(handlers::billing_funding_links::update),
+        )
+        .route(
+            "/funding-links/{id}/attach",
+            post(handlers::billing_funding_links::attach),
+        )
+        .route(
+            "/funding-links/{id}/pause",
+            post(handlers::billing_funding_links::pause),
+        )
+        .route(
+            "/funding-links/{id}/resume",
+            post(handlers::billing_funding_links::resume),
+        )
+        .route(
+            "/funding-links/{id}/disconnect",
+            post(handlers::billing_funding_links::disconnect),
+        )
+        .route(
+            "/transfers/sources",
+            get(handlers::billing_transfers::sources),
+        )
+        .route(
+            "/transfers",
+            get(handlers::billing_transfers::list).post(handlers::billing_transfers::create),
+        )
+        .route("/transfers/{id}", get(handlers::billing_transfers::detail))
         .route("/executions", get(handlers::managed_executions::list))
         .route("/executions/{id}", get(handlers::managed_executions::get))
         .route("/usage", get(handlers::billing::get_usage))
+        .route("/usage/turns", get(handlers::billing::get_turn_usage))
+        .route("/work-export", get(handlers::billing::work_export::export))
         .route(
             "/wallet",
             get(handlers::billing::get_wallet).post(handlers::billing::provision_wallet),
@@ -2247,6 +2313,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/wallet/view", get(handlers::billing::view_wallet))
         .route("/topup", post(handlers::billing::create_topup))
         .route("/topups", get(handlers::billing::list_topups))
+        .route(
+            "/topups/{order_id}/document",
+            get(handlers::billing::download_stripe_purchase),
+        )
+        .route(
+            "/stripe-portal",
+            post(handlers::billing::create_stripe_portal),
+        )
         .route("/bill", get(handlers::billing::get_bill))
         .route("/invoices", get(handlers::billing::list_invoices))
         .route("/benefits", get(handlers::billing_benefits::get))
@@ -2970,6 +3044,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/nyxagent/drafts", post(handlers::assistant_uploads::draft))
         .route(
+            "/nyxagent/skill-templates/{slug}/start",
+            post(handlers::agent_skills::start_template)
+                .layer(axum::extract::DefaultBodyLimit::max(256)),
+        )
+        .route(
             "/nyxagent/conversations/{id}/attachments",
             post(handlers::assistant_uploads::upload),
         )
@@ -3275,6 +3354,20 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .delete(handlers::assistant_group::delete_group),
         )
         .route(
+            "/nyxagent/groups/{id}/task-proposals/{source}/decision",
+            post(handlers::assistant_group_tasks::decide_proposal),
+        )
+        .route(
+            "/nyxagent/groups/{id}/tasks",
+            get(handlers::assistant_group_tasks::list)
+                .post(handlers::assistant_group_tasks::create),
+        )
+        .route(
+            "/nyxagent/groups/{id}/tasks/{task}",
+            get(handlers::assistant_group_tasks::get)
+                .patch(handlers::assistant_group_tasks::update),
+        )
+        .route(
             "/nyxagent/groups/{id}/messages",
             get(handlers::assistant_group::list_messages)
                 .post(handlers::assistant_group::post_message),
@@ -3453,6 +3546,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
 
     // Routes that BLOCK service account tokens (human-only endpoints)
     let api_v1_human_only = Router::new()
+        .route(
+            "/zoho-lark-transfers/review",
+            post(handlers::zoho_lark_transfer::review).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/zoho-lark-transfers/{id}/confirm",
+            post(handlers::zoho_lark_transfer::confirm).layer(DefaultBodyLimit::max(128)),
+        )
         .route(
             "/triggers/{id}/runs/{run_id}/cancel",
             post(handlers::triggers::cancel_run),
@@ -4088,7 +4189,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     // Webhook routes -- unauthenticated (verified by secret token)
     let webhook_routes = Router::new()
         .route("/telegram", post(handlers::webhooks::telegram_webhook))
-        .route("/lago", post(handlers::billing::lago_webhook));
+        .route("/lago", post(handlers::billing::lago_webhook))
+        .route(
+            "/stripe-billing",
+            post(handlers::billing::stripe_billing_webhook),
+        );
     let trigger_webhook_routes = Router::new()
         .route(
             "/{trigger_id}",
@@ -4254,7 +4359,22 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     let (public_oauth, private) = if let Some(state) = router_state.as_ref() {
         let layer =
             middleware::from_fn_with_state(state.clone(), crate::mw::cookie_domain::middleware);
-        (public_oauth.layer(layer.clone()), private.layer(layer))
+        let browser =
+            middleware::from_fn_with_state(state.clone(), crate::mw::browser_cookies::middleware);
+        (
+            {
+                let public = public_oauth.layer(layer.clone()).layer(browser.clone());
+                if state.config.browser_sso.isolated_cookies {
+                    public.layer(middleware::from_fn_with_state(
+                        state.clone(),
+                        crate::mw::csrf::browser_csrf_middleware,
+                    ))
+                } else {
+                    public
+                }
+            },
+            private.layer(layer).layer(browser),
+        )
     } else {
         (public_oauth, private)
     };

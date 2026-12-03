@@ -260,6 +260,9 @@ pub enum CreditGrantCommands {
         /// Make this grant usable with every service
         #[arg(long)]
         all_services: bool,
+        /// Allow the selected personal recipient to contribute credits to an organization
+        #[arg(long)]
+        allow_org_transfer: bool,
         /// Optional grant expiry in RFC3339
         #[arg(long)]
         expires_at: Option<String>,
@@ -290,6 +293,89 @@ pub enum CreditGrantCommands {
     Revoke {
         /// Credit grant UUID to revoke
         grant_id: String,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum FundingLinkCommands {
+    /// View your sponsorship links or an administered organization's links
+    #[command(visible_alias = "list")]
+    Show {
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        include_revoked: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Offer or edit a sponsorship from your personal credits
+    #[command(visible_aliases = ["create", "update"])]
+    Set {
+        #[arg(long)]
+        org: String,
+        #[arg(long, visible_alias = "id", requires = "expected_revision")]
+        link_id: Option<String>,
+        #[arg(long, requires = "link_id")]
+        expected_revision: Option<i64>,
+        #[arg(long, value_delimiter = ',', value_parser = ["grant", "wallet"])]
+        sources: Vec<String>,
+        #[arg(long)]
+        threshold: String,
+        #[arg(long)]
+        amount: String,
+        #[arg(long)]
+        total_limit: String,
+        #[arg(long, value_parser = ["daily", "weekly", "monthly"], requires = "period_limit")]
+        period: Option<String>,
+        #[arg(long, requires = "period")]
+        period_limit: Option<String>,
+        #[arg(long)]
+        expires_at: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        cooldown_secs: i64,
+        #[arg(long)]
+        attach_now: bool,
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        auth: Box<AuthArgs>,
+    },
+    /// Accept the exact version of a donor's offer as an organization administrator
+    Attach {
+        id: String,
+        #[arg(long)]
+        expected_consent_revision: i64,
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Pause automatic contributions
+    Pause {
+        id: String,
+        #[arg(long)]
+        expected_revision: i64,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Resume automatic contributions under existing consent
+    Resume {
+        id: String,
+        #[arg(long)]
+        expected_revision: i64,
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Disconnect a donor's sponsorship
+    #[command(visible_alias = "disconnect")]
+    Revoke {
+        id: String,
+        #[arg(long)]
+        expected_revision: i64,
         #[command(flatten)]
         auth: AuthArgs,
     },

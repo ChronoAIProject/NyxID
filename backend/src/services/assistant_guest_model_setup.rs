@@ -646,6 +646,7 @@ async fn run_inner(
         ),
         permit,
         super::assistant_nyxagent_runtime::Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,
