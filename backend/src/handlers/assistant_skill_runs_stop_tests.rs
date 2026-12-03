@@ -1798,9 +1798,9 @@ async fn retained_skill_stop_fences_settlement_and_preserves_successor_resources
         }).await.unwrap();
         let events = vec![
             doc! {"id": &old_watch,"kind":crate::services::async_service_operation::EVENT_KIND,
-                "text":"old result", "created_at":bson::DateTime::now()},
+            "text":"old result", "created_at":bson::DateTime::now()},
             doc! {"id": &next_watch,"kind":crate::services::async_service_operation::EVENT_KIND,
-                "text":"successor result", "created_at":bson::DateTime::now()},
+            "text":"successor result", "created_at":bson::DateTime::now()},
         ];
         h.state
             .db
