@@ -225,15 +225,15 @@ beforeEach(() => {
   }));
   state.mockUser = person;
   state.logout.mockReset();
+  useAuthStore.getState().setUser(person);
   useAuthStore.setState({
-    isAuthenticated: true,
     isLoading: false,
-    user: person,
   });
 });
 afterEach(async () => {
   cleanup();
   await appI18n.changeLanguage("en");
+  useAuthStore.getState().setUser(null);
   useAuthStore.setState(originalAuth);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -275,10 +275,12 @@ it.each(["/dashboard", "/dashboard?explicit=1"])(
     useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: false });
     const assign = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
     const returnTo = `${window.location.origin}${path}`;
-    await open(path);
+    const signedOut = await open(path);
 
     const loginPath = `/login?return_to=${encodeURIComponent(returnTo)}`;
-    expect(assign).toHaveBeenCalledWith(loginPath);
+    expect(signedOut.state.location.pathname).toBe("/login");
+    expect(signedOut.state.location.search).toEqual({ return_to: returnTo });
+    expect(assign).not.toHaveBeenCalled();
     cleanup();
 
     const previousUrl = window.location.href;
@@ -446,9 +448,11 @@ it.each(["settings", "billing", "nyxbot"])("preserves a signed-out %s panel for 
   const assign = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
   const path = `/assistant?panel=${panel}&panelTab=security`;
   const router = await open(path);
-  expect(assign).toHaveBeenCalledWith(`/login?return_to=${encodeURIComponent(`${window.location.origin}${path}`)}`);
-  expect(router.state.location.searchStr).toBe(path.slice(path.indexOf("?")));
-  expect(screen.getByRole("button", { name: "Open chats" })).toBeInTheDocument();
+  expect(router.state.location.pathname).toBe("/login");
+  expect(router.state.location.search).toEqual({ return_to: `${window.location.origin}${path}` });
+  expect(assign).not.toHaveBeenCalled();
+  expect(screen.getByRole("heading", { name: "Login route content" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Open chats" })).not.toBeInTheDocument();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
@@ -723,8 +727,10 @@ it.each(["settings", "billing", "nyxbot"])("preserves signed-out %s deep links i
   const assign = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
   const path = `/assistant?panel=${panel}`;
   const router = await open(path);
-  expect(assign).toHaveBeenCalledWith(`/login?return_to=${encodeURIComponent(`${window.location.origin}${path}`)}`);
-  expect(router.state.location.search).toMatchObject({ panel });
+  expect(router.state.location.pathname).toBe("/login");
+  expect(router.state.location.search).toEqual({ return_to: `${window.location.origin}${path}` });
+  expect(assign).not.toHaveBeenCalled();
+  expect(screen.getByRole("heading", { name: "Login route content" })).toBeVisible();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 

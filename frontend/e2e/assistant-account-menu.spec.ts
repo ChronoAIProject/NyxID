@@ -87,6 +87,11 @@ test.beforeEach(async ({ page, context }) => {
   );
   const fixtures: Record<string, unknown> = {
     "/billing/wallet/readiness": billingReadiness(billingWallet({ owner_id: BILLING_ACTOR_ID })),
+    "/billing/profile": {
+      owner_id: BILLING_ACTOR_ID, version: 0, customer_type: "individual", legal_name: null,
+      registration_number: null, tax_id: null, address: null, source: "user_profile",
+      updated_at: null, lago_sync_status: "not_provisioned", lago_synced_version: 0, lago_synced_at: null,
+    },
     "/billing/benefits": billingBenefitPreview(),
     "/billing/usage": { ...billingUsage([billingRow({ model: "Example model", api_key_name: "Chat agent", api_key_id: "key-1" })]), owner_id: BILLING_ACTOR_ID },
     "/billing/grants": { grants: [billingGrant()], page: 1, per_page: 10, total: 1 },

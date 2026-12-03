@@ -1,4 +1,4 @@
-import type { Page, Route } from "@playwright/test";
+import { test, type Page, type Route } from "@playwright/test";
 import type {
   RemoteMachine,
   RemoteMachineOperation,
@@ -166,6 +166,9 @@ export async function installMachineMock(
   page: Page,
   options: Partial<MachineMock> = {},
 ) {
+  const baseURL = test.info().project.use.baseURL;
+  if (!baseURL) throw new Error("Machine fixtures require an explicit browser baseURL");
+  const appOrigin = new URL(baseURL).origin;
   // Keep unrelated Assistant fixtures while exercising the real access clients.
   await page.addInitScript(() => {
     type Handler = (request: { endpoint: string; init: RequestInit }) => Response | Promise<Response | undefined> | undefined;
@@ -230,7 +233,7 @@ export async function installMachineMock(
   await page.route("**/*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
-    const local = url.origin === "http://localhost:4611";
+    const local = url.origin === appOrigin;
     if (!local) return route.abort("blockedbyclient");
     const api = url.pathname.startsWith("/api/");
     if (!api) {

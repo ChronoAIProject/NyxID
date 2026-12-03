@@ -131,6 +131,19 @@ async function selectMetrics(page: Page, scope: Locator, names: RegExp[]) {
   await picker.getByRole("button", { name: "Done", exact: true }).click();
 }
 
+test("restores an existing session without a presentation hint before entering Billing", async ({ page }) => {
+  await billingApi(page);
+  expect((await page.context().cookies()).some(cookie => cookie.name === "nyxid_app_hint")).toBe(false);
+  await page.route("**/api/v1/users/me", async route => {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await route.fallback();
+  });
+  await page.goto("/billing");
+  await expect(page.getByRole("tab", { name: "Billing", exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/\/billing$/);
+  await expect(page.getByRole("button", { name: "Add credits", exact: true })).toBeVisible();
+});
+
 for (const width of [1440, 768, 390, 320]) {
   test(`expanded allowances and quantities stay compact at ${width}px`, async ({
     page,
@@ -780,7 +793,8 @@ test("Stripe purchases display credits, payment totals, and the hosted document 
   await context.route("https://invoice.stripe.com/**", (route) => route.fulfill({ body: "Fixture document" }));
   await page.goto("/billing");
   await billingSection(page, "billing/topup");
-  await expect(page.getByRole("button", { name: "Manage billing details" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Manage payment methods" })).toBeVisible();
+  await expect(page.getByText("Billing & invoice details", { exact: true })).toBeVisible();
   const purchase = page.getByRole("row").filter({ hasText: "Credits available" });
   await expect(purchase.getByRole("cell", { name: "100", exact: true })).toBeVisible();
   await expect(purchase.getByRole("cell", { name: "$100.00", exact: true })).toBeVisible();
