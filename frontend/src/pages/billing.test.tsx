@@ -13,14 +13,14 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { billingSearchSchema } from "@/schemas/billing";
+import { billingSearchSchema, type BillingWalletReadiness } from "@/schemas/billing";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApiError } from "@/lib/api-client";
 import {
   billingCatalog,
   billingRow as row,
   billingUsage as usage,
-  billingWallet,
+  billingWallet, billingReadiness,
   billingAgentUsage,
 } from "@/test/billing-fixture";
 import { BillingPage } from "./billing";
@@ -94,6 +94,7 @@ const query = (data: unknown, error: unknown = null) => ({
   isFetching: false,
   isError: Boolean(error),
   refetch: vi.fn(),
+  readiness: (data && typeof data === "object" && "plan_kind" in data ? { status: "ready", reason: null, retryable: false, retry_after_seconds: null, wallet: data } : undefined) as BillingWalletReadiness | undefined,
 });
 let user: ReturnType<typeof userEvent.setup>;
 const PAGE_ROUTES = ["/billing", "/assistant"] as const;
@@ -742,9 +743,8 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     "keeps the top-up deep link through filter cleanup when usage settles before the wallet (%s)",
     async (url) => {
       let wallet: ReturnType<typeof query> = {
-        ...query(undefined),
-        isLoading: true,
-        isSuccess: false,
+        ...query(null),
+        readiness: billingReadiness(null),
       };
       const listeners = new Set<() => void>();
       mocks.wallet.mockImplementation(() =>
@@ -1099,7 +1099,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     expect(screen.getByText(/For company, address and tax details, use Billing & invoice details below/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Manage billing details" })).not.toBeInTheDocument();
   });
-  it("keeps wallet provisioning connected to its real mutation", async () => {
+  it("does not offer personal provisioning after an unavailable read", async () => {
     mocks.wallet.mockReturnValue(
       query(
         undefined,
@@ -1111,7 +1111,8 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
       ),
     );
     await renderPage("/billing");
-    await user.click(screen.getByRole("button", { name: "Provision Wallet" }));
-    expect(mocks.provision).toHaveBeenCalledWith({});
+    expect(screen.queryByRole("button", { name: "Provision Wallet" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Check again" })).toBeVisible();
+    expect(mocks.provision).not.toHaveBeenCalled();
   });
 });

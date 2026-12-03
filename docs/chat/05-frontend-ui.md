@@ -578,6 +578,13 @@ streaming reply, keeps the reader's place when older messages load above, and
 brings an unmounted row into view for a linked review card or a
 `#message-<id>` link. Shorter transcripts stay whole so find-in-page works.
 
+Workflow overviews use the transcript's existing scroll area and composer
+reservation. Activating an overview summary pauses tail-follow before its content expands,
+keeping the reader's place. Growth while paused offers Jump to latest; unrelated
+introduction controls do not pause following. Windowed rows track changes to the
+introduction's height. An appended user message resumes ordinary tail-follow;
+loading an older history page preserves the reader's position.
+
 ## Optimistic user messages
 
 The composer clears before `onSend` resolves. The page therefore carries a pending send echo from the start of the mutation until the transport projection contains the corresponding new user message.

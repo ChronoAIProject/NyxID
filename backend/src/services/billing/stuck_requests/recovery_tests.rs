@@ -954,3 +954,40 @@ async fn stuck_request_exit_selects_held_requests_and_preserves_request_wide_fen
     clean(&f).await;
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn credit_holds_task_exit_promotes_checkpoint_that_wins_terminal_race() {
+    let f = Fixture::new().await;
+    crate::services::security_readiness_service::ready_test_replica(&f.db).await;
+    let metered = f.open(true).await;
+    f.db.collection::<Document>(METERS)
+        .update_many(
+            doc! {},
+            vec![doc! {"$set":{"forwarded_owner.exited_at":"$$NOW"}}],
+        )
+        .await
+        .unwrap();
+    let request = &metered.route.as_ref().unwrap().billing_request_id;
+    let gate = Gate::new(Phase::BeforeTerminal);
+    let mut ending = Box::pin(GATE.scope(gate.clone(), super::end_exited_request(&f.db, request)));
+    tokio::select! {
+        _ = &mut ending => panic!("task exit missed the terminal race barrier"),
+        () = gate.entered.notified() => {},
+        _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("terminal barrier timeout"),
+    }
+    let mut checkpoint = f.service.stream_checkpoints(&metered, true);
+    checkpoint.observe_value(None, &serde_json::json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}})).await;
+    assert!(f.row().await.usage_checkpoint.unwrap().final_report);
+    gate.resume.notify_one();
+    ending.await.unwrap();
+    f.charged(5).await;
+    assert_eq!(
+        f.db.collection::<Document>("audit_log")
+            .count_documents(doc! {"event_type":"billing_unknown_request_ended"})
+            .await
+            .unwrap(),
+        0
+    );
+    crate::services::security_readiness_service::stop_test_replica(&f.db).await;
+    f.db.drop().await.unwrap();
+}

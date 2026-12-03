@@ -1,3 +1,6 @@
+import { useAuthStore } from "@/stores/auth-store";
+import type { User } from "@/types/api";
+import { billingReadiness } from "@/test/billing-fixture";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { PropsWithChildren } from "react";
@@ -38,6 +41,7 @@ function wrapperFactory() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useAuthStore.setState({ user: { id: "owner-1" } as User });
 });
 
 describe("billingUsagePath", () => {
@@ -79,7 +83,7 @@ describe("useBillingUsage", () => {
     });
 
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(mockGet).toHaveBeenCalledWith("/billing/usage?period=7d");
+    expect(mockGet).toHaveBeenCalledWith("/billing/usage?period=7d", expect.objectContaining({ authorityGuard: expect.any(Function) }));
     expect(result.current.data?.billing.charging_enabled).toBe(false);
     expect(result.current.data?.totals.estimated_credits_micros).toBe(2440);
     expect(result.current.data?.totals.wallet_credits_micros).toBe(0);
@@ -137,7 +141,7 @@ describe("billing wallet hooks", () => {
   };
 
   it("separates personal and org wallet caches, including null before explicit setup", async () => {
-    mockGet.mockImplementation((path: string) => Promise.resolve(path.includes("owner_id=") ? null : wallet));
+    mockGet.mockImplementation((path: string) => Promise.resolve(path.includes("owner_id=") ? null : billingReadiness(wallet as Parameters<typeof billingReadiness>[0])));
     mockPost.mockResolvedValue({ ...wallet, owner_id: "org", created: true });
     const { result } = renderHook(() => ({
       personal: useBillingWallet(), org: useBillingWallet("org"), provision: useProvisionBillingWallet(),
@@ -148,7 +152,7 @@ describe("billing wallet hooks", () => {
     result.current.provision.mutate({ owner_id: "org" });
     await waitFor(() => expect(result.current.org.data?.owner_id).toBe("org"));
     expect(result.current.personal.data?.owner_id).toBe("owner-1");
-    expect(mockGet).toHaveBeenCalledWith("/billing/wallet?owner_id=org");
+    expect(mockGet).toHaveBeenCalledWith("/billing/wallet?owner_id=org", expect.objectContaining({ authorityGuard: expect.any(Function) }));
     expect(mockPost).toHaveBeenCalledWith("/billing/wallet", { owner_id: "org" });
   });
 
@@ -169,18 +173,18 @@ describe("billing wallet hooks", () => {
     await waitFor(() => expect(result.current.data?.total).toBe(7));
     rerender({ owner: "org-b" });
     expect(result.current.data).toBeUndefined();
-    expect(mockGet).toHaveBeenCalledWith("/billing/topups?page=1&per_page=10&period=all&owner_id=org-b");
+    expect(mockGet).toHaveBeenCalledWith("/billing/topups?page=1&per_page=10&period=all&owner_id=org-b", expect.objectContaining({ authorityGuard: expect.any(Function) }));
   });
 
   it("fetches and validates the billing wallet", async () => {
-    mockGet.mockResolvedValue(wallet);
+    mockGet.mockResolvedValue(billingReadiness(wallet as Parameters<typeof billingReadiness>[0]));
 
     const { result } = renderHook(() => useBillingWallet(), {
       wrapper: wrapperFactory(),
     });
 
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(mockGet).toHaveBeenCalledWith("/billing/wallet");
+    expect(mockGet).toHaveBeenCalledWith("/billing/wallet/readiness", expect.objectContaining({ signal: expect.any(AbortSignal), authorityGuard: expect.any(Function) }));
     expect(result.current.data?.available_credits).toBe(85);
   });
 
@@ -247,9 +251,9 @@ describe("bill queries", () => {
         result.current.bill.isSuccess && result.current.invoices.isSuccess,
       ).toBe(true),
     );
-    expect(mockGet).toHaveBeenCalledWith("/billing/bill");
+    expect(mockGet).toHaveBeenCalledWith("/billing/bill", expect.objectContaining({ authorityGuard: expect.any(Function) }));
     expect(mockGet).toHaveBeenCalledWith(
-      "/billing/invoices?page=2&per_page=10",
+      "/billing/invoices?page=2&per_page=10", expect.objectContaining({ authorityGuard: expect.any(Function) }),
     );
   });
   it("respects the rollout gate", async () => {

@@ -111,6 +111,23 @@ async fn stuck_request_classification_ownership_and_protocol_matrix() {
         classify(&row, Some(&r)).unwrap().label,
         "owned_by_live_generation"
     );
+    row.get_document_mut("forwarded_owner")
+        .unwrap()
+        .insert("exited_at", r.now);
+    assert_eq!(
+        classify(&row, Some(&r)).unwrap(),
+        classified("owner_task_exited")
+    );
+    for invalid in [
+        Bson::String("bad".into()),
+        Bson::DateTime(bson::DateTime::from_millis(-1)),
+        Bson::DateTime(bson::DateTime::from_millis(r.now.timestamp_millis() + 1)),
+    ] {
+        row.get_document_mut("forwarded_owner")
+            .unwrap()
+            .insert("exited_at", invalid);
+        assert!(classify(&row, Some(&r)).is_err());
+    }
     row.insert(
         "forwarded_owner",
         doc! {"generation_id":"gone","ingress":"proxy","marked_at":bson::DateTime::from_millis(0)},
@@ -128,7 +145,7 @@ async fn stuck_request_classification_ownership_and_protocol_matrix() {
         .insert("ingress", "ssh_tunnel");
     assert_eq!(
         classify(&row, Some(&r)).unwrap().label,
-        "excluded_ssh_tunnel"
+        "owner_expiry_margin"
     );
     assert_eq!(classify(&raw, None).unwrap().label, "registry_unavailable");
     roster(&f, "old-live", None, bson::DateTime::now()).await;

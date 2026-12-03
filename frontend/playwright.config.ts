@@ -13,7 +13,7 @@ import { defineConfig, devices } from "@playwright/test";
  *
  * One command: `npm run test:e2e` (from frontend/).
  */
-const PORT = 4611;
+const PORT = Number(process.env.NYXID_E2E_PORT ?? 4611);
 
 export default defineConfig({
   testDir: "./e2e",
@@ -31,6 +31,7 @@ export default defineConfig({
   },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
   webServer: {
+    env: { VITE_WEBSITE_TEMPLATE_APP_ORIGIN: "https://staging.nyxid.ai", VITE_WEBSITE_TEMPLATE_API_ORIGIN: `http://localhost:${String(PORT)}` },
     command: `npm run dev -- --config vite.e2e.config.ts --mode test --port ${String(PORT)} --strictPort`,
     url: `http://localhost:${String(PORT)}`,
     reuseExistingServer: false,

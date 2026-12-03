@@ -152,6 +152,10 @@ pub struct AssistantAgent {
     pub system_skill_overrides: BTreeMap<String, bool>,
     #[serde(default)]
     pub skill_metadata: BTreeMap<String, AgentSkillMetadata>,
+    #[serde(default)]
+    pub skillsets: Vec<super::ornn_skillset::SkillsetReference>,
+    #[serde(default)]
+    pub skillset_metadata: BTreeMap<String, super::ornn_skillset::SkillsetMetadata>,
     /// Includes revisions for services returned to all operations.
     #[serde(default)]
     pub operation_scope_revisions: BTreeMap<String, i64>,

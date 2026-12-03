@@ -1,26 +1,25 @@
 ---
 title: Sign up & sign in
-description: Create a NyxID account with Google, GitHub, or Apple, and find Assistant and Studio.
+description: Use the registration methods offered by your NyxID instance, sign in, and find Assistant and Studio.
 ---
 
-NyxID is available as a hosted service at `https://nyxid.ai` (no setup required) or self-hosted via Docker. This page covers the hosted path. For self-host, bring up the stack first — see the self-host setup guide — then use the sign-in methods your administrator enabled.
+Hosted registration on [nyxid.ai](https://nyxid.ai) is open to anyone with a Google, GitHub or Apple account. On a self-hosted installation, open your workspace’s Studio URL and use the registration methods its administrator enabled.
 
 ## Create an account
 
-Hosted sign-up is open. You can register without an invite code.
+1. Select **Sign up** on the sign-in page of that instance or visit its `/register` path. [Open registration on this instance](/register)
+2. Hosted registration does not require an invite. On a self-hosted instance that asks for one, enter the code supplied by your workspace before selecting how to register.
+3. Choose a sign-in provider offered on the registration form and authorize your account. If the form offers email and password, you can also use that option and follow the email verification prompt when it appears.
 
-1. Open the [hosted registration page](https://nyxid.ai/register).
-2. Choose **Google**, **GitHub**, or **Apple** and sign in with that provider.
-
-On a self-hosted instance, enter an invite code if prompted. If the instance offers email and password registration, follow its email verification instructions.
+If social sign-in tells you to register with an invite first, return to this instance's **Create your account** page. An instance can require an invitation while offering only social registration. Enter your invitation there and continue with one of its provider buttons. If you already have a NyxID account and want to link a social login, choose the provider account whose verified email matches the email on your NyxID account.
 
 ## Sign in
 
-Return visits: open **[nyxid.ai](https://nyxid.ai)** and use the same sign-in method you registered with. NyxID keeps your session alive with a rotating refresh token (7-day TTL). When the session expires you are redirected back to the login page.
+Return to this instance's sign-in page and use the same account and provider, or your password if you registered with email. [Open sign-in](/login)
 
 ### Forgot password
 
-For a hosted account, reset your password with the provider you used to sign in. On instances with email and password sign-in enabled, click **Forgot password** on the NyxID login page. NyxID sends a reset link to your registered email address. The link is single-use and expires after 1 hour.
+If your instance offers password sign-in, click **Forgot password** and follow the reset link sent to your registered email address. For a provider login, use that provider's account recovery.
 
 ## Assistant and Studio at a glance
 
@@ -38,7 +37,7 @@ Use **Open Studio** in the Assistant account menu to manage services and develop
 | **Developer** | Register OAuth clients (developer apps) to add "Sign in with NyxID" to your own apps. |
 | **Admin** | (Admins only) User management, audit log, service catalog, OAuth clients. |
 
-In Studio, the **AI Services** page manages connections and keys. It has two tabs:
+In Studio, the **AI Services** page manages connections and keys. For this guide, use these tabs:
 
 - **External Services** — your external API credentials stored and encrypted by NyxID. Each entry is a `UserService` that the proxy resolves by slug.
 - **Agent Keys** — scoped `nyx_...` keys you hand to your AI tools. These are NyxID-native keys; they never contain the underlying external secret.
