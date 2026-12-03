@@ -24,7 +24,16 @@ export function useUser() {
       const authorityGuard = () => {
         if (getAuthRevision() !== revision) throw new Error("Session changed");
       };
-      const user = await api.get<User>("/users/me", { authorityGuard });
+      let user: User;
+      try {
+        user = await api.get<User>("/users/me", { authorityGuard, preserveSessionOn401: true });
+      } catch (error) {
+        // This observer owns its identity transition, so clearing the user
+        // cannot invalidate its own transport fence before the 401 is parsed.
+        authorityGuard();
+        if (error instanceof ApiError && error.status === 401) setUser(null);
+        throw error;
+      }
       authorityGuard();
       setUser(user);
       return user;

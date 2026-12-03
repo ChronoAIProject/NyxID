@@ -66,9 +66,19 @@ describe("useUser", () => {
     await waitFor(() => {
       expect(result.current.isSuccess).toBe(true);
     });
-    expect(mockGet).toHaveBeenCalledWith("/users/me", { authorityGuard: expect.any(Function) });
+    expect(mockGet).toHaveBeenCalledWith("/users/me", { authorityGuard: expect.any(Function), preserveSessionOn401: true });
     expect(storeFns.setUser).toHaveBeenCalledWith(user);
     expect(result.current.data).toEqual(user);
+  });
+
+  it("clears a current rejected session while retaining the original 401 error", async () => {
+    const error = new ApiError(401, { error: "unauthorized", error_code: 1001, message: "Session expired" });
+    mockGet.mockRejectedValue(error);
+    const { wrapper } = setup();
+    const { result } = renderHook(() => useUser(), { wrapper });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).toBe(error);
+    expect(storeFns.setUser).toHaveBeenCalledWith(null);
   });
 });
 
