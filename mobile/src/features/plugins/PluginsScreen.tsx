@@ -15,7 +15,7 @@ import {
 } from "react-native";
 import { useIsFocused, useNavigation } from "@react-navigation/native";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, Plus, RefreshCw, Search, X } from "lucide-react-native";
+import { Plus, RefreshCw, Search, X } from "lucide-react-native";
 import type { WorkspaceNavigationProp } from "../../app/navigationTypes";
 import { useWorkspaceBack } from "../../app/WorkspaceHeader";
 import * as WebBrowser from "expo-web-browser";
@@ -44,6 +44,7 @@ import {
   validateBrowserUrl,
 } from "../services/serviceContracts";
 import {
+  connectionAuthLabel,
   deriveConnectorItems,
   matchesPluginQuery,
   type ConnectorCardItem,
@@ -83,7 +84,6 @@ export function PluginsScreen({
   const [modelPicker, setModelPicker] = useState(false);
   const [actionError, setActionError] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [columns, setColumns] = useState(1);
   const pending = useRef<AbortController | null>(null);
   useEffect(() => {
     setBusy(false);
@@ -112,13 +112,14 @@ export function PluginsScreen({
   );
   const manageItem = items.added.find((item) => item.id === manageId);
   const added = items.added.filter((item) => matchesPluginQuery(item, query));
-  // A failed connections read must not offer duplicates as "Available".
+  const inventoryReady = connections.data !== undefined && !connections.isError;
+  const catalogReady = catalog.data !== undefined && !catalog.isError;
+  // Browse excludes existing connections, so it needs both reads. Models only needs the catalog.
   const available =
-    connections.data && !connections.isError
+    inventoryReady && catalogReady
       ? items.available.filter((item) => matchesPluginQuery(item, query))
       : [];
   const loadError = connections.error ?? catalog.error;
-  const catalogKnown = !!connections.data && !connections.isError;
   // Offline queries remain pending while paused; that is not active loading.
   const loadingConnections = isConnected && connections.isPending;
   const cached = connections.data !== undefined || catalog.data !== undefined;
@@ -273,7 +274,7 @@ export function PluginsScreen({
                   />
                 }
                 label={connection.label}
-                detail={`${connectionOwner(connection)} · ${connection.credential_type.replaceAll("_", " ")}`}
+                detail={`${connectionOwner(connection)} · ${connectionAuthLabel(connection)}`}
                 value={
                   connection.is_active
                     ? sentence(connection.status.replaceAll("_", " "))
@@ -328,20 +329,14 @@ export function PluginsScreen({
   const sections: {
     key: string;
     title: string;
-    data: ConnectorCardItem[][];
+    data: ConnectorCardItem[];
     empty?: string;
   }[] = [];
-  const rows = (cards: readonly ConnectorCardItem[]) => {
-    const result: ConnectorCardItem[][] = [];
-    for (let i = 0; i < cards.length; i += columns)
-      result.push(cards.slice(i, i + columns));
-    return result;
-  };
-  if (added.length || !searching)
+  if (added.length || !searching || !inventoryReady)
     sections.push({
       key: "added",
       title: t("Connected"),
-      data: rows(added),
+      data: added,
       empty:
         !isConnected && !connections.data
           ? t("Reconnect to load your added connectors.")
@@ -353,23 +348,31 @@ export function PluginsScreen({
     });
   if (showModels)
     sections.push({ key: "models", title: t("Models"), data: [] });
-  if (available.length)
+  if (available.length || !searching || !catalogReady || !inventoryReady) {
+    let empty = t("No services available.");
+    if (!isConnected && (!catalogReady || !inventoryReady))
+      empty = t("Reconnect to load available connectors.");
+    else if (catalog.isError)
+      empty = t(
+        "The available catalog could not be confirmed. Retry loading plugins.",
+      );
+    else if (!catalogReady) empty = t("Loading service catalog…");
+    else if (connections.isError)
+      empty = t("Your connections could not be loaded.");
+    else if (!inventoryReady) empty = t("Loading connections…");
     sections.push({
       key: "discover",
       title: t("Browse"),
-      data: rows(available),
+      data: available,
+      empty,
     });
-  const canPickModel = canFetch && !busy;
-  const canAdd = canPickModel && catalogKnown;
+  }
+  const canPickModel = canFetch && !busy && catalogReady;
+  const canAdd = canPickModel && inventoryReady;
   const customModel = "custom:model-endpoint";
 
   return (
     <WorkspacePage title={t("Plugins")} showHeading={false} scroll={false}>
-      <Text style={[styles.intro, { color: colors.textSecondary }]}>
-        {t(
-          "Connect your services and model accounts. Add skills to teach your assistant new workflows.",
-        )}
-      </Text>
       <SegmentControl
         segments={[
           { label: translateApp("Connectors") },
@@ -394,23 +397,7 @@ export function PluginsScreen({
           <PluginSkills agentId={agentId} />
         </ScrollView>
       ) : (
-        <View
-          style={styles.connectorBody}
-          onLayout={({ nativeEvent }) =>
-            setColumns(
-              Math.max(
-                1,
-                Math.min(
-                  4,
-                  Math.floor(
-                    (nativeEvent.layout.width + spacing.lg) /
-                      (280 + spacing.lg),
-                  ),
-                ),
-              ),
-            )
-          }
-        >
+        <View style={styles.connectorBody}>
           <View style={styles.searchRow}>
             <PluginSearch value={query} onChange={setQuery} />
             <Pressable
@@ -434,7 +421,7 @@ export function PluginsScreen({
             contentContainerStyle={styles.listContent}
             accessibilityLabel={translateApp("Connectors")}
             sections={sections}
-            keyExtractor={(row) => row[0]!.id}
+            keyExtractor={(item) => item.id}
             stickySectionHeadersEnabled={false}
             renderSectionHeader={({ section }) => (
               <Text
@@ -455,25 +442,18 @@ export function PluginsScreen({
                     accessibilityLabel={t("Loading plugins")}
                   />
                 ) : section.key === "models" ? (
-                  <View style={styles.cardGridRow}>
-                    <View style={styles.cardColumn}>
-                      <ConnectorCard
-                        name={modelCard.name}
-                        description={modelCard.description}
-                        subtitle={t("Model providers")}
-                        action={t("Choose provider")}
-                        accessibilityLabel={modelCard.name}
-                        disabled={!canPickModel}
-                        onPress={() => {
-                          Keyboard.dismiss();
-                          setModelPicker(true);
-                        }}
-                      />
-                    </View>
-                    {Array.from({ length: columns - 1 }, (_, i) => (
-                      <View key={i} style={styles.cardColumn} />
-                    ))}
-                  </View>
+                  <SettingsGroup>
+                    <SettingsRow
+                      icon={Plus}
+                      label={modelCard.name}
+                      detail={modelCard.description}
+                      disabled={!canPickModel}
+                      onPress={() => {
+                        Keyboard.dismiss();
+                        setModelPicker(true);
+                      }}
+                    />
+                  </SettingsGroup>
                 ) : !section.data.length && section.empty ? (
                   <Text style={[styles.empty, { color: colors.textMuted }]}>
                     {section.empty}
@@ -481,45 +461,33 @@ export function PluginsScreen({
                 ) : null}
               </View>
             )}
-            renderItem={({ item: row }) => (
-              <View style={styles.cardGridRow}>
-                {row.map((item) => {
-                  const subtitle = item.added
-                    ? [item.status, item.connectionCountLabel]
-                        .filter(Boolean)
-                        .join(" · ")
-                    : authLabel(item.meta);
-                  const action = item.added
-                    ? t("Manage")
-                    : item.advancedSetupSlug
-                      ? t("Advanced setup")
-                      : t("Connect");
-                  return (
-                    <View key={item.id} style={styles.cardColumn}>
-                      <ConnectorCard
-                        name={item.name}
-                        description={item.description}
-                        subtitle={subtitle}
-                        action={action}
-                        item={item}
-                        accessibilityLabel={`${action} ${item.name}, ${subtitle}`}
-                        disabled={!item.added && !canAdd}
-                        onPress={() => openConnector(item)}
-                        onPersonal={
-                          item.connectOwnSlug
-                            ? () => void connect(item.connectOwnSlug!, true)
-                            : undefined
-                        }
-                        canAdd={canAdd}
-                      />
-                    </View>
-                  );
-                })}
-                {Array.from({ length: columns - row.length }, (_, i) => (
-                  <View key={i} style={styles.cardColumn} />
-                ))}
+            renderItem={({ item, index, section }) => (
+              <View
+                style={[
+                  { backgroundColor: colors.groupedFill },
+                  index === 0 && styles.firstRow,
+                  index === section.data.length - 1 && styles.lastRow,
+                ]}
+              >
+                <ConnectorRow
+                  item={item}
+                  disabled={!item.added && !canAdd}
+                  onPress={() => openConnector(item)}
+                />
+                {item.connectOwnSlug && (
+                  <SettingsRow
+                    label={t("Connect your own")}
+                    accessibilityLabel={t("Connect your own {{name}}", {
+                      name: item.name,
+                    })}
+                    tone="action"
+                    disabled={!canAdd}
+                    onPress={() => void connect(item.connectOwnSlug!, true)}
+                  />
+                )}
               </View>
             )}
+            ItemSeparatorComponent={RowSeparator}
             keyboardShouldPersistTaps="handled"
             keyboardDismissMode="on-drag"
             initialNumToRender={14}
@@ -552,20 +520,11 @@ export function PluginsScreen({
               ) : null
             }
             ListEmptyComponent={
-              searching && !loadingConnections && !catalog.isPending ? (
+              searching && inventoryReady && catalogReady ? (
                 <Text style={[styles.empty, { color: colors.textMuted }]}>
                   {t("No plugins match this search.")}
                 </Text>
               ) : null
-            }
-            ListFooterComponent={
-              <SettingsGroup inset={false}>
-                <SettingsRow
-                  label={t("Advanced setup")}
-                  disabled={!canFetch || busy}
-                  onPress={() => void openAdvanced()}
-                />
-              </SettingsGroup>
             }
             {...railIndicator}
           />
@@ -640,10 +599,10 @@ function PluginSearch({
     <View style={[styles.search, { backgroundColor: colors.segmentTrack }]}>
       <Search size={17} color={colors.textMuted} accessible={false} />
       <TextInput
-        accessibilityLabel={translateApp("Search plugins")}
+        accessibilityLabel={translateApp("Search connectors")}
         value={value}
         onChangeText={onChange}
-        placeholder={translateApp("Search the catalog...")}
+        placeholder={translateApp("Search connectors")}
         placeholderTextColor={colors.textMuted}
         selectionColor={colors.primary}
         autoCapitalize="none"
@@ -680,127 +639,60 @@ const authLabel = (meta: string) =>
         ? translateApp("API key")
         : sentence(meta);
 
-function ConnectorCard({
-  name,
-  description,
-  subtitle,
-  action,
-  accessibilityLabel,
+function ConnectorRow({
+  item,
   disabled,
   onPress,
-  item,
-  onPersonal,
-  canAdd,
 }: {
-  name: string;
-  description: string;
-  subtitle: string;
-  action: string;
-  accessibilityLabel: string;
+  item: ConnectorCardItem;
   disabled: boolean;
   onPress: () => void;
-  item?: ConnectorCardItem;
-  onPersonal?: () => void;
-  canAdd?: boolean;
 }) {
   const { t } = useAppLanguage();
   const { colors } = useTheme();
-  const statusColor =
-    item?.statusTone === "success"
-      ? colors.success
-      : item?.statusTone === "warning"
-        ? colors.warning
-        : item?.statusTone === "error"
-          ? colors.danger
-          : colors.textMuted;
+  const badge = item.added ? item.status : authLabel(item.meta);
+  const action = item.added
+    ? t("Manage")
+    : item.advancedSetupSlug
+      ? t("Advanced setup")
+      : t("Connect");
   return (
-    <View
-      style={[
-        styles.card,
-        { borderColor: colors.borderSoft, backgroundColor: colors.card },
-      ]}
-    >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={accessibilityLabel}
-        accessibilityHint={description}
-        accessibilityState={{ disabled }}
-        disabled={disabled}
-        onPress={onPress}
-        style={({ pressed }) => [
-          styles.cardMain,
-          { opacity: pressed || disabled ? 0.6 : 1 },
-        ]}
-      >
-        <View style={styles.cardHead}>
-          {item && (item.iconSlug || item.iconUrl) ? (
-            <ServiceIcon
-              iconUrl={item.iconUrl}
-              slug={item.iconSlug ?? "custom"}
-              size="md"
-            />
-          ) : (
-            <View
-              style={[styles.modelIcon, { backgroundColor: colors.cardSoft }]}
-            >
-              {item ? (
-                <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
-                  {name
-                    .trim()
-                    .split(/\s+/)
-                    .slice(0, 2)
-                    .map((word) => word.charAt(0))
-                    .join("")
-                    .toUpperCase() || "?"}
-                </Text>
-              ) : (
-                <Plus size={22} color={colors.textPrimary} />
-              )}
-            </View>
-          )}
-          <View style={styles.cardColumn}>
-            <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
-              {name}
-            </Text>
-            <View style={styles.subtitle}>
-              {item?.added && !item.disabled ? (
-                <View
-                  style={[styles.statusDot, { backgroundColor: statusColor }]}
-                />
-              ) : null}
-              <Text style={[styles.cardMeta, { color: colors.textSecondary }]}>
-                {subtitle}
-              </Text>
-            </View>
-          </View>
-        </View>
-        <Text
-          numberOfLines={2}
-          style={[styles.cardDescription, { color: colors.textSecondary }]}
-        >
-          {description}
-        </Text>
-        <View style={styles.cardAction}>
-          <Text style={[styles.cardActionText, { color: colors.textPrimary }]}>
-            {action}
-          </Text>
-          <ArrowRight size={15} color={colors.textPrimary} />
-        </View>
-      </Pressable>
-      {onPersonal && (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("Connect your own {{name}}", { name })}
-          disabled={!canAdd}
-          accessibilityState={{ disabled: !canAdd }}
-          onPress={onPersonal}
-          style={styles.personalAction}
-        >
-          <Text style={[styles.cardActionText, { color: colors.primary }]}>
-            {t("Connect your own")}
-          </Text>
-        </Pressable>
-      )}
+    <SettingsRow
+      leading={
+        <ServiceIcon
+          iconUrl={item.iconUrl}
+          slug={item.iconSlug ?? "custom"}
+          size="md"
+          color={colors.textSecondary}
+        />
+      }
+      label={item.name}
+      detail={item.added ? item.summary : item.description}
+      detailLines={2}
+      badge={badge}
+      badgeTone={
+        item.statusTone === "error"
+          ? "danger"
+          : item.statusTone === "warning"
+            ? "warning"
+            : "default"
+      }
+      accessibilityLabel={`${action} ${item.name}, ${[badge, item.connectionCountLabel].filter(Boolean).join(" · ")}`}
+      accessibilityHint={item.description}
+      disabled={disabled}
+      onPress={onPress}
+    />
+  );
+}
+
+function RowSeparator() {
+  useAppLanguage();
+  const { colors } = useTheme();
+  return (
+    <View style={{ backgroundColor: colors.groupedFill }}>
+      <View
+        style={[styles.separator, { backgroundColor: colors.borderSoft }]}
+      />
     </View>
   );
 }
@@ -835,60 +727,31 @@ const styles = StyleSheet.create({
   },
   tabs: { marginBottom: 0 },
   listContent: { paddingBottom: spacing.huge, flexGrow: 1 },
-  intro: { ...typeScale.description },
-  cardGridRow: {
-    flexDirection: "row",
-    gap: spacing.lg,
-    marginBottom: spacing.lg,
-  },
-  cardColumn: { flex: 1, minWidth: 0 },
-  card: {
-    flex: 1,
-    borderRadius: radius.lg,
-    borderWidth: 1,
+  firstRow: {
+    borderTopLeftRadius: radius.lg,
+    borderTopRightRadius: radius.lg,
     overflow: "hidden",
   },
-  cardMain: { flexGrow: 1, padding: spacing.xxl, gap: spacing.lg },
-  cardHead: { flexDirection: "row", alignItems: "center", gap: spacing.lg },
-  cardTitle: { ...typeScale.title },
-  cardMeta: { ...typeScale.caption, flexShrink: 1 },
-  subtitle: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.xs,
-    marginTop: spacing.xxs,
+  lastRow: {
+    borderBottomLeftRadius: radius.lg,
+    borderBottomRightRadius: radius.lg,
+    overflow: "hidden",
   },
-  statusDot: { width: 7, height: 7, borderRadius: radius.full },
-  modelIcon: {
-    width: 36,
-    height: 36,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: radius.md,
-  },
-  cardDescription: { ...typeScale.body, flexGrow: 1 },
-  cardAction: {
-    flexDirection: "row",
-    alignSelf: "flex-end",
-    alignItems: "center",
-    gap: spacing.xs,
-  },
-  cardActionText: { ...typeScale.bodyStrong },
-  personalAction: {
-    paddingHorizontal: spacing.xxl,
-    justifyContent: "center",
-    minHeight: 44,
+  // Past the 30pt icon slot, as SettingsGroup insets its own separators.
+  separator: {
+    height: StyleSheet.hairlineWidth,
+    marginLeft: spacing.xxl + 30 + spacing.lg,
   },
   listHeader: { gap: spacing.lg, paddingBottom: spacing.lg },
   sectionTitle: {
-    ...typeScale.h2,
+    ...typeScale.groupLabel,
+    paddingHorizontal: spacing.xxl,
     paddingBottom: spacing.sm,
   },
-  sectionGap: { marginBottom: spacing.lg },
+  sectionGap: { paddingBottom: spacing.huge },
   empty: {
     ...typeScale.small,
     paddingHorizontal: spacing.xxl,
-    paddingBottom: spacing.huge,
   },
   clearSearch: {
     minWidth: 44,

@@ -35,6 +35,7 @@ export interface ConnectorItems {
 
 function catalogMeta(entry: CatalogEntry): string {
   if (entry.service_type === "ssh") return "ssh";
+  if (entry.platform_key?.available) return translateApp("Platform key");
   const provider = entry.provider_type?.toLowerCase();
   if (provider === "oauth2") return "oauth";
   if (provider === "device_code") return translateApp("device code");
@@ -74,6 +75,10 @@ function connectionState(
       statusTone: result.tone === "muted" ? "neutral" : result.tone,
     };
   }
+  if (enabled.every((connection) =>
+    connection.credential_binding === "platform" && healthy(connection),
+  ))
+    return { status: translateApp("Platform credential"), statusTone: "neutral" };
   if (connections.some(healthy))
     return { status: translateApp("Connected"), statusTone: "success" };
   if (enabled.some((connection) => connection.credential_missing))
@@ -107,7 +112,9 @@ function connectionState(
   return { status: translateApp("Check connection"), statusTone: "neutral" };
 }
 
-function authLabel(type: string): string {
+export function connectionAuthLabel(connection: ServiceConnection): string {
+  if (connection.credential_binding === "platform") return translateApp("Platform key");
+  const type = connection.credential_type;
   if (type === "none") return translateApp("No auth");
   if (type === "oauth2") return "OAuth";
   if (type === "api_key") return translateApp("API key");
@@ -131,11 +138,7 @@ function addedItem(
       ),
     ),
   ].join(" + ");
-  const auth = [
-    ...new Set(
-      connections.map((connection) => authLabel(connection.credential_type)),
-    ),
-  ].join(" / ");
+  const auth = [...new Set(connections.map(connectionAuthLabel))].join(" / ");
   const count = translateApp(
     connections.length === 1 ? "{{count}} connection" : "{{count}} connections",
     { count: connections.length },
@@ -211,7 +214,7 @@ function catalogItem(entry: CatalogEntry): ConnectorCardItem {
   };
 }
 
-/** Group manual user credentials by catalog slug and keep managed bindings out of Browse. */
+/** Group manual connections by catalog slug. Automatic connections still count as already added. */
 export function deriveConnectorItems(
   connections: readonly ServiceConnection[],
   catalog: readonly CatalogEntry[],
@@ -223,7 +226,7 @@ export function deriveConnectorItems(
   const bySlug = new Map<string, ServiceConnection[]>();
   const custom: ServiceConnection[] = [];
   for (const connection of connections) {
-    if (connection.auto_connected || connection.credential_binding === "platform") continue;
+    if (connection.auto_connected) continue;
     const slug = connection.catalog_service_slug;
     if (slug) {
       const group = bySlug.get(slug) ?? [];
@@ -234,9 +237,9 @@ export function deriveConnectorItems(
   const available: ConnectorCardItem[] = [];
   const models: ConnectorCardItem[] = [];
   for (const entry of catalog) {
-    if (entry.inference || entry.slug === "chrono-llm") {
+    if (entry.inference) {
       models.push(catalogItem(entry));
-    } else if (!connectedSlugs.has(entry.slug) && !entry.platform_key?.available) {
+    } else if (!connectedSlugs.has(entry.slug)) {
       available.push(catalogItem(entry));
     }
   }

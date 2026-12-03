@@ -5,7 +5,11 @@ import { URL, fileURLToPath } from "node:url";
 import test from "node:test";
 import { hookHarness } from "../assistant/assistantHookTestHarness";
 import { renderSegmentControl } from "../../components/SegmentControl.testHarness";
-import { deriveConnectorItems, matchesPluginQuery } from "./pluginConnectors";
+import {
+  connectionAuthLabel,
+  deriveConnectorItems,
+  matchesPluginQuery,
+} from "./pluginConnectors";
 import * as designTokens from "../../theme/designTokens";
 import type {
   CatalogEntry,
@@ -310,7 +314,11 @@ function setup({
       connectionOwner: (connection: ServiceConnection) =>
         connection.credential_source?.type === "org" ? "Work" : "Personal",
     },
-    "./pluginConnectors": { deriveConnectorItems, matchesPluginQuery },
+    "./pluginConnectors": {
+      connectionAuthLabel,
+      deriveConnectorItems,
+      matchesPluginQuery,
+    },
     "./PluginSkills": { PluginSkills: "PluginSkills" },
     "../../components/Skeleton": { SkeletonRows: "SkeletonRows" },
     "../../components/OfflineBanner": { OfflineBanner: "OfflineBanner" },
@@ -403,7 +411,10 @@ test("automatic credentials cannot enter the mobile management picker or counts"
   });
   try {
     assert.equal(env.added().length, 1);
-    assert.match(env.texts(), /Connected[\s\S]*Disabled · 1 connection/);
+    assert.equal(
+      env.control("Manage Cloudflare, Disabled · 1 connection").props.badge,
+      "Disabled",
+    );
     assert.deepEqual(Array.from(env.added()[0].manageKeyIds), [dnsPersonal.id]);
     assert.equal(env.added()[0].disabled, true);
     env.connector("service:api-cloudflare");
@@ -465,18 +476,18 @@ test("Connectors presents Connected, Models and Browse in one searchable catalog
 test("one search filters both Added and Discover and explains an empty section", () => {
   const env = setup();
   try {
-    env.control("Search plugins").props.onChangeText("DNS");
+    env.control("Search connectors").props.onChangeText("DNS");
     assert.deepEqual(names(env.added()), ["Cloudflare"]);
     assert.deepEqual(names(env.discover()), []);
     assert.doesNotMatch(env.texts(), /Browse/);
-    env.control("Search plugins").props.onChangeText("slack");
+    env.control("Search connectors").props.onChangeText("slack");
     assert.deepEqual(names(env.added()), []);
     assert.deepEqual(names(env.discover()), ["Slack"]);
     assert.doesNotMatch(env.texts(), /No connected services yet/);
-    env.control("Search plugins").props.onChangeText("unfindable");
+    env.control("Search connectors").props.onChangeText("unfindable");
     assert.match(env.texts(), /No plugins match this search/);
     env.control("Clear connector search").props.onPress();
-    assert.equal(env.control("Search plugins").props.value, "");
+    assert.equal(env.control("Search connectors").props.value, "");
     assert.equal(env.added().length, 2);
   } finally {
     env.unmount();
@@ -569,10 +580,103 @@ test("a failed connections read fails closed with absent or stale cached connect
   }
 });
 
+test("ready inventory stays manageable while the provider catalog is pending or failed", () => {
+  for (const state of ["pending", "failed", "failed with cached catalog"]) {
+    const env = setup({ catalog: [{ ...github, inference: {} }] });
+    try {
+      Object.assign(env.states.catalog, {
+        data:
+          state === "failed with cached catalog"
+            ? env.states.catalog.data
+            : undefined,
+        isPending: state === "pending",
+        isError: state !== "pending",
+        error:
+          state === "pending" ? undefined : new Error("Catalog unavailable"),
+      });
+      env.harness.render();
+      const row = env.control(env.added()[0].name);
+      assert.equal(row.props.disabled, false);
+      row.props.onPress();
+      assert.equal(env.calls.at(-1)?.args[0], "ServiceSetup");
+      assert.equal(env.control("Add a model connection").props.disabled, true);
+      assert.deepEqual(names(env.discover()), []);
+      assert.match(
+        env.texts(),
+        state === "pending"
+          ? /Loading service catalog/
+          : /catalog could not be confirmed/,
+      );
+      env.control("Search connectors").props.onChangeText("unknown");
+      assert.doesNotMatch(
+        env.texts(),
+        /No plugins match|No services available/,
+      );
+    } finally {
+      env.unmount();
+    }
+  }
+});
+
+test("an empty catalog offers custom model setup and an empty Browse section", () => {
+  const env = setup({ catalog: [] });
+  try {
+    assert.match(env.texts(), /Browse[\s\S]*No services available/);
+    const model = env.control("Add a model connection");
+    assert.equal(model.props.disabled, false);
+    model.props.onPress();
+    const sheet = env
+      .all()
+      .find((node) => node.type === "WorkspaceSelectionSheet")!;
+    assert.deepEqual(
+      Array.from(
+        sheet.props.options,
+        (option: { label: string }) => option.label,
+      ),
+      ["Custom OpenAI-compatible endpoint"],
+    );
+  } finally {
+    env.unmount();
+  }
+});
+
+test("manual platform bindings open native management and platform services retain default credential choice", async () => {
+  const env = setup({
+    connections: [
+      {
+        ...personal,
+        credential_binding: "platform",
+        can_edit_configuration: false,
+      },
+    ],
+    catalog: [github, { ...slack, platform_key: { available: true } }],
+  });
+  try {
+    env
+      .control("Manage GitHub, Platform credential · 1 connection")
+      .props.onPress();
+    const route = env.calls.at(-1)!;
+    assert.equal(route.args[0], "ServiceSetup");
+    assert.equal(
+      (route.args[1] as { connectionId: string }).connectionId,
+      personal.id,
+    );
+    env.control("Connect Slack, Platform key").props.onPress();
+    await env.harness.settle();
+    const request = env.calls.find((call) => call.method === "createLink")!;
+    assert.equal(request.args[0], slack.slug);
+    assert.equal((request.args[3] as { personal: boolean }).personal, false);
+  } finally {
+    env.unmount();
+  }
+});
+
 test("pending or failed keys keep the independent model provider picker available", () => {
   for (const isError of [false, true]) {
     const env = setup({
-      catalog: [{ ...slack, slug: "chrono-llm", name: "Demo model" }],
+      catalog: [
+        { ...slack, slug: "private-model", inference: {}, name: "Demo model" },
+      ],
     });
     try {
       Object.assign(env.states.plugins, {
@@ -669,7 +773,7 @@ test("Skills switches to the agent-scoped manager and connector queries pause wh
   }
 });
 
-test("cards show connector identity, state, count, catalog description and visible action", () => {
+test("native rows show connector identity, state and count and omit the general browser footer", () => {
   const env = setup({
     connections: [personal, { ...dnsPersonal, status: "failed" }],
   });
@@ -677,20 +781,32 @@ test("cards show connector identity, state, count, catalog description and visib
     assert.ok(env.control("Manage GitHub, Connected · 1 connection"));
     assert.ok(env.control("Manage Cloudflare, Needs attention · 1 connection"));
     assert.ok(env.control("Connect Slack, OAuth"));
-    assert.match(env.texts(), /Issues and source code/);
-    assert.match(env.texts(), /Manage/);
+    const row = env.control("Manage GitHub, Connected · 1 connection");
+    assert.equal(row.type, "SettingsRow");
+    assert.equal(row.props.detail, "Personal · OAuth · 1 connection");
+    assert.equal(row.props.accessibilityHint, "Issues and source code");
+    assert.equal(
+      env.control("Connect Slack, OAuth").props.detail,
+      slack.description,
+    );
+    assert.equal(env.list().ListFooterComponent, undefined);
   } finally {
     env.unmount();
   }
 });
 
 test("model providers and organization connections start personal setup and custom endpoints enter advanced setup", async () => {
-  const model = { ...slack, slug: "chrono-llm", name: "Demo models" };
+  const model = {
+    ...slack,
+    slug: "private-model",
+    inference: {},
+    name: "Demo models",
+  };
   const env = setup({ catalog: [cloudflare, model], connections: [dnsWork] });
   try {
     env.control("Connect your own Cloudflare").props.onPress();
     await env.harness.settle();
-    env.control("Search plugins").props.onChangeText(model.name);
+    env.control("Search connectors").props.onChangeText(model.name);
     env.control("Add a model connection").props.onPress();
     const sheet = env
       .all()
@@ -859,7 +975,7 @@ test("offline connectors retain cached rows even when the missing catalog remain
       "Personal GitHub",
       "Personal Cloudflare",
     ]);
-    assert.ok(env.control("Search plugins"));
+    assert.ok(env.control("Search connectors"));
     assert.equal(
       env.all().some((row) => row.type === "SkeletonRows"),
       false,

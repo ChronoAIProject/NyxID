@@ -204,22 +204,25 @@ test("missing catalog still preserves Added while catalog-only cards are availab
   assert.deepEqual(result.available[0]?.connections, []);
 });
 
-test("model providers remain selectable while managed platform connections stay out of the marketplace", () => {
+test("manual platform bindings stay manageable and non-model platform services stay discoverable", () => {
   const platform: ServiceConnection = { ...connection, id: "platform", credential_binding: "platform" };
   const model = { ...catalog, slug: "model", inference: {} };
   const items = deriveConnectorItems([
     platform,
     { ...platform, id: "platform-custom", catalog_service_slug: null },
     { ...connection, id: "manual", catalog_service_slug: "model" },
-    { ...connection, id: "auto", catalog_service_slug: "chrono-llm", auto_connected: true },
+    { ...connection, id: "auto", catalog_service_slug: "auto-svc", auto_connected: true },
   ], [
-    catalog, model, { ...catalog, slug: "chrono-llm" },
+    catalog, model, { ...catalog, slug: "chrono-llm", inference: null }, { ...catalog, slug: "auto-svc" },
     { ...catalog, slug: "managed", platform_key: { available: true } },
     { ...catalog, slug: "normal", platform_key: { available: false }, inference: null },
   ]);
-  assert.deepEqual(items.added.flatMap((item) => item.manageKeyIds), ["manual"]);
-  assert.deepEqual(items.models.map((item) => item.connectSlug), ["model", "chrono-llm"]);
-  assert.deepEqual(items.available.map((item) => item.connectSlug), ["normal"]);
+  assert.deepEqual(items.added.flatMap((item) => item.manageKeyIds), ["platform", "manual", "platform-custom"]);
+  assert.equal(items.added[0]?.status, "Platform credential");
+  assert.equal(items.added[0]?.summary, "Personal · Platform key · 1 connection");
+  assert.deepEqual(items.models.map((item) => item.connectSlug), ["model"]);
+  assert.deepEqual(items.available.map((item) => item.connectSlug), ["chrono-llm", "managed", "normal"]);
+  assert.deepEqual(deriveConnectorItems([], [{ ...catalog, slug: "chrono-llm" }]).models, []);
 });
 
 test("personal setup is offered only for org-only catalog credentials and SSH uses advanced setup", () => {
