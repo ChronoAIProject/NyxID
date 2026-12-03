@@ -150,6 +150,9 @@ pub async fn resolve(
     {
         return Err(unavailable());
     }
+    if target.apex_binding.is_some() {
+        return Err(unavailable());
+    }
     let key = std::mem::take(&mut target.credential);
     let method_ok = match profiles::provider(profile) {
         "twilio" => target.auth_method == "basic",

@@ -396,6 +396,7 @@ async fn get_active_telegram_widget_provider(
 }
 
 fn ensure_oauth_provider_configured(provider: &ProviderConfig) -> AppResult<()> {
+    super::apex_oauth_service::validate_method(provider)?;
     // URLs are always required regardless of credential mode
     if provider.authorization_url.is_none() || provider.token_url.is_none() {
         return Err(AppError::BadRequest(
@@ -985,9 +986,16 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
         connection_id,
     )
     .await?;
-    let default_scopes = google_product
-        .map(|product| product.default_scopes())
-        .or_else(|| provider.default_scopes.clone());
+    let apex_resource =
+        super::apex_oauth_service::connection_resource(db, &provider, connection_id).await?;
+    let default_scopes = apex_resource
+        .as_ref()
+        .map(|r| r.default_scopes.clone())
+        .or_else(|| {
+            google_product
+                .map(|product| product.default_scopes())
+                .or_else(|| provider.default_scopes.clone())
+        });
     let scope_param = provider
         .supports_oauth_scopes
         .then(|| resolve_scope_param(default_scopes.as_ref(), additional_scopes, scope_override))
@@ -1048,6 +1056,12 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
         .await?;
     }
 
+    let mut apex_issuing_app =
+        super::apex_oauth_service::issuing_app(&provider, &resolved.client_id)?;
+    super::apex_oauth_service::validate_scopes(apex_resource.as_ref(), scope_param.as_deref())?;
+    if let (Some(app), Some(resource)) = (&mut apex_issuing_app, &apex_resource) {
+        app.catalog_service_id = Some(resource.catalog_service_id.clone());
+    }
     let client_id = resolved.client_id;
 
     if flow_kind == Some(OAuthFlowKind::ChatConnect) && connection_id.is_none() {
@@ -1085,6 +1099,8 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
 
     let launch_proof = Zeroizing::new(crate::crypto::token::generate_random_token());
     let mut oauth_state = OAuthState {
+        apex_issuing_app,
+        apex_revision: provider.client_assertion.as_ref().map(|c| c.revision),
         launch_proof_hash: Some(crate::crypto::token::hash_token(&launch_proof)),
         pending_callback: None,
         history_context: crate::services::service_history::context::current(),
@@ -1322,7 +1338,10 @@ pub(crate) async fn request_device_code_with_audit(
         .await?
         .ok_or_else(|| AppError::NotFound("Provider not found or inactive".to_string()))?;
 
-    if provider.provider_type != "device_code" {
+    if provider.provider_type != "device_code"
+        || provider.token_endpoint_auth_method == "private_key_jwt"
+        || provider.apex_profile.is_some()
+    {
         return Err(AppError::BadRequest(
             "This provider does not use the device code flow".to_string(),
         ));
@@ -1468,6 +1487,8 @@ pub(crate) async fn request_device_code_with_audit(
     let expires_at = now + Duration::seconds(expires_in);
 
     let mut oauth_state = OAuthState {
+        apex_issuing_app: None,
+        apex_revision: None,
         launch_proof_hash: None,
         pending_callback: None,
         history_context: crate::services::service_history::context::current(),
@@ -1659,6 +1680,11 @@ pub(crate) async fn poll_device_code_with_audit(
         .await?
         .ok_or_else(|| AppError::NotFound("Provider not found".to_string()))?;
 
+    if provider.token_endpoint_auth_method == "private_key_jwt" || provider.apex_profile.is_some() {
+        return Err(AppError::BadRequest(
+            "Signed APEX clients do not support device-code grants".into(),
+        ));
+    }
     let device_token_url = provider.device_token_url.as_ref().ok_or_else(|| {
         AppError::Internal("Device code provider missing device_token_url".to_string())
     })?;
@@ -2410,6 +2436,14 @@ pub(crate) async fn complete_claimed_oauth_callback(
         .await?
     };
 
+    let apex_resource = super::apex_oauth_service::connection_resource(
+        db,
+        &provider,
+        oauth_state.connection_id.as_deref(),
+    )
+    .await?;
+    super::apex_oauth_service::fence_completion(db, &provider, oauth_state, &resolved.client_id)
+        .await?;
     // Use the generic callback URL (must match what was sent in initiate)
     let callback_url = format!(
         "{}/api/v1/providers/callback",
@@ -2417,28 +2451,13 @@ pub(crate) async fn complete_claimed_oauth_callback(
     );
 
     // Exchange code for tokens
-    let use_basic_auth = provider.token_endpoint_auth_method == "client_secret_basic";
-    let mut params = zeroize::Zeroizing::new(vec![
+    let params = zeroize::Zeroizing::new(vec![
         ("grant_type".to_string(), "authorization_code".to_string()),
         ("code".to_string(), code.to_string()),
         ("redirect_uri".to_string(), callback_url),
     ]);
 
-    if use_basic_auth {
-        // client_id still needed in body for some providers even with Basic Auth
-        // but credentials go in the Authorization header
-    } else {
-        params.push(oauth_flow::client_id_form_field(
-            &provider,
-            &resolved.client_id,
-        ));
-        if let Some(ref secret) = resolved.client_secret
-            && provider.token_endpoint_auth_method != "none"
-        {
-            params.push(("client_secret".to_string(), secret.to_string()));
-        }
-    }
-
+    let mut trailing = zeroize::Zeroizing::new(Vec::new());
     if let Some(encrypted_verifier) = oauth_state.code_verifier.as_deref() {
         let verifier = super::oauth_state_record_service::decrypt(
             encryption_keys,
@@ -2447,22 +2466,13 @@ pub(crate) async fn complete_claimed_oauth_callback(
             encrypted_verifier,
         )
         .await?;
-        params.push(("code_verifier".to_string(), verifier.to_string()));
+        trailing.push(("code_verifier".to_string(), verifier.to_string()));
     }
 
     // SEC-H2: Use no-redirect client for token exchange
-    let mut request = oauth_flow::token_request(&provider, token_url, &params)?;
-    if use_basic_auth {
-        let (username, password) = oauth_flow::token_basic_auth_credentials(
-            &provider,
-            &resolved.client_id,
-            resolved
-                .client_secret
-                .as_ref()
-                .map(|secret| secret.as_str()),
-        )?;
-        request = request.basic_auth(username, password);
-    }
+    let request = super::oauth_client_auth::token_request_with_trailing_params(
+        &provider, &resolved, token_url, &params, &trailing,
+    )?;
     let attempt = super::personal_erasure_service::issuance::begin(
         db,
         &lifecycle_owner,
@@ -2552,9 +2562,13 @@ pub(crate) async fn complete_claimed_oauth_callback(
         };
 
         let refresh_token = token_payload["refresh_token"].as_str();
-        let expires_in = oauth_flow::token_expires_in(&provider, token_payload);
+        let expires_in = oauth_flow::token_expires_in(&provider, token_payload).or_else(||provider.apex_profile.as_ref().and_then(|p|p.token_lifetime_secs));
+        if provider.apex_profile.is_some() && expires_in.is_none_or(|s|s<=0 || s>86400) { return Err(super::apex_oauth_service::reconnect()); }
         let scope = token_payload["scope"].as_str();
 
+        super::apex_oauth_service::validate_scopes(apex_resource.as_ref(),scope)?;
+        super::apex_oauth_service::fence_completion(db,&provider,oauth_state,&resolved.client_id).await?;
+        let issuing_app = oauth_state.apex_issuing_app.clone();
         let token_expires_at = expires_in.map(|secs| now + Duration::seconds(secs));
 
         // Branch on connection_id (set by `initiate_oauth_connect` when the
@@ -2571,7 +2585,7 @@ pub(crate) async fn complete_claimed_oauth_callback(
                 let nonce = oauth_state.attempt_nonce.as_deref().ok_or_else(|| {
                     AppError::BadRequest("Invalid chat OAuth attempt".to_string())
                 })?;
-                let wrote = super::personal_erasure_service::issuance::installing(&attempt, crate::services::user_api_key_service::write_chat_oauth_tokens_to_key(
+                let wrote = super::personal_erasure_service::issuance::installing(&attempt, crate::services::user_api_key_service::write_chat_oauth_tokens_to_key_with_issuing_app(
                     db,
                     encryption_keys,
                     conn_id,
@@ -2581,6 +2595,7 @@ pub(crate) async fn complete_claimed_oauth_callback(
                     scope,
                     token_expires_at,
                     Some(resolved.app_source),
+                issuing_app.as_ref(),
                 ))
                 .await?;
                 if !wrote {
@@ -2589,7 +2604,7 @@ pub(crate) async fn complete_claimed_oauth_callback(
                     ));
                 }
             } else {
-                super::personal_erasure_service::issuance::installing(&attempt, crate::services::user_api_key_service::write_oauth_tokens_to_key(
+                super::personal_erasure_service::issuance::installing(&attempt, crate::services::user_api_key_service::write_oauth_tokens_to_key_with_issuing_app(
                 db,
                 encryption_keys,
                 conn_id,
@@ -2598,6 +2613,7 @@ pub(crate) async fn complete_claimed_oauth_callback(
                 scope,
                 token_expires_at,
                 Some(resolved.app_source),
+                issuing_app.as_ref(),
             ))
             .await
             .inspect_err(|e| {
@@ -3044,6 +3060,22 @@ async fn refresh_user_api_key_under_lease(
         .await?
         .ok_or_else(|| AppError::Internal("Provider config not found for refresh".to_string()))?;
 
+    if let Some(profile) = &provider.apex_profile {
+        if !provider.is_active {
+            return Err(super::apex_oauth_service::reconnect());
+        }
+        super::apex_oauth_service::validate_token(db, Some(encryption_keys), &provider, api_key)
+            .await?;
+        super::apex_oauth_service::connection_resource(
+            db,
+            &provider,
+            api_key.connection_id.as_deref(),
+        )
+        .await?;
+        if !profile.refresh_supported || api_key.refresh_token_encrypted.is_none() {
+            return Err(super::apex_oauth_service::reconnect());
+        }
+    }
     let token_url = provider.token_url.as_ref().ok_or_else(|| {
         AppError::Internal("OAuth provider missing token_url for refresh".to_string())
     })?;
@@ -3054,39 +3086,21 @@ async fn refresh_user_api_key_under_lease(
         api_key,
     )
     .await?;
-    let client_id = &credentials.client_id;
-    let client_secret = &credentials.client_secret;
     let enc_refresh = api_key
         .refresh_token_encrypted
         .as_deref()
         .ok_or_else(|| AppError::Internal("UserApiKey missing refresh token".into()))?;
-    let refresh_token = super::credential_record_service::CredentialRecord::key(api_key)
-        .text(encryption_keys, "refresh_token_encrypted", enc_refresh)
-        .await?;
+    let refresh_token =
+        super::credential_record_service::CredentialRecord::key_with_apex_admission(api_key)
+            .text(encryption_keys, "refresh_token_encrypted", enc_refresh)
+            .await?;
 
-    let use_basic_auth = provider.token_endpoint_auth_method == "client_secret_basic";
-    let mut params = zeroize::Zeroizing::new(vec![
+    let params = zeroize::Zeroizing::new(vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("refresh_token".to_string(), refresh_token.to_string()),
     ]);
-    if !use_basic_auth {
-        params.push(oauth_flow::client_id_form_field(&provider, client_id));
-        if let Some(secret) = client_secret
-            && provider.token_endpoint_auth_method != "none"
-        {
-            params.push(("client_secret".to_string(), secret.to_string()));
-        }
-    }
-
-    let mut request = oauth_flow::token_request(&provider, token_url, &params)?;
-    if use_basic_auth {
-        let (username, password) = oauth_flow::token_basic_auth_credentials(
-            &provider,
-            client_id,
-            client_secret.as_deref().map(String::as_str),
-        )?;
-        request = request.basic_auth(username, password);
-    }
+    let request =
+        super::oauth_client_auth::token_request(&provider, &credentials, token_url, &params)?;
 
     let lifecycle_owner = super::erasure_admission::credential_owner(db, &api_key.user_id).await?;
     let attempt = super::personal_erasure_service::issuance::begin(
@@ -3243,8 +3257,32 @@ async fn refresh_user_api_key_under_lease(
         AppError::Internal("Missing access_token in refresh response".to_string())
     })?;
     let new_refresh_token = payload["refresh_token"].as_str();
-    let expires_in = oauth_flow::token_expires_in(&provider, payload);
+    let expires_in = oauth_flow::token_expires_in(&provider, payload).or_else(|| {
+        provider
+            .apex_profile
+            .as_ref()
+            .and_then(|p| p.token_lifetime_secs)
+    });
     let new_scope = payload["scope"].as_str();
+    let apex_resource = super::apex_oauth_service::connection_resource(
+        db,
+        &provider,
+        api_key.connection_id.as_deref(),
+    )
+    .await?;
+    super::apex_oauth_service::validate_scopes(apex_resource.as_ref(), new_scope)?;
+    if provider.apex_profile.is_some() {
+        if expires_in.is_none_or(|s| s <= 0 || s > 86400) {
+            return Err(super::apex_oauth_service::reconnect());
+        }
+        let live = super::provider_service::get_provider(db, &provider.id).await?;
+        if !live.is_active
+            || super::apex_oauth_service::revision(&live)
+                != super::apex_oauth_service::revision(&provider)
+        {
+            return Err(super::apex_oauth_service::reconnect());
+        }
+    }
     let now = Utc::now();
 
     use super::credential_record_service as records;
@@ -3279,6 +3317,26 @@ async fn refresh_user_api_key_under_lease(
             "observed_at": bson::DateTime::from_chrono(now),
         },
     };
+    if let Some(app) = api_key
+        .oauth_app_observation
+        .as_ref()
+        .and_then(|o| o.issuing_app.as_ref())
+    {
+        let mut app = app.clone();
+        app.configuration_revision = provider
+            .client_assertion
+            .as_ref()
+            .ok_or_else(super::apex_oauth_service::reconnect)?
+            .revision;
+        set_doc
+            .get_document_mut("oauth_app_observation")
+            .map_err(|_| AppError::Internal("Missing OAuth observation".into()))?
+            .insert(
+                "issuing_app",
+                bson::to_bson(&app)
+                    .map_err(|_| AppError::Internal("Invalid issuing app".into()))?,
+            );
+    }
     if let Some(exp) = expires_in {
         let new_expires = now + Duration::seconds(exp);
         set_doc.insert("expires_at", bson::DateTime::from_chrono(new_expires));
@@ -3630,6 +3688,9 @@ async fn materialize_active_provider_token(
     token: UserProviderToken,
     notifier: Option<&ConnectionExpiryNotifier>,
 ) -> AppResult<DecryptedProviderToken> {
+    if super::apex_oauth_service::provider_is_managed(db, provider_id).await? {
+        return Err(super::apex_oauth_service::reconnect());
+    }
     // Update last_used_at
     let now = Utc::now();
     db.collection::<UserProviderToken>(COLLECTION_NAME)
@@ -3920,6 +3981,8 @@ mod tests {
         let provider_id = uuid::Uuid::new_v4().to_string();
         db.collection::<OAuthState>(OAUTH_STATES)
             .insert_one(OAuthState {
+                apex_issuing_app: None,
+                apex_revision: None,
                 launch_proof_hash: None,
                 pending_callback: None,
                 id: state_id.clone(),
@@ -3988,6 +4051,10 @@ mod tests {
 
     fn make_provider(provider_type: &str) -> ProviderConfig {
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "provider-1".to_string(),
             slug: "telegram".to_string(),
@@ -6075,6 +6142,10 @@ mod tests {
             None => None,
         };
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: id.to_string(),
             slug: "test-provider".to_string(),

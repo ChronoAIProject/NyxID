@@ -261,6 +261,34 @@ pub(crate) async fn validate_update_fields(
     admin: bool,
     audit_key: Option<&[u8]>,
 ) -> AppResult<()> {
+    if let Some(provider_id) = &live.provider_config_id
+        && let Some(provider) = db
+            .collection::<crate::models::provider_config::ProviderConfig>(
+                crate::models::provider_config::COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id": provider_id})
+            .session(&mut *session)
+            .await?
+        && provider.apex_profile.is_some()
+    {
+        let mut desired =
+            bson::to_document(live).map_err(|_| AppError::Internal("Invalid catalog".into()))?;
+        desired.extend(fields.clone());
+        let desired = bson::from_document(desired)
+            .map_err(|_| AppError::ValidationError("Invalid managed APEX catalog".into()))?;
+        super::apex_oauth_service::validate_catalog(&provider, &desired)?;
+        if !admin
+            && (fields.contains_key("provider_config_id")
+                || fields.contains_key("base_url")
+                || fields.contains_key("destination_targets")
+                || fields.contains_key("default_request_headers")
+                || fields.contains_key("platform_key"))
+        {
+            return Err(AppError::Forbidden(
+                "Managed APEX destinations require a platform Admin".into(),
+            ));
+        }
+    }
     if let Ok(approved) = fields.get_str("approved_private_base_url")
         && (!admin
             || !authority.first_party_human
@@ -508,4 +536,165 @@ pub(crate) async fn require_providerless_tool(
         return Err(AppError::Conflict("Tools cannot use provider links or provider requirements; remove them before conversion".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        models::{
+            downstream_service::test_helpers::dummy_service,
+            provider_config::ProviderConfig,
+            role::Role,
+            user::{User, UserType},
+        },
+        test_utils::{connect_transaction_test_database, test_auth_user, test_user},
+    };
+
+    fn authority(owner: &str) -> Authority {
+        Authority {
+            catalog_base_url: "http://localhost:3001".into(),
+            catalog_base_aliases: Vec::new(),
+            actor: AuditActor::from_auth_user(&test_auth_user(owner)),
+            first_party_human: true,
+            admin_required: false,
+            privileged_mfa_denied: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_catalog_metadata_update_keeps_dangling_provider_compatibility() {
+        let db = connect_transaction_test_database("catalog_dangling_provider_metadata").await;
+        super::super::role_service::seed_system_roles(&db)
+            .await
+            .unwrap();
+        let role = db
+            .collection::<Role>(crate::models::role::COLLECTION_NAME)
+            .find_one(doc! {"slug":"admin"})
+            .await
+            .unwrap()
+            .unwrap();
+        let owner = uuid::Uuid::new_v4().to_string();
+        let mut user = test_user(&owner, UserType::Person);
+        user.role_ids.push(role.id);
+        db.collection::<User>(crate::models::user::COLLECTION_NAME)
+            .insert_one(user)
+            .await
+            .unwrap();
+        let mut catalog = dummy_service();
+        catalog.id = uuid::Uuid::new_v4().to_string();
+        catalog.created_by = owner.clone();
+        catalog.provider_config_id = Some(uuid::Uuid::new_v4().to_string());
+        db.collection::<DownstreamService>(COLLECTION_NAME)
+            .insert_one(&catalog)
+            .await
+            .unwrap();
+        let fields = doc! {"description":"ordinary metadata with legacy provider link"};
+        let updated = commit_update(
+            &db,
+            &catalog,
+            &authority(&owner),
+            &fields,
+            &doc! {"_id":&catalog.id},
+            &[0x5a; 32],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            updated.description.as_deref(),
+            Some("ordinary metadata with legacy provider link")
+        );
+        assert_eq!(updated.provider_config_id, catalog.provider_config_id);
+        let saved = db
+            .collection::<DownstreamService>(COLLECTION_NAME)
+            .find_one(doc! {"_id":&catalog.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.description, updated.description);
+        crate::test_utils::drop_test_database(&db).await;
+    }
+
+    #[tokio::test]
+    async fn managed_catalog_validation_and_admin_boundaries_use_the_mutation_session() {
+        let db = connect_transaction_test_database("catalog_managed_provider_session").await;
+        let owner = uuid::Uuid::new_v4().to_string();
+        let provider: ProviderConfig = bson::from_document(doc! {
+            "_id":uuid::Uuid::new_v4().to_string(),"slug":"fixture","name":"Fixture",
+            "provider_type":"oauth2","credential_mode":"admin","is_active":true,
+            "created_by":&owner,"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+        }).unwrap();
+        db.collection::<ProviderConfig>(crate::models::provider_config::COLLECTION_NAME)
+            .insert_one(&provider)
+            .await
+            .unwrap();
+        let mut catalog = dummy_service();
+        catalog.created_by = owner.clone();
+        catalog.provider_config_id = Some(provider.id.clone());
+        catalog.auth_method = "bearer".into();
+        catalog.auth_key_name = "Authorization".into();
+        catalog.base_url = "https://fixture.example".into();
+        catalog.proxy_operation_policy = Some(Default::default());
+        let mut session = db.client().start_session().await.unwrap();
+        session.start_transaction().await.unwrap();
+        db.collection::<Document>(crate::models::provider_config::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&provider.id},
+                doc! {"$set":{"apex_profile":{"environment":"sandbox","resources":[]}}},
+            )
+            .session(&mut session)
+            .await
+            .unwrap();
+        let authority = authority(&owner);
+        validate_update_fields(
+            &db,
+            &mut session,
+            &catalog,
+            &doc! {"description":"managed metadata"},
+            &authority,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let destination = validate_update_fields(
+            &db,
+            &mut session,
+            &catalog,
+            &doc! {"base_url":&catalog.base_url},
+            &authority,
+            false,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(destination, Err(AppError::Forbidden(message)) if message.contains("Managed APEX"))
+        );
+        let mut invalid = catalog.clone();
+        invalid.credential_encrypted = vec![1];
+        let encrypted = bson::to_document(&invalid)
+            .unwrap()
+            .remove("credential_encrypted")
+            .unwrap();
+        let credential = validate_update_fields(
+            &db,
+            &mut session,
+            &catalog,
+            &doc! {"credential_encrypted":encrypted},
+            &authority,
+            true,
+            None,
+        )
+        .await;
+        assert!(matches!(credential, Err(AppError::ValidationError(_))));
+        session.abort_transaction().await.unwrap();
+        let unchanged = db
+            .collection::<ProviderConfig>(crate::models::provider_config::COLLECTION_NAME)
+            .find_one(doc! {"_id":&provider.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(unchanged.apex_profile.is_none());
+        crate::test_utils::drop_test_database(&db).await;
+    }
 }

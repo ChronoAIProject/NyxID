@@ -22,6 +22,11 @@ path = "junit.xml"
 store-success-output = false
 store-failure-output = true
 
+# The full-app OAuth journey observes real process/refresh deadlines.
+[[profile.ci.overrides]]
+filter = "test(=services::apex_live_app_tests::apex_full_app_live_http_journey)"
+threads-required = "num-cpus"
+
 # Preserve same-event transaction recovery diagnostics even when these journeys
 # pass, so the report distinguishes recovery from a run without contention.
 [[profile.ci.overrides]]
