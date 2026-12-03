@@ -501,6 +501,9 @@ fn billing_route_coverage_smoke() {
         .expect("billing route coverage result");
 }
 
+#[path = "billing_integration_tests/credit_holds.rs"]
+mod credit_holds;
+
 async fn run_billing_route_coverage_smoke() {
     assert_route_inventory_matches_router();
     assert_coverage_cases_are_exhaustive();
@@ -2872,6 +2875,9 @@ async fn ssh_exec_delivery_boundary(mcp: bool) {
     set_billing_fixture_approval_required(&db, &owner, false).await;
     let mut config = test_app_config();
     config.node_hmac_signing_enabled = false;
+    config.billing_enabled = true;
+    create_usage_index(&db).await;
+    crate::services::security_readiness_service::ready_test_replica(&db).await;
     let state = test_app_state_with_config(db.clone(), config);
     let token = route_access_token(&state, &owner);
     let (_, private) = crate::routes::build_router();
@@ -3009,7 +3015,34 @@ async fn ssh_exec_delivery_boundary(mcp: bool) {
             fallback_rx.try_recv().is_err(),
             "unexpected second SSH command"
         );
+        if delivered {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let row = db
+                        .collection::<bson::Document>(USAGE_METER)
+                        .find_one(doc! {"status":"forwarded"})
+                        .await
+                        .unwrap();
+                    if row
+                        .as_ref()
+                        .and_then(|r| r.get_document("forwarded_owner").ok())
+                        .is_some_and(|owner| {
+                            owner.get_str("ingress").ok()
+                                == Some(if mcp { "mcp" } else { "ssh_exec" })
+                                && owner.get_datetime("exited_at").is_ok()
+                        })
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("dispatched-unknown SSH records its task exit on the serving replica");
+        }
     }
+    crate::services::security_readiness_service::stop_test_replica(&db).await;
+    db.drop().await.unwrap();
 }
 
 fn spawn_node_ssh_exec_responder(

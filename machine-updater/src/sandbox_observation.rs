@@ -30,6 +30,8 @@ pub enum ObservationResourceKind {
     PersistentVolumeClaim,
     PersistentVolume,
     VolumeAttachment,
+    Node,
+    Lease,
 }
 impl ObservationResourceKind {
     pub const fn as_str(self) -> &'static str {
@@ -39,6 +41,8 @@ impl ObservationResourceKind {
             Self::PersistentVolumeClaim => "PersistentVolumeClaim",
             Self::PersistentVolume => "PersistentVolume",
             Self::VolumeAttachment => "VolumeAttachment",
+            Self::Node => "Node",
+            Self::Lease => "Lease",
         }
     }
 }

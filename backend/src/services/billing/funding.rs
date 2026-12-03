@@ -35,7 +35,6 @@ fn catalog_service_id(row: &UsageMeterRow) -> Option<&str> {
 }
 
 const FUNDING_CLAIM_LEASE_SECS: i64 = 60;
-const RESOURCE_LOCK_RETRIES: usize = 4;
 const BENEFIT_ADMISSION_BUSY: &str = "Issued or included credit settlement is completing; retry";
 const WALLET_ADMISSION_BUSY: &str = "Purchased credit settlement is completing; retry";
 
@@ -104,26 +103,55 @@ fn reserve_and_open_durable<'a>(
     layers: Vec<LayerReservation>,
 ) -> futures::future::BoxFuture<'a, AppResult<super::reservation::BillingReservation>> {
     Box::pin(async move {
-        for _ in 0..RESOURCE_LOCK_RETRIES {
-            let result = reserve_and_open_durable_once(db, ctx, wallet, layers.clone()).await;
+        let _turn = super::contention::wallet_turn(db, &wallet.id).await;
+        let mut budget = super::contention::Budget::new();
+        loop {
+            let result = recovery_batch::annotate_waits(reserve_and_open_durable_once(
+                db,
+                ctx,
+                wallet,
+                layers.clone(),
+            ))
+            .await;
+            let mut helped = false;
             match &result {
                 Err(AppError::Conflict(reason)) if reason == WALLET_ADMISSION_BUSY => {
                     // Help only this wallet, outside the admission transaction.
                     // Re-read its counters on retry; never reserve against an
                     // unapplied actual debit or reject ordinary concurrent use
                     // merely because its journal is still completing.
-                    super::reservation::finish_wallet_settlement(
-                        db,
-                        &wallet.id,
-                        &ctx.billing_owner_id,
+                    if let Err(error) = recovery_batch::annotate_waits(
+                        super::reservation::finish_wallet_settlement(
+                            db,
+                            &wallet.id,
+                            &ctx.billing_owner_id,
+                        ),
                     )
-                    .await?;
+                    .await
+                    {
+                        if !super::contention::retryable(&error) {
+                            return Err(error);
+                        }
+                        tracing::debug!("Wallet admission helper is waiting for settlement");
+                    } else {
+                        helped = true;
+                    }
                 }
                 Err(AppError::Conflict(reason)) if reason == BENEFIT_ADMISSION_BUSY => {
                     // The next attempt reloads and helps relevant usable
                     // candidates before acquiring a fresh transaction snapshot.
                 }
+                Err(error)
+                    if !matches!(error, AppError::Conflict(_))
+                        && super::contention::retryable(error) => {}
                 _ => return result,
+            }
+            if !(if helped {
+                budget.retry_immediately()
+            } else {
+                budget.retry().await
+            }) {
+                break;
             }
         }
         Err(AppError::Conflict(
@@ -193,7 +221,9 @@ fn reserve_and_open_durable_once<'a>(
                 if super::allowances::available_period_quantity(period) > 0
                     && let Some(lock) = &period.active_settlement
                 {
-                    complete_allowance_lock(db, &period.id, &period.allowance_id, lock).await?;
+                    complete_allowance_lock(db, &period.id, &period.allowance_id, lock)
+                        .await
+                        .map_err(super::contention::helper_error)?;
                 }
             }
         }
@@ -205,7 +235,9 @@ fn reserve_and_open_durable_once<'a>(
             )? > Credits::ZERO
                 && let Some(lock) = &grant.active_settlement
             {
-                complete_grant_lock(db, &grant.id, lock).await?;
+                complete_grant_lock(db, &grant.id, lock)
+                    .await
+                    .map_err(super::contention::helper_error)?;
             }
         }
         let mut session = db.client().start_session().await?;
@@ -222,7 +254,9 @@ fn reserve_and_open_durable_once<'a>(
         let winner_ctx = ctx.clone();
         let failure_db = db.clone();
         let owner_id = ctx.billing_owner_id.clone();
+        let mut transaction_attempt = 0;
         let result = session.start_transaction().and_run2(async move |session| {
+        super::contention::transaction_retry(&mut transaction_attempt).await;
         let result: AppResult<super::reservation::BillingReservation> = async {
             let now = Utc::now();
             if let Some(tariff)=&ctx.model_tariff {super::model_tariffs::fence_admission(&db,session,tariff).await?;}
@@ -1240,8 +1274,12 @@ async fn settle_allowance_resource(
         applied: false,
         updated_at: Utc::now(),
     };
-    for _ in 0..RESOURCE_LOCK_RETRIES {
-        let Some(period) = db
+    let mut budget = super::contention::Budget::new();
+    for attempt in 0..16 {
+        if attempt > 0 && !budget.retry().await {
+            break;
+        }
+        let Some(mut period) = db
             .collection::<UsageAllowancePeriod>(USAGE_ALLOWANCE_PERIODS)
             .find_one(doc! { "_id": period_id })
             .await?
@@ -1249,11 +1287,30 @@ async fn settle_allowance_resource(
             return Ok(false);
         };
         if let Some(active) = period.active_settlement.as_ref() {
-            complete_allowance_lock(db, period_id, &period.allowance_id, active).await?;
+            if let Err(error) =
+                complete_allowance_lock(db, period_id, &period.allowance_id, active).await
+            {
+                if !super::contention::retryable(&error) {
+                    return Err(error);
+                }
+                continue;
+            }
             if active.operation_id == operation_id {
                 return Ok(true);
             }
-            continue;
+            // Helping a competing operation is progress, not a failed attempt
+            // to acquire our own lock. Reload its counters and try immediately.
+            let Some(current) = db
+                .collection::<UsageAllowancePeriod>(USAGE_ALLOWANCE_PERIODS)
+                .find_one(doc! {"_id": period_id})
+                .await?
+            else {
+                return Ok(false);
+            };
+            period = current;
+            if period.active_settlement.is_some() {
+                continue;
+            }
         }
         let mut lock = proposed_lock.clone();
         if !honor_reservation {
@@ -1310,9 +1367,11 @@ async fn settle_allowance_resource(
         let lock_update = doc! { "$set": { "active_settlement": lock_bson,
         "updated_at": bson::DateTime::from_chrono(Utc::now()) } };
         let mut session = db.client().start_session().await?;
+        let mut transaction_attempt = 0;
         let (already_recorded, acquired) = session
             .start_transaction()
             .and_run2(async move |session| {
+                super::contention::transaction_retry(&mut transaction_attempt).await;
                 let current = tx_db
                     .collection::<UsageMeterRow>(USAGE_METER)
                     .find_one(doc! { "_id": &usage_id })
@@ -1347,11 +1406,23 @@ async fn settle_allowance_resource(
             })
             .await?;
         if already_recorded {
-            finish_allowance_operation_if_locked(db, period_id, operation_id).await?;
+            if let Err(error) =
+                finish_allowance_operation_if_locked(db, period_id, operation_id).await
+            {
+                if !super::contention::retryable(&error) {
+                    return Err(error);
+                }
+                continue;
+            }
             return Ok(true);
         }
         if acquired {
-            complete_allowance_lock(db, period_id, allowance_id, &lock).await?;
+            if let Err(error) = complete_allowance_lock(db, period_id, allowance_id, &lock).await {
+                if !super::contention::retryable(&error) {
+                    return Err(error);
+                }
+                continue;
+            }
             return Ok(true);
         }
         let Some(period) = db
@@ -1364,7 +1435,14 @@ async fn settle_allowance_resource(
         let Some(active) = period.active_settlement else {
             continue;
         };
-        complete_allowance_lock(db, period_id, &period.allowance_id, &active).await?;
+        if let Err(error) =
+            complete_allowance_lock(db, period_id, &period.allowance_id, &active).await
+        {
+            if !super::contention::retryable(&error) {
+                return Err(error);
+            }
+            continue;
+        }
         if active.operation_id == operation_id {
             return Ok(true);
         }
@@ -1493,8 +1571,12 @@ async fn settle_grant_resource(
         applied: false,
         updated_at: Utc::now(),
     };
-    for _ in 0..RESOURCE_LOCK_RETRIES {
-        let Some(grant) = db
+    let mut budget = super::contention::Budget::new();
+    for attempt in 0..16 {
+        if attempt > 0 && !budget.retry().await {
+            break;
+        }
+        let Some(mut grant) = db
             .collection::<CreditGrant>(CREDIT_GRANTS)
             .find_one(doc! { "_id": grant_id })
             .await?
@@ -1502,11 +1584,26 @@ async fn settle_grant_resource(
             return Ok(false);
         };
         if let Some(active) = grant.active_settlement.as_ref() {
-            complete_grant_lock(db, grant_id, active).await?;
+            if let Err(error) = complete_grant_lock(db, grant_id, active).await {
+                if !super::contention::retryable(&error) {
+                    return Err(error);
+                }
+                continue;
+            }
             if active.operation_id == operation_id {
                 return Ok(true);
             }
-            continue;
+            let Some(current) = db
+                .collection::<CreditGrant>(CREDIT_GRANTS)
+                .find_one(doc! {"_id": grant_id})
+                .await?
+            else {
+                return Ok(false);
+            };
+            grant = current;
+            if grant.active_settlement.is_some() {
+                continue;
+            }
         }
         if grant.status != crate::models::credit_grant::CreditGrantStatus::Active {
             return Ok(false);
@@ -1593,9 +1690,11 @@ async fn settle_grant_resource(
         let lock_update = doc! { "$set": { "active_settlement": lock_bson,
         "updated_at": bson::DateTime::from_chrono(Utc::now()) } };
         let mut session = db.client().start_session().await?;
+        let mut transaction_attempt = 0;
         let (already_recorded, acquired) = session
             .start_transaction()
             .and_run2(async move |session| {
+                super::contention::transaction_retry(&mut transaction_attempt).await;
                 let current = tx_db
                     .collection::<UsageMeterRow>(USAGE_METER)
                     .find_one(doc! { "_id": &usage_id })
@@ -1630,11 +1729,21 @@ async fn settle_grant_resource(
             })
             .await?;
         if already_recorded {
-            finish_grant_operation_if_locked(db, grant_id, operation_id).await?;
+            if let Err(error) = finish_grant_operation_if_locked(db, grant_id, operation_id).await {
+                if !super::contention::retryable(&error) {
+                    return Err(error);
+                }
+                continue;
+            }
             return Ok(true);
         }
         if acquired {
-            complete_grant_lock(db, grant_id, &lock).await?;
+            if let Err(error) = complete_grant_lock(db, grant_id, &lock).await {
+                if !super::contention::retryable(&error) {
+                    return Err(error);
+                }
+                continue;
+            }
             return Ok(true);
         }
         let Some(grant) = db
@@ -1647,7 +1756,12 @@ async fn settle_grant_resource(
         let Some(active) = grant.active_settlement else {
             continue;
         };
-        complete_grant_lock(db, grant_id, &active).await?;
+        if let Err(error) = complete_grant_lock(db, grant_id, &active).await {
+            if !super::contention::retryable(&error) {
+                return Err(error);
+            }
+            continue;
+        }
         if active.operation_id == operation_id {
             return Ok(true);
         }

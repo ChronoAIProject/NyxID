@@ -1513,8 +1513,9 @@ mod tests {
         row.status = UsageStatus::Failed;
         row.released = false;
         row.reserved_credits = crate::models::credits::Credits::from_whole(1);
-        row.settlement_attempts =
-            crate::services::billing::reservation::MAX_SETTLEMENT_ATTEMPTS - 1;
+        // Recovery sees a budget exhausted by a prior writer. Missing legacy
+        // pricing is a wait and cannot supply another genuine failure.
+        row.settlement_attempts = crate::services::billing::reservation::MAX_SETTLEMENT_ATTEMPTS;
         row.settlement_next_retry_at = Some(Utc::now() - Duration::seconds(1));
         let row_id = row.id.clone();
         db.collection::<UsageMeterRow>(crate::models::usage_meter::COLLECTION_NAME)
