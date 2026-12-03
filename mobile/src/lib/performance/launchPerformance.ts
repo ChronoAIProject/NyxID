@@ -6,7 +6,7 @@ import {
   type TextInput,
   type LayoutChangeEvent,
 } from "react-native";
-import { createLaunchMonitor, type InputTarget } from "./launchRuntime";
+import { createLaunchMonitor, type ContentTarget, type InputTarget } from "./launchRuntime";
 import { nativePerformance } from "./nativePerformance";
 import {
   beginPerformanceSample,
@@ -45,6 +45,26 @@ export function useLaunchShell(route: string | undefined, clear: boolean) {
     launch.shell(route, clear);
     return () => launch.shell(undefined, false);
   }, [route, clear]);
+}
+
+// Record a laid-out heading on the initial route after giving React Native a frame.
+export function useLaunchContentLayout(target: ContentTarget, routeKey: string | undefined) {
+  const [laidOut, setLaidOut] = useState(false);
+  useEffect(() => {
+    if (!laidOut || !routeKey) return;
+    let remove: (() => void) | undefined;
+    const frame = requestAnimationFrame(() => {
+      remove = launch.content(routeKey, target);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      remove?.();
+    };
+  }, [target, routeKey, laidOut]);
+  return (event: LayoutChangeEvent) => {
+    const { width, height } = event.nativeEvent.layout;
+    setLaidOut(width > 0 && height > 0);
+  };
 }
 
 // A measurable input must be mounted, enabled and focused on a committed route.

@@ -38,6 +38,8 @@ class NyxPerformanceModule : Module() {
   }
   override fun definition() = ModuleDefinition {
     Name("NyxPerformance")
+    // Expo's default async module queue keeps the bounded procfs read off the UI thread.
+    AsyncFunction("getPeakRssBytes") { readPeakRssBytes() }.runOnQueue(Queues.DEFAULT)
     OnActivityEntersForeground {
       main.post {
         foreground = true

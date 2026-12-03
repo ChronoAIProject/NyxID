@@ -11,6 +11,9 @@ overrides:
   '@expo/metro-config>postcss': ^8.5.18
 
 patchedDependencies:
+  expo-notifications@55.0.17:
+    hash: 1092ec2eb1ba80d81d62806dc458ce632129e17e8cded26b2def5dd3b49db1cd
+    path: patches/expo-notifications@55.0.17.patch
   expo-secure-store@55.0.12:
     hash: 9a824651f128f49505c2a14504b5e336f2e4cd25f410e7e9b14a35b9b2e5040f
     path: patches/expo-secure-store@55.0.12.patch
@@ -111,7 +114,7 @@ importers:
         version: 55.0.12(expo@55.0.12)(react-native@0.83.4(@babel/core@7.29.0)(@react-native/metro-config@0.85.0(@babel/core@7.29.0))(@types/react@19.2.14)(react@19.2.0))(react@19.2.0)
       expo-notifications:
         specifier: ~55.0.17
-        version: 55.0.17(expo@55.0.12)(react-native@0.83.4(@babel/core@7.29.0)(@react-native/metro-config@0.85.0(@babel/core@7.29.0))(@types/react@19.2.14)(react@19.2.0))(react@19.2.0)(typescript@5.9.3)
+        version: 55.0.17(patch_hash=1092ec2eb1ba80d81d62806dc458ce632129e17e8cded26b2def5dd3b49db1cd)(expo@55.0.12)(react-native@0.83.4(@babel/core@7.29.0)(@react-native/metro-config@0.85.0(@babel/core@7.29.0))(@types/react@19.2.14)(react@19.2.0))(react@19.2.0)(typescript@5.9.3)
       expo-screen-capture:
         specifier: ~55.0.18
         version: 55.0.18(expo@55.0.12)(react@19.2.0)
@@ -6972,7 +6975,7 @@ snapshots:
       react: 19.2.0
       react-native: 0.83.4(@babel/core@7.29.0)(@react-native/metro-config@0.85.0(@babel/core@7.29.0))(@types/react@19.2.14)(react@19.2.0)
 
-  expo-notifications@55.0.17(expo@55.0.12)(react-native@0.83.4(@babel/core@7.29.0)(@react-native/metro-config@0.85.0(@babel/core@7.29.0))(@types/react@19.2.14)(react@19.2.0))(react@19.2.0)(typescript@5.9.3):
+  expo-notifications@55.0.17(patch_hash=1092ec2eb1ba80d81d62806dc458ce632129e17e8cded26b2def5dd3b49db1cd)(expo@55.0.12)(react-native@0.83.4(@babel/core@7.29.0)(@react-native/metro-config@0.85.0(@babel/core@7.29.0))(@types/react@19.2.14)(react@19.2.0))(react@19.2.0)(typescript@5.9.3):
     dependencies:
       '@expo/image-utils': 0.8.12
       abort-controller: 3.0.0

@@ -13,10 +13,15 @@ export type FrameTiming = {
   interval_p95_ms: number;
   interval_max_ms: number;
   over_budget_count: number;
+  frozen_frame_count?: number;
+  long_display_link_interval_count?: number;
+  peak_rss_bytes?: number;
+  peak_rss_source?: "android_proc_status_vmhwm" | "ios_getrusage_maxrss";
   dropped_callback_count?: number;
   observed_fps?: number;
 };
 export interface NativePerformance extends LaunchBridge {
+  getPeakRssBytes?(): Promise<number | null>;
   startFrames(token: string): Promise<boolean>;
   stopFrames(token: string): Promise<FrameTiming | null>;
   cancelFrames(): Promise<void>;

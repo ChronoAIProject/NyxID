@@ -19,6 +19,18 @@ cannot claim GPU presentation hitch, frozen-frame or dropped-callback counts.
 Budgets follow dynamic refresh rates, with a ten percent tolerance before an
 observation counts as over budget. Analyze platforms and sources separately.
 
+Android reports `frozen_frame_count` for observed frames with a total render
+duration over 700 ms. iOS reports `long_display_link_interval_count` for
+display callbacks separated by more than 700 ms. For a rate, filter to windows
+carrying the relevant count, then divide its sum by the sum of `sample_count`
+within one platform and scenario. Older binaries omit the count.
+
+After an eligible window finishes, the bridge reads a single process-lifetime
+RSS high-water mark. Android reads `VmHWM` from `/proc/self/status` off the
+UI thread and converts KiB to bytes. Darwin returns `getrusage`'s `ru_maxrss`
+in bytes. The event carries `peak_rss_bytes` and `peak_rss_source` together
+when the OS read succeeds. Compare within one platform, environment and build.
+
 The `observed_fps` field counts observed frame callbacks per second of elapsed
 window time. Compare windows of the same platform, source and gesture.
 
@@ -72,7 +84,7 @@ xcrun swiftc modules/nyx-performance/ios/FrameHistogram.swift modules/nyx-perfor
 /tmp/nyx-performance-swift-histogram-tests
 ```
 
-For Kotlin, compile `FrameHistogram.kt` and `tests/FrameHistogramTest.kt` together
+For Kotlin, compile `FrameHistogram.kt`, `ProcessMemory.kt` and `tests/FrameHistogramTest.kt` together
 with the project's Kotlin compiler and stdlib, then run
 `dev.nyxid.performance.FrameHistogramTestKt`. Compile the Expo module against
 the affected Android library target after autolinking. Full application builds,
