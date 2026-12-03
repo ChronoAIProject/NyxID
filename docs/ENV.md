@@ -1094,3 +1094,25 @@ Keep the upgraded readers, workers and provider available until outstanding
 operations settle and retained transfer purchase lots can continue to expire.
 
 Linked funding allows multiple pending member offers but only one active or paused sponsor per organization and one live offer per donor/organization pair. Each party may pause independently.
+
+### Invoice SGD presentation
+
+- `BILLING_FX_MAX_AGE_DAYS` (default `90`): technical maximum age in days of an
+  eligible USD/SGD rate relative to the invoice UTC issuing date. Invalid values
+  fail startup configuration parsing. Automatic
+  snapshots wait until issuing date + one day + the constant three-day
+  `FX_SNAPSHOT_GRACE_DAYS`; rates created at or after that cutoff are excluded.
+- `BILLING_SG_GST_TAX_CODES` (default `sg_gst_9`): comma-separated applied invoice
+  tax codes eligible for SGD presentation when their tax amount is positive.
+  This does not assign taxes or infer exemptions from a customer's tax ID.
+- `BILLING_SG_ENTITY_CODES` (default empty): optional comma-separated Lago
+  `billing_entity_code` allowlist. Empty skips entity-code narrowing.
+- `LAGO_FILE_ORIGIN_ALLOWLIST` (default empty): additional trusted PDF origins
+  as absolute HTTP(S) URLs. Exact scheme/host/port comparison also allows the
+  `LAGO_API_URL` origin. Explicitly list the storage origin for Lago ActiveStorage
+  redirects to S3/GCS; no storage origin is discovered automatically. At most
+  three manual redirects validate each exact origin (including scheme) before
+  contact, sharing one 15-second deadline. Requests send no credentials/cookies;
+  URLs, Locations and query strings are never logged.
+
+See [the governing FX and PDF policy](BILLING_OPERATIONS.md#sgd-equivalent-summary-and-exchange-rates).

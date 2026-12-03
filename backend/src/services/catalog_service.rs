@@ -76,8 +76,8 @@ pub struct CatalogEntry {
     pub oauth_client_id: Option<String>,
     pub client_id_param_name: Option<String>,
     /// Whether the platform ships OAuth app credentials for this provider
-    /// (client_id + secret ciphertext present for `oauth2`, client_id for
-    /// `device_code`; via `provider_has_admin_oauth_credentials`). Drives the
+    /// (client_id + secret for confidential `oauth2`, client_id only for public
+    /// PKCE or `device_code`; via `provider_has_admin_oauth_credentials`). Drives the
     /// one-click connect path for `credential_mode` "both"/"admin". Presence
     /// of ciphertext only -- not proof the flow works end-to-end.
     pub has_platform_oauth_credentials: bool,
@@ -264,12 +264,14 @@ fn build_catalog_entry(
                 // `oauth_client_id` is the already-decrypted value for
                 // admin/both modes and maps empty -> None; `user` mode never
                 // decrypts it, but never shows the managed card either.
-                // oauth2 requires BOTH a non-empty client_id (decrypted here)
-                // AND a non-empty client_secret; device_code needs only the
-                // client_id (public client). `user` mode never shows the card.
+                // Confidential oauth2 requires a non-empty decrypted ID and
+                // secret; explicit public PKCE requires only the ID.
+                // `user` mode never shows the managed card.
                 && (p.provider_type != "oauth2"
                     || p.credential_mode == "user"
-                    || (platform_client_id_present && platform_secret_present))
+                    || (platform_client_id_present
+                        && (super::oauth_flow::is_public_oauth_client(p)
+                            || platform_secret_present)))
         }),
         platform_scope_allowlist: google_product.map(|p| p.allowed_scopes()).or_else(|| {
             provider.and_then(|p| {
@@ -534,9 +536,8 @@ async fn list_catalog_filtered(
             }
             _ => None,
         };
-        // Platform client_secret must also decrypt to non-empty for oauth2
-        // before the managed card is offered (P1-3). device_code public
-        // clients have no secret, so only client_id gates them.
+        // Confidential oauth2 also needs a decrypted non-empty secret (P1-3).
+        // Explicit public PKCE and device-code clients need only the ID.
         let platform_secret_present = match provider {
             Some(p) if p.credential_mode != "user" && p.provider_type == "oauth2" => {
                 provider_platform_secret_nonempty(p, encryption_keys).await?
@@ -1057,6 +1058,54 @@ mod tests {
     }
 
     // ---- org visibility tests for any_org_service_reachable ----
+
+    #[test]
+    fn public_oauth_catalog_requires_nonempty_id_and_valid_pkce_configuration() {
+        let svc = make_catalog_service("public", "Public", "admin");
+        let mut provider: crate::models::provider_config::ProviderConfig = mongodb::bson::from_document(mongodb::bson::doc! {
+            "_id": "public", "slug": "public", "name": "Public", "provider_type": "oauth2",
+            "credential_mode": "admin", "token_endpoint_auth_method": "none", "supports_pkce": true,
+            "client_id_encrypted": mongodb::bson::Binary { subtype: mongodb::bson::spec::BinarySubtype::Generic, bytes: vec![1] },
+            "is_active": true, "created_by": "admin", "created_at": mongodb::bson::DateTime::now(), "updated_at": mongodb::bson::DateTime::now(),
+        }).unwrap();
+        assert!(
+            super::build_catalog_entry(
+                svc.clone(),
+                Some(&provider),
+                None,
+                Some("public-id".into()),
+                false
+            )
+            .has_platform_oauth_credentials
+        );
+        assert!(
+            !super::build_catalog_entry(svc.clone(), Some(&provider), None, None, false)
+                .has_platform_oauth_credentials
+        );
+        provider.supports_pkce = false;
+        assert!(
+            !super::build_catalog_entry(
+                svc.clone(),
+                Some(&provider),
+                None,
+                Some("public-id".into()),
+                false
+            )
+            .has_platform_oauth_credentials
+        );
+        provider.supports_pkce = true;
+        provider.client_secret_encrypted = Some(vec![1]);
+        assert!(
+            !super::build_catalog_entry(
+                svc.clone(),
+                Some(&provider),
+                None,
+                Some("public-id".into()),
+                true
+            )
+            .has_platform_oauth_credentials
+        );
+    }
 
     fn user_service(id: &str, user_id: &str) -> UserService {
         UserService {

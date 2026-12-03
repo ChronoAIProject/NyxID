@@ -1807,6 +1807,8 @@ async fn async_result_inherits_original_grant_through_reserve_queue_input_reply_
     let context:ChannelTurnContext=bson::from_document(doc! {"meta_grant":bson::to_bson(&proof).unwrap(),
         "source_event_id":uuid::Uuid::new_v4().to_string(),"channel_id":uuid::Uuid::new_v4().to_string(),"channel_bot_id":&f.bot.id,
         "conversation_kind":"private","sender_kind":"human","guest":false,"original_message":true,
+        "source_message":{"platform_message_id":"native-private-message","platform_chat_id":"person-page-scoped-id"},
+        "source_attachment_ids":[uuid::Uuid::new_v4().to_string()],
         "display_name":"Private display label","conversation_label":"Private chat label"}).unwrap();
     let mut home = None;
     let mut meta_turns = Vec::new();
@@ -1837,6 +1839,11 @@ async fn async_result_inherits_original_grant_through_reserve_queue_input_reply_
             assert_eq!(watch.meta_contexts[0].meta_grant.as_ref(), Some(&proof));
             assert!(watch.meta_contexts[0].display_name.is_none());
             assert!(watch.meta_contexts[0].conversation_label.is_none());
+            assert!(watch.meta_contexts[0].source_message.is_none());
+            assert!(watch.meta_contexts[0].source_attachment_ids.is_empty());
+            let copied = bson::to_document(&watch.meta_contexts[0]).unwrap();
+            assert!(!copied.contains_key("source_message"));
+            assert!(!copied.contains_key("source_attachment_ids"));
         }
         let result = if meta {
             "Private asynchronous result"
