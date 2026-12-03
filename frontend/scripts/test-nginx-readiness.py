@@ -5,6 +5,7 @@ Build inputs are a tiny static fixture; no npm install, user credentials or
 external service connections are required. Docker is required (including in CI).
 """
 import json
+from http.client import HTTPConnection
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
@@ -333,6 +334,87 @@ connection.close()
                     if missing:
                         docker("exec", "--user", "0", self.name, "mv", target + ".saved", target)
         self.loopback_probe(200, {"status": "ok", "component": "frontend"})
+
+    def test_10_attachment_upload_ingress_preserves_the_application_limit(self):
+        # Exercise the rendered production proxy over real HTTP, including its
+        # nested location selection and forwarding of owner credentials. The
+        # fixture isolates ingress; document validation remains backend-owned.
+        source = '''from http.server import BaseHTTPRequestHandler, HTTPServer
+import hashlib, json
+class Handler(BaseHTTPRequestHandler):
+ def do_POST(self):
+  body = self.rfile.read(int(self.headers['Content-Length']))
+  status = 201 if len(body) <= 20 * 1024 * 1024 else 400
+  self.send_response(status)
+  self.send_header('Content-Type', 'application/json')
+  self.send_header('X-Request-Id', 'upload-ingress-fixture')
+  self.end_headers()
+  self.wfile.write(json.dumps({'size': len(body), 'sha256': hashlib.sha256(body).hexdigest(),
+    'path': self.path, 'authorization': self.headers.get('Authorization'),
+    'cookie': self.headers.get('Cookie'), 'content_type': self.headers.get('Content-Type'),
+    'filename': self.headers.get('X-Attachment-Name')}).encode())
+ def do_GET(self):
+  self.send_response(200)
+  self.end_headers()
+ def log_message(self, *_): pass
+HTTPServer(('127.0.0.1', 18081), Handler).serve_forever()
+'''
+        docker("exec", "-d", self.name, "python3", "-c", source)
+        for _ in range(50):
+            if self.request("/health")[0] == 200:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("upload upstream fixture did not start")
+
+        def upload(path, size, *, send_body=True):
+            connection = HTTPConnection("127.0.0.1", int(self.base.rsplit(":", 1)[1]), timeout=20)
+            self.addCleanup(connection.close)
+            connection.putrequest("POST", path)
+            for name, value in {"Content-Length": str(size), "Content-Type": "application/octet-stream",
+                                "Authorization": "Bearer fixture-person", "Cookie": "fixture=owner",
+                                "X-Attachment-Name": "fixture.txt"}.items():
+                connection.putheader(name, value)
+            connection.endheaders()
+            if send_body:
+                connection.send(b"x" * size)
+            response = connection.getresponse()
+            result = response.status, response.headers, response.read()
+            connection.close()
+            return result
+
+        import hashlib
+        routes = ["/api/v1/assistant/nyxagent/conversations/fixture/attachments",
+                  "/api/v1/assistant/nyxagent/groups/fixture/attachments"]
+        for route in routes:
+            for size in [int(1.34 * 1024 * 1024), 2 * 1024 * 1024, 5 * 1024 * 1024, 20 * 1024 * 1024]:
+                with self.subTest(route=route, size=size):
+                    path = route + "?fixture=upload"
+                    status, headers, body = upload(path, size)
+                    self.assertEqual(status, 201, body)
+                    self.assertEqual(headers["X-Request-Id"], "upload-ingress-fixture")
+                    self.assertEqual(json.loads(body), {
+                        "size": size, "sha256": hashlib.sha256(b"x" * size).hexdigest(), "path": path,
+                        "authorization": "Bearer fixture-person", "cookie": "fixture=owner",
+                        "content_type": "application/octet-stream", "filename": "fixture.txt",
+                    })
+            # A body above 20 MiB still reaches the backend's application check.
+            status, headers, _ = upload(route, 20 * 1024 * 1024 + 1)
+            self.assertEqual(status, 400)
+            self.assertEqual(headers["X-Request-Id"], "upload-ingress-fixture")
+            status, headers, body = upload(route, 21 * 1024 * 1024 + 1, send_body=False)
+            self.assertEqual(status, 413)
+            self.assertEqual(headers["Content-Type"], "application/json")
+            self.assertEqual(json.loads(body), {"error": "request_body_too_large", "error_code": 11700,
+                                              "message": "Choose a file between 1 byte and 20 MB."})
+            self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+
+        # Keep the small body budget elsewhere, and the existing channel-reply
+        # exception. Inbound Telegram/Lark media use their separate gateway.
+        for path in ["/api/v1/users/me", routes[0] + "/child", routes[0] + "/"]:
+            self.assertEqual(upload(path, 2 * 1024 * 1024, send_body=False)[0], 413)
+        for path in ["/api/v1/channel-relay/reply", "/api/v1/channel-relay/thread-reply"]:
+            self.assertEqual(upload(path, 2 * 1024 * 1024)[0], 201)
 
 
 if __name__ == "__main__":

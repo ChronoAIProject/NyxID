@@ -362,6 +362,8 @@ pub struct ConversationResponse {
     pending_events: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     gallery_skill: Option<GallerySkillResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gallery_skillset: Option<GallerySkillResponse>,
     channel: Option<ChannelOriginResponse>,
 }
 #[derive(Serialize)]
@@ -501,6 +503,10 @@ impl From<AssistantConversation> for ConversationResponse {
                 destroyed: false,
             }),
             pending_events: row.pending_events.len(),
+            gallery_skillset: row.gallery_skillset.map(|launch| GallerySkillResponse {
+                slug: launch.slug,
+                state: launch.state,
+            }),
             gallery_skill: row.gallery_skill.map(|launch| GallerySkillResponse {
                 slug: launch.slug,
                 state: launch.state,
@@ -1926,10 +1932,8 @@ pub async fn stop(
     engine::require_enabled(&state.db, &user_id).await?;
     let target = engine::get_public(&state.db, &user_id, &id).await?;
     use crate::models::assistant_conversation::GallerySkillState;
-    let target = if target
-        .gallery_skill
-        .as_ref()
-        .is_some_and(|launch| launch.state == GallerySkillState::Queued)
+    let target = if crate::services::assistant_skill_templates::launch(&target)
+        .is_some_and(|launch| launch.state() == GallerySkillState::Queued)
     {
         if crate::services::assistant_skill_templates::cancel_queued(&state.db, &target).await? {
             return Ok(StatusCode::NO_CONTENT);

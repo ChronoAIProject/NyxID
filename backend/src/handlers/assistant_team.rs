@@ -1588,6 +1588,16 @@ async fn execute_tool_inner(
     if chat.guest {
         return (acks::guest_refusal(), true);
     }
+    if name == "skillset_read"
+        && !crate::services::agent_skillset_service::visible(&state.db, chat)
+            .await
+            .unwrap_or(false)
+    {
+        return refusal(
+            "skill_not_bound",
+            "Skillsets are available only to their live owner's attached agent.",
+        );
+    }
     if chat.collaboration_thread && !matches!(name, "get_agent_skills" | "skill_read") {
         return refusal(
             "collaboration_scope",
@@ -2026,6 +2036,7 @@ fn dispatch<'a>(
         | "set_agent_skills"
         | "request_agent_skills"
         | "skill_read"
+        | "skillset_read"
         | "learning_status"
         | "learning_list_proposals"
         | "draft_agent_skill"

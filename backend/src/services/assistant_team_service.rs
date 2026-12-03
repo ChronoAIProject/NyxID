@@ -273,6 +273,8 @@ fn nyxbot_profile(owner: &str, model: String) -> AssistantAgent {
         skills: Vec::new(),
         skills_revision: 0,
         system_skill_overrides: Default::default(),
+        skillsets: Vec::new(),
+        skillset_metadata: Default::default(),
         skill_metadata: BTreeMap::new(),
         machine_access: Some(Box::default()),
         machine_node_ids: Vec::new(),
@@ -831,7 +833,8 @@ pub(crate) async fn create_thread_for_with_access(
 
 struct GalleryThread<'a> {
     id: &'a str,
-    launch: GallerySkillLaunch,
+    launch: Option<GallerySkillLaunch>,
+    skillset: Option<crate::models::assistant_conversation::GallerySkillsetLaunch>,
 }
 
 /// Create a private template thread and its single durable opening event.
@@ -855,7 +858,40 @@ pub(crate) async fn create_gallery_thread(
         None,
         None,
         None,
-        Some(GalleryThread { id, launch }),
+        Some(GalleryThread {
+            id,
+            launch: Some(launch),
+            skillset: None,
+        }),
+    ))
+    .await
+}
+
+pub(crate) async fn create_gallery_skillset_thread(
+    db: &Database,
+    keys: &EncryptionKeys,
+    agent: &AssistantAgent,
+    id: &str,
+    title: &str,
+    launch: crate::models::assistant_conversation::GallerySkillsetLaunch,
+    session: &mut ClientSession,
+) -> AppResult<AssistantConversation> {
+    Box::pin(create_thread_with_kind(
+        db,
+        keys,
+        &agent.user_id,
+        agent,
+        title,
+        false,
+        session,
+        None,
+        None,
+        None,
+        Some(GalleryThread {
+            id,
+            launch: None,
+            skillset: Some(launch),
+        }),
     ))
     .await
 }
@@ -946,7 +982,10 @@ async fn create_thread_with_kind(
     super::erasure_admission::fence_in_session(db, actor, session).await?;
     let now = Utc::now();
     let mut row = AssistantConversation {
-        gallery_skill: gallery.as_ref().map(|gallery| gallery.launch.clone()),
+        gallery_skill: gallery.as_ref().and_then(|gallery| gallery.launch.clone()),
+        gallery_skillset: gallery
+            .as_ref()
+            .and_then(|gallery| gallery.skillset.clone()),
         meta_grant: None,
         title_language: None,
         automation_v2: false,
@@ -1095,6 +1134,7 @@ pub async fn home_thread_for(
     own.insert("platform_thread", bson::Bson::Null);
     own.insert("automation_thread", doc! {"$ne": true});
     own.insert("gallery_skill", bson::Bson::Null);
+    own.insert("gallery_skillset", bson::Bson::Null);
     let conversations = db.collection::<AssistantConversation>(CONVERSATIONS);
     if let Some(id) = agent.home_conversation_id.as_deref() {
         let mut pinned = own.clone();
@@ -1176,7 +1216,7 @@ pub(crate) async fn member_home_in_session(
     tx: &mut ClientSession,
 ) -> AppResult<AssistantConversation> {
     let mut own = thread_filter_for(actor, agent);
-    own.extend(doc! {"channel":null,"platform_thread":null,"automation_thread":{"$ne":true},"gallery_skill":null});
+    own.extend(doc! {"channel":null,"platform_thread":null,"automation_thread":{"$ne":true},"gallery_skill":null,"gallery_skillset":null});
     let rows = db.collection::<AssistantConversation>(CONVERSATIONS);
     if let Some(id) = &agent.home_conversation_id {
         let mut pinned = own.clone();
@@ -1624,6 +1664,8 @@ async fn create_specialist_inner(
         skills: Vec::new(),
         skills_revision: 0,
         system_skill_overrides: Default::default(),
+        skillsets: Vec::new(),
+        skillset_metadata: Default::default(),
         skill_metadata: BTreeMap::new(),
         machine_access: Some(Box::new(crate::models::machine_access::Policy {
             assignments: Box::pin(super::machine_access_service::new_assignments(

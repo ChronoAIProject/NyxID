@@ -312,18 +312,37 @@ async fn pending_attempt(
     machine: &mut ManagedMachine,
     claim_id: &str,
 ) -> AppResult<()> {
-    // This path proves local non-submission, never remote absence. Paid zero
-    // runtime settlement remains its existing restricted implementation.
+    // Local non-submission can settle without cluster I/O. A submitted request
+    // instead needs live absence and terminal journals before zero-usage settlement.
     let _ = super::remote_machine_runtime::finalize_never_submitted(
         &manager.db,
         manager.billing.clone(),
         machine,
     )
     .await;
-    if lifecycle::finalize_unallocated_delete(&manager.db, &machine.node_id)
-        .await?
-        .is_some()
-    {
+    let finalized =
+        if machine.sandbox_uid.is_none() && machine.runtime_submission_started_at.is_some() {
+            if manager
+                .api
+                .get(&machine.sandbox_namespace, &machine.sandbox_name)
+                .await
+                .map_err(|error| api_pending(machine, error))?
+                .is_none()
+            {
+                super::remote_machine_runtime::finalize_pre_sandbox_refused(
+                    &manager.db,
+                    manager.billing.clone(),
+                    machine,
+                )
+                .await?;
+                lifecycle::finalize_unallocated_delete_after_absence(&manager.db, machine).await?
+            } else {
+                None
+            }
+        } else {
+            lifecycle::finalize_unallocated_delete(&manager.db, &machine.node_id).await?
+        };
+    if finalized.is_some() {
         return manager.complete_if_final(machine).await;
     }
     if machine.sandbox_uid.is_none() {

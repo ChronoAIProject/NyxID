@@ -740,6 +740,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "main.rs",
         "server_run",
+        "services::billing::wallet_setup::spawn",
+        1,
+        "Personal wallet lifecycle wrapper enters shutdown Runtime; discovery stops at owner boundaries while the current fenced provisioning protocol finishes.",
+    ),
+    (
+        "main.rs",
+        "server_run",
         "services::billing::usage_rollup::spawn_worker",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
@@ -819,7 +826,7 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "render",
         "method::spawn",
         1,
-        "Request-owned PDF rendering awaits its child and bounds semaphore acquisition, I/O and exit to eight seconds; kill_on_drop terminates the child when the render future is dropped, with no detached execution or durable claim.",
+        "The request awaits this invoice renderer inside an eight-second timeout; its child uses kill_on_drop and the worker has CPU/memory limits.",
     ),
     (
         "services/billing/mod.rs",

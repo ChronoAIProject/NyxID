@@ -992,9 +992,18 @@ pub struct GallerySkillLaunch {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct GallerySkillsetLaunch {
+    pub slug: String,
+    pub reference: super::ornn_skillset::SkillsetReference,
+    pub state: GallerySkillState,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AssistantConversation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gallery_skill: Option<GallerySkillLaunch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gallery_skillset: Option<GallerySkillsetLaunch>,
     /// A visitor session belongs to one provider consent. Owner homes use
     /// per-turn provenance and never acquire this whole-conversation parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -230,7 +230,7 @@ export async function apiBlobClient(
 export const api = {
   get<T>(
     endpoint: string,
-    options?: Pick<RequestOptions, "authorityGuard" | "preserveSessionOn401">,
+    options?: Pick<RequestOptions, "authorityGuard" | "signal" | "preserveSessionOn401">,
   ): Promise<T> {
     return apiClient<T>(endpoint, options);
   },

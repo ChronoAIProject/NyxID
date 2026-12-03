@@ -1,3 +1,7 @@
+pub mod override_resolver;
+#[cfg(test)]
+mod override_resolver_tests;
+
 pub mod policy;
 #[cfg(test)]
 mod policy_tests;
