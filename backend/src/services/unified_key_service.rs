@@ -9334,14 +9334,15 @@ mod tests {
         .api_key
         .unwrap();
         assert_ne!(first.connection_id, copied.connection_id);
-        let resolved = crate::services::user_credentials_service::resolve_connection_oauth_credentials(
-            &db,
-            &enc,
-            copied.connection_id.as_deref().unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let resolved =
+            crate::services::user_credentials_service::resolve_connection_oauth_credentials(
+                &db,
+                &enc,
+                copied.connection_id.as_deref().unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(resolved.client_id.as_str(), "my-public-app");
         assert!(resolved.client_secret.is_none());
         assert!(
