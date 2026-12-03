@@ -271,7 +271,10 @@ async fn credit_holds_mounted_proxy_requests_platform_bounds_token_resale() {
         .unwrap();
     assert_eq!(platform.metric, BillingMetric::Requests);
     assert_eq!(platform.quantity, Some(1));
-    assert_eq!(platform.funding.as_ref().unwrap().reserved_quantity, Some(1));
+    assert_eq!(
+        platform.funding.as_ref().unwrap().reserved_quantity,
+        Some(1)
+    );
     downstream.abort();
     db.drop().await.unwrap();
 }
