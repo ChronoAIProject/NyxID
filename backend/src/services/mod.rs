@@ -45,6 +45,7 @@ mod assistant_learning_record;
 pub mod assistant_links;
 pub mod assistant_memory_recovery;
 pub mod assistant_model_observer;
+pub mod assistant_org_settings_service;
 pub mod assistant_readiness_service;
 pub mod assistant_real_work;
 pub(crate) mod assistant_record_service;

@@ -8,6 +8,7 @@ pub const AGENT_DETAILS_CHANNELS: &str = "channels";
 pub const NYXBOT_SETTINGS_SECTIONS: &[&str] = &[
     "permissions",
     "tasks",
+    "tasks/organizations",
     "automations",
     "notifications",
     "channels",
@@ -61,6 +62,7 @@ pub enum AssistantPage<'a> {
     Settings {
         tab: &'a str,
     },
+    OrganizationAgentLimits,
     NyxBotSettings {
         section: Option<&'a str>,
     },
@@ -138,6 +140,10 @@ impl AssistantPage<'_> {
                     .append_pair("c", conversation)
                     .append_pair("card", card);
                 "/assistant".into()
+            }
+            Self::OrganizationAgentLimits => {
+                // Keep the section's slash readable in this public deep link.
+                return "/assistant?panel=nyxbot&panelTab=tasks/organizations".into();
             }
             Self::NyxBotSettings { section } => {
                 query.append_pair("panel", "nyxbot");
@@ -282,6 +288,10 @@ mod tests {
                 "/channel-bots?connect=telegram-new&request_id=a%26b",
             ),
             (NyxBotSettings { section: None }, "/assistant?panel=nyxbot"),
+            (
+                OrganizationAgentLimits,
+                "/assistant?panel=nyxbot&panelTab=tasks/organizations",
+            ),
             (Approvals, "/assistant/approvals"),
             (
                 Billing {

@@ -42,3 +42,9 @@ it("keeps a surviving ancestor for a removed or unknown NyxBot descendant", () =
   for (const panelTab of ["tasks/extra", "tasks/specialists", "tasks/groups"])
     expect(parseAccountPanelSearch({ panel: "nyxbot", panelTab })).toEqual({ panel: "nyxbot", panelTab: "tasks" });
 });
+
+it("preserves organization limits and normalizes its unknown descendants", () => {
+  for (const panelTab of ["tasks/organizations", "tasks/organizations/extra"]) {
+    expect(parseAccountPanelSearch({ panel: "nyxbot", panelTab })).toEqual({ panel: "nyxbot", panelTab: "tasks/organizations" });
+  }
+});
