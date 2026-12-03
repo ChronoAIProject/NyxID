@@ -52,6 +52,7 @@ pub(crate) mod usage_checkpoint;
 pub(crate) mod usage_comparison;
 pub(crate) mod usage_delivery;
 pub mod usage_rollup;
+pub mod wallet_setup;
 pub mod webhook;
 
 use std::sync::Arc;
@@ -770,27 +771,6 @@ impl BillingService {
     pub(crate) fn with_stripe(mut self, stripe: stripe::Stripe) -> Self {
         self.stripe = Some(stripe);
         self
-    }
-
-    pub async fn backfill_existing_owner_wallets(
-        &self,
-    ) -> AppResult<provisioning::BillingBackfillStats> {
-        let lago = self.lago.as_deref().ok_or_else(|| {
-            crate::errors::AppError::BillingNotConfigured(
-                "Lago client is not configured".to_string(),
-            )
-        })?;
-        let cap = self.default_overdraft_cap().await?;
-        provisioning::backfill_existing_owner_wallets(
-            &self.db,
-            lago,
-            provisioning::WalletProvisioningOptions {
-                plan_code: &self.config.lago_plan_code,
-                default_overdraft_cap_credits: cap,
-                tax_cache_ttl_secs: self.config.billing_rate_cache_ttl_secs,
-            },
-        )
-        .await
     }
 
     pub async fn open(&self, ctx: &BillingRouteContext) -> AppResult<MeteredProxyContext> {

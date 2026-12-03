@@ -3898,6 +3898,22 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
     db.collection::<Document>(crate::models::billing_fx::SNAPSHOTS)
         .create_index(IndexModel::builder().keys(doc! {"owner_id":1}).build())
         .await?;
+    let setups = db.collection::<Document>(crate::models::billing_wallet_setup::COLLECTION_NAME);
+    setups
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"owner_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    setups
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"next_attempt_at":1,"_id":1})
+                .build(),
+        )
+        .await?;
     // ── billing_wallet ──
     let billing_wallet = db.collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME);
     billing_wallet
