@@ -43,7 +43,11 @@ end
 def waiting_for_lock(pid)
   deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
   loop do
-    row = ActiveRecord::Base.connection.select_one("SELECT wait_event_type FROM pg_stat_activity WHERE pid = #{Integer(pid)}")
+    # Rails runner's executor enables query cache. Each observation must reach
+    # PostgreSQL; cached initial non-lock state cannot prove a physical wait.
+    row = ActiveRecord::Base.uncached do
+      ActiveRecord::Base.connection.select_one("SELECT wait_event_type FROM pg_stat_activity WHERE pid = #{Integer(pid)}")
+    end
     return if row && row["wait_event_type"] == "Lock"
     raise "contending PostgreSQL session never waited on a real lock" if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
     Thread.pass
