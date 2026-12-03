@@ -1229,6 +1229,16 @@ pub fn basis_digest_ref_with_overlay(
     {
         return Err(PolicyError::IneligibleOverride);
     }
+    if !matches!(
+        (&overlay.directive, &markup_source),
+        (None, OfferingMarkupSource::PlatformDefault { .. })
+            | (
+                Some(PricingDirective::MarkupBps { .. }),
+                OfferingMarkupSource::Explicit { .. }
+            )
+    ) {
+        return Err(PolicyError::InvalidCarrier);
+    }
     let evaluation = evaluate_with_overlay(basis, overlay, governance, now)?;
     if !matches!(
         evaluation.policy.publish,

@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use super::policy::{self, PolicyError};
+use crate::models::service_billing::BillingMetric;
 use crate::models::service_billing::pricing_policy::*;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -40,6 +41,13 @@ fn segment(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+fn model_component_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 48
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 fn digest_key(domain: &[u8], parts: &[&str]) -> String {
     let mut hash = Sha256::new();
@@ -394,6 +402,9 @@ pub fn evaluate_installed_charge_headroom(
 
 #[derive(Clone, Debug)]
 pub struct BatchOffering {
+    /// Caller-allocated immutable identity and verified evidence for this member.
+    pub override_revision_id: String,
+    pub basis_id: String,
     pub target: OverrideTargetKey,
     pub lane: PolicyLane,
     pub policy_state: Option<CostBasisPolicyState>,
@@ -404,6 +415,9 @@ pub struct BatchOffering {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchPlan {
+    /// Fully validated prospective rows; all dates are BSON-millisecond canonical.
+    /// Retire plans materialize no new rows.
+    pub members: Vec<PricingOverrideRecord>,
     pub expected_revision: u64,
     pub next_revision: u64,
     pub status: OverrideStatus,
@@ -415,6 +429,11 @@ pub struct BatchPlan {
 }
 
 pub struct BatchPlanningContext<'a> {
+    pub effective_from: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub ack_shadow_override: bool,
+    /// Authoritative non-retired same-owner candidates from the fenced snapshot.
+    pub existing_overrides: &'a [PricingOverrideRecord],
     pub offerings: &'a [BatchOffering],
     pub governance: &'a OverrideGovernancePolicy,
     pub active: u64,
@@ -469,6 +488,10 @@ fn batch_plan(
     if !matches!(directive, PricingDirective::MarkupBps { .. }) {
         return Err(OverrideError::InvalidTarget);
     }
+    let next_revision = expected
+        .checked_add(1)
+        .ok_or(OverrideError::RevisionConflict)?;
+    let mut members = Vec::new();
     let mut included = BTreeSet::new();
     let mut skipped = BTreeSet::new();
     let mut targets = BTreeSet::new();
@@ -480,7 +503,9 @@ fn batch_plan(
             .unwrap_or_else(|_| "ineligible-target".into());
         let retired = operation == "retire";
         let covered = batch.covered_target_keys.contains(&key);
-        if (operation == "supersede" || retired) && batch.detached_target_keys.contains(&key) {
+        if (operation == "extend" || operation == "supersede" || retired)
+            && batch.detached_target_keys.contains(&key)
+        {
             continue;
         }
         if (operation == "extend" && covered) || ((operation == "supersede" || retired) && !covered)
@@ -513,6 +538,66 @@ fn batch_plan(
                 &offering.target.target_family_key()?,
             ));
             if !retired {
+                let member = PricingOverrideRecord {
+                    override_revision_id: offering.override_revision_id.clone(),
+                    revision: next_revision,
+                    target: offering.target.clone(),
+                    scope_kind: batch.scope_kind,
+                    scope_owner_id: Some(batch.scope_owner_id.clone()),
+                    scope_actor_id: batch.scope_actor_id.clone(),
+                    directive: directive.clone(),
+                    status: OverrideStatus::Syncing,
+                    basis_id: offering.basis_id.clone(),
+                    batch_id: Some(batch.batch_id.clone()),
+                    batch_revision: Some(next_revision),
+                    audit_event_id: batch.audit_event_id.clone(),
+                    effective_from: millis(ctx.effective_from),
+                    expires_at: ctx.expires_at.map(millis),
+                };
+                // A batch creates immutable revisions. Never let the single-write
+                // guard's self-update exemption hide an ID collision.
+                if ctx
+                    .existing_overrides
+                    .iter()
+                    .any(|old| old.override_revision_id == member.override_revision_id)
+                    || members.iter().any(|old: &PricingOverrideRecord| {
+                        old.override_revision_id == member.override_revision_id
+                    })
+                {
+                    return Err(OverrideError::Conflict(vec![member.override_revision_id]));
+                }
+                let existing: Vec<_> = ctx
+                    .existing_overrides
+                    .iter()
+                    .filter(|old| {
+                        // Only the exact predecessor being superseded is removed.
+                        // Other batches, unlisted rows, scopes and components remain
+                        // visible to the same overlap/shadow guard as a direct write.
+                        !(operation == "supersede"
+                            && old.batch_id.as_deref() == Some(batch.batch_id.as_str())
+                            && batch
+                                .member_override_ids
+                                .contains(&old.override_revision_id)
+                            && old.scope_kind == batch.scope_kind
+                            && old.scope_owner_id == member.scope_owner_id
+                            && old.scope_actor_id == member.scope_actor_id
+                            && old.target == member.target)
+                    })
+                    .cloned()
+                    .collect();
+                validate_override_write(
+                    &member,
+                    &existing,
+                    &WritePolicyContext {
+                        governance: ctx.governance,
+                        active_default_bps: ctx.active_default_bps,
+                        acknowledgements: ctx.acknowledgements,
+                        below_floor: bps < ctx.governance.floor_bps(ctx.active_default_bps),
+                        below_cost: false,
+                    },
+                    ctx.ack_shadow_override,
+                )?;
+                members.push(member);
                 newly_required = newly_required
                     .checked_add(offering.required_charge_count)
                     .ok_or(OverrideError::Capacity)?;
@@ -536,10 +621,9 @@ fn batch_plan(
     fences.push(batch_fence_id(&batch.batch_id));
     fences.extend(targets);
     Ok(BatchPlan {
+        members,
         expected_revision: expected,
-        next_revision: expected
-            .checked_add(1)
-            .ok_or(OverrideError::RevisionConflict)?,
+        next_revision,
         status: if operation == "retire" {
             OverrideStatus::Retired
         } else {
@@ -665,22 +749,34 @@ pub fn scoped_override_metric_code(
             model_id,
             component_key: Some(component),
             ..
-        } if segment(slug) => format!(
-            "platform_svc_{slug}_pk_mdl_{}_t{revision}_ov_{ov_tag}_{component}",
-            model_id.replace('-', "")
-        ),
+        } if segment(slug) && model_component_key(component) => {
+            let model = uuid::Uuid::parse_str(model_id).map_err(|_| OverrideError::InvalidCode)?;
+            format!(
+                "platform_svc_{slug}_pk_mdl_{}_t{revision}_ov_{ov_tag}_{component}",
+                model.simple()
+            )
+        }
         OverrideTargetKey::LegacyServiceSlot { slot_kind, .. } if segment(slug) => {
             let root = format!("platform_svc_{slug}_pk_t{revision}_ov_{ov_tag}");
             match slot_kind {
                 LegacySlotKind::Primary => root,
                 LegacySlotKind::Component(m) => format!("{root}_{}", m.as_str()),
-                LegacySlotKind::Operation(op) => format!("{root}_op_{op}"),
+                LegacySlotKind::Operation(op) => {
+                    super::operation_metric_code(slug, &format!("pk_t{revision}_ov_{ov_tag}"), op)
+                        .map_err(|_| OverrideError::InvalidCode)?
+                }
             }
         }
-        OverrideTargetKey::CmaSandboxCard { metric: Some(_) } => format!(
-            "cma_{}_v{revision}_ov_{ov_tag}",
-            target.component_key().ok_or(OverrideError::InvalidCode)?
-        ),
+        OverrideTargetKey::CmaSandboxCard {
+            metric: Some(metric),
+        } => {
+            let metric = match metric {
+                CmaSandboxMetric::CpuMillisSeconds => BillingMetric::SandboxCpuMillisSeconds,
+                CmaSandboxMetric::MemoryMibSeconds => BillingMetric::SandboxMemoryMibSeconds,
+                CmaSandboxMetric::DiskGibSeconds => BillingMetric::SandboxDiskGibSeconds,
+            };
+            format!("cma_{}_v{revision}_ov_{ov_tag}", metric.as_str())
+        }
         OverrideTargetKey::RemoteMachineProfile { .. } => {
             format!("remote_machine_running_seconds_ov_{ov_tag}")
         }

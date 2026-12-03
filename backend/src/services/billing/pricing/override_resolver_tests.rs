@@ -112,7 +112,7 @@ fn overlay(directive: Option<PricingDirective>) -> PricingPolicyOverlay {
 }
 fn target() -> OverrideTargetKey {
     OverrideTargetKey::ModelTariff {
-        model_id: "m".into(),
+        model_id: "12345678-1234-4234-8234-123456789abc".into(),
         lane: PolicyLane::PlatformKey,
         variant_key: "v".into(),
         component_key: None,
@@ -333,8 +333,14 @@ fn republish_and_superseded_default_rules() {
 #[test]
 fn target_key_and_code_are_canonical_dedicated_and_bounded() {
     let t = target();
-    assert_eq!(t.target_family_key().unwrap(), "model:m:pk:v");
-    assert_eq!(t.coverage_key().unwrap(), "model:m:pk:v:*");
+    assert_eq!(
+        t.target_family_key().unwrap(),
+        "model:12345678-1234-4234-8234-123456789abc:pk:v"
+    );
+    assert_eq!(
+        t.coverage_key().unwrap(),
+        "model:12345678-1234-4234-8234-123456789abc:pk:v:*"
+    );
     let code = scoped_override_metric_code(
         &OverrideTargetKey::LegacyServiceSlot {
             service_id: "svc".into(),
@@ -532,6 +538,8 @@ fn batch_plans_share_fence_revisions_and_skip_ineligible() {
     };
     let offerings = vec![
         BatchOffering {
+            override_revision_id: "prospective-1".into(),
+            basis_id: "b".into(),
             target: target(),
             lane: PolicyLane::PlatformKey,
             policy_state: Some(CostBasisPolicyState::VerifiedEqual),
@@ -540,6 +548,8 @@ fn batch_plans_share_fence_revisions_and_skip_ineligible() {
             existing_same_scope_override: false,
         },
         BatchOffering {
+            override_revision_id: "prospective-2".into(),
+            basis_id: "b".into(),
             target: OverrideTargetKey::LegacyServiceSlot {
                 service_id: "s".into(),
                 lane: PolicyLane::Byok,
@@ -555,6 +565,10 @@ fn batch_plans_share_fence_revisions_and_skip_ineligible() {
     let g = fixture_local_governance();
     let a = ack();
     let ctx = BatchPlanningContext {
+        effective_from: now(),
+        expires_at: None,
+        ack_shadow_override: false,
+        existing_overrides: &[],
         offerings: &offerings,
         governance: &g,
         active: 3,
@@ -596,6 +610,8 @@ fn batch_retired_extend_and_detached_members_refuse() {
     let g = fixture_local_governance();
     let a = ack();
     let os = vec![BatchOffering {
+        override_revision_id: "prospective-3".into(),
+        basis_id: "b".into(),
         target: target(),
         lane: PolicyLane::PlatformKey,
         policy_state: Some(CostBasisPolicyState::VerifiedEqual),
@@ -604,6 +620,10 @@ fn batch_retired_extend_and_detached_members_refuse() {
         existing_same_scope_override: false,
     }];
     let ctx = BatchPlanningContext {
+        effective_from: now(),
+        expires_at: None,
+        ack_shadow_override: false,
+        existing_overrides: &[],
         offerings: &os,
         governance: &g,
         active: 0,
@@ -661,7 +681,7 @@ fn all_new_serde_types_round_trip_bson() {
 
 fn component_target() -> OverrideTargetKey {
     OverrideTargetKey::ModelTariff {
-        model_id: "m".into(),
+        model_id: "12345678-1234-4234-8234-123456789abc".into(),
         lane: PolicyLane::PlatformKey,
         variant_key: "v".into(),
         component_key: Some("input".into()),
@@ -1059,30 +1079,67 @@ fn immutable_codes_cover_every_mechanism_and_labelled_pattern_copy() {
     };
     let code = scoped_override_metric_code(&legacy, "s", 2, "abcdef012345").unwrap();
     assert_eq!(&regex.captures(&code).unwrap()[1], "foo_t2");
-    for target in [
-        component_target(),
-        OverrideTargetKey::CmaSandboxCard {
-            metric: Some(CmaSandboxMetric::CpuMillisSeconds),
-        },
-        OverrideTargetKey::RemoteMachineProfile {
-            profile_version: "v1".into(),
-        },
-        OverrideTargetKey::LegacyServiceSlot {
-            service_id: "s".into(),
-            lane: PolicyLane::PlatformKey,
-            slot_kind: LegacySlotKind::Primary,
-        },
-        OverrideTargetKey::LegacyServiceSlot {
-            service_id: "s".into(),
-            lane: PolicyLane::PlatformKey,
-            slot_kind: LegacySlotKind::Component(
-                crate::models::service_billing::BillingMetric::Requests,
-            ),
-        },
+    for (target, expected) in [
+        (
+            component_target(),
+            "platform_svc_s_pk_mdl_12345678123442348234123456789abc_t1_ov_abcdef012345_input",
+        ),
+        (
+            OverrideTargetKey::LegacyServiceSlot {
+                service_id: "s".into(),
+                lane: PolicyLane::PlatformKey,
+                slot_kind: LegacySlotKind::Primary,
+            },
+            "platform_svc_s_pk_t1_ov_abcdef012345",
+        ),
+        (
+            OverrideTargetKey::LegacyServiceSlot {
+                service_id: "s".into(),
+                lane: PolicyLane::PlatformKey,
+                slot_kind: LegacySlotKind::Component(
+                    crate::models::service_billing::BillingMetric::Requests,
+                ),
+            },
+            "platform_svc_s_pk_t1_ov_abcdef012345_requests",
+        ),
+        (
+            OverrideTargetKey::LegacyServiceSlot {
+                service_id: "s".into(),
+                lane: PolicyLane::PlatformKey,
+                slot_kind: LegacySlotKind::Operation("Create-Item".into()),
+            },
+            "platform_svc_s_pk_t1_ov_abcdef012345_op_create_item",
+        ),
+        (
+            OverrideTargetKey::CmaSandboxCard {
+                metric: Some(CmaSandboxMetric::CpuMillisSeconds),
+            },
+            "cma_sandbox_cpu_millis_seconds_v1_ov_abcdef012345",
+        ),
+        (
+            OverrideTargetKey::CmaSandboxCard {
+                metric: Some(CmaSandboxMetric::MemoryMibSeconds),
+            },
+            "cma_sandbox_memory_mib_seconds_v1_ov_abcdef012345",
+        ),
+        (
+            OverrideTargetKey::CmaSandboxCard {
+                metric: Some(CmaSandboxMetric::DiskGibSeconds),
+            },
+            "cma_sandbox_disk_gib_seconds_v1_ov_abcdef012345",
+        ),
+        (
+            OverrideTargetKey::RemoteMachineProfile {
+                profile_version: "v1".into(),
+            },
+            "remote_machine_running_seconds_ov_abcdef012345",
+        ),
     ] {
         let code = scoped_override_metric_code(&target, "s", 1, "abcdef012345").unwrap();
-        assert!(code.contains("_ov_abcdef012345"));
-        assert!(code.len() <= 255);
+        assert_eq!(code, expected);
+        if expected.ends_with("_op_create_item") {
+            assert_eq!(&regex.captures(&code).unwrap()[1], "create_item");
+        }
     }
     assert!(scoped_override_metric_code(&legacy, &"a".repeat(255), 1, "abcdef012345").is_err());
     for tag in ["ABCDEF012345", "short", "ghijkl012345"] {
@@ -1125,6 +1182,8 @@ fn batch_shared_fence_and_cas_serialize_both_orderings_without_resurrection() {
     };
     let os = vec![
         BatchOffering {
+            override_revision_id: "prospective-4".into(),
+            basis_id: "b".into(),
             target: target(),
             lane: PolicyLane::PlatformKey,
             policy_state: Some(CostBasisPolicyState::VerifiedEqual),
@@ -1133,6 +1192,8 @@ fn batch_shared_fence_and_cas_serialize_both_orderings_without_resurrection() {
             existing_same_scope_override: false,
         },
         BatchOffering {
+            override_revision_id: "prospective-5".into(),
+            basis_id: "b".into(),
             target: second,
             lane: PolicyLane::PlatformKey,
             policy_state: Some(CostBasisPolicyState::VerifiedEqual),
@@ -1142,6 +1203,10 @@ fn batch_shared_fence_and_cas_serialize_both_orderings_without_resurrection() {
         },
     ];
     let ctx = BatchPlanningContext {
+        effective_from: now(),
+        expires_at: None,
+        ack_shadow_override: false,
+        existing_overrides: &[],
         offerings: &os,
         governance: &g,
         active: 3,
@@ -1218,6 +1283,8 @@ fn batch_explicit_skip_existing_and_headroom_have_no_partial_plan() {
     let g = fixture_local_governance();
     let a = ack();
     let os = vec![BatchOffering {
+        override_revision_id: "prospective-6".into(),
+        basis_id: "b".into(),
         target: target(),
         lane: PolicyLane::PlatformKey,
         policy_state: Some(CostBasisPolicyState::VerifiedEqual),
@@ -1226,6 +1293,10 @@ fn batch_explicit_skip_existing_and_headroom_have_no_partial_plan() {
         existing_same_scope_override: false,
     }];
     let mut ctx = BatchPlanningContext {
+        effective_from: now(),
+        expires_at: None,
+        ack_shadow_override: false,
+        existing_overrides: &[],
         offerings: &os,
         governance: &g,
         active: 399,
@@ -1465,4 +1536,334 @@ fn publication_gate_digest_mismatch_and_byok_fixed_carriers_fail_closed() {
     validate_carrier_offering_markup(PolicyLane::Byok, Some(&reference), None).unwrap();
     reference.markup_bps = 1500;
     assert!(validate_carrier_offering_markup(PolicyLane::Byok, Some(&reference), None).is_err());
+}
+
+#[test]
+fn model_metric_codes_require_uuid_and_tariff_component_identifiers() {
+    for model_id in ["a-b", "ab", "not-a-uuid"] {
+        let target = OverrideTargetKey::ModelTariff {
+            model_id: model_id.into(),
+            lane: PolicyLane::PlatformKey,
+            variant_key: "v".into(),
+            component_key: Some("input".into()),
+        };
+        assert!(scoped_override_metric_code(&target, "s", 1, "abcdef012345").is_err());
+    }
+    for component in [
+        String::new(),
+        "Upper".into(),
+        "has-hyphen".into(),
+        "a".repeat(49),
+    ] {
+        let mut target = component_target();
+        if let OverrideTargetKey::ModelTariff { component_key, .. } = &mut target {
+            *component_key = Some(component);
+        }
+        assert!(scoped_override_metric_code(&target, "s", 1, "abcdef012345").is_err());
+    }
+    let mut target = component_target();
+    if let OverrideTargetKey::ModelTariff {
+        model_id,
+        component_key,
+        ..
+    } = &mut target
+    {
+        *model_id = "12345678-1234-4234-8234-123456789ABC".into();
+        *component_key = Some("a".repeat(48));
+    }
+    assert_eq!(
+        scoped_override_metric_code(&target, "s", 1, "abcdef012345").unwrap(),
+        format!(
+            "platform_svc_s_pk_mdl_12345678123442348234123456789abc_t1_ov_abcdef012345_{}",
+            "a".repeat(48)
+        )
+    );
+}
+
+fn fixture_local_batch_offering(target: OverrideTargetKey, id: &str) -> BatchOffering {
+    // Non-production local prospective member; no live policy or evidence chosen.
+    BatchOffering {
+        override_revision_id: id.into(),
+        basis_id: "b".into(),
+        target,
+        lane: PolicyLane::PlatformKey,
+        policy_state: Some(CostBasisPolicyState::VerifiedEqual),
+        explicit_markup: false,
+        required_charge_count: 1,
+        existing_same_scope_override: false,
+    }
+}
+
+fn fixture_local_batch_context<'a>(
+    offerings: &'a [BatchOffering],
+    governance: &'a OverrideGovernancePolicy,
+    acknowledgements: &'a OverrideAcknowledgements,
+) -> BatchPlanningContext<'a> {
+    // Non-production local fixture: authoring time, candidates and acks are explicit.
+    BatchPlanningContext {
+        effective_from: now(),
+        expires_at: None,
+        ack_shadow_override: false,
+        existing_overrides: &[],
+        offerings,
+        governance,
+        acknowledgements,
+        active: 0,
+        retained: 0,
+        cap: 500,
+        warn_pct: 80,
+        skip_existing: false,
+        active_default_bps: 1500,
+    }
+}
+
+fn fixture_local_new_batch() -> OverrideBatchRecord {
+    let mut batch = fixture_local_batch();
+    batch.batch_revision = 0;
+    batch.status = OverrideStatus::Draft;
+    batch.member_override_ids.clear();
+    batch.covered_target_keys.clear();
+    batch
+}
+
+#[test]
+fn batch_optional_expiry_requires_the_same_explicit_ack_as_single_write() {
+    let batch = fixture_local_new_batch();
+    let offerings = [fixture_local_batch_offering(target(), "prospective")];
+    let governance = fixture_local_governance();
+    let mut acknowledgements = ack();
+    acknowledgements.no_expiry = false;
+    let mut ctx = fixture_local_batch_context(&offerings, &governance, &acknowledgements);
+    assert_eq!(
+        plan_apply_scope_create(&batch, &ctx),
+        Err(OverrideError::Policy(PolicyError::AcknowledgementRequired))
+    );
+    ctx.expires_at = Some(now() + TimeDelta::seconds(60));
+    assert_eq!(
+        plan_apply_scope_create(&batch, &ctx).unwrap().members.len(),
+        1
+    );
+    let acknowledgements = ack();
+    let ctx = fixture_local_batch_context(&offerings, &governance, &acknowledgements);
+    assert_eq!(
+        plan_apply_scope_create(&batch, &ctx).unwrap().members.len(),
+        1
+    );
+}
+
+#[test]
+fn batch_below_floor_requires_bounded_expiry_and_returns_canonical_member_dates() {
+    let batch = fixture_local_new_batch();
+    let offerings = [fixture_local_batch_offering(target(), "prospective")];
+    let mut governance = fixture_local_governance();
+    governance.expiry_requirement = ExpiryRequirement::MandatoryBelowFloor {
+        max_ttl_seconds: 60,
+    };
+    let acknowledgements = ack();
+    let mut ctx = fixture_local_batch_context(&offerings, &governance, &acknowledgements);
+    assert_eq!(
+        plan_apply_scope_create(&batch, &ctx),
+        Err(OverrideError::Policy(PolicyError::AcknowledgementRequired))
+    );
+    ctx.expires_at = Some(now() + TimeDelta::seconds(61));
+    assert_eq!(
+        plan_apply_scope_create(&batch, &ctx),
+        Err(OverrideError::Policy(PolicyError::InvalidGovernance))
+    );
+    ctx.effective_from = now() + TimeDelta::microseconds(900);
+    ctx.expires_at = Some(now() + TimeDelta::seconds(60) + TimeDelta::microseconds(900));
+    let plan = plan_apply_scope_create(&batch, &ctx).unwrap();
+    let member = &plan.members[0];
+    assert_eq!(member.effective_from, now());
+    assert_eq!(member.expires_at, Some(now() + TimeDelta::seconds(60)));
+    assert_eq!(member.basis_id, "b");
+    assert_eq!(member.directive, batch.directive);
+    assert_eq!(member.revision, plan.next_revision);
+    assert_eq!(member.batch_revision, Some(plan.next_revision));
+    roundtrip(member);
+}
+
+#[test]
+fn batch_checks_every_members_shadow_in_both_scope_directions_before_returning_a_plan() {
+    let governance = fixture_local_governance();
+    let acknowledgements = ack();
+    let offerings = [
+        fixture_local_batch_offering(
+            OverrideTargetKey::LegacyServiceSlot {
+                service_id: "s".into(),
+                lane: PolicyLane::PlatformKey,
+                slot_kind: LegacySlotKind::Primary,
+            },
+            "first",
+        ),
+        fixture_local_batch_offering(target(), "second"),
+    ];
+    let mut batch = fixture_local_new_batch();
+    let mut existing = rec(
+        "negotiated-child",
+        OverrideScopeKind::UserWithinOrg,
+        PricingDirective::NegotiatedUnitRate {
+            credits_per_unit: "0.000003".into(),
+            reason: "local".into(),
+            approval_ref: None,
+        },
+        Some("user"),
+        1,
+        now(),
+    );
+    existing.target = component_target();
+    let existing_rows = [existing.clone()];
+    let mut ctx = fixture_local_batch_context(&offerings, &governance, &acknowledgements);
+    ctx.existing_overrides = &existing_rows;
+    // The first member is valid; the later shadow still prevents any plan.
+    assert_eq!(
+        plan_apply_scope_create(&batch, &ctx),
+        Err(OverrideError::Conflict(vec!["negotiated-child".into()]))
+    );
+    ctx.ack_shadow_override = true;
+    assert_eq!(
+        plan_apply_scope_create(&batch, &ctx).unwrap().members.len(),
+        2
+    );
+    batch.scope_kind = OverrideScopeKind::UserWithinOrg;
+    batch.scope_actor_id = Some("user".into());
+    existing.scope_kind = OverrideScopeKind::OrgPolicy;
+    existing.scope_actor_id = None;
+    existing.override_revision_id = "negotiated-parent".into();
+    let existing_rows = [existing];
+    ctx.existing_overrides = &existing_rows;
+    ctx.ack_shadow_override = false;
+    assert_eq!(
+        plan_apply_scope_create(&batch, &ctx),
+        Err(OverrideError::Conflict(vec!["negotiated-parent".into()]))
+    );
+    ctx.ack_shadow_override = true;
+    assert_eq!(
+        plan_apply_scope_create(&batch, &ctx).unwrap().members.len(),
+        2
+    );
+}
+
+#[test]
+fn batch_supersede_excludes_only_its_own_exact_predecessor_members() {
+    let batch = fixture_local_batch();
+    let offerings = [fixture_local_batch_offering(target(), "successor")];
+    let governance = fixture_local_governance();
+    let acknowledgements = ack();
+    let mut predecessor = rec(
+        "old",
+        OverrideScopeKind::OrgPolicy,
+        batch.directive.clone(),
+        None,
+        1,
+        now(),
+    );
+    predecessor.batch_id = Some(batch.batch_id.clone());
+    predecessor.batch_revision = Some(1);
+    let existing_rows = [predecessor.clone()];
+    let mut ctx = fixture_local_batch_context(&offerings, &governance, &acknowledgements);
+    ctx.existing_overrides = &existing_rows;
+    let directive = PricingDirective::MarkupBps {
+        markup_bps: 2000,
+        reason: "local".into(),
+        approval_ref: None,
+    };
+    let plan = plan_apply_scope_supersede(&batch, 1, directive.clone(), &ctx).unwrap();
+    assert_eq!(plan.members.len(), 1);
+    assert_eq!(plan.members[0].override_revision_id, "successor");
+    assert_eq!(plan.members[0].directive, directive);
+    // Create/extend never drops predecessors simply because they belong to this batch.
+    let mut extended = batch.clone();
+    extended.covered_target_keys.clear();
+    assert_eq!(
+        plan_apply_scope_extend(&extended, 1, &ctx),
+        Err(OverrideError::Conflict(vec!["old".into()]))
+    );
+    predecessor.batch_id = Some("other-batch".into());
+    let foreign_rows = [predecessor.clone()];
+    ctx.existing_overrides = &foreign_rows;
+    assert_eq!(
+        plan_apply_scope_supersede(&batch, 1, directive.clone(), &ctx),
+        Err(OverrideError::Conflict(vec!["old".into()]))
+    );
+    predecessor.batch_id = Some(batch.batch_id.clone());
+    predecessor.override_revision_id = "unlisted-member".into();
+    let unlisted_rows = [predecessor];
+    ctx.existing_overrides = &unlisted_rows;
+    assert_eq!(
+        plan_apply_scope_supersede(&batch, 1, directive, &ctx),
+        Err(OverrideError::Conflict(vec!["unlisted-member".into()]))
+    );
+}
+
+#[test]
+fn active_batch_extend_cannot_restore_a_detached_target_even_if_not_marked_covered() {
+    let mut batch = fixture_local_batch();
+    batch.covered_target_keys.clear();
+    batch
+        .detached_target_keys
+        .insert(target().coverage_key().unwrap());
+    let offerings = [fixture_local_batch_offering(target(), "prospective")];
+    let governance = fixture_local_governance();
+    let acknowledgements = ack();
+    let ctx = fixture_local_batch_context(&offerings, &governance, &acknowledgements);
+    let plan = plan_apply_scope_extend(&batch, 1, &ctx).unwrap();
+    assert!(plan.included.is_empty());
+    assert!(plan.members.is_empty());
+    assert_eq!(plan.headroom.newly_required, 0);
+}
+
+#[test]
+fn overlay_publication_binds_directive_kind_to_markup_source() {
+    let b = basis();
+    let governance = fixture_local_governance();
+    for directive in [
+        None,
+        Some(PricingDirective::MarkupBps {
+            markup_bps: 1200,
+            reason: "local".into(),
+            approval_ref: None,
+        }),
+    ] {
+        let overlay = overlay(directive);
+        let evaluation = evaluate_with_overlay(&b, &overlay, &governance, now()).unwrap();
+        let components = overlay_component_digest(
+            &overlay,
+            evaluation.pricing.unwrap().effective_unit_price_pico,
+        )
+        .unwrap();
+        let inherited = OfferingMarkupSource::PlatformDefault { revision: 1 };
+        let explicit = OfferingMarkupSource::Explicit {
+            audit_event_id: "a".into(),
+        };
+        let (valid, invalid) = if overlay.directive.is_none() {
+            (inherited, explicit)
+        } else {
+            (explicit, inherited)
+        };
+        assert_eq!(
+            basis_digest_ref_with_overlay(
+                &b,
+                &overlay,
+                &governance,
+                now(),
+                "b".into(),
+                now(),
+                components.clone(),
+                invalid
+            ),
+            Err(PolicyError::InvalidCarrier)
+        );
+        basis_digest_ref_with_overlay(
+            &b,
+            &overlay,
+            &governance,
+            now(),
+            "b".into(),
+            now(),
+            components,
+            valid,
+        )
+        .unwrap();
+    }
 }
