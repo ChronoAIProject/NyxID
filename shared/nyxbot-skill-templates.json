@@ -43,50 +43,50 @@
   },
   "ai-front-desk": {
     "skillId": "754ef331-9564-4410-842d-c83db612a74c",
-    "version": "1.6",
-    "sha256": "c06f5c93d9d66c81088ca14a6212196252bdd3d2c01e95457c9522199c84b64e",
+    "version": "1.7",
+    "sha256": "ecf58097f6b80a098caf0ae2ee6fd86509dab61b8ab66b0e3bb41e464abaed5e",
     "title": "Hire an AI front desk"
   },
   "ai-community-manager": {
     "skillId": "5c0facff-e93a-4fc1-8e0c-2b43d47cce40",
-    "version": "1.6",
-    "sha256": "9f891c4c8a42bf8b537889dd3e55ce42ac378088e86b0cef5cecf41adb3899e4",
+    "version": "1.7",
+    "sha256": "e23989b0d2c4c344b340031e774163b60044e168be6cc8a263228d9481b1cb41",
     "title": "Hire an AI community manager"
   },
   "ai-social-media-editor": {
     "skillId": "81ef3c10-cd31-442c-a2ae-ba6f99eba6bd",
-    "version": "1.6",
-    "sha256": "9451638d7dffdc4284c0399c7daa7828ba909ca06ad8a90cd60254a47b90f7a1",
+    "version": "1.7",
+    "sha256": "5721bf92027803542545916f1ac3d7a19e00f2501de79f2a477908e24fb4c2db",
     "title": "Hire an AI social media editor"
   },
   "ai-brand-listening": {
     "skillId": "28c452d6-1e93-41f5-a82d-17e0b83b6f89",
-    "version": "1.6",
-    "sha256": "6cda9dfefd613135c63406d3035b447fac99b71ab6af33db3ff35f125b9eebcd",
+    "version": "1.7",
+    "sha256": "d0ab91d26d1ce4bc273bef2f4ae7f32999a2952b9780ea5af600814726262946",
     "title": "Hire an AI brand listening analyst"
   },
   "ai-business-analyst": {
     "skillId": "5f26740f-95ee-4af2-a7f4-603c7917c8b1",
-    "version": "1.6",
-    "sha256": "a4dbebd4a88cf71a4596d33ab9e15c99a78b8b7f1f34603801f961dd47c7d17d",
+    "version": "1.7",
+    "sha256": "9318cd0f5484f561d2eafa7e70b9827c6b9f700a9a8fbf29e07d685313bb95d8",
     "title": "Hire an AI business analyst"
   },
   "store-reception-team": {
     "skillId": "6fbd0b2e-44b7-4bab-88d9-68f841f4891a",
-    "version": "1.6",
-    "sha256": "2b80697dc90fb7bfadf835aa0b549ee552543c8b7d4baaed1a2673da32306a9e",
+    "version": "1.7",
+    "sha256": "6aaa02cb8e56e4287d0491ab1053e4ebd20ff8110c3769c1b154cedcfc3c69fc",
     "title": "Hire an AI store reception team"
   },
   "content-growth-team": {
     "skillId": "f43510c1-64b0-4160-ad2c-d81c935ef1b3",
-    "version": "1.6",
-    "sha256": "1dff5554f45ea71f4fa5a6e08bc0923c3377756b510afcb86140fef6d3e770fa",
+    "version": "1.7",
+    "sha256": "183b5e575717b44d066698e65430e53f142d78f9aec615e2039b550a1db281b1",
     "title": "Hire an AI content growth team"
   },
   "business-checkup-team": {
     "skillId": "8efdd55d-3011-4562-a9ce-b09d19caf550",
-    "version": "1.6",
-    "sha256": "3f430ec9e59142a04df0484a73b140d6adf631e9510cffa11a7ad1114bf064ed",
+    "version": "1.7",
+    "sha256": "b53094d3766680a319789a49a3cbd387839d88463a608c1579ba85c2803a497c",
     "title": "Hire an AI business checkup advisor"
   }
 }
