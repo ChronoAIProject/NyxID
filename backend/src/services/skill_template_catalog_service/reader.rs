@@ -435,18 +435,14 @@ mod tests {
         let versions: Versions =
             serde_json::from_value(json!({"items":[identity.clone()]})).unwrap();
         assert_eq!(versions.items[0].version, "1.2");
-        let search: Search = serde_json::from_value(json!({"items":[identity]})).unwrap();
+        let search: Search = serde_json::from_value(json!({"items":[{
+            "guid":ID,"name":"public-guidance",
+            "createdByEmail":"private@example.invalid","createdByDisplayName":"Private Person"
+        }]}))
+        .unwrap();
         assert_eq!(
-            (
-                &search.items[0].guid,
-                &search.items[0].name,
-                &search.items[0].version
-            ),
-            (
-                &ID.to_string(),
-                &"public-guidance".to_string(),
-                &"1.2".to_string()
-            )
+            (&search.items[0].guid, &search.items[0].name),
+            (&ID.to_string(), &"public-guidance".to_string())
         );
     }
 
