@@ -17,8 +17,8 @@ function local(value: string | undefined) {
     throw new Error("Explicit issue-owned loopback origins are required");
   return value.replace(/\/$/, "");
 }
-const base = local(process.env.NYXID_WALLET_E2E_ORIGIN);
-const provider = local(process.env.NYXID_WALLET_E2E_PROVIDER);
+const base = process.env.NYXID_WALLET_E2E_ORIGIN?.replace(/\/$/, "") ?? "";
+const provider = process.env.NYXID_WALLET_E2E_PROVIDER?.replace(/\/$/, "") ?? "";
 function fixtures(): Fixtures {
   const file = process.env.NYXID_WALLET_E2E_CREDENTIALS;
   if (!file) throw new Error("Explicit private fixture credential file is required");
@@ -101,6 +101,8 @@ function ownerSnapshot(owner: string, label: string) {
 }
 
 test.beforeEach(async ({ request }) => {
+  local(base);
+  local(provider);
   const state = await control(request);
   expect(state.mode).toBe("ok");
   expect(state.hold).toBe(false);
@@ -366,24 +368,34 @@ test("real UI sign-out and sign-in A to B to A isolates an earlier A response in
       await page.getByRole("menuitem", { name: "Log out", exact: true }).click();
       expect((await revoked).ok()).toBe(true);
       await expect(page.getByRole("heading", { name: "Welcome back", exact: true })).toBeVisible();
-      // The normal return target intentionally reloads on login. Select the
-      // plain login URL through browser history to exercise one-document auth
-      // generations; no identity/store/cookie/HTTP response is injected.
+      // The normal return target intentionally reloads on login. Visit the
+      // other public auth route, then mount plain login through browser history
+      // so its mount-time return target is fresh. No auth state is injected.
       await page.evaluate(() => {
-        const url = new URL(location.href);
-        url.searchParams.delete("return_to");
-        history.replaceState(history.state, "", url);
+        history.replaceState(history.state, "", "/register");
       });
+      await expect(page.getByRole("heading", { name: "Welcome back", exact: true })).toHaveCount(0);
+      await page.evaluate(() => { history.replaceState(history.state, "", "/login"); });
+      await expect(page.getByRole("heading", { name: "Welcome back", exact: true })).toBeVisible();
       await expect.poll(() => new URL(page.url()).searchParams.has("return_to")).toBe(false);
+      expect(await page.evaluate(() => (window as Window & { walletAcceptanceMarker?: string }).walletAcceptanceMarker)).toBe(marker);
     }
     async function signIn(account: Pick<Account, "email" | "password">) {
       await page.getByRole("textbox", { name: "Email", exact: true }).fill(account.email);
       await page.getByLabel("Password", { exact: true }).fill(account.password);
+      const onboarding = page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/assistant/nyxagent/onboarding" && response.request().method() === "GET");
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
-      const skip = page.getByRole("button", { name: "Skip for now" });
+      const introResponse = await onboarding;
+      expect(introResponse.ok()).toBe(true);
+      const intro = await introResponse.json() as { show_intro: boolean };
       const menu = page.getByRole("button", { name: "Account menu", exact: true });
-      await expect(skip.or(menu)).toBeVisible();
-      if (await skip.isVisible()) await skip.click();
+      if (intro.show_intro) {
+        const skip = page.getByRole("button", { name: "Skip for now" });
+        const saved = page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/assistant/nyxagent/onboarding" && response.request().method() === "PUT");
+        await skip.click();
+        expect((await saved).ok()).toBe(true);
+        await expect(skip).toHaveCount(0);
+      }
       await menu.click();
       await page.getByRole("menuitem", { name: "Billing", exact: true }).click();
       await expect(page.getByRole("button", { name: "Add credits", exact: true })).toBeVisible({ timeout: 90_000 });
