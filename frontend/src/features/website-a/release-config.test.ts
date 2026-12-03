@@ -17,6 +17,7 @@ it("defaults every optional feature and solution to off", () => {
     newsletter: null,
     contactChat: null,
     footerStatus: null,
+    templates: null,
     solutions: {},
   });
   expect(
@@ -131,4 +132,13 @@ it("hides only the Blog menu by default and restores it independently", () => {
   expect(release.newsletter).toBeNull();
   expect(release.contactChat).toBeNull();
   expect(release.footerStatus).toBeNull();
+});
+
+it("requires both exact template origins without credentials, paths, queries or fragments", () => {
+  expect(resolveWebsiteRelease({ VITE_WEBSITE_TEMPLATE_APP_ORIGIN: "https://app.example", VITE_WEBSITE_TEMPLATE_API_ORIGIN: "https://api.example" }).templates).toEqual({ appOrigin: "https://app.example", apiOrigin: "https://api.example" });
+  expect(resolveWebsiteRelease({ VITE_WEBSITE_TEMPLATE_APP_ORIGIN: "http://127.0.0.1:4794", VITE_WEBSITE_TEMPLATE_API_ORIGIN: "http://127.0.0.1:3794" }).templates?.appOrigin).toBe("http://127.0.0.1:4794");
+  for (const value of ["https://user:secret@api.example", "https://api.example/path", "https://api.example?token=secret", "https://api.example#fragment", "http://api.example"]) {
+    expect(() => resolveWebsiteRelease({ VITE_WEBSITE_TEMPLATE_APP_ORIGIN: "https://app.example", VITE_WEBSITE_TEMPLATE_API_ORIGIN: value })).toThrow();
+  }
+  expect(() => resolveWebsiteRelease({ VITE_WEBSITE_TEMPLATE_APP_ORIGIN: "https://app.example" })).toThrow();
 });

@@ -226,6 +226,7 @@ feature flags requires deployment readiness:
 | `channel:discord-gateway` | Relay socket ownership and gateway transport handoff; every transport writer must wait for relay shutdown before remote setup. The socket worker additionally requires live readiness at acquisition and renewal. |
 | `nyxbot:guest-audience-v1` | Global-only channel guest access with per-bot opt-in, rollout selection, and work revision checks. |
 | `approval:org-service-named-approvers-v1` | Organization service approver authoring. Effective enables, clear-that-enables and every approver-list PUT require activation and support from every live generation. |
+| `assistant:skillset-templates-v1` | Native skillset template Start and attachment writes; read-only overviews remain available. |
 | `assistant:org-agents` | Creation/configuration and use-oriented organization-agent discovery gate (`delegation_summaries`); direct use retains live membership/resource ACLs. |
 | `assistant:org-agent-access-lists-v1` | Organization specialist access-list authoring. Effective flag enables, clearing an override that enables authoring, and each policy PUT require durable activation and live fleet support. |
 | `assistant:operation-scopes` | Scope editing gate; stored scopes are enforced during authentication and execution with the flag off. |
@@ -632,3 +633,37 @@ days after the first activation timestamp, including sessions awaiting migration
 A client then reinitializes with its live credential. Old binaries must not
 rejoin after activation. If the fleet rolls back below this release, older
 readers cannot resolve hash-only sessions and their clients must reinitialize.
+
+## Skillset template readers and writers
+
+`assistant:skillset-templates-v1` advertises readers and writers that retain
+`AssistantAgent.skillsets`, its metadata and `AssistantConversation.gallery_skillset`,
+including whole-document steering updates. Native skillset Start and attachment
+writes independently call `require_serving`; missing activation or unsupported
+live generations return `security_readiness_unavailable` (503). Overview reads
+need no readiness gate. There is no additional feature flag.
+
+Upgrade every serving API and worker before writing these fields. Missing
+skillset fields deserialize as empty/absent, and single-skill launches retain
+their existing contract. A loss of serving readiness refuses new writes without
+rewriting stored pins or launch history. Keep compatible readers and writers
+while skillset launch threads exist; disabling new starts does not make older
+whole-document writers safe for those threads. See the
+[skillset template contract](SKILL_TEMPLATES.md#skillset-templates).
+
+
+## Curated template catalog readers and writers
+
+`assistant:skill-template-catalog-v1` advertises DB-backed template lookup,
+curator revision fences, first-Start binding checks and anonymous reconciliation.
+Curator writes and publication call `require_serving`; unsupported live
+generations or absent activation return `security_readiness_unavailable` (503).
+Catalog reads do not activate readiness or publish entries.
+
+Deploy and drain older compiled-catalog API/workers before curator publication.
+New replicas initially have draft seeds and show an empty Learn; old replicas
+continue showing their compiled entries during the mixed fleet. Once readiness
+is active, a first-party human admin verifies, reviews and publishes the eligible
+DB entries. A loss of readiness refuses new curator writes without changing
+saved launch references or default skills. Keep compatible readers while DB
+catalog bindings are in use. See the [catalog rollout runbook](SKILL_TEMPLATES.md#rollout).

@@ -71,7 +71,7 @@ export function SkillProposalView({
       label={compact ? t("Another option") : t("Suggested skill")}
       name={card.skill.name}
       version={card.skill.version}
-      // NyxBot pins skills only: a combined skill shows Uses badges on its steps.
+      // A skill-run card pins one skill and shows Uses badges on its steps.
 
       outline={{
         overview: card.outline.overview,

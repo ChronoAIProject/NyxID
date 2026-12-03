@@ -476,7 +476,7 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
         });
     }
     let name = tool.strip_prefix("nyxid__")?;
-    if name == "read_tool_result" {
+    if matches!(name, "read_tool_result" | "skillset_read") {
         return Some(Read);
     }
     use super::{assistant_account_tools as account, assistant_team_tools as team};
@@ -1166,6 +1166,21 @@ mod access_mode_tests {
                 known_action_class(&name, &none).is_some(),
                 "unclassified tool: {name}"
             );
+        }
+        assert_eq!(
+            known_action_class("nyxid__skillset_read", &none),
+            Some(OwnerActionClass::Read)
+        );
+        assert!(crate::services::assistant_team_tools::is_agent_tool(
+            "skillset_read"
+        ));
+        for name in [
+            crate::services::assistant_group_task::RECEIPT_TOOL,
+            crate::services::assistant_group_task::proposal::TOOL,
+        ] {
+            assert!(crate::services::assistant_team_tools::is_agent_tool(name));
+            // Their dedicated gates deliberately exclude them from this classifier.
+            assert_eq!(known_action_class(&format!("nyxid__{name}"), &none), None);
         }
     }
 

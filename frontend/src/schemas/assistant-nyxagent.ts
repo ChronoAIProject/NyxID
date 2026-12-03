@@ -162,6 +162,10 @@ export const nyxAgentConversationSchema = z.object({
     slug: z.string(),
     state: z.enum(["queued", "admitted", "cancelled", "unavailable"]),
   }).optional(),
+  gallery_skillset: z.object({
+    slug: z.string(),
+    state: z.enum(["queued", "admitted", "cancelled", "unavailable"]),
+  }).nullish(),
   /** Set on threads that answer one of the user's channel bots. */
   channel: nyxAgentChannelOriginSchema.nullable().default(null),
 });

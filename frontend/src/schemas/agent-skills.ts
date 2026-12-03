@@ -28,7 +28,13 @@ export const systemSkillStatusSchema = z.object({
   source: z.enum(["agent", "nyxbot_default", "nyxbot_override", "platform", "pin"]),
 });
 export type SystemSkillStatus = z.infer<typeof systemSkillStatusSchema>;
+export const attachedSkillsetSchema = z.object({
+  source: z.literal("ornn"), skillset_id: z.string(), name: z.string(), version: z.string(),
+  digest: z.string(), instructions_sha256: z.string(), direct_member_ids: z.array(z.string()), closure: z.array(skillPinSchema),
+});
 export const agentSkillsSchema = z.object({
+  skillsets: z.array(attachedSkillsetSchema).default([]),
+  skillset_metadata: z.record(z.string(), z.object({ description: z.string(), member_count: z.number(), closure_count: z.number() })).default({}),
   system_skills: systemSkillStatusSchema.array().optional(),
   system_skills_for_specialists: z.enum(["default", "override"]).optional(),
   revision: z.number(),

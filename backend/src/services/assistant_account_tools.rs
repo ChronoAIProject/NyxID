@@ -320,6 +320,15 @@ pub async fn virtual_service_for(
     chat: &acks::ChatAuthority,
 ) -> McpToolService {
     let mut service = virtual_service(chat);
+    if super::agent_skillset_service::visible(db, chat)
+        .await
+        .unwrap_or(false)
+    {
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::skillset_endpoint());
+    }
+
     if super::assistant_group_task::proposal::visible(db, chat)
         .await
         .unwrap_or(false)

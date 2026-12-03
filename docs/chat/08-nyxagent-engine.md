@@ -1695,6 +1695,16 @@ through the authenticated assistant client and renders a local object URL under
 the reply, including on the streaming message while the turn runs (via the
 polled `active_turn.attachments`). A failed fetch shows "Image unavailable".
 
+## Template opening turns
+
+Curated gallery and Learn launches follow the
+[skillset template contract](../SKILL_TEMPLATES.md#skillset-templates). The
+conversation retains either `gallery_skill` or `gallery_skillset` with the exact
+launch reference. Both use the existing `gallery_skill_started` opening event,
+regular-turn billing and quota exemption, queued cancellation, and live agent/pin
+verification. Skillset openings name `nyxid__skillset_read`; single-skill openings
+retain `nyxid__skill_read`. Template metadata grants no execution authority.
+
 ## Persistence and execution
 
 `assistant_conversations` stores owner, title, model, access mode, upstream session/last

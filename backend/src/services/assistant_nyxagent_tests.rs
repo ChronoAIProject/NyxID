@@ -1659,6 +1659,7 @@ fn live_turn_expires_at_the_exact_ttl_boundary() {
 fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
     AssistantConversation {
         gallery_skill: None,
+        gallery_skillset: None,
         meta_grant: None,
         title_language: None,
         automation_v2: false,

@@ -117,7 +117,7 @@ function Root() {
 
   useEffect(() => {
     let active = true;
-    useAuthStore
+    void useAuthStore
       .getState()
       .checkAuth({ ephemeral: isLoginApprovalPage() })
       .finally(() => {

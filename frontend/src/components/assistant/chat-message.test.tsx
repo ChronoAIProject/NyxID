@@ -1,7 +1,7 @@
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { withAccountPanelSearch } from "@/lib/assistant/account-panel-search";
 import { CAPACITY_ACKNOWLEDGEMENT } from "@/lib/assistant/capacity-wait";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as telemetry from "@/lib/telemetry";
 import { api } from "@/lib/api-client";
@@ -934,6 +934,120 @@ describe("canonical chat presentation", () => {
       />,
     );
     expect(scroller.scrollTop).toBe(1_200);
+  });
+});
+
+describe("transcript introduction and history following", () => {
+  it.each([false, true])("preserves the reader when earlier history introduces a user (existing user: %s)", (hasUser) => {
+    const session: ChatSessionState = {
+      clientId: "history", conversationId: "history", title: "History", status: "completed_text", expectedTurnCount: 0,
+      messages: [...(hasUser ? [{ ...BASE, id: "current-user", role: "user" }] : []), BASE],
+    };
+    const { container, rerender } = render(<ChatMessageList session={session} bottomInset={0} />);
+    const scroller = container.querySelector<HTMLDivElement>("[data-chat-transcript]")!;
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, get: () => 2600 },
+      clientHeight: { configurable: true, get: () => 400 },
+    });
+    // Establish the followed tail, then read older content.
+    scroller.scrollTop = 2200;
+    fireEvent.scroll(scroller);
+    scroller.scrollTop = 100;
+    fireEvent.scroll(scroller);
+    rerender(<ChatMessageList session={{ ...session, messages: [
+      { ...BASE, id: "older-user", role: "user", content: "Earlier request" }, ...session.messages,
+    ] }} bottomInset={0} />);
+    expect(scroller.scrollTop).toBe(100);
+  });
+
+  it("follows the first appended user reply after an event-only opening", () => {
+    const session: ChatSessionState = {
+      clientId: "gallery", conversationId: "gallery", title: "Gallery", status: "completed_text", expectedTurnCount: 0,
+      messages: [BASE],
+    };
+    const { container, rerender } = render(<ChatMessageList session={session} bottomInset={0} />);
+    const scroller = container.querySelector<HTMLDivElement>("[data-chat-transcript]")!;
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, get: () => 2200 },
+      clientHeight: { configurable: true, get: () => 400 },
+    });
+    scroller.scrollTop = 1800;
+    fireEvent.scroll(scroller);
+    scroller.scrollTop = 100;
+    fireEvent.scroll(scroller);
+    rerender(<ChatMessageList session={{ ...session, messages: [
+      ...session.messages, { ...BASE, id: "first-user", role: "user", content: "Here is the source" },
+    ] }} bottomInset={0} />);
+    expect(scroller.scrollTop).toBe(2200);
+  });
+
+  it.each(["jump", "near-bottom"])("pauses on a summary toggle, indicates growth, and resumes by %s", async (resume) => {
+    const observers: { observed: Set<Element>; notify: () => void }[] = [];
+    vi.stubGlobal("ResizeObserver", class {
+      observed = new Set<Element>();
+      constructor(callback: ResizeObserverCallback) {
+        observers.push({ observed: this.observed, notify: () => callback([], this as unknown as ResizeObserver) });
+      }
+      observe(element: Element) { this.observed.add(element); }
+      unobserve(element: Element) { this.observed.delete(element); }
+      disconnect() { this.observed.clear(); }
+    });
+    const media = vi.spyOn(window, "matchMedia").mockReturnValue({ matches: true } as MediaQueryList);
+    const session: ChatSessionState = {
+      clientId: "summary", conversationId: "summary", title: "Summary", status: "streaming", expectedTurnCount: 0,
+      messages: [{ ...BASE, status: "streaming" }],
+    };
+    try {
+      const { container, unmount } = render(<ChatMessageList session={session} bottomInset={0}
+        introduction={<details><summary>Workflow overview</summary><p>Complete workflow procedure</p></details>} />);
+      const scroller = container.querySelector<HTMLDivElement>("[data-chat-transcript]")!;
+      let height = 400;
+      Object.defineProperties(scroller, {
+        scrollHeight: { configurable: true, get: () => height },
+        clientHeight: { configurable: true, get: () => 400 },
+      });
+      const resize = () => act(() => {
+        for (const observer of observers) if (observer.observed.has(scroller)) observer.notify();
+      });
+      scroller.scrollTop = 0;
+      fireEvent.click(screen.getByText("Workflow overview"));
+      height = 1800;
+      resize();
+      expect(scroller.scrollTop).toBe(0);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Jump to latest message" })).toBeVisible());
+      if (resume === "jump") fireEvent.click(screen.getByRole("button", { name: "Jump to latest message" }));
+      else {
+        scroller.scrollTop = 1370; // within 48px of the tail
+        fireEvent.scroll(scroller);
+      }
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Jump to latest message" })).not.toBeInTheDocument());
+      height = 2100;
+      resize();
+      expect(scroller.scrollTop).toBe(2100);
+      unmount();
+    } finally {
+      media.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps following after other introduction actions such as Cancel", () => {
+    const session: ChatSessionState = {
+      clientId: "cancel", conversationId: "cancel", title: "Cancel", status: "streaming", expectedTurnCount: 0,
+      messages: [{ ...BASE, status: "streaming" }],
+    };
+    const introduction = <div><button>Cancel skill start</button><details><summary>Workflow overview</summary></details></div>;
+    const { container, rerender } = render(<ChatMessageList session={session} bottomInset={0} introduction={introduction} />);
+    const scroller = container.querySelector<HTMLDivElement>("[data-chat-transcript]")!;
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, get: () => 1800 },
+      clientHeight: { configurable: true, get: () => 400 },
+    });
+    scroller.scrollTop = 0;
+    fireEvent.click(screen.getByRole("button", { name: "Cancel skill start" }));
+    rerender(<ChatMessageList session={{ ...session, messages: [{ ...session.messages[0]!, content: "Growing reply" }] }}
+      bottomInset={0} introduction={introduction} />);
+    expect(scroller.scrollTop).toBe(1800);
   });
 });
 

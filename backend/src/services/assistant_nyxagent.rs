@@ -2800,6 +2800,7 @@ pub(crate) async fn begin_owner_turn_in_session(
     } else {
         AssistantConversation {
             gallery_skill: None,
+            gallery_skillset: None,
             meta_grant: None,
             title_language: None,
             automation_v2: false,
@@ -3423,6 +3424,16 @@ pub(crate) async fn begin_owner_turn_in_session(
     let mut events = events;
     if events.iter().any(|event| event.kind == gallery::EVENT) {
         let admitted = gallery::admit(db, session, &row, start.origin).await?;
+        let launch_state_field = gallery::launch(&row)
+            .map(|launch| launch.state_field())
+            .unwrap_or("gallery_skill.state");
+        if let Some(launch) = row.gallery_skillset.as_mut() {
+            launch.state = if admitted {
+                GallerySkillState::Admitted
+            } else {
+                GallerySkillState::Unavailable
+            };
+        }
         if let Some(launch) = row.gallery_skill.as_mut() {
             launch.state = if admitted {
                 GallerySkillState::Admitted
@@ -3437,7 +3448,7 @@ pub(crate) async fn begin_owner_turn_in_session(
                     .update_one(
                         owner_filter(user_id, &id)?,
                         doc! {"$set": {
-                            "gallery_skill.state": "unavailable",
+                            launch_state_field: "unavailable",
                             "pending_events": bson::to_bson(&row.pending_events)
                                 .map_err(|_| AppError::Internal("Invalid events".into()))?
                         }},

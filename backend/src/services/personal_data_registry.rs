@@ -892,6 +892,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "assistant_skill_runs stores the person's skill-run checklists (step titles, states and details in their own conversation) keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
+        collection: "assistant_skill_template_catalog",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::Retained(RetainedCategory::SharedAttribution),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "assistant_skill_template_catalog is shared platform configuration for verified public Ornn projections. created_by, updated_by and nested reviewed_by retain opaque administrator UUIDs as shared attribution; person publisher identity and names are not stored.",
+    },
+    Entry {
         collection: "assistant_system_skills",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::Retained(RetainedCategory::SharedAttribution),
