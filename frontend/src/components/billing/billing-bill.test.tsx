@@ -89,7 +89,7 @@ describe("BillingBill", () => {
     render(<BillingBill enabled />);
     expect(
       screen.getByText(
-        new Intl.NumberFormat(undefined, {
+        new Intl.NumberFormat("en-US", {
           style: "currency",
           currency: "USD",
         }).format(10.91),
