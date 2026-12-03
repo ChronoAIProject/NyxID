@@ -31,7 +31,7 @@ pub fn is_public_oauth_client(provider: &ProviderConfig) -> bool {
     provider.provider_type == "oauth2"
         && provider.token_endpoint_auth_method == "none"
         && provider.supports_pkce
-        && provider.credential_mode == "admin"
+        && matches!(provider.credential_mode.as_str(), "admin" | "both")
         && provider.client_secret_encrypted.is_none()
 }
 

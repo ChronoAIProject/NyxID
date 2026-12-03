@@ -157,6 +157,13 @@ pub async fn set_my_credentials(
         .client_secret
         .as_deref()
         .filter(|value| !value.is_empty());
+    if crate::services::oauth_flow::is_public_oauth_client(&provider)
+        && client_secret.is_some_and(|value| !value.trim().is_empty())
+    {
+        return Err(AppError::ValidationError(
+            "Public OAuth clients cannot use a client secret".into(),
+        ));
+    }
 
     let cred = user_credentials_service::upsert_user_credentials(
         &state.db,

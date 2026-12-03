@@ -37,11 +37,11 @@ app credentials".
 
 An administrator can configure a public OAuth2 application with
 `token_endpoint_auth_method: none`, `supports_pkce: true` and
-`credential_mode: admin`. Such an application uses its nonempty client ID
+`credential_mode: admin` or `both`. The managed application uses its nonempty client ID
 without a client secret. Authorization requests use S256 PKCE; code exchange
 and refresh send `client_id` without a secret or HTTP Basic authentication.
 Confidential clients retain the ID-and-secret requirement. Public client
-configuration is Admin-only. Use the provider editor's **Clear OAuth client**
+configuration is Admin-only. In `both` mode, the dashboard Add AI Service dialog and CLI pairing wizard let people choose the managed app or their own public PKCE app. A user-supplied public app requires only its client ID; NyxID pins that ID to the connection for authorization, reconnect and refresh without changing the shared app. Confidential user-supplied apps still require a secret. Hosted connect links and the terminal-only `service add` flow retain their existing paired-credential input contract for custom apps; the managed app remains available through those flows. Use the provider editor's **Clear OAuth client**
 action and confirm its change review before switching between public and
 confidential authentication, then configure the new application and reconnect
 existing accounts. Deploy all backend replicas and the frontend

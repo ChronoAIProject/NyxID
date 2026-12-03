@@ -415,8 +415,9 @@ pub enum OpenApiSpecUrlInput<'a> {
 /// - `None`: caller did not supply BYO creds. For BYO providers this is
 ///   rejected upstream (see `create_key`); for other providers it's the
 ///   normal path.
-/// - `Raw`: caller submitted a fresh `client_id` + `client_secret` pair.
-///   `create_api_key` encrypts both onto the new `UserApiKey` row.
+/// - `Raw`: caller submitted a fresh client ID and secret. Explicit public
+///   PKCE providers use an empty transient secret, stored as no encrypted
+///   secret. Confidential providers require both values.
 /// - `CopyFrom`: caller pointed at an existing `UserApiKey` to copy the
 ///   Custom App credentials from. Server-side decrypt-then-re-encrypt;
 ///   the client never sees or re-transmits the source secret. The source
@@ -439,8 +440,8 @@ pub enum OauthClientCredentialsInput<'a> {
 ///
 /// - `None` → `Ok(None)` (caller decides whether None is acceptable for
 ///   this provider).
-/// - `Raw { client_id, client_secret }` → both trimmed and validated for
-///   non-emptiness; returned as-is.
+/// - `Raw { client_id, client_secret }` → trim both; require a nonempty ID
+///   and a secret only for confidential clients. Public clients reject secrets.
 /// - `CopyFrom { source_key_id }` → loads the source `UserApiKey`,
 ///   verifies it is owned by `user_id` and carries
 ///   `user_oauth_client_id_encrypted` (so legacy / provider-owned /
@@ -452,6 +453,7 @@ async fn resolve_oauth_client_credentials_input(
     encryption_keys: &EncryptionKeys,
     user_id: &str,
     input: &OauthClientCredentialsInput<'_>,
+    public_client: bool,
 ) -> AppResult<Option<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>)>> {
     use zeroize::Zeroizing;
 
@@ -463,10 +465,14 @@ async fn resolve_oauth_client_credentials_input(
         } => {
             let id = client_id.trim();
             let secret = client_secret.trim();
-            if id.is_empty() || secret.is_empty() {
+            if public_client && !secret.is_empty() {
                 return Err(AppError::ValidationError(
-                    "oauth_client_id and oauth_client_secret must be non-empty when supplied"
-                        .to_string(),
+                    "Public OAuth clients cannot use a client secret".into(),
+                ));
+            }
+            if id.is_empty() || (!public_client && secret.is_empty()) {
+                return Err(AppError::BadRequest(
+                    "oauth_client_id and oauth_client_secret must be supplied together".into(),
                 ));
             }
             Ok(Some((
@@ -500,27 +506,30 @@ async fn resolve_oauth_client_credentials_input(
                     "Source key does not carry user-provided OAuth client credentials (it is legacy, provider-owned, or a credential-less placeholder)".to_string(),
                 )
             })?;
-            let enc_sec = source
-                .user_oauth_client_secret_encrypted
-                .as_ref()
-                .ok_or_else(|| {
-                    AppError::BadRequest(
-                        "Source key is missing the OAuth client_secret half of its credentials"
-                            .to_string(),
-                    )
-                })?;
+            let enc_sec = source.user_oauth_client_secret_encrypted.as_ref();
+            if !public_client && enc_sec.is_none() {
+                return Err(AppError::BadRequest(
+                    "Source key is missing the OAuth client_secret half of its credentials".into(),
+                ));
+            }
+            if public_client && enc_sec.is_some() {
+                return Err(AppError::BadRequest(
+                    "Public OAuth clients cannot use a client secret".into(),
+                ));
+            }
 
             let record = super::credential_record_service::CredentialRecord::key(&source);
             let id = record
                 .text(encryption_keys, "user_oauth_client_id_encrypted", enc_cid)
                 .await?;
-            let secret = record
-                .text(
-                    encryption_keys,
-                    "user_oauth_client_secret_encrypted",
-                    enc_sec,
-                )
-                .await?;
+            let secret = match enc_sec {
+                Some(value) => {
+                    record
+                        .text(encryption_keys, "user_oauth_client_secret_encrypted", value)
+                        .await?
+                }
+                None => Zeroizing::new(String::new()),
+            };
             Ok(Some((id, secret)))
         }
     }
@@ -997,23 +1006,17 @@ async fn create_key_inner(
             })?;
     }
 
-    // BYO OAuth Custom App credentials. Resolved once up front so the
-    // server-side copy lookup happens before any side effects. The
-    // resulting plaintext pair (or `None`) is reused at every mint site
-    // below. Plaintext stays in process memory only long enough to be
-    // re-encrypted onto the new `UserApiKey` row.
-    let byo_oauth_client_creds = resolve_oauth_client_credentials_input(
-        db,
-        encryption_keys,
-        user_id,
-        &oauth_client_credentials,
-    )
-    .await?;
-    let byo_supplied = byo_oauth_client_creds.is_some();
-    let byo_oauth_client_id = byo_oauth_client_creds.as_ref().map(|(id, _)| id.as_str());
-    let byo_oauth_client_secret = byo_oauth_client_creds
-        .as_ref()
-        .map(|(_, secret)| secret.as_str());
+    if service_slug.is_none() {
+        // Custom services have no public OAuth provider contract.
+        resolve_oauth_client_credentials_input(
+            db,
+            encryption_keys,
+            user_id,
+            &oauth_client_credentials,
+            false,
+        )
+        .await?;
+    }
 
     if let Some(slug) = service_slug {
         // -- Catalog path --
@@ -1079,6 +1082,27 @@ async fn create_key_inner(
         let provider_requires_byo = provider
             .as_ref()
             .is_some_and(|p| p.credential_mode == "user");
+
+        // BYO OAuth Custom App credentials. Resolved once up front so the
+        // server-side copy lookup happens before any side effects. The
+        // resulting plaintext pair (or `None`) is reused at every mint site
+        // below. Plaintext stays in process memory only long enough to be
+        // re-encrypted onto the new `UserApiKey` row.
+        let byo_oauth_client_creds = resolve_oauth_client_credentials_input(
+            db,
+            encryption_keys,
+            user_id,
+            &oauth_client_credentials,
+            provider
+                .as_ref()
+                .is_some_and(super::oauth_flow::is_public_oauth_client),
+        )
+        .await?;
+        let byo_supplied = byo_oauth_client_creds.is_some();
+        let byo_oauth_client_id = byo_oauth_client_creds.as_ref().map(|(id, _)| id.as_str());
+        let byo_oauth_client_secret = byo_oauth_client_creds
+            .as_ref()
+            .map(|(_, secret)| secret.as_str());
 
         // BYO OAuth Custom App credentials are only meaningful for
         // providers with `credential_mode` in {"user", "both"}. If the
@@ -3158,22 +3182,6 @@ pub async fn ensure_user_api_key_for_update(
     preferred_label: &str,
     oauth_client_credentials: OauthClientCredentialsInput<'_>,
 ) -> AppResult<Option<String>> {
-    // BYO OAuth Custom App credentials. Resolved once up front (same
-    // semantics as `create_key`) so the eventual placeholder mint
-    // below can attach them, and so the source-key lookup happens
-    // before any side effect.
-    let byo_oauth_client_creds = resolve_oauth_client_credentials_input(
-        db,
-        encryption_keys,
-        user_id,
-        &oauth_client_credentials,
-    )
-    .await?;
-    let byo_supplied = byo_oauth_client_creds.is_some();
-    let byo_oauth_client_id = byo_oauth_client_creds.as_ref().map(|(id, _)| id.as_str());
-    let byo_oauth_client_secret = byo_oauth_client_creds
-        .as_ref()
-        .map(|(_, secret)| secret.as_str());
     let service = user_service_service::get_user_service(db, user_id, service_id).await?;
 
     if new_auth_method.unwrap_or(&service.auth_method) == nyxid_service_adapters::ifttt::AUTH_METHOD
@@ -3266,6 +3274,26 @@ pub async fn ensure_user_api_key_for_update(
     let provider_requires_byo = provider_config
         .as_ref()
         .is_some_and(|p| p.credential_mode == "user");
+
+    // BYO OAuth Custom App credentials. Resolved once up front (same
+    // semantics as `create_key`) so the eventual placeholder mint
+    // below can attach them, and so the source-key lookup happens
+    // before any side effect.
+    let byo_oauth_client_creds = resolve_oauth_client_credentials_input(
+        db,
+        encryption_keys,
+        user_id,
+        &oauth_client_credentials,
+        provider_config
+            .as_ref()
+            .is_some_and(super::oauth_flow::is_public_oauth_client),
+    )
+    .await?;
+    let byo_supplied = byo_oauth_client_creds.is_some();
+    let byo_oauth_client_id = byo_oauth_client_creds.as_ref().map(|(id, _)| id.as_str());
+    let byo_oauth_client_secret = byo_oauth_client_creds
+        .as_ref()
+        .map(|(_, secret)| secret.as_str());
 
     // BYO compatibility gate, mirroring the POST path. We do not need to
     // reach the placeholder mint to surface a clear error.
@@ -9221,6 +9249,138 @@ mod tests {
             false,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn public_both_mode_byo_pins_id_and_copies_without_secret() {
+        let db = connect_test_database("public_both_byo")
+            .await
+            .expect("MongoDB required");
+        let enc = test_encryption_keys();
+        let owner = uuid::Uuid::new_v4().to_string();
+        let mut provider = multi_conn_provider("oauth2");
+        provider.credential_mode = "both".into();
+        provider.token_endpoint_auth_method = "none".into();
+        provider.supports_pkce = true;
+        provider.client_secret_encrypted = None;
+        let public_error = super::resolve_oauth_client_credentials_input(
+            &db,
+            &enc,
+            &owner,
+            &OauthClientCredentialsInput::Raw {
+                client_id: "public",
+                client_secret: "secret",
+            },
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(public_error, AppError::ValidationError(ref message) if message == "Public OAuth clients cannot use a client secret")
+        );
+        let confidential_error = super::resolve_oauth_client_credentials_input(
+            &db,
+            &enc,
+            &owner,
+            &OauthClientCredentialsInput::Raw {
+                client_id: "confidential",
+                client_secret: "",
+            },
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(confidential_error, AppError::BadRequest(ref message) if message == "oauth_client_id and oauth_client_secret must be supplied together")
+        );
+        let catalog = multi_conn_catalog(&provider);
+        db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
+            .insert_one(&provider)
+            .await
+            .unwrap();
+        db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+            .insert_one(&catalog)
+            .await
+            .unwrap();
+        let first = create_byo_catalog_key(
+            &db,
+            &enc,
+            &owner,
+            &catalog.slug,
+            "Public BYO",
+            OauthClientCredentialsInput::Raw {
+                client_id: "my-public-app",
+                client_secret: "",
+            },
+        )
+        .await
+        .unwrap()
+        .api_key
+        .unwrap();
+        assert_eq!(first.credential_source.as_deref(), Some("byo"));
+        assert!(first.user_oauth_client_secret_encrypted.is_none());
+        let copied = create_byo_catalog_key(
+            &db,
+            &enc,
+            &owner,
+            &catalog.slug,
+            "Copied public BYO",
+            OauthClientCredentialsInput::CopyFrom {
+                source_key_id: &first.id,
+            },
+        )
+        .await
+        .unwrap()
+        .api_key
+        .unwrap();
+        assert_ne!(first.connection_id, copied.connection_id);
+        let resolved = user_credentials_service::resolve_connection_oauth_credentials(
+            &db,
+            &enc,
+            copied.connection_id.as_deref().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolved.client_id.as_str(), "my-public-app");
+        assert!(resolved.client_secret.is_none());
+        assert!(
+            create_byo_catalog_key(
+                &db,
+                &enc,
+                &owner,
+                &catalog.slug,
+                "Reject public secret",
+                OauthClientCredentialsInput::Raw {
+                    client_id: "my-public-app",
+                    client_secret: "not-allowed",
+                }
+            )
+            .await
+            .is_err()
+        );
+        db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
+            .update_one(
+                doc! {"_id": &provider.id},
+                doc! {"$set": {"token_endpoint_auth_method": "client_secret_basic"}},
+            )
+            .await
+            .unwrap();
+        assert!(
+            create_byo_catalog_key(
+                &db,
+                &enc,
+                &owner,
+                &catalog.slug,
+                "Reject confidential without secret",
+                OauthClientCredentialsInput::Raw {
+                    client_id: "confidential",
+                    client_secret: "",
+                }
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

@@ -119,6 +119,20 @@ describe("ProviderEditPage", () => {
     }));
   });
 
+  it("reviews switching an existing public client from Admin Only to Admin or User without replacing credentials", async () => {
+    signInAdmin();
+    const put = vi.spyOn(api, "put").mockResolvedValue({ ...provider, token_endpoint_auth_method: "none", has_client_secret: false });
+    const user = userEvent.setup();
+    renderEditor("admin", undefined, "none");
+    await user.click(await screen.findByLabelText("Credential Mode"));
+    await user.click(screen.getByRole("option", { name: "Admin or User" }));
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(put).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole("button", { name: "Confirm changes" }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith("/providers/twitter-provider", { credential_mode: "both" }));
+    expect(screen.queryByLabelText(/^Client Secret/)).not.toBeInTheDocument();
+  });
+
   it("saves only the client ID for a managed public PKCE app", async () => {
     const put = vi.spyOn(api, "put").mockResolvedValue(provider);
     const user = userEvent.setup();

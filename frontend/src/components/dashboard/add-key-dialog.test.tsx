@@ -779,6 +779,20 @@ describe("AddKeyDialog — platform one-click path (credential_mode=both)", () =
     expect(gated).toHaveTextContent(/own app/i);
   });
 
+  it("preserves a public PKCE user's own client ID instead of falling back to the managed app", async () => {
+    catalog.entries = [{ ...PLATFORM_OAUTH_ENTRY, token_endpoint_auth_method: "none", supports_pkce: true }];
+    const user = userEvent.setup();
+    render(<AddKeyDialog open onOpenChange={vi.fn()} />);
+    await gotoRouting(user);
+    await user.click(screen.getByRole("radio", { name: /Your own OAuth app/i }));
+    await user.click(screen.getByRole("button", { name: /Next: Enter Credentials/i }));
+    expect(screen.queryByLabelText(/Client Secret/i)).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText(/Client ID/i), "own-public-client");
+    await user.click(screen.getByRole("button", { name: /Continue to Authentication/i }));
+    await user.click(screen.getByRole("button", { name: /Connect with GitHub/i }));
+    await waitFor(() => expect(createKeyMutateAsync).toHaveBeenCalledWith(expect.objectContaining({ oauth_client_id: "own-public-client", oauth_client_secret: "" })));
+  });
+
   it("requires the client secret when choosing self-managed on a platform-capable entry", async () => {
     catalog.entries = [PLATFORM_OAUTH_ENTRY];
     const user = userEvent.setup();
