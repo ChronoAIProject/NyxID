@@ -751,12 +751,14 @@ pub async fn find_or_create_user_with_invite(
                         error => error,
                     })?;
             } else {
-                super::billing::wallet_setup::insert_user(db, &new_user)
-                    .await
-                    .map_err(|error| match error {
-                        AppError::DatabaseError(error) => map_social_link_error(error),
-                        error => error,
-                    })?;
+                Box::pin(super::auth_service::insert_user_with_wallet_setup(
+                    db, &new_user,
+                ))
+                .await
+                .map_err(|error| match error {
+                    AppError::DatabaseError(error) => map_social_link_error(error),
+                    error => error,
+                })?;
             }
             super::billing::schedules::eligibility::after_user_created(
                 db,

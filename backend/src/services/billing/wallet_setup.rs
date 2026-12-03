@@ -143,20 +143,6 @@ async fn record_in_session(db: &Database, owner: &str, tx: &mut ClientSession) -
     Ok(())
 }
 
-/// Public signup uses the same DB-only transaction boundary as invited signup.
-pub(crate) async fn insert_user(db: &Database, user: &User) -> AppResult<()> {
-    transaction_service::run_db_only(db, &(db, user), |tx, &(db, user)| {
-        Box::pin(async move {
-            db.collection::<User>(USERS)
-                .insert_one(user)
-                .session(&mut *tx)
-                .await?;
-            record_signup(db, user, tx).await
-        })
-    })
-    .await
-}
-
 async fn enqueue(db: &Database, owner: &str) -> AppResult<()> {
     transaction_service::run_db_only(db, &(db, owner), |tx, &(db, owner)| {
         Box::pin(async move {
@@ -187,7 +173,12 @@ async fn enqueue(db: &Database, owner: &str) -> AppResult<()> {
 /// Signup/login remains successful during provider outages. Failed/aborted
 /// enqueue is recovered by discovery from the already durable account row.
 pub(crate) async fn after_human_login(db: &Database, owner: &str) {
-    match tokio::time::timeout(std::time::Duration::from_secs(2), enqueue(db, owner)).await {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        Box::pin(enqueue(db, owner)),
+    )
+    .await
+    {
         Ok(Ok(())) => {}
         _ => tracing::warn!(
             owner_id = owner,
@@ -289,7 +280,7 @@ async fn run_pass(
             // Recheck accounting at the owner boundary. The provisioner also
             // fences admission; neither route may dispatch before cutover.
             if !exact_migration::ready(db).await? { return Ok(()); }
-            match billing.ensure_wallet(&setup.owner_id).await {
+            match Box::pin(billing.ensure_wallet(&setup.owner_id)).await {
                 Ok(_) => { rows.delete_one(doc! {"_id":&setup.id}).await?; }
                 Err(error) => {
                     let failure = match error {
@@ -328,7 +319,7 @@ pub(crate) async fn run_once(db: &Database, billing: &BillingService) -> AppResu
         return Ok(());
     };
     let running = AtomicBool::new(true);
-    let pass = run_pass(&db, billing, &token, &running);
+    let pass = Box::pin(run_pass(&db, billing, &token, &running));
     tokio::pin!(pass);
     let outcome = {
         let renewed = runtime.run_while_renewed(&db, &token, &mut pass);
@@ -359,7 +350,7 @@ pub fn spawn(billing: Arc<BillingService>, db: Database) {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(TICK_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         while let Some(_work) = shutdown.tick(&mut interval).await {
-            if let Err(error) = run_once(&db, &billing).await {
+            if let Err(error) = Box::pin(run_once(&db, &billing)).await {
                 tracing::warn!(
                     error_code = error.error_code(),
                     "Personal wallet lifecycle pass deferred"

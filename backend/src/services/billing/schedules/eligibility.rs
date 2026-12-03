@@ -39,7 +39,12 @@ pub async fn after_user_created(db: &mongodb::Database, user_id: &str, created_a
 }
 
 pub async fn after_human_login(db: &mongodb::Database, user_id: &str) {
-    crate::services::billing::wallet_setup::after_human_login(db, user_id).await;
+    // Keep the lifecycle transaction future off the already large login/MFA
+    // handler frames in unoptimized builds.
+    Box::pin(crate::services::billing::wallet_setup::after_human_login(
+        db, user_id,
+    ))
+    .await;
     after_eligible(db, user_id, Eligibility::Login, Utc::now()).await;
 }
 

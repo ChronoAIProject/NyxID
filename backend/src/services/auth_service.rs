@@ -134,6 +134,24 @@ pub struct RegisterResult {
     pub actually_created: bool,
 }
 
+/// Account creation owns the user insert; billing contributes only its durable
+/// setup obligation to the same DB-only transaction. Provider work is external.
+pub(super) async fn insert_user_with_wallet_setup(
+    db: &mongodb::Database,
+    user: &User,
+) -> AppResult<()> {
+    super::transaction_service::run_db_only(db, &(db, user), |tx, &(db, user)| {
+        Box::pin(async move {
+            db.collection::<User>(USERS)
+                .insert_one(user)
+                .session(&mut *tx)
+                .await?;
+            super::billing::wallet_setup::record_signup(db, user, tx).await
+        })
+    })
+    .await
+}
+
 /// Register a new user with email and password.
 ///
 /// Validates that the email is not already taken, hashes the password,
@@ -235,7 +253,7 @@ pub async fn register_user(
     if let Some(reservation) = invite_reservation {
         super::invite_code_service::commit_signup(db, reservation, &new_user).await?;
     } else {
-        super::billing::wallet_setup::insert_user(db, &new_user).await?;
+        Box::pin(insert_user_with_wallet_setup(db, &new_user)).await?;
     }
     super::billing::schedules::eligibility::after_user_created(db, &user_id, now).await;
 
