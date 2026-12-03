@@ -4,6 +4,7 @@ import { useLayoutEffect, useRef } from "react";
 import type { CSSProperties } from "react";
 import { useWebsite } from "../website-context";
 import { HomeJobs } from "./nyx-home-jobs";
+import { HomeTemplates } from "./nyx-home-templates";
 import { ToolCatalog } from "./nyx-home-tools";
 import { PublicHeader, PublicFooter } from "../../public-site/public-chrome";
 import { usePublicThemeElement } from "../../public-site/public-theme";
@@ -1038,6 +1039,7 @@ export default function NyxHomePage() {
             </div>{" "}
           </div>{" "}
         </section>{" "}
+      <HomeTemplates />
       {/* ============ 8. CLOSE ============ */}{" "}
       <section className="close" id="end" aria-labelledby="closing-title">
         {" "}

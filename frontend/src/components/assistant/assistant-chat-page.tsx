@@ -105,8 +105,8 @@ import { isLegacyConversationId } from "@/lib/assistant/conversation-ids";
 import { markChatActivity } from "@/lib/assistant/connect-watch";
 import { directAssistantTransport } from "@/lib/assistant/direct-transport";
 import { parseAssistantSearch } from "@/lib/assistant/search";
-import { findSkillTemplate } from "@/lib/assistant/skill-templates";
-import { SkillTemplateOverview } from "./skill-template-overview";
+import { PinnedSkillsetOverview } from "./skillset-overview";
+import { skillsetWorkflowState } from "@/lib/assistant/skillset-workflow-status";
 import {
   useAssistantOnboarding,
   useHideSuggestions,
@@ -1019,14 +1019,22 @@ function NyxAgentThreadPage() {
   }, [home, chat.isStreaming]);
 
   const conversation = chat.conversation;
-  const gallery = conversation?.gallery_skill;
-  const template = findSkillTemplate(gallery?.slug ?? (chat.isLoading && !conversation ? search.template : undefined));
+  const gallery = conversation?.gallery_skillset ?? conversation?.gallery_skill;
+  const templateSlug = gallery?.slug ?? (chat.isLoading && !conversation ? search.template : undefined);
+  const template = templateSlug ? { slug: templateSlug, title: () => translateUi("Workflow overview") } : undefined;
   const galleryQueued = gallery?.state === "queued";
   const [cancellingGallery, setCancellingGallery] = useState(false);
-  const launchStatus = galleryQueued ? translateUi("Waiting for NyxBot to start the skill…")
+  const workflow = conversation?.gallery_skillset ? skillsetWorkflowState(conversation.gallery_skillset.state, chat.session.messages, Boolean(chat.isStreaming || conversation.active_turn)) : undefined;
+  const skillsetStatus = workflow === "working" ? translateUi("Working on your workflow…")
+    : workflow === "queued" ? translateUi("Workflow queued")
+    : workflow === "cancelled" ? translateUi("Workflow cancelled")
+    : workflow === "unavailable" ? translateUi("This saved workflow is unavailable. Review Skills before trying again.")
+    : workflow === "failed" ? translateUi("Workflow failed. Review the response below before retrying.")
+    : workflow === "waiting" ? translateUi("Waiting for your reply") : undefined;
+  const launchStatus = skillsetStatus ?? (galleryQueued ? translateUi("Waiting for NyxBot to start the skill…")
     : gallery?.state === "cancelled" ? translateUi("Skill start cancelled.")
     : gallery?.state === "unavailable" ? translateUi("The pinned skill changed before NyxBot could start it.")
-    : undefined;
+    : undefined);
 
   async function stopGallery() {
     const scope = errorScope;
@@ -1448,7 +1456,7 @@ function NyxAgentThreadPage() {
               session={voiceSession}
               introduction={template ? (
                 <div className="space-y-3">
-                  <SkillTemplateOverview template={template} />
+                  {selectedId && <PinnedSkillsetOverview key={`${selectedId}:${template.slug}`} template={template} conversationId={selectedId} />}
                   {launchStatus ? (
                     <div className="flex flex-wrap items-center gap-3">
                       <p role="status" className="type-body text-muted-foreground">{launchStatus}</p>
@@ -1646,7 +1654,7 @@ function NyxAgentThreadPage() {
             agentModel={selectedAgent?.model}
             voiceActive={voiceMounted && currentVoice?.active}
             voiceActivity={voiceMounted ? currentVoice?.activity : undefined}
-            key={`${user?.id}:${selectedId ?? search.learnDraft ?? headerAgent?.id ?? "draft"}`}
+            key={`${user?.id}:${selectedId ?? headerAgent?.id ?? "draft"}`}
             onVoice={
               voiceEnabled && !destroyed && !channelPlatform
                 ? async (id, preparation) => {
@@ -1675,9 +1683,7 @@ function NyxAgentThreadPage() {
             draftKey={
               selectedId
                 ? `conv:${selectedId}`
-                : search.learnDraft
-                  ? `screen:nyxagent:learn:${search.learnDraft}`
-                  : headerAgent?.kind === "specialist"
+                : headerAgent?.kind === "specialist"
                     ? `screen:nyxagent:agent:${headerAgent.id}`
                     : "screen:nyxagent:assistant"
             }

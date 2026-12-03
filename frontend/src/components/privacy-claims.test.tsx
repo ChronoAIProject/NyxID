@@ -12,6 +12,7 @@ vi.mock("@tanstack/react-router", () => ({
   Link: ({ to, children }: { to: string; children: ReactNode }) => <a href={to}>{children}</a>,
   Outlet: () => null,
   useNavigate: () => vi.fn(),
+  useLocation: ({ select }: { select: (location: { searchStr: string }) => string }) => select({ searchStr: "" }),
 }));
 vi.mock("@/hooks/use-logo-href", () => ({ useLogoHref: () => "/" }));
 vi.mock("@/hooks/use-theme", () => ({ useApplyTheme: () => {}, useResolvedTheme: () => "dark" }));

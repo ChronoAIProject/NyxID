@@ -227,6 +227,48 @@ pub fn parse(skill_md: &str, closure: &[SkillPin]) -> Option<SkillOutline> {
     parse_body(body, closure, &declared).ok()
 }
 
+/// Skillset masters declare Uses against direct members rather than frontmatter.
+/// Preserve every remaining section; malformed outlines fall back to full master text.
+pub fn parse_skillset(instructions: &str, members: &[SkillPin]) -> (Option<SkillOutline>, String) {
+    let text = instructions.replace("\r\n", "\n");
+    let declared = members
+        .iter()
+        .map(|pin| pin.skill_id.clone())
+        .collect::<Vec<_>>();
+    let outline = parse_body(&text, members, &declared).ok();
+    let mut fence = None;
+    let mut passed_approach = false;
+    let mut passed_needs = false;
+    let mut end = text.len();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let value = line.trim_end_matches('\n');
+        if let Some(open) = fence {
+            if fence_closes(open, value) {
+                fence = None;
+            }
+        } else if let Some(open) = fence_open(value) {
+            fence = Some(open);
+        } else if heading_level(value).is_some_and(|level| level <= 2) {
+            let name = value
+                .trim_start_matches('#')
+                .trim()
+                .trim_end_matches('#')
+                .trim();
+            if name == APPROACH {
+                passed_approach = true;
+            } else if passed_approach && name == NEEDS_AND_PRODUCES {
+                passed_needs = true;
+            } else if passed_approach && (passed_needs || name != OVERVIEW) {
+                end = offset;
+                break;
+            }
+        }
+        offset += line.len();
+    }
+    (outline, text[end..].to_owned())
+}
+
 /// Recommended-template warnings for a NyxBot draft body. Drafts are never
 /// refused for these; existing validation keeps its own refusals.
 pub fn template_warnings(skill_md: &str) -> Vec<TemplateWarning> {

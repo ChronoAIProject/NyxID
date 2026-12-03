@@ -671,7 +671,6 @@
   "OAuth app credentials saved": "OAuth app credentials saved",
   "Off by default. Save bounded, redacted output from future commands in this conversation for up to 30 days. Output can contain private data.": "Off by default. Save bounded, redacted output from future commands in this conversation for up to 30 days. Output can contain private data.",
   "Older destroyed agents not shown.": "Older destroyed agents not shown.",
-  "Once added, the skill stays in your NyxBot’s Skills list, even if you leave the chat.": "Once added, the skill stays in your NyxBot’s Skills list, even if you leave the chat.",
   "One click and NyxBot takes it from there. These stay on your home page until you're done with them. New here? Take a quick tour of the screen first.": "One click and NyxBot takes it from there. These stay on your home page until you're done with them. New here? Take a quick tour of the screen first.",
   "One click hands a step to NyxBot. Dismiss the ones you don't need.": "One click hands a step to NyxBot. Dismiss the ones you don't need.",
   "One-time auth token": "One-time auth token",

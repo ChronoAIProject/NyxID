@@ -1,26 +1,38 @@
-import { Link, Outlet, useSearch } from "@tanstack/react-router";
+import { useEffect } from "react";
+import { Link, Outlet, useRouter, useRouterState, useSearch } from "@tanstack/react-router";
 import { ArrowRight, BookOpenCheck, ClipboardCheck, Megaphone, PieChart } from "lucide-react";
 import { NyxidLogo } from "@/components/brand/nyxid-logo";
 import { Button } from "@/components/ui/button";
 import { LanguageSwitcher } from "@/features/landing/components/language-switcher";
 import { useApplyTheme } from "@/hooks/use-theme";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
-import { findSkillTemplate, SKILL_TEMPLATES } from "@/lib/assistant/skill-templates";
+import { usePublicSkillTemplates } from "@/hooks/use-skill-templates";
+import { findSkillTemplate } from "@/lib/assistant/skill-templates";
 
 export function TestingPage() {
   const { t } = useUiTranslation();
   useApplyTheme();
   const { skill, code } = useSearch({ from: "/testing" });
-  const selected = findSkillTemplate(skill);
+  const catalog = usePublicSkillTemplates();
+  const router = useRouter();
+  const showingPreview = useRouterState({ select: (state) => state.location.pathname === "/testing/welcome" });
+  const returnFocus = useRouterState({ select: (state) => state.location.state.skillTemplateReturnFocus });
+  useEffect(() => {
+    const target = findSkillTemplate(catalog.data, returnFocus);
+    if (!showingPreview && target) document.querySelector<HTMLElement>(`[data-try-template="${target.slug}"]`)?.focus();
+  }, [catalog.data, returnFocus, showingPreview]);
+  const selected = findSkillTemplate(catalog.data, skill);
   const templates = selected
-    ? [selected, ...SKILL_TEMPLATES.filter((template) => template !== selected)]
-    : SKILL_TEMPLATES;
+    ? [selected, ...(catalog.data ?? []).filter((template) => template !== selected)]
+    : catalog.data ?? [];
   const categories = {
     research: { label: t("Research"), icon: BookOpenCheck },
     communications: { label: t("Communications"), icon: Megaphone },
     operations: { label: t("Operations"), icon: PieChart },
     engineering: { label: t("Engineering"), icon: ClipboardCheck },
   };
+
+  if (showingPreview) return <Outlet />;
 
   return (
     <div className="min-h-dvh bg-background text-foreground">
@@ -39,6 +51,9 @@ export function TestingPage() {
             {t("Pick a task to start its skill in a private NyxBot chat.")}
           </p>
         </div>
+        {catalog.isPending ? <p role="status" className="mt-6">{t("Loading templates…")}</p>
+          : catalog.isError ? <div role="alert" className="mt-6 space-y-3"><p>{t("Templates are unavailable right now")}</p><Button onClick={() => void catalog.refetch()}>{t("Retry")}</Button></div>
+          : !templates.length ? <p role="status" className="mt-6">{t("No templates are available yet")}</p> : null}
         <ul className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {templates.map((template, index) => {
             const { label, icon: Icon } = categories[template.category];
@@ -58,10 +73,15 @@ export function TestingPage() {
                         {title}
                       </Link>
                     </h2>
-                    <p className="mt-2 max-w-xl text-15 text-muted-foreground">{template.description()}</p>
+                    <p className="mt-2 line-clamp-3 max-w-xl text-15 text-muted-foreground">{template.description()}</p>
                   </div>
                   <Button asChild variant={index === 0 ? "primary" : "default"}>
-                    <Link to="/testing/welcome" search={{ ...search, code }} state={{ skillTemplateGalleryOrigin: true }} data-try-template={template.slug} aria-label={actionName}>
+                    <Link to="/testing/welcome" search={{ ...search, code }} state={{ skillTemplateGalleryOrigin: true }} data-try-template={template.slug} aria-label={actionName}
+                      onClick={() => {
+                        router.history.replace(router.state.location.href, { ...router.state.location.state, skillTemplateReturnFocus: template.slug });
+                        // Persist the opener on this entry before Link pushes the preview.
+                        router.history.flush();
+                      }}>
                       {t("Try this")} <ArrowRight aria-hidden="true" />
                     </Link>
                   </Button>

@@ -11,6 +11,8 @@ import type {
 } from "@/schemas/assistant-nyxagent";
 import type { Conversation } from "@/types/assistant";
 
+export const GALLERY_SKILL_NOTICE = "Started a skill from the NyxBot template gallery.";
+
 const PLATFORM_NAMES: Readonly<Record<string, string>> = {
   "telegram-new": "Telegram",
   whatsapp: "WhatsApp",
@@ -185,8 +187,8 @@ function firstSentence(text: string): string {
  */
 export function describeEventNotice(text: string, t = translateUi): EventNotice {
   const notice = text.trim();
-  if (notice === "Started a skill from the NyxBot template gallery.") {
-    return { kind: "notice", tone: "neutral", summary: t("Started a skill from the NyxBot template gallery.") };
+  if (notice === GALLERY_SKILL_NOTICE) {
+    return { kind: "notice", tone: "neutral", summary: t(GALLERY_SKILL_NOTICE) };
   }
   if (notice.startsWith("Skill ") && (notice.includes("published and attached") || notice.includes("requires a corrected package"))) {
     return { kind: "notice", tone: notice.includes("published and attached") ? "success" : "warning", summary: t("Skill publication"), detail: notice };

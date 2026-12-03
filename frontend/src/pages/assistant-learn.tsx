@@ -1,17 +1,14 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowDown, ArrowRight, BookOpen, Compass } from "lucide-react";
-import { LearnTemplatePreview } from "@/components/assistant/learn-template-preview";
+import { Button } from "@/components/ui/button";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
-import { findSkillTemplate, SKILL_TEMPLATES, type SkillTemplate } from "@/lib/assistant/skill-templates";
+import { type SkillTemplate } from "@/lib/assistant/skill-templates";
+import { useSkillTemplates } from "@/hooks/use-skill-templates";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useAuthStore } from "@/stores/auth-store";
 
-const featured = findSkillTemplate("weekly-budget-variance-digest");
 const categories = ["research", "communications", "operations", "engineering"] as const;
-const groups = categories
-  .map((category) => ({ category, templates: SKILL_TEMPLATES.filter((template) => template.category === category) }))
-  .filter((group) => group.templates.length > 0);
 
 const focusClass = "focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-input-focus";
 const resourceClass = `flex min-w-0 items-center gap-4 rounded-xl border border-hairline bg-card p-4 text-left transition-colors hover:border-hairline-strong ${focusClass}`;
@@ -36,6 +33,10 @@ export function AssistantLearnPage() {
   const { t } = useUiTranslation();
   const owner = useAuthStore((state) => state.user?.id);
   const nyxagentEnabled = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
+  const catalog = useSkillTemplates(nyxagentEnabled);
+  const templates = nyxagentEnabled ? catalog.data ?? [] : [];
+  const featured = templates.find((template) => template.featured);
+  const groups = categories.map((category) => ({ category, templates: templates.filter((template) => template.category === category) })).filter((group) => group.templates.length > 0);
   const labels = {
     research: t("Research"),
     communications: t("Communications"),
@@ -46,12 +47,17 @@ export function AssistantLearnPage() {
   return (
     <div key={owner} className="mx-auto w-full max-w-5xl space-y-8 text-foreground">
       <h1 className="type-compact-page-title sm:type-page-title">{t("Learn")}</h1>
+      {!nyxagentEnabled ? <p role="status" className="type-body text-muted-foreground">{t("Enable NyxBot to use this template.")}</p>
+        : catalog.isPending ? <p role="status">{t("Loading templates…")}</p>
+        : catalog.isError ? <div role="alert" className="space-y-3"><p>{t("Templates are unavailable right now")}</p><Button onClick={() => void catalog.refetch()}>{t("Retry")}</Button></div>
+        : !templates.length ? <p role="status">{t("No templates are available yet")}</p> : null}
       {featured && (
         <section aria-labelledby="learn-featured" className="grid gap-5 rounded-2xl border border-hairline bg-card p-5 shadow-sm sm:grid-cols-2 sm:items-center sm:gap-8 sm:p-8">
           <div className="space-y-3">
             <h2 id="learn-featured" className="type-group-heading text-text-tertiary">{t("Featured template")}</h2>
             <h3 className="type-section-heading">{featured.title()}</h3>
-            <LearnTemplatePreview owner={owner} available={nyxagentEnabled} template={featured} featured />
+            <p className="line-clamp-3 type-body text-muted-foreground">{featured.description()}</p>
+            <Button asChild variant="primary"><Link to="/assistant" search={{ skill: featured.slug, from: "learn" }}>{t("Try this")} <ArrowRight aria-hidden="true" /></Link></Button>
           </div>
           <div className="rounded-xl bg-overlay p-4">
             <TemplateDetails template={featured} />
@@ -103,8 +109,10 @@ export function AssistantLearnPage() {
               {templates.map((template) => (
                 <li key={template.slug} className="flex min-w-0 flex-col items-start gap-4 rounded-xl border border-hairline bg-card p-5">
                   <h4 className="type-card-title">{template.title()}</h4>
+                  <p className="line-clamp-3 type-body text-muted-foreground">{template.description()}</p>
+                  {template.freshness === "stale" && <span className="type-secondary text-text-tertiary">{t("Source verification is older than 24 hours")}</span>}
                   <TemplateDetails template={template} />
-                  <div className="mt-auto"><LearnTemplatePreview owner={owner} available={nyxagentEnabled} template={template} /></div>
+                  <div className="mt-auto"><Button asChild variant="outline"><Link to="/assistant" search={{ skill: template.slug, from: "learn" }}>{t("Try this")} <ArrowRight aria-hidden="true" /></Link></Button></div>
                 </li>
               ))}
             </ul>

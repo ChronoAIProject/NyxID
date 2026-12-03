@@ -9265,6 +9265,7 @@ mod tests {
 
     #[test]
     fn activity_labels_use_only_compiled_native_registry() {
+        assert!(native_activity_names().contains("nyxid__skillset_read"));
         for name in native_activity_names()
             .iter()
             .filter(|name| name.as_str() != "nyx__call_tool")

@@ -6239,7 +6239,7 @@ async fn queue_gallery(state: &AppState) -> AssistantConversation {
     };
 
     let slug = "research-paper-writing-rigor";
-    let template = gallery::get(slug).unwrap();
+    let template = gallery::fixture_seed_template(&state.db, slug).await;
     let id = gallery::conversation_id(OWNER, slug, &Uuid::new_v4().simple().to_string()).unwrap();
     gallery::prepare(
         &state.db,
@@ -6247,7 +6247,7 @@ async fn queue_gallery(state: &AppState) -> AssistantConversation {
         &audit_service::AuditActor::from_auth_user(&test_auth_user(OWNER)),
         &id,
         slug,
-        template,
+        &template,
         agent_skill_service::Preview {
             reference: SkillReference {
                 source: "ornn".into(),
@@ -6522,7 +6522,7 @@ async fn gallery_route_requires_first_party_human_flag_and_bounded_input() {
             .await
             .unwrap()
             .status(),
-        StatusCode::NOT_FOUND
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
         request(slug, Some(&token), json!({"setup_id":"bad"}))
