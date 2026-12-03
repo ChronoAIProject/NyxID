@@ -544,6 +544,7 @@
   "Contains…": "包含…",
   "Continue": "继续",
   "Continue reserved native setup": "继续预留的原生设置",
+  "Continuing adds this skill to your personal NyxBot and opens a private chat with a starter message you can edit before sending.": "继续后，此技能将添加到你的个人 NyxBot，并打开私密聊天。你可以先修改开场消息，再发送。",
   "Continuing adds this skill to your personal NyxBot and starts it in a private chat.": "继续后，此技能将添加到你的个人 NyxBot，并在私密聊天中启动。",
   "Continuing after your decision": "在你做出决定后继续",
   "Control characters are not allowed": "不允许使用控制字符",

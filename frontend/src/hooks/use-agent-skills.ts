@@ -7,6 +7,7 @@ import {
   skillVersionsSchema,
   skillPreviewSchema,
   type AgentSkill,
+  type SkillPin,
   attachedSkillPreviewSchema,
   agentSkillHistorySchema,
   skillImproveSchema,
@@ -17,17 +18,23 @@ function agentSkillsPath(id: string) {
   return `${base}/agents/${encodeURIComponent(id)}/skills`;
 }
 
-async function readAgentSkills(id: string) {
+async function readAgentSkills(id: string, authorityGuard?: () => void) {
   return agentSkillsSchema.parse(
-    await assistantJson(agentSkillsPath(id)),
+    await assistantJson(agentSkillsPath(id), { authorityGuard }),
   );
 }
 
 function writeAgentSkills(
   id: string,
   selection: { expected_revision: number; skills: AgentSkill[] },
+  authorityGuard?: () => void,
 ) {
-  return assistantJson(agentSkillsPath(id), { method: "PUT", body: selection });
+  return assistantJson(agentSkillsPath(id), { method: "PUT", body: selection, authorityGuard });
+}
+
+function sameSkillPin(left: SkillPin, right: SkillPin) {
+  return left.source === right.source && left.skill_id === right.skill_id &&
+    left.version === right.version && left.sha256 === right.sha256;
 }
 
 export function useAgentSkills(id: string) {
@@ -55,6 +62,35 @@ export function useSetAgentSkills(id: string) {
   });
 }
 
+/** An explicit template confirmation may append a pin or reuse an exact enabled one. */
+export function useAttachTemplateSkill() {
+  const client = useQueryClient();
+  const owner = useAuthStore((state) => state.user?.id);
+  return async (
+    agentId: string,
+    reference: AgentSkill,
+    authorityGuard: () => void,
+  ): Promise<"ready" | "disabled" | "different" | "full"> => {
+    const current = await readAgentSkills(agentId, authorityGuard);
+    const existing = current.skills.find((skill) => skill.skill_id === reference.skill_id);
+    if (existing) {
+      const sameDependencies = existing.dependencies.length === reference.dependencies.length &&
+        existing.dependencies.every((pin) => reference.dependencies.some((entry) => sameSkillPin(pin, entry)));
+      if (!sameSkillPin(existing, reference) || !sameDependencies) return "different";
+      return existing.disabled ? "disabled" : "ready";
+    }
+    if (current.skills.length >= 16) return "full";
+    await writeAgentSkills(agentId, {
+      expected_revision: current.revision,
+      skills: [...current.skills, reference],
+    }, authorityGuard);
+    void Promise.all([
+      client.invalidateQueries({ queryKey: ["agent-skills", owner, agentId] }),
+      client.invalidateQueries({ queryKey: ["agent-skill-history", owner, agentId] }),
+    ]);
+    return "ready";
+  };
+}
 export function useSetSkillPreload(agentId: string, skillId: string) {
   const client = useQueryClient();
   const owner = useAuthStore((s) => s.user?.id);
@@ -108,6 +144,13 @@ function skillVersionsQuery(
     retry: false,
   } as const;
 }
+export async function readSkillPreview(id: string, version: string, authorityGuard?: () => void) {
+  return skillPreviewSchema.parse(await assistantJson(
+    `${base}/skills/catalog?skill=${encodeURIComponent(id)}&version=${encodeURIComponent(version)}`,
+    { authorityGuard },
+  ));
+}
+
 function skillPreviewQuery(
   owner: string | undefined,
   id: string | undefined,
@@ -115,12 +158,7 @@ function skillPreviewQuery(
 ) {
   return {
     queryKey: ["ornn-preview", owner, id, version],
-    queryFn: async () =>
-      skillPreviewSchema.parse(
-        await assistantJson(
-          `${base}/skills/catalog?skill=${encodeURIComponent(id!)}&version=${encodeURIComponent(version)}`,
-        ),
-      ),
+    queryFn: () => readSkillPreview(id!, version),
     retry: false,
   } as const;
 }
