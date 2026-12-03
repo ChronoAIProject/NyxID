@@ -3,6 +3,7 @@ use super::*;
 pub(super) fn contexts(call: &Value) -> Vec<Value> {
     call["input"]
         .as_str()
+        .or_else(|| call["input"][0]["content"][0]["text"].as_str())
         .unwrap()
         .lines()
         .filter_map(|line| {

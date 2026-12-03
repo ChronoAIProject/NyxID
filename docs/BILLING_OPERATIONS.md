@@ -88,6 +88,13 @@ pickers already explicitly include organizations.
 
 ## Configure Lago taxes
 
+Do not change the Lago billing-entity timezone while configuring Singapore
+seller identity, GST registration or taxes. CMA admission verifies the effective
+subscription timezone, including an inherited entity timezone, is UTC. Changing
+the entity timezone can refuse every new CMA admission. Keep this independent
+of display labels and buyer country; profile sync omits `timezone`.
+
+
 Use the Lago UI or authenticated Lago administration API. Do not put tax rates
 or country policy in NyxID configuration.
 
@@ -125,6 +132,140 @@ NyxID reads the actual subscription's plan, including customized plan/charge tax
 assignments, and the customer's billing entity. Price synchronization round-trips
 charge IDs and omits response-only tax fields and `tax_codes` on existing
 objects, so Lago preserves its tax assignments.
+
+## Buyer billing profile
+
+`billing_profiles` is the canonical editable buyer-details store, independent of
+wallet provisioning. `GET /api/v1/billing/profile` is read-only; `PUT` fully
+replaces the optional details and advances `version`. Company legal name is
+required for a company; registration/UEN and GST/tax ID remain independently
+optional. A country or GST ID never selects or exempts a tax. Both routes require
+wallet-management authority and the billing rollout. Delegated `account:read`
+credentials cannot read billing profiles or invoice PDFs.
+
+`POST /api/v1/billing/profile/sync` has no body and retries the current version
+without changing it. No wallet returns `not_provisioned` without a write.
+Provisioning attempts sync after creating the Lago customer; sync failure leaves
+`pending_retry` while provisioning completes. A bounded claim serializes provider
+writes. Acknowledgements match the exact claimed version, so an older response
+cannot certify a newer edit. Provider sync has an eight-second deadline. Uncertain provider requests retain
+a 120-second quiet claim from claim acquisition
+before retry; saved details remain available for editing. Audits contain owner,
+version and field names, never buyer values. Personal erasure deletes the local
+profile; organization deletion deletes its profile. Provider financial documents
+retain their existing financial retention policy.
+
+New checkout creation attempts one bounded profile sync before reserving an
+idempotency key or creating a payment URL. A saved unsynced profile returns
+HTTP 409 `billing_profile_sync_pending`. No saved profile preserves one-click
+funding. Existing checkout replays and already-paid settlement are independent
+of profile state. First-time clients provision the wallet, refetch or retry the
+profile sync, and then submit the top-up; GET never initiates sync.
+
+The one-way sync sends Lago customer type, legal name, legal number, tax
+identification number and full address. Lago `name` is legal name, otherwise the
+live owner display name, otherwise owner email. Cleared optional fields are
+present JSON nulls, accepted by the pinned Lago v1.50 controller and assigned by
+its upsert service. Tax assignments, currency, timezone, billing configuration,
+entity and custom sections are omitted. Sync refuses EU automatic tax management
+and compares customer tax codes before and after the write; drift holds sync and
+appears on Integrity without attempting to repair taxes. Hold metadata distinguishes
+`eu_auto_tax` (refused before a write) from `post_write_tax_drift` (codes changed
+during the write). Before releasing a drift hold, an operator verifies and, if
+needed, corrects that customer's tax assignments in Lago. Release accepts the
+current Lago taxes as the next sync's baseline: pre/post checks cannot detect
+already-existing drift. A first-party human platform admin can use
+`POST /api/v1/admin/billing/profiles/{owner_id}/release-tax-guard` with a required
+reason. The chained audit records owner, version, hold kind and reason only.
+The action releases an inactive hold to `pending_retry` without changing profile
+version or taxes. An unexpired 120-second provider claim returns conflict;
+missing, deleting or erasing owners are refused. A repeated release of a
+non-held profile returns conflict without another mutation or audit. The next explicit sync checks the EU
+flag and pre/post codes again; a still-unsafe entity is held again. Ordinary
+charged admission never reads or retries the buyer profile.
+
+Flow A: Stripe customer receives legal name and address; UEN/GST ID appear on
+Lago-issued credit and usage documents. Stock Lago does not map these identifiers
+to Stripe tax-ID objects. For an enrolled Flow B customer NyxID pushes name,
+address and registration-number metadata while preserving `nyxid_owner_id`.
+GST ID is not pushed to Stripe, and metadata is not a displayed receipt field.
+Profile edits apply prospectively; they do not rewrite downloaded invoices.
+
+## SGD equivalent summary and exchange rates
+
+Finalized USD subscription invoices with a positive tax amount under a configured
+`BILLING_SG_GST_TAX_CODES` code (default `sg_gst_9`) can include an SGD equivalent.
+A nonzero tax alone never identifies Singapore GST. Zero-rated invoices have no
+SGD summary. `BILLING_SG_ENTITY_CODES`, when configured, additionally restricts
+eligibility by invoice `billing_entity_code`; an empty list skips this check.
+
+Admin-only `GET/POST /api/v1/admin/billing/fx-rates` lists or creates immutable
+USD/SGD rates with exact decimal rate, effective date, source and creation time.
+The technical selection policy uses invoice UTC issuing date D: the latest
+effective date on or before D within `BILLING_FX_MAX_AGE_DAYS` (default 90) wins,
+provided the rate was created before D + 1 day + `FX_SNAPSHOT_GRACE_DAYS` (constant
+3). A summary is created only after that cutoff. Before cutoff the API returns
+null. No eligible rate returns null and `billing_invoice_fx_missing` on Integrity.
+These are technical timing/staleness rules, without a legal validity claim.
+
+`POST /api/v1/admin/billing/fx-rates/{id}/supersede` requires an exact replacement
+rate and reason, preserves the old rate and lists affected snapshot invoice IDs.
+The affected ID list covers existing snapshots only. Unsnapshotted invoices
+continue selecting the original eligible rate on first view. To find them,
+inspect issuing dates from the original rate's effective date through the day
+before the next automatic rate, capped at effective date plus the configured
+maximum age; the created-before-cutoff rule also applies. Explicitly name each
+invoice requiring correction. Automatic selection retains the original rate
+eligibility; replacements are
+explicit corrections only. `POST /api/v1/admin/billing/fx-snapshots/rederive`
+requires one to twenty unique, bounded invoice IDs, a named rate ID and reason.
+The entire batch is fetched and validated before any write. All snapshots,
+histories, diagnostic resolutions and chained audits commit in one bounded local
+transaction; any failure rolls back the whole batch. Success returns every
+completed invoice ID, and errors leave no partial corrections. Prior
+numeric facts remain in history; nothing silently rewrites other invoices.
+
+Invoice listings degrade an individual invalid SGD derivation (amount, date,
+rate or arithmetic) to null while retaining original invoice amounts. MongoDB
+errors propagate as infrastructure errors. The PDF path fails closed for that
+invoice's derivation errors.
+
+Amounts use the authoritative Lago subtotal, tax, total, prepaid credits applied
+and amount due. Negative or inconsistent inputs and integer overflow fail closed.
+Each USD amount converts independently with exact `Credits` arithmetic and
+half-up rounding to SGD cents. The separately converted total can differ from
+converted subtotal plus tax; `rounding_adjustment_cents` records that signed
+difference. Prepaid is never inferred from total minus due. All new SGD
+`*_cents` API fields are canonical base-10 integer **strings**: nonnegative for
+subtotal, tax, total, prepaid and due, signed for the adjustment; no plus signs,
+leading zeroes or negative zero. `fx_rate` is a canonical exact decimal string.
+Snapshots contain invoice identity, numeric amounts, tax codes and rate policy;
+they contain no mutable buyer or seller identity.
+
+`GET /api/v1/billing/invoices/{id}/pdf` checks wallet-management authority and
+invoice ownership, returning identical 404s for unknown or foreign invoices.
+PDF retrieval accepts only the configured Lago API origin or
+`LAGO_FILE_ORIGIN_ALLOWLIST`. It follows at most three manual 301/302/303/307/308
+redirects with valid `Location`, resolving relative targets and checking each
+exact origin before contact. Operators explicitly list the S3/GCS storage origin
+when it differs from Lago; Disk-service redirects on the Lago origin are allowed.
+Scheme is part of the origin, including HTTPS-to-HTTP changes. No credentials or
+cookies are sent; no redirect body is read and no URL, Location or query string
+is logged. Retrieval has one overall 15-second deadline, a streamed 10 MiB limit
+and PDF magic validation. An eligible summary is an ASCII
+"SGD Equivalent Summary" page appended through an incremental PDF update; the
+original Lago bytes are preserved as an exact prefix. Checked allocations start
+above both declared and loaded object-ID maxima and reserve writer xref/trailer
+space. Only the page-tree root is replaced; other original object definitions
+retain their numbers and contents. It identifies the invoice
+number/date and USD/SGD/rate facts only. Original `/download` and Lago email PDFs
+lack the summary. Provider-side PDF/detail/decode/FX/fetch/render failures return
+HTTP 503 `invoice_pdf_unavailable` (11310), with a fixed safe message. A fallback
+is separately clicked and labelled "Download original invoice (without SGD
+summary)" only for 404 or this precise 503 key, with no automatic navigation or
+funding UI. Auth failures and MongoDB errors keep their existing responses. Finance
+acceptance of the labels, summary and canonical delivered document remains a
+separate launch gate. It creates no adviser-letter prerequisite.
 
 ## Accounting and bill confirmations
 
@@ -619,7 +760,10 @@ unset while provisioning this payer and inspect the effective overdraft default
 in Admin → Billing.
 
 Create a dedicated Stripe Customer with `nyxid_owner_id` set to the owner ID and
-enable the intended Customer Portal billing-details actions. A platform admin
+configure Customer Portal actions for payment methods only. Disable name, address
+and tax-ID editing there: NyxID is the canonical buyer-details editor, and a
+subsequent profile sync overwrites provider name/address from the saved profile.
+An owner with no saved NyxID profile triggers no customer-profile update. A platform admin
 calls `POST /api/v1/admin/billing/stripe/enroll` with `owner_id` and
 `stripe_customer_id`. Enrollment verifies both providers and audits the identity.
 The ten-minute `usage_verified_until` gate verifies wallet/subscription identity,
@@ -658,9 +802,9 @@ members bill their personal wallet; the explicit organization-channel guest lane
 can bill the organization. Also exercise a refund/dispute and Finance decision.
 HTTP fixtures establish engineering behavior, not merchant acceptance.
 
-This implements #2608 item 4's prepayment wording. SGD/FX amounts, the seller GST
-number and buyer UEN belong to Lago configuration or separately scoped work.
-Their presence on the monthly tax invoice requires separate acceptance evidence.
+This implements #2608 item 4's prepayment wording. The seller GST number remains Lago billing-entity configuration. Buyer details
+and SGD summaries follow the sections above. Their presence on an actual newly
+generated monthly tax invoice requires separate acceptance evidence.
 
 ## Resolve a Stripe refund or dispute
 
