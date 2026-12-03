@@ -5,7 +5,7 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { BillingAllowanceBenefits } from "./billing-allowance-benefits";
 import { createContext, useContext, useState, type ReactNode } from "react";
-import { BillingWalletBreakdown } from "./billing-wallet-card";
+import { BillingWalletBreakdown, WalletReadinessNotice } from "./billing-wallet-card";
 import { useBillingBenefits } from "@/hooks/use-billing-benefits";
 import { useBillingWallet } from "@/hooks/use-billing";
 import { ApiError } from "@/lib/api-client";
@@ -38,6 +38,7 @@ function grantState(g: CreditGrant) {
 const BenefitsContext = createContext<{
   benefits: ReturnType<typeof useBillingBenefits>;
   wallet: ReturnType<typeof useBillingWallet>;
+  ownerId?: string;
   page: number;
   setPage: (page: number) => void;
 } | null>(null);
@@ -47,7 +48,7 @@ export function AvailableBenefitsProvider({ ownerId, children }: { ownerId?: str
   const [page, setPage] = useState(1);
   const benefits = useBillingBenefits(page, ownerId);
   const wallet = useBillingWallet(ownerId);
-  return <BenefitsContext value={{ benefits, wallet, page, setPage }}>{children}</BenefitsContext>;
+  return <BenefitsContext value={{ benefits, wallet, ownerId, page, setPage }}>{children}</BenefitsContext>;
 }
 
 /** Root disclosure summary from the existing query owner; never starts a read. */
@@ -69,9 +70,9 @@ export function AvailableBenefits({
   view: "summary" | "details";
 }) {
   useUiTranslation();
-  const { benefits, wallet, page, setPage } = useContext(BenefitsContext)!;
+  const { benefits, wallet, ownerId, page, setPage } = useContext(BenefitsContext)!;
   const visibleGrants = useCappedItems(benefits.data?.grants ?? [], 3);
-  if (benefits.isLoading || wallet.isLoading)
+  if (benefits.isLoading)
     return (
       <Card
         className="mt-6"
@@ -91,7 +92,7 @@ export function AvailableBenefits({
     wallet.data === null ||
     (wallet.error instanceof ApiError && wallet.error.errorCode === 11301);
   const denied = [benefits.error, wallet.error].some(
-    (e) => e instanceof ApiError && e.status === 403,
+    (e) => e instanceof ApiError && (e.status === 401 || e.status === 403),
   );
   const data = denied ? undefined : benefits.data;
   const walletAvailable = wallet.data
@@ -100,12 +101,12 @@ export function AvailableBenefits({
         wallet.data.available_credits,
         "whole",
       )
-    : noWallet
+    : noWallet && ownerId
       ? "0"
       : null;
   const suspended =
     wallet.data?.suspended || wallet.data?.collection_state === "suspended";
-  const blocked = suspended || noWallet;
+  const blocked = suspended || (noWallet && Boolean(ownerId));
   const complete = Boolean(data && walletAvailable !== null);
   const stale = benefits.isError || (wallet.isError && !noWallet);
   const retry = () => {
@@ -146,9 +147,13 @@ export function AvailableBenefits({
           </div>
           {actions}
         </div>}
-        {noWallet && (
+        {ownerId && noWallet && (
           <p role="status" className="mt-2 type-secondary text-warning">{translateUi("No wallet provisioned. Provision a wallet to use your credits and free usage.")}</p>
         )}
+        {!ownerId && !actions && !wallet.isLoading && !wallet.data && <WalletReadinessNotice readiness={wallet.readiness} error={wallet.error} automaticRefreshPaused={wallet.automaticRefreshPaused} onRetry={() => void wallet.refetch()} />}
+        {!ownerId && data && walletAvailable === null && view === "summary" && <p className="mt-2 type-secondary text-muted-foreground">{translateUi("Available grants: {{amount}}. Wallet balance is unavailable.", {
+          amount: `${formatExactCredits(data.summary.unreserved)} ${translateUi(money(data.summary.unreserved).endsWith(" credits") ? "credits" : "credit")}`,
+        })}</p>}
         {suspended && (
           <p role="alert" className="mt-2 type-secondary-emphasis text-warning">{translateUi("Usage is suspended until billing is restored.")}</p>
         )}
