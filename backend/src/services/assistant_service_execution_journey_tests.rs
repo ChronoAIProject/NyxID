@@ -274,6 +274,7 @@ async fn github_owner_inline_service_selection_unblocks_retried_mcp_search() {
         .unwrap();
     let (sender, _) = tokio::sync::broadcast::channel(8);
     let mut events = runtime::Events {
+        inflight: None,
         sender,
         checkpoint: None,
         cursor: 0,
@@ -287,6 +288,7 @@ async fn github_owner_inline_service_selection_unblocks_retried_mcp_search() {
             &mut events,
             &mut continuations,
             Some("conv_1234567890abcdef1234567890abcdef"),
+            None,
             &engine::TurnError::new("tool_budget_exhausted"),
             "Searching repositories"
         )
@@ -750,6 +752,7 @@ pub(super) async fn execute(
             .unwrap();
     let (sender, _) = tokio::sync::broadcast::channel(32);
     let mut events = runtime::Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -810,9 +813,15 @@ async fn actual_bootstrap_card_allow_resumes_model_tool_model_and_new_turn_asks_
             .unwrap(),
         tool,
     };
-    let initial = execute(&f, &f.row, &egress).await.unwrap();
-    assert!(initial.error.is_none());
-    assert!(initial.text.contains("confirmation card"));
+    let error = execute(&f, &f.row, &egress).await.unwrap_err();
+    assert_eq!(error.code, "assistant_unavailable");
+    assert_eq!(error.stage, "connect");
+    let initial = engine::TurnResult {
+        text: String::new(),
+        session_id: None,
+        response_id: None,
+        error: Some(error),
+    };
     assert!(server.received_requests().await.unwrap().is_empty());
     let card=f.state.db.collection::<Document>("assistant_acknowledgements").find_one(doc! {"conversation_id":&f.row.id,"status":"pending","tool_name":"nyxid.service_execution"}).await.unwrap().unwrap();
     let ack = card.get_str("_id").unwrap();
@@ -820,6 +829,16 @@ async fn actual_bootstrap_card_allow_resumes_model_tool_model_and_new_turn_asks_
         card.get_str("summary")
             .unwrap()
             .contains("Organization connection")
+    );
+    assert_eq!(
+        f.state
+            .db
+            .collection::<Document>(COLLECTION)
+            .count_documents(doc! {"kind":"model_attempt","conversation_id":&f.row.id,
+            "refused_card_id":{"$exists":true}})
+            .await
+            .unwrap(),
+        0,
     );
     settled(&f, &f.row, &initial).await;
     acks::decide(&f.state.db, &f.owner, &f.row.id, ack, true)
@@ -846,8 +865,19 @@ async fn actual_bootstrap_card_allow_resumes_model_tool_model_and_new_turn_asks_
     )
     .await
     .unwrap();
-    let result = execute(&f, &next, &egress).await.unwrap();
-    assert!(result.text.contains("confirmation card"));
+    let error = execute(&f, &next, &egress).await.unwrap_err();
+    assert_eq!(error.code, "assistant_unavailable");
+    assert_eq!(error.stage, "connect");
+    assert!(
+        f.state
+            .db
+            .collection::<Document>("assistant_acknowledgements")
+            .find_one(doc! {"conversation_id":&f.row.id,"status":"pending",
+            "tool_name":"nyxid.service_execution"})
+            .await
+            .unwrap()
+            .is_some(),
+    );
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
 }
 

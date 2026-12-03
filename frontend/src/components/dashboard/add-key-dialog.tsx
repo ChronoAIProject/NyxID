@@ -7,6 +7,7 @@ import {
   parseTokenExchangeCredential,
 } from "@/lib/token-exchange-credential";
 import { OAuthClientSourceChoice } from "@/components/shared/oauth-client-source-choice";
+import { NyxidIcon } from "@/components/brand/nyxid-icon";
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
   KEY_AUTH_ACTIVE,
@@ -665,11 +666,36 @@ function RoutingStep({
         />
       )}
 
+      {catalogEntry?.provider_type === "oauth2" &&
+        catalogEntry.credential_mode === "admin" &&
+        routingChoice === "direct" && (
+          <div
+            className="flex items-center gap-3 rounded-lg border border-border p-4"
+            role="status"
+          >
+            <NyxidIcon className="h-5 w-5" alt="" />
+            <div>
+              <p className="type-row-title">{translateUi("NyxID managed")}</p>
+              {catalogEntry.has_platform_oauth_credentials === false &&
+                catalogEntry.auth_method !== "ifttt_mcp" && (
+                <p className="text-13 text-muted-foreground">
+                  {translateUi("Not configured")}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
+
       <Button
         variant="primary"
         className="w-full"
         onClick={handleNext}
-        disabled={routingChoice === "node" && !form.nodeId}
+        disabled={(routingChoice === "node" && !form.nodeId) ||
+          (routingChoice === "direct" && catalogEntry?.provider_type === "oauth2" &&
+            catalogEntry.credential_mode === "admin" &&
+            catalogEntry.has_platform_oauth_credentials === false &&
+            catalogEntry.auth_method !== "ifttt_mcp")}
       >
         {routingChoice === "node"
           ? translateUi("Next: Node Setup")

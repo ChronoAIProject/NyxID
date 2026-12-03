@@ -80,6 +80,13 @@ vi.mock("@/hooks/use-billing", () => ({
   useBillingInvoices: () => query({ invoices: [], total: 0 }),
   useBillingWallet: () => ({ ...query(state.walletPending ? undefined : billingWallet()), isLoading: state.walletPending }),
   useBillingUsage: () => query(billingUsage()),
+  useBillingProfile: () => query({
+    owner_id: "person", version: 0, customer_type: "individual", legal_name: null,
+    registration_number: null, tax_id: null, address: null, source: "user_profile",
+    updated_at: null, lago_sync_status: "not_provisioned", lago_synced_version: 0, lago_synced_at: null,
+  }),
+  useUpdateBillingProfile: () => ({ mutateAsync: vi.fn() }),
+  useSyncBillingProfile: () => ({ mutateAsync: vi.fn() }),
   useTopUpHistory: () => query({ topups: [], total: 0 }),
   useProvisionBillingWallet: () => ({ mutateAsync: vi.fn() }),
   useTopUpBilling: () => ({ mutateAsync: vi.fn() }),

@@ -566,6 +566,7 @@ async fn runtime_contract_bridge_uses_exact_thread_key_and_public_manifest() {
         Some(super::super::assistant_nyxagent::SERVER_TURN_POLICY),
         permit,
         crate::services::assistant_nyxagent_runtime::Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,
@@ -1366,6 +1367,7 @@ async fn runtime_without_image_capable_bridge_settles_before_any_inference() {
         Some(super::super::assistant_nyxagent::SERVER_TURN_POLICY),
         permit,
         crate::services::assistant_nyxagent_runtime::Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,

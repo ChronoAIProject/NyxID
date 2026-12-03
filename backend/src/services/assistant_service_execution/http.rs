@@ -702,10 +702,9 @@ async fn check_http_projected_inner(
     if let Some(binding) = consent_binding.as_deref() {
         validate_model_consent_snapshot(&state.db, decision.admission.as_ref(), binding).await?;
     }
-    if chat.turn_live && model_transport {
-        super::bootstrap::observe_model_callback(&state.db, chat, decision.refusal.as_ref())
-            .await?;
-    }
+    // An authenticated callback does not prove which model generation produced
+    // it. Keep its durable card/refusal, but do not set or clear a generation's
+    // fallback marker from the currently live window/authority snapshot.
     if let Some(admission) = decision.admission.as_ref().filter(|_| {
         raw_inference
             && !model_consent

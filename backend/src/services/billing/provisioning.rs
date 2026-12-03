@@ -206,6 +206,8 @@ async fn provision_under_lease(
         let subscription = lago.ensure_subscription(&customer, plan_code).await?;
         (customer, subscription)
     };
+    // Profile failure is recorded for retry; wallet provisioning remains available.
+    let _ = super::profile::sync_customer(db, lago, None, owner_id, &customer_id, None).await;
     let lago_wallet = match lago.find_wallet(&customer_id).await? {
         Some(wallet) => wallet,
         None => {

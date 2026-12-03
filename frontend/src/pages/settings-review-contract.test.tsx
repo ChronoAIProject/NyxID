@@ -35,6 +35,11 @@ async function open(surface: "account" | "billing", section?: string) {
   useAuthStore.setState({ user: structuredClone(reviewOwner) });
   const response = (path: string) => {
     requests.push(path);
+    // Keep this legacy label/figure fixture on the rolling-deploy path: the
+    // optional profile endpoint is unavailable, but its lazy GET is measured.
+    if (path === "/billing/profile") return new Response(JSON.stringify({
+      error: "not_found", error_code: 1003, message: "Not found",
+    }), { status: 404, headers: { "Content-Type": "application/json" } });
     return new Response(JSON.stringify(settingsReviewResponse(path)), { headers: { "Content-Type": "application/json" } });
   };
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
@@ -101,7 +106,11 @@ it("keeps billing requests lazy and does not refetch when moving among retained 
   }
   if (captureBase) await record("billing-requests", stages);
   else {
-    expect(stages).toEqual(requestsBaseline.billing);
+    expect(stages).toEqual({
+      ...requestsBaseline.billing,
+      // Canonical billing details load only on the first top-up page visit.
+      "billing/topup": ["/billing/profile", ...requestsBaseline.billing["billing/topup"]],
+    });
     expect(stages.root!.every(path => requestsBaseline.base.billing.root.includes(path))).toBe(true);
     expect(stages.root!.length).toBeLessThanOrEqual(requestsBaseline.base.billing.root.length);
     for (const section of Object.keys(stages).filter(key => key !== "root")) await go(section);

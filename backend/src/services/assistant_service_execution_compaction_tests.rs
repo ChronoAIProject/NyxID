@@ -355,17 +355,20 @@ async fn org_stateful_model_transport_full_access_and_auto_resume_keep_exact_con
                     body: body.clone(),
                 },
             )
-            .await
-            .unwrap();
-            assert!(initial.error.is_none(), "{:?}", initial.error);
+            .await;
             if setting == AccessMode::Autopilot {
+                let initial = initial.unwrap();
+                assert!(initial.error.is_none(), "{:?}", initial.error);
                 assert_eq!(initial.text, "Compacted reply");
             } else {
-                assert!(
-                    initial.text.contains("confirmation card"),
-                    "{}",
-                    initial.text
-                );
+                // This HTTP peer has no producing-generation proof. Its real
+                // pending card remains owner-decidable without attributing the
+                // callback to the current model attempt.
+                let Err(error) = initial else {
+                    panic!("an unproved refused callback cannot finish the model turn");
+                };
+                assert_eq!(error.code, "assistant_unavailable");
+                assert_eq!(error.stage, "connect");
                 assert!(provider.received_requests().await.unwrap().is_empty());
                 let card = f
                     .state
@@ -377,6 +380,16 @@ async fn org_stateful_model_transport_full_access_and_auto_resume_keep_exact_con
                     .unwrap()
                     .unwrap();
                 let acknowledgement = card.get_str("_id").unwrap().to_owned();
+                assert_eq!(
+                    f.state
+                        .db
+                        .collection::<Document>(COLLECTION)
+                        .count_documents(doc! {"kind":"model_attempt","conversation_id":&f.row.id,
+                        "refused_card_id":{"$exists":true}})
+                        .await
+                        .unwrap(),
+                    0,
+                );
                 idle(&mut f).await;
                 acks::decide(&f.state.db, &f.owner, &f.row.id, &acknowledgement, true)
                     .await
@@ -438,10 +451,12 @@ async fn org_stateful_model_transport_full_access_and_auto_resume_keep_exact_con
                         body: body.clone(),
                     },
                 )
-                .await
-                .unwrap();
-                assert!(result.error.is_none(), "{:?}", result.error);
-                assert!(result.text.contains("confirmation card"), "{}", result.text);
+                .await;
+                let Err(error) = result else {
+                    panic!("a new unproved callback cannot reuse the prior model consent");
+                };
+                assert_eq!(error.code, "assistant_unavailable");
+                assert_eq!(error.stage, "connect");
                 let (status, refusal) =
                     model_call(&f, "compact-org", path, &body, Some(&acknowledgement)).await;
                 assert_eq!(status, 409, "{refusal}");

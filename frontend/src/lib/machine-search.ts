@@ -30,11 +30,17 @@ export function parseMachinesSearch(search: Record<string, unknown>): {
 
 export function parseMachineSetupSearch(search: Record<string, unknown>): {
   setup?: string;
-  where?: "hosted";
+  where?: "hosted" | "this_computer" | "vm" | "docker";
 } {
   return {
     setup: parseAutomationSearch(search).setup,
-    where: search.where === "hosted" ? "hosted" : undefined,
+    where:
+      search.where === "hosted" ||
+      search.where === "this_computer" ||
+      search.where === "vm" ||
+      search.where === "docker"
+        ? search.where
+        : undefined,
   };
 }
 

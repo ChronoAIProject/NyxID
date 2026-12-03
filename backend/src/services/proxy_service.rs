@@ -4845,7 +4845,12 @@ async fn return_or_follow_same_origin(
     let mut response = loop {
         let replay = request.try_clone();
         let method = request.method().clone();
-        let response = client.execute(request).await.map_err(|error| {
+        let response = {
+            super::assistant_nyxagent_runtime::upstream_dispatched();
+            client.execute(request)
+        }
+        .await
+        .map_err(|error| {
             if !followed.is_empty()
                 && let Some(failure) = super::proxy_destination::http::connection_failure(&error)
             {
@@ -5414,7 +5419,7 @@ async fn forward_request_with_egress_guard_inner(
             .await
             .map_err(ForwardRequestError::PreDispatchRejected)?;
         begin_fixed_transfer_dispatch(egress_guard).await?;
-        client.execute(request).await?
+        { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await?
     } else if let Some(guard) = dispatch_guard {
         let mut request = request.build()?;
         if let Some(proof) = resource_proof {
@@ -5437,7 +5442,7 @@ async fn forward_request_with_egress_guard_inner(
             context.native_dispatched();
         }
         begin_fixed_transfer_dispatch(egress_guard).await?;
-        let result = client.execute(request).await;
+        let result = { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await;
         if let Some(permit) = &target.execution_permission {
             permit
                 .complete(result.is_ok())
@@ -5465,7 +5470,7 @@ async fn forward_request_with_egress_guard_inner(
             context.native_dispatched();
         }
         begin_fixed_transfer_dispatch(egress_guard).await?;
-        let result = client.execute(request).await;
+        let result = { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await;
         if let Some(permit) = &target.execution_permission {
             permit
                 .complete(result.is_ok())
@@ -5486,7 +5491,7 @@ async fn forward_request_with_egress_guard_inner(
                 context.native_dispatched();
             }
             begin_fixed_transfer_dispatch(egress_guard).await?;
-            client.execute(request).await.map_err(ForwardRequestError::from)
+            { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await.map_err(ForwardRequestError::from)
         } else {
             let request = request.build()?;
             if let Some(context) = &target.execution_request {
@@ -5500,7 +5505,7 @@ async fn forward_request_with_egress_guard_inner(
                 return_or_follow_same_origin(target, client, request, path, egress_guard).await
             } else {
                 begin_fixed_transfer_dispatch(egress_guard).await?;
-                client.execute(request).await.map_err(ForwardRequestError::from)
+                { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await.map_err(ForwardRequestError::from)
             }
         };
         if let Some(permit) = &target.execution_permission {
