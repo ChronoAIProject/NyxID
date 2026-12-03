@@ -52,18 +52,18 @@ jobs:
           RELEASE_BUILD: ${{ inputs.build }}
           RELEASE_COMMIT: ${{ inputs.source_commit || github.sha }}
           RELEASE_BUILD_JOB: ${{ inputs.build_job }}
-          IOS_DISTRIBUTION_P12_BASE64: ${{ inputs.platform == 'ios' && secrets.IOS_DISTRIBUTION_P12_BASE64 || '' }}
-          IOS_DISTRIBUTION_P12_PASSWORD: ${{ inputs.platform == 'ios' && secrets.IOS_DISTRIBUTION_P12_PASSWORD || '' }}
-          IOS_PROVISIONING_PROFILES_BASE64_JSON: ${{ inputs.platform == 'ios' && secrets.IOS_PROVISIONING_PROFILES_BASE64_JSON || '' }}
+          IOS_DISTRIBUTION_P12_BASE64: ${{ inputs.platform == 'ios' && (inputs.action == 'build' || inputs.action == 'release') && secrets.IOS_DISTRIBUTION_P12_BASE64 || '' }}
+          IOS_DISTRIBUTION_P12_PASSWORD: ${{ inputs.platform == 'ios' && (inputs.action == 'build' || inputs.action == 'release') && secrets.IOS_DISTRIBUTION_P12_PASSWORD || '' }}
+          IOS_PROVISIONING_PROFILES_BASE64_JSON: ${{ inputs.platform == 'ios' && (inputs.action == 'build' || inputs.action == 'release') && secrets.IOS_PROVISIONING_PROFILES_BASE64_JSON || '' }}
           APP_STORE_CONNECT_API_KEY_P8: ${{ inputs.platform == 'ios' && secrets.APP_STORE_CONNECT_API_KEY_P8 || '' }}
           APP_STORE_CONNECT_KEY_ID: ${{ inputs.platform == 'ios' && (vars.APP_STORE_CONNECT_KEY_ID || secrets.APP_STORE_CONNECT_KEY_ID) || '' }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ inputs.platform == 'ios' && (vars.APP_STORE_CONNECT_ISSUER_ID || secrets.APP_STORE_CONNECT_ISSUER_ID) || '' }}
-          ANDROID_UPLOAD_KEYSTORE_BASE64: ${{ inputs.platform == 'android' && secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 || '' }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ inputs.platform == 'android' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
-          ANDROID_KEY_ALIAS: ${{ inputs.platform == 'android' && secrets.ANDROID_KEY_ALIAS || '' }}
-          ANDROID_KEY_PASSWORD: ${{ inputs.platform == 'android' && secrets.ANDROID_KEY_PASSWORD || '' }}
+          ANDROID_UPLOAD_KEYSTORE_BASE64: ${{ inputs.platform == 'android' && (inputs.action == 'build' || inputs.action == 'release') && secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 || '' }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ inputs.platform == 'android' && (inputs.action == 'build' || inputs.action == 'release') && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ inputs.platform == 'android' && (inputs.action == 'build' || inputs.action == 'release') && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ inputs.platform == 'android' && (inputs.action == 'build' || inputs.action == 'release') && secrets.ANDROID_KEY_PASSWORD || '' }}
           GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ inputs.platform == 'android' && inputs.action != 'build' && secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON || '' }}
-          MOBILE_BUILD_ENV_JSON: ${{ secrets.MOBILE_BUILD_ENV_JSON }}
+          MOBILE_BUILD_ENV_JSON: ${{ (inputs.action == 'build' || inputs.action == 'release') && secrets.MOBILE_BUILD_ENV_JSON || '' }}
         run: |
           "$HOME/.local/bin/mobile-release-runner" github-run nyxid "$RELEASE_PLATFORM" \
             --action "$RELEASE_ACTION" --version "$RELEASE_VERSION" --build "$RELEASE_BUILD" \

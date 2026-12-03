@@ -38,6 +38,9 @@ Stream encoded files into `gh secret set` without printing them or pasting them
 into chat. The runner setup guide contains the encoding commands. An Apple
 API `.p8` authenticates provisioning/upload calls; iOS signing also requires the
 distribution identity's private key. Retain existing registered upload keys.
+Signing-only secrets are supplied only to `build` and `release`. Upload and
+recovery actions receive only the platform's store API credentials; they reuse
+the existing signed artifact and create no signing keychain.
 
 ## Mac runner access
 
