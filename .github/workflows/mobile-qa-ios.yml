@@ -33,7 +33,8 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       PROD_IOS_BUILD_NUMBER: ${{ inputs.build_number }}
       PROD_IOS_BUNDLE_ID: ${{ vars.QA_IOS_BUNDLE_ID }}
-      PROD_ANDROID_PACKAGE: fun.chronoai.nyxid
+      # Expo requires a sibling Android ID to resolve the iOS profile.
+      PROD_ANDROID_PACKAGE: com.example.unused
       PROD_API_BASE_URL: ${{ vars.QA_API_URL }}
       PROD_FRONTEND_URL: ${{ vars.QA_FRONTEND_URL }}
       PROD_LEGAL_BASE_URL: ${{ vars.QA_FRONTEND_URL }}

@@ -40,7 +40,11 @@ function describePackageSize(profile, size) {
   return { ...config, size, display, status, over };
 }
 
-async function reportPackageSize(profile, file) {
+async function reportPackageSize(
+  profile,
+  file,
+  { summaryRequired = true } = {},
+) {
   const { label, size, display, status, over, limitMiB } = await packageSize(
     profile,
     file,
@@ -51,18 +55,21 @@ async function reportPackageSize(profile, file) {
   else console.log(message);
 
   if (process.env.GITHUB_STEP_SUMMARY) {
-    await appendFile(
-      process.env.GITHUB_STEP_SUMMARY,
-      [
-        "### Mobile package size",
-        "",
-        "| Package | File size | Bytes | Budget | Result |",
-        "| --- | ---: | ---: | ---: | --- |",
-        `| ${label} | ${display} | ${size} | ${limitMiB} MiB | ${status} |`,
-        "",
-        "",
-      ].join("\n"),
-    );
+    const summary = [
+      "### Mobile package size",
+      "",
+      "| Package | File size | Bytes | Budget | Result |",
+      "| --- | ---: | ---: | ---: | --- |",
+      `| ${label} | ${display} | ${size} | ${limitMiB} MiB | ${status} |`,
+      "",
+      "",
+    ].join("\n");
+    try {
+      await appendFile(process.env.GITHUB_STEP_SUMMARY, summary);
+    } catch (error) {
+      if (summaryRequired) throw error;
+      console.warn("Could not append the package size to the Actions summary.");
+    }
   }
 }
 

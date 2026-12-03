@@ -46,11 +46,13 @@ jobs:
           persist-credentials: false
       - name: Validate QA configuration
         env:
+          PROD_ANDROID_PACKAGE: ${{ vars.PROD_ANDROID_PACKAGE }}
           QA_API_URL: ${{ vars.QA_API_URL }}
           QA_FRONTEND_URL: ${{ vars.QA_FRONTEND_URL }}
         run: |
           node scripts/check-qa-endpoints.js
-          if [[ ! "$DEV_ANDROID_PACKAGE" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$ || "$DEV_ANDROID_PACKAGE" == 'fun.chronoai.nyxid' ]]; then
+          if [[ ! "$DEV_ANDROID_PACKAGE" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$ ||
+                "$DEV_ANDROID_PACKAGE" == 'fun.chronoai.nyxid' || "$DEV_ANDROID_PACKAGE" == "$PROD_ANDROID_PACKAGE" ]]; then
             echo 'QA_ANDROID_PACKAGE must be a dedicated Android QA application ID.' >&2
             exit 1
           fi

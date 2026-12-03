@@ -85,8 +85,10 @@ async function reportReleaseArtifact(
   environment,
   profile,
 ) {
-  if (kind === "aab") await reportPackageSize("android-aab", file);
-  if (kind === "ipa") await reportPackageSize("ios-ipa", file);
+  if (kind === "aab" || kind === "ipa") {
+    const sizeProfile = kind === "aab" ? "android-aab" : "ios-ipa";
+    await reportPackageSize(sizeProfile, file, { summaryRequired: false });
+  }
 
   // Optional telemetry must never prevent delivery of the local size report.
   try {

@@ -149,3 +149,26 @@ test("standard release scripts can report AAB and signed IPA size with telemetry
   assert.match(markdown, /Android release AAB \| 0\.00 MiB \| 2048 \| 110 MiB/);
   assert.match(markdown, /iOS signed IPA \| 0\.00 MiB \| 2048 \| 25 MiB/);
 });
+
+test("an unwritable summary is optional for local releases and required for CI", async (t) => {
+  const { reportReleaseArtifact } = require("./performance-artifact");
+  const { reportPackageSize } = require("./ci-package-size");
+  const root = await temp(t);
+  const previous = process.env.GITHUB_STEP_SUMMARY;
+  process.env.GITHUB_STEP_SUMMARY = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.GITHUB_STEP_SUMMARY;
+    else process.env.GITHUB_STEP_SUMMARY = previous;
+  });
+  const warn = t.mock.method(console, "warn", () => {});
+  for (const [kind, profile] of [
+    ["aab", "android-aab"],
+    ["ipa", "ios-ipa"],
+  ]) {
+    const file = path.join(root, "release." + kind);
+    await fs.writeFile(file, "test");
+    await reportReleaseArtifact(file, kind, "12", "1.0.4", "prod", {});
+    await assert.rejects(reportPackageSize(profile, file), { code: "EISDIR" });
+  }
+  assert.equal(warn.mock.callCount(), 2);
+});
