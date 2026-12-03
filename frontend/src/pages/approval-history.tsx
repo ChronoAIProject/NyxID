@@ -109,6 +109,7 @@ export function ApprovalHistoryPage() {
   const hasActions = requests.some(
     (request) => approvalStatus(request, now) === "pending" ||
       (request.decision_destination !== "originating_owner_chat" && request.execution_proposal),
+
   );
   const total = data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / perPage));
@@ -231,6 +232,7 @@ export function ApprovalHistoryPage() {
                     </p>
                   )
                 ) : (request.execution_proposal || approvalStatus(request, now) === "pending") && (
+
                   <div className="mt-3 flex gap-2 border-t border-border/40 pt-3">
                     {request.execution_proposal ? (
                       <Button asChild variant="outline" size="sm" className="flex-1">
@@ -382,6 +384,7 @@ export function ApprovalHistoryPage() {
                             <a href={request.execution_proposal.review_path}>{translateUi("Review")}</a>
                           </Button>
                         ) : approvalStatus(request, now) === "pending" && (
+
                           <div className="flex justify-end gap-1">
                             <Button
                               variant="ghost"

@@ -12,7 +12,7 @@ import { useConnectionDown } from "@/hooks/use-connection-down";
 import { SharedConsentDecision } from "./shared-consent-decision";
 import { DecisionStack } from "./decision-stack";
 import { useChatDecisions } from "@/hooks/use-chat-decisions";
-import { decisionMessageId, type PendingChatDecision } from "@/lib/assistant/pending-decisions";
+import { chatApprovalDecision, decisionMessageId, pendingChatApproval, type PendingChatDecision } from "@/lib/assistant/pending-decisions";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import type { PreparedMicrophone } from "@/lib/microphone-capture";
 import { navigateWithBuildUpdate } from "@/lib/build-update-navigation";
@@ -1079,7 +1079,7 @@ function NyxAgentThreadPage() {
   const canMaintainAgent = selectedAgent?.owner_kind !== "org" || selectedAgent.can_maintain !== false;
   const decisionScope = `${user?.id}:${selectedId ?? "draft"}`;
   const [decisionReveal, setDecisionReveal] = useState({ scope: "", id: "", card: "", revision: 0 });
-  const { decisions, consentError } = useChatDecisions({
+  const { decisions, consentError, now: decisionNow = Date.now() } = useChatDecisions({
     acknowledgements: chat.acknowledgements.filter((row) => canMaintainAgent || row.kind === "action"),
     approvals: chat.approvals,
     accessMode,
@@ -1140,7 +1140,7 @@ function NyxAgentThreadPage() {
         decisions.length > 0 ||
         (conversation?.pending_acknowledgements ?? 0) > 0 ||
         chat.acknowledgements.some((row) => row.status === "pending") ||
-        chat.approvals.some((row) => !row.status || row.status === "pending"),
+        chat.approvals.some((row) => pendingChatApproval(row, decisionNow)),
     }),
     settledReplyOf(chat.session.messages),
   );
@@ -1188,7 +1188,7 @@ function NyxAgentThreadPage() {
           body: `${approval.service_name}: ${approval.summary}`, service_slug: approval.service_slug,
           agent_key_prefix: approval.agent_key_prefix, approval_mode: approval.approval_mode,
           grant_duration_sec: null, expires_at: approval.expires_at,
-          decision: approval.status === "approved" ? "approved" : approval.status === "rejected" ? "denied" : approval.status === "expired" ? "expired" : null,
+          decision: chatApprovalDecision(approval, decisionNow),
           decision_channel: null,
         }}
         reviewPath={approval.review_path}

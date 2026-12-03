@@ -29,7 +29,7 @@ const state = vi.hoisted(() => ({
   override: null as NyxAgentAccessMode | null,
   staleCard: false,
   approvalDeadline: "2099-01-01T00:00:00Z",
-  approvalStatus: undefined as "pending" | "approved" | undefined,
+  approvalStatus: undefined as "pending" | "approved" | "cancelled" | undefined,
   expiredCard: false,
   liveCards: [] as NyxAgentAcknowledgement[],
   shared: false,
@@ -224,8 +224,8 @@ it("updates the same approval row when history reports a decision mid-turn", () 
   expect(screen.getByRole("button", { name: "Approve and send" })).toBeEnabled();
   state.approvalDeadline = "2000-01-01T00:00:00Z";
   view.rerender(thread());
-  expect(screen.getByRole("button", { name: "Approve and send" })).toBeDisabled();
-  expect(screen.getByText("Waiting for the server")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Approve and send" })).toBeNull();
+  expect(screen.getByText("Request expired")).toBeVisible();
   state.approvalStatus = "approved";
   view.rerender(thread());
   expect(screen.getByText("Approved")).toBeVisible();
@@ -569,4 +569,26 @@ it("2345 a running turn keeps its working state and history errors do not lock t
   fireEvent.change(composer, { target: { value: "Next question" } });
   expect(composer).toHaveValue("Next question");
   expect(state.send).not.toHaveBeenCalled();
+});
+
+
+it("expires an open pending approval on its deadline without a history reload", async () => {
+  state.search = { c: conversation.id };
+  state.approvalStatus = "pending";
+  state.approvalDeadline = new Date(Date.now() + 500).toISOString();
+  mount();
+  expect(screen.getByRole("region", { name: "Needs your decision" })).toBeVisible();
+  await waitFor(() => expect(screen.getByText("Request expired")).toBeVisible());
+  expect(screen.queryByRole("region", { name: "Needs your decision" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Approve and send" })).not.toBeInTheDocument();
+  expect(state.refreshHistory).not.toHaveBeenCalled();
+});
+
+it("renders a cancelled proxy approval as a terminal receipt", () => {
+  state.search = { c: conversation.id };
+  state.approvalStatus = "cancelled";
+  mount();
+  expect(screen.getByText("Request cancelled")).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Needs your decision" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Approve and send" })).not.toBeInTheDocument();
 });

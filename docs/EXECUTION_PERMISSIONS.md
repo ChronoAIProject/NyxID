@@ -328,14 +328,40 @@ owner continuations described in [Exact resume and recovery](#exact-resume-and-r
 Identical calls within one server
 turn are conservatively one occurrence; a model request ID cannot override this.
 A task has at most 32 proposal rows. NyxID-generated proxy correlation IDs are excluded from gap/scope identity,
-while retention and send-time checks preserve their exact outbound bytes. Only
+while retention and send-time checks preserve the prepared correlation. Physical
+turn egress applies the server-owned correlation contract in [Turn traces](TURN_TRACE.md#identity-and-trust).
+Only
 the trusted server-generated marker allows this; caller-supplied IDs remain
 exact, reviewed and Operation-only.
 
 The encrypted retained prepared HTTP effect, including encryption overhead, is
 capped at **256 KiB**. Raw/multipart, oversized, credential-bearing headers,
-paths requiring URI encoding/decoding, or unreconstructable destinations use the legacy chain with a metadata-only reason
-code, before any proposal is written. Connection authentication credentials are re-resolved at dispatch, never retained in the effect.
+non-ASCII or ambiguous paths, or unreconstructable destinations use the legacy chain with a metadata-only reason
+code, before any proposal is written. Fresh REST wildcard captures have already
+been decoded by the router: a remaining `%` cannot match an execution permission
+or enter a retained proposal. Task, audience, resume, idempotency and review-source
+checks still apply before legacy fallback; a channel-task gap with required floors
+refuses instead of creating a legacy review. Policy or scope forwarding may encode
+a clean capture: admission uses the original decoded identity and verifies it
+agrees with the canonical outbound path. Typed MCP paths and an exact retained
+replay accept one well-formed `%HH` layer. Whitespace, controls, malformed/nested encodings,
+encoded slash/backslash and literal or decoded dot segments are refused with
+`path_not_retainable`. The exact dispatched path bytes enter the effect digest
+and encrypted payload and are replayed verbatim. Policy and permission matching
+use the same validated canonical path for the original call, replay and covered
+repeat. Typed endpoint scopes use the endpoint's validated template and exact
+path-parameter input rules, preserving parameter colons separately from the
+declared custom method. Concrete paths without an endpoint use generated
+captures constrained to their exact literal segment values by the existing
+input-rule matcher; request data never enters the admin template grammar.
+Creation validates the compiled scope and proves that the normal operation
+coverage evaluator covers the exact retained effect before storing a review.
+Unrepresentable scope/input values use legacy approval with a stable reason;
+admin-authored policy validation is unchanged. Selected catalog destinations (including Google Workspace's `sheets`)
+retain service, `target_id` and resolved origin; review displays that destination.
+Replay resolves the same live catalog routing and refuses changed, missing or
+unavailable bindings before sending. `llm-openai-codex` remains excluded.
+Connection authentication credentials are re-resolved at dispatch, never retained in the effect.
 Private payloads/results are purged after 24 hours or source cancellation/deletion;
 request metadata retains the existing approval-request TTL.
 
@@ -427,6 +453,7 @@ Original-chat decision cues and expiry follow the
 [personal supervisor review contract](chat/09-nyxbot-orchestrator.md#personal-supervisor-ledger-write-review-2605).
 Ordinary legacy requests retain their Approve/Reject actions.
 
+
 ### Exact resume and recovery
 
 Resume consumes a typed server event and the encrypted original effect, not a
@@ -463,16 +490,22 @@ establishes this context; a client-supplied receipt or an ordinary follow-up eve
 does not. Ordinary distinct admitted follow-ups may use reusable authority for a
 new occurrence after receipt delivery.
 
-Covered writes also commit payload-free dispatch evidence on the existing original
-owner-message root at the shared final HTTP/MCP/specialized send transaction. Each
+Covered writes on marked v2 roots also commit payload-free dispatch evidence on
+the existing original owner-message root at the shared final HTTP/MCP/specialized
+send transaction. Each
 entry binds task epoch, key, conversation, connection, prepared effect digest,
-operation ID, grant ID and sending turn. A v2-marked root retains at most 128 write
-dispatches; exceeding the bound refuses before provider send. An ordinary task
-with an absent or null evidence marker and no released continuation neither
-records dispatch evidence nor acquires this limit. Unknown marker versions and
-released continuations without complete evidence refuse before send. Only a fresh root
+operation ID, grant ID and sending turn. The root retains at most 128 write
+dispatches; exceeding the bound refuses before provider send. The marker is read
+and required again in that same transaction. An ordinary unmarked root preserves
+its authentic covered dispatch, without appending evidence or enforcing the v2
+capacity/occurrence limit, including at an existing 128-entry historical array.
+A current-turn release is checked before this bypass: old, foreign or mismatched
+released authority still fails closed. Only an eligible fresh personal owner root
 admitted under v2 fleet readiness is marked as having complete evidence; an older
-root is never backfilled. An unmarked historical root cannot acquire a new
+root is never backfilled. Other lanes perform no optional evidence-readiness read.
+An optional readiness dependency failure leaves an eligible fresh root unmarked
+and preserves ordinary admission and coverage. An unmarked historical root cannot acquire a new
+
 continuation batch proof or release a model handoff. A released retained-owner turn consults this evidence
 even when the prior covered write created no approval row. A repeated digest
 returns a truthful conflict without an invented request/card handle. The final
@@ -492,25 +525,146 @@ live conversation-key relationship; reusing the verified bytes does not bypass
 revocation of that relationship or the key.
 
 Already completed receipts that are released or delivered remain receipt-only
-and do not join a fresh continuation cohort. Every other distinct request in a
-batched wake must have a successful, available receipt
-and a version-2 pending `owner_continuation` marker. Before any provider dispatch,
-a worker-fenced transaction binds the sorted, distinct IDs of the complete
-fresh continuation cohort to every eligible actionable member, after continuation
-readiness is resolved. Concurrent duplicate resumes observe an identical committed
-cohort without replacing its marker or clearing blocked/released state; a different
-cohort conflicts. A wake containing an ordinary event binds blocked markers.
-Provider completion preserves this immutable batch proof and never replaces it
-with a smaller recovery wake. A marker alone is not success evidence: release
-also requires each committed successful result. Recovery must present the same
-complete batch, and every receipt must independently remain eligible. Stored
-sibling IDs establish evidence only: they never add executable decisions to an
-admitted wake. A partial recovery, mixed success/denial/waiting batch or a success
-co-admitted with an ordinary event cannot become a success-only model handoff,
-including a crash after the first success commit and before withholding the batch.
+and do not join a fresh continuation cohort. For a continuation handoff to release, every request has a successful, available
+receipt and a version-3 `owner_continuation` marker. Each marker retains its own
+original decision group (`batch` and `batch_turn_id`). Fresh decisions co-admitted
+with recovery events form their own group; they never rewrite an older group's
+proof. The normal named-event admission transaction records fresh groups as
+version-0 intent and records their prospective union in `admission_handoff`,
+containing its version, sorted request IDs and the actual joining turn ID.
+Version 0 cannot release a model or count as an existing eligible continuation.
+Admission commits this evidence with the exact events and turn/worker claim,
+before fallible resume or optional continuation-readiness work. Only observed
+v3 readiness permits promotion to a version-3 marker and an eligible `handoff`.
+An existing positive marker retains its handoff until that ready promotion;
+prospective admission evidence alone never widens its release. The same
+transaction fences the live task, source, actor, conversation and credential and validates every original group and previous
+handoff before extending it. An eligible unblocked proof also requires the marked
+original root. A crash cannot expose a newly bound group without the corresponding
+prospective union. Resume revalidates the exact stored named-event set, worker, task,
+source, key, stop and database-time lease fences; a fresh proof update also matches
+the current effect state and preparation claim. A complete historical version-2
+proof can be adopted under these fences while retaining its original decision
+group. Proof binding is independent of outcome readiness: denied or expired unsent
+decisions can retain their group proof, but never authorize execution or model release.
+Concurrent identical resumes reload proof state inside each transaction attempt;
+an already-bound identical group is a successful no-op, while the effect claim
+and provider-send fences still admit one operation.
+
+Preparation, provider reservation/dispatch and pre-send cancellation or retirement
+recheck one captured live turn authority in the same transaction as their effect
+or grant mutation. It binds the worker, execution epoch/claim, semantic task,
+conversation key, model/agent, Stop, database-time turn lease and complete stored
+event set. Reordering and identical duplicate events do not create new authority.
+Worker/event loss is an error, including loss after batch admission; it cannot
+become the optional-readiness fallback or retire another worker's operation grant.
+An explicit disabled-enrollment result or an exact original task that expires
+or completes after named-event admission takes the normal not-sent cancellation
+path only after this live authority check. The terminal-root check uses database
+time and preserves the original version, root, epoch, actor, audience, source,
+deadline and parent identity. A missing or changed root does not qualify. Optional
+model readiness cannot prevent this receipt settlement. Cancellation rechecks
+the original root and exact still-unsent proposal state/claim before atomically
+retiring its eligible one-use grant; it grants no execution or model release.
+A concurrent state change requires a fresh status check without another send.
+An exact admitted owner-channel task that reaches its source/task deadline can
+settle this unsent cancellation locally under the same worker/root/proposal
+fences. That local receipt grants no expired channel egress, result delivery or
+model release; the ordinary channel expiry checks continue to refuse those uses.
+At every observed owner-channel task/source expiry, the whole exact admitted
+batch returns through one scoped local retirement transaction. This includes
+expiry during binding or between ordered members; accumulated observer notices
+are discarded. Ordinary per-member cancellation/result transactions fence the
+source deadline and retain their own local unsent IDs atomically, so a later
+member's expiry cannot discard a cancellation that already committed. A
+definitive `not_sent` receipt can join only when its claim and resume turn belong
+to this admitted turn; older terminal observations cannot acquire membership.
+The local transaction binds
+the complete admitted event set, current worker/claim, original task/source and
+live verified conversation-key relationship. Terminal observers are evidence
+only: their private result is neither opened nor rendered, and their proposal,
+grant, release and first-delivery records remain unchanged in either event order.
+The turn's server-only `execution_local_retirements` records the exact locally
+retired IDs, including a legitimate local cancellation committed while the
+source was live. These IDs remain provisional while the source is live: normal
+settlement records first delivery for both rendered terminal observers and
+new unsent receipts, preserving any earlier delivery ID on replay. Only the
+complete expired-source transaction sets `execution_local_only`. That disposition
+limits settlement to the local IDs and suppresses owner-handoff settlement;
+an interrupted local receipt can reuse that same turn's durable IDs without
+another effect. Neither field grants execution or model authority or introduces
+an optional continuation-readiness dependency.
+Disabling enrollment after admission still permits this exact local cleanup.
+The enrollment lookup must complete successfully, and the active personal
+account, exact credential relationship/key and all admitted identity fences
+remain mandatory; a false rollout result does not stand in for a read error.
+Live-source unsent retirement during disabled enrollment repeats those same
+account, cached raw-key hash and exact `assistant_agent_credentials` relationship
+checks in the retirement transaction. Missing relationships, key replacement,
+inactive keys/accounts and operational read failures cannot retire its grant.
+The provider capability carries the same
+captured authority through the actual send barrier. A pre-send refusal result
+also requires that authority and the exact preparing claim before retiring a grant.
+A known dispatched provider receipt retains its exact operation/claim/state fence
+so loss of the conversation lease cannot discard an already confirmed outcome.
+
+Only decisions actually present in the admitted wake enter executable resume.
+Stored sibling IDs are evidence-only reads. A partial wake observing another
+member still queued, preparing or dispatched leaves successful receipts pending;
+it neither sends the absent member nor permanently withholds a potentially valid
+handoff. Bounded maintenance requeues undelivered successes through their existing
+receipt lifecycle. Recovered A from an original `[A]` wake can coalesce with newly
+approved B in either event order: A keeps `[A]`, B receives `[B]`, and their
+transactionally proven handoff covers `[A,B]`. Once every member has genuinely
+succeeded on its own admitted path, an eligible later subset wake can release the
+original task once. Different valid original groups are not a refusal reason.
+A concurrent, fenced handoff extension is observed again through recovery instead
+of being blocked using a stale smaller snapshot.
+
+Denied, waiting, failed, unknown, missing or contradictory original-group proofs
+block the handoff; so does ordinary-event coalescence. In the named-event admission
+transaction, each fresh eligible member of such a wake receives a blocked
+receipt-only marker, and existing unreleased proofs are blocked. This includes an
+approved member co-admitted with a denied member or an ordinary event. The refusal
+is durable before the first send, between sibling sends and after failed execution
+or settlement; individually admitted maintenance wakes cannot replace it with an
+unblocked proof. Refusal metadata requires no optional continuation-readiness read
+and also protects unmarked legacy roots without enrolling them in automatic
+continuation. Their approved operations retain the normal single-send receipt
+path. Unsupported source lanes retain their existing admission and resume paths.
+A known successful released or delivered observation stays outside a fresh
+continuation group, including a delivered historical row without an owner marker
+already present in a queued or replayed wake. It receives no new marker and does
+not enter fresh membership; maintenance does not enqueue delivered rows. Its
+immutable earlier release cannot be joined or launched
+again, while independently approved new members can promote and complete their
+own proof even when admitted beside that observation. Their final settlement can
+publish the old receipt alongside the new result: each release ID and first
+delivery ID are preserved. Only an undelivered receipt records the publishing
+turn; replay cannot overwrite it. A released but undelivered observation records
+its first delivery beside the fresh result. Denied, unknown,
+blocked or invalid-authority observations do not receive this exclusion. Historical
+proofs without the original admitted turn ID remain receipt-only. Successful
+final settlement marks every receipt in the atomically released handoff delivered,
+including members absent from that final wake, so maintenance cannot publish a
+duplicate sibling delivery. Different task roots remain partitioned by normal
+admission; stale task snapshots are pruned before continuation.
+The normal source admission also removes missing, stale-key, foreign-conversation
+and incorrectly typed entries in the retained-decision namespace under its exact
+conversation/key/worker transaction. It renders no foreign proposal data and
+preserves unrelated events. Rotation cannot wedge queue removal. A separately
+admitted ordinary event completes on its own input and turn; the owner's answer
+and receipt delivery stay attributed to their actual releasing turn, independent
+of later messages in the same conversation.
 After normal model/context preparation, an atomic batch release fences the live
 worker, task, source, actor and key before the request can be sealed for model
-I/O. Release uses MongoDB time for turn/key expiry. An explicit turn lease must
+I/O. The continuation captures the complete turn authority when prepared and
+reuses that proof at release, including exact decision events and a legacy
+worker identity without an execution attempt. Supplying a later snapshot cannot
+rebind the prepared capability. Changed worker/events leave its release unused;
+an independently admitted legitimate recovery can prepare and release once.
+Release uses MongoDB time for turn/key expiry. An explicit turn lease must
+
 be strictly in the future; null or missing leases use `started_at` plus the
 engine's active-turn TTL, with the same strict expiry. An explicit expired lease
 never falls back to a fresh start date. Stop and exact worker/epoch/claim fences
@@ -536,43 +690,282 @@ outcomes do not establish continuation eligibility. HTTP 202 records
 `provider_completion_pending`, even with a readable response body. Its private
 receipt, immediate reply and recovered reply use the literal notice: “The provider
 accepted the operation (HTTP 202); completion is pending and unverified. It will
-not be sent again.” It cannot launch completion-dependent owner model work or
-readback, and recovery preserves the classification without resending the effect.
-The separately bound assigned-specialist observational read follows the
+not be sent again.” It cannot launch completion-dependent model work or readback,
+and recovery preserves the classification without resending the effect. The
+separately bound assigned-specialist observational read follows the
 [personal supervisor contract](chat/09-nyxbot-orchestrator.md#personal-supervisor-ledger-write-review-2605)
 and cannot establish completion or attribute observed state to that attempt. Other
 readable successful synchronous HTTP responses retain their normal success path.
 A mixed terminal wake durably blocks its still-pending success markers before
 publishing its receipt; the original batch proof also protects the earlier crash
-window. Historical receipts without a complete version-2 marker, unavailable
-results and released receipts remain receipt-only. Shared/group/org/platform/delegated/voice/external sources retain
-their existing receipt behavior. Release metadata contains only version, original
-decision request IDs, blocked state and the releasing turn ID; the encrypted
-receipt remains the single result copy.
+window. Historical receipts without a complete original decision/admitted-turn
+proof, unavailable results and released receipts remain receipt-only. Shared/group/org/platform/delegated/voice/external sources retain
+their existing receipt behavior. Release metadata contains only version,
+original decision request IDs and admitted turn ID, joined handoff IDs and turn,
+prospective admission union, blocked state and the releasing turn ID; the encrypted
+receipt remains the single result copy. Release matches both the promoted handoff
+and the latest admission union, so a newer unresolved admission cannot borrow an
+older release proof.
 Private denied, expired, historical and released receipts remain readable after
-their task deadline. Owner-message source lookup applies only to a possible new
+their task deadline. Their display precedes full execution-task equality, live
+root/credential and optional-readiness checks; execution and release retain those
+exact authority fences. Owner-message source lookup applies only to a possible new
+
 dispatch or an undelivered eligible continuation marker, never to those terminal
 status paths. An expired task cannot dispatch or release a continuation.
 Encrypted-result retention removes the ciphertext and its context marker together;
 an inconsistent record fails closed. Operational failures report the failing
 `permission_resume` or `permission_release` stage without provider data; live
 authority refusals at these boundaries settle as cancellation.
+Permission refusals carry an internal disposition distinct from ordinary Stop
+cleanup. The normal owner driver does not convert them into conversation-wide
+machine cancellation. The watcher recognizes Stop only from the current
+persisted `stop_requested` flag. Public Stop of a retained turn keeps the
+authenticated original target through a lost or successful update and scopes
+watch/machine cleanup to that turn. Settlement followed by a new turn cannot
+redirect cleanup to the successor. Worker fences reject non-object worker and
+attempt parents and non-scalar worker/claim/epoch values; missing/null legacy
+workers remain supported only when the admitted snapshot has no worker. Lease expiry reports `turn_lost` at
+`lease_expiry`; ownership/event replacement relinquishes execution. Neither
+condition creates Stop authorization. Driver conversation-wide job cleanup
+requires that persisted Stop and original-turn proof in its transaction.
+For `automation_v2`, the authorized Stop handler owns cleanup and carries its
+protected run/job set through exact node cancellation; the driver performs no
+second, broader cleanup. Retained permission settlement repeats
+the originally admitted worker (including legacy turns without an execution
+attempt), semantic task/source/key/model and complete decision-event proof in
+the message transaction. Stop and lease expiry can settle a still-owned turn;
+replacement ownership or changed decisions relinquish it without a final reply,
+queue consumption, job cancellation or active-turn removal.
+The retained runner verifies that same identity before starting its driver or
+stream checkpoint; an unavailable ownership proof leaves the admitted turn
+recoverable and is not a settlement receipt.
+Retained stream checkpoints repeat the captured turn/event authority in their
+write transaction and carry a keyed identity proof. The encrypted replay window
+carries a separate `retained-window-v2` proof of the same admitted authority and
+its actual request key. An older `retained-window-v1` proof does not bind that key
+and follows the unavailable-material disposition below; it is not re-signed as
+usable replay input. History, reconnect,
+activity projection and final checkpoint recovery validate the saved snapshot's
+worker, task/source/key/model and complete decision events before using text,
+cursor or upstream replay metadata. An incompatible checkpoint is withheld as
+a whole, including its cursor; absence of usable text does not prove a request
+never started. A stale or historical markerless retained checkpoint/window
+cannot authorize transcript fallback, decryption or a fresh model request.
+Retained checkpoint writes and projections also bind their producing request
+key and known response to the actual current window. A late delta from request A
+cannot write text or cursor into request B under the same worker/decisions.
+`reply.window_key` records this ownership; a compatible older checkpoint can
+derive it from its existing upstream cursor. A prefix without either proof is
+unavailable when a replay window exists. Authorized window authoring/rotation
+transfers a validated prefix to the new key and clears the predecessor's upstream
+cursor in the same transaction. It does not authorize late predecessor output.
+Retained live publication applies the same original/current authority and actual
+request/window/known-response checks before every text delta, complete block and
+recovered snapshot. Checkpoint refusal is not a substitute for this publication
+check. No fragment from a replaced request is broadcast to the connected owner.
+An unconfirmed retained settlement emits only a safe `settlement_unconfirmed`
+notice: it withholds local terminal text, completion/success frames and live
+post-turn handoff. A later recovery can publish the exact durable saved result.
+Ordinary enrolled window transitions preserve the authorized accumulated prefix
+while transferring its producer key and clearing the predecessor's upstream
+cursor atomically. Recovery looks up only the current request and consumes only
+that request's own cursor, even before its first output.
+An authenticated restart offer and successor claim each verify the original
+authority and transfer the checkpoint and window proofs atomically with their
+epoch/worker/claim change. A changed same-ID event cannot acquire that transfer,
+even when no checkpoint text exists. When the current admitted authority is
+intact but its saved material is incompatible or historically unmarked, offer
+and claim persist `restart_admission.retained_recovery_unavailable`, discard
+the reply/cursor and encrypted replay input/context marker, and retain only
+non-replay window metadata. This is a local terminal disposition, never a new
+release or proof transfer. The current normal runner or claimed survivor settles
+once with empty text and `outcome_unknown` at `retained_recovery`; it performs no
+model lookup, cancellation or execution from that material. The direct terminal/
+claim-deadline path applies the same disposition without restoring earlier proof.
+Stale worker/event snapshots still cannot mutate or settle the current turn.
+Sorted orphan passes continue across such rows and return completed unrelated
+rows on either side for the normal `after_turn` hooks. A row that loses its exact
+ownership between scan and offer is a per-row miss; operational database failures
+remain errors. Admission can offer an
+expired affected turn without a permanent conflict; a new human admission can
+proceed after its safe terminal settlement.
 
-Marker authoring and release require the optional fleet capability
-`permissions:execution-owner-continuation-v2`. It requires observed support from
-all serving readers, admission, dispatch, settlement and recovery workers; v1
-support does not satisfy it. Fresh effects retain receipt-only behavior until it
-is ready; optional readiness lookup errors leave ordinary admission unmarked
-and approved effects receipt-only. Pending marked continuations refuse on readiness loss. Version-1
-pending markers remain receipt-only on upgraded workers, and v2 markers cannot
-release through v1 readers. It adds no cohort prerequisite, feature flag,
-collection or backfill. Versioned compound indexes bind release lookups to the
-conversation and released turn. Before binary rollback, disable effective execution
+Retained budget recovery validates the original/current decision authority and
+saved window proof before lookup or accepting an already-terminal window. An
+authenticated failed-budget or not-found result does not bypass this validation.
+Refusal recording, saved-refusal retry, authenticated absence/not-started key
+rotation, acceptance and terminal confirmation repeat the proof transactionally
+against the actual request key and expected window state. An absence rotation
+seals input and creates a fresh key-bound proof in that same transition; budget
+and image follow-ups carry the resolved successor key, never its predecessor.
+Continuation authorization carries the exact resolved window key and requires
+that same window's terminal state, or the originally expected absence of a
+window. Authoring a replacement window atomically binds the exact predecessor;
+another terminal window cannot substitute for it. Every actual retained model
+send revalidates admitted authority and its newly saved window. An unenrolled
+foreground request requires window absence and does not invent a replay window
+for capacity, start or budget retries. A first background request can downgrade
+only after an exact pre-execution `background_disabled` or
+`idempotency_key_required` refusal, with the original decisions, live credential
+relationship/account and actual unaccepted, nonterminal first window validated
+atomically. The durable refusal records its key/status/code; the window expectation
+then becomes absence. The server-authored `execution_permission_resume` bit keeps
+this validation scope after downgrade or decision namespace loss. It only adds
+refusal/validation requirements and never grants execution or a fresh release.
+Every later iteration still uses the original admitted authority; a current
+marker-bearing row without named permission decisions settles safe uncertainty
+instead of entering ordinary execution.
+
+Cleanup keeps the key and observed response of the actual in-flight request.
+Cancellation and late acceptance verify that original admitted authority and
+exact key again; neither can adopt a replacement window or its response, even
+with unchanged worker and decisions. A proved ownership loss stays a permission
+refusal. An operational read/commit failure stays an operational error with its
+stage and no model send or cleanup cancellation inferred from it. Ordinary
+continuation and platform-origin update fences keep their existing paths.
+Normal stream reconnect validates that captured request before loading replay
+input, looking up a response, mutating state or settling. A typed binding refusal
+or operational failure propagates directly; it is not a transport interruption.
+Recoverable transport interruption reattaches only to the same key and known
+response. First-output bookkeeping uses that same authority/window fence.
+
+Authenticated `not_started` with `tool_dispatch: none` can authorize recovery of
+an acknowledged response only for the exact saved request/response and without
+an accepted output cursor. It fences the actual accepted state and either its
+matching running response or response absence before rotation. `not_found`
+retains the stricter unaccepted/no-running-response requirements. Database proof
+and confirmation each have their own bounded deadline; their timeout retains
+operational disposition. The three-second upstream lookup deadline starts at the real HTTP dispatch
+barrier, after local catalog, authorization and route preparation. Pre-dispatch
+catalog/DB failures and their separate preparation deadline remain operational
+for retained permission work; they do not establish an upstream lookup or
+authorize cleanup cancellation. Ordinary enrolled recovery retries transient
+local preparation failures within its existing recovery bound and can settle
+after a healthy lookup, without treating the failed preparation as a dispatch.
+Dispatched transport uncertainty may use authorized cancellation of the captured
+request.
+Neither an outstanding model card nor a foreground/persisted optional-image base
+answer consumes a typed authority/operational failure. Those failures cannot
+clear the session as an image fallback or complete an earlier answer. Ordinary
+optional-image failures retain their existing fallback behavior.
+
+Retained terminal receipts carry a completion fingerprint of the original
+admitted authority and exact window or expected absence. The idempotent saved
+reply path validates this fingerprint before accepting a deterministic reply ID
+or shared attempt ID. A predecessor cannot accept a replacement's completed
+message as its own. Terminal publication uses the exact durable reply text and its publication
+claim. Settlement also commits versioned pending post-turn work on that same
+owner-owned message. Its explicit routing view contains only hook scope: it
+omits encrypted replay input, session bindings, stream text/cursors and private
+event contents. Event records retain their resolved reply destinations and
+source identifiers together, so a reclaimed hook selects each followed or
+coalesced destination with its own source association. The dedicated original
+channel permission-result path keeps its admitted source instead of using
+generic destinations. Gateway replay terminal publication compares the original
+event/actor/conversation/turn and rendered message at commit, including after
+image preparation. Managed saved-reply text effects repeat their rendered
+source projection at the final send barrier. Changed or missing sources refuse
+publication without rebinding the rendered answer. Existing
+owner/conversation erasure removes the message and its pending view together;
+normal DTOs and account export keep their existing projections.
+Normal runner, direct survivor, orphan settlement and shutdown share this work.
+A partial index on `retained_completion.handoff.available_at, _id`, restricted
+to pending version-1 handoffs, supports the due scan. The scan filters free or
+expired claims before its 100-row limit. A claim lasts 60 seconds; the worker
+revalidates it immediately before invoking the hook, renews it every 20 seconds
+while awaiting work, and qualifies acknowledgement by the exact still-live
+claim. Ownership loss drops the awaited hook. Ambiguous claim or completion
+acknowledgements resolve against that same logical message and physical claim;
+a committed completion does not invoke the hook again. Each sorted orphan row
+runs its ordinary post-turn handoff before advancing, so later operational
+failures cannot discard earlier completed rows. Retained receipt recovery has
+an independent worker; its scan failure or stalled hook does not gate ordinary
+orphan selection or ordinary per-row shutdown hooks. Stopped enrolled snapshots
+still request their rightful window cleanup at settlement. Shutdown reads
+canonical saved text/error instead of supplying an empty answer for retained
+work. A retained invocation handoff is complete only when the matching durable
+invocation-turn receipt has acknowledged its required hooks and exact result
+message. A returned hook future without that acknowledgement leaves pending
+work retryable. Deferral releases only the current still-live claim; it cannot
+release a replacement claim.
+A process loss between hook effects and their completion acknowledgement can
+repeat the hook after lease recovery. Its existing per-turn/source delivery,
+invocation and report identities remain the deduplication boundary; this work
+never reopens a model or provider send. A completion row without the versioned
+routing view does not manufacture pending work. Historical completion rows
+without the ownership fingerprint do not authorize retained terminal replay.
+Saved-result retries preserve the durable failure code and exact recorded stage,
+including stages outside a fixed allowlist. A permission operational failure keeps
+its cause/stage even when the model callback recorded a separate policy refusal;
+that policy fact is retained independently as message metadata.
+Background cleanup of a model-policy refusal preserves that refusal as the
+terminal cause when cancellation confirms a cancelled response. A persisted
+human Stop keeps its own settlement precedence.
+Model callback markers carry a physical generation plus the admitted authority
+and actual request key. Finalization requires the captured generation and
+original/current window proof in the same transaction that deactivates it.
+An external HTTP model callback authenticated only by the conversation key
+does not prove its producing generation. It cannot set or clear a generation's
+refusal-card association from the currently loaded window or authority. Its
+normal durable action card and refusal remain available through authenticated
+owner history and the owner decision route. Automatic card-specific model
+fallback uses only an already correlated compatible marker; the HTTP callback
+contract supplies no producer-generation carrier for a new association.
+The correlated card belongs to the marker's creation turn; its requested turn
+may identify the earlier human input that an event continues. A legacy card
+without a creation turn must identify the marker's turn as its requested turn.
+Authorized authoring, key rotation, downgrade, restart offer and survivor claim
+transfer live marker scope with their own transaction. Inactive markers stay
+consumed. A live historical ordinary marker with the pre-generation layout is
+normalized only under its exact owner, conversation, turn, credential, claim and
+unexpired lifetime; retained or partially marked ambiguous records do not take
+that compatibility path. A current normal or survivor finalizer consumes its
+own pending refusal once.
+Capacity acceptance audits only the actual positive wait transition. Repeated
+acknowledgement and immediate later continuations do not re-audit accumulated
+historical wait time.
+Ordinary stream checkpoint and restart behavior remains governed by the chat
+engine contract. A stale predecessor checkpoint loses its request-key CAS
+without terminating the writer needed by an authorized successor request.
+
+Marker authoring, joining and release require the optional fleet capability
+`permissions:execution-owner-continuation-v3`. It requires observed support from
+all serving readers, admission, dispatch, settlement and recovery workers; v1/v2
+support does not satisfy it. The original-root evidence format and capacity remain
+v2. An authentic unmarked retained effect does not read optional continuation
+readiness, either during binding or before provider dispatch: its normal
+authoring/version/source/credential checks still govern one authorized send and
+its legacy receipt. A preceding v2-marked root with only fresh version-0 intent
+also sends its otherwise authorized effect once and commits a blocked receipt-only
+outcome when optional v3 readiness is unavailable. It publishes no positive v3
+marker or eligible joined handoff. Existing eligible v2/v3 pending continuations
+refuse on readiness loss. A still-authorized current worker handles enrollment
+or task/source failure through ordinary cancellation and grant retirement and
+returns a truthful not-sent receipt. Loss of worker/event authority propagates
+without preparation or retirement. Optional batch metadata grants no execution
+authority. Version-1 pending markers remain receipt-only on upgraded workers.
+Version-3 handoff markers
+cannot release through v1/v2 readers. It adds no cohort prerequisite, feature flag,
+collection or backfill. The versioned release indexes are installed at startup. Before binary rollback, disable effective execution
+
 cohorts and drain/cancel pending owner continuations and marked original tasks on
 upgraded workers. Older binaries must not rejoin an activated fleet or continue
 those tasks: they cannot preserve batch proofs, complete dispatch evidence or the
 pending-release lifecycle. Keep released/uncertain claims intact and recover
 unfinished work through authenticated web history.
+
+Production startup installs the partial compound indexes
+`execution_owner_release_v1`, `execution_owner_release_v3` and
+`execution_owner_release_v4` and `execution_owner_release_v5` on each assistant envelope's conversation and released
+turn. Each index selects that proposal version and a string released-turn ID. The
+production lookup explicitly combines `$eq` with `$type: "string"` for the turn,
+so the planner can use the partial indexes even with competing version/maintenance
+indexes. Both ordinary no-match lookups and historical/exact positive lookups are
+bounded to their conversation and turn, including a foreign release that must be
+refused. Startup installs these indexes before the new readiness capability is
+advertised. Historical rows remain readable without a data backfill.
+
 
 Group receipt publication includes only HTTP outcome, never raw provider account
 data. The original requester can read the bounded encrypted result on their
@@ -1082,6 +1475,14 @@ remain unconfirmed; none proves rejection or successful application. Provider
 prose never supplies the result notice. Recovery preserves the exact receipt's
 failed activity and rejection attribution, including receipts predating the
 explicit rejection code. Independent reads prove observed state only.
+
+A private assigned-specialist v3 decision uses the same runner's specialist
+readback outcome only after one bound decision event freshly dispatches a
+confirmed operation. Its active assignment and live owner NyxBot destination
+must still agree with the proposal. The follow-up model uses the specialist's
+current grants to independently read the affected cells and report observed
+values; it receives no owner-continuation release marker. Terminal receipts,
+coalesced decisions and superseded assignments remain receipt-only.
 
 Retained effects with this independent requirement use envelope version 5 and
 the existing `v4` storage arm, record binding and historical AAD. Their encrypted

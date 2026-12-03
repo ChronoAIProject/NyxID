@@ -64,11 +64,13 @@ export function ExecutionPermissionCard({
         : false,
   });
   const current = query.data;
-  const couldDecide = useRef(proposal.can_decide);
+  const previous = useRef({ requestId, state: proposal.state, canDecide: proposal.can_decide });
   useEffect(() => {
-    if (couldDecide.current && !current.can_decide) onStateChange?.();
-    couldDecide.current = current.can_decide;
-  }, [current.can_decide, onStateChange]);
+    if (previous.current.requestId === requestId &&
+      (previous.current.state !== current.state ||
+        (previous.current.canDecide && !current.can_decide))) onStateChange?.();
+    previous.current = { requestId, state: current.state, canDecide: current.can_decide };
+  }, [current.state, current.can_decide, requestId, onStateChange]);
   const choice = current.choices.find((c) => c.id === choiceId);
   async function decide(approved: boolean) {
     if (busy || disabled || !current.can_decide || (approved && !choice))

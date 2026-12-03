@@ -85,7 +85,7 @@ pub(in crate::services::execution_permission_dispatch) async fn record(
     let mut filter = tasks::live_filter(task)?;
     filter.extend(doc! {
         "user_id": &chat.user_id, "conversation_id": &chat.conversation_id,
-        "execution_dispatch_evidence_version": 2,
+        "execution_dispatch_evidence_version":2,
         "execution_dispatches": {"$not": {"$elemMatch": {"operation": operation}}},
     });
     if released {
@@ -173,17 +173,17 @@ pub(in crate::services::execution_permission_dispatch) fn release_lookup(
     })
 }
 
-/// Bound release lookups by version, conversation and turn, including retained
-/// historical assistant envelopes.
+/// Production startup installs the same versioned indexes exercised by the
+/// executionStats regression, including retained historical assistant envelopes.
 pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
     use mongodb::{IndexModel, options::IndexOptions};
     for version in AssistantVersion::ALL {
-        let storage_version = if version == AssistantVersion::V5 {
+        let storage = if version == AssistantVersion::V5 {
             4
         } else {
             version.number()
         };
-        let prefix = format!("execution_proposal.v{storage_version}");
+        let prefix = format!("execution_proposal.v{storage}");
         db.collection::<Document>(REQUESTS).create_index(IndexModel::builder()
             .keys(doc! {format!("{prefix}.conversation_id"):1,
                 format!("{prefix}.owner_continuation.released_turn_id"):1})

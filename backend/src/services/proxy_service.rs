@@ -4845,7 +4845,12 @@ async fn return_or_follow_same_origin(
     let mut response = loop {
         let replay = request.try_clone();
         let method = request.method().clone();
-        let response = client.execute(request).await.map_err(|error| {
+        let response = {
+            super::assistant_nyxagent_runtime::upstream_dispatched();
+            client.execute(request)
+        }
+        .await
+        .map_err(|error| {
             if !followed.is_empty()
                 && let Some(failure) = super::proxy_destination::http::connection_failure(&error)
             {
@@ -5447,7 +5452,9 @@ async fn forward_request_with_egress_guard_inner(
     let result = if follow {
         return_or_follow_same_origin(target, client, request, path, egress_guard).await
     } else {
+        super::assistant_nyxagent_runtime::upstream_dispatched();
         client.execute(request).await.map_err(ForwardRequestError::from)
+
     };
     if let Some(permit) = &target.execution_permission {
         permit.complete(result.is_ok()).await.map_err(ForwardRequestError::Application)?;

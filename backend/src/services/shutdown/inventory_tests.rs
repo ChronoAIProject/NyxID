@@ -815,6 +815,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "The turn awaits the renderer. Dropping the render future kills the process group, and the child uses kill_on_drop.",
     ),
     (
+        "services/billing/mod.rs",
+        "spawn_refresh_worker",
+        "funding_links::spawn",
+        1,
+        "Funding-link wrapper enters shutdown Runtime; each tick holds a background work guard and stops admitting work during drain.",
+    ),
+    (
         "services/attachment_extraction.rs",
         "run_worker",
         "method::spawn",
@@ -848,13 +855,6 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "tokio::task::spawn_blocking",
         1,
         "Awaited CPU/parsing/hash work under its request or worker; no independent durable ownership or external effect. Hard deadline bounds runtime teardown.",
-    ),
-    (
-        "services/billing/mod.rs",
-        "spawn_refresh_worker",
-        "funding_links::spawn",
-        1,
-        "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
     ),
     (
         "services/chatgpt_translator.rs",

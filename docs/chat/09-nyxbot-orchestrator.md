@@ -207,7 +207,7 @@ for producers, coalescing, card resolution, retention, push and rollout.
 
 ## 8. Permission requests (specialist → NyxBot)
 
-NyxBot is involved in a specialist turn only when the turn's admission snapshot says so: `ActiveTurn.report_to` names the exact NyxBot thread that assigned the work (`origin: orchestrator`, or an `event` turn whose drained events are all bound to that same target), or `ActiveTurn.with_nyxbot` is set because the turn runs in a personal group whose current members include the owner's NyxBot. Everything else (a direct chat in the app or on a channel, a voice turn, a trigger run, a retry, a card continuation, an org group, any ambiguous, unbound or legacy event) is not involved, and ambiguity always resolves to "not involved". Non-involved specialist work never creates an access request, NyxBot event, message, outbox entry or card: an ungranted call returns a neutral, human-addressed `missing_access` result naming the scope and target, stating that no request was created and linking the agent's details (`AssistantPage::AgentDetails { agent, tab }`: `/assistant?agent=<id>&details=grants`, or `&details=skills` for skills), records audit metadata, and the specialist continues without the access. The rest of this section applies to involved work only.
+NyxBot is involved in a specialist turn only when the turn's admission snapshot says so: `ActiveTurn.report_to` names the exact NyxBot thread that assigned the work (`origin: orchestrator`, an `event` turn whose drained events are all bound to that same target, or the assigned action-card continuation described below), or `ActiveTurn.with_nyxbot` is set because the turn runs in a personal group whose current members include the owner's NyxBot. Everything else (a direct chat in the app or on a channel, a voice turn, a trigger run, a retry, an unassigned or superseded card continuation, an org group, any ambiguous, unbound or legacy event) is not involved, and ambiguity always resolves to "not involved". Non-involved specialist work never creates an access request, NyxBot event, message, outbox entry or card: an ungranted call returns a neutral, human-addressed `missing_access` result naming the scope and target, stating that no request was created and linking the agent's details (`AssistantPage::AgentDetails { agent, tab }`: `/assistant?agent=<id>&details=grants`, or `&details=skills` for skills), records audit metadata, and the specialist continues without the access. The rest of this section applies to involved work only.
 
 By default (`specialist_access_requests: denied`), an involved specialist's ungranted service or account call returns `access_request_denied`, records requester/target/scope/decision audit metadata, creates no acknowledgement and notifies the exact `report_to` thread for assigned work, or NyxBot's home thread for a personal group NyxBot is still in (membership is rechecked). The owner may opt into `routed_to_nyxbot`; only then does this section's acknowledgement flow apply: the call creates an acknowledgement with `decider: orchestrator`, the turn's `routing` (`assigned { report_to }` or `group_with_nyxbot { group_id }`, stored on the card at creation) and a bounded excerpt of the message that started the work.
 NyxID queues a `permission_requested` event on the card's `assigned` thread (a
@@ -438,11 +438,29 @@ keep their ordinary queued behavior. The marker remains until a NyxBot turn
 admits the notification; this does not guarantee successful skill attachment,
 which still requires the separate owner card.
 
+An owner-decided action-card continuation retains `ActiveTurn.report_to` when
+its `acknowledgement_id` names an allowed or used action card with
+`routing: assigned { report_to }`, the specialist thread's active assignment
+still names that target, and the owner's NyxBot destination remains live. The
+thread is a non-guest subagent outside groups, collaboration and automation,
+and every drained event is bound to that same target. An empty event set agrees
+with the assignment. A plain direct owner message clears the active assignment;
+a later card continuation cannot restore a superseded assignment. Other card
+continuations remain direct. This routing restores no permission or card authority.
+A legacy proxy-approval waiter completes in that same user continuation and its
+settled reply wakes the assigning NyxBot. A private v3 execution proposal retains
+the assignment on its bound decision event. After a fresh confirmed dispatch,
+the specialist continues with its own live grants to independently read back the
+cells and report the observed values. Replayed receipts, mixed or unbound events,
+and superseded assignments do not launch that assigned readback. Pending reviews
+settle with a waiting reply; they do not claim a completed edit or verification.
+
 ## 9. Waking agents: event turns
 
 `start_server_turn` reuses the browser turn machinery with the owner's identity.
 A specialist's NyxBot-assigned (or event-resumed) turn reports back to its
-`report_to` thread as a `subagent_settled` event; a direct chat never reports.
+`report_to` thread as a `subagent_settled` event. An assigned action-card
+continuation retains that route under §8; a direct chat never reports.
 Events queue on the thread (at most 20). When idle, an Event turn selects at
 most one message question; ordinary system events retain their existing drain
 policy and async-operation priority. Other turns can carry ordinary events, but
@@ -1998,7 +2016,9 @@ with an existing thread). Owner decisions remain as compact receipts with who,
 summary, risk and time. Browser continuations submit `acknowledgement_id`,
 validated against an allowed/used user decision in that conversation, persisted
 as optional `AssistantMessage.continuation_of`, and shown as “Continuing after
-your decision”. Agents explain the resulting action or skipped work in plain
+your decision”. Assigned action-card continuations retain the matching live
+assignment under §8, so execution and independent readback return to the assigning
+NyxBot thread. Unassigned and superseded continuations do not report to NyxBot. Agents explain the resulting action or skipped work in plain
 words, including skill/version/agent after attachment. Channel modes that ask
 retain “yes NNNN”. Deploy the frontend accepting `decided_by: access_mode`,
 `continuation_of` and routed `machine`/`saved_login` requests first, or together

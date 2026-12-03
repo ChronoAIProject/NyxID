@@ -332,7 +332,7 @@ export type NyxAgentAcknowledgement = z.infer<typeof nyxAgentAcknowledgementSche
 export const nyxAgentApprovalSchema = z.object({
   decision_destination: z.literal("originating_owner_chat").nullish(),
   execution_proposal: executionProposalSchema.nullish(),
-  status: z.enum(["pending", "approved", "rejected", "expired"]).optional(),
+  status: z.enum(["pending", "approved", "rejected", "expired", "cancelled"]).optional(),
   review_path: z.string().optional(),
   id: z.string(),
   service_slug: z.string(),

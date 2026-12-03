@@ -3,7 +3,7 @@ use super::*;
 use crate::models::assistant_message::{AssistantMessage, MessageAuthor};
 use crate::services::assistant_nyxagent as engine;
 
-pub(crate) const READINESS: &str = "permissions:execution-owner-continuation-v2";
+pub(crate) const READINESS: &str = "permissions:execution-owner-continuation-v3";
 
 /// Match the engine's effective lease: an explicit date wins, including an
 /// expired date; only null/missing leases fall back to started_at plus the TTL.
@@ -20,7 +20,11 @@ pub(in crate::services::execution_permission_dispatch) fn unexpired_turn() -> Do
 /// Match typed authority fields independently of BSON document key order.
 /// A null optional value also matches its previously readable missing form;
 /// required root/source identities retain their exact non-null values.
-fn current_task_filter(task: &TaskAdmission) -> AppResult<Document> {
+pub(super) fn current_task_filter(task: &TaskAdmission) -> AppResult<Document> {
+    task_filter("active_turn.execution_task", task)
+}
+
+fn task_filter(prefix: &str, task: &TaskAdmission) -> AppResult<Document> {
     fn fields(filter: &mut Document, prefix: &str, expected: Document) {
         for (field, value) in expected {
             let path = format!("{prefix}.{field}");
@@ -38,7 +42,7 @@ fn current_task_filter(task: &TaskAdmission) -> AppResult<Document> {
         expected.insert("channel_source", bson::Bson::Null);
     }
     let mut filter = Document::new();
-    fields(&mut filter, "active_turn.execution_task", expected);
+    fields(&mut filter, prefix, expected);
     Ok(filter)
 }
 
@@ -59,7 +63,7 @@ pub(super) fn release_filter(chat: &acks::ChatAuthority) -> AppResult<Option<Doc
         "execution_proposal.v1.task.epoch": task.epoch,
         "execution_proposal.v1.task.actor_user_id": &task.actor_user_id,
         "execution_proposal.v1.state": "completed",
-        "execution_proposal.v1.owner_continuation.version": {"$in": [1, 2]},
+        "execution_proposal.v1.owner_continuation.version": {"$in": [1, 2, 3]},
         "execution_proposal.v1.owner_continuation.blocked": {"$ne": true},
         "execution_proposal.v1.owner_continuation.released_turn_id": turn,
     })))
@@ -70,24 +74,15 @@ tokio::task_local! {
     pub(crate) static FAIL_BEFORE_RELEASE: bool;
     pub(crate) static FAIL_AFTER_RELEASE: bool;
     pub(crate) static FAIL_AFTER_RECEIPT: bool;
-    pub(crate) static RECEIPT_INTERRUPTION: std::sync::Arc<std::sync::Mutex<Vec<ReceiptInterruption>>>;
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ReceiptInterruption {
-    pub request_id: String,
-    pub turn_id: String,
-    pub claim_id: String,
+    pub(crate) static FAIL_BEFORE_SEND: bool;
+    pub(crate) static BEFORE_EFFECT_CLAIM: super::ModelApprovalHook;
 }
 
 pub(crate) enum ResumeOutcome {
     Receipt(String),
-    Continue(OwnerContinuation),
-    /// Assigned v5 readback uses the specialist's own normal grants, never an owner release.
+    Continue(Box<OwnerContinuation>),
     SpecialistReadback {
         instruction: String,
-        /// Exact fresh failed attempt only; unrelated historical receipts never set it.
         provider_notice: Option<&'static str>,
     },
 }
@@ -97,173 +92,49 @@ impl ResumeOutcome {
     pub(crate) fn into_text(self) -> String {
         match self {
             Self::Receipt(text) => text,
-            Self::Continue(continuation) => continuation.receipt_text,
             Self::SpecialistReadback { instruction, .. } => instruction,
+            Self::Continue(continuation) => continuation.receipt_text,
         }
     }
 }
 
-/// Bind every actionable member before any provider call. This prevents a crash
-/// at the first success from leaving an unprocessed sibling free to form a new,
-/// smaller release batch. Stored IDs remain evidence, never runnable events.
+/// Bind fresh decision groups and atomically join compatible retained proofs.
+/// Stored sibling IDs remain evidence and never enter executable resume.
 pub(super) async fn bind_batch(
     state: &crate::AppState,
     row: &AssistantConversation,
     requests: &[ApprovalRequest],
+    batch: &[String],
     typed_wake: bool,
-) -> AppResult<bool> {
-    let batch = pending_cohort(requests)?;
-    let mut candidates = Vec::new();
-    for request in requests {
-        let p = proposal(request)?;
-        let version = AssistantVersion::of(request)?;
-        if request.status == "approved"
-            && matches!(p.state.as_str(), "queued" | "preparing")
-            && p.owner_continuation.is_none()
-            && eligible(row, p, version)
-        {
-            candidates.push((request.id.clone(), version));
-        }
-    }
-    if candidates.is_empty()
-        || !matches!(crate::services::security_readiness_service::serving_report(&state.db, READINESS)
-            .await, Ok(report) if report.serving_ready)
-    {
-        return Ok(false);
-    }
-    let turn = row.active_turn.as_ref().ok_or_else(refused)?;
-    let task = turn.execution_task.as_ref().ok_or_else(refused)?;
-    if state
-        .db
-        .collection::<Document>("assistant_messages")
-        .find_one(doc! {
-            "_id":&task.task.root_id, "user_id":&row.user_id, "conversation_id":&row.id,
-            "execution_dispatch_evidence_version":2,
-        })
-        .projection(doc! {"_id":1})
-        .await?
-        .is_none()
-    {
-        // An older task cannot prove effects or the purity of earlier wakes.
-        return Ok(false);
-    }
-    let mut session = state.db.client().start_session().await?;
-    session.start_transaction().and_run((&state.db, row, task, &candidates, &batch),
-        |session, (db, row, task, candidates, batch)| Box::pin(async move {
-            let result: AppResult<()> = async {
-                let mut filter = engine::WorkerFence::capture(row)?.filter();
-                filter.extend(current_task_filter(task)?);
-                filter.extend(doc! {"credential_api_key_id":&row.credential_api_key_id,
-                    "active_turn.stop_requested":false, "$expr":unexpired_turn()});
-                if db.collection::<Document>("assistant_conversations").update_one(filter,
-                    doc! {"$inc":{"execution_dispatch_fence":1_i64}})
-                    .session(&mut *session).await?.matched_count != 1 { return Err(refused()); }
-                for (id, version) in candidates.iter() {
-                    if db.collection::<Document>(REQUESTS).update_one(version.selector(doc! {
-                        "_id":id, "user_id":&row.user_id, "status":"approved",
-                        "execution_proposal.v1.key_id":&row.credential_api_key_id,
-                        "execution_proposal.v1.conversation_id":&row.id,
-                        "execution_proposal.v1.task.task":bson::to_bson(&task.task).map_err(encoding)?,
-                        "execution_proposal.v1.task.epoch":task.epoch,
-                        "execution_proposal.v1.state":{"$in":["queued","preparing"]},
-                        "execution_proposal.v1.owner_continuation":null,
-                    }), version.update(doc! {"$set":{"execution_proposal.v1.owner_continuation":{
-                        "version":2, "batch":*batch, "blocked":!typed_wake,
-                        "released_turn_id":bson::Bson::Null,
-                    }}})).session(&mut *session).await?.matched_count != 1 {
-                        // A duplicate resume may observe the unbound snapshot
-                        // before another live caller commits this exact cohort.
-                        // Keep its marker (including later blocked/released state)
-                        // intact and reload it after this transaction.
-                        let existing = db.collection::<ApprovalRequest>(REQUESTS)
-                            .find_one(version.selector(doc! {
-                                "_id":id, "user_id":&row.user_id, "status":"approved",
-                                "execution_proposal.v1.key_id":&row.credential_api_key_id,
-                                "execution_proposal.v1.conversation_id":&row.id,
-                                "execution_proposal.v1.task.task":bson::to_bson(&task.task).map_err(encoding)?,
-                                "execution_proposal.v1.task.epoch":task.epoch,
-                                "execution_proposal.v1.owner_continuation.version":2,
-                                "execution_proposal.v1.owner_continuation.batch":*batch,
-                            })).session(&mut *session).await?;
-                        if existing.is_none() { return Err(conflict()); }
-                    }
-                }
-                Ok(())
-            }.await;
-            crate::services::api_key_mutation_service::transaction_result(result)
-        })).await.map_err(crate::services::api_key_mutation_service::map_transaction_error)?;
-    Ok(true)
-}
-
-/// Completed receipts already released or delivered cannot block fresh work.
-/// Every other admitted decision stays in the cohort, including failures/waits.
-pub(super) fn pending_cohort(requests: &[ApprovalRequest]) -> AppResult<Vec<String>> {
-    let mut cohort = Vec::new();
-    for request in requests {
-        let p = proposal(request)?;
-        if p.state == "completed"
-            && (p.delivered_turn_id.is_some()
-                || p.owner_continuation
-                    .as_ref()
-                    .is_some_and(|r| r.released_turn_id.is_some()))
-        {
-            continue;
-        }
-        cohort.push(request.id.clone());
-    }
-    cohort.sort();
-    cohort.dedup();
-    Ok(cohort)
-}
-
-/// Serialize pre-send and recovery mutations against Stop, worker loss,
-/// credential replacement and MongoDB-time lease expiry.
-pub(super) async fn fence_worker(
-    db: &Database,
-    session: &mut ClientSession,
-    row: &AssistantConversation,
-) -> AppResult<()> {
-    let mut filter = engine::WorkerFence::capture(row)?.filter();
-    filter.extend(doc! {
-        "credential_api_key_id": &row.credential_api_key_id,
-        "active_turn.stop_requested": false,
-        "$expr": unexpired_turn(),
-    });
-    if db
-        .collection::<Document>("assistant_conversations")
-        .update_one(filter, doc! {"$inc": {"execution_dispatch_fence": 1_i64}})
-        .session(session)
-        .await?
-        .matched_count
-        != 1
-    {
-        return Err(refused());
-    }
-    Ok(())
+) -> AppResult<Option<bool>> {
+    super::batch::admit(state, row, requests, batch, typed_wake).await
 }
 
 pub(super) struct Receipt {
     pub id: String,
     pub version: AssistantVersion,
     pub claim_id: String,
+    pub batch_turn_id: String,
+    pub original_batch: Vec<String>,
+    pub handoff_turn_id: String,
 }
 
 /// Server-only, never serialized or logged. It carries no new execution authority.
 pub(crate) struct OwnerContinuation {
+    turn_authority: super::batch::TurnAuthority,
     pub original_request: String,
     pub tool_results: String,
     receipt_text: String,
     receipts: Vec<Receipt>,
 }
 
-pub(super) fn eligible(
+/// Optional v2 evidence is limited to the personal owner lanes that can use it.
+/// This predicate performs no readiness or database reads.
+pub(in crate::services::execution_permission_dispatch) fn owner_task(
     row: &AssistantConversation,
-    p: &Proposal,
-    version: AssistantVersion,
-) -> bool {
-    let Some(turn) = row.active_turn.as_ref() else {
-        return false;
-    };
+) -> Option<&TaskAdmission> {
+    let turn = row.active_turn.as_ref()?;
+    let task = turn.execution_task.as_ref()?;
     if row.guest_turn
         || row.shared_agent_thread
         || row.agent_owner_id.is_some()
@@ -274,13 +145,41 @@ pub(super) fn eligible(
         || row.invocation_controlled
         || row.voice_parent_conversation_id.is_some()
         || turn.voice_request_id.is_some()
+        || turn.automation_work.is_some()
         || turn.trigger_run_id.is_some()
         || turn.invocation_id.is_some()
         || turn.platform_origin.is_some()
         || turn.channel_adapter_origin.is_some()
-        || p.report_to.is_some()
+        || turn.report_to.is_some()
+        || task.task.root_kind != TaskRootKind::Message
+        || task.actor_user_id != row.user_id
+    {
+        return None;
+    }
+    match &task.channel_source {
+        Some(source) if source.conversation_id == row.id => Some(task),
+        None if row.channel.is_none()
+            && row.reply_channel.is_none()
+            && turn.asked_from.is_none()
+            && turn.also_deliver.is_empty() =>
+        {
+            Some(task)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn eligible(
+    row: &AssistantConversation,
+    p: &Proposal,
+    version: AssistantVersion,
+) -> bool {
+    let Some(task) = owner_task(row) else {
+        return false;
+    };
+    if p.report_to.is_some()
         || p.source_credential_id.is_some()
-        || p.task.task.root_kind != TaskRootKind::Message
+        || p.task != *task
         || p.contract.subject.lane != ExecutionLane::Owner
         || p.contract.subject.actor_user_id != row.user_id
         || !matches!(&p.contract.subject.principal, Principal::Agent(id) if row.agent_id.as_ref() == Some(id))
@@ -298,8 +197,6 @@ pub(super) fn eligible(
                 && user_id == &row.user_id
                 && row.channel.is_none()
                 && row.reply_channel.is_none()
-                && turn.asked_from.is_none()
-                && turn.also_deliver.is_empty()
         }
         _ => false,
     }
@@ -314,6 +211,22 @@ fn source_filter(row: &AssistantConversation) -> AppResult<Document> {
     let mut filter = tasks::live_filter(task)?;
     filter.extend(doc! {
         "conversation_id": &row.id, "user_id": &row.user_id,
+        "role": "user", "author": "owner",
+        "origin": if task.channel_source.is_some() { "channel" } else { "user" },
+    });
+    Ok(filter)
+}
+
+/// Stable original authority independent of whether its task can still execute.
+/// Receipt cancellation may cross the deadline, but cannot adopt a changed root.
+pub(super) fn original_task_filter(row: &AssistantConversation) -> AppResult<Document> {
+    let task = owner_task(row).ok_or_else(refused)?;
+    if task.version != VERSION || task.epoch < 1 || task.cancelled {
+        return Err(refused());
+    }
+    let mut filter = task_filter("execution_task", task)?;
+    filter.extend(doc! {
+        "_id": &task.task.root_id, "conversation_id": &row.id, "user_id": &row.user_id,
         "role": "user", "author": "owner",
         "origin": if task.channel_source.is_some() { "channel" } else { "user" },
     });
@@ -359,11 +272,61 @@ pub(super) async fn prepare(
         json!({"request_ids": receipts.iter().map(|receipt| &receipt.id).collect::<Vec<_>>(), "result": result})
     );
     Ok(OwnerContinuation {
+        turn_authority: super::batch::TurnAuthority::capture(row)?,
         original_request: message.text,
         tool_results,
         receipt_text,
         receipts,
     })
+}
+
+/// Serialize exact credential revocation/rotation without redundant decryption.
+pub(super) async fn fence_credential(
+    db: &Database,
+    session: &mut ClientSession,
+    row: &AssistantConversation,
+    key_hash: &str,
+) -> AppResult<()> {
+    // Rotation/revocation changes or removes this exact relationship.
+    // Writing it in the release transaction serializes those mutations
+    // without decrypting redundant ciphertext a second time.
+    if db
+        .collection::<Document>("assistant_agent_credentials")
+        .update_one(
+            doc! {
+                "user_id": &row.user_id, "conversation_id": &row.id,
+                "api_key_id": &row.credential_api_key_id,
+            },
+            doc! {"$inc": {"execution_dispatch_fence": 1_i64}},
+        )
+        .session(&mut *session)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(refused());
+    }
+    if db
+        .collection::<Document>("api_keys")
+        .update_one(
+            doc! {
+                "_id": &row.credential_api_key_id, "user_id": &row.user_id, "is_active": true,
+                "key_hash": key_hash,
+                "$expr": {"$or": [
+                    {"$eq": [{"$ifNull": ["$expires_at", bson::Bson::Null]}, bson::Bson::Null]},
+                    {"$gt": ["$expires_at", "$$NOW"]},
+                ]},
+            },
+            doc! {"$inc": {"execution_dispatch_fence": 1_i64}},
+        )
+        .session(&mut *session)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 impl OwnerContinuation {
@@ -382,57 +345,26 @@ impl OwnerContinuation {
         crate::services::security_readiness_service::require_serving(&state.db, READINESS).await?;
         let turn = row.active_turn.as_ref().ok_or_else(refused)?;
         let task = turn.execution_task.as_ref().ok_or_else(refused)?;
-        if credential.api_key_id != row.credential_api_key_id || credential.raw_key.is_empty() {
+        if super::batch::TurnAuthority::capture(row)? != self.turn_authority
+            || credential.api_key_id != row.credential_api_key_id
+            || credential.raw_key.is_empty()
+        {
             return Err(refused());
         }
         let key_hash = crate::crypto::token::hash_token(credential.raw_key.as_str());
         let mut session = state.db.client().start_session().await?;
         let result = session.start_transaction().and_run(
-            (&state.db, row, turn, task, &self.receipts, &key_hash),
-            |session, (db, row, turn, task, receipts, key_hash)| Box::pin(async move {
+            (&state.db, row, turn, task, &self.receipts, &key_hash, &self.turn_authority),
+            |session, (db, row, turn, task, receipts, key_hash, authority)| Box::pin(async move {
                 let result: AppResult<bool> = async {
+                    authority.fence(db, session).await?;
                     tasks::fence(db, session, task).await?;
                     let mut root = source_filter(row)?;
                     root.insert("execution_dispatch_evidence_version", 2);
                     if db.collection::<Document>("assistant_messages").update_one(root,
                         doc! {"$inc":{"execution_dispatch_fence":1_i64}})
                         .session(&mut *session).await?.matched_count != 1 { return Err(refused()); }
-                    let mut filter = engine::WorkerFence::capture(row)?.filter();
-                    filter.extend(current_task_filter(task)?);
-                    filter.extend(doc! {
-                        "active_turn.stop_requested": false,
-                        "credential_api_key_id": &row.credential_api_key_id,
-                        "$expr": unexpired_turn(),
-                        "model": &row.model, "agent_id": &row.agent_id,
-                    });
-                    if db.collection::<Document>("assistant_conversations")
-                        .update_one(filter, doc! {"$inc": {"execution_dispatch_fence": 1_i64}})
-                        .session(&mut *session).await?.matched_count != 1
-                    {
-                        return Err(refused());
-                    }
-                    // Rotation/revocation changes or removes this exact relationship.
-                    // Writing it in the release transaction serializes those mutations
-                    // without decrypting redundant ciphertext a second time.
-                    if db.collection::<Document>("assistant_agent_credentials").update_one(doc! {
-                        "user_id": &row.user_id, "conversation_id": &row.id,
-                        "api_key_id": &row.credential_api_key_id,
-                    }, doc! {"$inc": {"execution_dispatch_fence": 1_i64}})
-                        .session(&mut *session).await?.matched_count != 1 {
-                        return Err(refused());
-                    }
-                    if db.collection::<Document>("api_keys").update_one(doc! {
-                        "_id": &row.credential_api_key_id, "user_id": &row.user_id, "is_active": true,
-                        "key_hash": *key_hash,
-                        "$expr": {"$or": [
-                            {"$eq": [{"$ifNull": ["$expires_at", bson::Bson::Null]}, bson::Bson::Null]},
-                            {"$gt": ["$expires_at", "$$NOW"]},
-                        ]},
-                    }, doc! {"$inc": {"execution_dispatch_fence": 1_i64}})
-                        .session(&mut *session).await?.matched_count != 1
-                    {
-                        return Err(refused());
-                    }
+                    fence_credential(db,session,row,key_hash).await?;
                     if db.collection::<Document>("assistant_agents").update_one(doc! {
                         "_id": &row.agent_id, "user_id": &row.user_id, "destroyed_at": null,
                     }, doc! {"$inc": {"execution_dispatch_fence": 1_i64}})
@@ -444,7 +376,8 @@ impl OwnerContinuation {
                     batch.sort();
                     batch.dedup();
                     for receipt in receipts.iter() {
-                        let filter = receipt.version.selector(doc! {
+                        let mut exact_task = task_filter("execution_proposal.v1.task", task)?;
+                        exact_task.extend(doc! {
                             "_id": &receipt.id, "user_id": &row.user_id, "status": "approved",
                             "activity_outcome": "completed",
                             "execution_proposal.v1.state": "completed",
@@ -456,11 +389,19 @@ impl OwnerContinuation {
                             "execution_proposal.v1.delivery_abandoned": {"$ne": true},
                             "execution_proposal.v1.result": {"$ne": null},
                             "execution_proposal.v1.delivered_turn_id": null,
-                            "execution_proposal.v1.owner_continuation.version": 2,
-                            "execution_proposal.v1.owner_continuation.batch": &batch,
+                            "execution_proposal.v1.owner_continuation.version": 3,
+                            "execution_proposal.v1.owner_continuation.batch": &receipt.original_batch,
+                            "execution_proposal.v1.owner_continuation.handoff.version": 1,
+                            "execution_proposal.v1.owner_continuation.handoff.request_ids": &batch,
+                            "execution_proposal.v1.owner_continuation.handoff.turn_id": &receipt.handoff_turn_id,
+                            "execution_proposal.v1.owner_continuation.admission_handoff.version": 1,
+                            "execution_proposal.v1.owner_continuation.admission_handoff.request_ids": &batch,
+                            "execution_proposal.v1.owner_continuation.admission_handoff.turn_id": &receipt.handoff_turn_id,
+                            "execution_proposal.v1.owner_continuation.batch_turn_id": &receipt.batch_turn_id,
                             "execution_proposal.v1.owner_continuation.blocked": {"$ne": true},
                             "execution_proposal.v1.owner_continuation.released_turn_id": null,
                         });
+                        let filter = receipt.version.selector(exact_task);
                         let update = receipt.version.update(doc! {"$set": {
                             "execution_proposal.v1.owner_continuation.released_turn_id": &turn.turn_id,
                         }});
@@ -483,31 +424,12 @@ impl OwnerContinuation {
     }
 }
 
-/// A mixed wake is a terminal receipt, including if it crashes before settlement.
-pub(super) async fn withhold(
-    db: &Database,
-    row: &AssistantConversation,
-    receipts: &[Receipt],
-) -> AppResult<()> {
-    let mut session = db.client().start_session().await?;
-    session.start_transaction().await?;
-    fence_worker(db, &mut session, row).await?;
-    for receipt in receipts {
-        db.collection::<Document>(REQUESTS)
-            .update_one(
-                receipt.version.selector(doc! {
-                    "_id": &receipt.id,
-                    "execution_proposal.v1.claim_id": &receipt.claim_id,
-                    "execution_proposal.v1.owner_continuation.version": {"$in": [1, 2]},
-                    "execution_proposal.v1.owner_continuation.released_turn_id": null,
-                }),
-                receipt.version.update(doc! {"$set": {
-                    "execution_proposal.v1.owner_continuation.blocked": true,
-                }}),
-            )
-            .session(&mut session)
-            .await?;
-    }
-    session.commit_transaction().await?;
-    Ok(())
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReceiptInterruption {
+    pub request_id: String,
+    pub turn_id: String,
+    pub claim_id: String,
 }
+#[cfg(test)]
+tokio::task_local! { pub(crate) static RECEIPT_INTERRUPTION: std::sync::Arc<std::sync::Mutex<Vec<ReceiptInterruption>>>; }

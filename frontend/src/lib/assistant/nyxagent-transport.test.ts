@@ -1502,7 +1502,7 @@ it.each(["approved", "rejected", "expired"] as const)("returns a %s proxy approv
   const approval = {
     id: "old-request", status: "pending" as const, service_slug: "google-sheets", service_name: "Google Sheets",
     summary: "POST /v4/spreadsheets", approval_mode: "per_request" as const, agent_key_prefix: "",
-    created_at: reset, expires_at: "2026-09-17T00:05:00Z",
+    created_at: reset, expires_at: "2099-09-17T00:05:00Z",
   };
   page.approval_history = [approval];
   globalThis.__nyxidAssistantHttpMock = () => json(page);
@@ -3069,4 +3069,19 @@ it("keeps model approval guidance and settings link in the saved failed reply", 
   render(createElement(ChatMessageList, { session: reloaded.session(id), bottomInset: 0 }));
   expect(screen.getAllByText(storedError("model_approval_required"))[0]).toBeVisible();
   expect(screen.getByRole("link", { name: "https://example.test/approvals/settings" })).toHaveAttribute("href", "https://example.test/approvals/settings");
+});
+
+
+it.each(["elapsed", "cancelled", "completed-proposal"])("keeps %s approvals at their historical position instead of the pending tail", async (state) => {
+  const page = history();
+  const approval = { id: "old-write", status: state === "cancelled" ? "cancelled" as const : "pending" as const, service_slug: "sheets", service_name: "Sheets", summary: "Update one cell", approval_mode: "per_request" as const, agent_key_prefix: "", created_at: start, expires_at: state === "elapsed" ? "2000-01-01T00:00:00Z" : "2099-01-01T00:00:00Z",
+    ...(state === "completed-proposal" ? { execution_proposal: { version: 3, supported: true, revision: 1, state: "completed", can_decide: false, review_path: "/assistant?c=original&card=old-write", review: null, choices: [], grant_id: null, failure_code: null } } : {}),
+  };
+  page.approval_history = [approval];
+  globalThis.__nyxidAssistantHttpMock = () => json(page);
+  const transport = new NyxAgentTransport();
+  await transport.history(id);
+  const messages = transport.session(id).messages;
+  expect(messages.findIndex((row) => row.id === "nyxagent-approval:old-write")).toBeLessThan(messages.findIndex((row) => row.id === page.messages.at(-1)!.id));
+  expect(transport.isRunning(id)).toBe(false);
 });

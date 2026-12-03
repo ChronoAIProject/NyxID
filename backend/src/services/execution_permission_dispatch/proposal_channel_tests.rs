@@ -25,6 +25,14 @@ async fn channel_turn_transport(
     name: &str,
     transport: &str,
 ) -> (Fixture, AssistantConversation, String) {
+    channel_turn_transport_with_expiry(name, transport, None).await
+}
+
+async fn channel_turn_transport_with_expiry(
+    name: &str,
+    transport: &str,
+    lifetime: Option<chrono::Duration>,
+) -> (Fixture, AssistantConversation, String) {
     let whatsapp = transport == "native-whatsapp";
     let native = transport == "native" || whatsapp;
     let platform = if whatsapp {
@@ -134,7 +142,8 @@ async fn channel_turn_transport(
         target_ciphertext: None,
         target_expires_at: None,
     };
-    db.collection::<Document>("nyxbot_events").insert_one(doc!{"_id":&event,"channel_id":&id,"user_id":&f.owner,"partition":&partition,"event_id":"original-provider-event","delivery":bson::to_bson(&delivery).unwrap(),"status":"running","created_at":now,"expires_at":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::hours(24))}).await.unwrap();
+    db.collection::<Document>("nyxbot_events").insert_one(doc!{"_id":&event,"channel_id":&id,"user_id":&f.owner,"partition":&partition,"event_id":"original-provider-event","delivery":bson::to_bson(&delivery).unwrap(),"status":"running","created_at":now,"expires_at":bson::DateTime::from_chrono(Utc::now()+lifetime.unwrap_or(chrono::Duration::hours(24)))}).await.unwrap();
+
     if sealed {
         let target = event_record::seal(
             keys,
@@ -1909,9 +1918,14 @@ async fn migration_channel_sheets_range_inputs_review_readback_and_exact_origina
         assert_eq!(scope.operations.len(), 1);
         assert_eq!(
             scope.operations[0].rule.path_template,
-            "/v4/spreadsheets/book/values/Sheet1!A1:B2"
+            "/{segment0}/{segment1}/{segment2}/{segment3}/{segment4}"
         );
-        assert!(scope.operations[0].inputs.is_some());
+        assert_eq!(
+            scope.operations[0].inputs.as_ref().unwrap().path["segment4"],
+            nyxid_permissions::ValueRule::Exact {
+                value: json!("Sheet1!A1:B2")
+            }
+        );
         assert!(f.server.received_requests().await.unwrap().is_empty());
         approve(&f, &write, "persistent").await;
         finish(&f, &row, "Review in NyxID").await;

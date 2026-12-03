@@ -3483,6 +3483,7 @@ async fn collaboration_model_runtime_uses_requester_key_and_refuses_after_revoca
     let context = worker::owner_context(row).unwrap();
     let (sender, _) = tokio::sync::broadcast::channel(256);
     let mut events = worker::Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -3696,6 +3697,7 @@ async fn execution_permission_group_roots_bind_requester_audience_and_cancel_at_
         Some(chat),
         &key.id,
         dispatch::Effect {
+            rest_path: None,
             connection: &connection,
             owner: &f.member,
             target: &target,

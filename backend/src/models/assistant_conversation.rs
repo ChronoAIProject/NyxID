@@ -484,6 +484,12 @@ pub struct EngineWorkerInstance {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StreamReply {
+    /// Actual producing request; absence is the retained foreground expectation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_key: Option<String>,
+    /// Exact retained permission identity; absent on ordinary/historical streams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_authority: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream: Option<SubscriberCheckpoint>,
     pub message_id: String,
@@ -514,6 +520,13 @@ pub struct OutputPartLength {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackgroundRefusal {
+    pub window_key: String,
+    pub status: u16,
+    pub code: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActiveTurn {
     /// Personal supervisor source captured transactionally at delegation admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -521,6 +534,18 @@ pub struct ActiveTurn {
     /// Irreversible exact-effect send markers for this delegated turn only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supervisor_sends: Vec<String>,
+    /// Server-authored scope survives event drift and an authorized foreground downgrade.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub execution_permission_resume: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_refusal: Option<BackgroundRefusal>,
+    /// Durable provisional unsent IDs, retained across a later batch expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_local_retirements: Option<Vec<String>>,
+    /// Only an observed, fenced whole-batch expiry makes delivery exclusive.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub execution_local_only: bool,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_task_source: Option<super::assistant_group_task::ProposalSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -726,6 +751,9 @@ pub struct ExecutionAttempt {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestartAdmission {
+    /// A fenced local terminal disposition; retained material cannot be replayed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_recovery_unavailable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continued_after_restart: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -780,6 +808,8 @@ pub struct ThreadSecretFence {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReattachWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_authority: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub channel_capacity_retry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

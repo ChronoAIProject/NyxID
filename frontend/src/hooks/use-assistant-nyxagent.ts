@@ -294,17 +294,18 @@ export function useNyxAgentAssistantChat({
     }
   });
 
-  const approvalDecision = useDecideApproval();
+  const { mutateAsync: applyApprovalDecision } = useDecideApproval();
   const decideApproval = useCallback(
     async (requestId: string, approved: boolean) => {
       try {
-        await approvalDecision.mutateAsync({ requestId, approved });
+        await applyApprovalDecision({ requestId, approved });
       } finally {
-        await queryClient.invalidateQueries({ queryKey: historyKey });
+        await queryClient.invalidateQueries({
+          queryKey: nyxBotQueryKeys.history(userId, selectedConversationId),
+        }, { cancelRefetch: false });
       }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [approvalDecision.mutateAsync, queryClient, selectedConversationId, userId],
+    [applyApprovalDecision, queryClient, selectedConversationId, userId],
   );
 
   return {

@@ -9,20 +9,35 @@ use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+mod batch;
 pub(crate) mod continuation;
-pub(crate) mod effects;
+pub(in crate::services::execution_permission_dispatch) mod effects;
 mod lifecycle;
+mod local;
 #[cfg(test)]
 pub(crate) mod owner_lookup_test;
+
 mod presentation;
 pub(crate) mod record;
 mod resume;
 use record::{Arm, Field, Slot};
 pub(crate) mod v2;
 pub(crate) mod v3;
+#[cfg(test)]
+pub(crate) use batch::legacy_window_identity_for_test;
+pub(crate) use batch::{
+    checkpoint_identity, completion_identity, fence_checkpoint,
+    fence_settlement as fence_retained_settlement, filter_decisions,
+    record_admission as record_owner_admission, retained_identity_matches, retained_turn,
+    window_identity,
+};
 pub(crate) use continuation::ResumeOutcome;
+pub(crate) use effects::ensure_indexes as ensure_owner_continuation_indexes;
+
 pub(crate) use lifecycle::{cancel_in_session, sweep};
 pub(crate) use presentation::delivery_notice;
+#[cfg(test)]
+pub(crate) use resume::{RESUME_BOUNDARY, ResumeBoundaryHook};
 pub(crate) use resume::{Resume, result_for_human, resume_turn};
 use v3::{AssistantVersion, assistant_selector};
 pub(crate) const READINESS: &str = "permissions:execution-authoring-v1";
@@ -129,20 +144,21 @@ pub(super) fn reusable_shape(
 }
 
 fn retain(effect: &Effect<'_>, context: &RequestContext) -> Result<PreparedEffect, &'static str> {
-    if effect.target.target_id.is_some() || effect.target.service.slug == "llm-openai-codex" {
+    if effect.target.service.slug == "llm-openai-codex" {
         return Err("destination_not_retainable");
     }
-    // Replay enters the REST core with the original prepared path. Do not
-    // promise recovery for paths requiring URI encoding or a second decoding
-    // pass (typed MCP paths may already contain encoded parameters).
-    if !effect.path.is_ascii()
-        || effect
-            .path
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b == b'%')
+    if super::effect_path(
+        effect.path,
+        effect.endpoint,
+        Some(context),
+        effect.rest_path,
+    )
+    .map_err(|_| "path_not_retainable")?
+    .is_none()
     {
         return Err("path_not_retainable");
     }
+    retainable_path(effect.path)?;
     if effect.body.len() > MAX_PAYLOAD {
         return Err("payload_too_large");
     }
@@ -165,6 +181,11 @@ fn retain(effect: &Effect<'_>, context: &RequestContext) -> Result<PreparedEffec
     }
     Ok(PreparedEffect {
         supervisor: context.supervisor.get().cloned(),
+        destination: Some(crate::models::execution_proposal::PreparedDestination {
+            target_id: effect.target.target_id.clone(),
+            origin: effect.target.base_url.clone(),
+        }),
+
         generated_correlation: context.generated_correlation.get().cloned(),
         connection: effect.connection.into(),
         catalog: effect.target.service.id.clone(),
@@ -176,19 +197,98 @@ fn retain(effect: &Effect<'_>, context: &RequestContext) -> Result<PreparedEffec
         endpoint: effect.endpoint.map(str::to_owned),
     })
 }
+
+fn retainable_path(path: &str) -> Result<(), &'static str> {
+    let invalid = || "path_not_retainable";
+    if !path.is_ascii()
+        || path
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return Err(invalid());
+    }
+    // This parser validates every %HH and refuses encoded separators, nested
+    // encodings and decoded dot segments. It is validation only: keep the
+    // original forwarding bytes in the encrypted effect and its digest.
+    CanonicalPath::from_mcp_built(path).map_err(|_| invalid())?;
+    let decoded = urlencoding::decode(path).map_err(|_| invalid())?;
+    if !decoded.is_ascii()
+        || decoded
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
 fn scope(
     effect: &Effect<'_>,
+    context: &RequestContext,
+    endpoint: Option<&Document>,
     reusable: bool,
 ) -> AppResult<crate::models::agent_operation_scope::AgentOperationScope> {
     use crate::models::agent_operation_scope::{AgentOperationScope, ScopedOperation};
-    if effect.path.contains(['{', '}', '*']) {
-        return Err(conflict());
-    }
-    let path = if effect.endpoint.is_some() {
-        CanonicalPath::from_mcp_built(effect.path)?
+    use crate::models::downstream_service::{ProxyOperationRule, ProxyPathConstraint};
+    use crate::services::proxy_authorization;
+    let path = super::effect_path(
+        effect.path,
+        effect.endpoint,
+        Some(context),
+        effect.rest_path,
+    )?
+    .ok_or_else(conflict)?;
+    let rule = if let Some(endpoint) = endpoint {
+        let endpoint: crate::models::service_endpoint::ServiceEndpoint =
+            bson::from_document(endpoint.clone()).map_err(encoding)?;
+        if !endpoint.method.eq_ignore_ascii_case(effect.method) {
+            return Err(conflict());
+        }
+        proxy_authorization::rule_from_endpoint(
+            &endpoint.method,
+            &endpoint.path,
+            endpoint.parameters.as_ref(),
+        )?
     } else {
-        CanonicalPath::from_rest_decoded(effect.path)?
+        // Concrete data never enters the admin template grammar. Existing exact
+        // path-value rules pin each generated capture, including ':' and '('.
+        // MultiSegment permits literal colons without inventing a custom verb;
+        // exact single-segment values prevent it from widening the request.
+        let concrete = path.as_policy_path();
+        let mut rule = ProxyOperationRule {
+            method: effect.method.into(),
+            path_template: "/".into(),
+            ..Default::default()
+        };
+        if concrete != "/" {
+            rule.path_template = format!(
+                "/{}",
+                concrete[1..]
+                    .split('/')
+                    .enumerate()
+                    .map(|(index, _)| {
+                        let name = format!("segment{index}");
+                        rule.path_parameter_constraints
+                            .insert(name.clone(), ProxyPathConstraint::MultiSegment);
+                        format!("{{{name}}}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+            );
+        }
+        rule
     };
+    let arguments = proxy_authorization::match_path_arguments(&rule, &path).ok_or_else(conflict)?;
+    let path_inputs = arguments
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.clone(),
+                nyxid_permissions::ValueRule::Exact {
+                    value: json!(value),
+                },
+            )
+        })
+        .collect();
     let mut query = std::collections::BTreeMap::new();
     for (k, v) in url::form_urlencoded::parse(effect.query.unwrap_or("").as_bytes()) {
         if query
@@ -211,38 +311,73 @@ fn scope(
             value: serde_json::from_slice(effect.body).map_err(encoding)?,
         })
     };
-    let inputs = reusable.then_some(nyxid_permissions::values::InputRules {
-        path: Default::default(),
-        query: Some(query),
-        body,
-    });
-    if let Some(inputs) = &inputs {
-        inputs
-            .validate(effect.method, &Default::default())
-            .map_err(|_| conflict())?;
-        inputs
-            .check(
-                &Default::default(),
-                effect.query,
-                effect.body,
-                effect.content_type,
-            )
-            .map_err(|_| conflict())?;
-    }
+    let inputs = nyxid_permissions::values::InputRules {
+        path: path_inputs,
+        query: reusable.then_some(query),
+        body: if reusable { body } else { None },
+    };
+    inputs
+        .validate(
+            effect.method,
+            &arguments.keys().map(String::as_str).collect(),
+        )
+        .map_err(|_| conflict())?;
+    inputs
+        .check(&arguments, effect.query, effect.body, effect.content_type)
+        .map_err(|_| conflict())?;
+
     Ok(AgentOperationScope {
         revision: 1,
         catalog_service_id: Some(effect.target.service.id.clone()),
         operations: vec![ScopedOperation {
             endpoint_id: effect.endpoint.map(str::to_owned),
-            rule: crate::models::downstream_service::ProxyOperationRule {
-                method: effect.method.into(),
-                path_template: path.as_policy_path(),
-                ..Default::default()
-            },
-            inputs,
+            rule,
+            inputs: Some(inputs),
             ..Default::default()
         }],
     })
+}
+
+fn scope_covers(
+    context: &RequestContext,
+    effect: &Effect<'_>,
+    compiled: &ExecutionContract,
+) -> AppResult<bool> {
+    let path = super::effect_path(
+        effect.path,
+        effect.endpoint,
+        Some(context),
+        effect.rest_path,
+    )?
+    .ok_or_else(conflict)?;
+    Ok(contract::operation_covered(
+        &compiled.operations,
+        &contract::Request {
+            now: Utc::now(),
+            subject: &compiled.subject,
+            binding: &compiled.binding,
+            audience: &compiled.context.audience,
+            conversation_id: "",
+            operation: contract::PreparedOperation {
+                id: &context.operation_id,
+                digest: "",
+                catalog_service_id: Some(&effect.target.service.id),
+                endpoint_id: effect.endpoint,
+                method: effect.method,
+                path: &path,
+                query: effect.query,
+                body: effect.body,
+                content_type: effect.content_type,
+            },
+            task: None,
+            resource: None,
+            floors: effect.floors,
+            authority: contract::LiveAuthority::Allowed,
+            eligible_decider: true,
+            claim: contract::ClaimState::Available,
+            delegation_ceilings: &[],
+        },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -265,6 +400,7 @@ pub(super) async fn create(
     if effect.floors.iter().any(|f| !contract::satisfiable(*f)) {
         return Err(refused());
     }
+    let mut endpoint_row = None;
     let endpoint_digest = if let Some(id) = effect
         .endpoint
         .filter(|id| *id != super::super::mcp_service::GENERIC_PROXY_ENDPOINT_ID)
@@ -280,7 +416,9 @@ pub(super) async fn create(
             );
             return Ok(None);
         };
-        Some(endpoint_digest(&row)?)
+        let digest = endpoint_digest(&row)?;
+        endpoint_row = Some(row);
+        Some(digest)
     } else {
         None
     };
@@ -317,10 +455,10 @@ pub(super) async fn create(
             context.generated_correlation.get().map(String::as_str),
         ),
     ) && !sensitive_inputs(effect);
-    let compiled = scope(effect, reusable).or_else(|error| {
+    let compiled = scope(effect, context, endpoint_row.as_ref(), reusable).or_else(|error| {
         if reusable {
             reusable = false;
-            scope(effect, false)
+            scope(effect, context, endpoint_row.as_ref(), false)
         } else {
             Err(error)
         }
@@ -354,6 +492,13 @@ pub(super) async fn create(
         satisfies: effect.floors.to_vec(),
         revision: 1,
     };
+    if !scope_covers(context, effect, &contract)? {
+        tracing::info!(
+            reason = "scope_not_representable",
+            "Execution proposal uses legacy prompts"
+        );
+        return Ok(None);
+    }
     let authority_digest = snapshot.digest();
     let gap_key = fingerprint(
         &json!({"subject":contract.subject,"binding":contract.binding,"context":contract.context,"task":task.task,"epoch":task.epoch,"deadline":task.hard_deadline,"key":chat.api_key_id,"occurrence_turn":chat.turn_id,"digest":digest,"authority":authority_digest,"floors":effect.floors,"compiler":1,"report_to":chat.report_to}),
@@ -944,9 +1089,22 @@ async fn review(
         serde_json::from_slice::<serde_json::Value>(effect.body).unwrap_or(serde_json::Value::Null);
     redact(&mut body);
     let inputs=serde_json::to_string(&json!({"query":query,"body":body,"headers":effect.headers.iter().map(|(k,v)|(k,if secret_key(k){"[redacted]"}else{v.as_str()})).collect::<std::collections::BTreeMap<_,_>>()})).map_err(encoding)?;
+    let destination = effect
+        .target
+        .target_id
+        .as_ref()
+        .map(|id| {
+            format!(
+                " · destination {} ({})",
+                label(id),
+                label(&effect.target.base_url)
+            )
+        })
+        .unwrap_or_default();
     let mut displayed = Review {
         agent:label(&chat.agent_name),
-        connection:format!("{} · {} · {}",label(&connection.slug),if effect.owner==chat.user_id{"your connection"}else{"shared connection"},effect.connection.chars().rev().take(8).collect::<String>().chars().rev().collect::<String>()),
+        connection:format!("{} · {} · {}",label(&connection.slug),if effect.owner==chat.user_id{"your connection"}else{"shared connection"},effect.connection.chars().rev().take(8).collect::<String>().chars().rev().collect::<String>()) + &destination,
+
         operation:operation_label(effect.method,effect.path),
         audience:if let Some(source)=chat.execution_task.as_ref().and_then(|t|t.channel_source.as_ref()) {format!("{} — the original channel chat/thread and everyone who can see it. Decide only in NyxID; the result will be replied there while its source is valid.",label(&source.audience_label))}else if chat.execution_group_id.is_some(){"This group and its current participants".into()}else{"This private conversation".into()},
         scope:if reusable{"Only this exact path, query and JSON input in this conversation"}else{"Only this retained operation, including its exact inputs and headers"}.into(),
@@ -1017,7 +1175,8 @@ pub(super) async fn existing_effect(
         "execution_proposal.v1.task.epoch":task.epoch,"execution_proposal.v1.contract.binding.connection_id":connection,
         "execution_proposal.v1.prepared_digest":digest,
         "$or":[{"execution_proposal.v1.state":{"$ne":"completed"}},
-            {"execution_proposal.v1.owner_continuation.version":{"$in":[1,2]}},
+            {"execution_proposal.v1.owner_continuation.version":{"$in":[1,2,3]}},
+
             {"execution_proposal.v1.delivered_turn_id":null},
             {"execution_proposal.v1.source_turn_id":&chat.turn_id},
             {"execution_proposal.v1.resume_turn_id":&chat.turn_id}]
@@ -1041,7 +1200,7 @@ pub(super) async fn existing_effect(
                 && p.task.actor_user_id == task.actor_user_id
                 && row.activity_outcome.as_deref() == Some("completed")
                 && p.owner_continuation.as_ref().is_some_and(|marker| {
-                    matches!(marker.version, 1 | 2)
+                    matches!(marker.version, 1..=3)
                         && !marker.blocked
                         && marker.released_turn_id.is_some()
                         && marker.released_turn_id == chat.turn_id
@@ -1257,4 +1416,56 @@ pub(super) fn scope_headers(
         })
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) use resume::resume_boundary;
+
+/// Verify the cached model credential without decrypting its redundant row.
+pub(crate) async fn fence_verified_actor(
+    db: &Database,
+    session: &mut ClientSession,
+    row: &AssistantConversation,
+    credential: &crate::services::assistant_agent_credential_service::AssistantCredential,
+) -> AppResult<()> {
+    let hash = local::credential_hash(row, credential)?;
+    local::fence_actor(db, session, row, &hash).await
+}
+
+#[cfg(test)]
+mod path_retention_tests {
+    use super::*;
+
+    #[test]
+    fn encoded_paths_preserve_bytes_and_refuse_ambiguous_encodings_with_stable_cause() {
+        let range = "/v4/spreadsheets/book/values/Acceptance%21A1%3AB1";
+        assert_eq!(retainable_path(range), Ok(()));
+        assert_eq!(range, "/v4/spreadsheets/book/values/Acceptance%21A1%3AB1");
+        for path in [
+            "/a/%",
+            "/a/%0",
+            "/a/%gg",
+            "/a/%2521",
+            "/a/%2F",
+            "/a/%5c",
+            "/a/%2e",
+            "/a/.%2E",
+            "/a/..",
+            "/a/./b",
+            "/a/%00",
+            "/a/%0a",
+            "/a/%20",
+            "/a/ ",
+            "/a/é",
+            "/a/%C3%A9",
+            "/a/\u{7f}",
+            "/a/\t",
+        ] {
+            assert_eq!(
+                retainable_path(path),
+                Err("path_not_retainable"),
+                "{path:?}"
+            );
+        }
+    }
 }

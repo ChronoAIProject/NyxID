@@ -4459,7 +4459,7 @@ async fn final_reply(
                                 error.code,
                             ) && let Some(message) = event["error"]["message"].as_str()
                             {
-                                error.message = message.to_owned();
+                                error.message = message.into();
                             }
                             if error.code == "capacity_exceeded" {
                                 error.metadata = Some(Box::new(

@@ -28,6 +28,14 @@ struct Ledger {
 }
 
 async fn mcp(state: &AppState, raw: &str, name: &str, args: Value) -> Value {
+    let live = LIVE_HTTP.lock().unwrap().get(state.db.name()).cloned();
+    if let Some(base) = live {
+        return reqwest::Client::new().post(format!("{base}/mcp")).header("x-api-key",raw)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"nyx__call_tool","arguments":{"tool_name":name,"arguments_json":args.to_string()}
+            }})).send().await.unwrap().json().await.unwrap();
+    }
+
     let request=axum::http::Request::builder().method("POST").uri("/mcp")
         .header("x-api-key",raw).header("content-type","application/json")
         .body(Body::from(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{

@@ -851,6 +851,15 @@ other cards locked. Pre-decision history reads are invalidated before applying
 the response, and late responses cannot update a different conversation or
 account. Allow records permission; it does not report the action as completed.
 
+Web chat treats a pending approval whose deadline elapses as an expired receipt
+without changing its stored status on a history read. Expiry re-evaluates while
+the chat stays open and on focus. Cancelled and expired receipts stay at their
+creation position; completed or otherwise non-pending execution proposals do not
+remain in the pending tail. Legacy decisions refresh every review-card variant
+of that conversation history; execution-proposal state changes, including
+completion after permission is saved, also refresh it. Private v3 proposals
+appear through their conversation key without a proposal-specific URL parameter.
+
 The refusal tells the model to retry after approval, and NyxAgent cannot wait for
 the decision inside its own turn, so the turn that requested the card ends before
 the decision. A subagent's request is resumed by NyxID: the decision (by the
@@ -1723,6 +1732,18 @@ of settling as `turn_lost`. See
 [graceful drain](../DEPLOYMENT.md#rolling-deploys-and-graceful-drain).
 Delete stops and cancels before removing the row, and a late worker settlement against
 the deleted row is a quiet no-op. All late settlement is fenced by the exact turn ID.
+Retained execution-permission turns also bind their original worker, including
+legacy turns without an execution attempt, and the complete admitted decision
+proof before message settlement. A changed worker or decision set relinquishes
+settlement without a reply or after-turn queue work. Permission authority refusal
+is distinct from explicit human Stop and cannot cancel conversation machine jobs.
+Lease loss reports `turn_lost`/`lease_expiry`; only a persisted Stop authorizes
+driver job cleanup. Scoped automation Stop cleanup stays with the handler's
+protected job set through node cancellation. Retained stream checkpoints bind
+the admitted identity during writes and again during final text recovery, so
+changed decisions cannot publish an obsolete checkpoint through failure fallback.
+Ordinary stream checkpoints and restart behavior retain their existing contract. See
+[exact resume and recovery](../EXECUTION_PERMISSIONS.md#exact-resume-and-recovery).
 
 A detached task owns the shared
 `DirectChatPermit`, upstream stream and settlement. Browser SSE is a broadcast
@@ -1744,8 +1765,14 @@ safe for subscribers into `active_turn.reply` at most once a second. Writes
 coalesce through a watch channel, are bounded by the relay's output limit,
 and fence the owner, turn ID, Stop flag and increasing text cursor. Database
 delays cannot block the token reader. Settlement removes the checkpoint with
-the active turn; forced Stop and orphan reclamation retain its partial text.
+the active turn; forced Stop and orphan reclamation retain only authorized
+partial text. Retained permission checkpoints additionally follow
+[exact resume and recovery](../EXECUTION_PERMISSIONS.md#exact-resume-and-recovery).
 Only transcript history includes the checkpoint, not the conversation index.
+History projects retained text and cursor together only when the checkpoint and
+any replay window match the complete authority on that saved turn snapshot.
+Reconnect and activity projection apply the same validation; an obsolete
+fragment cannot seed a replay cursor or a failed terminal transcript.
 The POST response also identifies its conversation in `X-NyxID-Conversation-Id`,
 so a new thread remains recoverable if its first SSE event is lost.
 
@@ -1844,6 +1871,66 @@ The survivor takes over the turn's capacity slot and attaches to the existing
 upstream execution: it looks up the background response by the saved window key
 and continues reading its events after the saved reply checkpoint. The first
 handoff emits a `turn.notice` with code `continued_after_restart`.
+For retained permission turns, both the restart offer and successor claim
+transaction verify the original worker and exact decision proofs before
+transferring the saved checkpoint and encrypted replay-window authority to the
+new epoch/claim. The survivor restores text, upstream cursor and replay input
+only from that validated transfer, including its direct terminal/deadline
+settlement path. An incompatible or historical unproved retained window remains
+unavailable for replay, even if it has no saved text. With exact current admitted
+authority, its offer/claim records local recovery unavailability and discards
+reply/cursor and encrypted replay material. The normal runner or survivor settles
+an empty `outcome_unknown` receipt without model I/O; unrelated earlier and later
+orphans still reach settlement and `after_turn`. Retained budget retries also
+bind lookup, refusal retry, key rotation, confirmation, continuation,
+replacement-window authoring, late acceptance and the actual next model send
+to the original decisions and exact saved window. Valid absence recovery carries
+the freshly sealed successor key into its next continuation. Foreground retries
+retain an explicit no-window expectation; a proved background refusal can clear
+that expectation only in the transaction authorizing the downgrade. Saved window
+proofs bind the actual key; older unkeyed retained proofs take the empty local
+terminal path. In-flight cleanup cannot cancel or acknowledge a replacement
+request. Normal reconnect, checkpoint storage/history and terminal retry also
+bind the producing request and known response; a replacement under the same
+worker/attempt cannot inherit its output or final handoff. Authorized rotation
+transfers the saved prefix explicitly. Retained database proof deadlines and
+typed failures stay operational through image/card fallback, while genuine
+same-window transport recovery and acknowledged never-dispatched recovery keep
+their supported paths. Live text publication validates every retained frame against its producing
+request and current admitted authority. Unconfirmed retained settlement withholds
+terminal content and success frames. Terminal publication uses the exact durable
+completion; pending post-turn routing work on that message lets normal, survivor,
+shutdown and per-row orphan recovery share canonical text/error and leased hook
+ownership independently of transport delivery. The routing view contains no
+private replay input or event text. Ordinary enrolled key transitions preserve
+authorized prefix text while clearing the predecessor's cursor. The checkpoint
+writer keeps accepting authorized successor output after a predecessor write
+loses its request-key comparison. Ordinary lookup preparation can retry a
+transient local failure within the existing recovery bound; retained preparation
+failure keeps its operational disposition and does not order cancellation.
+Model callback finalization binds its captured generation and actual request
+key. Authorized offers, claims and foreground downgrade transfer only live
+marker scope; a consumed marker stays inactive. Compatible pre-generation
+ordinary markers can retain a historically correlated pending card under exact
+scope and claim checks. Conversation-key HTTP callback authentication alone
+cannot establish a new producing-generation association; the durable pending
+card remains visible and decidable by the owner. An uncorrelated refused callback
+leaves the model turn failed instead of substituting a confirmation-card result.
+The owner can decide the pending card and resume under its exact consent. See the
+exact recovery contract below for claim, crash and idempotent hook semantics. Retained scope survives downgrade and event classification loss only to
+require stricter proof, never to grant model execution. A sorted orphan row that
+loses ownership between scan and offer is skipped without losing earlier or later
+completed rows' post-turn hooks; operational read failures remain errors. See
+[exact resume and recovery](../EXECUTION_PERMISSIONS.md#exact-resume-and-recovery).
+
+Ordinary shutdown hooks run at each committed row before optional retained
+receipt recovery. Ordinary orphan selection and post-turn hooks have a separate
+worker from retained receipt recovery, so an unrelated scan failure or stalled
+retained hook cannot hold them. Stopped enrolled rows still cancel their
+admitted upstream window from the committed snapshot. A reclaimed routing view
+keeps each event's destinations joined to its source identifiers without private
+event text. Required invocation hooks acknowledge their exact result message
+durably before a retained post-turn handoff is marked complete.
 
 Turn survival keeps the no-replay guarantee. The survivor sends the request again
 only when NyxAgent's answer proves the original was never admitted or never
@@ -1987,10 +2074,11 @@ At a continuation boundary, the held tail is flushed with the same two-newline
 separator used in persisted text, preventing a contiguous cross-response secret.
 
 First-byte deadline is 30 seconds including request setup. At expiry only, NyxID
-checks the same live turn/key for tool activity started since this upstream
-request. If present, the same pending request/body gets up to 610 seconds from
-request dispatch (the existing no-progress bound), without replay or a new
-attempt. Prior-continuation activity does not extend a later request. No activity
+checks the same live turn/key for tool activity started after this upstream
+request's transport watermark and no later than the original first-byte deadline.
+If present, the same pending request/body gets up to 610 seconds from request
+dispatch (the existing no-progress bound), without replay or a new attempt.
+Prior-continuation activity does not extend a later request. No activity
 or an unavailable evidence read retains the short timeout. The whole-turn cap
 and Stop watcher still apply; ordinary streaming adds no reads. Idle timeout is
 120 seconds (upstream keepalive is 15 seconds). Turn execution is capped at
@@ -2001,6 +2089,9 @@ recognized events, invalid IDs, or nonmonotonic recognized sequence numbers fail
 closed. Cached upstream replay may contain only a terminal response, so terminal
 output is authoritative. Returned `conversation.id` and `response.id` are always
 stored on success. Locally guessing the first session ID is incorrect.
+An authorized recovery POST can accept a valid terminal-only cached response
+under its exact saved request key. Event replay readers retain their known
+response-ID requirement.
 
 NyxAgent can discard a partial model attempt after a successful retry. NyxID
 applies `response.output_text.done` at its output and content index and clears

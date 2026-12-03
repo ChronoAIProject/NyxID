@@ -2347,6 +2347,38 @@ async fn server_run(cli: Cli) {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), discord_worker).await;
 }
 
+/// Ordinary hooks execute at their own commit boundary. Optional retained
+/// recovery runs only after that work and cannot discard its returned receipts.
+pub(crate) async fn settle_shutdown_turns(
+    state: &AppState,
+) -> errors::AppResult<
+    Vec<(
+        models::assistant_conversation::AssistantConversation,
+        services::assistant_nyxagent::TurnError,
+    )>,
+> {
+    let settled =
+        services::shutdown::drain::settle_remaining_with(state, |row, error| async move {
+            if !services::execution_permission_dispatch::proposals::retained_turn(&row) {
+                handlers::assistant_team::after_turn_boxed(
+                    state.clone(),
+                    row,
+                    String::new(),
+                    Some(error),
+                )
+                .await;
+            }
+        })
+        .await;
+    if let Err(error) = handlers::assistant_team::recover_completion_handoffs(state).await {
+        tracing::warn!(
+            error_code = error.error_code(),
+            "Shutdown retained handoff recovery deferred"
+        );
+    }
+    settled
+}
+
 async fn finish_shutdown(
     state: &AppState,
     drain: &services::shutdown::drain::Drain,
@@ -2366,28 +2398,13 @@ async fn finish_shutdown(
         .await
         .is_ok();
     if stopped {
-        if let Ok(Ok(rows)) = tokio::time::timeout_at(
-            settle_deadline,
-            services::shutdown::drain::settle_remaining(state),
-        )
-        .await
+        if let Ok(Err(error)) =
+            tokio::time::timeout_at(settle_deadline, settle_shutdown_turns(state)).await
         {
-            // The transaction already persisted terminal state. Existing hooks
-            // publish channel/group/trigger delivery, under the same bound.
-            let deliveries = async {
-                use futures::StreamExt;
-                futures::stream::iter(rows)
-                    .for_each_concurrent(16, |(row, error)| {
-                        handlers::assistant_team::after_turn_boxed(
-                            state.clone(),
-                            row,
-                            String::new(),
-                            Some(error),
-                        )
-                    })
-                    .await;
-            };
-            let _ = tokio::time::timeout_at(settle_deadline, deliveries).await;
+            tracing::warn!(
+                error_code = error.error_code(),
+                "Shutdown turn settlement unavailable"
+            );
         }
     } else {
         tracing::warn!("Shutdown tasks did not stop before cleanup deadline");

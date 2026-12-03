@@ -127,6 +127,7 @@ beforeEach(() => {
 
 describe("ApprovalHistoryPage", () => {
   it.each(["pending", "approved", "rejected", "expired"] as const)(
+
     "opens %s execution proposals at their supported review destination on desktop and mobile",
     (status) => {
       const reviewPath = "/assistant?c=original&card=request-execution";
@@ -135,6 +136,7 @@ describe("ApprovalHistoryPage", () => {
         status,
         execution_proposal: {
           version: 4, supported: true, revision: 1, state: status === "pending" ? "pending" : status === "approved" ? "completed" : "cancelled",
+
           can_decide: status === "pending", review_path: reviewPath, review: null,
           choices: [], grant_id: null, failure_code: null,
         },

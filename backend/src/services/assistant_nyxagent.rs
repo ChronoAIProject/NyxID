@@ -1801,6 +1801,11 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             .create_index(IndexModel::builder().keys(fields).build())
             .await?;
     }
+    db.collection::<bson::Document>(MESSAGES).create_index(
+        IndexModel::builder().keys(doc! {"retained_completion.handoff.available_at":1,"_id":1})
+            .options(IndexOptions::builder().name("assistant_completion_handoff_pending".to_owned())
+                .partial_filter_expression(doc! {"retained_completion.handoff.version":1,"retained_completion.handoff.done":false}).build()).build()
+    ).await?;
     // One NyxBot per owner.
     db.collection::<bson::Document>(MESSAGES)
         .create_index(
@@ -3203,6 +3208,43 @@ pub(crate) async fn begin_owner_turn_in_session(
     if row
         .pending_events
         .iter()
+        .any(|event| event.id.starts_with("execution-decision:"))
+    {
+        let before = row.pending_events.len();
+        let pending = std::mem::take(&mut row.pending_events);
+        row.pending_events = super::execution_permission_dispatch::proposals::filter_decisions(
+            db, session, &row, pending,
+        )
+        .await?;
+        if row.pending_events.len() != before {
+            let mut filter = owner_filter(user_id, &id)?;
+            filter.insert("credential_api_key_id", &row.credential_api_key_id);
+            if row.active_turn.is_some() {
+                filter.extend(WorkerFence::capture(&row)?.filter());
+            } else {
+                filter.insert("active_turn", bson::Bson::Null);
+            }
+            if collection
+                .update_one(
+                    filter,
+                    doc! {"$set":{"pending_events":bson::to_bson(&row.pending_events)
+                    .map_err(|_|AppError::Internal("Invalid events".into()))?}},
+                )
+                .session(&mut *session)
+                .await?
+                .matched_count
+                != 1
+            {
+                return Err(AppError::Conflict("Conversation admission changed".into()));
+            }
+            if start.origin == TurnOrigin::Event && row.pending_events.is_empty() {
+                return Ok(OwnerTurnAdmission::Drained);
+            }
+        }
+    }
+    if row
+        .pending_events
+        .iter()
         .any(|event| event.execution_task.is_some())
     {
         let before = row.pending_events.len();
@@ -3693,7 +3735,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             seq: row.message_count,
             turn_id: lost.turn_id.clone(),
             role: "assistant".into(),
-            text: checkpoint_reply_text(&lost),
+            text: checkpoint_reply_text(&row, &lost),
             status: "failed".into(),
             error_code: Some("turn_lost".into()),
             upstream_error_code: None,
@@ -3938,6 +3980,13 @@ pub(crate) async fn begin_owner_turn_in_session(
     row.active_turn = Some(ActiveTurn {
         supervisor_source: None,
         supervisor_sends: Vec::new(),
+        execution_permission_resume: events
+            .iter()
+            .any(|event| event.id.starts_with("execution-decision:")),
+        background_refusal: None,
+        execution_local_retirements: None,
+        execution_local_only: false,
+
         group_task_source: None,
         restart_offer: None,
         restart_eligibility: None,
@@ -4223,6 +4272,32 @@ pub(crate) async fn begin_owner_turn_in_session(
                     use super::trigger_schedule::group::{self, Admission};
                     group::admit(db, &row, work, turn_id, Admission::Continuation, session).await?;
                 }
+            }
+            if card.kind == "action"
+                && let Some(crate::models::assistant_acknowledgement::CardRouting::Assigned {
+                    report_to,
+                }) = card.routing.as_ref()
+                && row.is_subagent()
+                && !row.guest_turn
+                && row.group_id.is_none()
+                && row.collaboration.is_none()
+                && row.report_to.as_deref() == Some(report_to.as_str())
+                && row.active_turn.as_ref().is_some_and(|turn| {
+                    turn.automation_work.is_none()
+                        && turn.events.iter().all(|event| {
+                            event.bound && event.report_to.as_deref() == Some(report_to.as_str())
+                        })
+                })
+                && super::assistant_access_policy::nyxbot_destination(
+                    db,
+                    user_id,
+                    card.routing.as_ref(),
+                    Some(&mut *session),
+                )
+                .await?
+                    == Some(report_to.clone())
+            {
+                row.active_turn.as_mut().expect("turn").report_to = Some(report_to.clone());
             }
         }
         if card.is_none() {
@@ -5183,6 +5258,7 @@ pub(crate) async fn request_stop_row_target(
     let id = existing.id.as_str();
     let now = Utc::now();
     let stale_before = now - chrono::Duration::seconds(ACTIVE_TURN_HEARTBEAT_STALE_SECS);
+    let retained = super::execution_permission_dispatch::proposals::retained_turn(existing);
     let Some(existing_turn) = existing.active_turn.as_ref() else {
         if existing.automation_v2 {
             super::async_service_operation::cancel_unrelated(db, user_id, id, None).await?;
@@ -5194,7 +5270,7 @@ pub(crate) async fn request_stop_row_target(
     // Rows written before heartbeat support retain the old lease boundary: an
     // already-expired legacy fence is reclaimed by the next send instead.
     super::execution_permission_dispatch::tasks::stop(db, existing).await?;
-    if existing_turn.heartbeat_at.is_none() && live_turn(existing, now).is_none() {
+    if !retained && existing_turn.heartbeat_at.is_none() && live_turn(existing, now).is_none() {
         if existing.automation_v2 {
             super::async_service_operation::cancel_unrelated(db, user_id, id, None).await?;
             return Ok(None);
@@ -5203,26 +5279,34 @@ pub(crate) async fn request_stop_row_target(
         return Ok(None);
     }
     let expected_turn_id = existing_turn.turn_id.clone();
+    #[cfg(test)]
+    super::execution_permission_dispatch::proposals::resume_boundary(
+        db,
+        existing,
+        "before_stop_target_update",
+    )
+    .await;
+    let filter = if retained {
+        WorkerFence::matching(
+            existing,
+            doc! {"credential_api_key_id": &existing.credential_api_key_id},
+        )?
+    } else {
+        doc! {"_id":id,"user_id":user_id,"active_turn.turn_id":&expected_turn_id}
+    };
     let row = db
         .collection::<AssistantConversation>(CONVERSATIONS)
-        .find_one_and_update(
-            doc! {
-                "_id": id,
-                "user_id": user_id,
-                "active_turn.turn_id": &expected_turn_id,
-            },
-            doc! {"$set": {"active_turn.stop_requested": true}},
-        )
+        .find_one_and_update(filter, doc! {"$set": {"active_turn.stop_requested": true}})
         .return_document(ReturnDocument::After)
         .await?;
     // Fence new submissions before cancelling existing watches. A reserve
     // racing this update writes the same conversation inside its transaction.
-    if !existing.automation_v2 {
+    if !retained && !existing.automation_v2 {
         super::async_service_operation::cancel(db, user_id, id).await?;
     }
     let Some(row) = row else {
         // A concurrent settlement, delete, or new turn won the exact fence.
-        if existing.automation_v2 {
+        if !retained && existing.automation_v2 {
             super::async_service_operation::cancel_unrelated(db, user_id, id, None).await?;
         }
         return Ok(None);
@@ -5230,7 +5314,7 @@ pub(crate) async fn request_stop_row_target(
     let Some(turn) = row.active_turn.as_ref() else {
         return Ok(None);
     };
-    if existing.automation_v2 {
+    if !retained && existing.automation_v2 {
         super::async_service_operation::cancel_unrelated(
             db,
             user_id,
@@ -5252,6 +5336,13 @@ pub(crate) async fn request_stop_row_target(
             .await?;
         }
     }
+    #[cfg(test)]
+    super::execution_permission_dispatch::proposals::resume_boundary(
+        db,
+        &row,
+        "after_stop_flag_commit",
+    )
+    .await;
     if turn.restart_admission.is_some() {
         force_stop(db, user_id, id, &turn.turn_id).await?;
         return Ok(Some(row));
@@ -5564,6 +5655,7 @@ pub(super) fn install_restart(
         return;
     };
     turn.restart_admission = Some(Box::new(RestartAdmission {
+        retained_recovery_unavailable: false,
         continued_after_restart: false,
         generation: super::security_readiness_service::local_generation().map(str::to_owned),
         version: if chat_source.is_some() {
@@ -5614,9 +5706,9 @@ impl WorkerFence {
             .active_turn
             .as_ref()
             .ok_or(AppError::AssistantTurnRequired)?;
-        let mut filter = doc! {
-            "_id": &row.id, "user_id": &row.user_id, "active_turn.turn_id": &turn.turn_id,
-        };
+        let mut filter =
+            doc! {"_id":&row.id,"user_id":&row.user_id,"active_turn.turn_id":&turn.turn_id};
+        let mut shapes = Vec::new();
         if let Some(attempt) = &turn.execution_attempt {
             let worker = turn
                 .worker_instance
@@ -5625,9 +5717,33 @@ impl WorkerFence {
             filter.insert("active_turn.worker_instance.id", &worker.id);
             filter.insert("active_turn.execution_attempt.epoch", attempt.epoch);
             filter.insert("active_turn.execution_attempt.claim_id", &attempt.claim_id);
+            for (field, kind) in [
+                ("active_turn.worker_instance", "object"),
+                ("active_turn.worker_instance.id", "string"),
+                ("active_turn.execution_attempt", "object"),
+                ("active_turn.execution_attempt.epoch", "long"),
+                ("active_turn.execution_attempt.claim_id", "string"),
+            ] {
+                shapes.push(doc! {"$eq":[{"$type":format!("${field}")},kind]});
+            }
         } else {
             filter.insert("active_turn.execution_attempt", bson::Bson::Null);
+            shapes
+                .push(doc! {"$in":[{"$type":"$active_turn.execution_attempt"},["missing","null"]]});
+            if super::execution_permission_dispatch::proposals::retained_turn(row) {
+                if let Some(worker) = &turn.worker_instance {
+                    filter.insert("active_turn.worker_instance.id", &worker.id);
+                    shapes.push(doc! {"$eq":[{"$type":"$active_turn.worker_instance"},"object"]});
+                    shapes
+                        .push(doc! {"$eq":[{"$type":"$active_turn.worker_instance.id"},"string"]});
+                } else {
+                    shapes.push(
+                        doc! {"$in":[{"$type":"$active_turn.worker_instance"},["missing","null"]]},
+                    );
+                }
+            }
         }
+        filter.insert("$expr", doc! {"$and":shapes});
         Ok(Self(filter))
     }
 
@@ -5639,7 +5755,14 @@ impl WorkerFence {
         row: &AssistantConversation,
         mut conditions: bson::Document,
     ) -> AppResult<bson::Document> {
+        let expression = conditions.remove("$expr");
         conditions.extend(Self::capture(row)?.0);
+        if let Some(expression) = expression {
+            let fence = conditions
+                .remove("$expr")
+                .ok_or(AppError::AssistantTurnRequired)?;
+            conditions.insert("$expr", doc! {"$and":[expression,fence]});
+        }
         Ok(conditions)
     }
 }
@@ -5666,10 +5789,11 @@ pub async fn stop_requested(
         .is_none_or(|turn| turn.turn_id != turn_id || turn.stop_requested))
 }
 
-fn checkpoint_reply_text(turn: &ActiveTurn) -> String {
-    turn.reply.as_ref().map_or_else(String::new, |reply| {
-        super::assistant_citation_markers::sanitize(&reply.text).into_owned()
-    })
+fn checkpoint_reply_text(row: &AssistantConversation, turn: &ActiveTurn) -> String {
+    super::assistant_stream_checkpoint::reply_for_snapshot(row, turn)
+        .map_or_else(String::new, |reply| {
+            super::assistant_citation_markers::sanitize(&reply.text).into_owned()
+        })
 }
 
 #[derive(Clone)]
@@ -5730,8 +5854,15 @@ pub async fn finish_turn_with_instructions(
 
 pub(crate) enum SettlementCondition {
     Worker,
+    WorkerWindow(Option<String>),
     Orphaned(DateTime<Utc>),
 }
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static FAIL_OWNER_COMPLETION_CLAIM_ACK: std::sync::Arc<std::sync::atomic::AtomicBool>; pub(crate) static OWNER_SETTLEMENT_DEADLINE_EXPIRED: std::sync::Arc<std::sync::atomic::AtomicBool>; }
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static FAIL_AFTER_OWNER_SETTLEMENT: std::sync::Arc<std::sync::atomic::AtomicBool>; }
 
 pub(crate) async fn finish_turn_inner(
     db: &Database,
@@ -5743,6 +5874,17 @@ pub(crate) async fn finish_turn_inner(
     condition: SettlementCondition,
 ) -> AppResult<Option<TurnError>> {
     let instruction_binding = instruction_binding.cloned();
+    let completion_key = match &condition {
+        SettlementCondition::WorkerWindow(key) => key.as_deref(),
+        _ => row
+            .active_turn
+            .as_ref()
+            .and_then(|turn| turn.restart_admission.as_ref())
+            .and_then(|source| source.window.as_ref())
+            .map(|window| window.key.as_str()),
+    };
+    let completion_proof =
+        super::execution_permission_dispatch::proposals::completion_identity(row, completion_key)?;
     let turn_id = row
         .active_turn
         .as_ref()
@@ -5776,6 +5918,9 @@ pub(crate) async fn finish_turn_inner(
                     saved_filter.insert("settled_by_attempt.epoch", attempt.epoch);
                     saved_filter.insert("settled_by_attempt.claim_id", &attempt.claim_id);
                 }
+                if let Some(proof) = &completion_proof {
+                    saved_filter.insert("retained_completion.proof", proof);
+                }
                 if let Some(saved) = db
                     .collection::<AssistantMessage>(MESSAGES)
                     .find_one(saved_filter)
@@ -5793,6 +5938,12 @@ pub(crate) async fn finish_turn_inner(
                         error.upstream_code = saved.upstream_error_code.as_deref()
                             .and_then(|code| TurnError::new(code).upstream_code);
                         if let Some(detail) = saved.error_detail.as_ref() {
+                            if completion_proof.is_some() {
+                                error.stage = detail.stage.clone();
+                                error.http_status = detail.http_status;
+                                error.upstream_request_id = detail.upstream_request_id.clone().map(String::into_boxed_str);
+                                error.response_id = detail.response_id.clone().map(String::into_boxed_str);
+                            }
                             error.metadata = Some(Box::new(crate::models::assistant_message::TurnMetadata {
                                 eligibility_revision: saved.turn_metadata.as_ref().map_or(0, |m| m.eligibility_revision),
                                 channel_bot_notices: Vec::new(),
@@ -5810,7 +5961,7 @@ artifact_recovery_target: None,
                             }));
                         }
                         if error.code == "capacity_exceeded" {
-                            error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms());
+                            error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms()).into();
                         }
                         error
                     }), None));
@@ -5826,6 +5977,12 @@ artifact_recovery_target: None,
                 if let Some(expected) = row.active_turn.as_ref().and_then(|turn| turn.platform_origin.as_ref()) {
                     active_filter.insert("active_turn.platform_origin", bson::to_bson(expected).map_err(|_|AppError::AssistantTurnRequired)?);
                 }
+                if let SettlementCondition::WorkerWindow(key) = &condition {
+                    match key {
+                        Some(key) => { active_filter.insert("active_turn.restart_admission.window.key", key); }
+                        None => { active_filter.insert("active_turn.restart_admission.window", bson::Bson::Null); }
+                    }
+                }
                 if let SettlementCondition::Orphaned(before) = condition {
                     active_filter.insert(
                         "active_turn.heartbeat_at",
@@ -5835,6 +5992,7 @@ artifact_recovery_target: None,
                         },
                     );
                 }
+                super::execution_permission_dispatch::proposals::fence_retained_settlement(&db,session,&row).await?;
                 let mut current = collection
                     .find_one(active_filter)
                     .session(&mut *session)
@@ -5892,7 +6050,7 @@ artifact_recovery_target: None,
                 if let Some(error) = error.as_mut() {
                     error.metadata = Some(Box::new(turn_metadata.clone()));
                     if error.code == "capacity_exceeded" {
-                        error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms());
+                        error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms()).into();
                     }
                     Box::pin(super::assistant_turn_observability::failed_in_session(
                         &db, session, &current, turn, error, Utc::now(),
@@ -6067,7 +6225,7 @@ artifact_recovery_target: None,
                     turn_id: turn_id.clone(),
                     role: "assistant".into(),
                     text: if use_revoked { String::new() } else if result.text.is_empty() && error.as_ref().is_some_and(|error| matches!(error.code, "cancelled" | "turn_lost")) {
-                        settled_turn.as_ref().map(checkpoint_reply_text).unwrap_or_default()
+                        settled_turn.as_ref().map(|turn| checkpoint_reply_text(&row, turn)).unwrap_or_default()
                     } else {
                         result.text.clone()
                     },
@@ -6082,7 +6240,7 @@ artifact_recovery_target: None,
                     turn_metadata: Some(turn_metadata.clone()),
                     error_detail: error.as_ref().map(|error| crate::models::assistant_message::AssistantErrorDetail {
                         attempts: turn_metadata.attempts, capacity_wait_ms: turn_metadata.capacity_wait_ms,
-                        stage: error.stage.into(),
+                        stage: error.stage.clone(),
                         http_status: error.http_status,
                         upstream_request_id: error.upstream_request_id.as_ref().map(|v| v.to_string()),
                         response_id: error.response_id.as_ref().map(|v| v.to_string()).or_else(|| result.response_id.clone()),
@@ -6148,8 +6306,17 @@ artifact_recovery_target: None,
                 let additional = settled_turn.as_ref()
                     .filter(|_| saved_destinations.is_none())
                     .map_or(&[][..], |turn| turn.also_deliver.as_slice());
-                if attempt.is_some() || !additional.is_empty() || !meta_grants.is_empty() {
+                if attempt.is_some() || !additional.is_empty() || !meta_grants.is_empty() || completion_proof.is_some() {
                     let mut saved = post_turn_reply_document(&message, additional)?;
+                    if let Some(proof) = &completion_proof {
+                        let mut handoff_row=row.clone();
+                        handoff_row.active_turn=settled_turn.clone();
+                        saved.insert("retained_completion", doc! {"proof": proof, "handoff": {"version":1,"done":false,"available_at":bson::DateTime::from_chrono(now),"context":super::assistant_completion_handoff::context(&handoff_row)?}});
+                        if result.error.as_ref().is_some_and(|error| error.disposition == TurnFailureDisposition::PermissionOperational)
+                            && let Some(fact) = settled_turn.as_ref().and_then(|turn| turn.model_refusal.as_ref()).filter(|fact|super::assistant_model_observer::is_policy_failure(&fact.code)) {
+                            saved.insert("model_policy_refusal", bson::to_bson(fact).map_err(|_|AppError::Internal("Model policy fact unavailable".into()))?);
+                        }
+                    }
                     if !meta_grants.is_empty() {
                         saved.insert(
                             "meta_grants",
@@ -6194,6 +6361,16 @@ artifact_recovery_target: None,
         }
         super::assistant_turn_observability::settled(&log_row, turn, error.as_ref(), Utc::now());
     }
+    #[cfg(test)]
+    if settled.is_some()
+        && FAIL_AFTER_OWNER_SETTLEMENT
+            .try_with(|failure| failure.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+    {
+        return Err(AppError::Internal(
+            "Injected ambiguous owner settlement acknowledgement".into(),
+        ));
+    }
     Ok(error)
 }
 
@@ -6214,6 +6391,82 @@ pub(crate) fn unconfirmed_window(
                 .map(|deployment| deployment.destination_hash.clone()),
         }
     })
+}
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static FAIL_OWNER_COMPLETION_READ: std::sync::Arc<std::sync::atomic::AtomicBool>; }
+
+/// Recovery consumers read the exact saved receipt. Hook ownership is the
+/// recoverable pending record, not a second randomized publication claim.
+pub(crate) async fn read_owner_completion(
+    db: &Database,
+    row: &AssistantConversation,
+    message_id: &str,
+    key: Option<&str>,
+) -> AppResult<Option<AssistantMessage>> {
+    let proof = super::execution_permission_dispatch::proposals::completion_identity(row, key)?
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let turn = row
+        .active_turn
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let saved = db
+        .collection::<AssistantMessage>(MESSAGES)
+        .find_one(doc! {
+            "_id":message_id,"user_id":&row.user_id,"conversation_id":&row.id,
+            "turn_id":&turn.turn_id,"retained_completion.proof":proof,
+        })
+        .await?;
+    #[cfg(test)]
+    if saved.is_some()
+        && FAIL_OWNER_COMPLETION_READ
+            .try_with(|flag| flag.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+    {
+        return Err(AppError::Internal(
+            "Injected post-commit completion read failure".into(),
+        ));
+    }
+    Ok(saved)
+}
+
+/// Only the exact completing request can claim normal terminal publication.
+/// Reusing the same claim after an ambiguous DB result is idempotent.
+pub(crate) async fn claim_owner_completion(
+    db: &Database,
+    row: &AssistantConversation,
+    message_id: &str,
+    window_key: Option<&str>,
+    claim: &str,
+) -> AppResult<Option<AssistantMessage>> {
+    let proof =
+        super::execution_permission_dispatch::proposals::completion_identity(row, window_key)?
+            .ok_or(AppError::AssistantTurnRequired)?;
+    let turn = row
+        .active_turn
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let saved=db.collection::<AssistantMessage>(MESSAGES).find_one_and_update(doc! {
+        "_id": message_id, "user_id": &row.user_id, "conversation_id": &row.id,
+        "turn_id": &turn.turn_id, "retained_completion.proof": proof,
+        "$or": [{"retained_completion.handoff_claim": null}, {"retained_completion.handoff_claim": claim}],
+    }, doc! {"$set": {"retained_completion.handoff_claim": claim}})
+        .return_document(mongodb::options::ReturnDocument::After)
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .await?;
+    #[cfg(test)]
+    if saved.is_some()
+        && FAIL_OWNER_COMPLETION_CLAIM_ACK
+            .try_with(|flag| flag.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+    {
+        let _ = OWNER_SETTLEMENT_DEADLINE_EXPIRED
+            .try_with(|flag| flag.store(true, std::sync::atomic::Ordering::SeqCst));
+        return Err(AppError::Internal(
+            "Injected committed completion claim acknowledgement loss".into(),
+        ));
+    }
+    Ok(saved)
 }
 
 /// Force a stopped turn through the same fenced settlement used by its worker.
@@ -6310,10 +6563,28 @@ pub async fn sweep_orphaned_turns(db: &Database) -> AppResult<u64> {
     Ok(sweep_orphaned_turn_rows(db).await?.len() as u64)
 }
 
-/// Reclaim stale turns and return the snapshots that won the fenced
-/// settlement. Callers with the application state can run the normal
-/// post-settlement delivery hooks for those rows.
-pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<AssistantConversation>> {
+/// A completed orphan and the durable result eligible for one normal handoff.
+pub struct OrphanTurnSettlement {
+    pub row: AssistantConversation,
+    pub text: String,
+    pub error: Option<TurnError>,
+}
+
+/// Reclaim stale turns and return the snapshots that won the fenced settlement.
+/// Retained results read their exact durable completion before the shared pending handoff.
+#[cfg(test)]
+pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<OrphanTurnSettlement>> {
+    sweep_orphaned_turn_rows_with(db, |_| async {}).await
+}
+
+pub(crate) async fn sweep_orphaned_turn_rows_with<F, Fut>(
+    db: &Database,
+    mut completed: F,
+) -> AppResult<Vec<OrphanTurnSettlement>>
+where
+    F: FnMut(OrphanTurnSettlement) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let now = Utc::now();
     let stale_before = now - chrono::Duration::seconds(ACTIVE_TURN_HEARTBEAT_STALE_SECS);
     let mut cursor = db
@@ -6339,19 +6610,38 @@ pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<AssistantC
             .as_ref()
             .is_some_and(|turn| turn.restart_admission.is_some() && !turn.stop_requested)
         {
-            super::assistant_turn_restart::offer(
+            #[cfg(test)]
+            super::execution_permission_dispatch::proposals::resume_boundary(
+                db,
+                &row,
+                "before_orphan_offer",
+            )
+            .await;
+            match super::assistant_turn_restart::offer(
                 db,
                 &row,
                 super::assistant_turn_restart::Loss::Stale(stale_before),
             )
-            .await?;
+            .await
+            {
+                Ok(_) | Err(AppError::NotFound(_) | AppError::AssistantTurnRequired) => {}
+                Err(error) => return Err(error),
+            }
             continue;
         }
+        let message_id = row
+            .active_turn
+            .as_ref()
+            .and_then(|turn| turn.restart_admission.as_ref())
+            .map_or_else(
+                || Uuid::new_v4().to_string(),
+                |source| source.reply_id.clone(),
+            );
         let result = finish_turn_inner(
             db,
             &row,
             &row.credential_api_key_id,
-            &Uuid::new_v4().to_string(),
+            &message_id,
             &TurnResult {
                 text: String::new(),
                 session_id: None,
@@ -6363,7 +6653,49 @@ pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<AssistantC
         )
         .await;
         match result {
-            Ok(_) => settled.push(row.clone()),
+            Ok(error) => {
+                let retained = super::execution_permission_dispatch::proposals::retained_turn(&row);
+                if retained {
+                    // The caller needs the committed stopped snapshot for
+                    // cleanup even if reading its canonical receipt later fails.
+                    completed(OrphanTurnSettlement {
+                        row: row.clone(),
+                        text: String::new(),
+                        error: error.clone(),
+                    })
+                    .await;
+                }
+                let text = if retained {
+                    let key = row
+                        .active_turn
+                        .as_ref()
+                        .and_then(|turn| turn.restart_admission.as_ref())
+                        .and_then(|source| source.window.as_ref())
+                        .map(|window| window.key.as_str());
+                    let Some(saved) = read_owner_completion(db, &row, &message_id, key).await?
+                    else {
+                        continue;
+                    };
+                    saved.text
+                } else {
+                    String::new()
+                };
+                let error = if super::execution_permission_dispatch::proposals::retained_turn(&row)
+                {
+                    error
+                } else {
+                    None
+                };
+                if !retained {
+                    completed(OrphanTurnSettlement {
+                        row: row.clone(),
+                        text: text.clone(),
+                        error: error.clone(),
+                    })
+                    .await;
+                }
+                settled.push(OrphanTurnSettlement { row, text, error });
+            }
             Err(AppError::NotFound(_)) => {}
             Err(error) => return Err(error),
         }
@@ -6432,7 +6764,8 @@ async fn chat_approvals(
         "$or":[
             {"execution_proposal":null,"requester_type":"user", "requester_id":user_id,"requester_label":&key.name,"$or":[{"user_id":user_id},{"notify_user_ids":user_id}]},
             {"user_id":user_id,"execution_proposal.v1.key_id":credential_api_key_id},
-            {"user_id":user_id,"execution_proposal.v2.key_id":credential_api_key_id}
+            {"user_id":user_id,"execution_proposal.v2.key_id":credential_api_key_id},
+            {"user_id":user_id,"execution_proposal.v3.key_id":credential_api_key_id}
         ],
     };
     let now = Utc::now();
@@ -9089,18 +9422,27 @@ pub fn upstream_body(model: &str, text: &str, session: Option<&str>, instruction
 pub struct TurnError {
     #[serde(skip)]
     pub(super) origin: TurnErrorOrigin,
+    #[serde(skip)]
+    pub(super) disposition: TurnFailureDisposition,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "upstream_error_code")]
     pub upstream_code: Option<Box<str>>,
     pub code: &'static str,
-    pub message: String,
+    pub message: Box<str>,
     #[serde(flatten)]
     pub metadata: Option<Box<crate::models::assistant_message::TurnMetadata>>,
-    pub stage: &'static str,
+    pub stage: String,
     pub http_status: Option<u16>,
     pub upstream_request_id: Option<Box<str>>,
     pub response_id: Option<Box<str>>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TurnFailureDisposition {
+    Ordinary,
+    PermissionRefusal,
+    PermissionOperational,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TurnErrorOrigin {
     NyxId,
@@ -9146,11 +9488,16 @@ impl TurnError {
         let mut error = Self::new(code);
         error.origin = TurnErrorOrigin::NyxId;
         error.upstream_code = None;
-        error.stage = stage;
+        error.stage = stage.into();
+        error
+    }
+    pub(crate) fn permission_refusal(stage: &'static str) -> Self {
+        let mut error = Self::internal("cancelled", stage);
+        error.disposition = TurnFailureDisposition::PermissionRefusal;
         error
     }
     pub fn at_stage(mut self, stage: &'static str) -> Self {
-        self.stage = stage;
+        self.stage = stage.into();
         self
     }
     pub fn preserves_session(&self) -> bool {
@@ -9322,7 +9669,8 @@ impl TurnError {
             metadata: None,
             upstream_code,
             origin: TurnErrorOrigin::NyxAgent,
-            stage: "stream",
+            disposition: TurnFailureDisposition::Ordinary,
+            stage: "stream".into(),
             http_status: None,
             upstream_request_id: None,
             response_id: None,

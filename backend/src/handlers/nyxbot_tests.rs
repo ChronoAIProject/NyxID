@@ -71,6 +71,10 @@ const LEGACY_PROVENANCE: crate::services::nyxbot_watch_service::ReportProvenance
 const OWNER: &str = "12345678-1234-4123-8123-1234567890ab";
 const PARTITION: &str = "conv_0123456789abcdef0123456789abcdef";
 
+// Only ignored live-browser fixtures install these TCP endpoints.
+static LIVE_HTTP: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 type Calls = Arc<Mutex<Vec<Value>>>;
 
 type RelayCompletionKey = (String, String);
@@ -688,6 +692,21 @@ async fn respond(state: &AppState, agent_key: &str, body: &Value, idempotency: &
                 "direction":"inbound","sender_platform_id":activity["actor"]["id"].as_str().unwrap(),
                 "original_message":original
             }}).upsert(true).await.unwrap();
+    }
+    let live = LIVE_HTTP.lock().unwrap().get(state.db.name()).cloned();
+    if let Some(base) = live {
+        let response = reqwest::Client::new()
+            .post(format!("{base}/api/v1/nyxbot/responses"))
+            .bearer_auth(agent_key)
+            .header("idempotency-key", idempotency)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        return Response::builder()
+            .status(response.status())
+            .body(Body::from_stream(response.bytes_stream()))
+            .unwrap();
     }
     let mut headers = bearer(agent_key);
     headers.insert("idempotency-key", idempotency.parse().unwrap());

@@ -3702,3 +3702,6 @@ async fn supervisor_write_marked_v5_readiness_fences_admission_and_decisions() {
         }
     }
 }
+
+#[path = "nyxbot_supervisor_live_browser_tests.rs"]
+mod live_browser_tests;
