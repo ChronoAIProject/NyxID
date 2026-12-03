@@ -25,7 +25,9 @@ import zhCN from "@/i18n/locales/app/zh-CN";
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
 import {
+  billingBenefitPreview,
   billingCatalog,
+  billingReadiness,
   billingUsage,
   billingWallet,
 } from "@/test/billing-fixture";
@@ -78,7 +80,15 @@ vi.mock("@/hooks/use-billing", () => ({
   BILLING_INVOICES_PAGE_SIZE: 10,
   useCurrentBill: () => query(undefined),
   useBillingInvoices: () => query({ invoices: [], total: 0 }),
-  useBillingWallet: () => ({ ...query(state.walletPending ? undefined : billingWallet()), isLoading: state.walletPending }),
+  useBillingWallet: () => {
+    const wallet = billingWallet({ owner_id: person.id });
+    return {
+      ...query(state.walletPending ? undefined : wallet),
+      readiness: state.walletPending ? undefined : billingReadiness(wallet),
+      automaticRefreshPaused: false,
+      isLoading: state.walletPending,
+    };
+  },
   useBillingUsage: () => query(billingUsage()),
   useBillingProfile: () => query({
     owner_id: "person", version: 0, customer_type: "individual", legal_name: null,
@@ -200,7 +210,16 @@ beforeEach(() => {
   useCreditsDenialStore.getState().reset();
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost").pathname;
-    const fixtures: Record<string, unknown> = { "/api/v1/public/config": { mcp_url: "https://nyxid.test/mcp" }, "/api/v1/sessions": [], "/api/v1/orgs": { orgs: [] } };
+    const fixtures: Record<string, unknown> = {
+      "/api/v1/public/config": { mcp_url: "https://nyxid.test/mcp" },
+      "/api/v1/sessions": [],
+      "/api/v1/orgs": { orgs: [] },
+      "/api/v1/billing/benefits": {
+        ...billingBenefitPreview([]),
+        grants: [],
+        total_grants: 0,
+      },
+    };
     if (!(path in fixtures)) throw new Error(`Unexpected request: ${path}`);
     return new Response(JSON.stringify(fixtures[path]));
   }));
