@@ -314,3 +314,5 @@ pub mod nyxbot_response_read;
 pub mod zoho_lark_transfer;
 
 pub mod ornn_skillset;
+
+pub mod skill_template_catalog;

@@ -697,3 +697,5 @@ pub mod channel_meta_management_service;
 pub mod zoho_lark_transfer;
 
 pub mod agent_skillset_service;
+
+pub mod skill_template_catalog_service;

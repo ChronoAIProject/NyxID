@@ -744,6 +744,11 @@ async fn server_run(cli: Cli) {
         .await
         .expect("Failed to initialize public help");
     services::assistant_nyxagent::warn_at_startup(&db).await;
+    services::skill_template_catalog_service::seed_if_needed(
+        &services::transaction_service::durable_database(&db),
+    )
+    .await
+    .expect("Failed to initialize the curated template catalog");
     services::assistant_access_policy::ensure_cutover(&db)
         .await
         .expect("Failed to read the immutable assistant skill-routing cutover");
