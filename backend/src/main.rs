@@ -6,7 +6,7 @@
 use axum::{extract::DefaultBodyLimit, extract::Extension, middleware as axum_mw};
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
-use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
+use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -748,6 +748,11 @@ async fn server_run(cli: Cli) {
         .await
         .expect("Failed to initialize public help");
     services::assistant_nyxagent::warn_at_startup(&db).await;
+    services::skill_template_catalog_service::seed_if_needed(
+        &services::transaction_service::durable_database(&db),
+    )
+    .await
+    .expect("Failed to initialize the curated template catalog");
     services::assistant_access_policy::ensure_cutover(&db)
         .await
         .expect("Failed to read the immutable assistant skill-routing cutover");
@@ -1508,6 +1513,9 @@ async fn server_run(cli: Cli) {
         services::personal_erasure_orphan_sweep::jobs::spawn_worker(state.clone());
     let _personal_erasure_worker = services::personal_erasure_service::spawn_worker(state.clone());
     services::telemetry_erasure_service::spawn_worker(state.db.clone(), erasure_clients);
+    services::skill_template_catalog_service::spawn_worker(
+        services::transaction_service::durable_database(&state.db),
+    );
     let _usage_rollup_worker =
         services::billing::usage_rollup::spawn_worker(state.db.clone(), Arc::new(config.clone()));
     let _billing_reconcile_worker = services::billing::reconcile::spawn_reconcile_worker(
@@ -2705,7 +2713,9 @@ fn private_cors(allowed_origins: std::collections::HashSet<axum::http::HeaderVal
             axum::http::HeaderName::from_static(handlers::invocation_diagnostics::EXPIRES_HEADER),
             axum::http::HeaderName::from_static(turn_trace::REQUEST_HEADER),
         ])
-        .allow_credentials(true)
+        .allow_credentials(AllowCredentials::predicate(|_, request| {
+            request.uri.path() != "/api/v1/public/skill-templates"
+        }))
 }
 
 #[cfg(test)]
@@ -3435,6 +3445,55 @@ mod tests {
                         .headers()
                         .contains_key("access-control-allow-origin"),
                     origin == "https://new.example" || (aliases && origin == "https://old.example")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn public_template_cors_uses_configured_origins_without_credentials() {
+        use tower::ServiceExt;
+        let mut config = crate::test_utils::test_app_config();
+        config.frontend_url = "https://app.example".into();
+        config.cors_allowed_origins = vec!["https://public.example".into()];
+        config.domain_aliases.frontend_urls = vec!["https://alias.example".into()];
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/public/skill-templates",
+                axum::routing::get(|| async {}),
+            )
+            .layer(private_cors(configured_cors_origins(&config)));
+        for origin in [
+            "https://app.example",
+            "https://public.example",
+            "https://alias.example",
+            "https://public.example.evil",
+        ] {
+            for method in ["GET", "OPTIONS"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method(method)
+                            .uri("/api/v1/public/skill-templates")
+                            .header("Origin", origin)
+                            .header("Access-Control-Request-Method", "GET")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response
+                        .headers()
+                        .get("access-control-allow-origin")
+                        .and_then(|value| value.to_str().ok()),
+                    (origin != "https://public.example.evil").then_some(origin)
+                );
+                assert!(
+                    !response
+                        .headers()
+                        .contains_key("access-control-allow-credentials")
                 );
             }
         }

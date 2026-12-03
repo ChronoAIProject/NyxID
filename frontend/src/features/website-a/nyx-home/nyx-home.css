@@ -2,6 +2,12 @@
    Every rule is scoped to .nyx-home; keyframes carry a nyx- prefix so they cannot replace the app's own. */
 
 /* ---- base, type, buttons, nav, the run, control, apps, agent, jobs, close: landing-1 v3 styles.css ---- */
+.nyx-home .templates{padding-top:64px;padding-bottom:80px}
+.nyx-home .templates-head{display:grid;gap:18px;margin-bottom:28px}
+.nyx-home .templates-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:16px}
+.nyx-home .templates-grid a{display:flex;flex-direction:column;justify-content:space-between;gap:28px;height:100%;padding:24px;border:1px solid var(--line);border-radius:16px;background:var(--card)}
+.nyx-home .templates-grid a:hover{border-color:var(--violet-deep)}
+.nyx-home .templates-grid a>span{color:var(--violet-deep);font-size:14px;font-weight:600}
 .nyx-home{
   --paper:#F3F3F0; --paper-2:#E8E8E4; --card:#FCFCFB;
   --ink:#17171A; --ink-2:#222225; --ink-3:#2C2C30;
