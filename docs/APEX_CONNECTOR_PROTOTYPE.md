@@ -200,9 +200,9 @@ APEX revocation is unsupported and `revocation_supported=true` is rejected.
 
 `apex_full_app_live_http_journey` boots the existing test-only startup child,
 which calls the production `server_main` and constructs the full app state,
-startup services, router and middleware. An external Python/curl driver uses
+startup services, router and middleware. An external Python HTTP driver uses
 only loopback peers and a disposable Mongo replica-set database. The test runs
-in normal Unix backend CI, requires Python 3, curl and OpenSSL, and keeps the
+in normal Unix backend CI, requires Python 3 and OpenSSL, and keeps the
 ordinary 8 MiB test stack; its separate debug server uses 16 MiB. It exercises
 real setup/login, Admin and Catalog Manager APIs, signing-key import, public
 JWKS, consent/PKCE, assertion verification, refresh and guarded proxy dispatch.
@@ -228,5 +228,10 @@ P-256 keys in a mode-0700 directory, scans API/CLI/server/audit evidence for
 private canaries, stops its own server and fake peers and removes private key
 files. The Rust parent also checks actual raw audit rows. A standalone local
 run can supply `--mongo-container apex3169-mongo` for that raw audit check.
-Reports record commands, listeners, PIDs, status codes and teardown; label normal
-server, full-app test listener and smaller router/unit evidence separately.
+Requests, response bodies/headers, CLI output and raw audit rows remain in memory.
+Reports contain only allowlisted check, route, status, listener and teardown
+metadata. Generated private-key fixtures are removed; the existing Rust parent
+consumes and deletes its generated-key canary fixture after checking raw audit
+rows. The driver budget is 240 seconds, below CI's 300-second termination bound.
+Label normal server, full-app test listener and smaller router/unit evidence
+separately.

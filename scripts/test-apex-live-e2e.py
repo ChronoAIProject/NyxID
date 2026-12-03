@@ -9,10 +9,13 @@ import argparse
 import base64
 import datetime
 import hashlib
+import http.client
+import http.cookies
 import http.server
 import json
 import os
 import pathlib
+import re
 import secrets
 import signal
 import socket
@@ -60,10 +63,14 @@ class Journey:
         self.fake_port = args.fake_port or free_port()
         self.base = f"http://127.0.0.1:{self.api_port}"
         self.origin = f"http://127.0.0.1:{self.fake_port}"
-        self.cookiejar = self.root / "cookies.txt"
+        self.cookies = {}
+        self.checked_responses = 0
+        self.checked_cli_outputs = 0
+        self.storage_secrets = []
         self.token = None
         self.setup_secret = secrets.token_hex(32)
         self.password = secrets.token_urlsafe(24)
+        self.storage_secrets.extend([self.setup_secret, self.password])
         self.db_url = args.database_url
         parsed = urllib.parse.urlsplit(self.db_url)
         assert parsed.hostname in ("127.0.0.1", "localhost"), "E2E requires isolated loopback MongoDB"
@@ -83,7 +90,7 @@ class Journey:
 
     def run(self, cmd, **kwargs):
         result = subprocess.run(cmd, capture_output=True, timeout=kwargs.pop("timeout", 30), **kwargs)
-        self.records.append({"command": [str(x) for x in cmd], "exit": result.returncode})
+        self.records.append({"tool": str(cmd[0]), "operation": str(cmd[1]), "exit": result.returncode})
         assert result.returncode == 0, f"command failed: {cmd[0]} (see restricted artifacts)"
         return result.stdout
 
@@ -103,51 +110,64 @@ class Journey:
         self.canaries.extend([path.read_text().splitlines()[1], b64(der[offset + 2:offset + 34])])
         return path, kid
 
+    def check_private(self, raw, surface):
+        for canary in self.canaries:
+            assert canary.encode() not in raw, "Private-key canary appeared in " + surface
+
+    def remember_secrets(self, value):
+        if isinstance(value, dict):
+            for name, item in value.items():
+                if name in {"access_token", "refresh_token", "api_key", "client_secret", "password"} and isinstance(item, str) and item:
+                    self.storage_secrets.append(item)
+                self.remember_secrets(item)
+        elif isinstance(value, list):
+            for item in value:
+                self.remember_secrets(item)
+
     def http(self, method, path, body=None, auth=True, expected=None):
         url = path if path.startswith("http") else self.base + path
-        assert urllib.parse.urlsplit(url).hostname == "127.0.0.1", "Only local HTTP peers may be called"
-        # The fake token peer fetches JWKS while the callback is in flight.
-        # Each concurrent request needs a distinct capture, regardless of when
-        # its completion is appended to records.
-        number = uuid.uuid4().hex
-        headers = self.root / f"http-{number}.headers"
-        response = self.root / f"http-{number}.json"
-        cmd = ["curl", "--silent", "--show-error", "--max-time", "20", "--connect-timeout", "2", "-X", method,
-               "-D", str(headers), "-o", str(response), "-w", "%{http_code}", "-b", str(self.cookiejar), "-c", str(self.cookiejar)]
+        parsed = urllib.parse.urlsplit(url)
+        assert parsed.scheme == "http" and parsed.hostname == "127.0.0.1", "Only local HTTP peers may be called"
+        assert parsed.port in (self.api_port, self.fake_port) and not parsed.username and not parsed.fragment
         token = auth if isinstance(auth, str) else self.token if auth else None
+        headers = {}
         if token:
-            # Header content is sent through a private file, not recorded in command receipts.
-            auth_file = self.root / f"auth-{number}.headers"
-            auth_file.write_text(f"Authorization: Bearer {token}\n")
-            cmd += ["-H", "@" + str(auth_file)]
-        request = None
+            headers["Authorization"] = "Bearer " + token
+        if parsed.netloc in self.cookies:
+            headers["Cookie"] = self.cookies[parsed.netloc]
+        payload = None
         if body is not None:
-            request = self.root / f"request-{number}.json"
-            request.write_text(json.dumps(body))
-            cmd += ["-H", "Content-Type: application/json", "--data-binary", "@" + str(request)]
-        cmd += [url]
-        result = subprocess.run(cmd, capture_output=True, timeout=25)
-        if token:
-            auth_file.unlink(missing_ok=True)
-        if request:
-            request.unlink(missing_ok=True)
-        assert result.returncode == 0, f"local HTTP transport failed for {method} {path}"
-        status = int(result.stdout)
-        raw = response.read_text()
-        self.records.append({"command": cmd, "status": status, "response": str(response), "headers": str(headers)})
-        for canary in self.canaries:
-            assert canary not in raw, "Private-key canary appeared in an HTTP response"
+            payload = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        connection = http.client.HTTPConnection("127.0.0.1", parsed.port, timeout=20)
+        try:
+            target = parsed.path or "/"
+            if parsed.query:
+                target += "?" + parsed.query
+            connection.request(method, target, body=payload, headers=headers)
+            response = connection.getresponse()
+            status = response.status
+            pairs = {name.lower(): value for name, value in response.getheaders()}
+            raw = response.read()
+        finally:
+            connection.close()
+        self.check_private(raw, "an HTTP response")
+        self.check_private(json.dumps(pairs).encode(), "HTTP response headers")
+        self.checked_responses += 1
+        if "set-cookie" in pairs:
+            cookies = http.cookies.SimpleCookie()
+            cookies.load(pairs["set-cookie"])
+            self.cookies[parsed.netloc] = "; ".join(name + "=" + item.value for name, item in cookies.items())
+        # Persist only route/status metadata: no queries, headers or raw bodies.
+        route = re.sub(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", "{id}", parsed.path)
+        self.records.append({"method": method, "path_template": route, "status": status})
         if expected is not None:
-            assert status in expected, f"{method} {path} returned {status}; expected {expected} (see restricted response)"
+            assert status in expected, f"{method} {route} returned {status}; expected {expected}"
         try:
             value = json.loads(raw)
-        except json.JSONDecodeError:
-            value = raw
-        pairs = {}
-        for line in headers.read_text().splitlines():
-            if ":" in line:
-                name, value_header = line.split(":", 1)
-                pairs[name.lower()] = value_header.strip()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            value = raw.decode(errors="replace")
+        self.remember_secrets(value)
         return status, value, pairs
 
     def api(self, method, path, body=None, **kwargs):
@@ -163,10 +183,9 @@ class Journey:
         output = result.stdout + result.stderr
         for canary in self.canaries:
             assert canary.encode() not in output, "Private-key canary appeared in CLI output"
-        path = self.root / f"cli-{len(self.records)}.log"
-        path.write_bytes(output)
-        self.records.append({"command": cmd, "exit": result.returncode, "output": str(path)})
-        assert (result.returncode == 0) == ok, f"CLI exit mismatch: {' '.join(words[:3])} (see restricted output)"
+        self.checked_cli_outputs += 1
+        self.records.append({"cli_operation": " ".join(words[:3]), "exit": result.returncode})
+        assert (result.returncode == 0) == ok, f"CLI exit mismatch: {' '.join(words[:3])}"
         return result
 
     def start(self):
@@ -174,7 +193,7 @@ class Journey:
         public = self.root / "jwt.public.pem"
         self.run(["openssl", "genrsa", "-traditional", "-out", str(private), "4096"])
         self.run(["openssl", "rsa", "-in", str(private), "-RSAPublicKey_out", "-out", str(public)])
-        self.private_files.append(private)
+        self.private_files.extend([private, public])
         self.canaries.append(private.read_text().splitlines()[1])
         env = {"PATH": os.environ["PATH"], "RUST_MIN_STACK": "16777216", "DATABASE_URL": self.db_url,
                "ENCRYPTION_KEY": secrets.token_hex(32), "JWT_PRIVATE_KEY_PATH": str(private), "JWT_PUBLIC_KEY_PATH": str(public),
@@ -201,12 +220,15 @@ class Journey:
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             assert self.server.poll() is None, "E2E server exited during startup (see server.log)"
-            ready = subprocess.run(["curl", "-fsS", "--max-time", "1", self.base + "/health"], capture_output=True)
-            if ready.returncode == 0:
-                health = json.loads(ready.stdout)
+            try:
+                status, health, _ = self.http("GET", "/health", auth=False)
+            except OSError:
+                time.sleep(0.2)
+                continue
+            if status == 200:
                 if self.args.expected_commit:
                     assert health["commit"].startswith(self.args.expected_commit[:12]), "Serving commit mismatch"
-                self.records.append({"health": health})
+                self.records.append({"health": {name: health[name] for name in ("status", "version", "commit")}})
                 return
             time.sleep(0.2)
         raise AssertionError("E2E server readiness timed out")
@@ -265,7 +287,9 @@ class Journey:
         assert not setup["apex_setup"]["oauth_ready"] and not setup["apex_setup"]["client_id_present"]
         assert not setup["apex_setup"]["app_api_key_present"] and setup["apex_setup"]["jwks_published"]
         if self.args.cli:
-            self.cli(["admin", "provider", "show", provider["id"]])
+            shown = self.cli(["admin", "provider", "show", provider["id"]])
+            assert json.loads(shown.stdout)["apex_setup"] == setup["apex_setup"]
+            self.records.append({"checkpoint": "cli_setup_matches_admin", "matches": True})
         before = self.counts["token"]
         status, _, _ = self.http("GET", "/api/v1/providers/" + provider["id"] + "/connect/oauth")
         assert status in (400, 403, 409, 422, 503) and self.counts["token"] == before
@@ -377,8 +401,7 @@ class Journey:
             temp = pathlib.Path(temp)
             (temp / "public.pem").write_text("-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(der).decode() + "\n-----END PUBLIC KEY-----\n")
             (temp / "signature.der").write_bytes(b"\x30" + bytes([len(components)]) + components)
-            (temp / "input").write_text(header_part + "." + body_part)
-            self.run(["openssl", "dgst", "-sha256", "-verify", str(temp / "public.pem"), "-signature", str(temp / "signature.der"), str(temp / "input")])
+            self.run(["openssl", "dgst", "-sha256", "-verify", str(temp / "public.pem"), "-signature", str(temp / "signature.der")], input=(header_part + "." + body_part).encode())
 
     def start_fake(self):
         journey = self
@@ -403,10 +426,17 @@ class Journey:
                     else:
                         query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                         assert query["code_challenge_method"] == ["S256"]
+                        expected_callback = journey.base + "/api/v1/providers/callback"
+                        state = query.get("state", [])
+                        if (query.get("redirect_uri") != [expected_callback]
+                                or len(state) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", state[0])
+                                or "\r" in state[0] or "\n" in state[0]):
+                            journey.fake_errors.append("invalid_callback_or_state")
+                            self.answer(400, {"fixture_error": "invalid callback or state"})
+                            return
                         code = str(uuid.uuid4())
                         journey.codes[code] = query["code_challenge"][0]
-                        location = query["redirect_uri"][0] + "?" + urllib.parse.urlencode({"code": code, "state": query["state"][0]})
-                        assert urllib.parse.urlsplit(location).netloc == urllib.parse.urlsplit(journey.base).netloc
+                        location = expected_callback + "?" + urllib.parse.urlencode({"code": code, "state": state[0]})
                         self.send_response(302)
                         self.send_header("Location", location)
                         self.end_headers()
@@ -494,14 +524,11 @@ class Journey:
     def scan(self, include_api=True):
         if include_api:
             self.api("GET", "/admin/audit-log?per_page=200")
-        hits = 0
-        captured = []
-        for path in self.root.iterdir():
-            if path.name.startswith(("http-", "cli-")) or path.name == "server.log":
-                data = path.read_bytes()
-                hits += sum(canary.encode() in data for canary in self.canaries)
-                captured.append(path.name)
-        assert hits == 0, "Private-key material appeared in captured API/CLI/server/audit output"
+        server_log = self.root / "server.log"
+        if server_log.exists():
+            self.check_private(server_log.read_bytes(), "server logs")
+        self.records.append({"private_canary_hits": 0, "in_memory_http_responses_scanned": self.checked_responses,
+                             "in_memory_cli_outputs_scanned": self.checked_cli_outputs})
         if self.args.mongo_container:
             parsed = urllib.parse.urlsplit(self.db_url)
             url = urllib.parse.urlunsplit(("mongodb", "127.0.0.1:27017", parsed.path, parsed.query, ""))
@@ -511,14 +538,16 @@ class Journey:
             assert not any(c.encode() in dump.stdout for c in self.canaries), "Private-key material appeared in raw audit rows"
             rows = json.loads(dump.stdout)
             assert rows, "Live app must produce raw audit rows"
-            (self.root / "audit-rows.json").write_bytes(dump.stdout)
             self.records.append({"checkpoint": "raw_audit_canaries", "rows": len(rows), "private_canary_hits": 0})
-        # A normal-CI Rust parent checks actual Mongo rows and then removes this file.
-        canary_path = self.root / "private-canaries.json"
-        canary_path.write_text(json.dumps(self.canaries))
-        canary_path.chmod(0o600)
-        self.records.append({"private_canary_hits": hits, "captured_files_scanned": len(captured),
-                             "raw_audit_scan": bool(self.args.mongo_container), "canary_file": str(canary_path)})
+    def check_storage(self):
+        forbidden = [*self.canaries, *self.storage_secrets]
+        scanned = 0
+        for path in self.root.rglob("*"):
+            if path.is_file():
+                data = path.read_bytes()
+                assert not any(value.encode() in data for value in forbidden), "Secret material persisted in run artifacts"
+                scanned += 1
+        self.records.append({"checkpoint": "artifact_secret_scan", "files": scanned, "secret_hits": 0})
 
     def finish(self):
         if self.server and self.server.poll() is None:
@@ -534,7 +563,6 @@ class Journey:
             self.fake_thread.join(timeout=3)
         for path in self.private_files:
             path.unlink(missing_ok=True)
-        self.cookiejar.unlink(missing_ok=True)
         ports = {}
         for port in (self.api_port, self.internal_port, self.fake_port):
             with socket.socket() as sock:
@@ -563,9 +591,20 @@ class Journey:
             self.finish()
             if passed:
                 self.scan(include_api=False)
+            if passed:
+                self.check_storage()
             report = {"layer": self.args.layer, "kind": "test-build full production app listener" if self.args.test_server else "live production server binary",
                       "passed": passed, "counts": self.counts, "cli_exercised": bool(self.args.cli), "records": self.records}
             (self.root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+            if passed:
+                self.check_storage()
+        # Existing Rust parent consumes this generated-key fixture, scans raw
+        # Mongo rows in memory and removes it before its TempDir is dropped.
+        # Standalone runs scan Mongo in-process and need no fixture handoff.
+        if self.args.test_server and not self.args.mongo_container:
+            canary_path = self.root / "private-canaries.json"
+            canary_path.write_text(json.dumps(self.canaries))
+            canary_path.chmod(0o600)
         print(json.dumps({"layer": self.args.layer, "passed": passed, "fake_counts": self.counts, "report": str(self.root / "report.json")}))
 
 
@@ -589,7 +628,7 @@ def main():
         raise TimeoutError("Bounded E2E process interrupted")
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGALRM, stop)
-    signal.alarm(300)
+    signal.alarm(240)
     Journey(args).execute()
 
 
