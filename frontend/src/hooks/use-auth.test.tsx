@@ -66,7 +66,7 @@ describe("useUser", () => {
     await waitFor(() => {
       expect(result.current.isSuccess).toBe(true);
     });
-    expect(mockGet).toHaveBeenCalledWith("/users/me");
+    expect(mockGet).toHaveBeenCalledWith("/users/me", { authorityGuard: expect.any(Function) });
     expect(storeFns.setUser).toHaveBeenCalledWith(user);
     expect(result.current.data).toEqual(user);
   });

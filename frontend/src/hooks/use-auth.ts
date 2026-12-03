@@ -8,6 +8,7 @@ import type {
   MfaVerifyRequest,
 } from "@/types/api";
 import { useAuthStore } from "@/stores/auth-store";
+import { getAuthRevision } from "@/lib/auth-revision";
 
 interface LoginResult {
   readonly mfaRequired: boolean;
@@ -19,7 +20,12 @@ export function useUser() {
   return useQuery({
     queryKey: ["user", "me"],
     queryFn: async () => {
-      const user = await api.get<User>("/users/me");
+      const revision = getAuthRevision();
+      const authorityGuard = () => {
+        if (getAuthRevision() !== revision) throw new Error("Session changed");
+      };
+      const user = await api.get<User>("/users/me", { authorityGuard });
+      authorityGuard();
       setUser(user);
       return user;
     },
