@@ -30,6 +30,8 @@ pub(crate) fn contexts(row: &AssistantConversation) -> AppResult<Vec<ChannelTurn
             return Err(super::super::channel_meta_service::grants::incomplete());
         }
         let mut context = source.clone();
+        context.source_message = None;
+        context.source_attachment_ids.clear();
         context.display_name = None;
         context.conversation_label = None;
         context.text_completeness = None;

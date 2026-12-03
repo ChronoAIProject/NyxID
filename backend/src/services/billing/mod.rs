@@ -9,6 +9,8 @@ pub mod funding;
 pub mod funding_links;
 pub mod grants;
 mod hold_conservation;
+pub mod invoice_fx;
+pub mod invoice_pdf;
 pub mod lago_client;
 pub mod ledger;
 pub mod machine_runtime;
@@ -22,6 +24,7 @@ pub mod periods;
 mod plan_sync;
 pub mod pool_attempt;
 pub mod pricing;
+pub mod profile;
 pub mod provisioning;
 pub mod purchases;
 pub(crate) mod rate_cache;
@@ -84,6 +87,19 @@ pub async fn startup_diagnostics(
     db: &mongodb::Database,
 ) -> AppResult<Vec<BillingStartupDiagnostic>> {
     let mut items = crate::services::platform_model_execution::diagnostics(db).await?;
+    let mut profiles = db
+        .collection::<crate::models::billing_profile::BillingProfile>(
+            crate::models::billing_profile::COLLECTION_NAME,
+        )
+        .find(doc! {"lago_sync_status":"held_tax_guard"})
+        .limit(50)
+        .await?;
+    while let Some(p) = profiles.try_next().await? {
+        items.push(BillingStartupDiagnostic{code:format!("billing_profile_tax_guard:{}",p.id),severity:DiagnosticSeverity::Action,technical_details:None,
+            summary:"Billing profile sync is held by the tax guard".into(),detail:"Automatic tax management is enabled or the customer tax codes changed during profile sync".into(),
+            remediation:"Verify the hold kind: eu_auto_tax is refused before writes; post_write_tax_drift requires verifying/correcting customer taxes in Lago before release. Audited release-tax-guard accepts the current tax baseline; the next sync only compares its own pre/post codes. Profile sync and release never write taxes".into(),detected_at:p.updated_at});
+    }
+
     let migration = db
         .collection::<Document>("billing_migrations")
         .find_one(doc! {
@@ -483,6 +499,24 @@ impl BillingService {
         .0)
     }
 
+    pub async fn sync_profile(
+        &self,
+        owner_id: &str,
+    ) -> AppResult<Option<crate::models::billing_profile::BillingProfile>> {
+        let wallet = self.get_wallet(owner_id).await?;
+        let Some(lago) = self.lago.as_deref() else {
+            return profile::get(&self.db, owner_id).await;
+        };
+        profile::sync(
+            &self.db,
+            lago,
+            self.stripe.as_ref(),
+            owner_id,
+            wallet.as_ref(),
+        )
+        .await
+    }
+
     pub async fn get_wallet(&self, owner_id: &str) -> AppResult<Option<BillingWallet>> {
         provisioning::get_wallet(&self.db, owner_id).await
     }
@@ -506,7 +540,7 @@ impl BillingService {
             });
         }
         let cap = self.default_overdraft_cap().await?;
-        provisioning::ensure_owner_wallet(
+        let provisioned = provisioning::ensure_owner_wallet(
             &self.db,
             lago,
             owner_id,
@@ -516,7 +550,8 @@ impl BillingService {
                 tax_cache_ttl_secs: self.config.billing_rate_cache_ttl_secs,
             },
         )
-        .await
+        .await?;
+        Ok(provisioned)
     }
 
     /// Explicit organization wallet setup may repair a legacy missing
@@ -555,6 +590,26 @@ impl BillingService {
                 "Lago client is not configured".to_string(),
             )
         })?;
+        // Existing checkout replays retain their immutable provider inputs and
+        // bypass the profile gate. Refusals never reserve an idempotency key.
+        let key = provisioning::normalize_idempotency_key(idempotency_key)?;
+        let existing = self
+            .db
+            .collection::<Document>(crate::models::billing_topup_session::COLLECTION_NAME)
+            .find_one(doc! {"_id":provisioning::deterministic_topup_session_id(owner_id,&key),"owner_id":owner_id})
+            .await?;
+        if existing.is_none() && profile::get(&self.db, owner_id).await?.is_some() {
+            let provisioned = self.ensure_wallet(owner_id).await?;
+            profile::checkout_ready(
+                &self.db,
+                lago,
+                self.stripe.as_ref(),
+                owner_id,
+                &provisioned.wallet,
+                !provisioned.created,
+            )
+            .await?;
+        }
         if let Some(wallet) = self.get_wallet(owner_id).await?
             && wallet.stripe_enrollment.is_some()
         {

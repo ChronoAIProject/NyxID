@@ -328,6 +328,63 @@ impl Stripe {
         Ok(())
     }
 
+    pub(super) async fn update_customer_profile(
+        &self,
+        owner_id: &str,
+        customer_id: &str,
+        input: &super::lago_client::LagoCustomerProfileSync,
+    ) -> AppResult<()> {
+        self.verify_customer(owner_id, customer_id).await?;
+        let a = input.address.as_ref();
+        let form = vec![
+            ("name", input.name.clone()),
+            (
+                "address[line1]",
+                a.and_then(|a| a.line1.clone()).unwrap_or_default(),
+            ),
+            (
+                "address[line2]",
+                a.and_then(|a| a.line2.clone()).unwrap_or_default(),
+            ),
+            (
+                "address[city]",
+                a.and_then(|a| a.city.clone()).unwrap_or_default(),
+            ),
+            (
+                "address[state]",
+                a.and_then(|a| a.state.clone()).unwrap_or_default(),
+            ),
+            (
+                "address[postal_code]",
+                a.and_then(|a| a.postal_code.clone()).unwrap_or_default(),
+            ),
+            (
+                "address[country]",
+                a.map(|a| a.country.clone()).unwrap_or_default(),
+            ),
+            (
+                "metadata[nyxid_registration_number]",
+                input.legal_number.clone().unwrap_or_default(),
+            ),
+        ];
+        let customer: Customer = self
+            .request(
+                Method::POST,
+                &format!("customers/{}", urlencoding::encode(customer_id)),
+                &form,
+                None,
+            )
+            .await?;
+        if customer.id != customer_id
+            || customer.deleted
+            || customer.livemode != self.settings.mode.livemode()
+            || customer.metadata.get("nyxid_owner_id").map(String::as_str) != Some(owner_id)
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
     pub(super) fn return_url(&self, owner_id: &str) -> String {
         format!(
             "{}?ownerId={}",

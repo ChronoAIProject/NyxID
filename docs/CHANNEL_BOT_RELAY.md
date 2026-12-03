@@ -1671,6 +1671,27 @@ display data bounded to 80 characters before encoding. Conversation kind, follow
 status, verified sender kind/classification and original-message eligibility are
 separate structured fields. This context grants no authority or ACL changes.
 
+An optional `source_message` contains the original native `platform_message_id`
+and `platform_chat_id`, with `platform_thread_id` when a native thread/topic is
+verified. These identifiers are captured at admission from NyxID's own exact
+stored inbound source and verified chat/follow facts, never from model text or
+gateway-supplied locators. Only complete nonempty identifiers through 256 bytes
+without whitespace or control characters are retained. Missing, invalid or
+unavailable reference metadata is omitted without changing admission or required
+source revalidation. Legacy contexts render without the field. Telegram
+supergroup/channel chat IDs in the inclusive Bot API range
+`-1997852516352 ..= -1000000000001` additionally supply
+`link=https://t.me/c/<channel-id>/<positive-message-id>`, where `channel-id` is
+`-chat_id - 1000000000000`, rendered without zero padding; topics keep this same
+link. Private chats, all basic groups, other Telegram ID ranges, Lark/Feishu and
+other platforms supply no link. For ordinary relay and relay-through-gateway
+input, the optional thread/topic comes only from the exact stored message's
+verified native facts; raw reply-chain routing keys do not identify a topic.
+Telegram requires the stored `is_topic_message` evidence, including for chats
+marked as forums. Followed children retain their resolved native thread facts.
+Reference data is for traceability only, grants no authority, and the turn
+guidance forbids constructing or guessing message links.
+
 Provenance is stored on the active turn, separately from the bounded prose note,
 and resolved again from the bound channel/Bot for model preparation.
 Forwarded/quoted reference and guest guidance therefore cannot be truncated by
