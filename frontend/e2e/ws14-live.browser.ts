@@ -7,7 +7,12 @@ import path from "node:path";
 const info = JSON.parse(process.env.WS14_LIVE_INFO!);
 const browser = await chromium.launch();
 const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-await context.addCookies([{ name: "nyx_session", value: process.env.WS14_LIVE_SESSION!, url: info.base, httpOnly: true, sameSite: "Lax" }]);
+// Seed both cookies issued by a browser login; identity still comes from the
+// real HttpOnly session and the live /users/me check below.
+await context.addCookies([
+  { name: "nyx_session", value: process.env.WS14_LIVE_SESSION!, url: info.base, httpOnly: true, sameSite: "Lax" },
+  { name: "nyxid_app_hint", value: "1", url: info.base, sameSite: "Lax" },
+]);
 const page = await context.newPage();
 async function openJourneyPage(pathname: string, ready: Locator) {
   await page.goto(`${info.base}${pathname}`);
