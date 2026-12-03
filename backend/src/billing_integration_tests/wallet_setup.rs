@@ -6,6 +6,7 @@ use crate::services::{
     feature_flag_service as flags,
     social_auth_service::{self, SocialProfile, SocialProvider},
 };
+use mongodb::bson::Document;
 
 #[tokio::test]
 async fn wallet_setup_provider_outage_persists_safe_retry_and_recovers_without_login_or_reads() {
