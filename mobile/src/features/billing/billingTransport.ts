@@ -3,7 +3,7 @@ import { z } from "zod";
 import { ApiError } from "../../lib/api/ApiError";
 import {
   allowancesSchema, billingOrganizationsSchema, billingPeriodSchema,
-  grantsSchema, usageSchema, walletSchema, type BillingPeriod,
+  grantsSchema, usageSchema, walletSchema, walletReadinessSchema, type BillingPeriod,
 } from "./billingContracts";
 
 export type BillingRead<T> =
@@ -13,7 +13,7 @@ export type BillingRequest = (path: string, options: ReadOptions) => Promise<unk
 
 /** The boundary admits GET only and never provisions a wallet or creates a checkout. */
 export function createBillingApi(request: BillingRequest) {
-  async function read<T>(path: string, schema: z.ZodType<T>, signal?: AbortSignal): Promise<BillingRead<T>> {
+  async function read<T>(path: string, schema: z.ZodType<T>, signal?: AbortSignal, allowMethodUnsupported = false): Promise<BillingRead<T>> {
     try {
       const payload = await request(path, { method: "GET", signal });
       if (payload && typeof payload === "object" && (
@@ -23,7 +23,7 @@ export function createBillingApi(request: BillingRequest) {
       return { kind: "ready", data: schema.parse(payload) };
     } catch (cause) {
       if (cause instanceof ApiError) {
-        if (cause.statusCode === 404) return { kind: "unsupported" };
+        if (cause.statusCode === 404 || (allowMethodUnsupported && cause.statusCode === 405)) return { kind: "unsupported" };
         if (cause.errorKey === "billing_not_configured" || cause.errorKey === "billing_disabled" ||
           (cause.statusCode === 403 && cause.message === "Billing is not enabled for this account")) return { kind: "disabled" };
       }
@@ -34,6 +34,9 @@ export function createBillingApi(request: BillingRequest) {
     return `/billing/${path}${ownerId ? `?owner_id=${encodeURIComponent(z.string().uuid().parse(ownerId))}` : ""}`;
   }
   return {
+    readiness(signal?: AbortSignal) {
+      return read("/billing/wallet/readiness", walletReadinessSchema, signal, true);
+    },
     wallet(signal?: AbortSignal) {
       // The legacy GET /wallet provisions absent wallets. Older servers return
       // 404 for this distinct read route; never fall back to the legacy GET.

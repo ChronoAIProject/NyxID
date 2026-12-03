@@ -31,17 +31,19 @@ export function spendableGrant(grant: BillingGrant, now: number): bigint {
   return min(available, cap);
 }
 
-export function balanceRows(wallet: BillingWallet, grants: BillingGrant[], allowances: BillingAllowance[], now: number): BalanceRow[] {
+export function balanceRows(wallet: BillingWallet | null | undefined, grants: BillingGrant[], allowances: BillingAllowance[], now: number): BalanceRow[] {
   const rows: BalanceRow[] = [];
   function credits(key: string, label: string, value: string | null) {
     if (positive(value)) rows.push({ key, label, value: formatExactCredits(value!), exactValue: value! });
   }
-  credits("limit", translateApp("Credit limit"), wallet.overdraftCap);
-  const pending = [wallet.reserved, wallet.pendingDebits].filter((value): value is string => value !== null);
-  credits("pending",
-    translateApp("Pending / reserved"), decimalCredits(pending.reduce((sum, value) => sum + maxZero(creditUnits(value)), 0n)));
-  credits("expiry-pending",
-    translateApp("Pending expiry"), wallet.pendingExpiry);
+  if (wallet) {
+    credits("limit", translateApp("Credit limit"), wallet.overdraftCap);
+    const pending = [wallet.reserved, wallet.pendingDebits].filter((value): value is string => value !== null);
+    credits("pending",
+      translateApp("Pending / reserved"), decimalCredits(pending.reduce((sum, value) => sum + maxZero(creditUnits(value)), 0n)));
+    credits("expiry-pending",
+      translateApp("Pending expiry"), wallet.pendingExpiry);
+  }
 
   const included = new Map<string, bigint>();
   let expiry: number | undefined;

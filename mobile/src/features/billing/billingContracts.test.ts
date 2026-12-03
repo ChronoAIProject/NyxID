@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { allowancesSchema, billingOrganizationsSchema, grantsSchema, serviceUsage, usageSchema, walletSchema } from "./billingContracts";
+import { allowancesSchema, billingOrganizationsSchema, grantsSchema, serviceUsage, usageSchema, walletSchema, walletReadinessSchema } from "./billingContracts";
 import { billingDate, creditUnits, decimalCredits, expiryLabel, formatCredits, legacyCredits, sumCredits } from "./credits";
 import { allowanceFixture, grantFixture, organizationsFixture, ORG_ADMIN, ORG_MEMBER, usageFixture, walletFixture } from "./billingFixtures";
 
@@ -72,4 +72,27 @@ test("grant expiry, service limits and allowance periods retain their exact valu
 test("benefit account options allow org Admins and Members, excluding Viewers and unknown roles", () => {
   const rows = billingOrganizationsSchema.parse({ orgs: [...organizationsFixture.orgs, { ...organizationsFixture.orgs[0], your_role: "future-role" }] });
   assert.deepEqual(rows.map((row) => row.id), [ORG_ADMIN, ORG_MEMBER]);
+});
+
+
+test("readiness validates state consistency and retains no web wallet or provider metadata", () => {
+  const pending = { status: "provisioning", reason: "setup_pending", retryable: true, retry_after_seconds: 5, wallet: null };
+  assert.deepEqual(walletReadinessSchema.parse(pending), { status: "provisioning", reason: "setup_pending", retryable: true, retryAfterSeconds: 5 });
+  const ready = walletReadinessSchema.parse({ status: "ready", reason: null, retryable: false, retry_after_seconds: null, wallet: { lago_customer_id: "private", stripe_offer: { id: "unused" } } });
+  assert.deepEqual(ready, { status: "ready", reason: null, retryable: false, retryAfterSeconds: null });
+  for (const seconds of [-100, 0, 2, 100000]) assert.equal(walletReadinessSchema.parse({ ...pending, retry_after_seconds: seconds }).retryAfterSeconds, Math.max(5, Math.min(60, seconds)));
+  for (const row of [
+    { ...pending, status: "unknown" }, { ...pending, reason: "unknown" }, { ...pending, wallet: {} },
+    { ...pending, retryable: false }, { ...pending, retry_after_seconds: null }, { ...pending, retry_after_seconds: 0.5 },
+    { status: "ready", reason: null, retryable: false, retry_after_seconds: null, wallet: null },
+    { ...pending, status: "failed", reason: "setup_failed", retryable: false },
+    { ...pending, status: "disabled", reason: "billing_disabled" },
+    { ...pending, wallet: undefined },
+  ]) assert.throws(() => walletReadinessSchema.parse(row));
+  for (const row of [
+    { ...pending, status: "failed", reason: "provider_unavailable" },
+    { ...pending, status: "failed", reason: "setup_failed", retryable: false, retry_after_seconds: null },
+    { ...pending, status: "disabled", reason: "rollout_disabled", retryable: false, retry_after_seconds: null },
+    { ...pending, status: "not_eligible", reason: "account_ineligible", retryable: false, retry_after_seconds: null },
+  ]) assert.ok(walletReadinessSchema.safeParse(row).success);
 });
