@@ -657,7 +657,21 @@ async fn team_lane_command_costs_and_rollout() {
             let mixed = exercise(lane, Cut::None, true, false, warm).await;
             assert_eq!(off, mixed);
             if warm {
-                assert_eq!(off.values().sum::<usize>(), on.values().sum::<usize>());
+                // Enrolled settlement replaces one legacy marker insert with
+                // two fenced updates and one read/commit of its durable turn.
+                // Every other command retains the exact foreground budget.
+                let mut expected = off.clone();
+                for (command, extra) in [
+                    ("commitTransaction:", 1),
+                    ("find:assistant_conversations", 1),
+                    ("update:assistant_service_execution", 2),
+                ] {
+                    *expected.entry(command.into()).or_default() += extra;
+                }
+                *expected
+                    .get_mut("insert:assistant_service_execution")
+                    .unwrap() -= 1;
+                assert_eq!(on, expected, "{lane:?}: enrolled settlement command budget");
             }
         }
     }

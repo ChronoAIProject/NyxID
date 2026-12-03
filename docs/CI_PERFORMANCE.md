@@ -1709,6 +1709,13 @@ with `.github/scripts/backend_shards.py --count 1`. Report with
 --fail-under-lines 73`, followed by JSON and LCOV exports. Remove the Compose
 project with `down -v` even on failure.
 
+The nextest configuration gives the mounted guest-model channel journeys,
+gateway response-read journeys and the combined Meta connect/repair journey
+a 16 MiB test-thread stack through the `nyxbot-journey-stack` wrapper. Their
+x86_64 debug async fixture frames exceed the ordinary 8 MiB stack. This uses
+the existing native journey stack size and preserves production configuration,
+test deadlines and behavioral assertions.
+
 Cleanup removed all measurement targets, CodeQL databases, tools and evidence
 under the scratch directory, the nextest extraction output, and 368 untracked
 coverage profiles. The initial cleanup left `target/` at 4 KiB with no owned build/test processes,
