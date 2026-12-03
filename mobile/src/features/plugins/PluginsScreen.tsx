@@ -45,6 +45,7 @@ import {
 } from "../services/serviceContracts";
 import {
   connectionAuthLabel,
+  connectionState,
   deriveConnectorItems,
   matchesPluginQuery,
   type ConnectorCardItem,
@@ -175,7 +176,11 @@ export function PluginsScreen({
       else navigation.push("PluginConnections", { connectorId: item.id });
     } else if (item.advancedSetupSlug)
       void openAdvanced(item.advancedSetupSlug);
-    else if (item.connectSlug) void connect(item.connectSlug, false);
+    else if (item.connectSlug)
+      navigation.push("ServiceSetup", {
+        catalogSlug: item.connectSlug,
+        preferPlatformKey: true,
+      });
   }
 
   async function runAction(
@@ -203,10 +208,10 @@ export function PluginsScreen({
     }
   }
 
-  function connect(slug: string, personal: boolean) {
+  function connectPersonal(slug: string) {
     return runAction(async (signal, current) => {
       const link = await connectLinksApi.create(slug, signal, undefined, {
-        personal,
+        personal: true,
       });
       if (!current()) return;
       const target = assistantLinkTarget(
@@ -275,14 +280,7 @@ export function PluginsScreen({
                 }
                 label={connection.label}
                 detail={`${connectionOwner(connection)} · ${connectionAuthLabel(connection)}`}
-                value={
-                  connection.is_active
-                    ? sentence(connection.status.replaceAll("_", " "))
-                    : translateApp("Disabled")
-                }
-                accessibilityLabel={translateApp("Manage {{slug}}", {
-                  slug: connection.label,
-                })}
+                value={connectionState([connection]).status}
                 onPress={() =>
                   navigation.push("ServiceSetup", {
                     connectionId: connection.id,
@@ -482,7 +480,7 @@ export function PluginsScreen({
                     })}
                     tone="action"
                     disabled={!canAdd}
-                    onPress={() => void connect(item.connectOwnSlug!, true)}
+                    onPress={() => void connectPersonal(item.connectOwnSlug!)}
                   />
                 )}
               </View>
@@ -563,7 +561,7 @@ export function PluginsScreen({
                   value &&
                   items.models.some((item) => item.connectSlug === value)
                 )
-                  void connect(value, true);
+                  void connectPersonal(value);
               }}
             />
           )}

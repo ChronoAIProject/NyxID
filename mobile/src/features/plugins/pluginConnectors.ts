@@ -47,25 +47,23 @@ function catalogMeta(entry: CatalogEntry): string {
 
 function healthy(connection: ServiceConnection): boolean {
   return (
-    connection.is_active &&
     connection.status === "active" &&
     connection.connection_status !== "expired" &&
-    !connection.credential_missing &&
-    (connection.credential_source?.type !== "org" ||
-      connection.credential_source.allowed)
+    !connection.credential_missing
   );
 }
 
-function connectionState(
+export function connectionState(
   connections: readonly ServiceConnection[],
 ): Pick<ConnectorCardItem, "status" | "statusTone"> {
   if (connections.every((connection) => !connection.is_active))
     return { status: translateApp("Disabled"), statusTone: "neutral" };
   const enabled = connections.filter((connection) => connection.is_active);
-  if (enabled.every((connection) =>
-    connection.credential_source?.type === "org" && !connection.credential_source.allowed,
-  )) return { status: translateApp("Restricted"), statusTone: "neutral" };
-  const saved = enabled.filter(isSavedCredential).map(describeConnection);
+  const usable = enabled.filter((connection) =>
+    connection.credential_source?.type !== "org" || connection.credential_source.allowed,
+  );
+  if (!usable.length) return { status: translateApp("Restricted"), statusTone: "neutral" };
+  const saved = usable.filter(isSavedCredential).map(describeConnection);
   if (saved.length) {
     const result = saved.find((item) => item.tone === "error")
       ?? saved.find((item) => item.tone !== "success")
@@ -75,24 +73,16 @@ function connectionState(
       statusTone: result.tone === "muted" ? "neutral" : result.tone,
     };
   }
-  if (enabled.every((connection) =>
+  if (usable.every((connection) =>
     connection.credential_binding === "platform" && healthy(connection),
   ))
     return { status: translateApp("Platform credential"), statusTone: "neutral" };
-  if (connections.some(healthy))
+  if (usable.some(healthy))
     return { status: translateApp("Connected"), statusTone: "success" };
-  if (enabled.some((connection) => connection.credential_missing))
+  if (usable.some((connection) => connection.credential_missing))
     return { status: translateApp("Missing credential"), statusTone: "warning" };
   if (
-    enabled.some(
-      (connection) =>
-        connection.credential_source?.type === "org" &&
-        !connection.credential_source.allowed,
-    )
-  )
-    return { status: translateApp("Restricted"), statusTone: "neutral" };
-  if (
-    enabled.some((connection) =>
+    usable.some((connection) =>
       ["failed", "refresh_failed", "revoked", "error"].includes(
         connection.status,
       ),
@@ -100,14 +90,14 @@ function connectionState(
   )
     return { status: translateApp("Needs attention"), statusTone: "error" };
   if (
-    enabled.some(
+    usable.some(
       (connection) =>
         connection.status === "expired" ||
         connection.connection_status === "expired",
     )
   )
     return { status: translateApp("Expired"), statusTone: "warning" };
-  if (enabled.some((connection) => connection.status === "pending_auth"))
+  if (usable.some((connection) => connection.status === "pending_auth"))
     return { status: translateApp("Authorization needed"), statusTone: "warning" };
   return { status: translateApp("Check connection"), statusTone: "neutral" };
 }

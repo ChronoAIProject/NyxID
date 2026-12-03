@@ -66,10 +66,12 @@ const messageOf = (cause: unknown) =>
 export function ServicesScreen({
   initialConnectionId,
   initialCatalogSlug,
+  preferPlatformKey,
   onClose,
 }: {
   initialConnectionId?: string;
   initialCatalogSlug?: string;
+  preferPlatformKey?: boolean;
   onClose?: () => void;
 } = {}) {
   const appLanguage = useAppLanguage().language;
@@ -305,6 +307,7 @@ export function ServicesScreen({
     return (
       <ConnectForm
         entry={adding}
+        defaultPlatform={Boolean(preferPlatformKey && adding.platform_key?.available)}
         busy={busy}
         error={error}
         onRefresh={reload}
@@ -1174,6 +1177,7 @@ export function ServicesScreen({
 
 function ConnectForm({
   entry,
+  defaultPlatform,
   busy,
   error,
   onRefresh,
@@ -1181,6 +1185,7 @@ function ConnectForm({
   onDirty,
 }: {
   entry: CatalogEntry;
+  defaultPlatform: boolean;
   onDirty: (dirty: boolean) => void;
   busy: boolean;
   error?: string;
@@ -1199,10 +1204,10 @@ function ConnectForm({
   const [credential, setCredential] = useState("");
   const [endpointUrl, setEndpointUrl] = useState("");
   const [fields, setFields] = useState<Record<string, string>>({});
-  const [platform, setPlatform] = useState(false);
+  const [platform, setPlatform] = useState(defaultPlatform);
   const dirty =
     label !== entry.name ||
-    Boolean(credential || endpointUrl || platform) ||
+    Boolean(credential || endpointUrl) || platform !== defaultPlatform ||
     Object.values(fields).some(Boolean);
   useEffect(() => {
     onDirty(dirty);

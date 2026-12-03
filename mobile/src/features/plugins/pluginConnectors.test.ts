@@ -253,7 +253,10 @@ test("grouped cards surface failed and unverified active saved credentials befor
     credential_source: { type: "org", org_id: "org", org_name: "Work", role: "viewer", allowed: false },
     credential_verification: { state: "rejected", reason_code: "provider_forbidden", can_check: false },
   };
-  assert.equal(status(verified, restricted), "Rejected by provider");
+  assert.equal(status(verified, restricted), "Verified");
+  assert.equal(status(restricted, verified), "Verified");
+  assert.equal(status({ ...connection, status: "failed" }, restricted), "Needs attention");
+  assert.equal(status({ ...connection, credential_binding: "platform" }, restricted), "Platform credential");
   assert.equal(status(restricted), "Restricted");
   assert.equal(status(verified, saved), "Saved, not verified");
   assert.equal(status(verified, failed), "Authorization failed");

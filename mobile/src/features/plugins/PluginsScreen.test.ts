@@ -7,6 +7,7 @@ import { hookHarness } from "../assistant/assistantHookTestHarness";
 import { renderSegmentControl } from "../../components/SegmentControl.testHarness";
 import {
   connectionAuthLabel,
+  connectionState,
   deriveConnectorItems,
   matchesPluginQuery,
 } from "./pluginConnectors";
@@ -316,6 +317,7 @@ function setup({
     },
     "./pluginConnectors": {
       connectionAuthLabel,
+      connectionState,
       deriveConnectorItems,
       matchesPluginQuery,
     },
@@ -418,13 +420,9 @@ test("automatic credentials cannot enter the mobile management picker or counts"
     assert.deepEqual(Array.from(env.added()[0].manageKeyIds), [dnsPersonal.id]);
     assert.equal(env.added()[0].disabled, true);
     env.connector("service:api-cloudflare");
-    assert.ok(env.control("Manage Personal Cloudflare"));
+    assert.ok(env.control("Personal Cloudflare"));
     assert.ok(
-      !env
-        .all()
-        .some(
-          (node) => node.props.accessibilityLabel === "Manage Work Cloudflare",
-        ),
+      !env.all().some((node) => node.props.label === "Work Cloudflare"),
     );
     env.connector();
     assert.deepEqual(names(env.discover()), ["Slack"]);
@@ -512,7 +510,7 @@ test("single connections, grouped connections, and catalog services retain their
     assert.equal(groupPage.args[0], "PluginConnections");
     env.connector((groupPage.args[1] as { connectorId: string }).connectorId);
     assert.equal(env.back().defaultRole, "back");
-    env.control("Manage Work Cloudflare").props.onPress();
+    env.control("Work Cloudflare").props.onPress();
     const grouped = env.calls.filter((call) => call.method === "push").at(-1)!;
     assert.equal(grouped.args[0], "ServiceSetup");
     assert.equal(
@@ -523,11 +521,88 @@ test("single connections, grouped connections, and catalog services retain their
     env.harness.flush();
     assert.equal(env.back().defaultRole, "menu");
     env.control("Connect Slack, OAuth").props.onPress();
-    await env.harness.settle();
-    const create = env.calls.find((call) => call.method === "createLink")!;
-    assert.equal(create.args[0], slack.slug);
-    assert.equal((create.args[3] as { personal: boolean }).personal, false);
-    assert.ok(env.calls.some((call) => call.method === "openLink"));
+    const setup = env.calls.at(-1)!;
+    assert.equal(setup.args[0], "ServiceSetup");
+    assert.equal(
+      (setup.args[1] as { catalogSlug: string }).catalogSlug,
+      slack.slug,
+    );
+    assert.equal(
+      env.calls.some((call) => call.method === "createLink"),
+      false,
+    );
+  } finally {
+    env.unmount();
+  }
+});
+
+test("a restricted organization sibling stays visible in the picker without overriding personal credential health", () => {
+  const env = setup({
+    connections: [
+      {
+        ...dnsPersonal,
+        credential_type: "api_key",
+        credential_verification: {
+          state: "verified",
+          reason_code: "provider_accepted",
+          can_check: false,
+        },
+      },
+      {
+        ...dnsWork,
+        credential_type: "api_key",
+        credential_source: {
+          type: "org",
+          org_id: "work",
+          org_name: "Work",
+          role: "viewer",
+          allowed: false,
+        },
+        credential_verification: {
+          state: "rejected",
+          reason_code: "provider_forbidden",
+          can_check: false,
+        },
+      },
+    ],
+  });
+  try {
+    const group = env.control("Manage Cloudflare, Verified · 2 connections");
+    group.props.onPress();
+    env.connector("service:api-cloudflare");
+    assert.equal(env.control("Personal Cloudflare").props.value, "Verified");
+    assert.equal(env.control("Work Cloudflare").props.value, "Restricted");
+    env.control("Work Cloudflare").props.onPress();
+    assert.equal(
+      (env.calls.at(-1)?.args[1] as { connectionId: string }).connectionId,
+      dnsWork.id,
+    );
+  } finally {
+    env.unmount();
+  }
+});
+
+test("a specialized non-model service opens its native catalog setup by slug", () => {
+  const entry = {
+    ...slack,
+    name: "AWS Cost Explorer",
+    slug: "aws-cost-explorer",
+    auth_method: "aws_sigv4",
+    provider_type: null,
+  };
+  const env = setup({ connections: [], catalog: [entry] });
+  try {
+    env.control("AWS Cost Explorer").props.onPress();
+    const route = env.calls.at(-1)!;
+    assert.equal(route.args[0], "ServiceSetup");
+    assert.equal(
+      (route.args[1] as { catalogSlug: string }).catalogSlug,
+      entry.slug,
+    );
+    assert.equal(
+      env.calls.some((call) => call.method === "createLink"),
+      false,
+    );
   } finally {
     env.unmount();
   }
@@ -662,10 +737,12 @@ test("manual platform bindings open native management and platform services reta
       personal.id,
     );
     env.control("Connect Slack, Platform key").props.onPress();
-    await env.harness.settle();
-    const request = env.calls.find((call) => call.method === "createLink")!;
-    assert.equal(request.args[0], slack.slug);
-    assert.equal((request.args[3] as { personal: boolean }).personal, false);
+    const setup = env.calls.at(-1)!;
+    assert.equal(setup.args[0], "ServiceSetup");
+    assert.deepEqual(JSON.parse(JSON.stringify(setup.args[1])), {
+      catalogSlug: slack.slug,
+      preferPlatformKey: true,
+    });
   } finally {
     env.unmount();
   }
@@ -701,13 +778,13 @@ test("pending or failed keys keep the independent model provider picker availabl
 });
 
 test("a rejected connection link shows a visible error and the same card can retry", async () => {
-  const env = setup();
+  const env = setup({ connections: [dnsWork] });
   try {
     const create = env.links.create;
     env.links.create = async () => ({
       connect_url: "https://other.test/connect/nyx_clk_demo",
     });
-    env.control("Connect Slack, OAuth").props.onPress();
+    env.control("Connect your own Cloudflare").props.onPress();
     await env.harness.settle();
     assert.equal(
       env.all().find((node) => node.type === "Notice")?.props.message,
@@ -718,7 +795,7 @@ test("a rejected connection link shows a visible error and the same card can ret
       false,
     );
     env.links.create = create;
-    env.control("Connect Slack, OAuth").props.onPress();
+    env.control("Connect your own Cloudflare").props.onPress();
     await env.harness.settle();
     assert.equal(
       env.all().some((node) => node.type === "Notice"),
@@ -842,10 +919,10 @@ test("model providers and organization connections start personal setup and cust
 test("SSH uses advanced setup with its catalog slug and stale hosted link responses cannot open after leaving", async () => {
   const env = setup({
     catalog: [
-      slack,
+      cloudflare,
       { ...github, service_type: "ssh", slug: "shell", name: "Demo SSH" },
     ],
-    connections: [],
+    connections: [dnsWork],
   });
   try {
     env.control("Advanced setup Demo SSH, SSH").props.onPress();
@@ -861,7 +938,7 @@ test("SSH uses advanced setup with its catalog slug and stale hosted link respon
       });
       return { connect_url: "https://web.test/connect/nyx_clk_demo" };
     };
-    env.control("Connect Slack, OAuth").props.onPress();
+    env.control("Connect your own Cloudflare").props.onPress();
     env.focused(false);
     finish();
     await env.harness.settle();

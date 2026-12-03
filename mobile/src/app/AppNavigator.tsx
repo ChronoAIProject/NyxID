@@ -334,6 +334,7 @@ function ServiceSetupRoute({
       key={route.key}
       initialConnectionId={route.params.connectionId}
       initialCatalogSlug={route.params.catalogSlug}
+      preferPlatformKey={route.params.preferPlatformKey}
       onClose={() => navigation.goBack()}
     />
   );
