@@ -74,9 +74,12 @@ export function useWalletReadiness(active: boolean, epoch: number) {
   useEffect(() => {
     if (active) reset();
   }, [active, reset]);
+  useEffect(() => {
+    if (!active) void client.cancelQueries({ queryKey: ["workspace", "billing", epoch, "readiness"] });
+  }, [active, epoch, client]);
   useEffect(() => () => {
     void client.cancelQueries({ queryKey: ["workspace", "billing", epoch, "readiness"] });
-  }, [active, epoch, client]);
+  }, [epoch, client]);
   const delay = setupRetryDelay(query.data, query.isError ? query.error : undefined, window.current.attempt);
   useEffect(() => {
     if (!active || query.isFetching || delay === undefined || exhaustion === epoch) return;

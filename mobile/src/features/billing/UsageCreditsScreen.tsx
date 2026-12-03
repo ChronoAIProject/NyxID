@@ -57,6 +57,7 @@ export function UsageCreditsScreen({ route }: UsageCreditsScreenProps = {}) {
   const expanded = history.epoch === epoch && history.expanded;
   const active = focused && foreground && isConnected && isAuthenticated;
   const canRefresh = useRef(false);
+  const mounted = useRef(true);
   const historyOpen = useRef(false);
   canRefresh.current = focused && foreground && isAuthenticated;
   historyOpen.current = expanded;
@@ -66,8 +67,14 @@ export function UsageCreditsScreen({ route }: UsageCreditsScreenProps = {}) {
     const listener = AppState.addEventListener("change", (state) => setForeground(state === "active"));
     return () => listener.remove();
   }, []);
-  useEffect(() => () => { void client.cancelQueries({ queryKey: ["workspace", "billing", epoch] }); }, [active, epoch, client]);
-  useEffect(() => () => { canRefresh.current = false; }, []);
+  useEffect(() => {
+    if (!active) void client.cancelQueries({ queryKey: ["workspace", "billing", epoch] });
+  }, [active, epoch, client]);
+  useEffect(() => () => { void client.cancelQueries({ queryKey: ["workspace", "billing", epoch] }); }, [epoch, client]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { canRefresh.current = false; mounted.current = false; };
+  }, []);
   useEffect(() => { setPeriod(billingPeriodSchema.catch("30d").parse(route?.params?.period)); }, [route?.params?.period]);
   const setup = useWalletReadiness(active, epoch);
   const readiness = setup.query;
@@ -78,16 +85,24 @@ export function UsageCreditsScreen({ route }: UsageCreditsScreenProps = {}) {
   const services = useMemo(() => usage.data?.kind === "ready" ? serviceUsage(usage.data.data.rows) : [], [usage.data]);
   useEffect(() => { setServiceLimit(10); }, [period, epoch]);
   const status = !readiness.isError && readiness.data?.kind === "ready" ? readiness.data.data.status : undefined;
-  // A view read may finish before the setup worker commits. Re-read it once
-  // after each ready observation, retaining the minimal native wallet DTO.
+  // Each ready observation gets one minimal-view recovery read. Initial
+  // outages and disabled views can recover just like an earlier null view.
+  const readyObservation = `${epoch}:${readiness.dataUpdatedAt}`;
   const readyWalletRefresh = useRef<string | undefined>(undefined);
+  const [readyWalletSettled, setReadyWalletSettled] = useState<string>();
+  const walletDenied = wallet.isError && wallet.error instanceof ApiError && (wallet.error.statusCode === 401 || wallet.error.statusCode === 403);
+  const needsReadyView = status === "ready" && !walletDenied && (
+    wallet.isError || wallet.data?.kind === "disabled" || (wallet.data?.kind === "ready" && wallet.data.data === null)
+  );
+  const readyViewLoading = needsReadyView && (wallet.isFetching || readyWalletSettled !== readyObservation);
   useEffect(() => {
-    const observation = `${epoch}:${readiness.dataUpdatedAt}`;
-    if (active && status === "ready" && !wallet.isFetching && wallet.data?.kind === "ready" && wallet.data.data === null && readyWalletRefresh.current !== observation) {
-      readyWalletRefresh.current = observation;
-      void wallet.refetch();
-    }
-  }, [active, epoch, status, readiness.dataUpdatedAt, wallet.isFetching, wallet.data, wallet.refetch]);
+    if (!active || !needsReadyView || wallet.isFetching || readyWalletRefresh.current === readyObservation) return;
+    readyWalletRefresh.current = readyObservation;
+    const settled = () => {
+      if (mounted.current && getAuthEpoch() === epoch && readyWalletRefresh.current === readyObservation) setReadyWalletSettled(readyObservation);
+    };
+    void wallet.refetch().then(settled, settled);
+  }, [active, epoch, needsReadyView, readyObservation, wallet.isFetching, wallet.refetch]);
   const fetching = readiness.isFetching || wallet.isFetching || grants.isFetching || allowances.isFetching || (expanded && usage.isFetching);
   async function refresh() {
     if (fetching || !focused || !foreground || !isAuthenticated) return;
@@ -111,6 +126,8 @@ export function UsageCreditsScreen({ route }: UsageCreditsScreenProps = {}) {
     );
   const protectedQueries = [readiness, wallet, grants, allowances, ...(expanded ? [usage] : [])];
   const denied = protectedQueries.find((query) => query.isError && query.error instanceof ApiError && (query.error.statusCode === 401 || query.error.statusCode === 403));
+  const legacyReadiness = !readiness.isError && readiness.data?.kind === "unsupported";
+  const readinessLoading = !readiness.data && !readiness.isError;
   const walletAllowed = readiness.data?.kind !== "disabled" && (!status || status === "ready");
   const walletData = !wallet.isError && wallet.data?.kind === "ready" && walletAllowed ? wallet.data.data : undefined;
   const grantData = !grants.isError && grants.data?.kind === "ready" ? grants.data.data.grants : undefined;
@@ -118,7 +135,9 @@ export function UsageCreditsScreen({ route }: UsageCreditsScreenProps = {}) {
   let setupMessage: string | undefined;
   if (readiness.isError) setupMessage = message(readiness.error);
   else if (readiness.data?.kind === "unsupported") setupMessage = translateApp("Account setup status isn't available on this server.");
-  else if (readiness.data?.kind === "disabled" || status === "disabled") setupMessage = translateApp("Billing isn't enabled for this account.");
+  else if (readiness.data?.kind === "disabled") setupMessage = translateApp("Billing isn't enabled for this account.");
+  else if (readiness.data?.kind === "ready" && status === "disabled") setupMessage = readiness.data.data.reason === "rollout_disabled"
+    ? translateApp("Billing isn't enabled for this account.") : translateApp("Billing isn't available on this server.");
   else if (status === "not_eligible") setupMessage = translateApp("This account isn't eligible for billing.");
   else if (status === "provisioning") setupMessage = translateApp("Preparing your billing account.");
   else if (status === "failed") setupMessage = readiness.data?.kind === "ready" && readiness.data.data.retryable
@@ -128,9 +147,10 @@ export function UsageCreditsScreen({ route }: UsageCreditsScreenProps = {}) {
   const notices = new Map<string, "info" | "error">();
   if (setupMessage) notices.set(setupMessage, readiness.isError || status === "failed" ? "error" : "info");
   const walletIssue = unavailable([wallet]);
-  if (walletIssue && (!status || status === "ready")) notices.set(walletIssue, wallet.isError ? "error" : "info");
-  if (!wallet.isError && wallet.data?.kind === "ready" && wallet.data.data === null && (!status || status === "ready")) {
-    notices.set(status === "ready" ? translateApp("Your balance is unavailable. Try refreshing.") : translateApp("No billing account yet."), "info");
+  if (walletIssue && !readyViewLoading && (status === "ready" || legacyReadiness || readiness.isError)) notices.set(walletIssue, wallet.isError ? "error" : "info");
+  if (!wallet.isError && wallet.data?.kind === "ready" && wallet.data.data === null) {
+    if (legacyReadiness) notices.set(translateApp("No billing account yet."), "info");
+    else if (status === "ready" && !readyViewLoading) notices.set(translateApp("Your balance is unavailable. Try refreshing."), "info");
   }
   if (grants.isError) notices.set(translateApp("Could not load included credits. Please try again."), "error");
   else if (grants.data && grants.data.kind !== "ready") notices.set(translateApp("Included credits are unavailable on this account or server."), "info");
@@ -149,7 +169,7 @@ export function UsageCreditsScreen({ route }: UsageCreditsScreenProps = {}) {
           {!isConnected && <Notice message={walletData ? translateApp("Offline. Showing your saved balance.") : translateApp("Offline. Connect to load your balance.")} />}
           {[...notices].map(([notice, tone]) => <Notice key={notice} message={notice} tone={tone} />)}
           {notices.size > 0 && <ActionButton label={translateApp("Retry")} variant="secondary" disabled={fetching} onPress={() => void refresh()} />}
-          {!wallet.data && !wallet.isError && isConnected && <SkeletonRows rows={3} icon={false} detail={false} title accessibilityLabel={translateApp("Loading balance")} />}
+          {isConnected && (readyViewLoading || (readinessLoading && !walletData) || (!wallet.data && !wallet.isError)) && <SkeletonRows rows={3} icon={false} detail={false} title accessibilityLabel={translateApp("Loading balance")} />}
           {(walletData || grantData || allowanceData) && <BillingWalletCard wallet={walletData} grants={grantData ?? []} allowances={allowanceData ?? []} now={Date.now()} />}
           {(!grantData && !grants.data && !grants.isError || !allowanceData && !allowances.data && !allowances.isError) && isConnected &&
             <SkeletonRows rows={2} icon={false} title accessibilityLabel={translateApp("Loading included credits and free usage")} />}

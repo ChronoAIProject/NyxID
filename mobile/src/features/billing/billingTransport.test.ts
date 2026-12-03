@@ -101,3 +101,12 @@ test("readiness compatibility uses only the new read route, strips rich wallet d
   }
   await assert.rejects(createBillingApi(async () => null).readiness());
 });
+
+
+test("readiness preserves transport-mapped disabled responses", async () => {
+  for (const error of [
+    new ApiError({ statusCode: 402, errorKey: "billing_not_configured", errorCode: 11301, message: "Unconfigured" }),
+    new ApiError({ statusCode: 402, errorKey: "billing_disabled", errorCode: 11301, message: "Disabled" }),
+    new ApiError({ statusCode: 403, errorKey: "forbidden", errorCode: 1003, message: "Billing is not enabled for this account" }),
+  ]) assert.deepEqual(await createBillingApi(async () => { throw error; }).readiness(), { kind: "disabled" });
+});

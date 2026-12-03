@@ -90,7 +90,11 @@ test("readiness validates state consistency and retains no web wallet or provide
     { ...pending, wallet: undefined },
   ]) assert.throws(() => walletReadinessSchema.parse(row));
   for (const row of [
+    { ...pending, reason: "accounting_not_ready" },
     { ...pending, status: "failed", reason: "provider_unavailable" },
+    { ...pending, status: "failed", reason: "setup_failed" },
+    { ...pending, status: "disabled", reason: "billing_disabled", retryable: false, retry_after_seconds: null },
+    { ...pending, status: "disabled", reason: "provider_not_configured", retryable: false, retry_after_seconds: null },
     { ...pending, status: "failed", reason: "setup_failed", retryable: false, retry_after_seconds: null },
     { ...pending, status: "disabled", reason: "rollout_disabled", retryable: false, retry_after_seconds: null },
     { ...pending, status: "not_eligible", reason: "account_ineligible", retryable: false, retry_after_seconds: null },

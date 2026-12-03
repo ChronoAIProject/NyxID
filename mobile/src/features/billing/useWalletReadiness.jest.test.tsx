@@ -5,7 +5,7 @@ import { billingApi } from "../../lib/api/billingApi";
 import { ApiError } from "../../lib/api/ApiError";
 import { advanceAuthEpoch, getAuthEpoch } from "../../lib/auth/authEpoch";
 import { setupRetryDelay, useWalletReadiness } from "./useWalletReadiness";
-import type { BillingRead } from "./billingTransport";
+import { createBillingApi, type BillingRead } from "./billingTransport";
 import type { WalletReadiness } from "./billingContracts";
 
 jest.mock("../../lib/api/billingApi", () => ({ billingApi: { readiness: jest.fn() } }));
@@ -30,12 +30,18 @@ beforeEach(() => {
 afterEach(() => { client.clear(); jest.useRealTimers(); });
 
 test("real Query observer follows pending to ready and stops without caching a web wallet", async () => {
-  read.mockResolvedValueOnce(pending).mockResolvedValue(ready);
+  let observations = 0;
+  const api = createBillingApi(async () => ++observations === 1
+    ? { status: "provisioning", reason: "setup_pending", retryable: true, retry_after_seconds: 5, wallet: null }
+    : { status: "ready", reason: null, retryable: false, retry_after_seconds: null, wallet: { lago_customer_id: "discard-me", stripe_offer: { id: "discard-me" } } });
+  read.mockImplementation((signal) => api.readiness(signal));
   await render(tree());
   await tick(1);
   expect(read).toHaveBeenCalledTimes(1);
   await tick(5_001);
   expect(latest.query.data).toEqual(ready);
+  expect(client.getQueryData(["workspace", "billing", getAuthEpoch(), "readiness"])).toEqual(ready);
+  expect(JSON.stringify(client.getQueryCache().getAll().map((query) => query.state.data))).not.toContain("discard-me");
   expect(read).toHaveBeenCalledTimes(2);
   await tick(180_000);
   expect(read).toHaveBeenCalledTimes(2);
@@ -108,7 +114,7 @@ test("a stalled HTTP observation aborts on deadline and surfaces a retryable err
   expect(read).toHaveBeenCalledTimes(2);
 });
 
-test("account changes abort old reads and late old-person responses cannot replace the new query", async () => {
+test("A to B to A session changes abort old reads and late first-A responses cannot replace the new query", async () => {
   let finish!: (value: BillingRead<WalletReadiness>) => void;
   let signal: AbortSignal | undefined;
   read.mockImplementationOnce((value) => { signal = value; return new Promise((resolve) => { finish = resolve; }); }).mockResolvedValue(ready);
@@ -119,10 +125,13 @@ test("account changes abort old reads and late old-person responses cannot repla
   await screen.rerender(tree());
   await tick(1);
   expect(signal?.aborted).toBe(true);
+  advanceAuthEpoch();
+  await screen.rerender(tree());
+  await tick(1);
   await act(async () => finish(pending));
   await tick(1);
   expect(latest.query.data).toEqual(ready);
   expect(client.getQueryData(["workspace", "billing", previousEpoch, "readiness"])).toBeUndefined();
   await tick(180_000);
-  expect(read).toHaveBeenCalledTimes(2);
+  expect(read).toHaveBeenCalledTimes(3);
 });

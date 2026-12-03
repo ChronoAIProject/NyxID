@@ -345,9 +345,12 @@ test("unsupported readiness preserves an older server's minimal wallet and real 
   assert.match(screen.text(), /No usage recorded/);
 });
 
-test("one failed resource leaves independently available balances and history accessible", (t) => {
+test("one failed resource leaves independently available balances and history accessible", async (t) => {
   const screen = setup({ states: { wallet: { isError: true, error: new Error("network") }, allowances: { isError: true, error: new Error("network") } } });
   t.after(screen.harness.unmount);
+  assert.equal(screen.all().some((item) => item.type === "SkeletonRows" && item.props.accessibilityLabel === "Loading balance"), true);
+  assert.doesNotMatch(screen.text(), /Could not load billing details/);
+  await screen.harness.settle();
   assert.match(screen.text(), /Could not load billing details/);
   assert.match(screen.text(), /Could not load free usage/);
   assert.equal(screen.find("BillingWalletCard").props.wallet, undefined);
