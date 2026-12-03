@@ -15,7 +15,10 @@ profile metadata. Service scopes still constrain resource grants and execution.
 Organization-owned specialists use `max_live_subagents` on the organization's
 `assistant_settings` row (`_id` = organization user ID), default 8, range 0–32.
 NyxBot settings → Tasks & specialists → Organization agents lists active Admin
-and Member organizations with live counts and caps. Admins edit the cap; Members
+and Member organizations with live counts and caps. The page displays the
+server-provided platform maximum. Editable caps are labelled Maximum live
+specialists, with an Edit action that focuses the numeric field and guidance on
+the allowed range and saving. Admins edit the cap; Members
 see it read-only; Viewers are excluded. Lowering the cap keeps existing specialists and refuses creation
 until the live count is below it. Concurrent-turn pools remain keyed on the acting
 person and use that person's `max_concurrent_subagent_turns`. Organization deletion

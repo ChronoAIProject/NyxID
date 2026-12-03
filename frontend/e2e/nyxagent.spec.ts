@@ -53,7 +53,7 @@ test("organization limit deep links focus the group and retain an at-cap creatio
   const panel = page.getByRole("dialog", { name: "Organization agents", exact: true });
   const heading = panel.getByRole("heading", { name: "Organization agents", exact: true });
   await expect(heading).toBeFocused();
-  const limit = panel.getByRole("spinbutton", { name: "ChronoAI", exact: true });
+  const limit = panel.getByRole("spinbutton", { name: "ChronoAI: Maximum live specialists", exact: true });
   await limit.fill("0");
   await panel.getByRole("button", { name: "Save changes", exact: true }).click();
   const review = page.getByRole("dialog", { name: "Review changes", exact: true });

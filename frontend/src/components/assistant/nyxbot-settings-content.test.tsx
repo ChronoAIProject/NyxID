@@ -1060,8 +1060,8 @@ function organizationFixtures() {
 it("edits only the changed organization's limit through the shared save bar and keeps member limits read-only", async () => {
   organizationFixtures();
   const user = renderPage("tasks/organizations");
-  const field = await screen.findByRole("spinbutton", {name:"Metacortex"});
-  expect(screen.queryByRole("spinbutton",{name:"Member team"})).not.toBeInTheDocument();
+  const field = await screen.findByRole("spinbutton", {name:"Metacortex: Maximum live specialists"});
+  expect(screen.queryByRole("spinbutton",{name:"Member team: Maximum live specialists"})).not.toBeInTheDocument();
   expect(screen.getByText("Only organization admins can change this.")).toBeVisible();
   expect(screen.getByText("Live specialists: 3 of 8")).toBeVisible();
   const memberTitle = screen.getByText("Member team");
@@ -1080,7 +1080,7 @@ it("edits only the changed organization's limit through the shared save bar and 
 it("warns below the live count and validates the organization ceiling", async () => {
   organizationFixtures();
   const user = renderPage("tasks/organizations");
-  const field = await screen.findByRole("spinbutton",{name:"Metacortex"});
+  const field = await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
   fireEvent.change(field,{target:{value:"4"}});
   expect(screen.getByText("Lower than the number already live (8). Existing specialists are kept; new ones can be created only after enough are destroyed.")).toBeVisible();
   fireEvent.change(field,{target:{value:"0"}});
@@ -1096,7 +1096,7 @@ it("focuses the organization heading after a deep link renders", async () => {
   organizationFixtures();
   await userEvent.setup().keyboard("{Enter}");
   renderPage("tasks/organizations");
-  await screen.findByRole("spinbutton",{name:"Metacortex"});
+  await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
   const heading=screen.getByRole("heading",{name:"Organization agents"});
   await waitFor(() => expect(heading).toHaveFocus());
   expect(heading).toHaveAttribute("tabindex", "-1");
@@ -1109,7 +1109,7 @@ it.each([
   organizationFixtures();
   organizations[0]!.live_specialists=live;
   renderPage("tasks/organizations");
-  const field=await screen.findByRole("spinbutton",{name:"Metacortex"});
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
   fireEvent.change(field,{target:{value:"0"}});
   const message=screen.getByText(hint,{exact:true});
   expect(message).toHaveAttribute("role","status");
@@ -1130,7 +1130,7 @@ it("focuses cached organization deep links after dialog autofocus and keeps Ente
   client.setQueryData(nyxBotQueryKeys.orgLimits("owner"),{organizations,max_live_subagents_limit:32});
   const user=renderPage("tasks/organizations");
   await waitFor(() => expect(screen.getByRole("heading",{name:"Organization agents"})).toHaveFocus());
-  const field=await screen.findByRole("spinbutton",{name:"Metacortex"});
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
   fireEvent.change(field,{target:{value:"12"}});
   await user.click(field);
   await user.keyboard("{Enter}");
@@ -1154,7 +1154,7 @@ it.each(["pending","error"] as const)("keeps organization forms available while 
   organizationFixtures();
   settingsRead=state;
   const user=renderPage("tasks/organizations");
-  const field=await screen.findByRole("spinbutton",{name:"Metacortex"});
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
   expect(screen.queryByRole("form",{name:"Tasks & specialists"})).not.toBeInTheDocument();
   expect([...document.forms].every((form) => !form.parentElement?.closest("form"))).toBe(true);
   fireEvent.change(field,{target:{value:"12"}});
@@ -1187,7 +1187,7 @@ it("refetches cached organization capacity on mounting settings and updates pris
   const read=vi.spyOn(nyxBotApi,"organizationLimits");
   renderPage("tasks/organizations");
   expect(await screen.findByText("Live specialists: 1 of 1")).toBeVisible();
-  await waitFor(() => expect(screen.getByRole("spinbutton",{name:"Metacortex"})).toHaveValue(1));
+  await waitFor(() => expect(screen.getByRole("spinbutton",{name:"Metacortex: Maximum live specialists"})).toHaveValue(1));
   expect(read).toHaveBeenCalledOnce();
   expect(screen.queryByRole("button",{name:"Save changes"})).not.toBeInTheDocument();
 });
@@ -1202,7 +1202,7 @@ it("preserves a dirty organization draft during capacity refresh and discards to
   let finish!: (value:typeof fresh) => void;
   const read=vi.spyOn(nyxBotApi,"organizationLimits").mockImplementationOnce(() => new Promise(resolve => {finish=resolve;}));
   const user=renderPage("tasks/organizations");
-  const field=await screen.findByRole("spinbutton",{name:"Metacortex"});
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
   expect(field).toHaveValue(2);
   fireEvent.change(field,{target:{value:"4"}});
   await waitFor(() => expect(read).toHaveBeenCalledOnce());

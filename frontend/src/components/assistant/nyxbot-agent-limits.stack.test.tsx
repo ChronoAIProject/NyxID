@@ -165,7 +165,7 @@ it.each([
 
   await user.click(change);
   panel=await screen.findByRole("dialog",{name:owner === "org" ? "Organization agents" : "Tasks & specialists"});
-  const limit=await within(panel).findByRole("spinbutton",{name:owner === "org" ? "Team" : "Live specialists"});
+  const limit=await within(panel).findByRole("spinbutton",{name:owner === "org" ? "Team: Maximum live specialists" : "Live specialists"});
   fireEvent.change(limit,{target:{value:"1"}});
   await user.click(within(panel).getByRole("button",{name:"Save changes"}));
   await confirmChanges();
