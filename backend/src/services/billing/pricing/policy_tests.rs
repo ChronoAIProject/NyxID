@@ -1342,3 +1342,217 @@ fn bson_round_trips_preserve_native_dates_optional_dates_records_and_enums() {
         .remove("stale_live");
     assert!(bson::from_document::<PricingBasis>(document).is_err());
 }
+
+#[test]
+fn overlay_matches_pr1_for_default_fixture() {
+    let input = basis("2", "3");
+    let governance = fixture_local_governance_overlay();
+    let overlay = PricingPolicyOverlay {
+        lane: PolicyLane::PlatformKey,
+        component_key: None,
+        directive: None,
+        platform_default_bps: MARKUP_BPS,
+        policy_floor_bps: MARKUP_BPS,
+        acknowledgements: OverrideAcknowledgements {
+            below_policy: false,
+            below_cost: false,
+            no_expiry: true,
+        },
+    };
+    assert_eq!(
+        evaluate_with_overlay(&input, &overlay, &governance, now())
+            .unwrap()
+            .policy,
+        evaluate(&input, now()).unwrap()
+    );
+    // Independently encoded BSON: 165 bytes, u16 fields are Int32. Python
+    // hashlib hashes the new domain, original 8e673c06... basis hex, NUL,
+    // and this overlay document. Procurement evidence encoding is unchanged.
+    assert_eq!(
+        overlay_sha256(&basis_sha256(&input).unwrap(), &overlay).unwrap(),
+        "09f7306a098df26c9c031611e16caf3f36b38c547240ec13569ac4f95f28d575"
+    );
+}
+
+// Non-production local fixture: the bounds exercise a local policy case only.
+fn fixture_local_governance_overlay() -> OverrideGovernancePolicy {
+    OverrideGovernancePolicy {
+        min_markup_bps: 0,
+        max_markup_bps: 5000,
+        default_markup_governance: DefaultMarkupGovernance::SinglePlatformAdmin,
+        policy_floor_mode: PolicyFloorMode::TracksPlatformDefault,
+        below_floor_governance: BelowFloorGovernance::AdminWithAckAndBelowCostAck,
+        expiry_requirement: ExpiryRequirement::OptionalWithExplicitNoExpiry,
+        expiry_behavior: OverrideExpiryBehavior::FallbackToParent,
+        override_vs_explicit_offering:
+            OverrideVsExplicitOfferingPolicy::OverrideReplacesExplicitOffering,
+        apply_scope_coverage_mode: ApplyScopeCoverageMode::SnapshotWithExplicitExtend,
+    }
+}
+
+#[test]
+fn overlay_fails_closed_for_fixed_free_and_unsupported_rules() {
+    let mut input = basis("2", "3");
+    let g = fixture_local_governance_overlay();
+    for rule in [
+        PricingRule::ExplicitFixedRetail {
+            credits_per_unit: "1".into(),
+            reason: "fixed".into(),
+        },
+        PricingRule::ExplicitFreeOrExempt {
+            reason: "free".into(),
+        },
+        PricingRule::Unsupported {
+            state: UnsupportedPolicyState::UnsupportedUnit,
+            reason: "unsupported".into(),
+        },
+    ] {
+        input.rule = rule;
+        let overlay = PricingPolicyOverlay {
+            lane: PolicyLane::PlatformKey,
+            component_key: None,
+            directive: Some(PricingDirective::MarkupBps {
+                markup_bps: 1200,
+                reason: "r".into(),
+                approval_ref: None,
+            }),
+            platform_default_bps: 1500,
+            policy_floor_bps: 1500,
+            acknowledgements: OverrideAcknowledgements {
+                below_policy: true,
+                below_cost: true,
+                no_expiry: true,
+            },
+        };
+        assert!(matches!(
+            evaluate_with_overlay(&input, &overlay, &g, now()),
+            Err(PolicyError::IneligibleOverride)
+        ));
+    }
+}
+
+#[test]
+fn overlay_equivalence_matrix_preserves_pr1_states_errors_and_normalization() {
+    let governance = fixture_local_governance_overlay();
+    let overlay = PricingPolicyOverlay {
+        lane: PolicyLane::PlatformKey,
+        component_key: None,
+        directive: None,
+        platform_default_bps: MARKUP_BPS,
+        policy_floor_bps: MARKUP_BPS,
+        acknowledgements: OverrideAcknowledgements {
+            below_policy: true,
+            below_cost: true,
+            no_expiry: true,
+        },
+    };
+    for case in 0..24 {
+        let mut input = basis("2", "3");
+        let mut instant = now();
+        match case {
+            0 => input = basis("3", "2"),
+            1 => input = basis("2", "2"),
+            2 => unverify(&mut route_mut(&mut input).supplier),
+            3 => unverify(&mut route_mut(&mut input).market),
+            4 => {
+                unverify(&mut route_mut(&mut input).supplier);
+                unverify(&mut route_mut(&mut input).market);
+            }
+            5 => verified(&mut route_mut(&mut input).supplier).original_unit_rate = "0".into(),
+            6 => {
+                verified(&mut route_mut(&mut input).supplier).source_kind =
+                    EvidenceSourceKind::PriorNyxidRetail
+            }
+            7 => instant += TimeDelta::seconds(61),
+            8 => {
+                verified(&mut route_mut(&mut input).market).valid_until =
+                    Some(now() + TimeDelta::seconds(1));
+                instant += TimeDelta::seconds(1);
+            }
+            9 => {
+                verified(&mut route_mut(&mut input).supplier).source_unit =
+                    SourceUnit::Unsupported {
+                        description: "unit".into(),
+                    }
+            }
+            10 => {
+                input.rule = PricingRule::ExplicitFixedRetail {
+                    credits_per_unit: "0.25".into(),
+                    reason: "fixed".into(),
+                }
+            }
+            11 => {
+                input.rule = PricingRule::ExplicitFreeOrExempt {
+                    reason: "free".into(),
+                }
+            }
+            12 => {
+                input.rule = PricingRule::Unsupported {
+                    state: UnsupportedPolicyState::UnsupportedLagoAuthored,
+                    reason: "legacy".into(),
+                }
+            }
+            13 => {
+                input.rule = PricingRule::Unsupported {
+                    state: UnsupportedPolicyState::BlockedProfileContract,
+                    reason: "profile".into(),
+                }
+            }
+            14 => {
+                let supplier = verified(&mut route_mut(&mut input).supplier);
+                supplier.original_currency = "EUR".into();
+                supplier.fx = Some(FxEvidence {
+                    rate_to_usd: "1.1".into(),
+                    source: "fx".into(),
+                    observed_at: now(),
+                });
+            }
+            15 => {
+                let route = route_mut(&mut input);
+                for item in [&mut route.supplier, &mut route.market] {
+                    verified(item).multipliers.insert("tier".into(), "2".into());
+                }
+            }
+            16 => {
+                let route = route_mut(&mut input);
+                for item in [&mut route.supplier, &mut route.market] {
+                    item.comparability.unit = CanonicalUnit::McpuSecond;
+                    verified(item).source_unit = SourceUnit::VcpuHour;
+                }
+            }
+            17 => {
+                let route = route_mut(&mut input);
+                for item in [&mut route.supplier, &mut route.market] {
+                    item.comparability.unit = CanonicalUnit::MibSecond;
+                    verified(item).source_unit = SourceUnit::GibHour {
+                        target: CanonicalUnit::MibSecond,
+                    };
+                }
+            }
+            18 => {
+                input.owner_decisions.unverified_publish =
+                    UnverifiedPublishPolicy::AllowWithAcknowledgement;
+                input.acknowledgements.supplier = true;
+                unverify(&mut route_mut(&mut input).supplier);
+            }
+            19 => {
+                input.owner_decisions.stale_live = StaleLivePolicy::FlagAndAdmit;
+                instant += TimeDelta::seconds(121);
+            }
+            20 => {
+                input.owner_decisions.supplier_credits =
+                    SupplierCreditBasis::NetAfterSettledCredits;
+                verified(&mut route_mut(&mut input).supplier).settled_net_unit_rate =
+                    Some("1".into());
+            }
+            21 => input = basis("0.00000045", "0.0000004"),
+            22 => input = basis("1000000000000", "2"),
+            _ => route_mut(&mut input).market.comparability.modality = "audio".into(),
+        }
+        assert_eq!(
+            evaluate_with_overlay(&input, &overlay, &governance, instant).map(|r| r.policy),
+            evaluate(&input, instant),
+            "fixture case {case}"
+        );
+    }
+}
