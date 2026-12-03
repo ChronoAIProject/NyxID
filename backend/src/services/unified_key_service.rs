@@ -1093,9 +1093,10 @@ async fn create_key_inner(
             encryption_keys,
             user_id,
             &oauth_client_credentials,
-            provider
-                .as_ref()
-                .is_some_and(super::oauth_flow::is_public_oauth_client),
+            provider_supports_byo
+                && provider
+                    .as_ref()
+                    .is_some_and(super::oauth_flow::is_public_oauth_client),
         )
         .await?;
         let byo_supplied = byo_oauth_client_creds.is_some();
@@ -3284,9 +3285,10 @@ pub async fn ensure_user_api_key_for_update(
         encryption_keys,
         user_id,
         &oauth_client_credentials,
-        provider_config
-            .as_ref()
-            .is_some_and(super::oauth_flow::is_public_oauth_client),
+        provider_supports_byo
+            && provider_config
+                .as_ref()
+                .is_some_and(super::oauth_flow::is_public_oauth_client),
     )
     .await?;
     let byo_supplied = byo_oauth_client_creds.is_some();
@@ -9345,6 +9347,37 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.client_id.as_str(), "my-public-app");
         assert!(resolved.client_secret.is_none());
+        db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
+            .update_one(
+                doc! {"_id": &provider.id},
+                doc! {"$set": {"credential_mode": "admin"}},
+            )
+            .await
+            .unwrap();
+        let admin_error = create_byo_catalog_key(
+            &db,
+            &enc,
+            &owner,
+            &catalog.slug,
+            "Reject admin-only BYO",
+            OauthClientCredentialsInput::Raw {
+                client_id: "custom-app",
+                client_secret: "secret",
+            },
+        )
+        .await
+        .err()
+        .expect("Admin-only providers reject custom app credentials");
+        assert!(
+            matches!(admin_error, AppError::BadRequest(ref message) if message == "This provider does not accept user-provided OAuth client credentials")
+        );
+        db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
+            .update_one(
+                doc! {"_id": &provider.id},
+                doc! {"$set": {"credential_mode": "both"}},
+            )
+            .await
+            .unwrap();
         assert!(
             create_byo_catalog_key(
                 &db,
