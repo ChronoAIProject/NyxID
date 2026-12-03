@@ -1159,6 +1159,11 @@ pub async fn provision_wallet(
         .await?;
     ensure_billing_rollout(&state, &owner.owner_id, &actor_id).await?;
     let provisioned = state.billing.ensure_wallet(&owner.owner_id).await?;
+    if !provisioned.created {
+        // Explicit payer setup can repair a concurrent pre-insert profile save;
+        // warm charged admission keeps returning before all profile work.
+        let _ = state.billing.sync_profile(&owner.owner_id).await;
+    }
     let wallet = if matches!(
         owner.pays,
         crate::services::billing::owner_resolver::PaysFrom::OrgWallet { .. }
@@ -1202,7 +1207,12 @@ pub async fn create_topup(
     ensure_billing_rollout(&state, &owner.owner_id, &actor_id).await?;
     let checkout = state
         .billing
-        .create_topup_checkout(&owner.owner_id, body.amount_credits, &body.idempotency_key)
+        .create_topup_checkout_for_actor(
+            &owner.owner_id,
+            body.amount_credits,
+            &body.idempotency_key,
+            &actor_id,
+        )
         .await?;
     let checkout_url = checkout.session.payment_url.clone().ok_or_else(|| {
         AppError::BillingProviderUnavailable(
@@ -1793,7 +1803,11 @@ pub async fn stripe_billing_webhook(
         .get("stripe-signature")
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| AppError::BadRequest("Stripe webhook signature is required".into()))?;
-    match state.billing.stripe_billing_webhook(signature, &body).await {
+    match state
+        .billing
+        .stripe_billing_webhook(signature, &body, state.audit_chain_hmac_key.as_slice())
+        .await
+    {
         Ok(()) => Ok(StatusCode::NO_CONTENT),
         Err(AppError::BillingProviderUnavailable(error)) => {
             tracing::warn!(%error, "Stripe billing webhook requires retry");

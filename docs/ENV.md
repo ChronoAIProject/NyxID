@@ -287,6 +287,7 @@ NyxID writes a durable `usage_meter` ledger, can push finalized rows into Lago, 
 | `LAGO_PLAN_CODE` | `starter` | Lago plan code used by owner wallet provisioning/backfill when creating the owner's subscription. |
 | `LAGO_PAYMENT_PROVIDER_CODE` | *(empty)* | Links newly provisioned customers to a payment provider for Lago-managed checkout. Leave unset when provisioning a Stripe purchase wallet. Legacy checkout requires a linked provider. |
 | `BILLING_STRIPE_PURCHASES` | *(empty)* | Untaxed prepayment settings as JSON: `mode`, `account_id`, `portal_configuration_id`, `offer_version`, `unit_amount_minor`, `maximum_subtotal_minor`. Unknown keys (including purchase-tax settings) are invalid. Enrollment is per wallet. See [Stripe-owned credit purchases](BILLING_OPERATIONS.md#stripe-owned-credit-purchases). |
+| `BILLING_STRIPE_CHECKOUT_BUYER_DETAILS` | `false` | Optional Flow B company/UEN and tax-ID collection on newly created orders. Stored per-order parameter versions govern recovery. Upgrade every replica before enabling and obtain separately authorized live Stripe Sandbox form/receipt evidence. See [buyer details in Checkout](BILLING_OPERATIONS.md#optional-buyer-details-in-checkout). |
 | `BILLING_STRIPE_PURCHASE_KEY` | *(empty)* | Stripe API credential for the configured account and mode. |
 | `BILLING_STRIPE_PURCHASE_WEBHOOK_SECRET` | *(empty)* | Endpoint signing secret for `/api/v1/webhooks/stripe-billing`. |
 | `BILLING_STRIPE_PURCHASE_PREVIOUS_WEBHOOK_SECRET` | *(empty)* | Retiring signing secret during a Stripe webhook secret rotation. |

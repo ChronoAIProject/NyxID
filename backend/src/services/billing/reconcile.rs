@@ -473,7 +473,13 @@ impl BillingReconciler {
             }
             report.record(
                 "stripe_purchases",
-                super::purchases::reconcile(&self.db, lago.as_ref(), stripe).await,
+                super::purchases::reconcile(
+                    &self.db,
+                    lago.as_ref(),
+                    stripe,
+                    crate::services::audit_service::audit_chain_hmac_key().unwrap_or_default(),
+                )
+                .await,
             );
         }
         if !continue_reconcile() {

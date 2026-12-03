@@ -1,5 +1,7 @@
 //! One canonical profile and a bounded, version-fenced outbound writer.
-use super::lago_client::{LagoApi, LagoCustomerProfileSync, LagoProfileSyncOutcome};
+use super::lago_client::{
+    LagoApi, LagoCustomerProfileSync, LagoProfileSyncOutcome, ProfileSyncError,
+};
 use crate::{
     errors::{AppError, AppResult},
     models::{
@@ -22,7 +24,7 @@ use serde::Deserialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-#[derive(Clone, Deserialize, ToSchema)]
+#[derive(Clone, PartialEq, Eq, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileUpdate {
     pub customer_type: BillingCustomerType,
@@ -131,6 +133,9 @@ pub async fn save(
             })?;
             let now = Utc::now();
             let mut next = BillingProfile {
+                stripe_resync_epoch: old.as_ref().map_or(0, |p| p.stripe_resync_epoch),
+                checkout_tax_id_closed: old.as_ref().is_some_and(|p| p.checkout_tax_id_closed)
+                    || old.as_ref().and_then(|p| p.tax_id.as_ref()) != c.input.tax_id.as_ref(),
                 id: old
                     .as_ref()
                     .map_or_else(|| Uuid::new_v4().to_string(), |p| p.id.clone()),
@@ -274,13 +279,14 @@ pub(super) async fn sync_customer(
         return Err(AppError::Conflict("Billing owner unavailable".into()));
     }
     let claim = Uuid::new_v4().to_string();
-    let Some(p)=coll.find_one_and_update(doc!{"_id":&p.id,"version":p.version,"$or":[{"sync_claim_until":Bson::Null},{"$expr":{"$lte":["$sync_claim_until","$$NOW"]}}]},vec![doc!{"$set":{"sync_claim_id":&claim,"sync_claim_until":{"$dateAdd":{"startDate":"$$NOW","unit":"second","amount":120}},"lago_sync_status":"pending_retry"}}]).return_document(ReturnDocument::After).await? else {return get(db,owner).await;};
+    let Some(p)=coll.find_one_and_update(doc!{"_id":&p.id,"version":p.version,"$or":[{"sync_claim_until":Bson::Null},{"$expr":{"$lte":["$sync_claim_until","$$NOW"]}}]},vec![doc!{"$set":{"stripe_resync_epoch":{"$ifNull":["$stripe_resync_epoch",0_i64]},"sync_claim_id":&claim,"sync_claim_until":{"$dateAdd":{"startDate":"$$NOW","unit":"second","amount":120}},"lago_sync_status":"pending_retry"}}]).return_document(ReturnDocument::After).await? else {return get(db,owner).await;};
     let result = tokio::time::timeout(std::time::Duration::from_secs(8), async {
         let owner_row = db
             .collection::<User>(USERS)
             .find_one(doc! {"_id":owner})
-            .await?
-            .ok_or_else(|| AppError::NotFound("Billing owner unavailable".into()))?;
+            .await
+            .map_err(|_| ProfileSyncError::DefiniteNoWrite)?
+            .ok_or(ProfileSyncError::DefiniteNoWrite)?;
         let name = p
             .legal_name
             .as_deref()
@@ -292,9 +298,7 @@ pub(super) async fn sync_customer(
             .unwrap_or(&owner_row.email)
             .to_owned();
         if name.trim().is_empty() {
-            return Err(AppError::BillingProviderUnavailable(
-                "Billing owner name unavailable".into(),
-            ));
+            return Err(ProfileSyncError::DefiniteNoWrite);
         }
         let input = LagoCustomerProfileSync {
             name,
@@ -304,21 +308,22 @@ pub(super) async fn sync_customer(
             tax_identification_number: p.tax_id.clone(),
             address: p.address.clone(),
         };
+        let stripe = if let Some(enrollment) = enrollment {
+            let stripe = stripe.ok_or(ProfileSyncError::DefiniteNoWrite)?;
+            if stripe.settings.account_id != enrollment.stripe_account_id
+                || stripe.settings.mode.livemode() != enrollment.livemode
+            {
+                return Err(ProfileSyncError::DefiniteNoWrite);
+            }
+            Some(stripe)
+        } else {
+            None
+        };
         let outcome = lago.sync_customer_profile(customer_id, &input).await?;
         if outcome != LagoProfileSyncOutcome::Synced {
             return Ok(outcome);
         }
-        if let Some(enrollment) = enrollment {
-            let stripe = stripe.ok_or_else(|| {
-                AppError::BillingNotConfigured("Stripe billing unavailable".into())
-            })?;
-            if stripe.settings.account_id != enrollment.stripe_account_id
-                || stripe.settings.mode.livemode() != enrollment.livemode
-            {
-                return Err(AppError::BillingProviderUnavailable(
-                    "Stripe enrollment mismatch".into(),
-                ));
-            }
+        if let (Some(stripe), Some(enrollment)) = (stripe, enrollment) {
             stripe
                 .update_customer_profile(owner, &enrollment.stripe_customer_id, &input)
                 .await?;
@@ -334,7 +339,10 @@ pub(super) async fn sync_customer(
         Ok(Ok(LagoProfileSyncOutcome::HeldPostWriteTaxDrift)) => {
             ("held_tax_guard", Some("post_write_tax_drift"), false)
         }
-        Ok(Err(_)) => ("pending_retry", Some("provider_retry"), true),
+        Ok(Err(ProfileSyncError::DefiniteNoWrite)) => {
+            ("pending_retry", Some("provider_retry"), false)
+        }
+        Ok(Err(ProfileSyncError::Uncertain)) => ("pending_retry", Some("provider_retry"), true),
         Err(_) => ("pending_retry", Some("provider_timeout"), true),
     };
     let mut set =
@@ -352,7 +360,7 @@ pub(super) async fn sync_customer(
     }
     let updated = coll
         .update_one(
-            doc! {"_id":&p.id,"version":p.version,"sync_claim_id":&claim},
+            doc! {"_id":&p.id,"version":p.version,"sync_claim_id":&claim,"stripe_resync_epoch":p.stripe_resync_epoch},
             doc! {"$set":set,"$inc":{"sync_retry_count":1_i64}},
         )
         .await?;

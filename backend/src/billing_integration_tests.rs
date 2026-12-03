@@ -260,7 +260,10 @@ impl LagoApi for FakeLago {
         &self,
         _: &str,
         input: &crate::services::billing::lago_client::LagoCustomerProfileSync,
-    ) -> AppResult<crate::services::billing::lago_client::LagoProfileSyncOutcome> {
+    ) -> Result<
+        crate::services::billing::lago_client::LagoProfileSyncOutcome,
+        crate::services::billing::lago_client::ProfileSyncError,
+    > {
         self.profile_names.lock().unwrap().push(input.name.clone());
         if let Some((entered, resume)) = &self.profile_gate {
             entered.notify_one();
@@ -274,7 +277,7 @@ impl LagoApi for FakeLago {
                     crate::services::billing::lago_client::LagoProfileSyncOutcome::HeldEuAutoTax
                 }
             })
-            .ok_or_else(|| AppError::BillingProviderUnavailable("synthetic profile outage".into()))
+            .ok_or(crate::services::billing::lago_client::ProfileSyncError::DefiniteNoWrite)
     }
 
     async fn record_external_credit_refund(
@@ -3646,3 +3649,6 @@ fn webhook_request(body: &[u8], signature: &str) -> Request<Body> {
         .body(Body::from(body.to_vec()))
         .expect("build Lago webhook request")
 }
+
+mod neon_profile_checkout_tests;
+mod stripe_checkout_profile_tests;

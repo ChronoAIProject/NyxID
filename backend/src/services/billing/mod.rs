@@ -1,6 +1,7 @@
 pub mod allowances;
 pub mod amounts;
 pub mod bill;
+pub(crate) mod checkout_profile;
 pub mod config;
 mod contention;
 #[cfg(test)]
@@ -581,11 +582,39 @@ impl BillingService {
         })
     }
 
+    #[cfg(test)]
     pub async fn create_topup_checkout(
         &self,
         owner_id: &str,
         amount_credits: i64,
         idempotency_key: &str,
+    ) -> AppResult<provisioning::TopUpCheckout> {
+        self.create_topup_checkout_with_actor(owner_id, amount_credits, idempotency_key, None)
+            .await
+    }
+
+    pub async fn create_topup_checkout_for_actor(
+        &self,
+        owner_id: &str,
+        amount_credits: i64,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> AppResult<provisioning::TopUpCheckout> {
+        self.create_topup_checkout_with_actor(
+            owner_id,
+            amount_credits,
+            idempotency_key,
+            Some(actor),
+        )
+        .await
+    }
+
+    async fn create_topup_checkout_with_actor(
+        &self,
+        owner_id: &str,
+        amount_credits: i64,
+        idempotency_key: &str,
+        actor: Option<&str>,
     ) -> AppResult<provisioning::TopUpCheckout> {
         let lago = self.lago.as_deref().ok_or_else(|| {
             crate::errors::AppError::BillingNotConfigured(
@@ -595,12 +624,35 @@ impl BillingService {
         // Existing checkout replays retain their immutable provider inputs and
         // bypass the profile gate. Refusals never reserve an idempotency key.
         let key = provisioning::normalize_idempotency_key(idempotency_key)?;
-        let existing = self
-            .db
-            .collection::<Document>(crate::models::billing_topup_session::COLLECTION_NAME)
-            .find_one(doc! {"_id":provisioning::deterministic_topup_session_id(owner_id,&key),"owner_id":owner_id})
-            .await?;
-        if existing.is_none() && profile::get(&self.db, owner_id).await?.is_some() {
+        let existing = self.db.collection::<crate::models::billing_topup_session::BillingTopUpSession>(
+            crate::models::billing_topup_session::COLLECTION_NAME)
+            .find_one(doc! {"_id":provisioning::deterministic_topup_session_id(owner_id,&key),"owner_id":owner_id}).await?;
+        let wallet = self.get_wallet(owner_id).await?;
+        let bypass_profile = if let Some(existing) = &existing {
+            if existing.amount_credits != amount_credits {
+                return Err(crate::errors::AppError::Conflict(
+                    "idempotency_key was already used with a different amount_credits".into(),
+                ));
+            }
+            existing.payment_url.is_some()
+                || existing.paid_at.is_some()
+                || existing.stripe_purchase.as_ref().is_some_and(|p| {
+                    p.checkout_session_id.is_some()
+                        || p.expired
+                        || p.async_failed
+                        || Utc::now() >= p.checkout_expires_at
+                })
+        } else {
+            provisioning::validate_new_topup_amount(amount_credits)?;
+            if wallet
+                .as_ref()
+                .is_some_and(|w| w.stripe_enrollment.is_some())
+            {
+                purchases::quote_subtotal(self.stripe_client()?, amount_credits)?;
+            }
+            false
+        };
+        if !bypass_profile && profile::get(&self.db, owner_id).await?.is_some() {
             let provisioned = self.ensure_wallet(owner_id).await?;
             profile::checkout_ready(
                 &self.db,
@@ -615,6 +667,16 @@ impl BillingService {
         if let Some(wallet) = self.get_wallet(owner_id).await?
             && wallet.stripe_enrollment.is_some()
         {
+            let context = if existing.is_none() && self.config.billing_stripe_checkout_buyer_details
+            {
+                purchases::CheckoutProfileContext {
+                    version: crate::models::billing_topup_session::StripeCheckoutParamsVersion::BuyerDetailsV1,
+                    profile_version: Some(profile::get(&self.db, owner_id).await?.map_or(0, |p|p.version)),
+                    actor,
+                }
+            } else {
+                purchases::CheckoutProfileContext::default()
+            };
             return purchases::create(
                 &self.db,
                 lago,
@@ -622,6 +684,7 @@ impl BillingService {
                 &wallet,
                 amount_credits,
                 idempotency_key,
+                context,
             )
             .await;
         }
@@ -759,11 +822,24 @@ impl BillingService {
         .await
     }
 
-    pub async fn stripe_billing_webhook(&self, signature: &str, body: &[u8]) -> AppResult<()> {
+    pub async fn stripe_billing_webhook(
+        &self,
+        signature: &str,
+        body: &[u8],
+        audit_key: &[u8],
+    ) -> AppResult<()> {
         let lago = self.lago.as_deref().ok_or_else(|| {
             crate::errors::AppError::BillingNotConfigured("Lago client is not configured".into())
         })?;
-        purchases::handle_event(&self.db, lago, self.stripe_client()?, signature, body).await
+        purchases::handle_event(
+            &self.db,
+            lago,
+            self.stripe_client()?,
+            signature,
+            body,
+            audit_key,
+        )
+        .await
     }
 
     #[cfg(test)]

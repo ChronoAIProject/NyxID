@@ -137,6 +137,31 @@ pub enum LagoProfileSyncOutcome {
     HeldPostWriteTaxDrift,
 }
 
+/// Profile ordering certainty, before generic provider errors lose the phase.
+/// A completed full-state write may be retried; only a potentially late write
+/// must retain the quiet claim. No provider payload or error text is retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileSyncError {
+    DefiniteNoWrite,
+    Uncertain,
+}
+impl ProfileSyncError {
+    pub(super) fn transport(mutating: bool, error: &reqwest::Error) -> Self {
+        if !mutating || error.is_connect() {
+            Self::DefiniteNoWrite
+        } else {
+            Self::Uncertain
+        }
+    }
+    pub(super) fn response(mutating: bool, status: StatusCode) -> Self {
+        if !mutating || status.is_client_error() {
+            Self::DefiniteNoWrite
+        } else {
+            Self::Uncertain
+        }
+    }
+}
+
 #[async_trait]
 pub trait LagoApi: Send + Sync {
     fn credit_period_config(&self) -> Option<&external_purchases::CreditPeriodConfig> {
@@ -221,10 +246,8 @@ pub trait LagoApi: Send + Sync {
         &self,
         _external_id: &str,
         _input: &LagoCustomerProfileSync,
-    ) -> AppResult<LagoProfileSyncOutcome> {
-        Err(AppError::BillingProviderUnavailable(
-            "Customer profile sync unsupported".into(),
-        ))
+    ) -> Result<LagoProfileSyncOutcome, ProfileSyncError> {
+        Err(ProfileSyncError::DefiniteNoWrite)
     }
     async fn ensure_customer(&self, owner: &OwnerProvisionInput) -> AppResult<String>;
     async fn ensure_subscription(&self, customer_id: &str, plan_code: &str) -> AppResult<String>;
@@ -783,6 +806,33 @@ impl LagoClient {
             .header(reqwest::header::ACCEPT, "application/json")
     }
 
+    async fn profile_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, ProfileSyncError> {
+        let mutating = method == reqwest::Method::POST;
+        let mut request = self.request(method, path);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| ProfileSyncError::transport(mutating, &e))?;
+        if !response.status().is_success() {
+            return Err(ProfileSyncError::response(mutating, response.status()));
+        }
+        response.json().await.map_err(|_| {
+            if mutating {
+                ProfileSyncError::Uncertain
+            } else {
+                ProfileSyncError::DefiniteNoWrite
+            }
+        })
+    }
+
     async fn json_request(
         &self,
         method: reqwest::Method,
@@ -1015,61 +1065,56 @@ impl LagoApi for LagoClient {
         &self,
         external_id: &str,
         input: &LagoCustomerProfileSync,
-    ) -> AppResult<LagoProfileSyncOutcome> {
-        let customer = self
-            .get_one_by_external_id("customers", "customer", external_id)
-            .await?
-            .ok_or_else(|| {
-                AppError::BillingProviderUnavailable("Lago customer unavailable".into())
-            })?;
+    ) -> Result<LagoProfileSyncOutcome, ProfileSyncError> {
+        use ProfileSyncError::{DefiniteNoWrite, Uncertain};
+        let value = self
+            .profile_request(
+                reqwest::Method::GET,
+                &format!("customers/{}", urlencoding::encode(external_id)),
+                None,
+            )
+            .await?;
+        let customer = value.get("customer").unwrap_or(&value);
         if customer["external_id"].as_str() != Some(external_id) {
-            return Err(AppError::BillingProviderUnavailable(
-                "Lago customer mismatch".into(),
-            ));
+            return Err(DefiniteNoWrite);
         }
-        let entity = customer["billing_entity_code"].as_str().ok_or_else(|| {
-            AppError::BillingProviderUnavailable("Lago billing entity unavailable".into())
-        })?;
+        let entity = customer["billing_entity_code"]
+            .as_str()
+            .ok_or(DefiniteNoWrite)?;
         let entity = self
-            .json_request(
+            .profile_request(
                 reqwest::Method::GET,
                 &format!("billing_entities/{}", urlencoding::encode(entity)),
                 None,
             )
-            .await
-            .map_err(lago_error_to_app)?;
+            .await?;
         match entity
             .pointer("/billing_entity/eu_tax_management")
             .and_then(Value::as_bool)
         {
             Some(false) => {}
             Some(true) => return Ok(LagoProfileSyncOutcome::HeldEuAutoTax),
-            None => {
-                return Err(AppError::BillingProviderUnavailable(
-                    "Lago tax management state unavailable".into(),
-                ));
-            }
+            None => return Err(DefiniteNoWrite),
         }
-        let taxes = profile_tax_codes(&customer)?;
+        let taxes = profile_tax_codes(customer).map_err(|_| DefiniteNoWrite)?;
         let response = self
-            .json_request(
+            .profile_request(
                 reqwest::Method::POST,
                 "customers",
                 Some(input.payload(external_id)),
             )
-            .await
-            .map_err(lago_error_to_app)?;
+            .await?;
         let after = &response["customer"];
         if after["external_id"].as_str() != Some(external_id) {
-            return Err(AppError::BillingProviderUnavailable(
-                "Lago customer mismatch".into(),
-            ));
+            return Err(Uncertain);
         }
-        Ok(if taxes == profile_tax_codes(after)? {
-            LagoProfileSyncOutcome::Synced
-        } else {
-            LagoProfileSyncOutcome::HeldPostWriteTaxDrift
-        })
+        Ok(
+            if taxes == profile_tax_codes(after).map_err(|_| Uncertain)? {
+                LagoProfileSyncOutcome::Synced
+            } else {
+                LagoProfileSyncOutcome::HeldPostWriteTaxDrift
+            },
+        )
     }
 
     async fn ensure_customer(&self, owner: &OwnerProvisionInput) -> AppResult<String> {
