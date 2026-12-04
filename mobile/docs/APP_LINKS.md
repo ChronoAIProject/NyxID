@@ -174,6 +174,30 @@ build to change intent filters; an OTA JavaScript update cannot add them.
 
 ## Rollout and verification
 
+### Release compatibility requirements
+
+API request routing, QR payloads and native link trust are separate contracts.
+Changing a configured API endpoint must retain the canonical login-link origin
+and every advertised origin required by supported installed builds. A domain
+feature flag selects only an embedded request destination; it cannot add an
+origin to an installed scanner's allowlist or an operating-system association.
+
+Every release configuration that changes an API, frontend or login-link hostname
+must verify the resolved production profile, not only example URLs or custom
+scheme fixtures. For the root-domain API profile, check that API calls retain
+`https://nyxid.ai/api/v1`, links on `https://api.nyxid.ai` parse as the same public
+request, and iOS associations include both hosts. Check Android associations
+only under the existing profile-local HTTPS opt-in. Insecure HTTP, lookalike
+hosts, credentials, duplicate codes and unconfigured ports remain rejected.
+
+Decode the QR rendered by the release frontend and pass it through the parser
+from a supported installed build. Verify the same code through manual entry,
+explicit approval or denial, and the original browser's private polling. Check
+request regeneration and expiry without changing request fields, grant policy,
+MFA/session checks or collection deadlines. Physical-device release acceptance
+also covers signed-app cold/running handoff and return to the original browser;
+unit tests and signing checks do not establish that result.
+
 1. Confirm the backend `BASE_URL` is a public HTTPS API origin already embedded
    in supported builds. Set the identities above on every replica and expose
    both well-known files on every embedded API host **before releasing a native
