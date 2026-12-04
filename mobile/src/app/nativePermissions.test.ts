@@ -27,6 +27,7 @@ function appConfig(appEnv: "dev" | "prod") {
             loadEnv: () => ({}),
             performanceLaunchBinding: () => "",
             resolveProfile: () => ({
+              loginApiOrigins: [],
               androidPackage: "dev.nyxid.test",
               androidVersionCode: "1",
             }),
