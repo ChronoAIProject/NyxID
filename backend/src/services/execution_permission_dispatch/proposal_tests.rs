@@ -422,6 +422,7 @@ async fn execution_proposal_twenty_duplicate_decisions_and_resumes_send_once_eve
         "resume contenders (index,http,code): {errors:?}; provider_attempts={provider_attempts}"
     );
     assert_eq!(provider_attempts, 1);
+
     let _ = f.call("/proxy/s/execution-fixture/status").await;
     assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
     f.cleanup().await;

@@ -550,6 +550,12 @@ pub struct BackgroundRefusal {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActiveTurn {
+    /// Personal supervisor source captured transactionally at delegation admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_source: Option<Box<super::approval_request::SupervisorSource>>,
+    /// Irreversible exact-effect send markers for this delegated turn only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supervisor_sends: Vec<String>,
     /// Server-authored scope survives event drift and an authorized foreground downgrade.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub execution_permission_resume: bool,
@@ -561,6 +567,7 @@ pub struct ActiveTurn {
     /// Only an observed, fenced whole-batch expiry makes delivery exclusive.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub execution_local_only: bool,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_task_source: Option<super::assistant_group_task::ProposalSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

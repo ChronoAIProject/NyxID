@@ -6,6 +6,7 @@ const PROVIDER_PENDING_NOTICE: &str = "The provider accepted the operation (HTTP
 /// No public request deserializes this object.
 #[derive(Clone)]
 pub struct Resume {
+    pub(crate) supervisor_assignment: bool,
     pub(super) turn_authority: Option<super::batch::TurnAuthority>,
     pub(crate) connected_wait: Option<Arc<super::v2::blocking::WaitGuard>>,
     pub version: u32,
@@ -102,6 +103,286 @@ impl Resume {
     }
 }
 
+// A task root and a later assigning Event may authenticate distinct original
+// messages in the same owner chat. Each proof is validated independently; only
+// their shared authorization identity is comparable across those messages.
+fn same_owner_chat(
+    left: &crate::models::execution_permission_channel::ChannelSource,
+    right: &crate::models::execution_permission_channel::ChannelSource,
+) -> bool {
+    left.version == right.version
+        && left.actor_user_id == right.actor_user_id
+        && left.agent_id == right.agent_id
+        && left.conversation_id == right.conversation_id
+        && left.key_id == right.key_id
+        && left.channel_id == right.channel_id
+        && left.thread_id == right.thread_id
+        && left.settings_thread_id == right.settings_thread_id
+        && left.channel_revision == right.channel_revision
+        && left.thread_revision == right.thread_revision
+        && left.audience_id == right.audience_id
+}
+
+const PROVIDER_REJECTION: &str = "The provider rejected this write; this attempt is not confirmed as successful. An independent read reports observed state only, even if it already matches the requested value.";
+
+fn rejected(request: &ApprovalRequest, p: &Proposal) -> bool {
+    matches!(
+        p.failure_code.as_deref(),
+        Some("provider_http_rejected" | "provider_application_rejected")
+    ) || (p.state == "completed" && request.activity_outcome.as_deref() == Some("failed"))
+}
+
+fn event_source_matches(
+    event: &crate::models::assistant_conversation::AgentEvent,
+    p: &Proposal,
+) -> bool {
+    event.kind == "permission_decided"
+        && event.bound
+        && event.report_to == p.report_to
+        && event.invocation_id == p.invocation_id
+        && event
+            .execution_task
+            .as_ref()
+            .is_some_and(|task| super::super::super::supervisor_write::same_task(task, &p.task))
+        && event.channel_contexts.is_empty()
+}
+
+async fn require_durable_event(
+    db: &Database,
+    row: &AssistantConversation,
+    turn: &crate::models::assistant_conversation::ActiveTurn,
+    event: &crate::models::assistant_conversation::AgentEvent,
+    p: &Proposal,
+) -> AppResult<()> {
+    if turn.origin != crate::models::assistant_conversation::TurnOrigin::Event
+        || !event_source_matches(event, p)
+        || turn.report_to != p.report_to
+        || turn.invocation_id != p.invocation_id
+    {
+        return Err(refused());
+    }
+    let stored = db
+        .collection::<Document>("assistant_conversations")
+        .find_one(doc! {
+            "_id":&row.id,"user_id":&row.user_id,"credential_api_key_id":&p.key_id,
+            "active_turn.turn_id":&turn.turn_id,"active_turn.stop_requested":false,
+            "active_turn.report_to":&p.report_to,"active_turn.invocation_id":&p.invocation_id
+        })
+        .projection(doc! {"active_turn.events":1})
+        .await?
+        .ok_or_else(refused)?;
+    let events: Vec<crate::models::assistant_conversation::AgentEvent> = bson::from_bson(
+        stored
+            .get_document("active_turn")
+            .map_err(encoding)?
+            .get("events")
+            .cloned()
+            .ok_or_else(refused)?,
+    )
+    .map_err(encoding)?;
+    if !events
+        .iter()
+        .any(|stored| stored.id == event.id && event_source_matches(stored, p))
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+fn same_supervisor_source(
+    left: &crate::models::approval_request::SupervisorSource,
+    right: &crate::models::approval_request::SupervisorSource,
+) -> bool {
+    // Within one stored assignment, preserve every authorization field. The
+    // audience label is explicitly display-only, never source authority.
+    same_owner_chat(&left.channel, &right.channel)
+        && left.channel.event_id == right.channel.event_id
+        && left.channel.original_turn_id == right.channel.original_turn_id
+        && left.channel.policy_digest == right.channel.policy_digest
+        && left.channel.expires_at == right.channel.expires_at
+        && left.assigning_turn == right.assigning_turn
+        && left.reset_at == right.reset_at
+}
+
+fn specialist_readback(
+    row: &AssistantConversation,
+    proposal: &Proposal,
+    resume: &Resume,
+) -> Option<(String, crate::models::approval_request::SupervisorSource)> {
+    let turn = row.active_turn.as_ref()?;
+    let origin = resume.effect.supervisor.as_deref()?;
+    let task_source = proposal.task.channel_source.as_deref()?;
+    let target = origin.source.channel.conversation_id.as_str();
+    if !crate::services::supervisor_write::personal(row)
+        || !row.is_subagent()
+        || turn.origin != crate::models::assistant_conversation::TurnOrigin::Event
+        || turn.voice_request_id.is_some()
+        || turn.trigger_run_id.is_some()
+        || turn.automation_work.is_some()
+        || turn.invocation_id.is_some()
+        || turn.platform_origin.is_some()
+        || turn.channel_adapter_origin.is_some()
+        || turn.report_to.as_deref() != Some(target)
+        || proposal.report_to.as_deref() != Some(target)
+        || turn
+            .events
+            .first()
+            .is_none_or(|event| !event.bound || event.report_to.as_deref() != Some(target))
+        || row.agent_id.as_deref() != Some(origin.agent.as_str())
+        || origin.conversation != row.id
+        || origin.key != row.credential_api_key_id
+        || origin.connection != resume.effect.connection
+        || origin.catalog != resume.effect.catalog
+        || origin.marked.operation_id != proposal.effect_id
+        || origin.marked.origin_turn != proposal.source_turn_id
+        || !crate::services::supervisor_write::same_task(&origin.marked.task, &proposal.task)
+        || !same_owner_chat(task_source, &origin.source.channel)
+        || origin.source.channel.actor_user_id != row.user_id
+        || turn
+            .supervisor_source
+            .as_deref()
+            .is_some_and(|source| !same_supervisor_source(source, &origin.source))
+    {
+        return None;
+    }
+    crate::services::supervisor_write::readback_instruction(&resume.effect)
+        .map(|instruction| (instruction, origin.source.clone()))
+}
+
+/// Recheck restored assignment after the receipt is durable, before choosing a
+/// model input. Failed optional reads never turn a known effect into uncertainty.
+async fn require_specialist_source(
+    db: &Database,
+    row: &AssistantConversation,
+    expected: &crate::models::approval_request::SupervisorSource,
+) -> AppResult<()> {
+    crate::services::security_readiness_service::require_serving(
+        db,
+        crate::services::supervisor_write::READINESS,
+    )
+    .await?;
+    let task = row
+        .active_turn
+        .as_ref()
+        .and_then(|turn| turn.execution_task.as_ref())
+        .ok_or_else(refused)?;
+    tasks::check(db, task).await?;
+    let mut session = db.client().start_session().await?;
+    crate::services::execution_permission_channel::validate_supervisor(
+        db,
+        &mut session,
+        &expected.channel,
+        false,
+    )
+    .await?;
+    let parent = db
+        .collection::<AssistantConversation>("assistant_conversations")
+        .find_one(doc! {
+            "_id": &expected.channel.conversation_id,
+            "user_id": &expected.channel.actor_user_id,
+            "agent_id": &expected.channel.agent_id,
+            "credential_api_key_id": &expected.channel.key_id,
+            "context_reset_at": expected.reset_at.map(bson::DateTime::from_chrono),
+        })
+        .await?
+        .ok_or_else(refused)?;
+    if !crate::services::supervisor_write::personal(&parent) || parent.is_subagent() {
+        return Err(refused());
+    }
+    let mut filter = crate::services::assistant_nyxagent::WorkerFence::capture(row)?.filter();
+    filter.extend(doc! {
+        "credential_api_key_id": &row.credential_api_key_id,
+        "agent_id": &row.agent_id, "model": &row.model,
+        "active_turn.stop_requested": false,
+        "active_turn.report_to": &expected.channel.conversation_id,
+    });
+    let current = db
+        .collection::<AssistantConversation>("assistant_conversations")
+        .find_one(filter)
+        .await?
+        .ok_or_else(refused)?;
+    let live =
+        crate::services::assistant_nyxagent::live_turn(&current, Utc::now()).ok_or_else(refused)?;
+    if !crate::services::supervisor_write::personal(&current)
+        || !current.is_subagent()
+        || live.execution_task.as_ref() != Some(task)
+        || live
+            .supervisor_source
+            .as_deref()
+            .is_none_or(|source| !same_supervisor_source(source, expected))
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+/// An assigned private specialist continues after a newly confirmed v3 effect.
+/// This preserves the assignment without granting owner-only continuation evidence.
+async fn assigned_private_readback(
+    db: &Database,
+    row: &AssistantConversation,
+    p: &Proposal,
+) -> AppResult<bool> {
+    use crate::models::assistant_acknowledgement::CardRouting;
+    let Some(turn) = row.active_turn.as_ref() else {
+        return Ok(false);
+    };
+    let Some(target) = p.report_to.as_ref() else {
+        return Ok(false);
+    };
+    if !row.is_subagent()
+        || row.guest_turn
+        || row.group_id.is_some()
+        || row.collaboration.is_some()
+        || row.channel.is_some()
+        || row.reply_channel.is_some()
+        || turn.automation_work.is_some()
+        || turn.voice_request_id.is_some()
+        || turn.trigger_run_id.is_some()
+        || turn.invocation_id.is_some()
+        || turn.platform_origin.is_some()
+        || turn.channel_adapter_origin.is_some()
+        || row.report_to.as_ref() != Some(target)
+        || turn.report_to.as_ref() != Some(target)
+        || turn.events.len() != 1
+        || !event_source_matches(&turn.events[0], p)
+        || p.task.channel_source.is_some()
+        || !matches!(&p.contract.context.audience, Audience::Private { user_id } if user_id == &row.user_id)
+    {
+        return Ok(false);
+    }
+    require_durable_event(db, row, turn, &turn.events[0], p).await?;
+    let mut session = db.client().start_session().await?;
+    session.start_transaction().await?;
+    super::batch::fence_turn(db, &mut session, row).await?;
+    let mut filter = crate::services::assistant_nyxagent::WorkerFence::capture(row)?.filter();
+    filter.extend(doc! {"credential_api_key_id": &row.credential_api_key_id,
+    "report_to": target, "active_turn.report_to": target, "active_turn.stop_requested": false});
+    if db
+        .collection::<Document>("assistant_conversations")
+        .find_one(filter)
+        .projection(doc! {"_id": 1})
+        .session(&mut session)
+        .await?
+        .is_none()
+    {
+        return Err(refused());
+    }
+    let routing = CardRouting::Assigned {
+        report_to: target.clone(),
+    };
+    let live = crate::services::assistant_access_policy::nyxbot_destination(
+        db,
+        &row.user_id,
+        Some(&routing),
+        Some(&mut session),
+    )
+    .await?
+        == Some(target.clone());
+    session.commit_transaction().await?;
+    Ok(live)
+}
+
 /// Runs only typed, server-authored decision events, never ordinary turns. The
 /// normal turn lease and admission remain responsible for requester isolation.
 pub(crate) async fn resume_turn(
@@ -121,6 +402,11 @@ pub(crate) async fn resume_turn(
         .iter()
         .filter_map(|e| e.id.strip_prefix("execution-decision:").map(str::to_owned))
         .collect();
+    if turn.events.iter().any(|event| {
+        event.id.starts_with("execution-decision:") && event.kind != "permission_decided"
+    }) {
+        return Err(refused());
+    }
     if ids.is_empty() {
         return Ok(None);
     }
@@ -190,6 +476,10 @@ async fn resume_batch(
     {
         return Err(AppError::Internal("Injected pre-send interruption".into()));
     }
+    let single_result = ids.len() == 1 && turn.events.len() == 1;
+    let mut reconcile_owner = false;
+    let mut specialist = None;
+    let mut provider_notice = None;
     let mut notes = Vec::new();
     let mut owner_source = None;
     let mut reviews = presentation::ReviewNotes::default();
@@ -208,6 +498,13 @@ async fn resume_batch(
             super::local::Outcome::Receipt(text) => return Ok(Some(ResumeOutcome::Receipt(text))),
             super::local::Outcome::Withheld => return Err(refused()),
         }
+        let associated = |text: String| {
+            if single_result {
+                text
+            } else {
+                format!("Request {id}: {text}")
+            }
+        };
         let request = requests
             .iter()
             .find(|request| request.id == id)
@@ -215,6 +512,17 @@ async fn resume_batch(
         let p = proposal(request)?;
         let version = AssistantVersion::of(request)?;
         let mut eligible = continuation::eligible(row, p, version);
+        // Capture structural owner eligibility before narrowing to live source.
+        // Assigned v5 readback never enters owner-only batch reconciliation.
+        reconcile_owner |= eligible;
+        if version == AssistantVersion::V5 {
+            let event = turn
+                .events
+                .iter()
+                .find(|event| event.id == format!("execution-decision:{id}"))
+                .ok_or_else(refused)?;
+            require_durable_event(&state.db, row, turn, event, p).await?;
+        }
         if turn.execution_task.as_ref().is_none_or(|t| {
             t.task != p.task.task
                 || t.epoch != p.task.epoch
@@ -232,6 +540,14 @@ async fn resume_batch(
             continue;
         }
         if p.state == "completed" {
+            if version == AssistantVersion::V5 {
+                if rejected(request, p) {
+                    notes.push(associated(format!("{PROVIDER_REJECTION} No independent readback is verified in this recovery; the final row state is unconfirmed. Do not repeat the write.")));
+                } else {
+                    notes.push(associated("The retained write has a provider receipt, but no independent readback is verified in this recovery. Do not repeat it; the final row state is unconfirmed.".into()));
+                }
+                continue;
+            }
             notes.push(if matches!(p.contract.context.audience,Audience::Group{..}) {"The operation completed. Its private result is available on your permission card.".into()}else{result_for_human(state,request).await?.unwrap_or_else(||"The operation completed; its retained result is no longer available.".into())});
             continue;
         }
@@ -245,25 +561,42 @@ async fn resume_batch(
         }
         if matches!(p.state.as_str(), "dispatched" | "unknown") {
             if p.failure_code.as_deref() == Some("provider_completion_pending") {
-                notes.push(PROVIDER_PENDING_NOTICE.into());
+                notes.push(associated(if version == AssistantVersion::V5 {
+                    format!("{PROVIDER_PENDING_NOTICE} The final row state is unconfirmed; a later observation cannot prove this attempt caused it.")
+                } else { PROVIDER_PENDING_NOTICE.into() }));
                 continue;
             }
-            if p.state == "unknown" {
+            if p.state == "unknown" && version != AssistantVersion::V5 {
                 notes.push("The operation's outcome is unknown. It will not be sent again.".into());
                 continue;
             }
+            let known_rejection = version == AssistantVersion::V5
+                && (rejected(request, p) || request.activity_outcome.as_deref() == Some("failed"));
+            let failure = if known_rejection {
+                if p.failure_code.as_deref() == Some("provider_application_rejected") {
+                    "provider_application_rejected"
+                } else {
+                    "provider_http_rejected"
+                }
+            } else {
+                "provider_outcome_unknown"
+            };
             let mut session = state.db.client().start_session().await?;
             session.start_transaction().and_run((&state.db,id,row),move |session,(db,id,row)|Box::pin(async move {
                 let result:AppResult<()>=async {
                     super::batch::fence_turn(db, session, row).await?;
-                    if db.collection::<Document>(REQUESTS).update_one(version.selector(doc!{"_id":*id,"execution_proposal.v1.state":{"$in":["dispatched","unknown"]}}),version.update(doc!{"$set":{"execution_proposal.v1.state":"unknown","execution_proposal.v1.failure_code":"provider_outcome_unknown"},"$unset":Slot::Assistant(version).unset(&[Field::Payload])})).session(&mut *session).await?.matched_count==1 {
+                    if db.collection::<Document>(REQUESTS).update_one(version.selector(doc!{"_id":*id,"execution_proposal.v1.state":{"$in":["dispatched","unknown"]}}),version.update(doc!{"$set":{"execution_proposal.v1.state":"unknown","execution_proposal.v1.failure_code":failure},"$unset":Slot::Assistant(version).unset(&[Field::Payload])})).session(&mut *session).await?.matched_count==1 {
                         lifecycle::retire_operations(db,session,&[(*id).to_owned()]).await?;
                     }
                     Ok(())
                 }.await;
                 super::super::super::api_key_mutation_service::transaction_result(result)
             })).await.map_err(super::super::super::api_key_mutation_service::map_transaction_error)?;
-            notes.push("The operation's outcome is unknown. It will not be sent again.".into());
+            notes.push(associated(if known_rejection {
+                format!("{PROVIDER_REJECTION} The final row state is unknown and unconfirmed. A later observation cannot prove this attempt caused it. It will not be sent again.")
+            } else if version == AssistantVersion::V5 {
+                "The write outcome is unknown and its final row state is unconfirmed. A later observation cannot prove this attempt caused it. It will not be sent again.".into()
+            } else { "The operation's outcome is unknown. It will not be sent again.".into() }));
             continue;
         }
         if !matches!(p.state.as_str(), "queued" | "preparing") {
@@ -436,6 +769,7 @@ async fn resume_batch(
             continue;
         }
         let resume = Resume {
+            supervisor_assignment: p.report_to.is_some(),
             turn_authority: Some(super::batch::TurnAuthority::capture(row)?),
             connected_wait: None,
             version: version.number(),
@@ -449,6 +783,12 @@ async fn resume_batch(
             effect,
             independent_card_id: p.independent_card_id.clone(),
         };
+        let readback = if typed_wake && single_result && version == AssistantVersion::V5 {
+            specialist_readback(row, p, &resume)
+        } else {
+            None
+        };
+        let provider_path = (version == AssistantVersion::V5).then(|| resume.effect.path.clone());
         let outcome = egress.resume_execution(row, resume).await;
         let current = state
             .db
@@ -462,7 +802,13 @@ async fn resume_batch(
             notes.push("The node was unavailable. Nothing was sent.".into());
             continue;
         }
-        let sent = proposal(&current)?.state == "dispatched";
+        let dispatched = proposal(&current)?;
+        let sent = dispatched.state == "dispatched";
+        let fresh_readback = sent
+            && dispatched.resume_turn_id.as_deref() == Some(turn.turn_id.as_str())
+            && dispatched.effect_id == p.effect_id
+            && dispatched.prepared_digest == p.prepared_digest
+            && dispatched.authority_digest == p.authority_digest;
         let mut independent_request = None;
         let mut independent_card = None;
         let mut private_result = None;
@@ -480,6 +826,29 @@ async fn resume_batch(
                 } else {
                     match tokio::time::timeout(std::time::Duration::from_secs(120),axum::body::to_bytes(response.into_body(),MAX_PAYLOAD)).await {
                     Ok(Ok(bytes))=>{
+                        if let Some(path) = &provider_path {
+                            use crate::services::supervisor_write::{ProviderResult, provider_result};
+                            match provider_result(path, status.as_u16(), &bytes) {
+                                ProviderResult::Rejected => {
+                                    activity_outcome = Some("failed");
+                                    let code = if status.is_success() {"provider_application_rejected"} else {"provider_http_rejected"};
+                                    let text = format!("{PROVIDER_REJECTION} HTTP {}. The final row state is unconfirmed; do not repeat the write.", status.as_u16());
+                                    private_result = Some(text.clone());
+                                    ("completed", text, Some(code))
+                                }
+                                ProviderResult::Unconfirmed => {
+                                    let text = "The provider response did not confirm this exact record update. The write outcome is unknown and its final row state is unconfirmed. Do not repeat the write.".to_owned();
+                                    private_result = Some(text.clone());
+                                    ("unknown", text, Some("provider_application_unconfirmed"))
+                                }
+                                ProviderResult::Succeeded => {
+                                    activity_outcome = Some("completed");
+                                    let text = format!("Operation finished (HTTP {}). A provider receipt was received; an independent read is required before reporting the final row state.", status.as_u16());
+                                    private_result = Some(text.clone());
+                                    ("completed", text, None)
+                                }
+                            }
+                        } else {
                         let text=String::from_utf8_lossy(&bytes);
                         let text=match serde_json::from_slice::<serde_json::Value>(&bytes) {
                             Ok(mut value)=>{redact(&mut value);value.to_string()},
@@ -490,8 +859,9 @@ async fn resume_batch(
                         );
                         let result=format!("Operation finished (HTTP {}).\n{}",status.as_u16(),text.chars().take(16_384).collect::<String>());
                         private_result=Some(result.clone());
-                        activity_outcome = Some(if status.is_success() { "completed" } else { "failed" });
+                        activity_outcome = Some(if status.is_success() {"completed"}else{"failed"});
                         ("completed",if row.group_id.is_some() || row.collaboration.is_some(){format!("Operation finished (HTTP {}). The private result is available on the requester's permission card.",status.as_u16())}else{result},None)
+                        }
                     },
                     _=>("unknown","The response was incomplete or unavailable. The operation will not be sent again.".into(),Some("response_unavailable")),
                 }
@@ -614,14 +984,79 @@ async fn resume_batch(
                 .try_with(|fail| *fail)
                 .unwrap_or(false)
         {
+            let _ = continuation::RECEIPT_INTERRUPTION.try_with(|observed| {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push(continuation::ReceiptInterruption {
+                        request_id: id.into(),
+                        turn_id: turn.turn_id.clone(),
+                        claim_id: claim_id.clone(),
+                    });
+            });
             return Err(AppError::Internal("Injected receipt interruption".into()));
         }
-        notes.push(text);
+        if matches!(state_name, "completed" | "unknown")
+            && fresh_readback
+            && let Some((mut instruction, source)) = readback
+        {
+            if state_name == "unknown" {
+                instruction.push_str(" The write outcome is unknown. Report any current state as an observation only; it does not prove this write attempt caused it.");
+            }
+            if activity_outcome == Some("failed") {
+                instruction.push_str(&format!(" {PROVIDER_REJECTION} Preserve the rejection in your report to NyxBot; do not infer a successful write from the read."));
+                provider_notice = Some(PROVIDER_REJECTION);
+            }
+            #[cfg(test)]
+            super::owner_lookup_test::after_receipt(&state.db, request).await;
+            // This check follows the durable receipt commit. A readiness or
+            // authority read failure cannot discard the already known effect.
+            require_specialist_source(&state.db, row, &source).await?;
+            specialist = Some(instruction);
+        }
+        if version == AssistantVersion::V3
+            && typed_wake
+            && single_result
+            && fresh_readback
+            && successful
+            && assigned_private_readback(&state.db, row, p).await?
+        {
+            let operation = serde_json::to_string(&p.review.operation).map_err(encoding)?;
+            specialist = Some(format!(
+                "NyxID completed the exact reviewed operation {operation}. Do not repeat that operation. \
+                 Continue the assigned task, independently read back the affected cells through the \
+                 currently authorized service, and report only the values actually observed to NyxBot. \
+                 If readback needs another review, request it and wait; do not claim verification yet."
+            ));
+        }
+        if version == AssistantVersion::V5 && sent && activity_outcome == Some("failed") {
+            notes.push(associated(format!("{PROVIDER_REJECTION} The independent readback is unverified in this receipt and the final row state is unconfirmed; do not repeat the write.")));
+        } else if !single_result && version == AssistantVersion::V5 && sent {
+            let outcome = activity_outcome.unwrap_or(state_name);
+            let qualification = if state_name == "unknown" {
+                " An observation cannot prove this attempt caused the state."
+            } else {
+                ""
+            };
+            notes.push(format!("Request {id}: the write attempt is {outcome}; independent readback is unverified and the final row state is unconfirmed. Do not repeat the write.{qualification}"));
+        } else {
+            notes.push(associated(text));
+        }
     }
     notes.extend(reviews.render());
     let text = notes.join("\n\n");
-    if let Some(continuation) = super::batch::reconcile(state, row, batch, typed_wake).await? {
-        return Ok(Some(ResumeOutcome::Continue(Box::new(continuation))));
+    if reconcile_owner {
+        #[cfg(test)]
+        super::owner_lookup_test::before_lookup(&state.db)?;
+        if let Some(continuation) = super::batch::reconcile(state, row, batch, typed_wake).await? {
+            return Ok(Some(ResumeOutcome::Continue(Box::new(continuation))));
+        }
+    }
+    if let Some(instruction) = specialist {
+        return Ok(Some(ResumeOutcome::SpecialistReadback {
+            instruction,
+            provider_notice,
+        }));
     }
     Ok(Some(ResumeOutcome::Receipt(text)))
 }
@@ -715,5 +1150,97 @@ pub(crate) async fn resume_boundary(
 ) {
     if let Ok(hook) = RESUME_BOUNDARY.try_with(Clone::clone) {
         hook(db.clone(), row.clone(), boundary).await;
+    }
+}
+
+#[cfg(test)]
+mod specialist_source_tests {
+    use super::*;
+    use crate::models::{
+        approval_request::SupervisorSource, execution_permission_channel::ChannelSource,
+    };
+
+    fn source() -> SupervisorSource {
+        SupervisorSource {
+            channel: ChannelSource {
+                version: 4,
+                event_id: "root-event".into(),
+                actor_user_id: "owner".into(),
+                agent_id: "nyxbot".into(),
+                conversation_id: "owner-home".into(),
+                key_id: "owner-key".into(),
+                original_turn_id: "root-turn".into(),
+                channel_id: "owner-channel".into(),
+                thread_id: "private-chat".into(),
+                settings_thread_id: "private-chat".into(),
+                channel_revision: 0,
+                thread_revision: 0,
+                audience_id: "owner-audience".into(),
+                audience_label: "Telegram · Owner bot · original chat/thread".into(),
+                policy_digest: "root-event-policy".into(),
+                expires_at: Utc::now() + Duration::minutes(20),
+            },
+            assigning_turn: "assigning-event-turn".into(),
+            reset_at: None,
+        }
+    }
+
+    #[test]
+    fn supervisor_readback_source_proofs_allow_labels_and_distinct_event_identity() {
+        let root = source();
+        let mut assignment = root.clone();
+        assignment.channel.audience_label.clear();
+        assert!(same_owner_chat(&root.channel, &assignment.channel));
+        assert!(same_supervisor_source(&root, &assignment));
+        assignment.channel.event_id = "later-owner-event".into();
+        assignment.channel.original_turn_id = "later-owner-turn".into();
+        assignment.channel.policy_digest = "later-event-policy".into();
+        assignment.channel.expires_at += Duration::minutes(1);
+        assert!(same_owner_chat(&root.channel, &assignment.channel));
+        assert!(!same_supervisor_source(&root, &assignment));
+        // A restored assignment still binds its own complete event proof.
+        let expected = assignment.clone();
+        assignment.channel.audience_label = "another display label".into();
+        assert!(same_supervisor_source(&expected, &assignment));
+        assignment.assigning_turn = "different-assigning-turn".into();
+        assert!(!same_supervisor_source(&expected, &assignment));
+        assignment = expected.clone();
+        assignment.reset_at = Some(Utc::now());
+        assert!(!same_supervisor_source(&expected, &assignment));
+    }
+
+    #[test]
+    fn supervisor_readback_source_proofs_refuse_authorization_identity_drift() {
+        let source = source();
+        let controls: &[fn(&mut ChannelSource)] = &[
+            |s| s.version += 1,
+            |s| s.actor_user_id.push('x'),
+            |s| s.agent_id.push('x'),
+            |s| s.conversation_id.push('x'),
+            |s| s.key_id.push('x'),
+            |s| s.channel_id.push('x'),
+            |s| s.thread_id.push('x'),
+            |s| s.settings_thread_id.push('x'),
+            |s| s.channel_revision += 1,
+            |s| s.thread_revision += 1,
+            |s| s.audience_id.push('x'),
+        ];
+        for change in controls {
+            let mut changed = source.clone();
+            change(&mut changed.channel);
+            assert!(!same_owner_chat(&source.channel, &changed.channel));
+            assert!(!same_supervisor_source(&source, &changed));
+        }
+        for change in [
+            (|s: &mut ChannelSource| s.event_id.push('x')) as fn(&mut ChannelSource),
+            |s| s.original_turn_id.push('x'),
+            |s| s.policy_digest.push('x'),
+            |s| s.expires_at += Duration::seconds(1),
+        ] {
+            let mut changed = source.clone();
+            change(&mut changed.channel);
+            assert!(same_owner_chat(&source.channel, &changed.channel));
+            assert!(!same_supervisor_source(&source, &changed));
+        }
     }
 }

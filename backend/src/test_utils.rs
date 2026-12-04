@@ -4311,3 +4311,6 @@ mod tests {
         }
     }
 }
+
+#[path = "live_browser_tests.rs"]
+pub(crate) mod live_browser;

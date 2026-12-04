@@ -650,6 +650,7 @@ async fn personal_group_member_takeover_and_publication() {
 
 #[tokio::test]
 async fn team_lane_command_costs_and_rollout() {
+    let mut warm_lanes = Vec::new();
     for lane in [Lane::Assignment, Lane::Member] {
         for warm in [false, true] {
             let off = exercise(lane, Cut::None, false, true, warm).await;
@@ -657,9 +658,27 @@ async fn team_lane_command_costs_and_rollout() {
             let mixed = exercise(lane, Cut::None, true, false, warm).await;
             assert_eq!(off, mixed);
             if warm {
-                assert_eq!(off.values().sum::<usize>(), on.values().sum::<usize>());
+                warm_lanes.push((lane, off, on));
             }
         }
+    }
+    for (lane, off, on) in warm_lanes {
+        let mut expected = off;
+        // begin_model_attempt replaces its insert with an enrolled marker upsert.
+        // assistant_turn_observability::attempt reads the live conversation and
+        // binds that marker's window_key in a transaction with one extra commit.
+        *expected
+            .get_mut("insert:assistant_service_execution")
+            .unwrap() -= 1;
+        *expected
+            .entry("update:assistant_service_execution".into())
+            .or_default() += 2;
+        *expected.get_mut("commitTransaction:").unwrap() += 1;
+        *expected.get_mut("find:assistant_conversations").unwrap() += 1;
+        assert_eq!(
+            on, expected,
+            "{lane:?}: only retained-window fences add commands"
+        );
     }
 }
 

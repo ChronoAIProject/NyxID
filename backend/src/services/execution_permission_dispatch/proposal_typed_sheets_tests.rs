@@ -71,7 +71,7 @@ pub(super) async fn model_tool_call(
     }
 }
 
-async fn configure(f: &mut Fixture, slug: &str, product: GoogleProduct) {
+pub(super) async fn configure(f: &mut Fixture, slug: &str, product: GoogleProduct) {
     let mut catalog = f
         .state
         .db

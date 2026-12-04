@@ -20,6 +20,7 @@ import { captureNyxbotError, httpErrorCode, responseCorrelation, type ErrorCorre
 import type { ChatImage, ChatSessionState, ChatMessage } from "@/lib/assistant/chat-types";
 import type { RuntimeToolCallInfo } from "@/lib/assistant/runtime-event-semantics";
 import { deriveTurnStatus } from "@/lib/assistant/turn-status";
+import { pendingChatApproval } from "./pending-decisions";
 import {
   nyxAgentAcknowledgementSchema,
   nyxAgentSteeringSchema,
@@ -737,7 +738,7 @@ export class NyxAgentTransport {
           live: Boolean(live),
           pendingApproval: Boolean(
             (history?.acknowledgements ?? []).some((row) => row.status === "pending")
-            || (history?.approvals ?? []).some((row) => !row.status || row.status === "pending"),
+            || (history?.approvals ?? []).some((row) => pendingChatApproval(row, Date.now())),
           ),
           retrying: Boolean(live?.retrying),
           interrupted: this.hasUnsettledInterruption(id) &&
@@ -890,7 +891,7 @@ export class NyxAgentTransport {
         timestamp: Date.parse(approval.created_at),
         status: "complete",
       };
-      if (!approval.status || approval.status === "pending") {
+      if (pendingChatApproval(approval, Date.now())) {
         pendingApprovals.push(receipt);
       } else {
         const position = messages.findIndex((message) => message.timestamp > receipt.timestamp);

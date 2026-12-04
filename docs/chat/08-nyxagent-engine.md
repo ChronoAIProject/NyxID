@@ -851,6 +851,15 @@ other cards locked. Pre-decision history reads are invalidated before applying
 the response, and late responses cannot update a different conversation or
 account. Allow records permission; it does not report the action as completed.
 
+Web chat treats a pending approval whose deadline elapses as an expired receipt
+without changing its stored status on a history read. Expiry re-evaluates while
+the chat stays open and on focus. Cancelled and expired receipts stay at their
+creation position; completed or otherwise non-pending execution proposals do not
+remain in the pending tail. Legacy decisions refresh every review-card variant
+of that conversation history; execution-proposal state changes, including
+completion after permission is saved, also refresh it. Private v3 proposals
+appear through their conversation key without a proposal-specific URL parameter.
+
 The refusal tells the model to retry after approval, and NyxAgent cannot wait for
 the decision inside its own turn, so the turn that requested the card ends before
 the decision. A subagent's request is resumed by NyxID: the decision (by the
@@ -1091,12 +1100,16 @@ assigning NyxBot thread), wake-ups (`origin: event`) and channel messages
 `report_to` and `with_nyxbot` once at admission, inside `begin_turn`'s
 transaction: an `orchestrator` turn keeps its assigning thread only if every
 event drained into it is bound to that same target; an `event` turn takes the
-one target every drained event is bound to and is otherwise `None`; `user`,
+one target every drained event is bound to and is otherwise `None`. An assigned
+owner-decided action-card `user` continuation retains its target only under the
+live assignment, destination and unmixed-event checks in
+[orchestrator §8](09-nyxbot-orchestrator.md). Other `user`,
 `channel`, `trigger` and `group` turns are `None` (a group turn sets
 `with_nyxbot` when the owner's NyxBot is a current member of that personal
-group). Unbound, legacy or mixed events and `conversation.report_to` (still
-written for old readers, never read) never create involvement; steering
-continues the running turn and keeps its snapshot. A turn whose snapshot has
+group). Unbound, legacy or mixed events never create involvement.
+`conversation.report_to` narrows an assigned card continuation or fresh v3
+readback against superseded work; it never supplies assignment or execution
+authority by itself. Steering continues the running turn and keeps its snapshot. A turn whose snapshot has
 `report_to` reports there as a `subagent_settled` event when it settles; a
 direct chat does not wake NyxBot and is listed in its next turn's input context
 instead. A specialist's permission request exists only for an involved turn and
