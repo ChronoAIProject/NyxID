@@ -854,6 +854,8 @@ async fn personal_event_captures_fresh_authority_and_unlinked_events_remain_web_
             &engine::OwnerTurnClaim {
                 trace_sources: Vec::new(),
                 reclaimed: None,
+                skill_owner_action: false,
+                skill_audits: Vec::new(),
                 conversation: row.clone(),
                 credential,
             },
@@ -1292,6 +1294,8 @@ async fn async_result_settlement_retains_original_destination_across_new_revisio
             &engine::OwnerTurnClaim {
                 trace_sources: Vec::new(),
                 reclaimed: None,
+                skill_owner_action: false,
+                skill_audits: Vec::new(),
                 conversation: continued.clone(),
                 credential,
             },
@@ -1542,6 +1546,8 @@ async fn personal_platform_notifications_ignore_web_continuations_and_purge_on_u
         &engine::OwnerTurnClaim {
             trace_sources: Vec::new(),
             reclaimed: None,
+            skill_owner_action: false,
+            skill_audits: Vec::new(),
             conversation: web,
             credential,
         },

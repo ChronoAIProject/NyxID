@@ -76,6 +76,19 @@ export interface ChatMessage {
   readonly origin?: string | null;
   /** The automation behind an automation-started message. */
   readonly automation?: { readonly triggerId: string; readonly runId: string; readonly label: string } | null;
+  /** Skill cards of one proposal (main first), on a virtual card row (#2331). */
+  readonly skillCards?: readonly import("@/schemas/assistant-skill-runs").SkillCard[];
+  /** A skill run's checklist, on a virtual run row (#2331). */
+  readonly skillRun?: import("@/schemas/assistant-skill-runs").SkillRun;
+  /** Human skill-card actions that admitted this turn, with the skill's name when known. */
+  readonly skillActions?: readonly SkillActionLine[];
+}
+
+/** A translated system line for a human skill action (#2331). */
+export interface SkillActionLine {
+  readonly kind: import("@/schemas/assistant-skill-runs").SkillAction["kind"];
+  /** From the card or run record; absent when neither is loaded. */
+  readonly name?: string;
 }
 
 export interface ChatImage {

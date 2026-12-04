@@ -199,9 +199,9 @@ pub fn settings_path(area: &str, _service: Option<&str>, org_id: Option<&str>) -
 }
 
 pub fn is_team_tool(tool_name: &str) -> bool {
-    tool_name
-        .strip_prefix("nyxid__")
-        .is_some_and(|name| TOOL_NAMES.contains(&name) || is_agent_tool(name))
+    tool_name.strip_prefix("nyxid__").is_some_and(|name| {
+        TOOL_NAMES.contains(&name) || is_agent_tool(name) || super::skill_runs::is_tool(name)
+    })
 }
 
 pub fn is_agent_tool(name: &str) -> bool {
@@ -425,6 +425,30 @@ pub fn schema(name: &str) -> Value {
         "preview_agent_skill" => (
             json!({"skill":string(64),"version":string(32)}),
             vec!["skill", "version"],
+        ),
+        "propose_skill" => {
+            let candidate = json!({"type":"object","properties":{"skill":string(256),"version":string(32)},
+                "required":["skill"],"additionalProperties":false});
+            (
+                json!({"skill":string(256),"version":string(32),
+                    "alternatives":{"type":"array","maxItems":super::skill_runs::MAX_ALTERNATIVES,"items":candidate},
+                    "reason":string(super::skill_runs::MAX_REASON_CHARS)}),
+                vec!["skill", "reason"],
+            )
+        }
+        "start_skill" => (
+            json!({"card_id":{"type":"string","minLength":36,"maxLength":36}}),
+            vec!["card_id"],
+        ),
+        "skill_step" => (
+            json!({
+                "run_id":{"type":"string","minLength":36,"maxLength":36},
+                "step_id":{"type":"string","pattern":"^step-([1-9]|10)$"},
+                "status":{"type":"string","enum":["running","waiting","done","skipped","failed"]},
+                "detail":{"type":"string","minLength":1,
+                    "maxLength":super::skill_runs::steps::MAX_DETAIL_CHARS},
+            }),
+            vec!["run_id", "step_id", "status"],
         ),
         "get_agent_skills" => (
             json!({"agent":subagent,"skill_id":string(36)}),
@@ -715,7 +739,8 @@ pub fn schema(name: &str) -> Value {
     if matches!(name, "remember" | "forget") {
         properties["agent"] = string(64);
     }
-    if !read_only(name) && name != "draft_agent_skill" {
+    // Skill-card tools never ask for or consume an owner card (#2331).
+    if !read_only(name) && name != "draft_agent_skill" && !super::skill_runs::is_tool(name) {
         properties["acknowledgement_id"] = string(64);
     }
     if matches!(
@@ -838,6 +863,15 @@ pub(crate) fn description(name: &str) -> &'static str {
         "agent_skill_versions" => "List immutable versions of an Ornn skill by GUID, newest first.",
         "preview_agent_skill" => {
             "Verify an exact Ornn skill version and dependencies; returns complete pins, description and archive size for explicit attachment."
+        }
+        "propose_skill" => {
+            "Show the owner a skill card for a skill with a NYX outline: the skill's own overview and steps, with Start (or Add & start for a skill not attached yet) and Not now. Pass skill (an enabled attached or built-in skill's GUID or name at its effective pin; NyxBot may also pass an Ornn GUID with the exact version it previewed), up to two alternatives, and reason (one plain line, at most 200 characters). Specialists suggest only their own enabled attached skills or enabled built-in skills listed for them, including alternatives. Use the effective pin shown in this turn; do not attach an available built-in or request new skills access for it. A new suggestion replaces the thread's open cards; a skill the owner put off with Not now is suggested again only when they name it. Never asks for confirmation and never starts anything: in your reply name the skill and say how to start it."
+        }
+        "skill_step" => {
+            "Update one step of this thread's skill run checklist: status running when you begin a step, done when you finish it (skipped if it does not apply), failed if it cannot be done, or waiting when you asked the owner a question. Steps go in order, one at a time. detail is an optional plain line (at most 80 characters) about progress, such as \"reading 3 of 5 pages\"; send it at most every few seconds. A tick only records what you report, never proof an action succeeded. While NyxID waits for the owner on an action card, approval or connection link, only the detail can change. Never asks for confirmation."
+        }
+        "start_skill" => {
+            "Start a skill card the owner picked by reply. Only in a turn started by the owner's own message, for a card shown before that message, when that message names the card's skill or is a plain yes and the card is the only one shown since their previous message. Otherwise ask which skill. The run attaches to this turn. Starting grants nothing: every action still needs its normal confirmation."
         }
         "get_agent_skills" => {
             "Read attached pins and current revision. To verify one known pin in a large inventory, pass its exact GUID as skill_id: the bounded live result reports complete, pin (including disabled), provenance (attached or built_in), effective and matching system_status. A null pin means absent; effective=false means unavailable to the reader. Unfiltered inventory retains its existing shape and may exceed context limits. Specialists may read only their own agent. Report setup incomplete if saved state cannot be verified."
@@ -1062,6 +1096,12 @@ pub(crate) fn skillset_endpoint() -> Vec<McpToolEndpoint> {
 
 pub fn agent_endpoints() -> Vec<McpToolEndpoint> {
     endpoints_for(AGENT_TOOL_NAMES)
+}
+
+/// Skill-card tools (#2331), listed only for eligible owner turns with
+/// `assistant:skill-runs` on and the fleet ready.
+pub fn skill_run_endpoints() -> Vec<McpToolEndpoint> {
+    endpoints_for(super::skill_runs::TOOL_NAMES)
 }
 
 fn endpoints_for(names: &[&str]) -> Vec<McpToolEndpoint> {

@@ -1164,6 +1164,48 @@ pub async fn read(
     )
 }
 
+/// The structured NYX template outline of exactly `pin` (#2331 skill cards):
+/// the root and every pinned dependency are downloaded by GUID and literal
+/// version and checked against their SHA-256 before the root's `SKILL.md` is
+/// parsed against that closure. `Ok(None)`: the package has no outline.
+/// `Mismatch` means the bytes contradict the pin; `Read`, that the read
+/// itself did not complete.
+pub async fn exact_outline(
+    reader: &impl OrnnReader,
+    pin: &SkillReference,
+) -> Result<Option<super::skill_outline::SkillOutline>, PreviewFailure> {
+    literal(&pin.skill_id, &pin.version).map_err(PreviewFailure::Mismatch)?;
+    let bytes = download_checked(reader, &pin.skill_id, &pin.version, &pin.sha256).await?;
+    let skill_md = package(&bytes)
+        .map_err(PreviewFailure::Mismatch)?
+        .remove("SKILL.md")
+        .and_then(|content| String::from_utf8(content).ok());
+    for dependency in &pin.dependencies {
+        literal(&dependency.skill_id, &dependency.version).map_err(PreviewFailure::Mismatch)?;
+        package(
+            &download_checked(
+                reader,
+                &dependency.skill_id,
+                &dependency.version,
+                &dependency.sha256,
+            )
+            .await?,
+        )
+        .map_err(PreviewFailure::Mismatch)?;
+    }
+    Ok(skill_md
+        .as_deref()
+        .and_then(|md| super::skill_outline::parse(md, &pin.dependencies)))
+}
+
+/// The structured outline of a verified preview (not yet attached).
+pub fn preview_outline(preview: &Preview) -> Option<super::skill_outline::SkillOutline> {
+    preview
+        .skill_md
+        .as_deref()
+        .and_then(|md| super::skill_outline::parse(md, &preview.reference.dependencies))
+}
+
 /// The NYX template outline of an attached root or pinned dependency
 /// (`assistant:skill-runs`). `Uses` resolves only within the root's pinned
 /// closure, so nested reads never leave the set pinned with the root.

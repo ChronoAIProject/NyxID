@@ -2068,6 +2068,7 @@ pub(crate) async fn watch_connect_link(
     conversation_id: &str,
     connect_link_id: &str,
     provenance: crate::services::nyxbot_watch_service::ReportProvenance,
+    skill_run_id: Option<String>,
 ) -> AppResult<()> {
     let link = db
         .collection::<crate::models::connect_link::ConnectLink>(
@@ -2079,6 +2080,7 @@ pub(crate) async fn watch_connect_link(
     let now = Utc::now();
     let invocation_id = provenance.invocation_id.clone();
     let watch = NyxbotWatch {
+        skill_run_id,
         wake_claim: None,
         source_connect_link_id: None,
         source_turn_id: None,
@@ -2560,9 +2562,49 @@ async fn connect_link_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<
             return Ok(());
         }
     };
+    if watch.skill_run_id.is_some() && watch.invocation_id.is_none() {
+        // Choose once: a readiness change must not fall through to a
+        // standalone legacy claim after selecting the durable path.
+        let durable = crate::services::assistant_wake_service::enabled(&state.db).await?;
+        #[cfg(test)]
+        crate::services::durable_wake_tests::after("connect_link_wake_path").await;
+        if durable {
+            let Some(watch) =
+                crate::services::assistant_wake_service::watch::claim(&state.db, watch, doc! {})
+                    .await?
+            else {
+                return Ok(());
+            };
+            #[cfg(test)]
+            crate::services::durable_wake_tests::after("connect_link_claimed").await;
+            return settle_and_wake(state, &watch, "connection_finished", text, None, None).await;
+        }
+        // Owned legacy watches publish directly from pending. A failed append
+        // rolls back settlement, so the next sweep can try the pending watch.
+        #[cfg(test)]
+        crate::services::durable_wake_tests::after("connect_link_pending").await;
+        let mut event =
+            crate::services::nyxbot_watch_service::watch_event(watch, "connection_finished", text);
+        event.id = format!("watch:{}:legacy", watch.id);
+        if crate::services::nyxbot_watch_service::settle_and_publish(&state.db, watch, None, event)
+            .await?
+        {
+            #[cfg(test)]
+            crate::services::durable_wake_tests::after("watch_settled").await;
+            Box::pin(super::assistant_team::wake(
+                state,
+                &watch.user_id,
+                &watch.conversation_id,
+            ))
+            .await;
+        }
+        return Ok(());
+    }
     let Some(watch) = claim(state, watch, doc! {}).await? else {
         return Ok(());
     };
+    #[cfg(test)]
+    crate::services::durable_wake_tests::after("connect_link_claimed").await;
     settle_and_wake(state, &watch, "connection_finished", text, None, None).await?;
     Ok(())
 }
@@ -8399,6 +8441,7 @@ pub(crate) async fn trigger_setup_link(
     let id = Uuid::new_v4().to_string();
     let invocation_id = provenance.invocation_id.clone();
     let watch = NyxbotWatch {
+        skill_run_id: None,
         wake_claim: None,
         source_connect_link_id: None,
         source_turn_id: None,

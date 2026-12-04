@@ -34,6 +34,7 @@ mod fixtures {
     pub fn message(id: String, conversation_id: String, user_id: String) -> AssistantMessage {
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             delegated_images: Default::default(),
@@ -154,6 +155,7 @@ async fn feedback_concurrent_first_puts_share_one_row() {
         &f,
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             media_event_ids: Vec::new(),
@@ -210,6 +212,7 @@ async fn feedback_concurrent_first_puts_share_one_row() {
         &f,
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             media_event_ids: Vec::new(),
@@ -396,6 +399,7 @@ async fn feedback_put_change_withdraw_and_ineligible_reply() {
         &f,
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             media_event_ids: Vec::new(),
@@ -471,6 +475,7 @@ async fn feedback_vote_change_preserves_comment_without_comment_field() {
         &f,
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             media_event_ids: Vec::new(),
@@ -530,6 +535,7 @@ async fn feedback_withdraw_is_idempotent_after_first_delete() {
         &f,
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             media_event_ids: Vec::new(),
@@ -682,6 +688,7 @@ async fn feedback_routes_reject_when_engine_flag_is_disabled() {
         &f,
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             media_event_ids: Vec::new(),
@@ -767,6 +774,7 @@ async fn feedback_rejects_user_failed_and_stopped_replies() {
             &f,
             AssistantMessage {
                 supplemental_result_claims: Vec::new(),
+                skill_actions: Vec::new(),
                 automation_work: None,
                 execution_task: None,
                 media_event_ids: Vec::new(),
@@ -1049,6 +1057,7 @@ async fn feedback_existing_conversation_rejects_other_user_put_and_delete() {
         &f,
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             media_event_ids: Vec::new(),
@@ -1149,6 +1158,7 @@ async fn feedback_rejects_message_from_another_owned_conversation() {
         &f,
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             media_event_ids: Vec::new(),
@@ -1276,6 +1286,7 @@ async fn feedback_revoked_org_member_cannot_vote_on_org_agent_thread() {
         &f,
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             media_event_ids: Vec::new(),
@@ -1497,6 +1508,7 @@ async fn feedback_vote_persists_reply_context_and_logs_metadata_only() {
     for message in [
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             media_event_ids: Vec::new(),
@@ -1516,6 +1528,7 @@ async fn feedback_vote_persists_reply_context_and_logs_metadata_only() {
         },
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             media_event_ids: Vec::new(),

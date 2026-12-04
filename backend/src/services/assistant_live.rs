@@ -38,6 +38,8 @@ const MACHINE_SETUPS: &str = crate::models::machine_setup::COLLECTION_NAME;
 const CHANNEL_CONNECT_LINKS: &str = crate::models::channel_connect_link::COLLECTION_NAME;
 const GUEST_NOTIFICATIONS: &str = crate::models::guest_approval_refusal::COLLECTION_NAME;
 const NOTIFICATIONS: &str = crate::models::assistant_notification::COLLECTION_NAME;
+const SKILL_CARDS: &str = crate::models::assistant_skill_card::COLLECTION_NAME;
+const SKILL_RUNS: &str = crate::models::assistant_skill_run::COLLECTION_NAME;
 const CAPACITY: usize = 1024;
 /// Per-owner buffer for browser streams.
 const OWNER_CAPACITY: usize = 64;
@@ -126,6 +128,16 @@ pub enum LiveEvent {
         user_id: String,
         watch_id: String,
     },
+    /// A skill card or run changed visibly (#2331): identifiers and its
+    /// revision only. Clients refresh history and keep the highest revision.
+    Skill {
+        user_id: String,
+        conversation_id: String,
+        /// `card` or `run`.
+        kind: &'static str,
+        id: String,
+        revision: i64,
+    },
     /// Changes may have been missed (the stream restarted or a receiver
     /// fell behind): re-read state instead of trusting the event history.
     Resync,
@@ -147,6 +159,7 @@ impl LiveEvent {
             | Self::MachineSetup { user_id, .. }
             | Self::MachineDesktop { user_id, .. }
             | Self::TriggerCreated { user_id, .. }
+            | Self::Skill { user_id, .. }
             | Self::Settings { user_id }
             | Self::Notification { user_id, .. } => Some(user_id),
             Self::Resync => None,
@@ -490,6 +503,12 @@ fn pipeline() -> Vec<Document> {
                 // Update watches still need the authenticated reconnect event.
                 {"ns.coll": MACHINES, "updateDescription.updatedFields.connected_at": {"$exists": true}},
                 {"ns.coll": crate::models::trigger::COLLECTION_NAME, "operationType": "insert", "fullDocument.setup_watch_id": {"$type":"string"}},
+                // Skill cards and runs: only visible changes, which always
+                // advance the revision (turn binding and coalesced details do not).
+                {"ns.coll": {"$in": [SKILL_CARDS, SKILL_RUNS]}, "$or": [
+                    {"operationType": {"$in": ["insert", "replace"]}},
+                    {"updateDescription.updatedFields.revision": {"$exists": true}},
+                ]},
                 // Push bookkeeping writes only `push.*` and stays invisible.
                 {"ns.coll": {"$in": [NOTIFICATIONS, GUEST_NOTIFICATIONS]},
                     "fullDocument.source.conversation_id": super::channel_guest_access::exclude_hosted_conversations(),
@@ -522,6 +541,7 @@ fn pipeline() -> Vec<Document> {
             "fullDocument.channel_id":1,"fullDocument.parent_chat_id":1,"fullDocument.conversation_id":1,
 
             "fullDocument.attempt_id": 1, "fullDocument.requested_by": 1,
+            "fullDocument.revision": 1,
             "fullDocument.active_turn.turn_id": 1, "fullDocument.message_count": 1,
             // Signal metadata invalidation without projecting the title text.
             "fullDocument.title_changed": {"$ne": [{"$type": "$updateDescription.updatedFields.title"}, "missing"]},
@@ -532,6 +552,10 @@ fn pipeline() -> Vec<Document> {
 #[cfg(test)]
 #[path = "assistant_notification_live_tests.rs"]
 mod notification_tests;
+
+#[cfg(test)]
+#[path = "assistant_skill_live_tests.rs"]
+mod skill_tests;
 
 fn decode(change: &ChangeStreamEvent<Document>) -> Option<LiveEvent> {
     if !matches!(
@@ -637,6 +661,20 @@ fn decode(change: &ChangeStreamEvent<Document>) -> Option<LiveEvent> {
             active: full.get_bool("is_active").unwrap_or(false),
         },
         NOTIFICATIONS | GUEST_NOTIFICATIONS => LiveEvent::Notification { id: key, user_id },
+        SKILL_CARDS | SKILL_RUNS => LiveEvent::Skill {
+            conversation_id: full.get_str("conversation_id").ok()?.into(),
+            kind: if collection == SKILL_CARDS {
+                "card"
+            } else {
+                "run"
+            },
+            id: key,
+            revision: full
+                .get_i64("revision")
+                .or_else(|_| full.get_i32("revision").map(i64::from))
+                .ok()?,
+            user_id,
+        },
         _ => return None,
     })
 }

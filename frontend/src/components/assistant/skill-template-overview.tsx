@@ -24,7 +24,6 @@ export function SkillTemplateOverview({
         <SkillTemplateCard
           name={data.template.title}
           version={data.reference.version}
-          kind="skill"
           outline={data.outline}
           author={data.author}
           actions={false}

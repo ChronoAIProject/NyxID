@@ -1024,6 +1024,7 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
         platform_origin: None,
         report_to: None,
         with_nyxbot: false,
+        skill_runs: Default::default(),
         org_agent_access: None,
         turn_id: None,
         turn_stopped: false,
@@ -1065,6 +1066,7 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
         invocation_id: None,
         report_to: None,
         with_nyxbot: false,
+        skill_runs: Default::default(),
         guest: true,
         role: crate::models::assistant_conversation::AgentRole::Orchestrator,
         ..chat
@@ -1522,6 +1524,7 @@ async fn confirmation_waits_and_resumes(kind: &str) {
         .db
         .collection::<AssistantAcknowledgement>(ACKS)
         .insert_one(AssistantAcknowledgement {
+            skill_run_id: None,
             meta_contexts: Vec::new(),
             eligibility_revision: 0,
             target_eligibility_revisions: Default::default(),

@@ -274,6 +274,18 @@ Lark/Feishu/Telegram retain their existing owner-media gates. No guest-media
 authority is added. Keep upgraded workers until accepted media drains before
 binary rollback; see [channel media](chat/10-uploads.md#channel-rollout-and-rollback).
 
+`assistant:skill-runs-v1` gates new skill-card and skill-run work under the
+per-person `assistant:skill-runs` flag. It is an execution capability, not a
+separate feature flag, and enabling `assistant:skill-runs` is not itself gated:
+proposing cards, Start, Add & start, Refresh, Resume, Retry, step updates and
+binding a turn to a run all require serving readiness after durable activation,
+and the three skill tools are not listed until then. The human routes answer
+503 (`security_readiness_unavailable`, code 12900) meanwhile; Not now and Stop
+always work. Older replicas never see new skill work because none is created
+until every live generation supports it. Before a binary rollback, turn the
+flag off, stop or let open runs end and let queued skill actions drain; see
+[skill templates](SKILL_TEMPLATES.md#rollout-and-rollback).
+
 The `approval:required-web-v1` capability is **diagnostic**, not an enforced
 activation switch. Required approval is implemented by every upgraded process
 without waiting for the readiness report. Drain and upgrade every serving

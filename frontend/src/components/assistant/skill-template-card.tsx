@@ -1,9 +1,11 @@
-import { STATUS_CARD_MAX_W } from "@/lib/assistant/banner";
+import { CARD_ACTION_FOCUS, STATUS_CARD_MAX_W } from "@/lib/assistant/banner";
 import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
 import { ServiceOwnerAvatar } from "@/components/dashboard/service-owner-avatar";
+import { useId, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
+import { cardOutcomeText } from "@/lib/assistant/skill-run-copy";
 import type { AssistantAgentKind } from "@/schemas/assistant-nyxagent";
 
 /** One step of a NYX template outline, as the backend's outline reader returns it. */
@@ -69,13 +71,21 @@ function AuthorLine({ author }: { readonly author: SkillTemplateAuthor }) {
   );
 }
 
+/** Where a suggested card stands (`unknown` for a state this client does not know). */
+export type SkillCardState =
+  | "open"
+  | "starting"
+  | "attaching"
+  | "started"
+  | "dismissed"
+  | "replaced"
+  | "stale"
+  | "unknown";
+
 export interface SkillTemplateCardProps {
   readonly name: string;
   readonly version: string;
-  readonly kind: "skill" | "skillset";
   readonly author?: SkillTemplateAuthor | null;
-  /** Skillset members, by name. */
-  readonly members?: readonly string[];
   /** `null` when the skill has no valid outline. */
   readonly outline: SkillTemplateOutline | null;
   /** The skill is not attached yet, so starting attaches it first. */
@@ -86,6 +96,29 @@ export interface SkillTemplateCardProps {
   readonly onDismiss?: () => void;
   /** Hide Not now / Start where the surrounding view owns the actions. */
   readonly actions?: boolean;
+  /** The card's state; defaults to `started` or `open` from `started`. */
+  readonly state?: SkillCardState;
+  /** Why it is stale or left an in-flight state (a fixed code, translated here). */
+  readonly outcome?: string | null;
+  /** Why the agent suggested it (the agent's words, plain text). */
+  readonly reason?: string | null;
+  /** The owner already asked for an updated suggestion. */
+  readonly refreshPending?: boolean;
+  readonly onRefresh?: () => void;
+  /** An action on this card is in flight. */
+  readonly busy?: boolean;
+  /** A translated failure of the last action on this card. */
+  readonly error?: string | null;
+  /** A translated note about the last action's answer. */
+  readonly notice?: string | null;
+  /** Name, reason and actions only (alternatives and closed cards). */
+  readonly compact?: boolean;
+  /** A compact card the owner can expand to its full outline. */
+  readonly expandable?: boolean;
+  /** Translated: why Start is not offered while another skill starts or runs. */
+  readonly blocked?: string | null;
+  /** The small label above the name; defaults to Skill. */
+  readonly label?: string;
 }
 
 /** Overview paragraphs: blank lines separate paragraphs, single line breaks are wrapping. */
@@ -105,24 +138,35 @@ function paragraphs(text: string): string[] {
 export function SkillTemplateCard({
   name,
   version,
-  kind,
   author = null,
-  members = [],
   outline,
   needsAttach = false,
   started = false,
   onStart,
   onDismiss,
   actions = true,
+  state = started ? "started" : "open",
+  outcome = null,
+  reason = null,
+  refreshPending = false,
+  onRefresh,
+  busy = false,
+  error = null,
+  notice = null,
+  compact: compactCard = state === "started" || state === "dismissed" || state === "replaced",
+  expandable = false,
+  blocked = null,
+  label: heading,
 }: SkillTemplateCardProps) {
   const { t } = useUiTranslation();
-  const label =
-    kind === "skillset"
-      ? t("Skillset · {{count}} skills", { count: members.length })
-      : t("Skill");
+  const [expanded, setExpanded] = useState(false);
+  const outlineId = useId();
+  const compact = compactCard && !(expandable && expanded);
+  const label = heading ?? t("Skill");
+  const outcomeLine = cardOutcomeText(outcome);
   return (
     <section
-      aria-label={kind === "skillset" ? t("{{name}} skillset", { name }) : t("{{name}} skill", { name })}
+      aria-label={t("{{name}} skill", { name })}
       className={`${STATUS_CARD_MAX_W} space-y-3 rounded-xl border border-border/50 bg-card p-4`}
     >
       <div className="space-y-1">
@@ -131,10 +175,23 @@ export function SkillTemplateCard({
           {name} <span className="font-mono font-normal text-text-tertiary">{version}</span>
         </p>
         {author ? <AuthorLine author={author} /> : null}
+        {reason ? <p className="type-secondary break-words text-muted-foreground">{reason}</p> : null}
+        {compactCard && expandable && outline ? (
+          <Button
+            variant="link"
+            size="sm"
+            className={`${CARD_ACTION_FOCUS} h-auto min-h-control p-0`}
+            aria-expanded={expanded}
+            aria-controls={outlineId}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            {expanded ? t("Hide what it does") : t("Show what it does")}
+          </Button>
+        ) : null}
       </div>
 
-      {outline ? (
-        <>
+      {compact ? null : outline ? (
+        <div id={outlineId} className="space-y-3">
           <div className="space-y-2">
             {paragraphs(outline.overview).map((paragraph, index) => (
               <p key={index} className="type-body break-words text-muted-foreground">
@@ -189,40 +246,116 @@ export function SkillTemplateCard({
               ) : null}
             </dl>
           ) : null}
-        </>
+        </div>
       ) : (
         <p className="type-secondary rounded-lg border border-dashed border-border p-3 text-text-tertiary">
           {t("This skill has no NYX template outline. NyxBot explains it from its guidance instead.")}
         </p>
       )}
 
-      {kind === "skillset" && members.length ? (
-        <div className="space-y-1.5 border-t border-border/50 pt-3">
-          <p className="type-group-label text-text-tertiary">{t("Included skills")}</p>
-          <div className="flex flex-wrap gap-1.5">
-            {members.map((member) => (
-              <Badge key={member} variant="secondary" className="max-w-full break-all">
-                {member}
-              </Badge>
-            ))}
-          </div>
-        </div>
-      ) : null}
-
-      {!actions ? null : started ? (
-        <p role="status" className="type-secondary text-right text-text-tertiary">
-          {t("Started. Progress continues below.")}
-        </p>
-      ) : (
-        <div className="flex justify-end gap-2">
-          <Button variant="outline" disabled={!onDismiss} onClick={onDismiss}>
-            {t("Not now")}
-          </Button>
-          <Button variant="primary" disabled={!onStart || !outline} onClick={onStart}>
-            {needsAttach ? t("Add & start") : t("Start")}
-          </Button>
-        </div>
+      {!actions ? null : (
+        <CardFooter
+          state={state}
+          blocked={blocked}
+          outline={outline !== null}
+          needsAttach={needsAttach}
+          outcomeLine={outcomeLine}
+          refreshPending={refreshPending}
+          busy={busy}
+          onStart={onStart}
+          onDismiss={onDismiss}
+          onRefresh={onRefresh}
+        />
       )}
+      {actions && notice ? <p className="type-secondary text-right text-muted-foreground">{notice}</p> : null}
+      {actions && error ? (
+        <p role="alert" className="type-secondary text-right text-destructive">
+          {error}
+        </p>
+      ) : null}
     </section>
   );
+}
+
+function CardFooter({
+  state,
+  blocked,
+  outline,
+  needsAttach,
+  outcomeLine,
+  refreshPending,
+  busy,
+  onStart,
+  onDismiss,
+  onRefresh,
+}: {
+  readonly state: SkillCardState;
+  readonly blocked?: string | null;
+  readonly outline: boolean;
+  readonly needsAttach: boolean;
+  readonly outcomeLine?: string;
+  readonly refreshPending: boolean;
+  readonly busy: boolean;
+  readonly onStart?: () => void;
+  readonly onDismiss?: () => void;
+  readonly onRefresh?: () => void;
+}) {
+  const { t } = useUiTranslation();
+  const line = (text: string, status = false) => (
+    <p role={status ? "status" : undefined} className="type-secondary text-right text-text-tertiary">
+      {text}
+    </p>
+  );
+  switch (state) {
+    case "started":
+      return line(t("Started. Progress continues below."), true);
+    case "starting":
+      return line(t("Starting. It begins as soon as the agent is free."));
+    case "attaching":
+      return line(t("Adding the skill to the agent. Decide its action card in this chat to start."));
+    case "dismissed":
+      return line(t("Dismissed."));
+    case "replaced":
+      return line(t("Replaced by a newer suggestion."));
+    case "unknown":
+      return line(t("This suggestion can't be used in this version of NyxID."));
+    case "stale":
+      return (
+        <div className="space-y-2">
+          <p className="type-secondary text-right text-foreground">
+            {t("This suggestion is out of date.")} {outcomeLine}
+          </p>
+          {refreshPending ? line(t("You asked the agent for an updated suggestion.")) : null}
+          {onDismiss || (onRefresh && !refreshPending) ? (
+            <div className="flex justify-end gap-2">
+              {onDismiss ? (
+                <Button className={CARD_ACTION_FOCUS} variant="outline" disabled={busy} onClick={onDismiss}>
+                  {t("Not now")}
+                </Button>
+              ) : null}
+              {onRefresh && !refreshPending ? (
+                <Button className={CARD_ACTION_FOCUS} variant="primary" disabled={busy} onClick={onRefresh}>
+                  {t("Refresh")}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      );
+    case "open":
+      return (
+        <div className="space-y-2">
+          {outcomeLine ? line(outcomeLine) : null}
+          {blocked ? line(blocked) : null}
+          <div className="flex justify-end gap-2">
+            <Button className={CARD_ACTION_FOCUS} variant="outline" disabled={!onDismiss || busy} onClick={onDismiss}>
+              {t("Not now")}
+            </Button>
+            <Button className={CARD_ACTION_FOCUS} variant="primary" disabled={!onStart || !outline || busy} onClick={onStart}>
+              {needsAttach ? t("Add & start") : t("Start")}
+            </Button>
+          </div>
+        </div>
+      );
+  }
 }

@@ -309,6 +309,7 @@ pub mod shared_agent_consent;
 pub mod shared_agent_service;
 pub(crate) mod shared_agent_transport;
 pub mod skill_outline;
+pub mod skill_runs;
 pub mod social_auth_service;
 pub mod social_token_exchange_service;
 pub mod sse_parser;

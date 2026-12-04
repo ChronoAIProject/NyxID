@@ -1802,6 +1802,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revision_five_completed_job_repairs_crash_and_skill_inventory_by_owner() {
+        let (db, user) = super::super::tests::fixture().await;
+        let accepted = super::super::accept(&db, &user, &user, None).await.unwrap();
+        let state = crate::test_utils::test_app_state(db.clone());
+        let collections = [
+            crate::models::client_error_report::COLLECTION_NAME,
+            crate::models::assistant_skill_card::COLLECTION_NAME,
+            crate::models::assistant_skill_run::COLLECTION_NAME,
+        ];
+        let bystander = doc! {
+            "_id": "other-owner-row",
+            "user_id": uuid::Uuid::new_v4().to_string(),
+        };
+        for name in collections {
+            db.collection::<Document>(name)
+                .insert_many([
+                    doc! {"_id": "revision-five-leftover", "user_id": &user},
+                    bystander.clone(),
+                ])
+                .await
+                .unwrap();
+        }
+        db.collection::<Document>(JOBS)
+            .update_one(
+                doc! {"_id": &accepted.id},
+                vec![doc! {"$set": {
+                    "status": "complete",
+                    "completed_at": "$$NOW",
+                    "local_inventory_revision": 5_i32,
+                    "retry_at": "$$NOW",
+                }}],
+            )
+            .await
+            .unwrap();
+
+        assert!(reconcile_completed_once(&state).await.unwrap());
+        for name in collections {
+            let collection = db.collection::<Document>(name);
+            assert_eq!(
+                collection
+                    .count_documents(doc! {"user_id": &user})
+                    .await
+                    .unwrap(),
+                0,
+                "{name}"
+            );
+            assert_eq!(
+                collection
+                    .find_one(doc! {"_id": "other-owner-row"})
+                    .await
+                    .unwrap(),
+                Some(bystander.clone()),
+                "{name}"
+            );
+        }
+        let repaired = db
+            .collection::<Document>(JOBS)
+            .find_one(doc! {"_id": &accepted.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            repaired.get_i32("local_inventory_revision"),
+            Ok(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION as i32)
+        );
+        assert!(!reconcile_completed_once(&state).await.unwrap());
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn completed_job_reconciliation_cleans_new_inventory_once_and_stamps_revision() {
         let (db, user) = super::super::tests::fixture().await;
         let accepted = super::super::accept(&db, &user, &user, None).await.unwrap();

@@ -868,12 +868,28 @@ pub static ENTRIES: &[Entry] = &[
         why: "assistant_settings stores the person-owned assistant settings record keyed by _id; bounded local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
+        collection: "assistant_skill_cards",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "assistant_skill_cards stores the person's skill cards (the reason and outline copy shown in their own conversation) keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+    },
+    Entry {
         collection: "assistant_skill_draft_attempts",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
         why: "assistant_skill_draft_attempts stores the person-owned assistant skill draft attempts record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+    },
+    Entry {
+        collection: "assistant_skill_runs",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "assistant_skill_runs stores the person's skill-run checklists (step titles, states and details in their own conversation) keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
         collection: "assistant_skill_template_catalog",

@@ -109,6 +109,10 @@ pub struct AssistantAcknowledgement {
     /// never NyxBot involvement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<CardRouting>,
+    /// The skill run (#2331) whose step waits on this card, set by the trusted
+    /// gate binder. Its denial fails that step and starts no explaining turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_run_id: Option<String>,
 }
 
 /// Decisions, expiry and continuation events read this stored value, never

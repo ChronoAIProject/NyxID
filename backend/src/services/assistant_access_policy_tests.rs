@@ -129,6 +129,7 @@ fn chat(role: AgentRole, guest: bool, report_to: Option<&str>, with_nyxbot: bool
         confirmation_policy: None,
         report_to: report_to.map(str::to_owned),
         with_nyxbot,
+        skill_runs: Default::default(),
     }
 }
 

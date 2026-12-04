@@ -17,3 +17,7 @@ export const BANNER_ROW = "flex min-h-8 w-full items-center gap-2 px-3 py-1.5 te
 /** Leading icon slot; trailing disclosure chevrons use `BANNER_CHEVRON`. */
 export const BANNER_ICON = "flex h-3.5 w-3.5 shrink-0 items-center justify-center";
 export const BANNER_CHEVRON = "h-3 w-3 shrink-0 text-text-tertiary transition-transform";
+
+/** A visible keyboard focus ring for card actions (the shared Button sets none). */
+export const CARD_ACTION_FOCUS =
+  "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-card";

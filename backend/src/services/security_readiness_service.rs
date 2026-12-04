@@ -213,6 +213,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::telegram_media_notice::READINESS,
     super::channel_media_authority::READINESS,
     super::billing::usage_comparison::coverage::READINESS,
+    super::skill_runs::READINESS,
     super::feature_flag_service::CRASH_REPORTS_FLAG_KEY,
 ];
 pub const AUTOMATION_COMPLETION: &str = "automation:coordinator-completion-v2";
@@ -1061,6 +1062,16 @@ mod diagnostics;
 #[cfg(test)]
 pub(crate) async fn ready_test_replica(db: &Database) {
     drop(ready_test_replica_inner(db, false, None).await);
+}
+
+/// Refresh the production process readiness cache after seeding rollout evidence.
+#[cfg(test)]
+pub(crate) async fn ready_turn_restart_test_replica(db: &Database) {
+    ready_test_replica(db).await;
+    observe_with_automation(db, runtime().expect("test runtime"), false)
+        .await
+        .unwrap();
+    assert!(turn_restart_enrollment_ready());
 }
 
 #[cfg(test)]

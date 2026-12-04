@@ -38,6 +38,10 @@ pub(crate) use resume::{Resume, result_for_human, resume_turn};
 use v3::{AssistantVersion, assistant_selector};
 pub(crate) const READINESS: &str = "permissions:execution-authoring-v1";
 pub(crate) const MAX_PAYLOAD: usize = 256 * 1024;
+type DecisionResult = (
+    ApprovalRequest,
+    crate::services::skill_runs::waits::DecisionAudits,
+);
 
 #[cfg(test)]
 pub(crate) type ModelApprovalHook = std::sync::Arc<
@@ -610,6 +614,7 @@ pub(super) async fn create(
     )
     .await?;
     let request = ApprovalRequest {
+        skill_run_id: None,
         fresh_decision: false,
         caller_api_key_id: None,
         approval_protocol: None,
@@ -852,8 +857,8 @@ pub(crate) async fn decide(
     }
     let grant_id = Uuid::new_v4().to_string();
     let mut session = state.db.client().start_session().await?;
-    session.start_transaction().and_run((&state.db,actor,id,input,&snapshot,&grant_id),|session,(db,actor,id,input,snapshot,grant_id)|Box::pin(async move {
-        let result:AppResult<ApprovalRequest>=async {
+    let (row, records) = session.start_transaction().and_run((&state.db,actor,id,input,&snapshot,&grant_id),|session,(db,actor,id,input,snapshot,grant_id)|Box::pin(async move {
+        let result:AppResult<DecisionResult>=async {
             require_enrolled(db,actor,Some(session)).await?;
             let collection=db.collection::<ApprovalRequest>(REQUESTS);
             let mut row=collection.find_one(doc!{"_id":*id,"user_id":*actor}).session(&mut *session).await?.ok_or_else(missing)?;
@@ -861,7 +866,7 @@ pub(crate) async fn decide(
             let version=AssistantVersion::of(&row)?;
             version.require_serving(db).await?;
             if row.status!="pending" {
-                return replay(&row,input);
+                return replay(&row,input).map(|row| (row, vec![]));
             }
             if p.revision!=input.expected_revision||row.expires_at<=Utc::now(){return Err(conflict());}
             tasks::fence(db,session,&p.task).await?;
@@ -892,19 +897,26 @@ pub(crate) async fn decide(
                 updated.payload = None;
                 updated.payload_context_version = None;
             }
+            let skill_wait = crate::services::skill_runs::waits::approval_decided_in_session(
+                db, session, &source, &row, input.approved).await?;
+            if !input.approved && row.skill_run_id.is_some() { updated.delivery_abandoned = true; }
             row.status=if input.approved{"approved"}else{"rejected"}.into();row.decided_at=Some(now);row.decision_channel=Some("web".into());row.decision_idempotency_key=Some(input.idempotency_key.clone());row.execution_proposal=Some(version.envelope(updated));
             if collection.replace_one(version.selector(doc!{"_id":&row.id,"status":"pending","execution_proposal.v1.revision":p.revision}),&row).session(&mut *session).await?.matched_count!=1{return Err(conflict());}
+            if input.approved || row.skill_run_id.is_none() {
             let mut event=super::super::assistant_team_service::event("permission_decided",if input.approved{"An execution permission was saved. NyxID will execute the retained operation and report its result; do not reconstruct or repeat it."}else{"The person denied the execution permission. Nothing was sent; do not repeat this request."}.into(),None).bound_to(p.report_to.as_deref()).for_invocation(p.invocation_id.as_deref());
             event.member_use = source.member_use;
             event.execution_task=Some(p.task.clone());event.id=format!("execution-decision:{}",row.id);
             let entry=bson::to_bson(&event).map_err(encoding)?;
             if conversations.update_one(doc!{"_id":&p.conversation_id,"user_id":*actor,"credential_api_key_id":&p.key_id,"pending_events.63":{"$exists":false}},doc!{"$push":{"pending_events":entry},"$inc":{"execution_dispatch_fence":1_i64}}).session(&mut *session).await?.matched_count!=1{return Err(conflict());}
             if source.collaboration.is_some(){super::super::collaboration_group_service::runtime::queue_decision(db,&source,session).await?;}
+            }
             audit(db,session,actor,if input.approved{"execution_permission_saved"}else{"execution_permission_denied"},id).await?;
-            Ok(row)
+            Ok((row, skill_wait))
         }.await;
         super::super::api_key_mutation_service::transaction_result(result)
-    })).await.map_err(super::super::api_key_mutation_service::map_transaction_error)
+    })).await.map_err(super::super::api_key_mutation_service::map_transaction_error)?;
+    crate::services::skill_runs::steps::emit(&state.db, actor, None, &records).await;
+    Ok(row)
 }
 
 /// Dedicated safe DTO, never serialize the persisted envelope.

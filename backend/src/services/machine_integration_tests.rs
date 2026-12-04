@@ -1648,6 +1648,166 @@ async fn machine_screenshots_use_owner_attachments_with_magic_and_turn_limits() 
     f.state.db.drop().await.unwrap();
 }
 
+/// No skill flag: an active cancelled turn preserves main's cleanup of all
+/// background jobs. After its fence is lost only its own jobs are touched.
+#[tokio::test]
+async fn cancelled_machine_cleanup_preserves_main_and_fences_replacements() {
+    for replace in [false, true] {
+        let f = orchestrator_fixture("machine_cancelled_fence").await;
+        let mut node = node(&f, &f.owner).await;
+        node.machine.as_mut().unwrap().exact_cancel = true;
+        save_node(&f, &node).await;
+        let (task, mut requests) = peer(&f, &node, json!({"status":"running"})).await;
+        let first = f.chat.turn_id.clone().unwrap();
+        call(
+            &f.state,
+            &f.chat,
+            "nyx__machine_exec",
+            json!({"machine":node.id,"command":"sleep 30","services":[],"background":true}),
+        )
+        .await
+        .unwrap();
+        let issued = requests.recv().await.unwrap();
+        let old_job = issued.parameters["job_id"].as_str().unwrap().to_owned();
+        let later = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let change = async {
+            super::assistant_nyxagent::finish_turn(
+                &f.state.db,
+                &f.row,
+                &f.row.credential_api_key_id,
+                &Uuid::new_v4().to_string(),
+                &super::assistant_nyxagent::TurnResult {
+                    text: String::new(),
+                    session_id: None,
+                    response_id: None,
+                    error: None,
+                },
+            )
+            .await
+            .unwrap();
+            let start = super::assistant_nyxagent::TurnStart::from(
+                &super::assistant_nyxagent::TurnRequest {
+                    acknowledgement_id: None,
+                    retry_of: None,
+                    attachment_ids: vec![],
+                    agent_id: None,
+                    conversation_id: Some(f.row.id.clone()),
+                    text: "next".into(),
+                    model: None,
+                    access_mode: None,
+                },
+            );
+            let row = super::assistant_nyxagent::begin_turn(
+                &f.state.db,
+                &f.owner,
+                start,
+                &f.state.encryption_keys,
+            )
+            .await
+            .unwrap();
+            let chat = acks::for_key(&f.state.db, &f.owner, Some(&row.credential_api_key_id))
+                .await
+                .unwrap()
+                .unwrap();
+            call(
+                &f.state,
+                &chat,
+                "nyx__machine_exec",
+                json!({"machine":node.id,"command":"sleep 40","services":[],"background":true}),
+            )
+            .await
+            .unwrap();
+            *later.lock().await = Some(row);
+        };
+        if replace {
+            // Replace after the helper was entered, before its atomic lookup.
+            super::durable_wake_tests::resume_after(
+                "cancelled_machine_before_fence",
+                machines::cancel_cancelled_turn(&f.state, &f.owner, &f.row.id, &first),
+                change,
+            )
+            .await;
+            let next_issued = requests.recv().await.unwrap();
+            let cancel = requests.recv().await.unwrap();
+            assert_eq!(cancel.operation, Operation::CancelExact);
+            assert_eq!(cancel.parameters["job_ids"], json!([old_job]));
+            let row = super::assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+                .await
+                .unwrap();
+            assert!(!row.active_turn.as_ref().unwrap().stop_requested);
+            let next_job = f
+                .state
+                .db
+                .collection::<bson::Document>(crate::models::machine_job::COLLECTION_NAME)
+                .find_one(doc! {"_id":next_issued.parameters["job_id"].as_str().unwrap()})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(next_job.get_str("state").unwrap(), "running");
+        } else {
+            change.await;
+            let next_issued = requests.recv().await.unwrap();
+            let row = later.lock().await.clone().unwrap();
+            let turn = row.active_turn.as_ref().unwrap().turn_id.clone();
+            // A snapshot with no active turn still takes main's runtime guard.
+            let mut snapshot = row.clone();
+            snapshot.active_turn = None;
+            assert!(
+                snapshot.active_turn.as_ref().is_none_or(
+                    |turn| turn.platform_origin.is_none() && turn.invocation_id.is_none()
+                )
+            );
+            // This helper is reachable only after the explicit Stop writer.
+            f.state
+                .db
+                .collection::<bson::Document>(
+                    crate::models::assistant_conversation::COLLECTION_NAME,
+                )
+                .update_one(
+                    doc! {"_id": &row.id, "active_turn.turn_id": &turn},
+                    doc! {"$set": {"active_turn.stop_requested": true}},
+                )
+                .await
+                .unwrap();
+            machines::cancel_cancelled_turn(&f.state, &f.owner, &row.id, &turn)
+                .await
+                .unwrap();
+            assert_eq!(requests.recv().await.unwrap().operation, Operation::Cancel);
+            for id in [
+                old_job.as_str(),
+                next_issued.parameters["job_id"].as_str().unwrap(),
+            ] {
+                let job = f
+                    .state
+                    .db
+                    .collection::<bson::Document>(crate::models::machine_job::COLLECTION_NAME)
+                    .find_one(doc! {"_id":id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(job.get_str("state").unwrap(), "finished");
+            }
+            // Failed delivery after marking rows finished: a repeat still
+            // sends Cancel from the active turn's node list.
+            task.abort();
+            machines::cancel_cancelled_turn(&f.state, &f.owner, &row.id, &turn)
+                .await
+                .unwrap();
+            let (retry_task, mut retry_requests) = peer(&f, &node, json!({"ok":true})).await;
+            machines::cancel_cancelled_turn(&f.state, &f.owner, &row.id, &turn)
+                .await
+                .unwrap();
+            assert_eq!(
+                retry_requests.recv().await.unwrap().operation,
+                Operation::Cancel
+            );
+            retry_task.abort();
+        }
+        task.abort();
+        f.state.db.drop().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn stop_fences_issued_machine_turns_cancels_signed_jobs_and_allows_a_new_turn() {
     let f = orchestrator_fixture("machine_stop_turn").await;
@@ -1816,6 +1976,7 @@ async fn machine_watches_and_jobs_carry_validated_report_provenance() {
         (7, Some("nyxa-assigning"), false, None),
     ] {
         let watch = NyxbotWatch {
+            skill_run_id: None,
             wake_claim: None,
             source_connect_link_id: None,
             source_turn_id: None,

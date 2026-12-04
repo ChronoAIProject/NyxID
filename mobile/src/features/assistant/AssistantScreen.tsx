@@ -178,6 +178,15 @@ import { useAssistantUploads } from "./useAssistantUploads";
 import { appendDictation, useComposerDictation } from "./useComposerDictation";
 import { AssistantCmaOperation } from "./AssistantCmaOperation";
 import { AssistantAcknowledgementCard } from "./AssistantAcknowledgementCard";
+import { AssistantSkillProposal } from "./AssistantSkillProposal";
+import { AssistantSkillRun } from "./AssistantSkillRun";
+import {
+  placeSkillRows,
+  skillActionLines,
+  type SkillBlock,
+} from "./assistantSkillPlacement";
+import { skillActionText } from "./assistantSkillCopy";
+import { useAssistantSkillActions } from "./useAssistantSkillActions";
 import { AssistantTurnStatus } from "./AssistantTurnStatus";
 import {
   AssistantMessageNotices,
@@ -356,6 +365,22 @@ export function AssistantScreen({
     transcriptOffset.current = 0;
   }, [assistant.conversationId]);
   const reducedMotion = useReducedMotion();
+  // Skill cards and runs (#2331): where they render, and their actions.
+  const skillPlacement = useMemo(
+    () => placeSkillRows(assistant.history, assistant.history?.messages ?? []),
+    [assistant.history],
+  );
+  const skills = useAssistantSkillActions({
+    conversationId: assistant.conversationId,
+    scope: assistant.skillActionScope,
+    apply: assistant.applySkillRecords,
+    refresh: assistant.refreshHistory,
+  });
+  // Rows re-render when only a card, run or press changes.
+  const skillRenderKey = useMemo(
+    () => ({ placement: skillPlacement, press: skills.state }),
+    [skillPlacement, skills.state],
+  );
   const transcriptScroll = useTranscriptScrollFollow(
     transcript,
     assistant.conversationId,
@@ -1178,6 +1203,13 @@ export function AssistantScreen({
       return (
         <AssistantSystemMessage
           message={item}
+          skillLines={
+            item.skill_actions?.length
+              ? skillActionLines(assistant.history, item).map((line) =>
+                  skillActionText(t, line),
+                )
+              : undefined
+          }
           nyxbot={nyxbot}
           conversationId={assistant.conversationId}
           onOpenAutomations={() =>
@@ -1434,10 +1466,64 @@ export function AssistantScreen({
           }
         />
       ) : null;
-    return (
+    const turn = (
       <ChatMessageTurn user={isUser} notes={notes} footer={footer}>
         {body}
       </ChatMessageTurn>
+    );
+    const skillBlock = isUser
+      ? null
+      : renderSkillBlock(skillPlacement.byReply.get(item.id));
+    return skillBlock ? (
+      <View style={styles.skillTurn}>
+        {turn}
+        {skillBlock}
+      </View>
+    ) : (
+      turn
+    );
+  }
+
+  /** A waiting skill step points at its action card, or the approvals below. */
+  function showSkillWait(kind: "acknowledgement" | "approval", id: string) {
+    if (kind === "acknowledgement" && assistant.conversationId) {
+      assistant.openConversation(assistant.conversationId, id);
+      navigation.setParams({ acknowledgementId: id, openLatest: false });
+      return;
+    }
+    transcriptScroll.pause();
+    transcript.current?.scrollToEnd({ animated: !reducedMotion });
+  }
+
+  function renderSkillBlock(block: SkillBlock | undefined) {
+    if (!block || (!block.proposals.length && !block.runs.length)) return null;
+    const offline = !assistant.online;
+    return (
+      <View style={styles.skillBlock}>
+        {block.proposals.map((cards) => (
+          <AssistantSkillProposal
+            key={cards[0]!.proposal_id}
+            cards={cards}
+            press={skills.state}
+            disabled={offline}
+            onAction={(card, action) => void skills.cardAction(card, action)}
+          />
+        ))}
+        {block.runs.map((run) => (
+          <AssistantSkillRun
+            key={run.id}
+            run={run}
+            busy={skills.state.busyId === run.id}
+            disabled={
+              offline || (!!skills.state.busyId && skills.state.busyId !== run.id)
+            }
+            notice={skills.state.notices[run.id]}
+            error={skills.state.errors[run.id]}
+            onAction={(action) => void skills.runAction(run, action)}
+            onShowWait={showSkillWait}
+          />
+        ))}
+      </View>
     );
   }
 
@@ -1680,6 +1766,7 @@ export function AssistantScreen({
             ref={transcript}
             style={styles.fill}
             data={messages}
+            extraData={skillRenderKey}
             keyExtractor={(item) => item.id}
             renderItem={renderMessage}
             ItemSeparatorComponent={ChatTranscriptSeparator}
@@ -1944,6 +2031,7 @@ export function AssistantScreen({
                       ))}
                   </View>
                 ) : null}
+                {renderSkillBlock(skillPlacement.tail)}
                 <AssistantWaitingNote
                   items={assistant.history?.waiting ?? []}
                   agentName={agentName}
@@ -2498,6 +2586,9 @@ function formatDate(value: string) {
 const styles = {
   ...chatSurfaceStyles,
   ...StyleSheet.create({
+    headerActions: { flexDirection: "row", alignItems: "center" },
+    skillTurn: { gap: 10 },
+    skillBlock: { gap: 10 },
     assistantColumns: {
       flex: 1,
       minWidth: 0,

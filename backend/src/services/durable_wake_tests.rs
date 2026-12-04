@@ -46,6 +46,35 @@ pub(crate) async fn resume_after(
     }).await;
 }
 
+/// Force a write race on several consecutive reads, then let the retry finish.
+pub(crate) async fn resume_after_n(
+    site: &'static str,
+    work: impl Future,
+    count: usize,
+    mut change: impl AsyncFnMut(usize),
+) {
+    let hit = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    // Only the raced operation pauses; the competing writer can use the same path.
+    let work = CRASH.scope((site, hit.clone(), Some(resume.clone())), work);
+    tokio::pin!(work);
+    let mut reads = 0;
+    loop {
+        tokio::select! {
+            _ = &mut work => {
+                assert!(reads > count, "expected {count} conflicts and a fresh read at {site}, got {reads}");
+                break;
+            },
+            () = hit.notified() => {
+                if reads < count { change(reads).await; }
+                reads += 1;
+                resume.notify_one();
+            },
+            () = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("boundary timed out: {site}"),
+        }
+    }
+}
+
 pub(crate) type Commands = Arc<std::sync::Mutex<std::collections::BTreeMap<String, usize>>>;
 
 pub(crate) async fn monitored(db: &mongodb::Database) -> (mongodb::Database, Commands) {

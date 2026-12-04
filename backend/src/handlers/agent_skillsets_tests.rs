@@ -25,8 +25,13 @@ const SECOND: &str = "40000000-0000-4000-8000-000000000002";
 const MASTER: &str = "## Overview\nA fixture workflow.\n\n## Approach\n1. **Ask for inputs.** Ask for the source.\n   Asks you\n2. **Review it.** Use the review guidance.\n   Uses: review\n\n## Details\nKeep every input caveat.\n";
 fn archive() -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    zip.start_file("SKILL.md", zip::write::SimpleFileOptions::default())
-        .unwrap();
+    // Pin fixture bytes even when workspace feature unification enables ZIP's
+    // current-time default: metadata and downloads call this helper separately.
+    zip.start_file(
+        "SKILL.md",
+        zip::write::SimpleFileOptions::default().last_modified_time(zip::DateTime::default()),
+    )
+    .unwrap();
     zip.write_all(b"---\nname: review\ndescription: Fixture only\n---\nReview the source.")
         .unwrap();
     zip.finish().unwrap().into_inner()

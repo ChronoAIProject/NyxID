@@ -801,6 +801,10 @@ pub struct MessageResponse {
     /// The automation an automation-started message came from, while its run
     /// record is retained.
     automation: Option<AutomationRunResponse>,
+    /// Text-free markers of the owner's skill-card actions this message
+    /// carried (#2331); clients render translated lines from the card/run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skill_actions: Vec<super::assistant_skill_runs::SkillActionResponse>,
 }
 #[derive(Serialize)]
 pub struct AutomationRunResponse {
@@ -887,6 +891,11 @@ impl From<AssistantMessage> for MessageResponse {
             activity_total: row.activity_total,
             origin: row.origin,
             automation: None,
+            skill_actions: row
+                .skill_actions
+                .into_iter()
+                .map(super::assistant_skill_runs::SkillActionResponse::from)
+                .collect(),
         }
     }
 }
@@ -1121,6 +1130,11 @@ pub struct HistoryResponse {
     /// created, a service being connected, the owner verifying a chat app).
     /// NyxID resumes the thread by itself when each happens.
     waiting: Vec<super::nyxbot::WaitingItem>,
+    /// Skill cards and runs for this page (#2331); omitted when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skill_cards: Vec<super::assistant_skill_runs::SkillCardResponse>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skill_runs: Vec<super::assistant_skill_runs::SkillRunResponse>,
     before_seq: Option<i64>,
 }
 
@@ -1288,6 +1302,17 @@ pub async fn history(
     .await?;
     let agents = crate::services::assistant_team_service::agents(&state.db, &user_id, true).await?;
     let agent_id = conversation.agent_id.clone();
+    let page_turns: Vec<String> = rows.iter().map(|message| message.turn_id.clone()).collect();
+    let (skill_cards, skill_runs) = super::assistant_skill_runs::history(
+        &state,
+        &user_id,
+        &conversation,
+        &page_turns,
+        rows.first().map(|message| message.created_at),
+        &agents,
+        &features,
+    )
+    .await?;
     let cma_rows = crate::services::cma_operation::cards(&state.db, &user_id, &id).await?;
     let cma_operations = cma_rows
         .into_iter()
@@ -1429,6 +1454,8 @@ pub async fn history(
             .collect(),
         approval_history,
         waiting,
+        skill_cards,
+        skill_runs,
         messages,
         before_seq,
     }))
@@ -3110,6 +3137,12 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
                 }
                 Ok(LiveEvent::Notification { id, user_id: owner }) if owner == user_id => {
                     ("notification", json!({"type": "notification", "id": id}))
+                }
+                Ok(LiveEvent::Skill { user_id: owner, conversation_id, kind, id, revision })
+                    if owner == user_id =>
+                {
+                    ("skill", json!({"type": "skill", "conversation_id": conversation_id,
+                        "kind": kind, "id": id, "revision": revision}))
                 }
                 Ok(LiveEvent::Resync) | Err(broadcast::error::RecvError::Lagged(_)) => {
                     ("resync", json!({"type": "resync"}))

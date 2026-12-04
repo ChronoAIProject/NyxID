@@ -2767,7 +2767,7 @@ fn chat_activity_label(params: &serde_json::Value) -> String {
 /// Key-order independent identity of a call: the tool name and its canonical
 /// arguments. `nyx__call_tool` carries its inner arguments as a JSON string,
 /// which is parsed so reordered inner keys digest identically too.
-fn chat_activity_digest(params: &serde_json::Value) -> String {
+pub(crate) fn chat_activity_digest(params: &serde_json::Value) -> String {
     let name = params
         .get("name")
         .cloned()
@@ -2816,7 +2816,7 @@ fn legacy_chat_retry_digest(params: &serde_json::Value) -> String {
     chat_activity_digest(params)
 }
 
-fn chat_retry_digest(params: &serde_json::Value) -> String {
+pub(crate) fn chat_retry_digest(params: &serde_json::Value) -> String {
     retry_identity::digest(params)
 }
 
@@ -3133,6 +3133,32 @@ async fn handle_tools_call_inner(
             None,
         );
         return app_error_to_rpc(request.id.clone(), &error);
+    }
+    // Unoffered skill tools follow the unknown account-tool refusal before
+    // continuation or activity bookkeeping, including wrapped calls.
+    if let Some(params) = request.params.as_ref() {
+        let outer = params
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let name = if outer == "nyx__call_tool" {
+            params
+                .pointer("/arguments/tool_name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        } else {
+            outer
+        };
+        if !crate::services::skill_runs::offered(&state.db, auth.chat.as_ref(), name).await {
+            return Box::pin(handle_account_tool(
+                state,
+                auth,
+                name,
+                &serde_json::json!({}),
+                request.id.clone(),
+            ))
+            .await;
+        }
     }
     // A retried turn may not repeat a call its failed turn completed. Checked
     // before the call counts as continuation progress or is dispatched.
@@ -5576,7 +5602,10 @@ async fn handle_account_tool(
         let result = project_error(error, auth.chat.as_ref(), &state.config.frontend_url);
         return native_team_tool_result(request_id, name, &result.value, true);
     }
-    if crate::services::assistant_team_tools::is_team_tool(name) {
+    // Skill-card tools exist only where they are offered: otherwise the call
+    // takes the same path as any unknown name, exactly as before #2331.
+    let offered = crate::services::skill_runs::offered(&state.db, auth.chat.as_ref(), name).await;
+    if offered && crate::services::assistant_team_tools::is_team_tool(name) {
         let Some(chat) = auth.chat.as_ref() else {
             return native_team_tool_result(
                 request_id,
@@ -5996,6 +6025,17 @@ async fn handle_meta_call_tool(
         if (!guest_sheets_tool_name(tool_name) && !retained_read) || result_query.is_some() {
             return guest_refused_for_tool(tool_name, request_id);
         }
+    }
+
+    if !crate::services::skill_runs::offered(&state.db, auth.chat.as_ref(), tool_name).await {
+        return Box::pin(handle_account_tool(
+            state,
+            auth,
+            tool_name,
+            &inner_args,
+            request_id,
+        ))
+        .await;
     }
 
     if native_activity_names().contains(tool_name) && tool_name != "nyx__call_tool" {
@@ -7288,16 +7328,33 @@ async fn handle_meta_connect(
                         .and_then(|value| value.as_str())
                         .map(str::to_owned),
                 ) {
+                    // A turn bound to an open skill run marks the watch in
+                    // its insert (#2331), from the markers already in memory.
                     match super::nyxbot::watch_connect_link(
                         &state.db,
                         &chat.user_id,
                         &chat.conversation_id,
                         &link_id,
                         crate::services::nyxbot_watch_service::ReportProvenance::from_chat(chat),
+                        crate::services::skill_runs::waits::marks_link_watch(chat),
                     )
                     .await
                     {
                         Ok(()) => {
+                            // The link holds a skill run's current step
+                            // (#2331); no read without an open run.
+                            if crate::services::skill_runs::waits::connect_link(
+                                &state.db, chat, &link_id,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                tracing::warn!(
+                                    run_id = chat.skill_runs.open_run_id.as_deref(),
+                                    wait_kind = "connect_link",
+                                    "Skill run wait bookkeeping failed"
+                                );
+                            }
                             result["note"] = serde_json::json!(
                                 "Give the user the link and end your turn. Do not ask them to \
                                 reply when done: NyxID resumes this conversation as soon as \
@@ -9285,6 +9342,126 @@ mod tests {
                 && !serialized.contains("published")
         );
         db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unoffered_skill_tools_record_no_activity_and_match_unknown_refusal() {
+        let f = crate::services::assistant_authority_tests::orchestrator_fixture(
+            "skill_runs_unoffered_activity",
+        )
+        .await;
+        let auth = super::machine_mcp_tests::authenticated_machine_chat(&f).await;
+        crate::services::feature_flag_service::set_platform_override(
+            &f.state.db,
+            crate::services::feature_flag_service::SKILL_RUNS_FLAG_KEY,
+            &crate::services::feature_flag_service::FlagTarget::User(f.owner.clone()),
+            false,
+            &f.owner,
+        )
+        .await
+        .unwrap();
+        let before = crate::services::assistant_nyxagent::get(
+            &f.state.db,
+            &f.owner,
+            &f.chat.conversation_id,
+        )
+        .await
+        .unwrap()
+        .active_turn
+        .unwrap()
+        .activities;
+        let expected = handle_account_tool(
+            &f.state,
+            &auth,
+            "nyxid__unknown",
+            &serde_json::json!({}),
+            Some(serde_json::json!(1)),
+        )
+        .await;
+        let expected = axum::body::to_bytes(expected.into_body(), 65536)
+            .await
+            .unwrap();
+        for name in [
+            "nyxid__propose_skill",
+            "nyxid__start_skill",
+            "nyxid__skill_step",
+        ] {
+            for wrapped in [true, false] {
+                let params = if wrapped {
+                    serde_json::json!({"name":"nyx__call_tool","arguments":{"tool_name":name,"arguments_json":"{}"}})
+                } else {
+                    serde_json::json!({"name":name,"arguments":{}})
+                };
+                let response = Box::pin(handle_tools_call(
+                    &f.state,
+                    &auth,
+                    None,
+                    &JsonRpcRequest {
+                        jsonrpc: JSONRPC_VERSION.into(),
+                        id: Some(serde_json::json!(1)),
+                        method: "tools/call".into(),
+                        params: Some(params),
+                    },
+                    false,
+                    crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+                ))
+                .await;
+                assert_eq!(
+                    axum::body::to_bytes(response.into_body(), 65536)
+                        .await
+                        .unwrap(),
+                    expected
+                );
+                let after = crate::services::assistant_nyxagent::get(
+                    &f.state.db,
+                    &f.owner,
+                    &f.chat.conversation_id,
+                )
+                .await
+                .unwrap()
+                .active_turn
+                .unwrap()
+                .activities;
+                assert_eq!(
+                    serde_json::to_value(&after).unwrap(),
+                    serde_json::to_value(&before).unwrap()
+                );
+            }
+        }
+        f.state.db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn offered_skill_tool_through_wrapper_records_completed_native_activity() {
+        crate::handlers::assistant_skill_runs::tests::with_bound_skill_run(async |state, chat, run| {
+            let mut auth = McpAuthContext::user(chat.user_id.clone(), AuthMethod::ApiKey);
+            auth.api_key_id = Some(chat.api_key_id.clone());
+            auth.chat = Some(chat.clone());
+            assert!(crate::services::skill_runs::offered(&state.db, Some(chat), "nyxid__skill_step").await);
+            let before = crate::services::assistant_nyxagent::get(&state.db, &chat.user_id, &chat.conversation_id).await.unwrap().active_turn.unwrap().activities;
+            let response = Box::pin(handle_tools_call(state, &auth, None, &JsonRpcRequest {
+                jsonrpc: JSONRPC_VERSION.into(), id: Some(serde_json::json!(1)), method: "tools/call".into(),
+                params: Some(serde_json::json!({"name":"nyx__call_tool", "arguments": {
+                    "tool_name":"nyxid__skill_step", "arguments_json": serde_json::json!({
+                        "run_id": run, "step_id":"step-1", "status":"running", "detail":"Reading sources"
+                    }).to_string()
+                }})),
+            }, false, crate::services::billing::route_inventory::internal_node_dispatch_permit())).await;
+            let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(body.get("error").is_none(), "{body}");
+            assert_ne!(body["result"]["isError"], true, "{body}");
+            let after = crate::services::assistant_nyxagent::get(&state.db, &chat.user_id, &chat.conversation_id).await.unwrap().active_turn.unwrap().activities;
+            assert_eq!(after.len(), before.len() + 1);
+            let activity = after.last().unwrap();
+            assert_eq!(activity.label, "nyxid__skill_step");
+            assert_eq!(activity.status, "completed");
+            assert!(activity.ended_at.is_some());
+            assert!(activity.digest.is_some());
+            assert!(activity.retry_identity.is_some());
+            let updated = crate::services::skill_runs::runs::get(&state.db, &chat.user_id, &chat.conversation_id, run).await.unwrap().unwrap();
+            assert_eq!(updated.steps[0].detail.as_deref(), Some("Reading sources"));
+        }).await;
     }
 
     #[tokio::test]
@@ -12856,6 +13033,7 @@ mod skill_authoring_discovery_tests {
             platform_origin: None,
             report_to: None,
             with_nyxbot: false,
+            skill_runs: Default::default(),
             org_agent_access: None,
             turn_id: Some("turn".into()),
             turn_stopped: false,

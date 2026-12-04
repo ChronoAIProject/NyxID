@@ -11,6 +11,7 @@ import { z } from "zod";
 import { machineReceiptSchema } from "./machine-activity";
 import { cmaOperationSchema } from "./cma-operation";
 import { notificationSettingsSchema } from "./assistant-notifications";
+import { skillActionSchema, skillCardSchema, skillRunSchema, tolerantArray } from "./assistant-skill-runs";
 import { ROSTER_ACTIVITY_STATES } from "../../../shared/agent-avatars/activity";
 
 const conversationId = z.string().regex(/^nyxa-[a-f0-9]{32}$/);
@@ -270,6 +271,8 @@ export const nyxAgentMessageSchema = z.object({
   origin: z.string().nullish(),
   /** The automation an automation-started message came from, while its run is retained. */
   automation: z.object({ trigger_id: z.string(), run_id: z.string(), label: z.string() }).nullish(),
+  /** Human skill-card actions that admitted this turn (#2331): kind and IDs only. */
+  skill_actions: tolerantArray(skillActionSchema).optional(),
 });
 /** How NyxBot asks before acting: never, for sensitive/destructive actions, or for every change. */
 export const nyxAgentAccessModeSchema = z.enum(["autopilot", "nyxmode", "ask_every_time"]);
@@ -370,6 +373,9 @@ const historyBodySchema = z.object({
   approvals: z.array(nyxAgentApprovalSchema).default([]),
   approval_history: z.array(nyxAgentApprovalSchema).optional(),
   waiting: z.array(nyxAgentWaitingSchema).default([]),
+  /** Skill cards and runs (#2331); only threads with skill activity carry them. */
+  skill_cards: z.array(skillCardSchema).optional(),
+  skill_runs: z.array(skillRunSchema).optional(),
   before_seq: z.number().int().positive().nullable(),
 });
 export const nyxAgentHistorySchema = z.preprocess(
@@ -377,6 +383,8 @@ export const nyxAgentHistorySchema = z.preprocess(
     acknowledgements: nyxAgentAcknowledgementSchema,
     approvals: nyxAgentApprovalSchema,
     approval_history: nyxAgentApprovalSchema,
+    skill_cards: skillCardSchema,
+    skill_runs: skillRunSchema,
   }),
   historyBodySchema,
 );

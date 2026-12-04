@@ -181,6 +181,7 @@ pub mod assistant_notifications;
 pub mod assistant_nyxagent;
 pub mod assistant_onboarding;
 pub mod assistant_platform_models;
+pub mod assistant_skill_runs;
 pub mod assistant_team;
 pub mod channel_platforms;
 #[cfg(test)]

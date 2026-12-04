@@ -888,6 +888,7 @@ fn approval_refuses_non_owner_guest_and_non_orchestrator() {
         confirmation_policy: None,
         report_to: None,
         with_nyxbot: false,
+        skill_runs: Default::default(),
     };
     let agent = crate::models::assistant_agent::AssistantAgent {
         org_maintainer_user_ids: None,
@@ -1664,6 +1665,7 @@ async fn seed_learned_proposal(name: &str) -> SeededLearned {
             .collection::<AssistantMessage>(crate::models::assistant_message::COLLECTION_NAME)
             .insert_one(AssistantMessage {
                 supplemental_result_claims: Vec::new(),
+                skill_actions: Vec::new(),
                 automation_work: None,
                 execution_task: None,
                 delegated_images: Default::default(),
@@ -1937,6 +1939,7 @@ async fn started_learned_publication(name: &str) -> StartedLearned {
             crate::models::assistant_acknowledgement::COLLECTION_NAME,
         )
         .insert_one(AssistantAcknowledgement {
+            skill_run_id: None,
             meta_contexts: Vec::new(),
             eligibility_revision: 0,
             target_eligibility_revisions: Default::default(),
@@ -2328,6 +2331,7 @@ async fn approval_card_is_consumed_once_and_replay_cannot_consume_again() {
             crate::models::assistant_acknowledgement::COLLECTION_NAME,
         )
         .insert_one(AssistantAcknowledgement {
+            skill_run_id: None,
             meta_contexts: Vec::new(),
             eligibility_revision: 0,
             target_eligibility_revisions: Default::default(),

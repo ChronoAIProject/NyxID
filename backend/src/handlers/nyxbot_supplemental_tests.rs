@@ -2590,5 +2590,263 @@ async fn supplemental_result_preparation_failure_does_not_claim() {
     }).await;
 }
 
+/// Telegram sends carrying a skill run's `Step N of M` progress line.
+async fn step_lines(platform: &MockServer) -> Vec<String> {
+    platform
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().ends_with("sendMessage"))
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .filter(|body| body.contains("Step "))
+        .collect()
+}
+
+/// #2331: a skill step that starts while NyxBot answers the owner's private
+/// bot chat sends exactly one `Step N of M` line through the same progress
+/// path as the checking and capacity notices; a detail update, the agent's
+/// progress setting off and a native gateway source send none. The run is
+/// proposed, started and bound through the real writers.
+#[tokio::test]
+async fn supplemental_skill_step_start_sends_one_progress_line() {
+    use crate::services::{
+        agent_skill_service::{self as skills, Selection},
+        assistant_acknowledgement_service as acks,
+        feature_flag_service::{FlagTarget, SKILL_RUNS_FLAG_KEY, set_platform_override},
+        skill_runs::{
+            self, cards,
+            tests::{Ornn, RESEARCH},
+        },
+    };
+    Box::pin(async {
+        let (f, platform, row) = Box::pin(notice_fixture()).await;
+        mock_platform(&platform, "confirmed").await;
+        let db = &f.state.db;
+        let origin = f.event.delivery.as_ref().unwrap().origin.clone();
+        // The owner's private chat continues NyxBot's own home thread (the
+        // harness had marked it a channel thread with a seeded turn).
+        db.collection::<bson::Document>(CONVERSATIONS)
+            .update_one(
+                doc! {"_id": &row.id},
+                doc! {"$unset": {"channel": "", "active_turn": ""}},
+            )
+            .await
+            .unwrap();
+        skill_runs::ensure_indexes(db).await.unwrap();
+        crate::services::security_readiness_service::ready_test_replica(db).await;
+        set_platform_override(
+            db,
+            SKILL_RUNS_FLAG_KEY,
+            &FlagTarget::User(OWNER.into()),
+            true,
+            OWNER,
+        )
+        .await
+        .unwrap();
+        let ornn = Ornn::standard();
+        let agent = crate::services::assistant_team_service::ensure_nyxbot(db, OWNER)
+            .await
+            .unwrap();
+        skills::set(
+            db,
+            &ornn,
+            OWNER,
+            &agent.id,
+            &Selection {
+                expected_revision: agent.skills_revision,
+                skills: vec![ornn.reference(RESEARCH)],
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        let agent = crate::services::assistant_team_service::set_channel_checking_notice(
+            db, OWNER, &agent.id, true,
+        )
+        .await
+        .unwrap();
+        let start = |origin_kind: TurnOrigin, text: &str| {
+            let mut start = engine::TurnStart::from(&engine::TurnRequest {
+                acknowledgement_id: None,
+                retry_of: None,
+                attachment_ids: Vec::new(),
+                agent_id: None,
+                conversation_id: Some(row.id.clone()),
+                text: text.into(),
+                model: None,
+                access_mode: None,
+            });
+            start.origin = origin_kind;
+            start
+        };
+        let chat_now = || async {
+            let current = engine::get(db, OWNER, &row.id).await.unwrap();
+            acks::for_key(db, OWNER, Some(&current.credential_api_key_id))
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let settle_now = || async {
+            let current = engine::get(db, OWNER, &row.id).await.unwrap();
+            engine::finish_turn(
+                db,
+                &current,
+                &current.credential_api_key_id,
+                &Uuid::new_v4().to_string(),
+                &engine::TurnResult {
+                    text: "done".into(),
+                    session_id: None,
+                    response_id: None,
+                    error: None,
+                },
+            )
+            .await
+            .unwrap();
+        };
+        // In the app: NyxBot proposes, the owner presses Start, the next
+        // wake starts the run (step 1 running), and that turn ends.
+        let mut app = start(TurnOrigin::User, "research this and open an issue");
+        app.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
+        engine::begin_turn(db, OWNER, app, &f.state.encryption_keys)
+            .await
+            .unwrap();
+        let proposed = cards::propose(
+            db,
+            &ornn,
+            &ornn,
+            &chat_now().await,
+            &agent,
+            cards::parse_propose(&json!({"skill": RESEARCH, "reason": "Fits"})),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let card_id = proposed["cards"][0]["card_id"].as_str().unwrap().to_owned();
+        settle_now().await;
+        let card = cards::get(db, OWNER, &row.id, &card_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let agent = crate::services::assistant_team_service::agent(db, OWNER, &agent.id)
+            .await
+            .unwrap();
+        let plan = cards::check_pins(&ornn, &ornn, &agent, &card)
+            .await
+            .unwrap();
+        assert_eq!(
+            cards::queue_start(db, &card, plan, &Uuid::new_v4().to_string())
+                .await
+                .unwrap(),
+            cards::Outcome::Queued
+        );
+        engine::begin_turn(
+            db,
+            OWNER,
+            start(TurnOrigin::Event, ""),
+            &f.state.encryption_keys,
+        )
+        .await
+        .unwrap();
+        let run_id = engine::get(db, OWNER, &row.id)
+            .await
+            .unwrap()
+            .open_skill_run_id
+            .expect("the wake started the run");
+        settle_now().await;
+        assert!(step_lines(&platform).await.is_empty(), "nothing in the app");
+        // The owner writes from the private bot chat: its event is admitted
+        // with the turn, the open run binds to that turn, and its answer goes
+        // back to the chat.
+        patch(&f, doc! {"turn_id": bson::Bson::Null, "status": "running"}).await;
+        let mut private = start(TurnOrigin::Channel, "carry on");
+        private.owner_instruction_source =
+            Some(engine::OwnerInstructionSource::VerifiedPrivateChannel);
+        private.channel_event_id = Some(f.event.id.clone());
+        private.reply_channel = Some(origin.clone());
+        let live = engine::begin_turn(db, OWNER, private, &f.state.encryption_keys)
+            .await
+            .unwrap();
+        assert!(live.active_turn.is_some());
+        let chat = chat_now().await;
+        let step = |id: &str, status: &str, detail: Option<&str>| {
+            let mut args = json!({"run_id": &run_id, "step_id": id, "status": status});
+            if let Some(detail) = detail {
+                args["detail"] = json!(detail);
+            }
+            args
+        };
+        let call = |args: serde_json::Value| {
+            let state = f.state.clone();
+            let chat = chat.clone();
+            async move {
+                let (value, refused) =
+                    crate::handlers::assistant_skill_runs::tool(&state, &chat, "skill_step", &args)
+                        .await
+                        .unwrap();
+                assert!(!refused, "{value}");
+            }
+        };
+        // A step start: exactly one line.
+        call(step("step-1", "running", None)).await;
+        let lines = step_lines(&platform).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("Step 1 of 3: Agree the question"));
+        // A detail update: none.
+        call(step("step-1", "running", Some("restating the topic"))).await;
+        assert_eq!(step_lines(&platform).await.len(), 1);
+        // The agent's channel progress setting off: none.
+        crate::services::assistant_team_service::set_channel_checking_notice(
+            db, OWNER, &agent.id, false,
+        )
+        .await
+        .unwrap();
+        call(step("step-1", "done", None)).await;
+        call(step("step-2", "running", None)).await;
+        assert_eq!(step_lines(&platform).await.len(), 1);
+        // Replacing the admitted gateway source revokes this turn's delivery
+        // authority; progress is skipped before any send.
+        crate::services::assistant_team_service::set_channel_checking_notice(
+            db, OWNER, &agent.id, true,
+        )
+        .await
+        .unwrap();
+        let mut native = f.channel.clone();
+        native.gateway_source = Some(crate::models::nyxbot_channel::GatewaySource::Discord {
+            bot_id: "native-bot".into(),
+        });
+        db.collection::<NyxbotChannel>(CHANNELS)
+            .replace_one(doc! {"_id": &f.channel.id}, &native)
+            .await
+            .unwrap();
+        call(step("step-2", "done", None)).await;
+        call(step("step-3", "running", None)).await;
+        assert_eq!(step_lines(&platform).await.len(), 1);
+        let decisions: Vec<bson::Document> = audit_decisions(&f)
+            .await
+            .into_iter()
+            .map(|audit| audit.get_document("event_data").unwrap().clone())
+            .filter(|data| data.get_str("purpose") == Ok("skill_progress"))
+            .collect();
+        // One confirmed relay send, then a skip for the changed authority.
+        let mut outcomes: Vec<(&str, &str)> = decisions
+            .iter()
+            .map(|data| {
+                (
+                    data.get_str("outcome").unwrap_or_default(),
+                    data.get_str("reason").unwrap_or_default(),
+                )
+            })
+            .collect();
+        outcomes.sort_unstable();
+        assert_eq!(
+            outcomes,
+            [("confirmed", ""), ("skipped", "authority_refused")],
+            "{decisions:?}"
+        );
+        f.state.db.drop().await.unwrap();
+    })
+    .await;
+}
 #[path = "nyxbot_thread_reference_tests.rs"]
 mod thread_reference_tests;

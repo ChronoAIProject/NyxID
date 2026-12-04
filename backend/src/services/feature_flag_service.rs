@@ -223,7 +223,7 @@ const SKILL_PIN_DISABLE_FLAG: FeatureFlagDef = FeatureFlagDef {
 pub const SKILL_RUNS_FLAG_KEY: &str = "assistant:skill-runs";
 const SKILL_RUNS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: SKILL_RUNS_FLAG_KEY,
-    description: "NYX skill template: skill outlines in NyxBot's skill tools and guidance. Off by default; pilot with personal overrides after every replica is upgraded.",
+    description: "NYX skill template: skill outlines in NyxBot's skill tools and guidance, skill cards and live skill-run checklists. Off by default; pilot with personal overrides after every replica (assistant:skill-runs-v1 readiness), then web and mobile, are upgraded.",
     default_enabled: false,
 };
 

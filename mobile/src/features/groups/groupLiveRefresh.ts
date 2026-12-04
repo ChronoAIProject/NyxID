@@ -56,5 +56,8 @@ export function groupLiveRefresh(
     case "notification":
       // The notification feed refreshes itself; crews and drawers are unchanged.
       return { now: [], lists: [] };
+    case "skill":
+      // A skill card or run: the open chat refreshes its own history.
+      return { now: [], lists: [] };
   }
 }

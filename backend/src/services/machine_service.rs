@@ -786,6 +786,75 @@ pub(crate) async fn cancel_conversation(state: &AppState, user: &str, id: &str) 
         )
         .return_document(mongodb::options::ReturnDocument::After)
         .await?;
+    cancel_conversation_work(state, user, id, row.as_ref()).await
+}
+
+/// Clean up a cancelled runtime only under the original worker's durable Stop
+/// fence. A settled/replaced turn can retire only jobs issued by that turn.
+/// Authority loss or an upstream cancellation never creates Stop authorization.
+pub(crate) async fn cancel_runtime_turn(
+    state: &AppState,
+    row: &AssistantConversation,
+) -> AppResult<()> {
+    if cancel_owned_conversation(state, row).await.is_ok() {
+        return Ok(());
+    }
+    let Some(turn) = row.active_turn.as_ref() else {
+        return Ok(());
+    };
+    #[cfg(test)]
+    super::durable_wake_tests::after("cancelled_machine_after_fence").await;
+    let retired = state
+        .db
+        .collection::<AssistantConversation>(CONVERSATIONS)
+        .find_one(doc! {"_id": &row.id, "user_id": &row.user_id,
+        "active_turn.turn_id": {"$ne": &turn.turn_id}})
+        .await?;
+    if retired.is_some() {
+        cancel_turn(state, &row.user_id, &row.id, turn).await?;
+    }
+    Ok(())
+}
+
+/// Post-commit cleanup for an explicitly authorized skill-run Stop. The durable
+/// flag must already exist; this helper cannot authorize cancellation. Retained
+/// turns and settled/replaced turns use only exact-turn transport cleanup.
+pub(crate) async fn cancel_cancelled_turn(
+    state: &AppState,
+    user: &str,
+    id: &str,
+    turn_id: &str,
+) -> AppResult<()> {
+    #[cfg(test)]
+    super::durable_wake_tests::after("cancelled_machine_before_fence").await;
+    let row = state
+        .db
+        .collection::<AssistantConversation>(CONVERSATIONS)
+        .find_one(
+            doc! {"_id": id, "user_id": user, "active_turn.turn_id": turn_id,
+            "active_turn.stop_requested": true},
+        )
+        .await?;
+    #[cfg(test)]
+    super::durable_wake_tests::after("cancelled_machine_after_fence").await;
+    if let Some(row) = row {
+        if super::execution_permission_dispatch::proposals::retained_turn(&row) {
+            if let Some(turn) = &row.active_turn {
+                return cancel_turn(state, user, id, turn).await;
+            }
+        } else if cancel_owned_conversation(state, &row).await.is_ok() {
+            return Ok(());
+        }
+    }
+    cancel_turn_nodes(state, user, id, turn_id, &[]).await
+}
+
+async fn cancel_conversation_work(
+    state: &AppState,
+    user: &str,
+    id: &str,
+    row: Option<&AssistantConversation>,
+) -> AppResult<()> {
     let mut nodes: std::collections::HashSet<String> = row
         .as_ref()
         .and_then(|r| r.active_turn.as_ref())
@@ -928,9 +997,20 @@ pub(crate) async fn cancel_turn(
     id: &str,
     turn: &crate::models::assistant_conversation::ActiveTurn,
 ) -> AppResult<()> {
-    let filter = doc! {"conversation_id": id, "user_id": user, "issuing_turn_id": &turn.turn_id, "state": "running"};
-    let mut nodes: std::collections::HashSet<String> =
-        turn.machine_node_ids.iter().cloned().collect();
+    cancel_turn_nodes(state, user, id, &turn.turn_id, &turn.machine_node_ids).await
+}
+
+/// Main's exact-turn job cancellation, also used after a cancelled turn lost
+/// its fence (with an empty node list).
+pub(crate) async fn cancel_turn_nodes(
+    state: &AppState,
+    user: &str,
+    id: &str,
+    turn_id: &str,
+    machine_node_ids: &[String],
+) -> AppResult<()> {
+    let filter = doc! {"conversation_id": id, "user_id": user, "issuing_turn_id": turn_id, "state": "running"};
+    let mut nodes: std::collections::HashSet<String> = machine_node_ids.iter().cloned().collect();
     let mut job_ids = std::collections::HashMap::<String, Vec<String>>::new();
     let mut jobs = state
         .db
@@ -955,7 +1035,7 @@ pub(crate) async fn cancel_turn(
             state,
             &node,
             id,
-            &turn.turn_id,
+            turn_id,
             job_ids.remove(&node).unwrap_or_default(),
         )
         .await;

@@ -23,6 +23,14 @@ const eventSchema = z.discriminatedUnion("type", [
   }),
   /** A notification row was written; identifiers only, like every frame. */
   z.object({ type: z.literal("notification"), id: z.string() }),
+  /** A skill card or run changed (#2331): identifiers and its revision only. */
+  z.object({
+    type: z.literal("skill"),
+    conversation_id: z.string(),
+    kind: z.string(),
+    id: z.string(),
+    revision: z.number().int(),
+  }),
   z.object({ type: z.literal("resync") }),
 ]);
 export type AssistantLiveEvent = z.infer<typeof eventSchema>;

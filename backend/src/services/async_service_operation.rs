@@ -772,13 +772,63 @@ pub async fn enqueue(db: &Database, w: &AsyncServiceOperation) -> AppResult<bool
     }).await.map_err(transactions::map_transaction_error)
 }
 
-/// Retained Stop cannot select watches or queued events belonging to a successor.
+/// Cancel exactly the watches one turn submitted (a skill run's Stop): the
+/// same cancellation as Stop of the whole thread, keyed to `turn`, so watches
+/// of a turn admitted later are untouched. It also discards that turn's
+/// pending generated files and drops the queued result events of the watches
+/// it cancels. Idempotent; works after the turn settled.
 pub(crate) async fn cancel_turn(db: &Database, user: &str, id: &str, turn: &str) -> AppResult<()> {
-    db.collection::<bson::Document>(WATCHES).update_many(
-        doc!{"user_id":user,"conversation_id":id,"turn_id":turn,"state":{"$in":["submitting","waiting","ready","queued"]}},
-        doc!{"$unset":{"secret_context_versions.result_encrypted":""},"$set":{"state":"cancelling","result_encrypted":null,"lease_id":null,"lease_until":null,"poll_at":bson::DateTime::now()}}
-    ).await?;
-    Ok(())
+    let context = (db.clone(), user.to_owned(), id.to_owned(), turn.to_owned());
+    super::transaction_service::run_db_only(db, &context, |session, (db, user, id, turn)| {
+        Box::pin(async move {
+            let filter = doc! {"user_id": user, "conversation_id": id, "turn_id": turn,
+            "state": {"$in": ["submitting", "waiting", "ready", "queued"]}};
+            let watches: Vec<bson::Document> = db
+                .collection::<bson::Document>(WATCHES)
+                .find(filter.clone())
+                .projection(doc! {"_id": 1})
+                .session(&mut *session)
+                .await?
+                .stream(&mut *session)
+                .try_collect()
+                .await?;
+            let ids: Vec<String> = watches
+                .iter()
+                .filter_map(|watch| watch.get_str("_id").ok().map(str::to_owned))
+                .collect();
+            db.collection::<bson::Document>(WATCHES)
+                .update_many(
+                    filter,
+                    doc! {"$unset": {"secret_context_versions.result_encrypted": ""},
+                    "$set": {"state": "cancelling", "result_encrypted": null, "lease_id": null,
+                    "lease_until": null, "poll_at": bson::DateTime::now()}},
+                )
+                .session(&mut *session)
+                .await?;
+            super::generated_artifacts::discard_in_session(
+                db,
+                doc! {"user_id": user, "conversation_id": id, "turn_id": turn, "state": "pending"},
+                session,
+            )
+            .await?;
+            if !ids.is_empty() {
+                let keys: Vec<String> = ids.iter().map(|w| cma_approval_watch_key(w)).collect();
+                db.collection::<bson::Document>(CONVERSATIONS)
+                    .update_one(
+                        doc! {"_id": id, "user_id": user},
+                        doc! {"$pull": {"pending_events": {"$or": [
+                            {"kind": EVENT_KIND, "id": {"$in": &ids}},
+                            {"kind": super::cma_operation::APPROVAL_EVENT_KIND,
+                            "question_key": {"$in": keys}},
+                        ]}}},
+                    )
+                    .session(session)
+                    .await?;
+            }
+            Ok(())
+        })
+    })
+    .await
 }
 
 pub async fn cancel(db: &Database, user: &str, id: &str) -> AppResult<()> {

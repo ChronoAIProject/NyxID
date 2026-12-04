@@ -157,6 +157,7 @@ pub(super) async fn notice_in_session(
     {
         let message = AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             delegated_images: Default::default(),

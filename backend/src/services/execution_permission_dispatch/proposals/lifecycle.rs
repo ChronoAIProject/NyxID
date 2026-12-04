@@ -123,29 +123,40 @@ async fn maintain(state: &crate::AppState, row: &ApprovalRequest) -> AppResult<(
         return Ok(());
     }
     let mut session = state.db.client().start_session().await?;
-    session.start_transaction().and_run((&state.db,&row.id),|session,(db,id)|Box::pin(async move {
-        let result:AppResult<()>=async {
+    let records = session.start_transaction().and_run((&state.db,&row.id),|session,(db,id)|Box::pin(async move {
+        let result:AppResult<crate::services::skill_runs::waits::DecisionAudits>=async {
             let requests=db.collection::<ApprovalRequest>(REQUESTS);
             let row=requests.find_one(doc!{"_id":*id}).session(&mut *session).await?.ok_or_else(missing)?;
             let p=proposal(&row)?;
             let version=AssistantVersion::of(&row)?;
-            if p.delivered_turn_id.is_some(){return Ok(());}
+            if p.delivered_turn_id.is_some() || p.delivery_abandoned{return Ok(vec![]);}
             let chats=db.collection::<AssistantConversation>("assistant_conversations");
             let source=chats.find_one(doc!{"_id":&p.conversation_id,"user_id":&row.user_id,"credential_api_key_id":&p.key_id}).session(&mut *session).await?;
             let Some(source)=source else {
                 cancel_in_session(db,session,doc!{"_id":&row.id},"source_unavailable").await?;
-                return Ok(());
+                return Ok(vec![]);
             };
+            if row.skill_run_id.is_some() && ((row.status == "pending" && row.expires_at <= Utc::now()) || matches!(row.status.as_str(), "expired" | "rejected")) {
+                    let records = crate::services::skill_runs::waits::approval_ended_in_session(
+                        db, session, &source, &row, p.failure_code.as_deref()).await?;
+                    let mut set = doc! {"execution_proposal.v1.delivery_abandoned": true};
+                    if row.status == "pending" { set.extend(doc! {"status": "expired", "execution_proposal.v1.state": "expired"}); }
+                    if requests.update_one(version.selector(doc! {"_id": &row.id, "status": &row.status}), version.update(doc! {
+                        "$set": set, "$unset": Slot::Assistant(version).unset(&[Field::Payload, Field::Result])
+                    })).session(&mut *session).await?.matched_count != 1 { return Err(conflict()); }
+                    retire_operations(db, session, std::slice::from_ref(&row.id)).await?;
+                    return Ok(records);
+            }
             let event_id=format!("execution-decision:{}",row.id);
-            if source.active_turn.is_some() || source.pending_events.iter().any(|e|e.id==event_id) {return Ok(());}
+            if source.active_turn.is_some() || source.pending_events.iter().any(|e|e.id==event_id) {return Ok(vec![]);}
             // Never steal a live preparer. A stale lease has not crossed the CAS
             // send barrier and is safe for a new fenced preparer.
-            if p.state=="preparing" && p.claimed_at.is_some_and(|at|at>Utc::now()-Duration::minutes(2)){return Ok(());}
-            if p.wake_at.is_some_and(|at|at>Utc::now()-Duration::seconds(15)){return Ok(());}
+            if p.state=="preparing" && p.claimed_at.is_some_and(|at|at>Utc::now()-Duration::minutes(2)){return Ok(vec![]);}
+            if p.wake_at.is_some_and(|at|at>Utc::now()-Duration::seconds(15)){return Ok(vec![]);}
             if let Err(error)=tasks::fence(db,session,&p.task).await {
                 if error.is_forbidden() || matches!(error,AppError::Conflict(_)|AppError::NotFound(_)|AppError::AssistantTurnRequired) {
                     cancel_in_session(db,session,doc!{"_id":&row.id},"task_unavailable").await?;
-                    return Ok(());
+                    return Ok(vec![]);
                 }
                 return Err(error);
             }
@@ -158,7 +169,7 @@ async fn maintain(state: &crate::AppState, row: &ApprovalRequest) -> AppResult<(
                 }else{None};
                 let live=review.as_ref().is_some_and(|review|review.get_datetime("expires_at").is_ok_and(|at|at.to_chrono()>Utc::now()));
                 let status=review.as_ref().and_then(|review|review.get_str("status").ok());
-                if live && status==Some("pending") {return Ok(());}
+                if live && status==Some("pending") {return Ok(vec![]);}
                 let allowed=live && matches!(status,Some("approved"|"allowed"));
                 next_state=if allowed{"queued"}else{"not_sent"};
                 let mut update=doc!{"$set":{"execution_proposal.v1.state":next_state}};
@@ -179,10 +190,12 @@ async fn maintain(state: &crate::AppState, row: &ApprovalRequest) -> AppResult<(
             let entry=bson::to_bson(&wake).map_err(encoding)?;
             if chats.update_one(doc!{"_id":&source.id,"active_turn":null,"pending_events.63":{"$exists":false},"pending_events.id":{"$ne":&event_id}},doc!{"$push":{"pending_events":entry},"$inc":{"execution_dispatch_fence":1_i64}}).session(&mut *session).await?.matched_count!=1{return Err(conflict());}
             if db.collection::<Document>(REQUESTS).update_one(version.selector(doc!{"_id":&row.id,"execution_proposal.v1.state":next_state}),version.update(doc!{"$set":{"execution_proposal.v1.wake_at":bson::DateTime::now()}})).session(&mut *session).await?.matched_count!=1 {return Err(conflict());}
-            Ok(())
+            Ok(vec![])
         }.await;
         super::super::super::api_key_mutation_service::transaction_result(result)
-    })).await.map_err(super::super::super::api_key_mutation_service::map_transaction_error)
+    })).await.map_err(super::super::super::api_key_mutation_service::map_transaction_error)?;
+    crate::services::skill_runs::steps::emit(&state.db, &row.user_id, None, &records).await;
+    Ok(())
 }
 
 /// Reusable authority is never consumed by a receipt. Operation permissions are

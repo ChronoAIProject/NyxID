@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { getAuthEpoch } from "../../lib/auth/authEpoch";
 import { useGroupsLive } from "../groups/useGroupsLive";
+import { refreshesConversation } from "./assistantLiveRefreshTarget";
 
 /** Metadata invalidations refresh authoritative history; never reconstruct a card from SSE. */
 export function useAssistantLiveRefresh(
@@ -18,15 +19,7 @@ export function useAssistantLiveRefresh(
     latest.current.active && latest.current.epoch === getAuthEpoch();
   const live = useGroupsLive(epoch, active, available, (event) => {
     if (!available() || latest.current.paused) return;
-    if (
-      event.type !== "ready" &&
-      event.type !== "resync" &&
-      !(
-        event.type === "conversation" &&
-        event.id === latest.current.conversationId
-      )
-    )
-      return;
+    if (!refreshesConversation(event, latest.current.conversationId)) return;
     if (timer.current) return;
     function flush() {
       timer.current = undefined;

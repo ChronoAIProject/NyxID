@@ -71,6 +71,7 @@ pub async fn failed(
             let notice_id = record.get_str("owner_notice_id").unwrap().to_owned();
         let message = AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             delegated_images: Default::default(),

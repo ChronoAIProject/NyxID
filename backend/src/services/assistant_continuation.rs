@@ -26,6 +26,7 @@ pub(crate) fn native_activity_names() -> &'static std::collections::HashSet<Stri
                 .iter()
                 .chain(crate::services::assistant_team_tools::TOOL_NAMES)
                 .chain(crate::services::assistant_team_tools::AGENT_TOOL_NAMES)
+                .chain(crate::services::skill_runs::TOOL_NAMES)
                 .chain(std::iter::once(
                     &crate::services::assistant_group_task::RECEIPT_TOOL,
                 ))

@@ -836,7 +836,6 @@ export function AgentSkills({
               <SkillTemplateCard
                 name={preview.data.reference.name}
                 version={preview.data.reference.version}
-                kind="skill"
                 outline={preview.data.outline}
                 author={preview.data.author ?? null}
                 actions={false}

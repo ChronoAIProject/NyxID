@@ -5,6 +5,7 @@ import type {
   AssistantHistory,
   AssistantMessage,
 } from "./assistantTypes";
+import { mergeByRevision } from "./assistantSkillRevisions";
 
 /** Keep older loaded pages when polling the latest server snapshot. */
 export function mergeAssistantHistory(
@@ -27,8 +28,18 @@ export function mergeAssistantHistory(
     previousEnd !== undefined &&
     pageStart !== undefined &&
     pageStart > previousEnd + 1;
+  const skills =
+    previous.skill_cards || previous.skill_runs || page.skill_cards || page.skill_runs
+      ? {
+          // A slow poll never rewinds a card or run; records from other
+          // pages stay.
+          skill_cards: mergeByRevision(previous.skill_cards ?? [], page.skill_cards ?? []),
+          skill_runs: mergeByRevision(previous.skill_runs ?? [], page.skill_runs ?? []),
+        }
+      : {};
   return {
     ...page,
+    ...skills,
     before_seq: olderPage || newGap ? page.before_seq : previous.before_seq,
     messages: [...messages.values()].sort((a, b) => a.seq - b.seq),
   };

@@ -56,12 +56,12 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 }
 
 #[tokio::test]
-async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_once() {
-    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 9);
-    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 10);
+async fn revisions_six_through_ten_completed_jobs_reconcile_combined_inventory_once() {
+    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 10);
+    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 11);
     let (db, first_owner) = tests::fixture().await;
     let mut owners = vec![first_owner];
-    for _ in 0..3 {
+    for _ in 0..4 {
         let owner = uuid::Uuid::new_v4().to_string();
         db.collection::<User>(USERS)
             .insert_one(test_user(&owner, UserType::Person))
@@ -71,7 +71,7 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
     }
     let state = test_app_state(db.clone());
     let mut job_ids = Vec::new();
-    for (owner, prior_revision) in owners.iter().zip([6_i32, 7_i32, 8_i32, 9_i32]) {
+    for (owner, prior_revision) in owners.iter().zip([6_i32, 7_i32, 8_i32, 9_i32, 10_i32]) {
         let accepted = accept(&db, owner, owner, None).await.unwrap();
         let mut domains = accepted.domains;
         for domain in &mut domains {
@@ -102,11 +102,24 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
         job_ids.push(accepted.id);
     }
     let other = uuid::Uuid::new_v4().to_string();
+    db.collection::<User>(USERS)
+        .insert_one(test_user(&other, UserType::Person))
+        .await
+        .unwrap();
+    let adjacent_user = db
+        .collection::<Document>(USERS)
+        .find_one(doc! {"_id": &other})
+        .await
+        .unwrap()
+        .unwrap();
     let collections = [
         "browser_sso_enrollments",
         "browser_sso_codes",
         "browser_sso_grants",
         "assistant_group_tasks",
+        "assistant_skill_cards",
+        "assistant_skill_runs",
+        "client_error_reports",
         "zoho_lark_transfers",
     ];
     let mut bystanders = Vec::new();
@@ -179,7 +192,7 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
     }
     assert_eq!(
         profiles.find_one(doc! {"owner_id":&other}).await.unwrap(),
-        Some(profile_bystander)
+        Some(profile_bystander.clone())
     );
     for owner in &owners {
         assert_eq!(
@@ -199,7 +212,7 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
     let mut snapshots = Vec::new();
     for (job_id, owner) in job_ids.iter().zip(&owners) {
         let repaired = jobs.find_one(doc! {"_id": job_id}).await.unwrap().unwrap();
-        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(10));
+        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(11));
         assert_eq!(repaired.get_str("status"), Ok("complete"));
         let fence = admission
             .find_one(doc! {"_id": owner})
@@ -210,7 +223,7 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
         snapshots.push((repaired, fence));
     }
 
-    // A second full sweep selects nothing and cannot change either completed
+    // A second full sweep selects nothing and cannot change any completed
     // job, admission fence, or the remaining bystander records.
     assert!(
         !super::worker::reconcile_completed_once(&state)
@@ -232,6 +245,18 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
         Some(setup_bystander)
     );
     assert_eq!(setups.count_documents(doc! {}).await.unwrap(), 1);
+    assert_eq!(
+        profiles.find_one(doc! {}).await.unwrap(),
+        Some(profile_bystander)
+    );
+    assert_eq!(profiles.count_documents(doc! {}).await.unwrap(), 1);
+    assert_eq!(
+        db.collection::<Document>(USERS)
+            .find_one(doc! {"_id": &other})
+            .await
+            .unwrap(),
+        Some(adjacent_user)
+    );
     for (collection, bystander) in bystanders {
         let rows = db.collection::<Document>(collection);
         assert_eq!(rows.find_one(doc! {}).await.unwrap(), Some(bystander));

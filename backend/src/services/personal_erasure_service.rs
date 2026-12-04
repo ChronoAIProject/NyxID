@@ -863,4 +863,8 @@ mod independent_credential_tests {
 #[cfg(test)]
 mod integration_tests;
 
+#[cfg(test)]
+pub(crate) async fn reconcile_completed_for_test(state: &crate::AppState) -> AppResult<bool> {
+    worker::reconcile_completed_once(state).await
+}
 pub(crate) use channel::erase_provider_inbox;

@@ -60,6 +60,7 @@ fn conversation_auth(
         agent_name: "NyxBot".into(),
         guest: false,
         confirmation_policy: None,
+        skill_runs: Default::default(),
     });
     auth
 }

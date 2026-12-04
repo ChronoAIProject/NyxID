@@ -118,6 +118,19 @@ async fn context(
         .map(Some)
 }
 
+/// Resolve inheritance when the caller has already checked the acting person's flag.
+pub(crate) async fn for_enabled_agent(
+    db: &Database,
+    agent: &AssistantAgent,
+) -> AppResult<Option<Context>> {
+    let Some(system) = get(db).await?.filter(|row| !row.skills.is_empty()) else {
+        return Ok(None);
+    };
+    inheritance(db, &agent.user_id, system, None, Some(agent))
+        .await
+        .map(Some)
+}
+
 async fn inheritance(
     db: &Database,
     person: &str,
@@ -188,6 +201,14 @@ fn choice(
     } else {
         (inherited, SystemSkillSource::NyxbotDefault)
     }
+}
+
+pub(crate) fn choice_enabled(
+    agent: &AssistantAgent,
+    context: &Context,
+    skill: &SystemSkill,
+) -> bool {
+    choice(agent, context, skill).0
 }
 
 pub fn effective<'a>(agent: &AssistantAgent, context: &'a Context) -> Vec<&'a SystemSkill> {

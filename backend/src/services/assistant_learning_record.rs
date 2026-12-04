@@ -58,7 +58,7 @@ async fn open(
     record_field::decrypt_context(keys, &context, version, bytes).await
 }
 
-pub(super) async fn body(keys: &EncryptionKeys, row: &Proposal) -> AppResult<Zeroizing<Vec<u8>>> {
+pub(crate) async fn body(keys: &EncryptionKeys, row: &Proposal) -> AppResult<Zeroizing<Vec<u8>>> {
     open(
         keys,
         row,

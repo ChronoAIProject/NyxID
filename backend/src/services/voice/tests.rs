@@ -567,6 +567,7 @@ async fn completed_hidden_voice_results_publish_after_call_close() {
         )
         .insert_one(crate::models::assistant_message::AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             delegated_images: Default::default(),
@@ -675,6 +676,7 @@ async fn published_result_notes_select_newest_results_after_previous_turn() {
             )
             .insert_one(crate::models::assistant_message::AssistantMessage {
                 supplemental_result_claims: Vec::new(),
+                skill_actions: Vec::new(),
                 automation_work: None,
                 execution_task: None,
                 delegated_images: Default::default(),

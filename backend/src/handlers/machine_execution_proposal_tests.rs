@@ -1230,3 +1230,101 @@ async fn machine_proposal_detached_job_keeps_original_task_and_same_lease_renewa
     assert_eq!(s.server.received_requests().await.unwrap().len(), 1);
     s.cleanup().await;
 }
+
+#[tokio::test]
+async fn skill_runs_machine_async_denial_preserves_signed_gateway_readback() {
+    use crate::models::{
+        assistant_skill_card::StartKind,
+        assistant_skill_run::{AssistantSkillRun, RunState},
+    };
+    use crate::services::skill_runs::{self, cards, tests as skills};
+    let s = Setup::new(true).await;
+    skill_runs::ensure_indexes(&s.f.state.db).await.unwrap();
+    skills::enable(&s.f).await;
+    let ornn = skills::Ornn::standard();
+    skills::attach(&s.f, &ornn, skills::RESEARCH).await;
+    let proposed = skills::propose(
+        &s.f,
+        &ornn,
+        json!({"skill": skills::RESEARCH, "reason": "Fits"}),
+    )
+    .await
+    .unwrap();
+    let card = skills::card(&s.f, &skills::id(&proposed, 0)).await;
+    let chat = skills::chat(&s.f).await;
+    let run = cards::start_now(
+        &s.f.state.db,
+        &chat,
+        &card,
+        &uuid::Uuid::new_v4().to_string(),
+        chat.turn_id.as_deref().unwrap(),
+        StartKind::Button,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (call, _) = s
+        .start(s.request(Some("async"), 100, "/s/b2-test/upload").await)
+        .await;
+    assert!(matches!(
+        call.await.unwrap(),
+        Err(AppError::ApprovalRequired { .. })
+    ));
+    let row = s.proposal().await;
+    assert_eq!(row.skill_run_id.as_deref(), Some(run.id.as_str()));
+    let revision = row
+        .execution_proposal
+        .as_ref()
+        .unwrap()
+        .v2
+        .as_ref()
+        .unwrap()
+        .revision;
+    let denied = proposals::decide(
+        &s.f.state,
+        &s.f.owner,
+        &row.id,
+        &proposals::Decision {
+            approved: false,
+            expected_revision: revision,
+            choice_id: None,
+            choice_digest: None,
+            idempotency_key: uuid::Uuid::new_v4().to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        !denied
+            .execution_proposal
+            .as_ref()
+            .unwrap()
+            .v2
+            .as_ref()
+            .unwrap()
+            .delivery_abandoned
+    );
+    assert_eq!(
+        s.f.state
+            .db
+            .collection::<AssistantSkillRun>("assistant_skill_runs")
+            .find_one(doc! {"_id": &run.id})
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        RunState::Failed
+    );
+    let path = format!("/_nyxid/approvals/{}/status", row.id);
+    let (poll, _) = s
+        .start(s.request(Some("connected"), 100, &path).await)
+        .await;
+    let response = poll.await.unwrap().unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(result["execution"]["state"], "denied", "{result}");
+    assert!(s.server.received_requests().await.unwrap().is_empty());
+    s.cleanup().await;
+}

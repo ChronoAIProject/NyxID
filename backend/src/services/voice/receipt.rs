@@ -67,6 +67,7 @@ pub async fn append(db: &Database, tx: &mut ClientSession, call: &VoiceSession) 
     db.collection::<AssistantMessage>(MESSAGES)
         .insert_one(AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             delegated_images: Default::default(),
@@ -227,6 +228,7 @@ mod tests {
             "m1".into(),
             AssistantMessage {
                 supplemental_result_claims: Vec::new(),
+                skill_actions: Vec::new(),
                 automation_work: None,
                 execution_task: None,
                 delegated_images: Default::default(),

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { ApiError } from "@/lib/api-client";
 import { assistantHttp } from "@/lib/assistant/assistant-http";
 import { drainDirectSseBuffer } from "@/lib/assistant/direct-transport";
+import { skillLiveFrameSchema } from "@/schemas/assistant-skill-runs";
 
 /**
  * NyxID pushes the owner's assistant changes over one server-sent event
@@ -29,6 +30,8 @@ const liveEventSchema = z.discriminatedUnion("type", [
     parent_id: z.string().nullable(), conversation_id: z.string().nullable() }),
   /** A notification row was created, coalesced or read; identifiers only. */
   z.object({ type: z.literal("notification"), id: z.string() }),
+  /** A skill card or run changed (#2331): identifiers and its revision only. */
+  skillLiveFrameSchema,
   z.object({ type: z.literal("resync") }),
 ]);
 export type NyxAgentLiveEvent = z.infer<typeof liveEventSchema>;

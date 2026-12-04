@@ -6223,3 +6223,44 @@ async fn connected_consumer_cannot_take_results_after_stop_or_from_another_turn(
     })
     .await;
 }
+
+/// The stopped-window gate stays closed for ordinary watch calls. Local
+/// cancellation must retire the watch without borrowing general key authority.
+#[tokio::test]
+async fn async_stopped_window_refuses_cancel_status_and_other_watch_calls() {
+    let a = AsyncFixture::new().await;
+    let original = a.submit().await;
+    let db = &a.f.state.db;
+    db.collection::<bson::Document>(CONVERSATIONS).update_one(
+        doc! {"_id":&a.f.row.id},
+        doc! {"$set":{"stopped_window":{
+            "turn_id":&original.turn_id,"credential_id":&original.api_key_id,"window_key":"stopped-request"
+        }}},
+    ).await.unwrap();
+    watches::cancel_turn(db, &a.f.owner, &a.f.row.id, &original.turn_id)
+        .await
+        .unwrap();
+    let claimed = watches::claim_cancel(db, &a.f.owner, &a.f.row.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let calls = a.calls.lock().unwrap().len();
+    for name in [
+        claimed.contract.cancel_operation.as_deref().unwrap(),
+        &claimed.contract.status_operation,
+        "another_watch_cancel",
+    ] {
+        assert!(
+            async_operations::call(&a.f.state, &claimed, name)
+                .await
+                .is_err()
+        );
+        assert_eq!(a.calls.lock().unwrap().len(), calls);
+    }
+    watches::cancelled(db, &claimed, &a.f.state.config.frontend_url)
+        .await
+        .unwrap();
+    assert_eq!(a.watch().await.state, "cancelled");
+    assert_eq!(a.calls.lock().unwrap().len(), calls);
+    db.drop().await.unwrap();
+}

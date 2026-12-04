@@ -29,6 +29,12 @@ import {
   type AssistantTurnInput,
 } from "../../features/assistant/assistantTurnRequest";
 import { assistantHistoryRequestPath } from "../../features/assistant/assistantHistoryTarget";
+import {
+  skillCardActionResponseSchema,
+  skillRunActionResponseSchema,
+  type SkillCardActionKind,
+  type SkillRunActionKind,
+} from "../../features/assistant/assistantSkillTypes";
 import { accessModeSchema } from "../../features/agents/agentContracts";
 import {
   composerSettingsSchema,
@@ -36,6 +42,16 @@ import {
 } from "../../features/assistant/composerSettings";
 
 const ROOT = "/assistant/nyxagent";
+
+/**
+ * A keyed skill action (#2331): the press's idempotency key and the card's
+ * or run's revision on screen when it was pressed. The server acts on a new
+ * key only at that revision and otherwise answers `changed`.
+ */
+export interface SkillActionKey {
+  readonly key: string;
+  readonly revision: number;
+}
 const path = (id: string) =>
   `${ROOT}/conversations/${conversationIdSchema.parse(id)}`;
 
@@ -193,6 +209,48 @@ export const assistantApi = {
   },
   async stop(id: string) {
     await requestJson(`${path(id)}/stop`, { method: "POST" });
+  },
+  /** Start (or Add & start), Not now, or Refresh on a skill card. */
+  async skillCardAction(
+    id: string,
+    cardId: string,
+    action: SkillCardActionKind,
+    keyed?: SkillActionKey,
+  ) {
+    const result = skillCardActionResponseSchema.parse(
+      await requestJson(
+        `${path(id)}/skill-cards/${encodeURIComponent(cardId)}/${action}`,
+        {
+          method: "POST",
+          ...(keyed
+            ? { body: { idempotency_key: keyed.key, revision: keyed.revision } }
+            : {}),
+        },
+      ),
+    );
+    if (result.card.id !== cardId) throw new Error("Skill card mismatch.");
+    return result;
+  },
+  /** Stop, Resume or Retry a skill run. */
+  async skillRunAction(
+    id: string,
+    runId: string,
+    action: SkillRunActionKind,
+    keyed?: SkillActionKey,
+  ) {
+    const result = skillRunActionResponseSchema.parse(
+      await requestJson(
+        `${path(id)}/skill-runs/${encodeURIComponent(runId)}/${action}`,
+        {
+          method: "POST",
+          ...(keyed
+            ? { body: { idempotency_key: keyed.key, revision: keyed.revision } }
+            : {}),
+        },
+      ),
+    );
+    if (result.run.id !== runId) throw new Error("Skill run mismatch.");
+    return result;
   },
   async decide(
     id: string,

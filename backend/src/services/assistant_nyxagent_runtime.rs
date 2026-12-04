@@ -1647,8 +1647,7 @@ async fn drive_owner_turn(
             .as_ref()
             .is_none_or(|turn| turn.platform_origin.is_none() && turn.invocation_id.is_none())
         {
-            let _ = crate::services::machine_service::cancel_owned_conversation(&state, &row)
-            .await;
+            let _ = crate::services::machine_service::cancel_runtime_turn(&state, &row).await;
         }
     }
     // Never echo the system-managed credential, even if an upstream reflects it.
@@ -2659,6 +2658,31 @@ async fn execute_turn_inner(
     guidance.push_str(&crate::services::skill_outline::instructions(
         outlines, authoring,
     ));
+    // Skill cards and runs (#2331): static guidance in the flag-on stable
+    // instructions; card and run state in fresh turn input, so state changes
+    // never reset the upstream context. Nothing without the flag, and fleet
+    // readiness is read only for the owner's own eligible thread (the
+    // guidance is thread-stable; `turn_input` adds its own turn and activity
+    // checks before any read).
+    if outlines
+        && let Some(agent) = agent.as_ref()
+        && crate::services::skill_runs::notes::thread_offered(row, agent)
+        && crate::services::skill_runs::fleet_ready(&state.db)
+            .await
+            .unwrap_or(false)
+    {
+        guidance.push_str(crate::services::skill_runs::notes::guidance(
+            true, row, agent,
+        ));
+        if !system_guidance.is_empty() {
+            guidance.push_str(crate::services::skill_runs::notes::BUILT_IN_GUIDANCE);
+        }
+        decisions.push_str(
+            &crate::services::skill_runs::notes::turn_input(&state.db, row, agent, true)
+                .await
+                .unwrap_or_default(),
+        );
+    }
     if !row.guest_model_setup
         && !row.guest_turn
         && row.group_id.is_none()
@@ -4227,6 +4251,15 @@ fn unique_cached_destination(
         contract::NyxAgentDestination::for_service(service, url),
         value.clone(),
     ))
+}
+
+#[cfg(test)]
+pub(crate) fn cached_reattach(
+    db: &mongodb::Database,
+) -> Option<crate::models::assistant_conversation::ReattachDeployment> {
+    let cache = CAPABILITIES.try_lock().ok()?;
+    let (destination, value) = unique_cached_destination(&cache, db)?;
+    reattach_deployment(destination, &value)
 }
 
 pub(crate) fn reattach_deployment(

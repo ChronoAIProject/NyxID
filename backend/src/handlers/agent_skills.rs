@@ -398,7 +398,7 @@ impl Reader<'_> {
         }
     }
 
-    fn bound_skill<'a>(
+    pub(crate) fn bound_skill<'a>(
         &'a self,
         agent: &'a crate::models::assistant_agent::AssistantAgent,
     ) -> BoundSkillReader<'a> {
@@ -548,7 +548,7 @@ impl OrnnReader for AgentOwnerReader<'_> {
 /// validated the agent's exact attached pin. The marker is intentionally
 /// separate from `Reader` so catalog search, version previews and publication
 /// never receive the bound-skill grant exception.
-struct BoundSkillReader<'a> {
+pub(crate) struct BoundSkillReader<'a> {
     reader: &'a Reader<'a>,
     agent: &'a crate::models::assistant_agent::AssistantAgent,
     root: Option<&'a crate::models::catalog_skill_revision::SkillReference>,
@@ -2125,6 +2125,13 @@ pub(crate) async fn dispatch(
             let selection: skills::Selection = serde_json::from_value(args["selection"].clone())
                 .map_err(|_| AppError::ValidationError("Invalid skill selection".into()))?;
             skills::validate(&selection)?;
+            // Add & start (#2331): the thread's attaching skill card this call
+            // may complete. No read in threads without skill activity.
+            let chain = if name == "set_agent_skills" {
+                crate::services::skill_runs::attach::candidate(db, chat, &agent, &selection).await?
+            } else {
+                None
+            };
             if name == "request_agent_skills"
                 && let Some(result) =
                     acks::allowed_skill_request(db, chat, &args["selection"]).await?
@@ -2132,6 +2139,9 @@ pub(crate) async fn dispatch(
                 return Ok((result, false));
             }
             if agent.skills_revision != selection.expected_revision {
+                if let Some(chain) = &chain {
+                    crate::services::skill_runs::attach::failed(db, chain).await?;
+                }
                 return Err(AppError::Conflict(
                     "Skills changed; reload the current revision".into(),
                 ));
@@ -2177,13 +2187,43 @@ pub(crate) async fn dispatch(
                 }
                 return Ok((acks::refusal(&card), true));
             }
-            match Box::pin(skills::set_for_chat(
+            let outcome = Box::pin(skills::set_for_chat(
                 db, &reader, chat, &agent, &selection, args, &summary,
             ))
-            .await?
-            {
-                Ok(updated) => json!(updated),
-                Err(refusal) => return Ok((refusal, true)),
+            .await;
+            match (outcome, chain) {
+                (Ok(Ok(updated)), chain) => {
+                    let started = match chain {
+                        Some(chain) => {
+                            crate::services::skill_runs::attach::attached(
+                                db,
+                                chat,
+                                &chain,
+                                &updated.skills,
+                            )
+                            .await?
+                        }
+                        None => None,
+                    };
+                    let mut value = json!(updated);
+                    if let Some(started) = started {
+                        value["skill_run"] = started;
+                    }
+                    value
+                }
+                (Ok(Err(refusal)), chain) => {
+                    if let Some(chain) = chain {
+                        crate::services::skill_runs::attach::asked(db, chat, &chain, &refusal)
+                            .await?;
+                    }
+                    return Ok((refusal, true));
+                }
+                (Err(error), chain) => {
+                    if let Some(chain) = chain {
+                        crate::services::skill_runs::attach::failed(db, &chain).await?;
+                    }
+                    return Err(error);
+                }
             }
         }
     };
@@ -2355,6 +2395,7 @@ mod tests {
             platform_origin: None,
             report_to: None,
             with_nyxbot: false,
+            skill_runs: Default::default(),
             org_agent_access: None,
             turn_id: None,
             turn_stopped: false,

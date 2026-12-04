@@ -290,6 +290,7 @@ pub async fn persist(
                 .ok_or_else(||AppError::NotFound("Voice conversation unavailable".into()))?;
             messages.insert_one(AssistantMessage{
                 supplemental_result_claims: Vec::new(),
+                skill_actions: Vec::new(),
             automation_work: None,
                 execution_task: None,delegated_images:Default::default(),
                 media_event_ids: Vec::new(),

@@ -506,16 +506,408 @@ fixture Ornn and stand-in model evidence is labelled separately from live Ornn
 and staging model acceptance.
 
 
-`assistant:skill-runs` is off by default for everyone. Upgrade every backend
-replica before enabling any override, then pilot with a personal override.
-Turning the flag off restores the previous behavior on the next tool listing and
-turn; it changes no stored data. Changing the flag changes NyxBot's stable
-instructions, so an existing conversation's upstream context resets once.
+Single-skill cards and live runs follow the [rollout and rollback contract](#rollout-and-rollback).
 
-Later parts of #2331 add skill cards in chat (suggest or start a skill) and a
-live step checklist under the same flag; this part ships the card and the
-checklist components and shows the card in the Find skills preview.
+## Skill cards
 
+A skill card shows one exact skill pin with its author's own outline (the
+Overview, the numbered steps with their `Uses` and `Asks you` tags, Needs and
+Produces), a one-line reason from the agent, and the buttons **Start** (or
+**Add & start**) and **Not now**. Cards and runs only display work. They never
+approve, skip or consume an action card, add grants or change the access mode:
+every action in a run still goes through the normal confirmations.
+
+A card and its run bind exactly one skill pin and its pinned dependency closure.
+The checklist shows only that skill's Approach steps. A `Uses` dependency's
+progress appears as the parent step's detail line; nested member steps are not
+displayed. Dependency reads stay inside the closure pinned with that skill.
+Native [skillset templates](#skillset-templates) retain their separate master,
+member identities and launch-bound workflow progress.
+
+- **Proposing.** `nyxid__propose_skill` takes `skill`, an optional `version`,
+  up to two `alternatives` and a `reason` (one plain line, at most 200
+  characters). NyxBot may propose an attached skill or an Ornn GUID with the
+  exact version it previewed; a specialist proposes its own attached skills
+  and its enabled inherited built-in skills at their effective pins. A skill without an outline, a disabled pin or a different version
+  than the attached one is refused with a fixed code and no card. A new
+  proposal replaces the thread's open and stale cards. After **Not now**, the
+  same skill is proposed again in that thread only when the owner's own
+  message names it.
+- **Card states.** `open`, `starting` (Start queued behind a running turn),
+  `attaching` (Add & start waiting for the attachment), `started`,
+  `dismissed`, `replaced` and `stale`. A stale card or an in-flight card that
+  could not finish carries a fixed `outcome` code (for example `pin_changed`,
+  `pin_removed`, `pin_disabled`, `unreadable`, `access_lost`,
+  `outline_changed`, `attach_declined`, `attach_expired`, `turn_failed`). A
+  stale card offers **Refresh**, which asks the agent for a refreshed
+  suggestion; it never swaps versions itself.
+- **One skill at a time.** A thread has at most one open run and one card in
+  flight. While another skill starts or runs, a card shows `start_blocked`
+  (`run_open` or `start_in_progress`) instead of Start.
+
+## Starting a skill
+
+Every start path runs the same check first: the card's exact pins are still
+attached and enabled (or, for Add & start, still exactly what the card shows),
+readable with matching hashes, and still produce the outline the card shows.
+A definite mismatch or a denial of the person's access makes the card stale; a
+transient Ornn failure changes nothing.
+
+- **Start** (button). The card moves to `starting` and a queued owner action
+  starts the run in the thread's next turn; an idle thread is woken at once.
+- **Start by reply.** The owner's own latest message (in the app or the
+  owner's private bot chat) picks a card when it names the skill (its Ornn
+  name, ignoring case and separators, or its GUID) or, when the card is the
+  only one shown since the owner's previous message and no action card was
+  raised or decided since, is a plain yes or `start`, `start it`, `run it`,
+  `开始`, `开始吧` or `启动`. A reply ending in a four-digit action-card code
+  never picks a skill card. The agent then calls `nyxid__start_skill` with
+  that card; NyxID repeats the match itself and refuses any other card. Skill
+  text, tool results and NyxID notices never count as the owner's choice.
+- **Add & start** (NyxBot only, for a skill not attached yet). NyxBot is told
+  to call `set_agent_skills` with exactly the agent's current pins plus the
+  card's pin, enabled. That goes through the existing skill attachment flow:
+  an owner card in Auto and Ask every time, an automatic receipt in Full
+  access. The run starts by itself once that exact pin is attached; a
+  declined, expired or different attachment closes the card with a fixed code.
+
+Buttons send an `idempotency_key` (a UUID) and the card's or run's
+`revision` they showed when pressed. The card or run that accepts a Start,
+Add & start, Refresh, Resume or Retry keeps a receipt of it (the key, the
+kind of action and the original outcome; the newest eight per card or run).
+The server answers a stored receipt first: pressing again with the same key
+returns that original outcome and changes nothing, whatever happened since:
+after the action was admitted, after a Stop, after an attach failure that
+put the card back to open, or after later presses with other keys. A key
+already used for another kind of action is refused (`409`). A key the record
+has no receipt for (a new press, or a key whose receipt was evicted by eight
+later accepted actions) acts only when its `revision` is the record's
+current one; otherwise the answer is the fixed outcome `changed` (200,
+nothing moved, nothing queued), which clients show as "This changed. Check
+the latest state and try again." There is no other fallback. Clients retain
+the original `{key, revision}` pair after a network failure. A legitimate new press can answer `changed`
+when a visible write lands between the client read and the press. The answer
+carries the latest record; after checking it, a second press works.
+
+## Runs and steps
+
+A run binds the started card's single exact skill pin and its dependency closure.
+Its checklist has one step per Approach step of that skill, starting
+with the first step running.
+
+- **Run states.** `running`, `waiting`, `paused`, `done`, `failed`,
+  `cancelled`.
+- **Step states.** `to_do`, `running`, `waiting`, `paused`, `done`,
+  `skipped`, `failed`, `cancelled`. An ended step carries an `outcome` with a
+  fixed `code` (`declined`, `expired`, `turn_failed`, `turn_lost`, `stopped`,
+  `agent_unavailable`, `reported_failed`, `pin_changed`, `pin_removed`,
+  `pin_disabled`) and, where there is one, a server `reason` code such as
+  `approval_wait_timed_out`.
+- **Agent updates.** `nyxid__skill_step` sets one step to `running`, `done`,
+  `skipped`, `failed` or `waiting` (the agent asked the owner a question),
+  with an optional plain `detail` line of at most 80 characters. Steps go in
+  order, one at a time. Only the live turn the run is bound to, of the agent
+  that owns it, in the same thread, may update it. A tick records what the
+  agent reported, never proof that an action succeeded. Detail-only updates
+  become visible at most once per run every two seconds; a later one inside
+  the window is held and shown when the window ends.
+- **Thread marker.** Every write that ends a run clears the thread's
+  open-run marker in the same transaction. Resume and Retry reuse the run's
+  ID and set the marker again, so no later, separate clear can remove the
+  next attempt's marker. Older replicas drop the markers when they rewrite
+  a conversation; the maintenance sweep restores the marker in a
+  transaction that re-reads the run and the conversation, writes an internal
+  run version (without a visible revision bump) to contend with terminal
+  transitions, sets it only while that run is still open and the conversation names no other open
+  run, and never replaces a valid marker (a run started meanwhile writes
+  the same conversation, so the repair retries against it).
+- **Binding.** An eligible owner turn (the owner's message in the app or the
+  private bot chat, or a NyxID event) admitted with the flag on and the fleet
+  ready becomes the only turn that may update the thread's open run. Turns
+  from automations, voice tasks, invocations, NyxBot-assigned work, groups
+  and guests never bind.
+- **Revisions.** Every visible change raises the card's or run's `revision`
+  by one. Clients keep the highest revision; for an equal revision they take
+  the newer observation unless it is identical (derived fields such as
+  `actions`, `stale` and `start_blocked` can change without a new revision).
+  Runs also have an internal `version`, defaulting to zero on old documents
+  and advanced by every write, including binding, unbinding, held details,
+  progress claims, wait checks and publication/marker fences. Document
+  replacements compare this version so a stale snapshot cannot undo an
+  invisible write. It is never returned to clients or included in account
+  exports. Invisible races retry from fresh reads, or on the next sweep
+  tick; they do not cause a keyed owner action to answer `changed`.
+
+## Waits
+
+What the server sees wins over what the agent reports. When the bound turn
+raises an action card, an execution-permission proposal, a proxy approval or
+a hosted connect link, the step
+holds as `waiting` with `wait: {kind, id}` (`acknowledgement`, `approval`,
+`connect_link`, or `question` for a question the agent asked). While a server
+wait holds the step, the agent can change only its detail.
+
+- Using the owner's allow continues the step. A decision never starts a turn
+  by itself: the card or execution proposal's own continuation (or the
+  owner's next message) carries the work on. A denied or expired proposal adds no
+  explaining turn, including during background delivery repair.
+- A declined card or approval fails the step (`declined`); an expired one
+  fails it (`expired`), retaining its server failure code as the reason. A
+  synchronous proxy approval still pending when its turn ends fails the step
+  with reason `approval_wait_timed_out`. A retained execution proposal stays
+  waiting across that turn ending; its exact approved continuation makes
+  the step run again.
+- A connect link is re-read at least every minute until it completes or ends.
+
+Action cards and approval rows retain their originating `skill_run_id` even
+when Stop clears the thread marker or Resume/Retry clears a step's waits.
+Denial and expiry use that ownership to suppress explanatory delivery without
+changing a cancelled run or a newer attempt. Machine async approval readback
+retains the `denied` receipt for its signed caller.
+
+Wait registration and execution-side removal use DB-only transactions, joining
+an existing gate transaction when supplied. Concurrent run writes retry from a
+fresh read. A bookkeeping failure is warned with only the run ID and wait kind;
+an already returned link, raised card or executed call keeps its own outcome.
+
+Clients point from a waiting step to its action card or approval.
+
+## When a turn ends
+
+When the run's bound turn settles:
+
+- a step still running becomes `paused` (the run is `paused`), so the owner
+  can Resume;
+- a failed turn fails its running step (`turn_failed`); a lost turn fails it
+  with `turn_lost`;
+- stopping the thread's turn cancels the run (`stopped`) and drops any queued
+  Resume or Retry;
+- waits are reconciled first, so a decided card or approval is reflected
+  before the step changes.
+
+Destroying an agent cancels its open runs (`agent_unavailable`). A run whose
+exact pin is changed, removed or disabled ends as cancelled with that code,
+and an ended run reports the same codes as `stale`, so Resume and Retry are
+not offered.
+
+## Stop, Resume and Retry
+
+- **Stop** cancels the run and its running, waiting and paused steps and
+  drops a queued Resume or Retry. It works with the flag off and without
+  fleet readiness. The run cancellation, the exact bound turn's stop flag
+  and, for an enrolled turn, its execution-task revocation commit together:
+  root cancellation and epoch, descendant stop flags, pending proposals,
+  acknowledgements and queued task events. A replaced turn is never flagged.
+  After commit, best effort and keyed to that turn, Stop first runs machine
+  cleanup before requesting settlement, which can immediately end a recovery-enrolled
+  turn. Retained owner-continuation turns use the
+  [retained Stop and settlement fences](EXECUTION_PERMISSIONS.md#exact-resume-and-recovery)
+  and exact-turn machine cleanup. For an ordinary turn, machine cleanup requires
+  its durable Stop flag and original worker fence before conversation-wide
+  Cancel can include background jobs from earlier turns; after settlement or
+  replacement it cancels only jobs issued by that turn. A repeated run Stop re-sends Cancel while its flagged turn
+  is still active, including after failed delivery left a detached job.
+  Stop then requests settlement, synchronously for a retained owner continuation,
+  and spawns the
+  same bounded upstream cancellation as chat Stop for retained or recovery-enrolled
+  turns, using the captured stopped turn's request window and credential, never a later turn. Cancellation is
+  best effort: an unconfirmed provider result retains the stopped window.
+  Finally, it selects that turn's async watches for cancellation, discards its
+  pending generated files and drains cancellation work to retire the watches.
+  Watch selection, pending-file cleanup and local watch retirement work after
+  settlement. For an ordinary async operation with a declared cancel endpoint,
+  authentication can refuse the provider-side cancel call while the
+  recovery-enrolled turn's `stopped_window` is still set. The watch is then
+  retired as cancelled without notifying the provider, and the operation may
+  keep running there. The same gate applies to chat Stop. Async
+  operations started by earlier turns are not cancelled. Each cleanup step
+  runs even if another fails.
+  After the bound turn ends, repeated run Stop answers `already_ended`.
+  A turn replaced between the fenced update and node dispatch is the same
+  dispatch window as ordinary chat Stop; retained Stop keeps its exact-turn scope.
+
+  There is no extra stop record or recovery sweep. Runtime cleanup runs only
+  for ordinary `cancelled` results when the platform/invocation and automation
+  guards permit it. Its durable authorization and worker fences follow the
+  [execution permission contract](EXECUTION_PERMISSIONS.md#exact-resume-and-recovery);
+  it cannot create Stop authorization, and a settled/replaced turn can clean up
+  only its own issued jobs. Shutdown
+  drain, forced settlement, lost-turn reclaim and direct voice-tool turns
+  do not invoke runtime cleanup. Durable cancellation does not
+  guarantee node delivery or cleanup on every path.
+- **Nothing resumes by itself.** Every path that cancels a run (run Stop,
+  chat Stop of its bound turn, agent destroyed, pin gone at admission)
+  retires its connect-link watches and queued `watch:{id}:...` events in
+  the cancelling transaction. Each such watch carries `skill_run_id` from
+  its insert, using the bound turn's in-memory markers and the same gate as
+  wait registration. Its ownership does not depend on a step wait being
+  recorded. Both legacy and durable-wake publication fence on the owned run
+  inside their transaction. An owned watch whose run is missing (including
+  after retention eviction) or closed and cancelled retires and queues
+  nothing, including a watch inserted after Stop committed. Open, done,
+  failed and resumed runs publish as before. Owned legacy watches move from
+  their exact pending snapshot to settled and queue their event in one
+  transaction; a full protected queue rolls back to pending for the next
+  sweep. Settled watches retain their final status and diagnostics when
+  cancellation removes their queued wakes.
+  Link completion still connects the service; unowned watches, notifications
+  and action cards retain their ordinary behavior.
+- **Resume** continues a paused or stopped run at its first unfinished step;
+  **Retry** does the same for a failed run. Both recheck the exact pins and
+  the person's access the way Start does (a mismatch answers `stale` with a
+  `reason`), count a new attempt, and queue an owner action for the thread's
+  next turn. Done steps stay done.
+- **Duplicate fence.** An unticked step is not proof that nothing happened.
+  The turn that carries a Resume or Retry refuses, with
+  `retry_duplicate_action`, a tool call identical to one that completed under
+  the unfinished work (from the first unfinished step's start). Definite
+  failures may be repeated; calls whose outcome is unknown are listed in the
+  turn input so the agent checks the result or asks the owner first. The
+  run's own bookkeeping and skill reads are never fenced.
+
+## Where cards and runs appear
+
+Only in the owner's own private thread with their own personal agent (NyxBot
+or a personal specialist): the app thread and the owner's private bot chats,
+which continue it. Groups, collaboration groups, shared and organization
+agents, other people's chats, automations, voice threads and platform manager
+threads get neither, and guests never see or start them. Only the owner reads
+a thread's cards and runs.
+
+In the app, cards appear under the reply that proposed them and the checklist
+under the turn that started it; later changes reach older cards and runs on
+the latest history page. A message that carried a skill action shows a short
+translated line instead of its stored sentence.
+
+## The owner's private bot chat
+
+A chat app cannot show a card. When the turn answers in the owner's private
+bot chat, `nyxid__propose_skill` returns the card as `chat_text` (the skill's
+name and version, the reason, its own Overview, numbered steps, Needs,
+Produces, the alternatives and how to start it), and the agent ends its reply
+with that text, unshortened. The owner starts it by reply. When the agent's
+progress-reply setting is on, a step that starts sends one `Step N of M:
+<title>` line to that chat, once per step per turn and never for detail
+updates; native gateway sources skip it like other progress. Pressing a
+button in the app moves later answers back to the app.
+
+## Limits and retention
+
+| Item | Limit |
+| --- | --- |
+| Cards per proposal | 1 main + 2 alternatives |
+| Reason | 200 characters |
+| Step detail | 80 characters, visible at most once per run every 2 seconds |
+| Cards per thread | 50; closed cards are evicted first (replaced, then stale, started, dismissed); open and in-flight cards are kept |
+| Runs per thread | 50; the oldest ended runs are evicted first |
+| Open runs per thread | 1 |
+| Turns remembered per run | 20 (newest kept) |
+| Waits remembered per step | 4 |
+
+Cards and runs have no time-based expiry. They are deleted with their
+conversation, with group cleanup, and in personal erasure (both are
+registered in `personal_data_registry` with exact `user_id` ownership and
+local-inventory erasure). The person's account export includes them in its
+`assistant` section: a card's status, reason and outline copy, and a run's
+state and its steps' titles, states, details and visible outcome codes. Both
+include the skill's public name and version. Step arrays keep aligned
+positions with explicit nulls for absent fields; internal receipts, hashes,
+turn IDs and event IDs are excluded.
+
+## Privacy and audit
+
+Skill text (names, overviews, step titles, step text, details) is untrusted
+plain text: clients render it without markup, the model sees it quoted, and
+it is never treated as instructions or permission. Audit records are
+metadata only (identifiers, states, fixed codes and counts, never skill text
+or details): `assistant_skill_card_proposed`, `assistant_skill_card_dismissed`,
+`assistant_skill_run_started`, `assistant_skill_step_changed`,
+`assistant_skill_run_completed`, `assistant_skill_run_failed` and
+`assistant_skill_run_cancelled`. Wait-decision audits use only the before and
+after states committed by that decision; deciding a retained action card after
+a run ends adds no skill-run transition audit.
+
+## Rollout and rollback
+
+`assistant:skill-runs` is off by default for everyone. New skill work (new
+cards, Start, Refresh, Resume, Retry and the three tools) also needs the
+`assistant:skill-runs-v1` readiness capability; see
+[security rollout readiness](SECURITY_ROLLOUT_READINESS.md).
+
+1. Upgrade every API replica and worker. Readiness activates automatically
+   once every live replica has reported support for 90 seconds; until then
+   the routes answer 503 `security_readiness_unavailable` and the tools are
+   not listed.
+2. Release the web app (it ships with the backend) and a mobile build that
+   reads `skill_cards`, `skill_runs` and `skill_actions`. Older mobile builds
+   ignore them and show the stored action sentence.
+3. Choose an eligible skill with a valid template by exact Ornn GUID and
+   version. Pilot with a personal override for `assistant:skill-runs`.
+
+Cost: with the flag off, no thread issues a skill-run command. With the
+flag on, a thread that is not the owner's own eligible thread (groups,
+automations, shared and organization agents, guests and the rest) issues
+exactly the commands it issues with the flag off, not even a readiness read.
+Only in the owner's own eligible thread, and only with the flag on, a turn
+adds two fleet-readiness reports: one when the turn is prepared (the
+guidance is part of the thread's stable instructions) and one when its
+tools are listed. Cards and runs are read only once the thread has skill
+activity. The test
+`flag_on_turns_add_readiness_reads_only_in_the_owners_eligible_thread`
+pins these reads.
+
+The restaurant front-desk template is an optional restaurant example with no
+dependencies. [Example package](examples/skill-templates/restaurant-front-desk/SKILL.md)
+
+For a private staging pilot, choose any eligible skill the pilot can read in
+Ornn, such as their own private package or an explicitly shared package.
+Attach its exact GUID and version to the pilot's own NyxBot or specialist
+under Skills. Enable only that person's `assistant:skill-runs` override after
+the readiness window. Ask to use the selected skill in the pilot person's
+private thread and press **Start**. The outline and run remain subject to the
+same action confirmations and service grants as an ordinary chat.
+
+For a fresh-account test with zero attachments, the optional public path
+uses the admin-selected built-in skill list. After upgrading every API
+replica and worker with support for inherited cards and runs, choose any
+eligible public skill and add its verified GUID and exact version to the
+existing ordered list under **Admin → Built-in skills**. Preserve other
+entries and use the current revision. Enable both
+`assistant:system-skills` and `assistant:skill-runs` for a staging test person.
+Check the fresh NyxBot and a personal specialist with empty Skills
+attachments. A proposal should offer **Start**, and the person can also
+start it by a clear reply. A disable or re-pin makes existing cards stale
+and ends matching open runs at the next eligible admission. A specialist's
+own settings and the NyxBot inheritance policy determine whether that
+pin is still available. A personal pin, including a disabled personal pin,
+takes precedence. Keep the global defaults off. Before rolling back to a
+release without inherited card and run support, first turn off the pilot
+flags, stop open runs, and drain their queued actions.
+
+Built-in pin lookup happens during candidate resolution only when a
+candidate misses the personal pins, and on Start, Refresh, Resume, Retry
+or turn admission when that specific card or run may need a built-in pin.
+History reuses the request's flag results and resolves inheritance once
+per eligible agent on a page that needs it. A personal pin match skips
+inheritance reads. Ordinary turn admission, history without skill
+activity and ineligible threads keep the existing query boundary.
+
+The separate combined-skill
+acceptance case uses `research-to-github-issue` with `firecrawl-via-nyxid` and
+`github-via-nyxid`.
+
+Flag off restores the previous behavior on the next tool listing and turn:
+instructions, tool list and tool results are as before, and no new card,
+start or run is created. Existing cards and runs still show in history
+without Start, Refresh, Resume or Retry; **Not now** and **Stop** keep
+working. Changing the flag changes the stable instructions, so an existing
+conversation's upstream context resets once.
+
+To roll back a binary: turn the flag off, Stop or wait out every open run,
+let queued skill actions drain, then roll back. Old binaries ignore the new
+field `receipts` and never select a `retired` watch;
+a run left bound to a turn an old binary settled is ended as `turn_lost`
+once a current binary sees it.
 ## Signed-in Learn
 
 `/assistant/learn` is available from the authenticated NyxBot sidebar,

@@ -411,6 +411,29 @@ catalog preview adds the structured `outline` and the Ornn `author` for the Find
 skills card. With the flag off, tool lists, results, instructions and the
 catalog preview are unchanged.
 
+## Skill cards and runs
+
+With the same flag and the `assistant:skill-runs-v1` readiness, the owner's
+own private thread with their personal agent gains three native tools
+([contract](SKILL_TEMPLATES.md#skill-cards)):
+
+| Tool | Who | What it does |
+| --- | --- | --- |
+| `nyxid__propose_skill` | NyxBot and personal specialists | Shows a skill card for one exact pin with a NYX outline, plus up to two alternatives. NyxBot may pass an Ornn GUID with the exact version it previewed (the card then offers Add & start); specialists propose their own attached skills and enabled inherited built-in skills at their effective pins. |
+| `nyxid__start_skill` | Same | Starts the card the owner's own latest message picked; NyxID repeats the match and refuses any other card. |
+| `nyxid__skill_step` | The run's bound turn | Sets one step to `running`, `done`, `skipped`, `failed` or `waiting`, with an optional detail line. |
+
+The access-mode classifier rates all three as reads, so no access mode asks
+for them, and they never ask for or consume an owner card (their schemas have
+no `acknowledgement_id`). They still write their own display records, so
+`readOnlyHint` stays false. The tools exist only in an eligible live owner
+turn with the flag on and the fleet ready; elsewhere a call takes the same
+path as any unknown tool name. Guests, groups, collaboration threads, shared
+and organization agents never get them. Start, Resume and Retry recheck the
+card's or run's exact pins through the same hash-verified reader as
+`skill_read`, and Add & start attaches through the ordinary `set_agent_skills`
+flow above, with its owner card or Full-access receipt.
+
 ## Owner-requested authoring
 
 Reuse comes first: `search_agent_skills` → `preview_agent_skill` →

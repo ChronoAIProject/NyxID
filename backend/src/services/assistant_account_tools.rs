@@ -404,6 +404,15 @@ pub async fn virtual_service_for(
             .unwrap_or(false)
     {
         super::skill_outline::extend_tools(&mut service.endpoints);
+        // Skill cards (#2331): the same flag lookup, then fleet readiness, for
+        // the owner's own threads in an eligible live owner turn only.
+        if super::skill_runs::chat_eligible(chat)
+            && super::skill_runs::fleet_ready(db).await.unwrap_or(false)
+        {
+            service
+                .endpoints
+                .extend(super::assistant_team_tools::skill_run_endpoints());
+        }
     }
     service
 }

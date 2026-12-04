@@ -872,3 +872,141 @@ mod tests {
         crate::test_utils::drop_test_database(db).await;
     }
 }
+
+#[cfg(test)]
+mod skill_run_integration_tests {
+    use super::*;
+    use crate::services::{
+        assistant_nyxagent as engine,
+        skill_runs::{self, cards, tests as harness},
+    };
+
+    #[tokio::test]
+    async fn gallery_opening_remains_separate_from_skill_actions_and_supports_cards() {
+        for enabled in [false, true] {
+            let (mut f, ornn) = harness::ready(
+                &format!("gallery_skill_run_{enabled}"),
+                &[harness::RESEARCH],
+            )
+            .await;
+            if !enabled {
+                harness::disable(&f).await;
+            }
+            harness::settle(&f, None).await;
+            let pin = ornn.reference(harness::RESEARCH);
+            let template = fixture_template(
+                &f.state.db,
+                "research-test",
+                serde_json::from_value(serde_json::json!({
+                    "skillId": pin.skill_id,
+                    "version": pin.version,
+                    "sha256": pin.sha256,
+                    "title": "Research"
+                }))
+                .unwrap(),
+            )
+            .await;
+            let id = conversation_id(
+                &f.owner,
+                "research-test",
+                &uuid::Uuid::new_v4().simple().to_string(),
+            )
+            .unwrap();
+            prepare(
+                &f.state.db,
+                &f.state.encryption_keys,
+                &crate::services::audit_service::AuditActor::from_auth_user(&f.auth),
+                &id,
+                "research-test",
+                &template,
+                skills::Preview {
+                    reference: pin,
+                    description: "Research".into(),
+                    size_bytes: 1,
+                    skill_md: None,
+                    author: None,
+                },
+            )
+            .await
+            .unwrap();
+            f.row = engine::get(&f.state.db, &f.owner, &id).await.unwrap();
+            for _ in 0..team::EVENT_TURNS_PER_HOUR {
+                assert!(
+                    crate::services::coordination_service::RateWindowStore::admit(
+                        &f.state.db,
+                        "assistant_event_turns",
+                        &f.owner,
+                        team::EVENT_TURNS_PER_HOUR,
+                        std::time::Duration::from_secs(3600),
+                    )
+                    .await
+                    .unwrap()
+                    .allowed
+                );
+            }
+            let opening = harness::event_turn(&f).await.unwrap();
+            let turn = opening.active_turn.as_ref().unwrap();
+            assert_eq!(turn.events.len(), 1);
+            assert_eq!(turn.events[0].kind, EVENT);
+            assert!(!opening.skill_activity);
+            assert!(!turn.owner_choice);
+            if enabled {
+                let proposed = harness::propose(
+                    &f,
+                    &ornn,
+                    serde_json::json!({"skill":harness::RESEARCH,"reason":"Fits"}),
+                )
+                .await
+                .unwrap();
+                let card_id = proposed["cards"][0]["card_id"].as_str().unwrap();
+                let card = cards::get(&f.state.db, &f.owner, &id, card_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let agent = team::agent_for_conversation(&f.state.db, &opening)
+                    .await
+                    .unwrap();
+                let plan = cards::check_pins(&ornn, &ornn, &agent, &card)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    cards::queue_start(&f.state.db, &card, plan, &uuid::Uuid::new_v4().to_string())
+                        .await
+                        .unwrap(),
+                    cards::Outcome::Queued
+                );
+                let next = harness::event_turn(&f).await.unwrap();
+                assert_eq!(next.active_turn.as_ref().unwrap().events.len(), 1);
+                assert_eq!(
+                    next.active_turn.as_ref().unwrap().events[0].kind,
+                    skill_runs::EVENT_KIND
+                );
+                assert!(next.open_skill_run_id.is_some());
+                let budget = f
+                    .state
+                    .db
+                    .collection::<crate::models::coordination::RateWindowRecord>(
+                        crate::models::coordination::RATE_WINDOW_COLLECTION_NAME,
+                    )
+                    .find_one(doc! {"namespace":"assistant_event_turns"})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(budget.count, team::EVENT_TURNS_PER_HOUR as i64);
+            } else {
+                let messages = engine::messages(&f.state.db, &f.owner, &id, 100, None)
+                    .await
+                    .unwrap();
+                assert!(messages[0].text.contains(NOTICE));
+                assert!(messages[0].skill_actions.is_empty());
+                assert!(
+                    skill_runs::runs::for_history(&f.state.db, &f.owner, &id, &[], None)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            f.state.db.drop().await.unwrap();
+        }
+    }
+}

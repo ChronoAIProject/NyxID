@@ -1172,6 +1172,69 @@
       }
     }
   ],
+  "assistant_skill_cards": [
+    {
+      "_id": "d8b4034e-403c-40c7-8080-68f3c3ffd453",
+      "user_id": "22345678-1234-4123-8123-123456789abc",
+      "conversation_id": "nyxa-da066d136d6f4802948369b19777b2d4",
+      "agent_id": "58bfb222-979f-4960-87d8-bd3fdf67097c",
+      "turn_id": "157c0415-3599-4b79-a532-6c8769f5dfe8",
+      "proposal_id": "d291d768-a64d-491b-ab6d-c85caffefc5f",
+      "role": "main",
+      "position": 0,
+      "skill": {
+        "source": "ornn",
+        "skill_id": "6f4c1d3e-1111-4222-8333-944455556666",
+        "name": "research-to-github-issue",
+        "version": "1.0",
+        "sha256": "b3c01057f38507c45e766d7b3ca08b9df2669979d866a93c02e35460bc9f66c6",
+        "dependencies": []
+      },
+      "attached_at_proposal": true,
+      "outline": {
+        "overview": "Give me a topic and a repository; you get one GitHub issue.",
+        "steps": [
+          {
+            "id": "step-1",
+            "title": "Agree the question",
+            "text": "I restate the topic.",
+            "asks_you": true
+          },
+          {
+            "id": "step-2",
+            "title": "Research it",
+            "text": "I read the most relevant pages."
+          },
+          {
+            "id": "step-3",
+            "title": "Open the issue",
+            "text": "I create it and send you the link."
+          }
+        ],
+        "needs": "GitHub.",
+        "produces": "one GitHub issue link."
+      },
+      "reason": "It fits this task",
+      "status": "started",
+      "active": false,
+      "revision": 2,
+      "created_at": {
+        "$date": {
+          "$numberLong": "1794943199287"
+        }
+      },
+      "updated_at": {
+        "$date": {
+          "$numberLong": "1794943199351"
+        }
+      },
+      "attach_check_at": null,
+      "attach_turn_id": null,
+      "outcome": null,
+      "run_id": "70418923-0d6b-4805-b383-417a20894e09",
+      "start_kind": "reply"
+    }
+  ],
   "assistant_skill_draft_attempts": [
     {
       "_id": "fixture-value",
@@ -1182,6 +1245,105 @@
       "created_at": {
         "$date": {
           "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
+  "assistant_skill_runs": [
+    {
+      "_id": "70418923-0d6b-4805-b383-417a20894e09",
+      "user_id": "22345678-1234-4123-8123-123456789abc",
+      "conversation_id": "nyxa-da066d136d6f4802948369b19777b2d4",
+      "agent_id": "58bfb222-979f-4960-87d8-bd3fdf67097c",
+      "card_id": "d8b4034e-403c-40c7-8080-68f3c3ffd453",
+      "skill": {
+        "source": "ornn",
+        "skill_id": "6f4c1d3e-1111-4222-8333-944455556666",
+        "name": "research-to-github-issue",
+        "version": "1.0",
+        "sha256": "b3c01057f38507c45e766d7b3ca08b9df2669979d866a93c02e35460bc9f66c6",
+        "dependencies": []
+      },
+      "start_kind": "reply",
+      "state": "failed",
+      "open": false,
+      "steps": [
+        {
+          "id": "step-1",
+          "title": "Agree the question",
+          "asks_you": true,
+          "state": "done",
+          "started_at": {
+            "$date": {
+              "$numberLong": "1794943199351"
+            }
+          },
+          "running_since": {
+            "$date": {
+              "$numberLong": "1794943199351"
+            }
+          },
+          "ended_at": {
+            "$date": {
+              "$numberLong": "1794943199361"
+            }
+          }
+        },
+        {
+          "id": "step-2",
+          "title": "Research it",
+          "state": "failed",
+          "detail": "No usable sources",
+          "outcome": {
+            "code": "reported_failed"
+          },
+          "started_at": {
+            "$date": {
+              "$numberLong": "1794943199367"
+            }
+          },
+          "running_since": {
+            "$date": {
+              "$numberLong": "1794943199367"
+            }
+          },
+          "ended_at": {
+            "$date": {
+              "$numberLong": "1794943199375"
+            }
+          }
+        },
+        {
+          "id": "step-3",
+          "title": "Open the issue",
+          "state": "to_do"
+        }
+      ],
+      "turn_id": "093de03b-9e5e-45ee-a188-7fe55555a131",
+      "started_turn_id": "093de03b-9e5e-45ee-a188-7fe55555a131",
+      "turn_ids": [
+        "093de03b-9e5e-45ee-a188-7fe55555a131"
+      ],
+      "attempts": 1,
+      "detail_at": {
+        "$date": {
+          "$numberLong": "1794943199375"
+        }
+      },
+      "revision": 4,
+      "created_at": {
+        "$date": {
+          "$numberLong": "1794943199351"
+        }
+      },
+      "updated_at": {
+        "$date": {
+          "$numberLong": "1794943199375"
+        }
+      },
+      "ended_at": {
+        "$date": {
+          "$numberLong": "1794943199375"
         }
       }
     }

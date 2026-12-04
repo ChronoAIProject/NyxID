@@ -2444,11 +2444,11 @@ async fn supplemental_native_progress_leaves_primary_replay_intact() {
         service.slug = GATEWAY_SLUG.into();
         service.base_url = gateway.uri();
         state.db.collection::<DownstreamService>(SERVICES).insert_one(service).await.unwrap();
-        for purpose in [supplemental::Purpose::CheckingNotice, supplemental::Purpose::CapacityNotice, supplemental::Purpose::MachineDesktopNotice] {
+        for purpose in [supplemental::Purpose::CheckingNotice, supplemental::Purpose::CapacityNotice, supplemental::Purpose::MachineDesktopNotice, supplemental::Purpose::SkillProgress] {
             deliver_to_for(&state, &conversation, origin, "progress", None, purpose).await;
         }
         let requests = gateway.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert!(requests.iter().all(|request| {
             request.method.as_str() == "GET"
                 && request.url.path() == "/events/opaque-native-ref/side-messages"
@@ -2458,7 +2458,7 @@ async fn supplemental_native_progress_leaves_primary_replay_intact() {
         let event = state.db.collection::<NyxbotEvent>(EVENTS).find_one(doc!{"_id":&stored.event_key}).await.unwrap().unwrap();
         assert_eq!(event.delivery.unwrap().state, "replay");
         let audits: Vec<bson::Document> = state.db.collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME).find(doc!{"event_type":"nyxbot_channel_supplemental_delivery"}).await.unwrap().try_collect().await.unwrap();
-        assert_eq!(audits.len(), 3);
+        assert_eq!(audits.len(), 4);
         for audit in audits { assert_eq!(audit.get_document("event_data").unwrap().get_str("reason"), Ok("native_progress_unsupported")); }
         wiremock::Mock::given(wiremock::matchers::path("/events/opaque-native-ref/replies"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"delivery":{"outcome":"confirmed"}})))

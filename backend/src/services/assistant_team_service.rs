@@ -1056,6 +1056,8 @@ async fn create_thread_with_kind(
         reply_channel: None,
         reply_channel_meta_grant: None,
         deliver_also: Vec::new(),
+        skill_activity: false,
+        open_skill_run_id: None,
     };
     let collection = db.collection::<AssistantConversation>(CONVERSATIONS);
     collection.insert_one(&row).session(&mut *session).await?;
@@ -1895,6 +1897,35 @@ pub async fn update_agent(
     .await
 }
 
+#[cfg(test)]
+pub async fn set_channel_checking_notice(
+    db: &Database,
+    actor: &str,
+    id: &str,
+    enabled: bool,
+) -> AppResult<AssistantAgent> {
+    let audit_actor = audit_service::AuditActor {
+        user_id: actor.into(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    };
+    patch_agent(
+        db,
+        &audit_actor,
+        id,
+        AgentPatch {
+            name: None,
+            description: None,
+            style: AgentStyle::default(),
+            policy: AgentPolicy::default(),
+            checking_notice: Some(enabled),
+        },
+    )
+    .await
+}
+
 pub struct AgentPatch<'a> {
     pub name: Option<&'a str>,
     pub description: Option<&'a str>,
@@ -2663,7 +2694,7 @@ pub async fn destroy(db: &Database, owner: &str, agent_id: &str) -> AppResult<As
     let db_owned = db.clone();
     let owner_owned = owner.to_owned();
     let agent_id = agent_id.to_owned();
-    let (agent, _children) = session
+    let (agent, _children, skill_audits) = session
         .start_transaction()
         .and_run2(async move |session| {
             let db = &db_owned;
@@ -2769,7 +2800,13 @@ pub async fn destroy(db: &Database, owner: &str, agent_id: &str) -> AppResult<As
                     )
                     .await?;
                 }
-                Ok((agent, children))
+                let skill_audits = Box::pin(
+                    super::skill_runs::lifecycle::agent_destroyed_in_session(
+                        db, session, &agent.id,
+                    ),
+                )
+                .await?;
+                Ok((agent, children, skill_audits))
             }
             .await;
             transactions::transaction_result(operation)
@@ -2783,6 +2820,7 @@ pub async fn destroy(db: &Database, owner: &str, agent_id: &str) -> AppResult<As
         serde_json::json!({"agent_id": &agent.id, "owner_id": &agent.user_id}),
     )
     .await;
+    super::skill_runs::steps::emit(db, owner, None, &skill_audits).await;
     Ok(agent)
 }
 

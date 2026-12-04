@@ -125,6 +125,10 @@ pub async fn claim(
     let context = (db.clone(), watch.clone(), set);
     super::super::transaction_service::run_db_only(db, &context, |tx, (db, watch, extra)| {
         Box::pin(async move {
+            if super::super::nyxbot_watch_service::retire_cancelled_run_watch(db, tx, watch).await?
+            {
+                return Ok(None);
+            }
             let mut filter = snapshot(watch);
             filter.insert("status", "pending");
             let Some(claimed) = db
@@ -184,6 +188,9 @@ pub async fn settle(
     );
     super::super::transaction_service::run_db_only(db, &context, |tx, (db, watch, kind, error, base_url)| {
         Box::pin(async move {
+            if super::super::nyxbot_watch_service::retire_cancelled_run_watch(db, tx, watch).await? {
+                return Ok(false);
+            }
             let mut filter = snapshot(watch);
             filter.insert("status", "claimed");
             filter.insert("wake_claim.id", watch.wake_claim.as_ref().map(|c| c.id.clone()));

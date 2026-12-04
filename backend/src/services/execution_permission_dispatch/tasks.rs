@@ -594,46 +594,79 @@ pub(crate) fn settle<'a>(
     })
 }
 
+/// Stop's transaction body, shared with a bound skill run's cancellation.
+/// A turn without enrollment adds only the existing exact-turn flag write.
+pub(crate) async fn stop_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    row: &AssistantConversation,
+) -> AppResult<()> {
+    let Some(turn) = row.active_turn.as_ref() else {
+        return Ok(());
+    };
+    let Some(task) = turn.execution_task.as_ref() else {
+        return Ok(());
+    };
+    let changed = db
+        .collection::<Document>("assistant_conversations")
+        .update_one(
+            doc! {"_id":&row.id,"user_id":&row.user_id,"active_turn.turn_id":&turn.turn_id},
+            doc! {"$set":{"active_turn.stop_requested":true}},
+        )
+        .session(&mut *session)
+        .await?;
+    if changed.matched_count == 1 {
+        db.collection::<Document>(collection(&task.task)).update_one(
+                    doc! {"_id":&task.task.root_id,"execution_task.epoch":task.epoch},
+                    doc! {"$set":{"execution_task.cancelled":true},"$inc":{"execution_task.epoch":1_i64}})
+                    .session(&mut *session).await?;
+        let reference = bson::to_bson(&task.task).map_err(encoding)?;
+        db.collection::<Document>("assistant_conversations").update_many(
+                    doc! {"user_id":&row.user_id,"active_turn.execution_task.task":&reference,"active_turn.execution_task.epoch":task.epoch},
+                    doc! {"$set":{"active_turn.stop_requested":true},"$inc":{"authority_fence":1_i64}}).session(&mut *session).await?;
+        super::proposals::cancel_in_session(
+            db,
+            session,
+            doc! {"user_id":&row.user_id,"execution_proposal.v1.task.task":&reference},
+            "task_stopped",
+        )
+        .await?;
+        db.collection::<Document>("assistant_acknowledgements").update_many(
+                    doc! {"user_id":&row.user_id,"execution_task.task":&reference,"execution_task.epoch":task.epoch,"status":{"$in":["pending","allowed"]}},
+                    doc! {"$set":{"status":"expired","expires_at":bson::DateTime::now(),"expiry_reason":"task_stopped"}}).session(&mut *session).await?;
+        db.collection::<Document>("assistant_conversations").update_many(
+                    doc! {"user_id":&row.user_id,"pending_events.execution_task.task":&reference},
+                    doc! {"$pull":{"pending_events":{"execution_task.task":&reference,"execution_task.epoch":task.epoch}}}).session(&mut *session).await?;
+    }
+    Ok(())
+}
+
 pub(crate) fn stop<'a>(
     db: &'a Database,
     row: &'a AssistantConversation,
 ) -> futures::future::BoxFuture<'a, AppResult<()>> {
     Box::pin(async move {
-        let Some(turn) = row.active_turn.as_ref() else {
+        if row
+            .active_turn
+            .as_ref()
+            .and_then(|turn| turn.execution_task.as_ref())
+            .is_none()
+        {
             return Ok(());
-        };
-        let Some(task) = turn.execution_task.as_ref() else {
-            return Ok(());
-        };
+        }
         let mut session = db.client().start_session().await?;
-        session.start_transaction().and_run((db,row,turn,task), |session, context| {
-        let (db,row,turn,task) = *context;
-        Box::pin(async move {
-        super::super::api_key_mutation_service::transaction_result(async {
-            let changed = db.collection::<Document>("assistant_conversations").update_one(
-                doc! {"_id":&row.id,"user_id":&row.user_id,"active_turn.turn_id":&turn.turn_id},
-                doc! {"$set":{"active_turn.stop_requested":true}}).session(&mut *session).await?;
-            if changed.matched_count == 1 {
-                db.collection::<Document>(collection(&task.task)).update_one(
-                    doc! {"_id":&task.task.root_id,"execution_task.epoch":task.epoch},
-                    doc! {"$set":{"execution_task.cancelled":true},"$inc":{"execution_task.epoch":1_i64}})
-                    .session(&mut *session).await?;
-                let reference = bson::to_bson(&task.task).map_err(encoding)?;
-                db.collection::<Document>("assistant_conversations").update_many(
-                    doc! {"user_id":&row.user_id,"active_turn.execution_task.task":&reference,"active_turn.execution_task.epoch":task.epoch},
-                    doc! {"$set":{"active_turn.stop_requested":true},"$inc":{"authority_fence":1_i64}}).session(&mut *session).await?;
-                super::proposals::cancel_in_session(db,session,
-                    doc!{"user_id":&row.user_id,"execution_proposal.v1.task.task":&reference},"task_stopped").await?;
-                db.collection::<Document>("assistant_acknowledgements").update_many(
-                    doc! {"user_id":&row.user_id,"execution_task.task":&reference,"execution_task.epoch":task.epoch,"status":{"$in":["pending","allowed"]}},
-                    doc! {"$set":{"status":"expired","expires_at":bson::DateTime::now(),"expiry_reason":"task_stopped"}}).session(&mut *session).await?;
-                db.collection::<Document>("assistant_conversations").update_many(
-                    doc! {"user_id":&row.user_id,"pending_events.execution_task.task":&reference},
-                    doc! {"$pull":{"pending_events":{"execution_task.task":&reference,"execution_task.epoch":task.epoch}}}).session(&mut *session).await?;
-            }
-            Ok(())
-        }.await)
-    })}).await.map_err(super::super::api_key_mutation_service::map_transaction_error)
+        session
+            .start_transaction()
+            .and_run((db, row), |session, context| {
+                let (db, row) = *context;
+                Box::pin(async move {
+                    super::super::api_key_mutation_service::transaction_result(
+                        stop_in_session(db, session, row).await,
+                    )
+                })
+            })
+            .await
+            .map_err(super::super::api_key_mutation_service::map_transaction_error)
     })
 }
 

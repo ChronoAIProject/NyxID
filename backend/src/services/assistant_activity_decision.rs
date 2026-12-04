@@ -123,6 +123,27 @@ async fn bind_inner(
     publish_flags: bool,
     require_match: bool,
 ) -> AppResult<Option<ActivityBinding>> {
+    // A card or approval raised by a skill run's bound turn holds the run's
+    // step; using the decision continues it (#2331). No read without an open
+    // run on this thread.
+    if let Err(error) =
+        super::skill_runs::waits::bound(db, chat, kind, id, executing, session.as_deref_mut()).await
+    {
+        if session.is_some()
+            && matches!(&error, crate::errors::AppError::DatabaseError(db_error)
+                if db_error.contains_label("TransientTransactionError"))
+        {
+            // The gate has not committed: let its DB-only transaction retry,
+            // rather than continuing on MongoDB's already-aborted transaction.
+            return Err(error);
+        }
+        // The gate/effect owns its outcome; bookkeeping must not cause a replay.
+        tracing::warn!(
+            run_id = chat.skill_runs.open_run_id.as_deref(),
+            wait_kind = kind,
+            "Skill run wait bookkeeping failed"
+        );
+    }
     let Some(execution) = execution(chat) else {
         return Ok(None);
     };

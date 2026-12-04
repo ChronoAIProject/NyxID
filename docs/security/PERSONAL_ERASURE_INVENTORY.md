@@ -275,12 +275,13 @@ effective current revision, before continuing to source cleanup. This binary
 stamps the effective revision when its local-inventory checkpoint completes;
 its newly completed jobs need no repair scan.
 
-The base local inventory revision is 9 and includes personal group tasks,
-Browser SSO stores, crash reports and `billing_wallet_setups`. The effective
-revision is 10. It adds one to the base revision for personal
-`zoho_lark_transfers` receipts. Completed jobs below revision 10 receive combined
-local inventory repair under their surviving admission barrier; removal of a
-receipt leaves the external Drive file with its owner.
+The base local inventory revision is 10 and includes personal group tasks,
+skill cards, skill runs, Browser SSO stores, crash reports, billing profiles
+and `billing_wallet_setups`. The effective revision is 11. It adds one to the
+base revision for personal `zoho_lark_transfers` receipts. Completed jobs below
+revision 11, including jobs completed at revisions 6, 7, 8, 9 and 10, receive
+combined local inventory repair under their surviving admission barrier;
+removal of a receipt leaves the external Drive file with its owner.
 
 Each worker scans for old completed jobs immediately on process start. Finding
 a candidate keeps the one-second scan cadence; finding none pauses only this
@@ -482,7 +483,11 @@ contain the sentinel name/email; both immutable-chain fixtures remain identical.
 The personal-data registry covers production collection constants and literal collection calls. Tests resolve aliases and associated constants, reject unregistered literals and constants, reject stale entries, compare every local inventory owner predicate with its registry entry, check export mappings and retained policy phrases, and keep the orphan sweep registry-driven. The worker tests cover bounded passes, lease fencing and completed-job reconciliation. The integration table covers seeded local, joined-child and redacted rows, bystanders, organization ownership, retained rows and interruption/resume when the MongoDB test replica set is available. The worker reconciliation pass
 also revisits completed jobs created before the current local-inventory revision
 under the surviving admission barrier, so mixed-fleet completion does not leave
-newly covered personal rows behind.
+newly covered personal rows behind. The combined repair fixture covers completed
+revisions 6 through 10, exact-owner removal of skill cards, skill runs, crash
+reports, billing profiles and wallet setups, and unchanged adjacent-owner rows.
+The [upgrade contract](#upgrade-compatibility-and-repair-cadence) defines revision
+selection and cadence.
 
 ## Model-reference discovery appendix
 
@@ -517,7 +522,9 @@ backend/src/models/assistant_message_feedback.rs: COLLECTION_NAME=assistant_mess
 backend/src/models/assistant_settings.rs: COLLECTION_NAME=assistant_settings | user_id
 backend/src/models/skill_template_catalog.rs: COLLECTION_NAME=assistant_skill_template_catalog | created_by, reviewed_by, updated_by (retained shared platform curator attribution; person publisher identity/name excluded)
 backend/src/models/assistant_system_skills.rs: COLLECTION_NAME=assistant_system_skills | updated_by (retained platform administrator attribution)
+backend/src/models/assistant_skill_card.rs: COLLECTION_NAME=assistant_skill_cards | user_id
 backend/src/models/assistant_skill_draft_attempt.rs: COLLECTION_NAME=assistant_skill_draft_attempts | user_id
+backend/src/models/assistant_skill_run.rs: COLLECTION_NAME=assistant_skill_runs | user_id
 backend/src/models/assistant_voice.rs: REQUESTS=assistant_voice_requests | user_id
 backend/src/models/assistant_voice_session.rs: COLLECTION_NAME=assistant_voice_sessions | user_id
 backend/src/models/async_service_operation.rs: COLLECTION_NAME=assistant_async_operations, QUOTAS_COLLECTION_NAME=assistant_async_quotas | user_id
@@ -981,7 +988,6 @@ write-admission fence in the same transaction as their writes. Erasure acceptanc
 closes that fence permanently; a held writer cannot recreate rows after cleanup
 or source deletion. Enrollment removal conflicts with local session admission on
 the exact enrollment revision. Unrelated people and adjacent upstream subjects
-are retained. Base local inventory revision 7 covers these stores. The
+are retained. These stores participate in the
 [effective revision and repair contract](#upgrade-compatibility-and-repair-cadence)
-reconciles completed revision-6 and revision-7 jobs under the surviving admission
-barrier. The production source scan includes all six collections.
+under the surviving admission barrier. The production source scan includes all six collections.

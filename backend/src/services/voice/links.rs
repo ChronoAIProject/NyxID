@@ -484,6 +484,7 @@ async fn publish(
                 .ok_or_else(|| AppError::NotFound("Voice conversation unavailable".into()))?;
             messages.insert_one(AssistantMessage {
                 supplemental_result_claims: Vec::new(),
+                skill_actions: Vec::new(),
                 automation_work: None, execution_task: None, delegated_images: Default::default(),
                 media_queue_notice_id: None, media_event_ids: Vec::new(), media_pending: None, media_bound: None,
                 platform_delivery_recovery_queued: false, platform_reply: None, platform_origin: None,

@@ -222,6 +222,16 @@ it("refreshes titles even when the turn and message count did not change", () =>
   expect(refresh.now).toContainEqual(["assistant", "nyxagent", "u", "history", "nyxa-1"]);
 });
 
+it("refreshes only that conversation's history for a skill card or run change", () => {
+  const seen = new Map<string, string>();
+  for (const kind of ["card", "run"] as const) {
+    expect(
+      nyxAgentLiveRefresh("u", { type: "skill", conversation_id: "nyxa-9", kind, id: "x", revision: 3 }, seen),
+    ).toEqual({ now: [["assistant", "nyxagent", "u", "history", "nyxa-9"]], lists: [] });
+  }
+  expect(seen.size).toBe(0);
+});
+
 it("refreshes only owner settings for an identifier-only settings event", () => {
   expect(parseNyxAgentLiveEvent('{"type":"settings"}')).toEqual({ type: "settings" });
   expect(nyxAgentLiveRefresh("owner", { type: "settings" }, new Map())).toEqual({ now: [["assistant", "nyxagent", "owner", "settings"]], lists: [] });

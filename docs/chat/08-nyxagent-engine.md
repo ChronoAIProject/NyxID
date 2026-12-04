@@ -1197,6 +1197,12 @@ Paths below are relative to `/api/v1/assistant/nyxagent`.
 | `GET /conversations/{id}/attachments/{attachment_id}` | no body | image bytes (owner only; see Tool images) |
 | `POST /turns` | closed `{conversation_id?,agent_id?,text,model?,attachment_ids?,retry_of?,acknowledgement_id?,access_mode?}` (`agent_id` for new threads; `access_mode` ignored) | NyxID SSE events |
 | `GET /models` | no body | `[{id,label,available,description?,input_modalities?}]` |
+| `POST /conversations/{id}/skill-cards/{card_id}/start` | closed `{idempotency_key, revision}` (UUID, the card revision shown) | `{outcome,card,run?}` (see Skill cards and runs) |
+| `POST /conversations/{id}/skill-cards/{card_id}/dismiss` | no body | `{outcome,card}` |
+| `POST /conversations/{id}/skill-cards/{card_id}/refresh` | closed `{idempotency_key, revision}` | `{outcome,card}` |
+| `POST /conversations/{id}/skill-runs/{run_id}/stop` | no body | `{outcome,run}` |
+| `POST /conversations/{id}/skill-runs/{run_id}/resume` | closed `{idempotency_key, revision}` | `{outcome,reason?,run}` |
+| `POST /conversations/{id}/skill-runs/{run_id}/retry` | closed `{idempotency_key, revision}` | `{outcome,reason?,run}` |
 
 Conversation DTO: `id,title,model,access_mode,created_at,last_message_at,message_count,
 pending_acknowledgements,active_turn,context_reset_at,role,agent,pending_events,channel,handoff_eligible`.
@@ -1958,6 +1964,7 @@ separate stable session instructions from volatile turn facts:
 | Specialist setup-handoff guidance, gated by thread-stable privacy properties | Stable instructions |
 | Agent handle, role description, display name and persona | Stable instructions |
 | Pinned skill metadata | Stable instructions
+| Skill card guidance (`assistant:skill-runs` on and the fleet ready) | Stable instructions; eligible owner threads only |
 | Agent memory notes | Per-turn input (each turn's first request and fresh-session recovery); omitted for guests |
 | Org private/shared-group memory and privacy rules | Stable instructions |
 | Guest policy and owner/guest audience | Stable instructions |
@@ -1965,6 +1972,7 @@ separate stable session instructions from volatile turn facts:
 | Context-envelope protocol | Stable instructions |
 | Drained events on non-event turns | Input context; omitted for guests |
 | Card decisions since the previous user message | Input context; omitted for guests |
+| Skill cards and runs in the thread: owner skill actions this turn carries, shown cards, the open run | Input context; eligible owner threads with skill activity only |
 | In-progress threads, direct chats, roster/team state, pending permissions | Input context; omitted for guests |
 | Group participation and speaker context | Input context |
 | Published voice results since the previous user message | Input context; omitted for guests |
@@ -3079,6 +3087,74 @@ provider results and uncertain outcomes retain their existing receipt handling;
 settlement still marks every delivered request individually. This presentation
 also applies to queued wakes written by older replicas, without changing their
 stored identities or authority.
+
+### Skill cards and runs (#2331)
+
+Behind `assistant:skill-runs` and the `assistant:skill-runs-v1` readiness;
+the contract is in [SKILL_TEMPLATES.md](../SKILL_TEMPLATES.md#skill-cards).
+Owner turns in the owner's own private thread with their personal agent add:
+
+- **Stable instructions.** One fixed guidance paragraph (NyxBot or specialist
+  variant) on proposing cards, starting only on the owner's own pick and
+  recording steps. Flag off, the instructions are byte-identical to before.
+- **Turn input.** Under a quoted, untrusted heading, NyxID lists the owner
+  skill actions the turn carries (Start, Add & start with the exact
+  `set_agent_skills` selection, Refresh, Resume or Retry with the step that
+  runs again and any calls whose outcome is unknown), the thread's shown
+  cards (`card <id>: skill "<name>" version <v> (main|alternative[, Add &
+  start]), <status>`) and the open run (`run <id> of skill "<name>" version
+  <v> (skill_id <id>): <state>. Steps: step-1 "<title>" <state>[ (for the
+  owner: action card <id>)]; ...`). Threads without skill activity add
+  nothing and read nothing.
+- **Duplicate fence.** A turn carrying Resume or Retry adds the run's
+  completed call identities to `ActiveTurn.retry_digests`, so an identical
+  call is refused with `retry_duplicate_action` as for owner Retry.
+
+Cancellation and watch publication use the skill-run
+[Stop contract](../SKILL_TEMPLATES.md#stop-resume-and-retry). The
+[client action receipt contract](../SKILL_TEMPLATES.md#starting-a-skill) governs
+retries after network failures and revision changes.
+
+History (`GET /conversations/{id}`) adds, only for threads with skill
+activity:
+
+- `skill_cards`: card DTOs `{id,proposal_id,agent_id,turn_id,role,position,
+  skill,outline,reason,status,start_mode,outcome,start_blocked,run_id,
+  refresh_pending,revision,actions:{start,dismiss,refresh},created_at,
+  updated_at}`. `skill` is `{skill_id,name,version,sha256,dependencies}`;
+  `outline` is `{overview,steps:[{id,title,text,uses?,asks_you}],needs,
+  produces}`.
+- `skill_runs`: run DTOs `{id,card_id,agent_id,skill,state,steps,
+  started_turn_id,attempts,resume_pending,revision,actions:{stop,resume,
+  retry},stale,created_at,updated_at,ended_at}`. A step is `{id,title,state,
+  detail,uses?,asks_you,outcome:{code,reason}|null,wait:{kind,id?}|null,
+  running_since}`; `running_since` is set only while the step runs.
+- Message `skill_actions`: `[{kind,card_id,run_id?}]` on the message that
+  carried a human skill action (`started`, `attach_requested`,
+  `refresh_requested`, `resumed`, `retried`). Clients render a translated line
+  and take the skill name from the record, not the stored sentence.
+
+A page includes the cards and runs anchored to its turns plus every card and
+run changed at or after the page's earliest message, so the latest page
+carries later changes to older records. Start, Refresh, Resume and Retry are
+offered (`actions`) only with the person's flag and the fleet ready; Not now
+and Stop are always offered where they apply.
+
+Each card or run write is a compare-and-set that raises `revision`. The live
+stream (`GET /live`) sends `{"type":"skill","conversation_id","kind":"card"|
+"run","id","revision"}` for every visible change; clients refetch the
+thread's history and keep the highest revision per record (an equal revision
+replaces the current object only when its JSON differs).
+
+Route outcomes: `queued`, `attaching`, `already_started`, `already_queued`,
+`dismissed`, `stale`, `run_open`, `queue_full` (the thread's event queue is
+full; nothing changed), `changed` (an unknown key at a revision the record
+has moved past; nothing moved or queued), `stopped` and `already_ended`. Errors: 403 when the
+person's flag is off or the thread is not eligible, 503
+`security_readiness_unavailable` until the fleet is ready, 409 when the card
+is closed or the run changed, 404 for another person's or an unknown card or
+run, 400 for a malformed `idempotency_key`. Dismiss and Stop need neither the
+flag nor readiness.
 
 ### Owner settings tools and live updates
 

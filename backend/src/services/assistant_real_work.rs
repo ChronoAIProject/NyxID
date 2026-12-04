@@ -148,6 +148,7 @@ mod tests {
             confirmation_policy: None,
             report_to: None,
             with_nyxbot: false,
+            skill_runs: Default::default(),
         }
     }
     fn business() -> DownstreamService {

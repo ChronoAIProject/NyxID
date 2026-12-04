@@ -1904,3 +1904,261 @@ async fn expired_retained_request_is_not_reraised_by_same_turn_retry() {
 
 #[path = "proposal_record_tests.rs"]
 mod mixed_records;
+
+#[tokio::test]
+async fn skill_runs_execution_proposals_wait_across_turns_and_decide_without_extra_denial_turns() {
+    use crate::models::{
+        assistant_skill_card::StartKind,
+        assistant_skill_run::{AssistantSkillRun, RunState, StepState},
+    };
+    use crate::services::skill_runs::{
+        self, cards,
+        tests::{Ornn, RESEARCH},
+    };
+    use crate::services::{
+        agent_skill_service as skills, assistant_team_service as team,
+        feature_flag_service::{self as flags, FlagTarget},
+    };
+    for outcome in 0..7 {
+        let allow = outcome == 0;
+        let (f, initial) = assistant("skill_run_execution_proposal").await;
+        skill_runs::ensure_indexes(&f.state.db).await.unwrap();
+        flags::set_platform_override(
+            &f.state.db,
+            flags::SKILL_RUNS_FLAG_KEY,
+            &FlagTarget::User(f.owner.clone()),
+            true,
+            &f.owner,
+        )
+        .await
+        .unwrap();
+        let ornn = Ornn::standard();
+        let agent = team::agent(&f.state.db, &f.owner, initial.agent_id.as_deref().unwrap())
+            .await
+            .unwrap();
+        skills::set(
+            &f.state.db,
+            &ornn,
+            &f.owner,
+            &agent.id,
+            &skills::Selection {
+                expected_revision: agent.skills_revision,
+                skills: vec![ornn.reference(RESEARCH)],
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        finish(&f, &initial, "Ready").await;
+        let request = engine::TurnRequest {
+            conversation_id: Some(initial.id.clone()),
+            text: "Run the research skill".into(),
+            acknowledgement_id: None,
+            retry_of: None,
+            attachment_ids: vec![],
+            agent_id: None,
+            model: None,
+            access_mode: None,
+        };
+        let mut start = engine::TurnStart::from(&request);
+        start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
+        start.execution_enrollment = true;
+        let row = engine::begin_turn(&f.state.db, &f.owner, start, &f.state.encryption_keys)
+            .await
+            .unwrap();
+        let chat = acks::chat_for_conversation(&f.state.db, &row)
+            .await
+            .unwrap()
+            .unwrap();
+        let agent = team::agent(&f.state.db, &f.owner, &agent.id).await.unwrap();
+        let proposed = cards::propose(
+            &f.state.db,
+            &ornn,
+            &ornn,
+            &chat,
+            &agent,
+            cards::parse_propose(&json!({"skill": RESEARCH, "reason": "Fits"})),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let card_id = proposed["cards"][0]["card_id"].as_str().unwrap();
+        let card = cards::get(&f.state.db, &f.owner, &row.id, card_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let run = cards::start_now(
+            &f.state.db,
+            &chat,
+            &card,
+            &Uuid::new_v4().to_string(),
+            &row.active_turn.as_ref().unwrap().turn_id,
+            StartKind::Button,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let runs = f
+            .state
+            .db
+            .collection::<AssistantSkillRun>("assistant_skill_runs");
+        let response = write_call(&f).await;
+        assert_ne!(response.0, StatusCode::OK, "{}", response.1);
+        let proposal = proposal(&f).await;
+        assert_eq!(proposal.skill_run_id.as_deref(), Some(run.id.as_str()));
+        assert_eq!(
+            runs.find_one(doc! {"_id": &run.id})
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            RunState::Waiting
+        );
+        finish(&f, &row, "Review the execution permission").await;
+        let waiting = runs.find_one(doc! {"_id": &run.id}).await.unwrap().unwrap();
+        assert_eq!(waiting.state, RunState::Waiting);
+        assert!(waiting.turn_id.is_none());
+        if (2..=4).contains(&outcome) || outcome == 6 {
+            let stopped = if outcome == 4 {
+                skill_runs::runs::stop(&f.state.db, &f.owner, &row.id, &run.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                Some(runs.find_one(doc! {"_id": &run.id}).await.unwrap().unwrap())
+            } else {
+                None
+            };
+            f.state
+                .db
+                .collection::<Document>("approval_requests")
+                .update_one(
+                    doc! {"_id": &proposal.id},
+                    doc! {"$set": {"expires_at": bson::DateTime::now()}},
+                )
+                .await
+                .unwrap();
+            if matches!(outcome, 3 | 6) {
+                skill_runs::lifecycle::run_waits_at(
+                    &f.state.db,
+                    8,
+                    Utc::now() + chrono::Duration::hours(2),
+                )
+                .await
+                .unwrap();
+            }
+            let retried = if outcome == 6 {
+                use crate::models::assistant_skill_run::ResumeKind;
+                let failed = runs.find_one(doc! {"_id": &run.id}).await.unwrap().unwrap();
+                skill_runs::runs::queue_resume(
+                    &f.state.db,
+                    &failed,
+                    ResumeKind::Retry,
+                    &Uuid::new_v4().to_string(),
+                )
+                .await
+                .unwrap();
+                let retry_turn = event_turn(&f, &row).await;
+                let before = runs.find_one(doc! {"_id": &run.id}).await.unwrap().unwrap();
+                assert!(before.steps.iter().all(|step| step.waits.is_empty()));
+                Some((retry_turn, before))
+            } else {
+                None
+            };
+            proposals::sweep(&f.state).await.unwrap();
+            let ended = runs.find_one(doc! {"_id": &run.id}).await.unwrap().unwrap();
+            if let Some((_, before)) = &retried {
+                assert_eq!(ended.state, before.state);
+                assert_eq!(ended.revision, before.revision);
+            } else if let Some(stopped) = stopped {
+                assert_eq!(ended.state, RunState::Cancelled);
+                assert_eq!(ended.revision, stopped.revision);
+            } else {
+                assert_eq!(ended.state, RunState::Failed);
+                assert_eq!(ended.steps[0].outcome.as_ref().unwrap().code, "expired");
+            }
+            let expired = f
+                .state
+                .db
+                .collection::<ApprovalRequest>("approval_requests")
+                .find_one(doc! {"_id": &proposal.id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(proposals::proposal(&expired).unwrap().delivery_abandoned);
+            let thread = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
+            if let Some((retry_turn, _)) = &retried {
+                assert_eq!(thread.open_skill_run_id.as_deref(), Some(run.id.as_str()));
+                assert_eq!(
+                    thread.active_turn.as_ref().map(|t| &t.turn_id),
+                    retry_turn.active_turn.as_ref().map(|t| &t.turn_id)
+                );
+                finish(&f, retry_turn, "Paused").await;
+                proposals::sweep(&f.state).await.unwrap();
+                assert!(
+                    engine::get(&f.state.db, &f.owner, &row.id)
+                        .await
+                        .unwrap()
+                        .pending_events
+                        .is_empty()
+                );
+            } else {
+                assert!(thread.open_skill_run_id.is_none());
+                assert!(thread.active_turn.is_none());
+            }
+            assert!(thread.pending_events.is_empty());
+            assert!(f.server.received_requests().await.unwrap().is_empty());
+            f.state.db.drop().await.unwrap();
+            continue;
+        }
+        let stopped_before_denial = if outcome == 5 {
+            skill_runs::runs::stop(&f.state.db, &f.owner, &row.id, &run.id)
+                .await
+                .unwrap()
+                .unwrap();
+            Some(runs.find_one(doc! {"_id": &run.id}).await.unwrap().unwrap())
+        } else {
+            None
+        };
+        let mut input = decision(&proposal, "operation");
+        if !allow {
+            input.approved = false;
+            input.choice_id = None;
+            input.choice_digest = None;
+        }
+        let decided = proposals::decide(&f.state, &f.owner, &proposal.id, &input)
+            .await
+            .unwrap();
+        let after = runs.find_one(doc! {"_id": &run.id}).await.unwrap().unwrap();
+        if allow {
+            assert_eq!(after.steps[0].state, StepState::Paused);
+            let continued = event_turn(&f, &row).await;
+            assert_eq!(
+                runs.find_one(doc! {"_id": &run.id})
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .steps[0]
+                    .state,
+                StepState::Running
+            );
+            resume(&f, &continued).await;
+            assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+        } else {
+            if let Some(stopped) = stopped_before_denial {
+                assert_eq!(after.state, RunState::Cancelled);
+                assert_eq!(after.revision, stopped.revision);
+            } else {
+                assert_eq!(after.state, RunState::Failed);
+                assert_eq!(after.steps[0].outcome.as_ref().unwrap().code, "declined");
+            }
+            assert!(proposals::proposal(&decided).unwrap().delivery_abandoned);
+            proposals::sweep(&f.state).await.unwrap();
+            let thread = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
+            assert!(thread.open_skill_run_id.is_none());
+            assert!(thread.active_turn.is_none());
+            assert!(thread.pending_events.is_empty());
+            assert!(f.server.received_requests().await.unwrap().is_empty());
+        }
+        f.state.db.drop().await.unwrap();
+    }
+}

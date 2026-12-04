@@ -568,6 +568,11 @@ impl std::fmt::Debug for NyxbotEvent {
 pub struct NyxbotWatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_claim: Option<super::assistant_wake::WatchClaim>,
+    /// A skill run's step waits on this connect link (#2331): the run's Stop
+    /// may retire this continuation, so the legacy wake path publishes it
+    /// fenced. Absent on every other watch, which keeps its publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_run_id: Option<String>,
     /// Binds setup origin to the exact hosted request. Legacy writers replacing
     /// a pending watch may leave unknown fields behind; a mismatch is unknown context.
     #[serde(default, skip_serializing_if = "Option::is_none")]

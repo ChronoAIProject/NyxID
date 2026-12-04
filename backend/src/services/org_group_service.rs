@@ -780,6 +780,8 @@ async fn delete_threads_in_session(
             crate::models::assistant_attachment::COLLECTION_NAME,
             crate::models::assistant_tool_result::COLLECTION_NAME,
             crate::models::assistant_upload_retention::TOMBSTONES,
+            crate::models::assistant_skill_card::COLLECTION_NAME,
+            crate::models::assistant_skill_run::COLLECTION_NAME,
         ] {
             db.collection::<bson::Document>(collection)
                 .delete_many(doc! {"conversation_id":&row.id,"user_id":&row.user_id})

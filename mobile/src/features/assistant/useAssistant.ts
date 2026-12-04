@@ -11,11 +11,16 @@ import {
   HISTORY_UNAVAILABLE,
 } from "./assistantHistoryCompat";
 import { withAssistantHistoryDeadline } from "./assistantHistoryRequest";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppState } from "react-native";
 import { useIsFocused } from "@react-navigation/native";
 import NetInfo from "@react-native-community/netinfo";
 import { useQuery } from "@tanstack/react-query";
+import { applySkillRecords } from "./assistantSkillRevisions";
+import type {
+  SkillActionOrigin,
+  SkillActionScope,
+} from "./useAssistantSkillActions";
 import { assistantApi, streamAssistantTurn } from "../../lib/api/assistantApi";
 import { agentsApi } from "../../lib/api/agentsApi";
 import { isAgentAccessRefusal } from "../agents/agentAccess";
@@ -157,6 +162,24 @@ export function useAssistant(
     latestHistory.current = value;
     setHistory(value);
   }, []);
+  // Where a skill action started and whether it still is on screen
+  // (#2331): the same selection and account guards as history reads.
+  const skillActionScope = useMemo<SkillActionScope>(
+    () => ({
+      begin: (conversationId) => ({
+        conversationId,
+        epoch: epoch.current,
+        authEpoch: getAuthEpoch(),
+      }),
+      current: (origin) =>
+        mounted.current &&
+        selected.current === origin.conversationId &&
+        epoch.current === origin.epoch &&
+        getAuthEpoch() === origin.authEpoch &&
+        accountEpoch.current === origin.authEpoch,
+    }),
+    [],
+  );
   const cancelHistory = useCallback(() => {
     historySequence.current += 1;
     historyRequest.current?.controller.abort();
@@ -941,6 +964,26 @@ export function useAssistant(
     retry,
     decide,
     decideApproval,
+    skillActionScope,
+    /**
+     * Apply a skill card or run from an action answer by the revision rule,
+     * only into the conversation, selection and account the press started
+     * in: a late answer never lands in another conversation's history.
+     */
+    applySkillRecords: (
+      origin: SkillActionOrigin,
+      records: Parameters<typeof applySkillRecords>[1],
+    ) => {
+      if (
+        !skillActionScope.current(origin) ||
+        latestHistory.current?.conversation.id !== origin.conversationId
+      )
+        return;
+      updateHistory(
+        applySkillRecords(latestHistory.current, records, origin.conversationId),
+      );
+    },
+    refreshHistory,
     stop,
     loadOlder,
     loadMoreConversations: () =>

@@ -17,7 +17,7 @@ import { isNyxAgentConversationId } from "@/lib/assistant/conversation-ids";
 import { isAdmittedSendError, markAdmitted } from "@/lib/assistant/send-admission";
 import { withAssistantTrace } from "@/lib/assistant/request-error";
 import { captureNyxbotError, httpErrorCode, responseCorrelation, type ErrorCorrelation } from "./error-telemetry";
-import type { ChatImage, ChatSessionState, ChatMessage } from "@/lib/assistant/chat-types";
+import type { ChatImage, ChatSessionState, ChatMessage, SkillActionLine } from "@/lib/assistant/chat-types";
 import type { RuntimeToolCallInfo } from "@/lib/assistant/runtime-event-semantics";
 import { deriveTurnStatus } from "@/lib/assistant/turn-status";
 import {
@@ -36,8 +36,24 @@ import {
   type NyxAgentAttachment,
   type NyxAgentAcknowledgement,
 } from "@/schemas/assistant-nyxagent";
+import {
+  skillCardActionResponseSchema,
+  skillRunActionResponseSchema,
+  type SkillCard,
+  type SkillRun,
+} from "@/schemas/assistant-skill-runs";
+import { mergeByRevision } from "./skill-revisions";
 
 const ROOT = "/assistant/nyxagent";
+
+/**
+ * A keyed skill action (#2331): the click's idempotency key and the card's
+ * or run's revision on screen when it was pressed.
+ */
+export interface SkillActionKey {
+  readonly key: string;
+  readonly revision: number;
+}
 export const CONTEXT_RESET_NOTICE =
   "The last turn failed, so the assistant continues in a fresh context with a recap of its completed actions, failures and attachments. Rerun only what did not complete.";
 
@@ -263,6 +279,9 @@ export class NyxAgentTransport {
   private views = new Map<string, Map<string, ChatMessage>>();
   /** Per reply: its folded decisions, kept by reference while unchanged. */
   private decisionViews = new Map<string, { key: string; rows: readonly NyxAgentAcknowledgement[] }>();
+  /** Per proposal row and per event row: skill arrays kept by reference while unchanged. */
+  private skillCardViews = new Map<string, readonly SkillCard[]>();
+  private skillActionViews = new Map<string, { key: string; lines: readonly SkillActionLine[] }>();
 
   constructor() {
     subscribeAssistantIdentity(() => this.clear());
@@ -305,6 +324,8 @@ export class NyxAgentTransport {
     this.reviewCards.clear();
     this.views.clear();
     this.decisionViews.clear();
+    this.skillCardViews.clear();
+    this.skillActionViews.clear();
     this.draftModel = "nyxagent/chat";
     this.changed();
   }
@@ -536,6 +557,10 @@ export class NyxAgentTransport {
       ...page,
       before_seq,
       messages: [...merged.values()].sort((a, b) => a.seq - b.seq),
+      // The highest revision per card and run wins across polls, live
+      // refreshes and route responses; cards and runs from other pages stay.
+      skill_cards: mergeByRevision(existing?.skill_cards ?? [], page.skill_cards ?? []),
+      skill_runs: mergeByRevision(existing?.skill_runs ?? [], page.skill_runs ?? []),
     };
     this.histories.set(id, history);
     const notice = this.interrupted.get(id);
@@ -653,6 +678,61 @@ export class NyxAgentTransport {
     return acknowledgement;
   }
 
+  /**
+   * Apply a skill card or run from a route response by the revision rule;
+   * an older record never replaces a newer one already shown.
+   */
+  applySkill(id: string, records: { readonly card?: SkillCard | null; readonly run?: SkillRun | null }) {
+    const history = this.histories.get(id);
+    if (!history || (!records.card && !records.run)) return;
+    this.histories.set(id, {
+      ...history,
+      skill_cards: records.card ? mergeByRevision(history.skill_cards ?? [], [records.card]) : history.skill_cards,
+      skill_runs: records.run ? mergeByRevision(history.skill_runs ?? [], [records.run]) : history.skill_runs,
+    });
+    this.changed();
+  }
+
+  /** Start (or Add & start), Not now, or Refresh on a skill card. */
+  async skillCardAction(
+    id: string,
+    cardId: string,
+    action: "start" | "dismiss" | "refresh",
+    keyed?: SkillActionKey,
+  ) {
+    const generation = this.identity();
+    const response = skillCardActionResponseSchema.parse(
+      await assistantJson(`${path(id)}/skill-cards/${encodeURIComponent(cardId)}/${action}`, {
+        method: "POST",
+        ...(keyed ? { body: { idempotency_key: keyed.key, revision: keyed.revision } } : {}),
+      }),
+    );
+    this.current(generation);
+    if (response.card.id !== cardId) throw new Error("Skill card mismatch.");
+    this.applySkill(id, response);
+    return response;
+  }
+
+  /** Stop, Resume or Retry a skill run. */
+  async skillRunAction(
+    id: string,
+    runId: string,
+    action: "stop" | "resume" | "retry",
+    keyed?: SkillActionKey,
+  ) {
+    const generation = this.identity();
+    const response = skillRunActionResponseSchema.parse(
+      await assistantJson(`${path(id)}/skill-runs/${encodeURIComponent(runId)}/${action}`, {
+        method: "POST",
+        ...(keyed ? { body: { idempotency_key: keyed.key, revision: keyed.revision } } : {}),
+      }),
+    );
+    this.current(generation);
+    if (response.run.id !== runId) throw new Error("Skill run mismatch.");
+    this.applySkill(id, response);
+    return response;
+  }
+
   async stop(id: string) {
     this.identity();
     await assistantJson(`${path(id)}/stop`, { method: "POST" });
@@ -676,6 +756,64 @@ export class NyxAgentTransport {
 
   continuations(id?: string): number {
     return this.live.get(id ?? "draft")?.state.activeTurn?.continuations ?? this.getHistory(id)?.conversation.active_turn?.continuations ?? 0;
+  }
+
+  /** Virtual rows for skill cards (one per proposal) and runs, with their anchor turn. */
+  private skillRows(history: NyxAgentHistory | undefined) {
+    const rows: { turnId: string; open: boolean; message: ChatMessage }[] = [];
+    const proposals = new Map<string, SkillCard[]>();
+    for (const card of history?.skill_cards ?? []) {
+      proposals.set(card.proposal_id, [...(proposals.get(card.proposal_id) ?? []), card]);
+    }
+    for (const [proposal, group] of proposals) {
+      const sorted = [...group].sort((a, b) =>
+        Number(a.role !== "main") - Number(b.role !== "main") || a.position - b.position);
+      const id = `nyxagent-skill-cards:${proposal}`;
+      const previous = this.skillCardViews.get(id);
+      const cards = previous && sameRefs(previous, sorted) ? previous : sorted;
+      const [first] = cards;
+      if (!first) continue;
+      this.skillCardViews.set(id, cards);
+      rows.push({
+        turnId: first.turn_id,
+        open: cards.some((card) => OPEN_CARD.has(card.status)),
+        message: { id, role: "system", content: "", timestamp: Date.parse(first.created_at), status: "complete", skillCards: cards },
+      });
+    }
+    for (const run of history?.skill_runs ?? []) {
+      rows.push({
+        turnId: run.started_turn_id,
+        open: OPEN_RUN.has(run.state) || run.resume_pending,
+        message: {
+          id: `nyxagent-skill-run:${run.id}`, role: "system", content: "",
+          timestamp: Date.parse(run.created_at), status: "complete", skillRun: run,
+        },
+      });
+    }
+    return rows;
+  }
+
+  /** Human skill actions as translated lines, named from the card or run record. */
+  private withSkillActions(messages: ChatMessage[], history: NyxAgentHistory | undefined): ChatMessage[] {
+    const actions = new Map(
+      (history?.messages ?? []).flatMap((m) => m.skill_actions?.length ? [[m.id, m.skill_actions] as const] : []),
+    );
+    if (!actions.size) return messages;
+    const cards = new Map((history?.skill_cards ?? []).map((card) => [card.id, card.skill.name]));
+    const runs = new Map((history?.skill_runs ?? []).map((run) => [run.id, run.skill.name]));
+    return messages.map((message) => {
+      const recorded = actions.get(message.id);
+      if (!recorded) return message;
+      const lines: SkillActionLine[] = recorded.map((action) => {
+        const name = (action.run_id ? runs.get(action.run_id) : undefined) ?? cards.get(action.card_id);
+        return name ? { kind: action.kind, name } : { kind: action.kind };
+      });
+      const key = lines.map((line) => `${line.kind}:${line.name ?? ""}`).join(",");
+      const previous = this.skillActionViews.get(message.id);
+      const stable = previous?.key === key ? previous.lines : lines;
+      this.skillActionViews.set(message.id, { key, lines: stable });
+      return { ...message, skillActions: stable };
+    });
   }
 
   session(id?: string): ChatSessionState {
@@ -846,6 +984,15 @@ export class NyxAgentTransport {
     const replies = new Map(messages.filter((m) => m.role === "assistant" && m.turnId)
       .map((m) => [m.turnId!, m.id]));
     const footers = new Map<string, ChatMessage[]>();
+    // Skill cards sit under the reply of the turn that proposed them, a run's
+    // checklist under the reply of the turn that started it (#2331). Open
+    // cards and runs whose turn is not loaded still show, at the tail.
+    for (const row of this.skillRows(history)) {
+      const reply = replies.get(row.turnId);
+      if (reply) footers.set(reply, [...(footers.get(reply) ?? []), row.message]);
+      else if (row.open) messages.push(row.message);
+    }
+    messages = this.withSkillActions(messages, history);
     const folded = new Map<string, NyxAgentAcknowledgement[]>();
     for (const acknowledgement of history?.acknowledgements ?? []) {
       const timestamp = Date.parse(acknowledgement.created_at);
@@ -1365,6 +1512,13 @@ export class NyxAgentTransport {
 }
 
 export const nyxAgentTransport = new NyxAgentTransport();
+
+const OPEN_CARD = new Set<SkillCard["status"]>(["open", "starting", "attaching", "stale"]);
+const OPEN_RUN = new Set<SkillRun["state"]>(["running", "waiting", "paused"]);
+
+function sameRefs<T>(a: readonly T[] | undefined, b: readonly T[]): boolean {
+  return a !== undefined && a.length === b.length && a.every((item, index) => item === b[index]);
+}
 
 function sameFields(a: ChatMessage, b: ChatMessage): boolean {
   const keys = Object.keys(a) as (keyof ChatMessage)[];

@@ -27,6 +27,7 @@ import { useMachinePaneStore } from "@/stores/machine-pane-store";
 import { ReviewCardNavigation, ReviewCardTarget } from "./review-card-target";
 import { NyxAgentAcknowledgementCard } from "./nyxagent-acknowledgement-card";
 import { NyxBotEventNotice, NyxBotOrchestratorMessage } from "./nyxbot-messages";
+import { SkillProposalView, SkillRunView } from "./skill-run-views";
 import {
   ChannelBadge,
   PendingEventsNote,
@@ -932,6 +933,24 @@ function NyxAgentThreadPage() {
   }
 
   /**
+   * A waiting skill step points at what it waits for: an action card opens
+   * its review link (so it shows even from an unloaded turn); an approval is
+   * scrolled into view at the tail where it waits.
+   */
+  const [approvalFocus, setApprovalFocus] = useState<string>();
+  function showSkillWait(kind: "acknowledgement" | "approval", id: string) {
+    if (kind === "approval") {
+      setApprovalFocus(`nyxagent-approval:${id}`);
+      return;
+    }
+    setApprovalFocus(undefined);
+    void navigate({
+      to: "/assistant",
+      search: { ...(selectedId ? { c: selectedId } : {}), card: id, ...(search.mock ? { mock: 1 } : {}) },
+    });
+  }
+
+  /**
    * Open a thread. Without one, a specialist starts a new thread and NyxBot
    * returns to its home (where the composer starts a new NyxBot thread).
    */
@@ -1495,6 +1514,21 @@ function NyxAgentThreadPage() {
                       playbackMs={currentVoice?.activity?.playbackMs ?? 0}
                     />
                   );
+                if (message.skillCards)
+                  return (
+                    <SkillProposalView
+                      conversationId={chat.session.conversationId}
+                      cards={message.skillCards}
+                    />
+                  );
+                if (message.skillRun)
+                  return (
+                    <SkillRunView
+                      conversationId={chat.session.conversationId}
+                      run={message.skillRun}
+                      onShowWait={showSkillWait}
+                    />
+                  );
                 if (message.continuation_of)
                   return (
                     <p
@@ -1572,7 +1606,7 @@ function NyxAgentThreadPage() {
                   ? (chat.session.messages.find((message) =>
                       message.decisions?.some((row) => row.id === search.card),
                     )?.id ?? `nyxagent-acknowledgement:${search.card}`)
-                  : undefined
+                  : approvalFocus
               }
               emptyDescription={
                 headerAgent?.kind === "specialist"

@@ -2670,6 +2670,12 @@ pub(crate) struct OwnerTurnIds {
 pub(crate) struct OwnerTurnClaim {
     pub(crate) trace_sources: Vec<String>,
     pub(crate) reclaimed: Option<ActiveTurn>,
+    /// A human skill-card action was admitted (#2331): exempt from the hourly
+    /// event-turn budget, like an owner message.
+    pub(crate) skill_owner_action: bool,
+    /// Skill run audit records (started, resumed, retried, a lost turn's
+    /// step changes), written after the commit.
+    pub(crate) skill_audits: Vec<(&'static str, serde_json::Value)>,
     pub conversation: AssistantConversation,
     pub credential: super::assistant_agent_credential_service::AssistantCredential,
 }
@@ -2863,6 +2869,8 @@ pub(crate) async fn begin_owner_turn_in_session(
             group_request_id: None,
             group_seen_seq: 0,
             guest_turn: false,
+            skill_activity: false,
+            open_skill_run_id: None,
         }
     };
     if row.collaboration.is_some() {
@@ -3274,6 +3282,20 @@ pub(crate) async fn begin_owner_turn_in_session(
         .pending_events
         .iter()
         .any(|event| !event.media_event_ids.is_empty());
+    // Queued human skill-card actions (#2331) are carried, alone, only by an
+    // ordinary event wake of the thread (no trigger, automation work,
+    // invocation, voice or continuation), so its transcript line is exactly
+    // the marked action. Every other admission leaves them queued untouched
+    // and selects its own events; the thread is woken for them afterwards.
+    let (owner_actions, held_actions) =
+        Box::pin(super::skill_runs::admission::take_owner_actions_in_session(
+            db,
+            session,
+            &mut row,
+            start,
+            voice_request_id.is_some(),
+        ))
+        .await?;
     let events = if gallery_opening {
         // The explicit start opens exactly one workflow. Ordinary events
         // stay queued for their own metered autonomous turn.
@@ -3282,6 +3304,8 @@ pub(crate) async fn begin_owner_turn_in_session(
             .partition(|event| event.kind == gallery::EVENT);
         row.pending_events = remaining;
         opening
+    } else if !owner_actions.is_empty() {
+        owner_actions
     } else if let Some(work) = automation_work.as_ref()
         && start.trigger.is_some()
     {
@@ -3325,6 +3349,9 @@ pub(crate) async fn begin_owner_turn_in_session(
         ))
         .await?
     };
+    // Skill actions this admission may not carry stay queued, ahead of
+    // anything queued after them.
+    row.pending_events.splice(0..0, held_actions);
     let (events, preparing) =
         super::assistant_wake_service::partition_in_session(db, user_id, &id, events, session)
             .await?;
@@ -3368,6 +3395,21 @@ pub(crate) async fn begin_owner_turn_in_session(
         admitted.eligible,
     ))
     .await?;
+    // Skill cards and runs (#2331): carry out queued owner actions and bind
+    // the open run. Returns before any read in threads without them.
+    let skill = Box::pin(super::skill_runs::admission::admit_in_session(
+        db,
+        session,
+        user_id,
+        &mut row,
+        events,
+        start,
+        voice_request_id.is_some(),
+        turn_id,
+        now,
+    ))
+    .await?;
+    let events = skill.events;
     if start.origin == TurnOrigin::Event && events.is_empty() {
         collection
             .update_one(
@@ -3480,7 +3522,12 @@ pub(crate) async fn begin_owner_turn_in_session(
     row.guest_turn = guest;
     let (role, mut text) = match start.origin {
         TurnOrigin::Event => {
-            row.event_streak = row.event_streak.saturating_add(1);
+            // A human skill-card action counts like an owner message.
+            row.event_streak = if skill.owner_action {
+                0
+            } else {
+                row.event_streak.saturating_add(1)
+            };
             let text = event_turn_text(
                 &events,
                 row.group_request_id.as_ref().map(|_| start.text.as_str()),
@@ -3678,8 +3725,17 @@ pub(crate) async fn begin_owner_turn_in_session(
         )
         .await?;
     }
+    let mut lost_skill_audits = Vec::new();
     if let Some(lost) = row.active_turn.take() {
         let lost_turn = lost.clone();
+        lost_skill_audits = Box::pin(super::skill_runs::lifecycle::settle_in_session(
+            db,
+            session,
+            &mut row,
+            &lost_turn,
+            Some("turn_lost"),
+        ))
+        .await?;
         let lost_grants = turn_meta_grants(&lost_turn);
         for grant in &lost_grants {
             super::channel_meta_service::scopes::fence_reference(db, session, grant, false)
@@ -3719,6 +3775,7 @@ pub(crate) async fn begin_owner_turn_in_session(
         row.message_count += 1;
         let mut message = AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: lost.automation_work.clone(),
             execution_task: lost.execution_task.clone(),
             delegated_images: Default::default(),
@@ -4049,11 +4106,31 @@ pub(crate) async fn begin_owner_turn_in_session(
         machine_scopes: Vec::new(),
         platform_origin: platform.cloned(),
         activity_count: Some(0),
+        // A retried failed turn, or a skill run's Resume/Retry (#2331),
+        // carries the existing duplicate-action fence.
         retry_digests: retry
             .as_ref()
             .map(|retry| retry.digests.clone())
-            .unwrap_or_default(),
-        retry_match: retry.as_ref().map(|retry| retry.matches.clone()),
+            .unwrap_or_default()
+            .into_iter()
+            .chain(skill.retry_digests.iter().cloned())
+            .collect(),
+        retry_match: {
+            let mut matches = retry
+                .as_ref()
+                .map(|retry| retry.matches.clone())
+                .unwrap_or_default();
+            matches
+                .identities
+                .extend(skill.business_identities.iter().cloned());
+            matches
+                .historical_digests
+                .extend(skill.retry_digests.iter().cloned());
+            (retry.is_some()
+                || !skill.retry_digests.is_empty()
+                || !skill.business_identities.is_empty())
+            .then_some(matches)
+        },
         retry_of: start.retry_of.clone(),
         running_response: None,
         channel_event_id: start.channel_event_id.clone(),
@@ -4069,6 +4146,7 @@ pub(crate) async fn begin_owner_turn_in_session(
         trigger_run_id: start.trigger.as_ref().map(|c| c.run_id.clone()),
         trigger_continuation: start.trigger.as_ref().is_some_and(|c| c.continuation),
         notifications_enabled,
+        owner_choice: super::skill_runs::owner_choice(start, voice_request_id.is_some()),
         report_to,
         with_nyxbot,
         turn_id: turn_id.clone(),
@@ -4608,6 +4686,7 @@ pub(crate) async fn begin_owner_turn_in_session(
     }
     let message = AssistantMessage {
         supplemental_result_claims: Vec::new(),
+        skill_actions: skill.actions.clone(),
         automation_work: row
             .active_turn
             .as_ref()
@@ -4754,6 +4833,11 @@ pub(crate) async fn begin_owner_turn_in_session(
     Ok(OwnerTurnAdmission::Started(Box::new(OwnerTurnClaim {
         trace_sources,
         reclaimed,
+        skill_owner_action: skill.owner_action,
+        skill_audits: {
+            lost_skill_audits.extend(skill.audits);
+            lost_skill_audits
+        },
         conversation: row,
         credential,
     })))
@@ -4898,6 +4982,9 @@ pub(crate) async fn claim_turn(
                             .active_turn
                             .as_ref()
                             .is_some_and(|turn| turn.automation_work.is_none())
+                        // A human skill-card action is the owner's own
+                        // request, never an agent-driven wake-up (#2331).
+                        && !claim.skill_owner_action
                         && !super::coordination_service::RateWindowStore::admit_in_session(
                             db,
                             "assistant_event_turns",
@@ -4934,6 +5021,7 @@ pub(crate) async fn claim_turn(
 
     let claim = claim.into_started()?;
     claim.log_reclaimed();
+    super::skill_runs::steps::emit(&audit_db, &audit_user, None, &claim.skill_audits).await;
     super::assistant_agent_credential_service::audit_provision(
         &audit_db,
         &audit_user,
@@ -4993,8 +5081,8 @@ pub async fn push_events(
         .map_err(transactions::map_transaction_error)
 }
 
-/// Invocation, provider approval, automation and accepted source events are never
-/// evicted. Queued invocation/approval continuations block ordinary notice eviction
+/// Invocation, provider approval, automation, accepted source and human
+/// skill-card action events are never evicted. Queued invocation/approval continuations block ordinary notice eviction
 /// unless automation recovery can replace an ordinary notice.
 /// Delegated results follow ordinary FIFO eviction; images must not monopolize
 /// the queue. Capacity refusal aborts transactional producers unless they
@@ -5062,6 +5150,9 @@ pub async fn append_events_in_session(
             {
                 return Err(AppError::Conflict("Assistant event queue is full".into()));
             }
+            // A queued human skill-card action (#2331) is never evicted: its
+            // card is in flight until the action runs. They are bounded (one
+            // in-flight card per thread plus one refresh per stale card).
             let index = row
                 .pending_events
                 .iter()
@@ -5071,6 +5162,8 @@ pub async fn append_events_in_session(
                         && e.invocation_id.is_none()
                         && e.wake.is_none()
                         && !super::async_service_operation::cma_wake_event(e)
+                        && !super::skill_runs::events::is_owner_action(e)
+                        && e.kind != super::assistant_skill_templates::EVENT
                 })
                 .ok_or_else(|| AppError::Conflict("Assistant event queue is full".into()))?;
             row.pending_events.remove(index);
@@ -5316,15 +5409,30 @@ pub(crate) async fn request_stop_row_target(
         "after_stop_flag_commit",
     )
     .await;
+    settle_requested_stop(db, &row, stale_before).await?;
+    Ok(Some(row))
+}
+
+/// Settle a stopped turn whose worker does not: at once for a stale
+/// heartbeat, after the grace period otherwise. A legacy row has no worker
+/// liveness signal and keeps its historical Stop behavior: the worker may
+/// observe the durable flag, while an absent worker is reclaimed only by the
+/// existing lease/TTL path. The settlement is fenced on the exact turn.
+async fn settle_requested_stop(
+    db: &Database,
+    row: &AssistantConversation,
+    stale_before: DateTime<Utc>,
+) -> AppResult<()> {
+    let Some(turn) = row.active_turn.as_ref() else {
+        return Ok(());
+    };
+
     if turn.restart_admission.is_some() {
-        force_stop(db, user_id, id, &turn.turn_id).await?;
-        return Ok(Some(row));
+        force_stop(db, &row.user_id, &row.id, &turn.turn_id).await?;
+        return Ok(());
     }
-    // A legacy row has no worker liveness signal. Keep its historical Stop
-    // behavior: the worker may observe the durable flag, while an absent worker
-    // is reclaimed only by the existing lease/TTL path.
     let Some(heartbeat) = turn.heartbeat_at else {
-        return Ok(Some(row));
+        return Ok(());
     };
     let turn_id = turn.turn_id.clone();
     let delay = if heartbeat <= stale_before {
@@ -5333,8 +5441,8 @@ pub(crate) async fn request_stop_row_target(
         Duration::from_secs(STOP_SETTLEMENT_GRACE_SECS)
     };
     let db = db.clone();
-    let user_id = user_id.to_owned();
-    let id = id.to_owned();
+    let user_id = row.user_id.clone();
+    let id = row.id.clone();
     crate::services::shutdown::process().spawn(async move {
         tokio::time::sleep(delay).await;
         if let Err(error) = force_stop(&db, &user_id, &id, &turn_id).await
@@ -5343,6 +5451,39 @@ pub(crate) async fn request_stop_row_target(
             tracing::debug!(conversation_id = %id, turn_id = %turn_id, %error, "Forced assistant stop deferred");
         }
     });
+    Ok(())
+}
+
+/// Stop exactly `turn_id` of a conversation, never another turn: its stop
+/// flag (idempotent; a skill run's Stop already set it in its own
+/// transaction), its forced settlement (task revocation committed with the run),
+/// only while that very turn still holds the conversation's fence. `None`:
+/// it no longer does (it settled, or another turn replaced it), and nothing
+/// was changed. Transports (async watches, machine jobs) are cancelled by
+/// the caller, keyed to the same turn.
+pub async fn stop_exact_turn(
+    db: &Database,
+    owner: &str,
+    id: &str,
+    turn_id: &str,
+) -> AppResult<Option<AssistantConversation>> {
+    let Some(row) = db
+        .collection::<AssistantConversation>(CONVERSATIONS)
+        .find_one_and_update(
+            doc! {"_id": id, "user_id": owner, "active_turn.turn_id": turn_id},
+            doc! {"$set": {"active_turn.stop_requested": true}},
+        )
+        .return_document(ReturnDocument::After)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if super::execution_permission_dispatch::proposals::retained_turn(&row) {
+        force_stop(db, owner, id, turn_id).await?;
+    } else {
+        let stale_before = Utc::now() - chrono::Duration::seconds(ACTIVE_TURN_HEARTBEAT_STALE_SECS);
+        settle_requested_stop(db, &row, stale_before).await?;
+    }
     Ok(Some(row))
 }
 
@@ -5865,6 +6006,7 @@ pub(crate) async fn finish_turn_inner(
         .turn_id
         .clone();
     let mut session = db.client().start_session().await?;
+    let audit_db = db.clone();
     let health_db = db;
     let db = db.clone();
     let row = row.clone();
@@ -5877,7 +6019,7 @@ pub(crate) async fn finish_turn_inner(
         .map_or(message_id, |source| source.reply_id.as_str())
         .to_owned();
     let log_row = row.clone();
-    let (error, settled) = session
+    let (error, settled, skill_audits) = session
         .start_transaction()
         .and_run2(async move |session| {
             // Settlement includes media finalization and invocation bookkeeping.
@@ -5937,7 +6079,7 @@ artifact_recovery_target: None,
                             error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms()).into();
                         }
                         error
-                    }), None));
+                    }), None, Vec::new()));
                 }
                 let collection = db.collection::<AssistantConversation>(CONVERSATIONS);
                 let mut active_filter = WorkerFence::capture(&row)?.filter();
@@ -6010,6 +6152,23 @@ artifact_recovery_target: None,
                         if failure.code == "cancelled" { "stopped" } else { "turn_failed" })).await?;
                 }
                 super::generated_artifacts::prepare_settlement_in_session(&db, &mut current, session).await?;
+                // Skill cards and runs (#2331): Stop drops queued skill
+                // actions and cancels the bound run; an Add & start this turn
+                // owned ends with a fixed outcome; the bound run's steps end.
+                // Threads without skill activity pay nothing here.
+                let mut skill_audits = Vec::new();
+                if (current.skill_activity || current.open_skill_run_id.is_some())
+                    && let Some(turn) = current.active_turn.clone()
+                {
+                    skill_audits = Box::pin(super::skill_runs::lifecycle::settle_in_session(
+                        &db,
+                        session,
+                        &mut current,
+                        &turn,
+                        error.as_ref().map(|error| error.code),
+                    ))
+                    .await?;
+                }
                 let artifact_outcome = super::generated_artifacts::settled_outcome_in_session(&db, &current, session).await?;
                 let turn = current.active_turn.as_ref().expect("matched turn");
                 let settled_at = current.context_reset_at.map_or_else(Utc::now, |reset_at| {
@@ -6167,6 +6326,7 @@ artifact_recovery_target: None,
                 }
                 let mut message = AssistantMessage {
                     supplemental_result_claims: Vec::new(),
+                    skill_actions: Vec::new(),
                     automation_work: settled_turn.as_ref().and_then(|t| t.automation_work.clone()),
                     execution_task: settled_turn.as_ref().and_then(|t| t.execution_task.clone()),
                     delegated_images: crate::models::assistant_delegated_image::DelegatedImages {
@@ -6313,7 +6473,7 @@ artifact_recovery_target: None,
                     .replace_one(doc! {"_id": &row.id, "user_id": &row.user_id}, current)
                     .session(&mut *session)
                     .await?;
-                Ok((error, settled_turn))
+                Ok((error, settled_turn, skill_audits))
             })
             .await;
             transactions::transaction_result(operation)
@@ -6334,6 +6494,7 @@ artifact_recovery_target: None,
         }
         super::assistant_turn_observability::settled(&log_row, turn, error.as_ref(), Utc::now());
     }
+    super::skill_runs::steps::emit(&audit_db, &log_row.user_id, None, &skill_audits).await;
     #[cfg(test)]
     if settled.is_some()
         && FAIL_AFTER_OWNER_SETTLEMENT
@@ -6344,6 +6505,7 @@ artifact_recovery_target: None,
             "Injected ambiguous owner settlement acknowledgement".into(),
         ));
     }
+
     Ok(error)
 }
 
@@ -8423,6 +8585,8 @@ pub async fn rename(
 /// Payload inventories shared by ordinary conversation retirement and the
 /// bounded Meta guest eraser. Credentials remain until parent retirement.
 pub(crate) const CONVERSATION_CHILD_COLLECTIONS: &[&str] = &[
+    crate::models::assistant_skill_card::COLLECTION_NAME,
+    crate::models::assistant_skill_run::COLLECTION_NAME,
     crate::models::image_publication::COLLECTION_NAME,
     crate::models::async_service_operation::COLLECTION_NAME,
     crate::models::generated_artifact::COLLECTION_NAME,

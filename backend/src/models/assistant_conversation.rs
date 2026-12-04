@@ -719,6 +719,11 @@ pub struct ActiveTurn {
     /// check until a card is raised; their public producer owns settlement.
     #[serde(default)]
     pub notifications_enabled: Option<bool>,
+    /// Admitted from the owner's own first-party or verified private message
+    /// (not a continuation, retry, voice request or invocation). Only such a
+    /// turn may start a skill card by reply (#2331).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_choice: bool,
     pub turn_id: String,
     #[serde(default)]
     pub origin: TurnOrigin,
@@ -1134,6 +1139,13 @@ pub struct AssistantConversation {
     /// restricted.
     #[serde(default)]
     pub guest_turn: bool,
+    /// The thread has skill cards or runs (#2331). History reads them only
+    /// when set, so other threads issue no extra command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skill_activity: bool,
+    /// The thread's open skill run. Gates the run hooks without extra reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_skill_run_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

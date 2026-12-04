@@ -94,6 +94,7 @@ fn failed_message_response_serializes_error_detail_as_rfc3339() {
     let occurred_at = Utc::now();
     let response = MessageResponse::from(AssistantMessage {
         supplemental_result_claims: Vec::new(),
+        skill_actions: Vec::new(),
         automation_work: None,
         execution_task: None,
         delegated_images: Default::default(),
@@ -3077,6 +3078,7 @@ async fn approval_wait_2705_history_surfaces_every_linked_proxy_card() {
             .await
             .unwrap();
     let request = |label: &str, status: &str, minutes: i64| ApprovalRequest {
+        skill_run_id: None,
         fresh_decision: false,
         caller_api_key_id: None,
         approval_protocol: None,
@@ -3216,6 +3218,7 @@ async fn cards_decided_during_a_turn_are_reported_to_the_next_turn_exactly_once(
         .unwrap()
         .unwrap();
     let ack = |kind: &str, status: &str, decided: Option<DateTime<Utc>>| AssistantAcknowledgement {
+        skill_run_id: None,
         meta_contexts: Vec::new(),
         eligibility_revision: 0,
         target_eligibility_revisions: Default::default(),

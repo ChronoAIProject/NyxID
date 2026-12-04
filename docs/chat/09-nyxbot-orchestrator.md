@@ -298,6 +298,44 @@ slot); live specialists are capped by `max_live_subagents` (default 8, at most
 background task runs every 15 seconds: it resolves watches (§9a) and retries
 deferred wake-ups and waiting group members.
 
+### Skill-card owner actions (#2331)
+
+Behind `assistant:skill-runs` and the `assistant:skill-runs-v1` readiness
+([contract](../SKILL_TEMPLATES.md#skill-cards)), a human skill-card click
+(Start, Add & start, Refresh, Resume, Retry) queues an owner-action event
+(`kind: skill_run`) on the thread:
+
+- **Human-click fenced.** Only the human route that moved the card (or set
+  the run's `resume_pending`) in the same transaction, fenced by its
+  idempotency key, writes the event. Admission re-reads that exact transition
+  inside its transaction and drops an event that is no longer current, so a
+  forged or stale event of this kind gains nothing.
+- **Carried only by an ordinary wake.** Only an Event-origin admission with
+  no trigger, automation work, invocation, voice, group, report-to,
+  card-decision or retry carries owner actions, and it carries them alone, so
+  its transcript line is exactly the marked action. Every other admission
+  leaves them queued untouched; the thread is woken for them afterwards, and
+  an idle thread is woken at once by the route.
+- **Loop-guard exemption.** An admitted owner action counts like an owner
+  message: it resets the thread's consecutive event-turn streak and is not
+  counted against the 20 event turns per owner per hour.
+- **Never evicted.** When the 20-event queue is full, eviction skips owner
+  actions; they are bounded by one in-flight card per thread plus one Refresh
+  per stale card. A full queue answers the click with the `queue_full`
+  outcome and changes nothing.
+- The stored event text is a short neutral sentence; the instructions for the
+  action are supplied separately in fresh turn input, and clients render the
+  message's `skill_actions` marker instead of the text.
+
+In the owner's private bot chat, which continues the agent's home thread,
+cards cannot render. `nyxid__propose_skill` returns the card as `chat_text`,
+which the agent copies unshortened at the end of its reply, and the owner
+starts it by reply. With the agent's **Channel progress reply** setting on, a
+step that starts sends one `Step N of M: <title>` line to that chat through
+the supplemental reply path (once per step per turn, never for detail
+updates; native gateway sources skip it). Pressing a card or run button in
+the app clears `reply_channel`, so the answer to that click lands in the app.
+
 ### Durable wake admission and rollout
 
 An ordinary rolling upgrade needs no additional operator action: no flag,

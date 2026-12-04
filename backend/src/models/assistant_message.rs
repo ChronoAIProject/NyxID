@@ -15,6 +15,11 @@ pub struct AssistantMessage {
     /// Irreversible supplemental result attempts, scoped to this settled reply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supplemental_result_claims: Vec<String>,
+    /// Text-free markers of the owner's skill-card actions this turn admitted
+    /// (#2331). Clients render them as translated system lines; older clients
+    /// read the stored neutral text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_actions: Vec<super::assistant_skill_card::OwnerAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_work: Option<super::trigger_run::AutomationWork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

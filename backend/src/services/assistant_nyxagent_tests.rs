@@ -758,6 +758,7 @@ fn recap_is_labeled_recent_and_bounded_without_splitting_unicode() {
     let messages: Vec<_> = (0..30)
         .map(|i| AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             delegated_images: Default::default(),
@@ -996,6 +997,7 @@ fn recap_preserves_goal_head_and_tail_under_long_last_reply() {
     let rows = vec![
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             delegated_images: Default::default(),
@@ -1037,6 +1039,7 @@ fn recap_preserves_goal_head_and_tail_under_long_last_reply() {
         },
         AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
             execution_task: None,
             delegated_images: Default::default(),
@@ -1089,6 +1092,7 @@ fn recap_preserves_goal_head_and_tail_under_long_last_reply() {
 fn recap_caps_each_activity_list_and_reserves_bounded_total_budget() {
     let row = AssistantMessage {
         supplemental_result_claims: Vec::new(),
+        skill_actions: Vec::new(),
         automation_work: None,
         execution_task: None,
         delegated_images: Default::default(),
@@ -1175,6 +1179,7 @@ fn recap_caps_each_activity_list_and_reserves_bounded_total_budget() {
 fn recap_v2_keeps_action_status_and_attachment_checkpoint() {
     let row = AssistantMessage {
         supplemental_result_claims: Vec::new(),
+        skill_actions: Vec::new(),
         automation_work: None,
         execution_task: None,
         delegated_images: Default::default(),
@@ -1251,6 +1256,7 @@ fn recap_v2_keeps_action_status_and_attachment_checkpoint() {
 fn guest_recap_omits_owner_tool_metadata() {
     let row = AssistantMessage {
         supplemental_result_claims: Vec::new(),
+        skill_actions: Vec::new(),
         automation_work: None,
         execution_task: None,
         delegated_images: Default::default(),
@@ -1327,6 +1333,7 @@ fn guest_recap_omits_owner_tool_metadata() {
 fn retry_recap_lists_completed_activity_ids_for_no_duplicate_replay() {
     let row = AssistantMessage {
         supplemental_result_claims: Vec::new(),
+        skill_actions: Vec::new(),
         automation_work: None,
         execution_task: None,
         delegated_images: Default::default(),
@@ -1753,6 +1760,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
             with_nyxbot: false,
             trigger_continuation: false,
             notifications_enabled: Some(false),
+            owner_choice: false,
             activities: Vec::new(),
             attachments: Vec::new(),
             turn_id: Uuid::new_v4().to_string(),
@@ -1784,6 +1792,8 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         reply_channel: None,
         reply_channel_meta_grant: None,
         deliver_also: Vec::new(),
+        skill_activity: false,
+        open_skill_run_id: None,
     }
 }
 
@@ -4725,6 +4735,7 @@ async fn reset_context_is_fenced_and_drops_the_checkpoint() {
 fn recap_reserves_the_goal_before_long_recent_rows() {
     let row = |seq: i64, role: &str, text: String| AssistantMessage {
         supplemental_result_claims: Vec::new(),
+        skill_actions: Vec::new(),
         automation_work: None,
         execution_task: None,
         delegated_images: Default::default(),
@@ -5824,6 +5835,7 @@ fn production_recap_keeps_unrendered_tail_owners_in_requirements_and_omission_co
 fn recap_sections_keep_mid_history_owner_rules_tail_and_manifest_with_cjk() {
     let message = |i, text: String| AssistantMessage {
         supplemental_result_claims: Vec::new(),
+        skill_actions: Vec::new(),
         automation_work: None,
         execution_task: None,
         delegated_images: Default::default(),
@@ -5889,6 +5901,7 @@ fn recap_sections_keep_mid_history_owner_rules_tail_and_manifest_with_cjk() {
 fn recap_owner_overflow_points_to_history_tool() {
     let message = |i: i64| AssistantMessage {
         supplemental_result_claims: Vec::new(),
+        skill_actions: Vec::new(),
         automation_work: None,
         execution_task: None,
         delegated_images: Default::default(),

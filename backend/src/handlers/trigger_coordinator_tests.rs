@@ -936,6 +936,7 @@ fn authority(
             .and_then(|w| w.confirmation_policy),
         report_to: None,
         with_nyxbot: false,
+        skill_runs: Default::default(),
     }
 }
 
@@ -2911,4 +2912,233 @@ async fn non_resumable_automation_events_start_nothing_and_spend_no_budget() {
             state.db.drop().await.unwrap();
         }
     }).await;
+}
+
+// ── Queued skill-card Starts in the NyxBot home thread (#2331) ──────────
+
+mod skill_starts {
+    use super::*;
+    use crate::models::assistant_skill_card::CardStatus;
+    use crate::services::{
+        agent_skill_service::{self as skills, Selection},
+        feature_flag_service::{FlagTarget, SKILL_RUNS_FLAG_KEY, set_platform_override},
+        skill_runs::{
+            self, cards,
+            tests::{Ornn, RESEARCH},
+        },
+    };
+
+    /// The owner presses Start on a card while NyxBot answers in its home
+    /// thread; that turn then ends. The card is `starting`, its action queued.
+    async fn queued_skill_start(state: &AppState, home: &str) -> (String, String) {
+        skill_runs::ensure_indexes(&state.db).await.unwrap();
+        crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+        set_platform_override(
+            &state.db,
+            SKILL_RUNS_FLAG_KEY,
+            &FlagTarget::User(OWNER.into()),
+            true,
+            OWNER,
+        )
+        .await
+        .unwrap();
+        let ornn = Ornn::standard();
+        let nyxbot = team::ensure_nyxbot(&state.db, OWNER).await.unwrap();
+        skills::set(
+            &state.db,
+            &ornn,
+            OWNER,
+            &nyxbot.id,
+            &Selection {
+                expected_revision: nyxbot.skills_revision,
+                skills: vec![ornn.reference(RESEARCH)],
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        let mut request = start(home, "research the topic and open a GitHub issue");
+        request.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
+        let row = engine::begin_turn(&state.db, OWNER, &request, &state.encryption_keys)
+            .await
+            .unwrap();
+        let chat = crate::services::assistant_acknowledgement_service::for_key(
+            &state.db,
+            OWNER,
+            Some(&row.credential_api_key_id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let agent = team::agent(&state.db, OWNER, &nyxbot.id).await.unwrap();
+        let proposed = cards::propose(
+            &state.db,
+            &ornn,
+            &ornn,
+            &chat,
+            &agent,
+            cards::parse_propose(&json!({"skill": RESEARCH, "reason": "Fits"})),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let card_id = proposed["cards"][0]["card_id"].as_str().unwrap().to_owned();
+        let card = cards::get(&state.db, OWNER, home, &card_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let plan = cards::check_pins(&ornn, &ornn, &agent, &card)
+            .await
+            .unwrap();
+        assert_eq!(
+            cards::queue_start(&state.db, &card, plan, &Uuid::new_v4().to_string())
+                .await
+                .unwrap(),
+            cards::Outcome::Queued
+        );
+        save_reply(state, &row, "Press Start on the card", None).await;
+        let event = cards::get(&state.db, OWNER, home, &card_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .action_event_id
+            .unwrap();
+        (card_id, event)
+    }
+
+    async fn runs(state: &AppState) -> u64 {
+        state
+            .db
+            .collection::<Document>(crate::models::assistant_skill_run::COLLECTION_NAME)
+            .count_documents(doc! {})
+            .await
+            .unwrap()
+    }
+
+    /// The Start still waits: card `starting`, action queued, no run.
+    async fn still_queued(state: &AppState, home: &str, card_id: &str, event: &str) {
+        let card = cards::get(&state.db, OWNER, home, card_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.status, CardStatus::Starting);
+        let row = engine::get(&state.db, OWNER, home).await.unwrap();
+        assert!(row.pending_events.iter().any(|e| e.id == event));
+        assert_eq!(runs(state).await, 0);
+    }
+
+    /// The home thread's next ordinary wake carries the Start alone and runs it.
+    async fn runs_in_next_wake(state: &AppState, home: &str, card_id: &str, event: &str) {
+        let mut request = start(home, "");
+        request.origin = TurnOrigin::Event;
+        let woken = engine::begin_turn(&state.db, OWNER, &request, &state.encryption_keys)
+            .await
+            .unwrap();
+        let turn = woken.active_turn.unwrap();
+        assert_eq!(
+            turn.events
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            [event]
+        );
+        let card = cards::get(&state.db, OWNER, home, card_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.status, CardStatus::Started);
+        let run = skill_runs::runs::get(&state.db, OWNER, home, card.run_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.started_turn_id, turn.turn_id);
+    }
+
+    #[tokio::test]
+    async fn a_schedule_occurrence_in_the_home_thread_leaves_a_queued_skill_start() {
+        let (state, _, server) = setup("skill_start_schedule_home").await;
+        let nyxbot = team::ensure_nyxbot(&state.db, OWNER).await.unwrap();
+        let trigger = automation(&state, &nyxbot.id, None).await;
+        let run = schedules::enqueue_now(&state.db, &trigger).await.unwrap();
+        let home = schedules::run_thread(&state.db, &state.encryption_keys, &run, &trigger)
+            .await
+            .unwrap();
+        assert!(
+            !home.automation_thread,
+            "NyxBot schedules run in its home thread"
+        );
+        let (card_id, event) = queued_skill_start(&state, &home.id).await;
+        let job = schedules::claim(&state.db, &run.id, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut request = start(&home.id, "Summarise my notifications");
+        request.origin = TurnOrigin::Trigger;
+        request.trigger = Some(schedules::TurnClaim {
+            enroll_v2: false,
+            run_id: run.id.clone(),
+            fence: job.get_str("fence").unwrap().into(),
+            trigger_updated_at: trigger.updated_at,
+            continuation: false,
+        });
+        let occurrence = engine::begin_turn(&state.db, OWNER, &request, &state.encryption_keys)
+            .await
+            .unwrap();
+        let turn = occurrence.active_turn.as_ref().unwrap();
+        assert_eq!(turn.trigger_run_id.as_deref(), Some(run.id.as_str()));
+        assert!(!turn.events.iter().any(|e| e.id == event));
+        still_queued(&state, &home.id, &card_id, &event).await;
+        // The occurrence keeps its own work and settles normally.
+        save_reply(&state, &occurrence, "Here is your summary", None).await;
+        still_queued(&state, &home.id, &card_id, &event).await;
+        runs_in_next_wake(&state, &home.id, &card_id, &event).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_continuation_in_the_home_thread_leaves_a_queued_skill_start() {
+        let (state, trigger, run, row, server) = root("skill_start_coordinator", false).await;
+        let child = child(&state, &row).await;
+        save_reply(&state, &row, "Waiting", None).await;
+        v2::barrier(&state.db, &run).await.unwrap();
+        let (card_id, event) = queued_skill_start(&state, &row.id).await;
+        save_reply(&state, &child, "Done", None).await;
+        direct::recover(&state.db, &run).await.unwrap();
+        state
+            .db
+            .collection::<Document>(schedules::WORK)
+            .update_one(
+                doc! {"_id": &run.id},
+                doc! {"$set": {"at": schedules::date(Utc::now())},
+                "$unset": {"admission_lease_until": ""}},
+            )
+            .await
+            .unwrap();
+        let job = schedules::claim(&state.db, &run.id, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut request = start(&row.id, "Continue");
+        request.origin = TurnOrigin::Trigger;
+        request.trigger = Some(schedules::TurnClaim {
+            enroll_v2: false,
+            run_id: run.id.clone(),
+            fence: job.get_str("fence").unwrap().into(),
+            trigger_updated_at: trigger.updated_at,
+            continuation: true,
+        });
+        let resumed = engine::begin_turn(&state.db, OWNER, &request, &state.encryption_keys)
+            .await
+            .unwrap();
+        let turn = resumed.active_turn.as_ref().unwrap();
+        // The continuation carries exactly its child's result, never the Start.
+        assert_eq!(turn.events.len(), 1);
+        assert_ne!(turn.events[0].id, event);
+        assert!(turn.events[0].automation_work.is_some());
+        still_queued(&state, &row.id, &card_id, &event).await;
+        save_reply(&state, &resumed, "Coordinated", None).await;
+        still_queued(&state, &row.id, &card_id, &event).await;
+        runs_in_next_wake(&state, &row.id, &card_id, &event).await;
+        server.abort();
+    }
 }

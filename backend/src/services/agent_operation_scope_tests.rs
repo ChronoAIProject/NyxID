@@ -981,6 +981,7 @@ async fn unscoped_services_keep_guest_and_webhook_limits_on_raw_routes() {
             invocation_id: None,
             report_to: None,
             with_nyxbot: false,
+            skill_runs: Default::default(),
             guest: true,
             ..f.chat.clone()
         },
@@ -1037,6 +1038,7 @@ async fn unscoped_services_keep_guest_and_webhook_limits_on_raw_routes() {
             invocation_id: None,
             report_to: None,
             with_nyxbot: false,
+            skill_runs: Default::default(),
             guest: false,
             confirmation_policy: Some(ConfirmationPolicy::Changes),
             ..f.chat.clone()
