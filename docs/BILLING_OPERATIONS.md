@@ -15,6 +15,13 @@ and benefit-read access, without wallet-management access.
 
 ## Deployment order
 
+Deploy the compatible personal-wallet lifecycle/readiness backend before web or
+native clients consume `/billing/wallet/readiness`. The
+[personal readiness contract](BILLING_UI_GLOSSARY.md#3-wallet-card) defines bounded
+read-only refresh and unsupported-server behavior; there is no mutating fallback.
+Eligible personal accounts recover through backend lifecycle work without a
+billing-page visit. Organization setup remains an explicit administrator action.
+
 1. Deploy this release to **all** API replicas and workers before assigning any
    Lago taxes. There are no taxed customers before this rollout. Zero-tax
    profiles reproduce the previous accounting behavior.
@@ -159,8 +166,10 @@ New checkout creation attempts one bounded profile sync before reserving an
 idempotency key or creating a payment URL. A saved unsynced profile returns
 HTTP 409 `billing_profile_sync_pending`. No saved profile preserves one-click
 funding. Existing checkout replays and already-paid settlement are independent
-of profile state. First-time clients provision the wallet, refetch or retry the
-profile sync, and then submit the top-up; GET never initiates sync.
+of profile state. Personal clients wait for backend-owned wallet readiness, then
+refetch or explicitly retry profile sync before an explicitly requested top-up.
+Organization administrators retain explicit wallet/subscription setup before
+checkout profile sync. GET never provisions or initiates profile sync.
 
 The one-way sync sends Lago customer type, legal name, legal number, tax
 identification number and full address. Lago `name` is legal name, otherwise the
@@ -274,7 +283,7 @@ separate launch gate. It creates no adviser-letter prerequisite.
 - Allowance and grant funding is consumed before the wallet. That portion never
   becomes a Lago usage event and **is not taxed**. It appears in NyxID Usage,
   and is intentionally absent from the Lago bill.
-- Wallet funding reserves its pre-tax estimate plus proportional tax, rounded
+- Wallet funding reserves its [pre-tax estimate](USAGE_BILLING_LAGO_SPEC.md#31-servicebilling-catalog-pricing-and-resale) plus proportional tax, rounded
   upward at one picocredit. Settlement computes `wallet_funded × summed rate /
   100`, rounded half-up at one picocredit. `wallet_funded` remains pre-tax;
   `wallet_charge_credits` and wallet hold/pending-debit counters are gross.
@@ -575,6 +584,11 @@ forwarded-request inventory incomplete. The bounded count of rows with no holds
 remains a valid lower bound when its index-key limit is reached, so that count
 alone does not require action. Failing recovery steps are reported separately
 by `billing_reconcile_steps`, and unexplained holds by the hold observations.
+
+The recoverable `owner_task_exited` class identifies an ordinary task that has
+recorded exit even while its process generation remains live. MCP and SSH exec
+also recover after generation death; SSH tunnel and web-terminal sessions use
+only generation-death recovery. Dedicated execution protocols retain their exits.
 
 The summaries use “holds” because the inventory includes allowance units as
 well as credits. Sentences describe counts, hold kinds and the oldest creation-age

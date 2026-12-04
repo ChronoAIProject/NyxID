@@ -30,6 +30,7 @@ pub mod billing_transferred_purchase_lot;
 pub mod billing_usage_comparison;
 pub mod billing_usage_delivery;
 pub mod billing_wallet;
+pub mod billing_wallet_setup;
 pub mod bson_bytes;
 pub mod bson_datetime;
 pub mod catalog_delegation_grant;
@@ -314,3 +315,7 @@ pub mod channel_meta;
 pub mod nyxbot_response_read;
 
 pub mod zoho_lark_transfer;
+
+pub mod ornn_skillset;
+
+pub mod skill_template_catalog;

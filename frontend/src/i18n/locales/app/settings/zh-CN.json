@@ -186,7 +186,7 @@
   "Unknown device": "未知设备",
   "Update your personal information.": "更新你的个人信息。",
   "Usage analytics": "用量分析",
-  "Use 8–128 UTF-8 bytes. Existing sessions remain signed in.": "请使用 8–128 个 UTF-8 字节。现有会话将保持登录状态。",
+  "Use 8–128 UTF-8 bytes. Other sessions will be signed out.": "请使用 8–128 个 UTF-8 字节。其他会话将被退出登录。",
   "Used when the main sidebar is expanded.": "主侧边栏展开时使用的宽度。",
   "We couldn't create your data export. Please try again.": "无法创建数据导出，请重试。",
   "When your MCP client connects for the first time, NyxID will open an OAuth flow in your browser to authenticate. Once authenticated, the proxy exposes tools from all your connected services. Tool calls are forwarded to each service's API with your credentials injected automatically.": "MCP 客户端首次连接时，NyxID 会在浏览器中打开 OAuth 流程以进行身份验证。验证完成后，代理会公开你已连接服务的工具。工具调用将转发到相应服务的 API，并自动注入你的凭据。",

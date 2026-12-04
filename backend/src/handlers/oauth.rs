@@ -24,7 +24,6 @@ use crate::mw::rate_limit::AuditIp;
 // service-account principals in the OAuth endpoints.
 use crate::models::consent::{Consent, IncrementalConsent, ServiceAccessMode};
 use crate::models::service_account::{COLLECTION_NAME as SERVICE_ACCOUNTS, ServiceAccount};
-use crate::models::service_account_token::{COLLECTION_NAME as SA_TOKENS, ServiceAccountToken};
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 use crate::models::user_service::UserService;
 // USER_SERVICES collection const is only referenced from the #[cfg(test)] module
@@ -800,16 +799,8 @@ pub async fn authorize(
 
     let params = match query_result {
         Ok(Query(p)) => p,
-        Err(rejection) => {
-            if is_browser_mode {
-                let error_url = format!(
-                    "{}/error?code=invalid_request&message={}",
-                    state.config.frontend_url.trim_end_matches('/'),
-                    urlencoding::encode(&rejection.body_text()),
-                );
-                return Ok(redirect_302(&error_url));
-            }
-            return Err(AppError::BadRequest(rejection.body_text()));
+        Err(_) => {
+            return authorize_query_rejected(&state.config.frontend_url, is_browser_mode);
         }
     };
 
@@ -2085,13 +2076,72 @@ fn incremental_authorize_error_callback(params: &AuthorizeQuery, error: &AppErro
     ))
 }
 
-fn build_frontend_authorization_error_url(frontend_url: &str, err: &AppError) -> String {
-    let mut url = format!(
+/// Malformed authorize queries get fixed public text in browser and API modes;
+/// query deserialization errors can echo submitted values (CASA 6.2.1).
+fn authorize_query_rejected(
+    frontend_url: &str,
+    is_browser_mode: bool,
+) -> Result<Response, AppError> {
+    tracing::warn!(is_browser_mode, "OAuth authorize query rejected");
+    if is_browser_mode {
+        return Ok(redirect_302(&frontend_error_url(
+            frontend_url,
+            "invalid_request",
+        )));
+    }
+    Err(AppError::BadRequest(
+        "The authorization request parameters are invalid.".into(),
+    ))
+}
+
+fn frontend_error_url(frontend_url: &str, code: &str) -> String {
+    format!(
         "{}/error?code={}&message={}",
         frontend_url.trim_end_matches('/'),
-        urlencoding::encode(err.error_key()),
-        urlencoding::encode(&err.to_string()),
-    );
+        urlencoding::encode(code),
+        urlencoding::encode(public_authorization_description(code)),
+    )
+}
+
+/// Browser redirects carry only the stable code and fixed public text. Error
+/// details stay in access-controlled logs (CASA 6.2.1).
+fn public_authorization_description(code: &str) -> &'static str {
+    match code {
+        "invalid_request" => "The authorization request is invalid.",
+        "bad_request" => "Restart authorization from the application and try again.",
+        "validation_error" => "Verify the authorization parameters and retry from the application.",
+        "unauthorized" => "Sign in and retry authorization.",
+        "authentication_failed" => "Sign in again and restart authorization.",
+        "forbidden" => "Use an account with access to the requested application or service.",
+        "mfa_required" => "Complete multi-factor authentication and restart authorization.",
+        "mfa_step_up_required" => {
+            "Verify this session with your authenticator and retry authorization."
+        }
+        "consent_required" => "Restart authorization and review the requested permissions.",
+        "conflict" => "Your authorization details changed. Start a new authorization request.",
+        "social_auth_deactivated" => {
+            "Contact your administrator to restore account access before retrying."
+        }
+        "invalid_redirect_uri" => {
+            "Contact the application developer to verify its registered redirect URI."
+        }
+        "not_found" => "Confirm you are using the correct application and restart authorization.",
+        "invalid_scope" => "The requested scope is invalid. Contact the application developer.",
+        "invalid_target" => "Verify the requested resource is available to this account and retry.",
+        "pkce_verification_failed" => "PKCE verification failed. Restart authorization.",
+        "required_service_not_connected" => {
+            "Connect the required service, then retry authorization."
+        }
+        "oauth_authority_unavailable" => {
+            "Authorization is temporarily unavailable. Try again shortly."
+        }
+        "rate_limited" => "Wait a moment and retry authorization.",
+        _ => "Authorization could not be completed. Restart authorization.",
+    }
+}
+
+fn build_frontend_authorization_error_url(frontend_url: &str, err: &AppError) -> String {
+    let mut url = frontend_error_url(frontend_url, err.error_key());
 
     if let AppError::RequiredServiceNotConnected {
         service_slug,
@@ -3739,12 +3789,13 @@ pub async fn list_bindings_by_external_subject(
         _ => return Ok(empty()),
     };
 
-    if oauth_service::authenticate_client(&state.db, &client_id, Some(&client_secret))
-        .await
-        .is_err()
-    {
-        return Ok(empty());
-    }
+    match oauth_service::authenticate_client(&state.db, &client_id, Some(&client_secret)).await {
+        Ok(client) if client.client_type == "confidential" => {}
+        Ok(_) | Err(AppError::Unauthorized(_)) | Err(AppError::AuthenticationFailed(_)) => {
+            return Ok(empty());
+        }
+        Err(error) => return Err(error),
+    };
 
     let external_subject = validate_external_subject_params(
         query.external_subject_platform.as_deref(),
@@ -3903,16 +3954,30 @@ pub async fn revoke(
             _ => return Ok(StatusCode::OK),
         };
 
-    if oauth_service::authenticate_client(
+    let revoking_sa = match oauth_service::authenticate_client(
         &state.db,
         &caller_client_id,
         client_secret.as_ref().map(|s| s.as_str()),
     )
     .await
-    .is_err()
     {
-        return Ok(StatusCode::OK);
-    }
+        Ok(_) => None,
+        Err(AppError::Unauthorized(_)) | Err(AppError::AuthenticationFailed(_)) => {
+            let Some(secret) = client_secret.as_deref() else {
+                return Ok(StatusCode::OK);
+            };
+            match service_account_service::authenticate_client(&state.db, &caller_client_id, secret)
+                .await
+            {
+                Ok(sa) => Some(sa),
+                Err(AppError::Unauthorized(_)) | Err(AppError::AuthenticationFailed(_)) => {
+                    return Ok(StatusCode::OK);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
 
     // Broker-binding revocation: detect via the explicit token_type_hint or
     // the `bnd_` prefix as a defensive fallback. RFC 7009 §2.1 makes the
@@ -3928,6 +3993,9 @@ pub async fn revoke(
             .starts_with(crate::models::oauth_broker_binding::BINDING_ID_PREFIX);
 
     if is_broker_binding {
+        if revoking_sa.is_some() {
+            return Ok(StatusCode::OK);
+        }
         oauth_broker_service::revoke_binding_by_client_as(
             &state.db,
             &caller_client_id,
@@ -3951,31 +4019,41 @@ pub async fn revoke(
         Err(_) => return Ok(StatusCode::OK),
     };
 
+    if let Some(sa) = revoking_sa {
+        if claims.sa == Some(true) && claims.sub == sa.id {
+            state
+                .db
+                .collection::<crate::models::service_account_token::ServiceAccountToken>(
+                    crate::models::service_account_token::COLLECTION_NAME,
+                )
+                .update_one(
+                    doc! {"jti":&claims.jti,"service_account_id":&sa.id,"revoked":false},
+                    doc! {"$set":{"revoked":true}},
+                )
+                .await?;
+        }
+        return Ok(StatusCode::OK);
+    }
+
     if claims.token_type == "refresh" {
         // Revoke the refresh token in the database
-        let _ = state
+        state
             .db
             .collection::<crate::models::refresh_token::RefreshToken>(
                 crate::models::refresh_token::COLLECTION_NAME,
             )
             .update_one(
-                doc! { "jti": &claims.jti, "revoked": false },
+                doc! { "jti": &claims.jti, "client_id": &caller_client_id, "revoked": false },
                 doc! { "$set": { "revoked": true } },
             )
-            .await;
+            .await?;
         return Ok(StatusCode::OK);
     }
 
     // For service account tokens, revoke via the SA tokens collection
     if claims.sa == Some(true) {
-        let _ = state
-            .db
-            .collection::<ServiceAccountToken>(SA_TOKENS)
-            .update_one(
-                doc! { "jti": &claims.jti, "revoked": false },
-                doc! { "$set": { "revoked": true } },
-            )
-            .await;
+        // SA client authority is managed by its own token lifecycle routes.
+        // An ordinary OAuth client cannot revoke another credential class.
         return Ok(StatusCode::OK);
     }
 
@@ -8132,6 +8210,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_subject_binding_listing_requires_confidential_authority() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("public_binding_list_refused")
+                .await;
+        let state = test_app_state(db.clone());
+        insert_public_client(&db, "public-list", "openid").await;
+        let Json(response) = list_bindings_by_external_subject(
+            State(state),
+            HeaderMap::new(),
+            Query(ListBindingsByExternalSubjectQuery {
+                client_id: Some("public-list".into()),
+                client_secret: Some(Zeroizing::new("ignored-public-secret".to_owned())),
+                external_subject_platform: Some("lark".into()),
+                external_subject_tenant: None,
+                external_subject_external_user_id: Some("secret-subject".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(response.bindings.is_empty());
+        db.drop().await.unwrap();
+    }
+
+    async fn revocation_sa(state: &AppState, name: &str) -> (ServiceAccount, String, String) {
+        let owner = Uuid::new_v4().to_string();
+        let (sa, secret) = service_account_service::create_service_account(
+            &state.db,
+            name,
+            None,
+            "proxy:*",
+            &[],
+            None,
+            &owner,
+        )
+        .await
+        .unwrap();
+        let token = service_account_service::authenticate_client_credentials(
+            &state.db,
+            &state.config,
+            &state.jwt_keys,
+            &sa.client_id,
+            &secret,
+            None,
+        )
+        .await
+        .unwrap();
+        (sa, secret, token.access_token)
+    }
+    async fn sa_middleware_accepts(state: &AppState, raw: &str) -> bool {
+        use axum::extract::FromRequestParts;
+        let request = axum::http::Request::builder()
+            .uri("/api/v1/proxy/example/test")
+            .header("Authorization", format!("Bearer {raw}"))
+            .body(())
+            .unwrap();
+        let (mut parts, _) = request.into_parts();
+        crate::mw::auth::AuthUser::from_request_parts(&mut parts, state)
+            .await
+            .is_ok()
+    }
+    #[tokio::test]
+    async fn service_account_can_revoke_its_own_token_without_issuing_a_replacement() {
+        let db = crate::test_utils::connect_transaction_test_database("oauth_sa_self_revoke").await;
+        let state = test_app_state(db.clone());
+        let (sa, secret, raw) = revocation_sa(&state, "self").await;
+        assert!(sa_middleware_accepts(&state, &raw).await);
+        let body: RevokeRequest = serde_json::from_value(
+            serde_json::json!({"token":raw,"client_id":sa.client_id,"client_secret":secret}),
+        )
+        .unwrap();
+        assert_eq!(
+            revoke(
+                AuditIp(None),
+                State(state.clone()),
+                HeaderMap::new(),
+                Form(body)
+            )
+            .await
+            .unwrap(),
+            StatusCode::OK
+        );
+        assert!(!sa_middleware_accepts(&state, &raw).await);
+        assert_eq!(
+            db.collection::<mongodb::bson::Document>(
+                crate::models::service_account_token::COLLECTION_NAME
+            )
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+            1
+        );
+        db.drop().await.unwrap();
+    }
+    #[tokio::test]
+    async fn service_account_and_oauth_clients_cannot_revoke_another_accounts_token() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("oauth_sa_foreign_revoke").await;
+        let state = test_app_state(db.clone());
+        let (owner, secret, raw) = revocation_sa(&state, "owner").await;
+        let (other, other_secret, _) = revocation_sa(&state, "other").await;
+        insert_public_client(&db, "ordinary-client", "openid").await;
+        for (client, credential) in [
+            (other.client_id.as_str(), other_secret.as_str()),
+            ("ordinary-client", ""),
+            (owner.client_id.as_str(), "incorrect-secret"),
+        ] {
+            let body: RevokeRequest = serde_json::from_value(
+                serde_json::json!({"token":raw,"client_id":client,"client_secret":credential}),
+            )
+            .unwrap();
+            assert_eq!(
+                revoke(
+                    AuditIp(None),
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    Form(body)
+                )
+                .await
+                .unwrap(),
+                StatusCode::OK
+            );
+            assert!(sa_middleware_accepts(&state, &raw).await);
+        }
+        let body: RevokeRequest = serde_json::from_value(
+            serde_json::json!({"token":raw,"client_id":owner.client_id,"client_secret":secret}),
+        )
+        .unwrap();
+        revoke(
+            AuditIp(None),
+            State(state.clone()),
+            HeaderMap::new(),
+            Form(body),
+        )
+        .await
+        .unwrap();
+        assert!(!sa_middleware_accepts(&state, &raw).await);
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoke_refresh_is_bound_to_authenticated_client() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("revoke_refresh_client_binding")
+                .await;
+        let state = test_app_state(db.clone());
+        for client in ["client-a", "client-b"] {
+            insert_public_client(&db, client, "openid").await;
+        }
+        let user = Uuid::new_v4();
+        let (raw, jti) =
+            jwt::generate_refresh_token(&state.jwt_keys, &state.config, &user).unwrap();
+        db.collection::<RefreshToken>(REFRESH_TOKENS)
+            .insert_one(stored_refresh_token(&jti, "client-a", &user.to_string()))
+            .await
+            .unwrap();
+        for (client, revoked) in [("client-b", false), ("client-a", true)] {
+            let body: RevokeRequest =
+                serde_json::from_value(serde_json::json!({"token":raw,"client_id":client}))
+                    .unwrap();
+            assert_eq!(
+                revoke(
+                    AuditIp(None),
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    Form(body)
+                )
+                .await
+                .unwrap(),
+                StatusCode::OK
+            );
+            let row = db
+                .collection::<RefreshToken>(REFRESH_TOKENS)
+                .find_one(doc! {"jti":&jti})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.revoked, revoked);
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn get_binding_accepts_public_client_id_without_secret() {
         let Some(db) = connect_test_database("oauth_broker_public_get").await else {
             return;
@@ -8361,6 +8621,76 @@ mod tests {
         assert_eq!(
             query.get("service_name").map(String::as_str),
             Some("Chrono Public LLM")
+        );
+        assert_eq!(
+            query.get("message").map(String::as_str),
+            Some("Connect the required service, then retry authorization.")
+        );
+    }
+
+    #[test]
+    fn frontend_authorization_error_url_never_carries_error_details() {
+        const SENTINEL: &str = "SENTINEL-db-host-10.0.0.7:27017";
+        for err in [
+            AppError::Internal(format!("mongo failure {SENTINEL}")),
+            AppError::BadRequest(format!("bad client metadata {SENTINEL}")),
+            AppError::Forbidden(format!("owner {SENTINEL} lacks access")),
+        ] {
+            let url = build_frontend_authorization_error_url("https://app.example/", &err);
+            assert!(!url.contains("SENTINEL"), "{url}");
+            let parsed = url::Url::parse(&url).expect("parse frontend error URL");
+            let query = parsed
+                .query_pairs()
+                .into_owned()
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(query.get("code").map(String::as_str), Some(err.error_key()));
+            assert_eq!(
+                query.get("message").map(String::as_str),
+                Some(public_authorization_description(err.error_key()))
+            );
+        }
+        let unknown = frontend_error_url("https://app.example", "internal_error");
+        assert!(unknown.ends_with(
+            "message=Authorization%20could%20not%20be%20completed.%20Restart%20authorization."
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_authorize_query_detail_stays_out_of_public_responses() {
+        use axum::extract::FromRequestParts as _;
+        const SENTINEL: &str = "SENTINELvariant";
+        let (mut parts, ()) = axum::http::Request::builder()
+            .uri(format!(
+                "/api/v1/oauth/authorize?client_id=c&service_access_mode={SENTINEL}"
+            ))
+            .body(())
+            .unwrap()
+            .into_parts();
+        let Err(rejection) =
+            axum_extra::extract::Query::<AuthorizeQuery>::from_request_parts(&mut parts, &()).await
+        else {
+            panic!("an unknown service_access_mode must be rejected");
+        };
+        // The real rejection echoes the submitted value; responses must not.
+        assert!(
+            rejection.body_text().contains(SENTINEL),
+            "{}",
+            rejection.body_text()
+        );
+
+        let browser = authorize_query_rejected("https://app.example", true).expect("redirect");
+        let location = browser
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .expect("redirect location");
+        assert!(!location.contains(SENTINEL), "{location}");
+        assert!(location.starts_with("https://app.example/error?code=invalid_request&message="));
+
+        let api = authorize_query_rejected("https://app.example", false).expect_err("API error");
+        assert!(
+            matches!(&api, AppError::BadRequest(message) if !message.contains(SENTINEL)),
+            "{api:?}"
         );
     }
     include!("oauth_incremental_tests.rs");

@@ -156,6 +156,173 @@ fn evidence() -> model_usage::Evidence {
         ..Default::default()
     }
 }
+
+#[tokio::test]
+async fn model_tariff_single_invocation_hold_and_stored_ceiling_match_and_retain_invalid_evidence()
+{
+    let (db, mut tariff, ctx, historical) = fixture("model_tariff_invocation", false).await;
+    // Historical rows keep the authoring ceiling. New calls can opt in only
+    // after the stateless gateway validates its single-invocation contract.
+    meter::settle(
+        &db,
+        &historical,
+        model_usage::charge_vector(&tariff, &evidence()).unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    tariff.bounds.max_candidates = 16;
+    tariff.bounds.max_tool_iterations = 64;
+    for component in &mut tariff.components {
+        component.max_quantity = 100 * 16 * 64;
+    }
+    // Immutable authoring still accepts a full candidate/tool-loop ceiling.
+    model_tariffs::validate(&mut tariff, ctx.service_slug.as_deref().unwrap()).unwrap();
+    db.collection::<ModelTariff>("platform_model_tariffs")
+        .replace_one(doc! {"_id":&tariff.id}, &tariff)
+        .await
+        .unwrap();
+    let mut bounded = ctx.clone();
+    bounded.billing_request_id = uuid::Uuid::new_v4().to_string();
+    let service = db
+        .collection::<crate::models::downstream_service::DownstreamService>("downstream_services")
+        .find_one(doc! {})
+        .await
+        .unwrap()
+        .unwrap();
+    let rates: Vec<crate::models::billing_rate_cache::BillingRateCache> = db
+        .collection("billing_rate_cache")
+        .find(doc! {})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let rates = rates
+        .into_iter()
+        .map(|r| (r.lago_metric_code.clone(), r))
+        .collect();
+    bounded.model_tariff = Some(Box::new(
+        model_tariffs::select(
+            &service,
+            &tariff.model_id,
+            CredentialClass::NyxidManagedMaster,
+            &tariff.variant,
+            std::slice::from_ref(&tariff),
+            &rates,
+            Utc::now(),
+            900,
+        )
+        .unwrap(),
+    ));
+    let unbounded = reservation::estimate_layer_reservations(&db, &bounded, 900)
+        .await
+        .unwrap();
+    let old_reservation = reservation::gate_and_reserve(&db, Some(&Entitled), &bounded, false, 900)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_metered = admitted_meter(&db, &bounded, &old_reservation).await;
+    meter::mark_forwarded(&db, &old_metered).await.unwrap();
+    let mut old_evidence = evidence();
+    old_evidence.output = Some(101);
+    meter::settle(
+        &db,
+        &old_metered,
+        model_usage::charge_vector(&tariff, &old_evidence).unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.collection::<UsageMeterRow>("usage_meter")
+            .find_one(doc! {"billing_request_id":&bounded.billing_request_id})
+            .await
+            .unwrap()
+            .unwrap()
+            .model_tariff
+            .unwrap()
+            .max_quantity,
+        102_400
+    );
+    bounded.billing_request_id = uuid::Uuid::new_v4().to_string();
+    bounded = bounded.with_model_invocation_bound();
+    let reserved = reservation::gate_and_reserve(&db, Some(&Entitled), &bounded, false, 900)
+        .await
+        .unwrap()
+        .unwrap();
+    let metered = admitted_meter(&db, &bounded, &reserved).await;
+    let rows: Vec<UsageMeterRow> = db
+        .collection("usage_meter")
+        .find(doc! {"billing_request_id":&bounded.billing_request_id})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    for (row, layer) in rows.iter().zip(reserved.layers.iter()) {
+        assert_eq!(row.model_tariff.as_ref().unwrap().max_quantity, 100);
+        assert_eq!(layer.estimated_quantity, 100);
+    }
+    assert!(
+        unbounded
+            .iter()
+            .all(|layer| layer.estimated_quantity == 102_400)
+    );
+    meter::mark_forwarded(&db, &metered).await.unwrap();
+    let mut over = evidence();
+    over.output = Some(101);
+    assert!(
+        meter::settle(
+            &db,
+            &metered,
+            model_usage::charge_vector(&tariff, &over).unwrap(),
+            None,
+            None
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        db.collection::<UsageMeterRow>("usage_meter")
+            .find_one(doc! {"billing_request_id":&bounded.billing_request_id})
+            .await
+            .unwrap()
+            .unwrap()
+            .quantity
+            .is_none()
+    );
+    assert!(
+        db.collection::<crate::models::billing_wallet::BillingWallet>("billing_wallet")
+            .find_one(doc! {})
+            .await
+            .unwrap()
+            .unwrap()
+            .reserved_credits
+            > Credits::ZERO
+    );
+    meter::settle(
+        &db,
+        &metered,
+        model_usage::charge_vector(&tariff, &evidence()).unwrap(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.collection::<crate::models::billing_wallet::BillingWallet>("billing_wallet")
+            .find_one(doc! {})
+            .await
+            .unwrap()
+            .unwrap()
+            .reserved_credits,
+        Credits::ZERO
+    );
+    db.drop().await.unwrap();
+}
 #[tokio::test]
 async fn model_tariff_shared_allowance_then_exact_grant_wallet_and_ledger_once() {
     Box::pin(async {

@@ -822,6 +822,32 @@ pub async fn write_oauth_tokens_to_key(
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     app_source: Option<OAuthAppSource>,
 ) -> AppResult<()> {
+    write_oauth_tokens_to_key_with_issuing_app(
+        db,
+        encryption_keys,
+        connection_id,
+        access_token,
+        refresh_token,
+        token_scopes,
+        expires_at,
+        app_source,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn write_oauth_tokens_to_key_with_issuing_app(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    connection_id: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    token_scopes: Option<&str>,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    app_source: Option<OAuthAppSource>,
+    issuing_app: Option<&crate::models::user_api_key::OAuthIssuingApp>,
+) -> AppResult<()> {
     use super::credential_record_service as records;
     let selector = doc! {"connection_id":connection_id,"status":{"$nin":["revoked","failed"]}};
     let Some(raw) = db
@@ -905,6 +931,20 @@ pub async fn write_oauth_tokens_to_key(
         "oauth_app_observation",
         oauth_app_observation_expr(app_source, now),
     );
+    if let Some(app) = issuing_app {
+        if refresh_enc.is_none() {
+            set_doc.insert("refresh_token_encrypted", bson::Bson::Null);
+            versions.remove("refresh_token_encrypted");
+            set_doc.insert("secret_context_versions",doc!{"$literal":bson::to_bson(&versions).map_err(|_|AppError::Internal("Invalid version map".into()))?});
+        }
+        if token_scopes.is_none() {
+            set_doc.insert("token_scopes", bson::Bson::Null);
+        }
+        let observation = set_doc
+            .get_document_mut("oauth_app_observation")
+            .map_err(|_| AppError::Internal("Missing OAuth app observation".into()))?;
+        observation.insert("issuing_app", doc!{"$literal":bson::to_bson(app).map_err(|_| AppError::Internal("Invalid issuing application".into()))?});
+    }
 
     // Exclude terminal-status rows from the write. `revoked` / `failed`
     // are terminal by design (matching `sync_provider_token_to_api_keys`
@@ -947,6 +987,7 @@ pub async fn write_oauth_tokens_to_key(
 
 /// Chat-only token write. The attempt nonce is part of the mutation filter,
 /// so a callback from an older popup cannot activate a retried connection.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn write_chat_oauth_tokens_to_key(
     db: &mongodb::Database,
@@ -958,6 +999,34 @@ pub async fn write_chat_oauth_tokens_to_key(
     token_scopes: Option<&str>,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     app_source: Option<OAuthAppSource>,
+) -> AppResult<bool> {
+    write_chat_oauth_tokens_to_key_with_issuing_app(
+        db,
+        encryption_keys,
+        connection_id,
+        attempt_nonce,
+        access_token,
+        refresh_token,
+        token_scopes,
+        expires_at,
+        app_source,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn write_chat_oauth_tokens_to_key_with_issuing_app(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    connection_id: &str,
+    attempt_nonce: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    token_scopes: Option<&str>,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    app_source: Option<OAuthAppSource>,
+    issuing_app: Option<&crate::models::user_api_key::OAuthIssuingApp>,
 ) -> AppResult<bool> {
     use super::credential_record_service as records;
     let mut selector = doc! {"connection_id":connection_id,"status":{"$nin":["revoked","failed"]}};
@@ -1026,6 +1095,20 @@ pub async fn write_chat_oauth_tokens_to_key(
         "oauth_app_observation",
         oauth_app_observation_expr(app_source, now),
     );
+    if let Some(app) = issuing_app {
+        if refresh_enc.is_none() {
+            set_doc.insert("refresh_token_encrypted", bson::Bson::Null);
+            versions.remove("refresh_token_encrypted");
+            set_doc.insert("secret_context_versions",doc!{"$literal":bson::to_bson(&versions).map_err(|_|AppError::Internal("Invalid version map".into()))?});
+        }
+        if token_scopes.is_none() {
+            set_doc.insert("token_scopes", bson::Bson::Null);
+        }
+        let observation = set_doc
+            .get_document_mut("oauth_app_observation")
+            .map_err(|_| AppError::Internal("Missing OAuth app observation".into()))?;
+        observation.insert("issuing_app", doc!{"$literal":bson::to_bson(app).map_err(|_| AppError::Internal("Invalid issuing application".into()))?});
+    }
 
     let result = super::personal_erasure_service::issuance::key_mutation(
         doc! {"connection_id":connection_id},
@@ -3014,6 +3097,8 @@ mod tests {
     ) -> OAuthState {
         let now = Utc::now();
         OAuthState {
+            apex_issuing_app: None,
+            apex_revision: None,
             launch_proof_hash: None,
             pending_callback: None,
             history_context: crate::services::service_history::context::current(),

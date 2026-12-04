@@ -7,6 +7,7 @@ import { useAssistantWireLogStore } from "./assistant-wire-log-store";
 import { useServiceCardView } from "./service-card-view-store";
 import { useConsentStore } from "./consent-store";
 import { ApiError } from "@/lib/api-client";
+import { forgetAppEntry, hasAppEntryHint } from "@/lib/app-entry-hint";
 import type { User } from "@/types/api";
 import {
   identify as telemetryIdentify,
@@ -54,6 +55,7 @@ async function getApiMock() {
 }
 
 beforeEach(() => {
+  forgetAppEntry();
   vi.resetAllMocks();
   localStorage.clear();
   useAssistantPinsStore.getState().bindAccount(null);
@@ -204,7 +206,9 @@ describe("login", () => {
       completed = true;
       return result;
     });
-    await vi.waitFor(() => expect(apiMock.get).toHaveBeenCalledWith("/users/me"));
+    await vi.waitFor(() => expect(apiMock.get).toHaveBeenCalledWith("/users/me", {
+      preserveSessionOn401: true, authorityGuard: expect.any(Function),
+    }));
     expect(completed).toBe(false);
     expect(useAuthStore.getState()).toMatchObject({
       user: null,
@@ -399,6 +403,38 @@ describe("logout", () => {
 });
 
 describe("checkAuth", () => {
+  it("does not let an older 401 erase a newer same-account session or hint", async () => {
+    const api = await getApiMock();
+    let rejectOlder!: (error: Error) => void;
+    api.get.mockReturnValueOnce(new Promise((_resolve, reject) => { rejectOlder = reject; }));
+    const older = useAuthStore.getState().checkAuth();
+    api.get.mockResolvedValueOnce(previousAccount);
+    await useAuthStore.getState().checkAuth();
+    rejectOlder(new ApiError(401, { error: "unauthorized", error_code: 1001, message: "Old session" }));
+    await older;
+    expect(useAuthStore.getState().user).toEqual(previousAccount);
+    expect(hasAppEntryHint()).toBe(true);
+  });
+
+  it("clears the hint immediately on logout and rejects late restoration", async () => {
+    const api = await getApiMock();
+    useAuthStore.getState().setUser(previousAccount);
+    let finishProfile!: (user: User) => void;
+    api.get.mockReturnValueOnce(new Promise(resolve => { finishProfile = resolve; }));
+    const profile = useAuthStore.getState().checkAuth();
+    let finishLogout!: () => void;
+    api.post.mockReturnValueOnce(new Promise<void>(resolve => { finishLogout = resolve; }));
+    const logout = useAuthStore.getState().logout();
+    expect(hasAppEntryHint()).toBe(false);
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    finishProfile(previousAccount);
+    await profile;
+    expect(hasAppEntryHint()).toBe(false);
+    expect(useAuthStore.getState().user).toBeNull();
+    finishLogout();
+    await logout;
+  });
+
   it("sets user on success", async () => {
     const apiMock = await getApiMock();
     const mockUser = {
@@ -567,7 +603,9 @@ describe("scoped QR session restoration", () => {
         mfaRequired: status !== 200,
         mfaToken: status === 200 ? null : "pending-password-mfa",
       });
-      expect(telemetryReset).toHaveBeenCalledTimes(status === 503 ? 1 : 2);
+      // QR clears the prior identity once; a rejected confirmation no longer
+      // repeats that transition through the generic API interceptor.
+      expect(telemetryReset).toHaveBeenCalledTimes(status === 200 ? 2 : 1);
       expect(useConsentStore.getState().accountId).toBe(
         status === 200 ? nextAccount.id : null,
       );

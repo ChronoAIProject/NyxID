@@ -12,8 +12,11 @@ import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { useAssistantPinsStore } from "@/stores/assistant-pins-store";
 import { useAssistantWireLogStore } from "@/stores/assistant-wire-log-store";
 import { transitionAssistantIdentity } from "@/lib/assistant/identity";
+import { forgetAppEntry, rememberAppEntry } from "@/lib/app-entry-hint";
+import { advanceAuthRevision, getAuthRevision } from "@/lib/auth-revision";
 
 const MFA_REQUIRED_ERROR_CODE = 2002;
+let authCheckSequence = 0;
 
 function clearAccountLocalState(): void {
   useServiceCardView.setState({
@@ -28,6 +31,7 @@ function clearAccountLocalState(): void {
 }
 
 function clearAccountIdentity(): void {
+  forgetAppEntry();
   // Reset attribution before publishing the cleared account state.
   telemetryReset();
   useConsentStore.getState().bindAccount(null);
@@ -124,17 +128,13 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   },
 
   logout: async (): Promise<void> => {
-    try {
-      await api.post<void>("/auth/logout");
-    } finally {
-      clearAccountIdentity();
-      set({
-        user: null,
-        isAuthenticated: false,
-        mfaRequired: false,
-        mfaToken: null,
-      });
-    }
+    // Publish the local sign-out before waiting for the network. Older profile
+    // reads cannot restore identity or the presentation hint after this point.
+    advanceAuthRevision();
+    clearAccountIdentity();
+    set({ user: null, isAuthenticated: false, isLoading: false,
+      sessionVerificationUnavailable: false, mfaRequired: false, mfaToken: null });
+    await api.post<void>("/auth/logout");
   },
 
   checkAuth: async ({
@@ -142,31 +142,36 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     requireSession = false,
     isCurrent,
   } = {}): Promise<boolean> => {
-    const authorityGuard = isCurrent
-      ? () => {
-          if (!isCurrent()) throw new Error("Profile restoration cancelled");
-        }
-      : undefined;
     if (isCurrent && !isCurrent()) return false;
     // Scoped QR restoration owns its loading UI and may be cancelled on unmount.
     if (isCurrent) {
       // The delivered cookie may belong to a different account. No old identity
       // is authoritative while its replacement profile is still unconfirmed.
+      advanceAuthRevision();
       clearAccountIdentity();
       set({ user: null, isAuthenticated: false });
     } else {
-      set({ isLoading: true });
+      set({ isLoading: ephemeral || !get().isAuthenticated });
     }
+    const sequence = ++authCheckSequence;
+    const revision = getAuthRevision();
+    const current = () => sequence === authCheckSequence && revision === getAuthRevision()
+      && (!isCurrent || isCurrent());
+    const authorityGuard = () => {
+      if (!current()) throw new Error("Profile restoration cancelled");
+    };
     try {
       const user =
-        ephemeral || authorityGuard
+        ephemeral || isCurrent
           ? await apiClient<User>("/users/me", {
-              preserveSessionOn401: ephemeral,
+              preserveSessionOn401: true,
               authorityGuard,
             })
-          : await api.get<User>("/users/me");
-      authorityGuard?.();
+          : await api.get<User>("/users/me", { preserveSessionOn401: true, authorityGuard });
+      authorityGuard();
       applyIdentityTransition(get().user, user);
+      advanceAuthRevision();
+      rememberAppEntry();
       set({
         user,
         isAuthenticated: true,
@@ -179,12 +184,17 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       if (!ephemeral) telemetryIdentify(user.id);
       return true;
     } catch (error) {
+      if (!current()) {
+        if (requireSession) throw error;
+        return false;
+      }
       // Scoped failures retain pending MFA and leave global loading untouched.
       if (isCurrent) {
         if (requireSession) throw error;
         return false;
       }
       if (error instanceof ApiError && error.status === 401) {
+        advanceAuthRevision();
         // Session expired / server rejected — this is a sign-out path
         // and must reset the telemetry identity before we wipe state
         // so no later event retains the former account.
@@ -208,11 +218,13 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   },
 
   setUser: (user: User | null): void => {
+    advanceAuthRevision();
     const previousUser = get().user;
     if (user === null) {
       clearAccountIdentity();
     } else {
       applyIdentityTransition(previousUser, user);
+      rememberAppEntry();
     }
     set({ user, isAuthenticated: user !== null });
     if (user !== null) {

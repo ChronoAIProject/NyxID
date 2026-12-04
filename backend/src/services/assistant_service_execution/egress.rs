@@ -11,6 +11,7 @@ pub(crate) struct HttpEgressGuard<'a> {
 }
 
 struct SkillReadEgress<'a> {
+    query: Option<&'a str>,
     db: &'a Database,
     auth: &'a crate::mw::auth::AuthUser,
     binding: &'a crate::services::agent_skill_service::OrnnSkillRead,
@@ -482,6 +483,7 @@ impl<'a> HttpEgressGuard<'a> {
 
     /// The final dispatch fence must also exist for catalog-only bound reads,
     /// which have no connection admission. Retain it on every transport attempt.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_skill_read(
         base: Option<Self>,
         db: &'a Database,
@@ -490,6 +492,7 @@ impl<'a> HttpEgressGuard<'a> {
         connection: Option<&'a str>,
         method: &'a str,
         path: &'a str,
+        query: Option<&'a str>,
     ) -> Option<Self> {
         let Some(binding) = projection.skill_read.as_ref() else {
             return base;
@@ -502,6 +505,7 @@ impl<'a> HttpEgressGuard<'a> {
             authority: EgressAuthority::SkillReadOnly,
         });
         guard.skill_read = Some(SkillReadEgress {
+            query,
             db,
             auth,
             binding,
@@ -637,6 +641,7 @@ impl<'a> HttpEgressGuard<'a> {
                         skill.connection,
                         skill.method,
                         skill.path,
+                        skill.query,
                     )
                     .await?;
             }

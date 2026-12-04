@@ -204,7 +204,7 @@ describe("platform model surfaces", () => {
     expect(await screen.findByText("Test model")).toBeInTheDocument();
     expect(screen.getByText("Execution unavailable")).toBeInTheDocument();
     expect(
-      screen.getByText("0.000000000001 credits / unit"),
+      screen.getByText("0.000000000001 credits / input token"),
     ).toBeInTheDocument();
     expect(document.body.textContent).not.toContain("private_metric");
     expect(mock.get).toHaveBeenCalledTimes(1);
@@ -243,7 +243,7 @@ describe("platform model surfaces", () => {
     expect(screen.queryByText("Execution unavailable")).not.toBeInTheDocument();
     expect(screen.queryByText("Ready for use")).not.toBeInTheDocument();
     expect(
-      screen.getByText("0.000000000001 credits / unit"),
+      screen.getByText("0.000000000001 credits / input token"),
     ).toBeInTheDocument();
   });
   it.each([
@@ -359,7 +359,7 @@ describe("platform model surfaces", () => {
     );
     await screen.findByText("Revision 6 · Pending · Platform key");
     expect(
-      screen.getByText("0.000000000001 credits / unit"),
+      screen.getByText("0.000000000001 credits / input token"),
     ).toBeInTheDocument();
     await userEvent.click(
       screen.getByRole("button", { name: "Publish / retry rate sync" }),

@@ -111,6 +111,9 @@ impl KubernetesWorkloadVerifier {
             ("sandbox_patch", "agents.x-k8s.io", "sandboxes", "patch"),
             ("sandbox_delete", "agents.x-k8s.io", "sandboxes", "delete"),
             ("sandbox_list", "agents.x-k8s.io", "sandboxes", "list"),
+            ("node_read", "", "nodes", "get"),
+            ("node_lease_read", "coordination.k8s.io", "leases", "get"),
+            ("pv_read", "", "persistentvolumes", "get"),
             ("pod_read", "", "pods", "get"),
             ("pod_list", "", "pods", "list"),
             ("pvc_list", "", "persistentvolumeclaims", "list"),
@@ -124,8 +127,10 @@ impl KubernetesWorkloadVerifier {
             ),
         ];
         results.extend(futures::future::join_all(permissions.into_iter().map(|(name, group, resource, verb)| async move {
-            let attributes = if matches!(resource, "tokenreviews" | "storageclasses") {
+            let attributes = if matches!(resource, "tokenreviews" | "storageclasses" | "nodes" | "persistentvolumes") {
                 json!({"group":group,"resource":resource,"verb":verb})
+            } else if resource == "leases" {
+                json!({"namespace":"kube-node-lease","group":group,"resource":resource,"verb":verb})
             } else {
                 json!({"namespace":self.namespace,"group":group,"resource":resource,"verb":verb})
             };
@@ -346,6 +351,63 @@ impl BootstrapTicketVerifier for KubernetesWorkloadVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn pause_recovery_review_ssar_node_lease_and_pv_scopes_are_exact() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        let token = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token.path(), "local-manager-token").unwrap();
+        Mock::given(method("POST"))
+            .and(path(
+                "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+            ))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"status":{"allowed":true}})),
+            )
+            .mount(&server)
+            .await;
+        let verifier = KubernetesWorkloadVerifier::for_test_endpoint(
+            server.uri().parse().unwrap(),
+            token.path().to_path_buf(),
+        );
+        let checks = verifier.operational_checks().await;
+        let requests = server.received_requests().await.unwrap();
+        for (name, resource, attributes) in [
+            (
+                "node_read",
+                "nodes",
+                json!({"group":"","resource":"nodes","verb":"get"}),
+            ),
+            (
+                "node_lease_read",
+                "leases",
+                json!({"namespace":"kube-node-lease","group":"coordination.k8s.io","resource":"leases","verb":"get"}),
+            ),
+            (
+                "pv_read",
+                "persistentvolumes",
+                json!({"group":"","resource":"persistentvolumes","verb":"get"}),
+            ),
+        ] {
+            assert!(checks.contains(&(name, Some(true))));
+            let bodies: Vec<Value> = requests
+                .iter()
+                .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+                .filter(|body| body["spec"]["resourceAttributes"]["resource"] == resource)
+                .collect();
+            assert_eq!(
+                bodies,
+                vec![
+                    json!({"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","spec":{"resourceAttributes":attributes}})
+                ],
+                "{name}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn observer_ssar_binds_exact_controller_and_rejects_evaluation_errors() {
         use wiremock::{

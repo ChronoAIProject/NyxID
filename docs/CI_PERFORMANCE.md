@@ -44,6 +44,38 @@ are not Linux runner benchmarks or confidence intervals. Peak RSS below is
 
 ## Hosted validation and remaining measurements
 
+### Signed Ubuntu package acquisition
+
+Hosted build dependency setup and the machine image's Ubuntu desktop bootstrap
+use `.github/scripts/ubuntu-apt-acquire.sh`. Each acquisition includes a strict
+index update and `install --download-only` for the same packages. The primary
+attempt has a 60-second deadline; an amd64 failure tries the fixed
+`azure.archive.ubuntu.com` mirror for at most 120 seconds. Each deadline has a
+five-second kill grace. This leaves time for installation inside the existing
+five-minute hosted setup step. Other architectures retain Ubuntu ports without
+the amd64 fallback. The source that completed acquisition is logged.
+
+Attempts use separate temporary index directories, the same release codename,
+pockets, components and Ubuntu archive keyring, and `Error-Mode=any`. A failed
+fallback fails the job. The subsequent real install uses `--no-download` and is
+never retried after a dpkg/package-script failure. Minimal Ubuntu images retain
+their existing signed HTTP bootstrap until CA certificates are installed;
+hosted runners use HTTPS. A build-only winning-source file lets the Chromium
+step use the same Ubuntu indexes alongside its existing signed Debian source.
+That step requires a successful strict update, uses bounded acquisition, then
+removes the temporary sources. The helper uses a BuildKit bind mount, so it is
+absent from image layers. Final `/etc/apt` configuration, Debian priorities,
+package lists and the builder stage remain unchanged. The hosted runner's
+source files are also unchanged. Acquisition helper changes invalidate the
+coverage recipe fingerprint and trigger machine tests through the existing
+`.github/**` path filter.
+
+The Detect Changes job's existing Python helper discovery runs
+`test_install_linux_build_deps.py` and `test_ubuntu_apt_acquire.py`. Their harness
+executes the real shell paths with apt/sudo stubs and covers acquisition
+failures, deadlines, fallback isolation, trust options and fatal install errors.
+Hosted CI and Machine Container E2E remain the actual Linux/package/image proof.
+
 These are observed standard-runner results, not projections. Read them with
 `gh run view <run> --json jobs` and `gh run view <run> --job <job> --log`.
 
@@ -54,6 +86,13 @@ targets. Warm run **43361115109** verified graph restoration and pruning in
 Clippy/KMS; its small lanes exposed the disk-budget defect corrected here.
 See the [lane budgets](#restore-disk-budget-and-graph-pruning) and
 [complete graph measurements](#branch-graph-validation-after-round-nine).
+
+Backend archive jobs have separate wall-clock budgets: 90 minutes for ordinary
+builds and 120 minutes for instrumented builds. The budget includes runner setup,
+compilation, inventory generation and artifact uploads. Coverage instrumentation
+can use nearly 90 minutes on a standard runner with swap and I/O pressure, so
+its job retains upload headroom. Test execution timeouts, shard completeness and
+coverage thresholds are independent gates.
 
 The shipped configuration uses non-incremental backend archives and the
 existing disk swap reserve, with no compressed-swap setup. Cold run
@@ -1669,6 +1708,13 @@ with `.github/scripts/backend_shards.py --count 1`. Report with
 `cargo llvm-cov report --nextest-archive-file ... --package nyxid
 --fail-under-lines 73`, followed by JSON and LCOV exports. Remove the Compose
 project with `down -v` even on failure.
+
+The nextest configuration gives the mounted guest-model channel journeys,
+gateway response-read journeys and the combined Meta connect/repair journey
+a 16 MiB test-thread stack through the `nyxbot-journey-stack` wrapper. Their
+x86_64 debug async fixture frames exceed the ordinary 8 MiB stack. This uses
+the existing native journey stack size and preserves production configuration,
+test deadlines and behavioral assertions.
 
 Cleanup removed all measurement targets, CodeQL databases, tools and evidence
 under the scratch directory, the nextest extraction output, and 368 untracked

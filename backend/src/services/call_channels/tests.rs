@@ -4486,3 +4486,88 @@ async fn nyxagent_egress_uses_its_turn_key_for_explicit_policy_blocks() {
     }
     f.state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn credit_holds_nyxagent_transport_error_records_task_exit() {
+    use crate::services::{
+        assistant_nyxagent_egress as egress,
+        platform_manager_contract::{
+            NyxAgentExecutionContext, NyxAgentRequest, RuntimeCredential, TurnRef,
+        },
+    };
+    let mut f = fixture(Profile::TwilioRelay, false).await;
+    let session = active_session(&f, "credit-hold-transport-exit").await;
+    let claim = session::admit(&f.state, &f.b, &session, "utterance", "Read the FAQ", None)
+        .await
+        .unwrap();
+    let authority = NyxAgentExecutionContext::Owner {
+        user_id: f.b.user_id.clone(),
+        turn: TurnRef {
+            conversation_id: claim.conversation.id,
+            turn_id: claim.conversation.active_turn.unwrap().turn_id,
+        },
+        platform_origin: None,
+        attempt: None,
+    };
+    let credential = RuntimeCredential {
+        api_key_id: claim.credential.api_key_id,
+        raw_key: claim.credential.raw_key,
+    };
+    let mut state = f.state.clone();
+    let mut config = state.config.clone();
+    config.billing_enabled = true;
+    state.billing = Arc::new(crate::services::billing::BillingService::new(
+        state.db.clone(),
+        Arc::new(config),
+    ));
+    crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+    let upstream = f.tasks.pop().unwrap();
+    upstream.abort();
+    let _ = upstream.await;
+    let transport = egress::channel(state, session);
+    assert!(
+        transport
+            .request(
+                &authority,
+                &credential,
+                NyxAgentRequest {
+                    method: axum::http::Method::POST,
+                    relative_path: "v1/responses".into(),
+                    body: Some(json!({"input":"Read the FAQ"})),
+                    idempotency_key: "credit-hold-exit".into(),
+                    destination: None,
+                    billing_policy: Some(
+                        crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
+                            crate::services::billing::BillingIngress::Proxy
+                        )
+                    ),
+                }
+            )
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let row = f
+                .state
+                .db
+                .collection::<bson::Document>(crate::models::usage_meter::COLLECTION_NAME)
+                .find_one(doc! {})
+                .await
+                .unwrap();
+            if row
+                .as_ref()
+                .and_then(|r| r.get_document("forwarded_owner").ok())
+                .is_some_and(|owner| owner.get_datetime("exited_at").is_ok())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the real NyxAgent egress records exit on its live generation");
+    assert!(f.requests.lock().await.is_empty());
+    crate::services::security_readiness_service::stop_test_replica(&f.state.db).await;
+    f.state.db.drop().await.unwrap();
+}

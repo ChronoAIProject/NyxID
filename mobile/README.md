@@ -151,7 +151,32 @@ selected release workflow on `dev`.
 
 iOS uploads land in **TestFlight** (ASC routes all uploads here first — automatic). Android uploads land in **Internal testing** (TestFlight equivalent: up to 100 testers, no Play review). Production publication for either is a manual web-UI step from there — this pipeline never auto-publishes.
 
-> **macOS required for iOS builds.** Xcode + CocoaPods are needed locally.
+The local iOS release commands above require macOS, Xcode and CocoaPods. GitHub provides the build machines for the QA workflow below.
+
+### Give testers a signed build
+
+The mobile release owner coordinates hosted QA deliveries, signing identities and tester access. Before the first run, record the contacts for the release, the Android signing key, Apple signing and the TestFlight group in the team's release record. A repository administrator manages the protected GitHub environment. Hosted Android delivers a dedicated ARM64 APK. The local Android commands above deliver an AAB to Play Internal testing. Hosted iOS uses the same `build:ios` and `submit-ios.js` tools as local releases, with the QA bundle ID and endpoints.
+
+1. Once the workflow is on the default branch, open **Actions → Mobile QA → Run workflow**. Select the default branch (`dev`) and leave the platform set to `both` to deliver Android and iOS together. Enter a numeric `build_number` higher than the last one used on each selected platform. Put the user path in `test_focus`, for example “Open a saved chat, send a photo, then reopen it from history.”
+2. Open the run's **Summary**. One table shows the Android and iOS results with their version, build number, commit, application ID, API origin, package size, budget, change and tester link. The size comes from the signed APK published by the GitHub Linux runner and the signed IPA submitted to Apple by the GitHub macOS runner. Size records are retained for up to 90 days. The first delivery establishes a baseline for that package type, application ID and API origin.
+3. **Android** testers sign in to GitHub, download the ARM64 APK from the summary and open it on their device. GitHub stores the APK in the run's **Artifacts** for up to 14 days. An earlier QA installation can be updated in place when the package ID and signing key match.
+4. **iOS** testers open the TestFlight invitation in the summary and install the listed version and build once it is available to their group. The runner exports the IPA into temporary storage and uploads it to App Store Connect. Apple distributes the processed build through TestFlight. App Store Connect provides the estimated download and install sizes per device. [View build metadata and sizes](https://developer.apple.com/help/app-store-connect/manage-builds/view-builds-and-metadata/)
+
+The summary, test instructions and TestFlight invitation are public in this repository. Signed-in GitHub users with repository read access can download the APK. Choose a QA backend and external group enrollment criteria suitable for that audience.
+
+Before the first delivery, a repository administrator must configure **Settings → Environments → mobile-qa** and restrict its deployment branches to the default branch. Store the following values in that environment.
+
+| Platform | Variables | Secrets |
+| --- | --- | --- |
+| Both | `QA_API_URL` (device-accessible HTTPS API base including its path), `QA_FRONTEND_URL` (HTTPS frontend origin). Optional `QA_APP_VERSION` overrides the checked-in marketing version. For iOS choose a version accepted by App Store Connect. | — |
+| Android | `QA_ANDROID_PACKAGE`, a dedicated QA application ID. Set `PROD_ANDROID_PACKAGE` to the production ID used by your release tooling if it differs from `fun.chronoai.nyxid`. The QA check rejects either production ID. | `QA_ANDROID_KEYSTORE_BASE64`, `QA_ANDROID_KEYSTORE_PASSWORD`, `QA_ANDROID_KEY_ALIAS`, `QA_ANDROID_KEY_PASSWORD`. Keep the signing identity stable for updates. Optional `QA_ANDROID_GOOGLE_SERVICES_BASE64` enables FCM with Firebase configuration matching the QA package. |
+| iOS | `QA_IOS_BUNDLE_ID`, `QA_TESTFLIGHT_URL` (the external group's public `https://testflight.apple.com/join/…` link), `APPLE_TEAM_ID`, `ASC_API_KEY_ID`, `ASC_API_KEY_ISSUER_ID` | `IOS_SIGNING_P12_BASE64` (Apple Distribution certificate and private key), `IOS_SIGNING_P12_PASSWORD`, `ASC_API_KEY_P8_BASE64`. The team must be able to provision the app and its Watch app. The team API key needs access for Xcode automatic provisioning and build uploads. |
+
+In **App Store Connect → Apps → NyxID → TestFlight**, configure an external testing group and enable its public link. After each upload, check that Apple has processed the expected version and build. Add it to the linked group and complete export compliance and TestFlight App Review if Apple requires them. Testers who meet the group's enrollment criteria can install once the build is available. If a run stops after upload, check whether Apple already accepted that build number before dispatching another. [Invite external testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/invite-external-testers/)
+
+For a size investigation, open **Actions → Mobile reference size comparison → Run workflow**. Supply `base_ref` and `head_ref` as branches, tags, full commits or PR head refs such as `refs/pull/123/head`. The comparison builds both revisions and displays AAB, ARM64 APK and unsigned iOS reference IPA sizes with their byte deltas. [Performance handbook](docs/RN_PERFORMANCE_HANDBOOK.zh-CN.md#包大小与稳定性)
+
+For the first dual-platform delivery, record the commit, run link, app IDs, version and build numbers, signing verification results, APK and IPA byte counts, and tester install results for both platforms. Record Apple processing and group availability before confirming a TestFlight install. Repeat with a higher build number and the same package profiles, app IDs and API origin. In the second summary, check the linked baseline run and verify each delta by subtracting its recorded bytes from the new package's bytes.
 
 ### Build flow (iOS)
 
@@ -195,6 +220,8 @@ pnpm submit:android
    3. edits.tracks.update                  # track="internal"
    4. edits.commit
 ```
+
+After Play commits the internal release, the submit command prints the accepted version code, uploaded AAB bytes, budget and Play's SHA-256 when supplied. An Actions run also receives this receipt in its summary. To include a tester link, copy the opt-in URL from **Play Console → Testing → Internal testing → Testers** into `DEV_PLAY_INTERNAL_TEST_URL` or `PROD_PLAY_INTERNAL_TEST_URL` for the submitted profile. Without that setting the receipt points the release operator to the Play Console. Testers use an enrolled Google account.
 
 ## One-time setup for each contributor
 

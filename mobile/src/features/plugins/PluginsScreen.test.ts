@@ -5,7 +5,12 @@ import { URL, fileURLToPath } from "node:url";
 import test from "node:test";
 import { hookHarness } from "../assistant/assistantHookTestHarness";
 import { renderSegmentControl } from "../../components/SegmentControl.testHarness";
-import { deriveConnectorItems, matchesPluginQuery } from "./pluginConnectors";
+import {
+  connectionAuthLabel,
+  connectionState,
+  deriveConnectorItems,
+  matchesPluginQuery,
+} from "./pluginConnectors";
 import * as designTokens from "../../theme/designTokens";
 import type {
   CatalogEntry,
@@ -28,7 +33,10 @@ function elements(root: Element): Element[] {
     root.props.accessory,
   ];
   if (root.type === "SectionList") {
-    children.push(root.props.ListHeaderComponent);
+    children.push(
+      root.props.ListHeaderComponent,
+      root.props.ListFooterComponent,
+    );
     if (!root.props.sections.length)
       children.push(root.props.ListEmptyComponent);
     for (const section of root.props.sections)
@@ -196,7 +204,33 @@ function setup({
     setOptions: record("setOptions"),
   };
   const openChat = record("openChat");
+  const links = {
+    create: async (...args: unknown[]) => {
+      record("createLink")(...args);
+      return { connect_url: "https://web.test/connect/nyx_clk_demo" };
+    },
+  };
   const mocks: Record<string, unknown> = {
+    "expo-web-browser": {
+      openBrowserAsync: async (href: string) => record("openBrowser")(href),
+    },
+    "../assistant/AssistantLinkContext": {
+      AssistantLinkContext: {
+        value: (href: string) => {
+          record("openLink")(href);
+          return true;
+        },
+      },
+    },
+    "../../lib/env": {
+      firstPartyFrontendUrls: () => ["https://web.test"],
+      getFrontendUrl: () => "https://web.test",
+    },
+    "../../lib/auth/authEpoch": { getAuthEpoch: () => 1 },
+    "../../lib/api/connectLinksApi": { connectLinksApi: links },
+    "../../components/workspace/WorkspaceSelectionField": {
+      WorkspaceSelectionSheet: "WorkspaceSelectionSheet",
+    },
     "../../i18n/LanguageProvider": {
       useAppLanguage: () => {
         const renderedLanguage = currentLanguage;
@@ -246,7 +280,10 @@ function setup({
       },
     },
     "lucide-react-native": Object.fromEntries(
-      ["RefreshCw", "Search", "X"].map((name) => [name, name]),
+      ["ArrowRight", "Plus", "RefreshCw", "Search", "X"].map((name) => [
+        name,
+        name,
+      ]),
     ),
     "../../components/settings/SettingsList": {
       SettingsGroup: "SettingsGroup",
@@ -274,10 +311,16 @@ function setup({
     "../../theme/designTokens": designTokens,
     "../../theme/ThemeContext": { useTheme: () => ({ colors: {} }) },
     "../services/serviceContracts": {
+      validateBrowserUrl: (url: string) => url,
       connectionOwner: (connection: ServiceConnection) =>
         connection.credential_source?.type === "org" ? "Work" : "Personal",
     },
-    "./pluginConnectors": { deriveConnectorItems, matchesPluginQuery },
+    "./pluginConnectors": {
+      connectionAuthLabel,
+      connectionState,
+      deriveConnectorItems,
+      matchesPluginQuery,
+    },
     "./PluginSkills": { PluginSkills: "PluginSkills" },
     "../../components/Skeleton": { SkeletonRows: "SkeletonRows" },
     "../../components/OfflineBanner": { OfflineBanner: "OfflineBanner" },
@@ -308,19 +351,24 @@ function setup({
       harness.render();
     },
     calls,
+    links,
     states,
     queries,
     all,
     back: () => back,
     list: () => find((item) => item.type === "SectionList").props,
     added: () =>
-      find((item) => item.type === "SectionList").props.sections.find(
-        (section: { key: string }) => section.key === "added",
-      ).data,
+      find((item) => item.type === "SectionList")
+        .props.sections.find(
+          (section: { key: string }) => section.key === "added",
+        )
+        ?.data.flat() ?? [],
     discover: () =>
-      find((item) => item.type === "SectionList").props.sections.find(
-        (section: { key: string }) => section.key === "discover",
-      ).data,
+      find((item) => item.type === "SectionList")
+        .props.sections.find(
+          (section: { key: string }) => section.key === "discover",
+        )
+        ?.data.flat() ?? [],
     texts: () => all().map(text).join("\n"),
     control: (label: string) =>
       find(
@@ -365,17 +413,16 @@ test("automatic credentials cannot enter the mobile management picker or counts"
   });
   try {
     assert.equal(env.added().length, 1);
-    assert.match(env.texts(), /Added · 1/);
+    assert.equal(
+      env.control("Manage Cloudflare, Disabled · 1 connection").props.badge,
+      "Disabled",
+    );
     assert.deepEqual(Array.from(env.added()[0].manageKeyIds), [dnsPersonal.id]);
     assert.equal(env.added()[0].disabled, true);
     env.connector("service:api-cloudflare");
-    assert.ok(env.control("Manage Personal Cloudflare"));
+    assert.ok(env.control("Personal Cloudflare"));
     assert.ok(
-      !env
-        .all()
-        .some(
-          (node) => node.props.accessibilityLabel === "Manage Work Cloudflare",
-        ),
+      !env.all().some((node) => node.props.label === "Work Cloudflare"),
     );
     env.connector();
     assert.deepEqual(names(env.discover()), ["Slack"]);
@@ -384,7 +431,7 @@ test("automatic credentials cannot enter the mobile management picker or counts"
   }
 });
 
-test("Connectors is one list: Added first, then Discover with only available services, and no nested selector", () => {
+test("Connectors presents Connected, Models and Browse in one searchable catalog", () => {
   const env = setup();
   try {
     assert.equal(env.list().accessibilityLabel, "Connectors");
@@ -397,15 +444,16 @@ test("Connectors is one list: Added first, then Discover with only available ser
     );
     assert.deepEqual(names(env.added()), ["GitHub", "Cloudflare"]);
     assert.deepEqual(names(env.discover()), ["Slack"]);
-    assert.match(env.texts(), /Added · 2[\s\S]*Discover · 1/);
-    for (const title of ["Added · 2", "Discover · 1"]) {
-      const header = env.all().find((node) => node.props.accessibilityRole === "header" && text(node) === title);
-      assert.ok(header);
-      const style = Object.assign({}, ...[header.props.style].flat(Infinity));
-      assert.equal(style.textTransform, "uppercase");
-      assert.equal(style.fontSize, 12);
-      assert.equal(style.fontWeight, "500");
-      assert.equal(style.letterSpacing, 1.5);
+    assert.match(env.texts(), /Connected[\s\S]*Models[\s\S]*Browse/);
+    for (const title of ["Connected", "Models", "Browse"]) {
+      assert.ok(
+        env
+          .all()
+          .some(
+            (node) =>
+              node.props.accessibilityRole === "header" && text(node) === title,
+          ),
+      );
     }
     assert.deepEqual(
       env
@@ -429,11 +477,13 @@ test("one search filters both Added and Discover and explains an empty section",
     env.control("Search connectors").props.onChangeText("DNS");
     assert.deepEqual(names(env.added()), ["Cloudflare"]);
     assert.deepEqual(names(env.discover()), []);
-    assert.match(env.texts(), /No available connectors match this search\./);
+    assert.doesNotMatch(env.texts(), /Browse/);
     env.control("Search connectors").props.onChangeText("slack");
     assert.deepEqual(names(env.added()), []);
     assert.deepEqual(names(env.discover()), ["Slack"]);
-    assert.match(env.texts(), /No added connectors match this search\./);
+    assert.doesNotMatch(env.texts(), /No connected services yet/);
+    env.control("Search connectors").props.onChangeText("unfindable");
+    assert.match(env.texts(), /No plugins match this search/);
     env.control("Clear connector search").props.onPress();
     assert.equal(env.control("Search connectors").props.value, "");
     assert.equal(env.added().length, 2);
@@ -442,17 +492,17 @@ test("one search filters both Added and Discover and explains an empty section",
   }
 });
 
-test("single connections, grouped connections, and catalog services retain their distinct routes", () => {
+test("single connections, grouped connections, and catalog services retain their distinct routes", async () => {
   const env = setup();
   try {
-    env.control("Manage GitHub, Enabled").props.onPress();
+    env.control("Manage GitHub, Connected · 1 connection").props.onPress();
     const single = env.calls.filter((call) => call.method === "push").at(-1)!;
     assert.equal(single.args[0], "ServiceSetup");
     assert.equal(
       (single.args[1] as { connectionId: string }).connectionId,
       personal.id,
     );
-    env.control("Manage Cloudflare, Enabled").props.onPress();
+    env.control("Manage Cloudflare, Connected · 2 connections").props.onPress();
     env.harness.flush();
     const groupPage = env.calls
       .filter((call) => call.method === "push")
@@ -460,7 +510,7 @@ test("single connections, grouped connections, and catalog services retain their
     assert.equal(groupPage.args[0], "PluginConnections");
     env.connector((groupPage.args[1] as { connectorId: string }).connectorId);
     assert.equal(env.back().defaultRole, "back");
-    env.control("Manage Work Cloudflare").props.onPress();
+    env.control("Work Cloudflare").props.onPress();
     const grouped = env.calls.filter((call) => call.method === "push").at(-1)!;
     assert.equal(grouped.args[0], "ServiceSetup");
     assert.equal(
@@ -470,14 +520,88 @@ test("single connections, grouped connections, and catalog services retain their
     env.connector();
     env.harness.flush();
     assert.equal(env.back().defaultRole, "menu");
-    env.control("Connect Slack, OAuth, available to add").props.onPress();
-    const available = env.calls
-      .filter((call) => call.method === "push")
-      .at(-1)!;
-    assert.equal(available.args[0], "ServiceSetup");
+    env.control("Connect Slack, OAuth").props.onPress();
+    const setup = env.calls.at(-1)!;
+    assert.equal(setup.args[0], "ServiceSetup");
     assert.equal(
-      (available.args[1] as { catalogSlug: string }).catalogSlug,
+      (setup.args[1] as { catalogSlug: string }).catalogSlug,
       slack.slug,
+    );
+    assert.equal(
+      env.calls.some((call) => call.method === "createLink"),
+      false,
+    );
+  } finally {
+    env.unmount();
+  }
+});
+
+test("a restricted organization sibling stays visible in the picker without overriding personal credential health", () => {
+  const env = setup({
+    connections: [
+      {
+        ...dnsPersonal,
+        credential_type: "api_key",
+        credential_verification: {
+          state: "verified",
+          reason_code: "provider_accepted",
+          can_check: false,
+        },
+      },
+      {
+        ...dnsWork,
+        credential_type: "api_key",
+        credential_source: {
+          type: "org",
+          org_id: "work",
+          org_name: "Work",
+          role: "viewer",
+          allowed: false,
+        },
+        credential_verification: {
+          state: "rejected",
+          reason_code: "provider_forbidden",
+          can_check: false,
+        },
+      },
+    ],
+  });
+  try {
+    const group = env.control("Manage Cloudflare, Verified · 2 connections");
+    group.props.onPress();
+    env.connector("service:api-cloudflare");
+    assert.equal(env.control("Personal Cloudflare").props.value, "Verified");
+    assert.equal(env.control("Work Cloudflare").props.value, "Restricted");
+    env.control("Work Cloudflare").props.onPress();
+    assert.equal(
+      (env.calls.at(-1)?.args[1] as { connectionId: string }).connectionId,
+      dnsWork.id,
+    );
+  } finally {
+    env.unmount();
+  }
+});
+
+test("a specialized non-model service opens its native catalog setup by slug", () => {
+  const entry = {
+    ...slack,
+    name: "AWS Cost Explorer",
+    slug: "aws-cost-explorer",
+    auth_method: "aws_sigv4",
+    provider_type: null,
+  };
+  const env = setup({ connections: [], catalog: [entry] });
+  try {
+    env.control("AWS Cost Explorer").props.onPress();
+    const route = env.calls.at(-1)!;
+    assert.equal(route.args[0], "ServiceSetup");
+    assert.equal(
+      (route.args[1] as { catalogSlug: string }).catalogSlug,
+      entry.slug,
+    );
+    assert.equal(
+      env.calls.some((call) => call.method === "createLink"),
+      false,
     );
   } finally {
     env.unmount();
@@ -488,10 +612,7 @@ test("an empty Added library points at Discover without automatically connecting
   const env = setup({ connections: [] });
   try {
     assert.equal(env.added().length, 0);
-    assert.match(
-      env.texts(),
-      /No connectors added yet\. Add one from Discover below\./,
-    );
+    assert.match(env.texts(), /No connected services yet\./);
     assert.equal(env.discover().length, 3);
     assert.equal(
       env.calls.some((call) => call.method === "push"),
@@ -534,11 +655,163 @@ test("a failed connections read fails closed with absent or stale cached connect
   }
 });
 
+test("ready inventory stays manageable while the provider catalog is pending or failed", () => {
+  for (const state of ["pending", "failed", "failed with cached catalog"]) {
+    const env = setup({ catalog: [{ ...github, inference: {} }] });
+    try {
+      Object.assign(env.states.catalog, {
+        data:
+          state === "failed with cached catalog"
+            ? env.states.catalog.data
+            : undefined,
+        isPending: state === "pending",
+        isError: state !== "pending",
+        error:
+          state === "pending" ? undefined : new Error("Catalog unavailable"),
+      });
+      env.harness.render();
+      const row = env.control(env.added()[0].name);
+      assert.equal(row.props.disabled, false);
+      row.props.onPress();
+      assert.equal(env.calls.at(-1)?.args[0], "ServiceSetup");
+      assert.equal(env.control("Add a model connection").props.disabled, true);
+      assert.deepEqual(names(env.discover()), []);
+      assert.match(
+        env.texts(),
+        state === "pending"
+          ? /Loading service catalog/
+          : /catalog could not be confirmed/,
+      );
+      env.control("Search connectors").props.onChangeText("unknown");
+      assert.doesNotMatch(
+        env.texts(),
+        /No plugins match|No services available/,
+      );
+    } finally {
+      env.unmount();
+    }
+  }
+});
+
+test("an empty catalog offers custom model setup and an empty Browse section", () => {
+  const env = setup({ catalog: [] });
+  try {
+    assert.match(env.texts(), /Browse[\s\S]*No services available/);
+    const model = env.control("Add a model connection");
+    assert.equal(model.props.disabled, false);
+    model.props.onPress();
+    const sheet = env
+      .all()
+      .find((node) => node.type === "WorkspaceSelectionSheet")!;
+    assert.deepEqual(
+      Array.from(
+        sheet.props.options,
+        (option: { label: string }) => option.label,
+      ),
+      ["Custom OpenAI-compatible endpoint"],
+    );
+  } finally {
+    env.unmount();
+  }
+});
+
+test("manual platform bindings open native management and platform services retain default credential choice", async () => {
+  const env = setup({
+    connections: [
+      {
+        ...personal,
+        credential_binding: "platform",
+        can_edit_configuration: false,
+      },
+    ],
+    catalog: [github, { ...slack, platform_key: { available: true } }],
+  });
+  try {
+    env
+      .control("Manage GitHub, Platform credential · 1 connection")
+      .props.onPress();
+    const route = env.calls.at(-1)!;
+    assert.equal(route.args[0], "ServiceSetup");
+    assert.equal(
+      (route.args[1] as { connectionId: string }).connectionId,
+      personal.id,
+    );
+    env.control("Connect Slack, Platform key").props.onPress();
+    const setup = env.calls.at(-1)!;
+    assert.equal(setup.args[0], "ServiceSetup");
+    assert.deepEqual(JSON.parse(JSON.stringify(setup.args[1])), {
+      catalogSlug: slack.slug,
+      preferPlatformKey: true,
+    });
+  } finally {
+    env.unmount();
+  }
+});
+
+test("pending or failed keys keep the independent model provider picker available", () => {
+  for (const isError of [false, true]) {
+    const env = setup({
+      catalog: [
+        { ...slack, slug: "private-model", inference: {}, name: "Demo model" },
+      ],
+    });
+    try {
+      Object.assign(env.states.plugins, {
+        data: undefined,
+        isPending: !isError,
+        isError,
+        error: isError ? new Error("Connections unavailable") : undefined,
+      });
+      env.harness.render();
+      const card = env.control("Add a model connection");
+      assert.equal(card.props.disabled, false);
+      card.props.onPress();
+      const sheet = env
+        .all()
+        .find((node) => node.type === "WorkspaceSelectionSheet");
+      assert.equal(sheet?.props.disabled, false);
+      assert.equal(sheet?.props.options[0].label, "Demo model");
+    } finally {
+      env.unmount();
+    }
+  }
+});
+
+test("a rejected connection link shows a visible error and the same card can retry", async () => {
+  const env = setup({ connections: [dnsWork] });
+  try {
+    const create = env.links.create;
+    env.links.create = async () => ({
+      connect_url: "https://other.test/connect/nyx_clk_demo",
+    });
+    env.control("Connect your own Cloudflare").props.onPress();
+    await env.harness.settle();
+    assert.equal(
+      env.all().find((node) => node.type === "Notice")?.props.message,
+      "Could not create connection link",
+    );
+    assert.equal(
+      env.calls.some((call) => call.method === "openLink"),
+      false,
+    );
+    env.links.create = create;
+    env.control("Connect your own Cloudflare").props.onPress();
+    await env.harness.settle();
+    assert.equal(
+      env.all().some((node) => node.type === "Notice"),
+      false,
+    );
+    assert.ok(env.calls.some((call) => call.method === "openLink"));
+  } finally {
+    env.unmount();
+  }
+});
+
 test("disabled services remain manageable in Added and never appear in Discover", () => {
   const env = setup({ connections: [{ ...personal, is_active: false }] });
   try {
     assert.equal(env.added()[0].status, "Disabled");
-    env.control("Manage GitHub, Disabled").props.onPress();
+    env.control("Manage GitHub, Disabled · 1 connection").props.onPress();
     assert.equal(env.calls.filter((call) => call.method === "push").length, 1);
     assert.equal(
       env.discover().some((item: { name: string }) => item.name === "GitHub"),
@@ -577,28 +850,100 @@ test("Skills switches to the agent-scoped manager and connector queries pause wh
   }
 });
 
-test("connector rows tag their state or sign-in method beside the name, never as a wrapping value", () => {
+test("native rows show connector identity, state and count and omit the general browser footer", () => {
   const env = setup({
     connections: [personal, { ...dnsPersonal, status: "failed" }],
   });
   try {
-    const rows = () => env.all().filter((node) => node.type === "SettingsRow");
+    assert.ok(env.control("Manage GitHub, Connected · 1 connection"));
+    assert.ok(env.control("Manage Cloudflare, Needs attention · 1 connection"));
+    assert.ok(env.control("Connect Slack, OAuth"));
+    const row = env.control("Manage GitHub, Connected · 1 connection");
+    assert.equal(row.type, "SettingsRow");
+    assert.equal(row.props.detail, "Personal · OAuth · 1 connection");
+    assert.equal(row.props.accessibilityHint, "Issues and source code");
+    assert.equal(
+      env.control("Connect Slack, OAuth").props.detail,
+      slack.description,
+    );
+    assert.equal(env.list().ListFooterComponent, undefined);
+  } finally {
+    env.unmount();
+  }
+});
+
+test("model providers and organization connections start personal setup and custom endpoints enter advanced setup", async () => {
+  const model = {
+    ...slack,
+    slug: "private-model",
+    inference: {},
+    name: "Demo models",
+  };
+  const env = setup({ catalog: [cloudflare, model], connections: [dnsWork] });
+  try {
+    env.control("Connect your own Cloudflare").props.onPress();
+    await env.harness.settle();
+    env.control("Search connectors").props.onChangeText(model.name);
+    env.control("Add a model connection").props.onPress();
+    const sheet = env
+      .all()
+      .find((node) => node.type === "WorkspaceSelectionSheet")!;
     assert.deepEqual(
-      rows().map((row) => [
-        row.props.label,
-        row.props.badge,
-        row.props.badgeTone,
-        row.props.value,
+      Array.from(sheet.props.options, (option: any) => option.label),
+      ["Demo models", "Custom OpenAI-compatible endpoint"],
+    );
+    sheet.props.onChange([model.slug]);
+    await env.harness.settle();
+    const requests = env.calls.filter((call) => call.method === "createLink");
+    assert.deepEqual(
+      requests.map((call) => [
+        call.args[0],
+        (call.args[3] as { personal: boolean }).personal,
       ]),
       [
-        ["GitHub", "Enabled", "default", undefined],
-        ["Cloudflare", "Needs attention", "danger", undefined],
-        ["Slack", "OAuth", "default", undefined],
+        [cloudflare.slug, true],
+        [model.slug, true],
       ],
     );
-    assert.equal(rows()[0]!.props.detailLines, 2);
+    sheet.props.onChange([sheet.props.options[1].value]);
+    await env.harness.settle();
     assert.equal(
-      env.calls.some((call) => call.method === "push"),
+      env.calls.find((call) => call.method === "openBrowser")?.args[0],
+      "https://web.test/keys?tab=services&action=add-service",
+    );
+  } finally {
+    env.unmount();
+  }
+});
+
+test("SSH uses advanced setup with its catalog slug and stale hosted link responses cannot open after leaving", async () => {
+  const env = setup({
+    catalog: [
+      cloudflare,
+      { ...github, service_type: "ssh", slug: "shell", name: "Demo SSH" },
+    ],
+    connections: [dnsWork],
+  });
+  try {
+    env.control("Advanced setup Demo SSH, SSH").props.onPress();
+    await env.harness.settle();
+    assert.equal(
+      env.calls.find((call) => call.method === "openBrowser")?.args[0],
+      "https://web.test/keys?tab=services&action=add-service&slug=shell",
+    );
+    let finish!: () => void;
+    env.links.create = async () => {
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return { connect_url: "https://web.test/connect/nyx_clk_demo" };
+    };
+    env.control("Connect your own Cloudflare").props.onPress();
+    env.focused(false);
+    finish();
+    await env.harness.settle();
+    assert.equal(
+      env.calls.some((call) => call.method === "openLink"),
       false,
     );
   } finally {

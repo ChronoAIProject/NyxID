@@ -636,3 +636,81 @@ fn pool_credential_unavailability_is_narrowly_classified() {
 
 #[path = "service_pool_inspection_search_tests.rs"]
 mod search;
+
+#[tokio::test]
+async fn candidate_inspection_intersects_organization_and_credential_scope() {
+    use crate::models::org_membership::{COLLECTION_NAME as MEMBERS, OrgMembership, OrgRole};
+    let fixture = fixture(
+        "pool_candidate_scope_intersection",
+        StatusCode::OK,
+        "priority",
+        false,
+    )
+    .await;
+    let actor = fixture.auth.user_id.to_string();
+    let org = Uuid::new_v4().to_string();
+    fixture
+        .state
+        .db
+        .collection("users")
+        .insert_one(test_user(&org, UserType::Org))
+        .await
+        .unwrap();
+    let members: Vec<Document> = fixture
+        .state
+        .db
+        .collection::<Document>("user_services")
+        .find(doc! {"user_id":&actor})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let ids: Vec<String> = members
+        .iter()
+        .map(|r| r.get_str("_id").unwrap().to_owned())
+        .collect();
+    fixture
+        .state
+        .db
+        .collection::<Document>("user_services")
+        .update_many(doc! {"user_id":&actor}, doc! {"$set":{"user_id":&org}})
+        .await
+        .unwrap();
+    fixture
+        .state
+        .db
+        .collection::<Document>("user_endpoints")
+        .update_many(doc! {"user_id":&actor}, doc! {"$set":{"user_id":&org}})
+        .await
+        .unwrap();
+    fixture
+        .state
+        .db
+        .collection::<OrgMembership>(MEMBERS)
+        .insert_one(crate::test_utils::test_membership(
+            &org,
+            &actor,
+            OrgRole::Admin,
+            Some(vec![ids[0].clone()]),
+        ))
+        .await
+        .unwrap();
+    let mut auth = fixture.auth.clone();
+    let query =
+        || Query(serde_json::from_value(json!({"org_id":&org,"check_operation":false})).unwrap());
+    let Json(allowed) = handler::candidates(State(fixture.state.clone()), auth.clone(), query())
+        .await
+        .unwrap();
+    assert_eq!(allowed.candidates.len(), 1);
+    assert_eq!(allowed.candidates[0].user_service_id, ids[0]);
+    auth.allow_all_services = false;
+    auth.allowed_service_ids = vec![ids[1].clone()];
+    let Json(denied) = handler::candidates(State(fixture.state.clone()), auth, query())
+        .await
+        .unwrap();
+    assert!(denied.candidates.is_empty());
+    assert!(fixture.first.requests.lock().await.is_empty());
+    assert!(fixture.second.requests.lock().await.is_empty());
+    fixture.state.db.drop().await.unwrap();
+}

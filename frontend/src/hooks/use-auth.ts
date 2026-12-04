@@ -8,6 +8,7 @@ import type {
   MfaVerifyRequest,
 } from "@/types/api";
 import { useAuthStore } from "@/stores/auth-store";
+import { getAuthRevision } from "@/lib/auth-revision";
 
 interface LoginResult {
   readonly mfaRequired: boolean;
@@ -19,7 +20,21 @@ export function useUser() {
   return useQuery({
     queryKey: ["user", "me"],
     queryFn: async () => {
-      const user = await api.get<User>("/users/me");
+      const revision = getAuthRevision();
+      const authorityGuard = () => {
+        if (getAuthRevision() !== revision) throw new Error("Session changed");
+      };
+      let user: User;
+      try {
+        user = await api.get<User>("/users/me", { authorityGuard, preserveSessionOn401: true });
+      } catch (error) {
+        // This observer owns its identity transition, so clearing the user
+        // cannot invalidate its own transport fence before the 401 is parsed.
+        authorityGuard();
+        if (error instanceof ApiError && error.status === 401) setUser(null);
+        throw error;
+      }
+      authorityGuard();
       setUser(user);
       return user;
     },

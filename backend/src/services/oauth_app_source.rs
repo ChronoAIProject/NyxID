@@ -25,6 +25,7 @@ impl OAuthAppSource {
 
     pub fn observation(self, credential_epoch: i64) -> OAuthAppObservation {
         OAuthAppObservation {
+            issuing_app: None,
             source: self.as_str().into(),
             credential_epoch,
             observed_at: chrono::Utc::now(),

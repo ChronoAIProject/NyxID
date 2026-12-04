@@ -9,7 +9,7 @@ import {
   billingGrant,
   billingRow,
   billingUsage,
-  billingWallet,
+  billingWallet, billingReadiness,
   billingExpandedAllowances,
   billingExpandedRows,
 } from "../src/test/billing-fixture";
@@ -43,8 +43,8 @@ async function billingApi(page: Page) {
       },
     }),
   );
-  await page.route("**/api/v1/billing/wallet", (route) =>
-    route.fulfill({ json: billingWallet() }),
+  await page.route("**/api/v1/billing/wallet/readiness", (route) =>
+    route.fulfill({ json: billingReadiness(billingWallet()) }),
   );
   await page.route("**/api/v1/billing/benefits?**", (route) =>
     route.fulfill({ json: billingBenefitPreview() }),
@@ -130,6 +130,19 @@ async function selectMetrics(page: Page, scope: Locator, names: RegExp[]) {
   ).toBe(true);
   await picker.getByRole("button", { name: "Done", exact: true }).click();
 }
+
+test("restores an existing session without a presentation hint before entering Billing", async ({ page }) => {
+  await billingApi(page);
+  expect((await page.context().cookies()).some(cookie => cookie.name === "nyxid_app_hint")).toBe(false);
+  await page.route("**/api/v1/users/me", async route => {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await route.fallback();
+  });
+  await page.goto("/billing");
+  await expect(page.getByRole("tab", { name: "Billing", exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/\/billing$/);
+  await expect(page.getByRole("button", { name: "Add credits", exact: true })).toBeVisible();
+});
 
 for (const width of [1440, 768, 390, 320]) {
   test(`expanded allowances and quantities stay compact at ${width}px`, async ({
@@ -750,12 +763,11 @@ test("Stripe purchases display credits, payment totals, and the hosted document 
   context,
 }) => {
   await billingApi(page);
-  await page.route("**/api/v1/billing/wallet", (route) => route.fulfill({
-    json: {
-      ...billingWallet(),
+  await page.route("**/api/v1/billing/wallet/readiness", (route) => route.fulfill({
+    json: billingReadiness(billingWallet({
       stripe_funded: true,
       stripe_purchase_offer: { unit_amount_minor: 80, minimum_credits: 13, maximum_credits: 500 },
-    },
+    })),
   }));
   await page.route("**/api/v1/billing/topups?**", (route) => route.fulfill({
     json: {
@@ -781,7 +793,8 @@ test("Stripe purchases display credits, payment totals, and the hosted document 
   await context.route("https://invoice.stripe.com/**", (route) => route.fulfill({ body: "Fixture document" }));
   await page.goto("/billing");
   await billingSection(page, "billing/topup");
-  await expect(page.getByRole("button", { name: "Manage billing details" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Manage payment methods" })).toBeVisible();
+  await expect(page.getByText("Billing & invoice details", { exact: true })).toBeVisible();
   const purchase = page.getByRole("row").filter({ hasText: "Credits available" });
   await expect(purchase.getByRole("cell", { name: "100", exact: true })).toBeVisible();
   await expect(purchase.getByRole("cell", { name: "$100.00", exact: true })).toBeVisible();
@@ -906,8 +919,8 @@ test("singular benefit amounts and grant history read correctly on mobile", asyn
 }) => {
   await page.setViewportSize({ width: 390, height: 1000 });
   await billingApi(page);
-  await page.route("**/api/v1/billing/wallet", (route) =>
-    route.fulfill({ json: { ...billingWallet(), available: "0" } }),
+  await page.route("**/api/v1/billing/wallet/readiness", (route) =>
+    route.fulfill({ json: billingReadiness(billingWallet({ available: "0" })) }),
   );
   const data = billingBenefitPreview();
   data.summary.unreserved = "1";
@@ -930,8 +943,8 @@ test("suspended grants remain visible but cannot appear spendable on either tab"
   page,
 }) => {
   await billingApi(page);
-  await page.route("**/api/v1/billing/wallet", (route) =>
-    route.fulfill({ json: { ...billingWallet(), suspended: true } }),
+  await page.route("**/api/v1/billing/wallet/readiness", (route) =>
+    route.fulfill({ json: billingReadiness(billingWallet({ suspended: true })) }),
   );
   await page.goto("/billing");
   const benefits = page.getByLabel("Current available benefits", { exact: true }).filter({ visible: true });
@@ -958,9 +971,9 @@ for (const theme of ["light", "dark"] as const) {
         ),
       theme,
     );
-    await page.route("**/api/v1/billing/wallet", (route) =>
+    await page.route("**/api/v1/billing/wallet/readiness", (route) =>
       route.fulfill({
-        json: { ...billingWallet(), available: "123456789.123456789123" },
+        json: billingReadiness(billingWallet({ available: "123456789.123456789123" })),
       }),
     );
     await page.route("**/api/v1/billing/benefits?**", (route) =>

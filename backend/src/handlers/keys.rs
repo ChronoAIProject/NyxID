@@ -1066,23 +1066,22 @@ pub(crate) async fn create_key_with_service_id(
             source_key_id: copy_from.expect("copy_present"),
         }
     } else if raw_present {
-        // Pair gate: both halves must be supplied. We let
-        // `resolve_oauth_client_credentials_input` enforce non-empty
-        // values; here we just reject the half-pair case so the user
-        // gets a clearer message than the downstream "must be non-empty".
-        let (Some(id), Some(secret)) = (raw_id, raw_secret) else {
+        // A secret without an ID is invalid. The service validates the
+        // optional secret against the actual catalog provider before writes:
+        // explicit public PKCE forbids it; confidential clients require it.
+        let Some(id) = raw_id else {
             return Err(AppError::BadRequest(
                 "oauth_client_id and oauth_client_secret must be supplied together".to_string(),
             ));
         };
-        if id.is_empty() || secret.is_empty() {
+        if id.is_empty() {
             return Err(AppError::BadRequest(
                 "oauth_client_id and oauth_client_secret must be supplied together".to_string(),
             ));
         }
         unified_key_service::OauthClientCredentialsInput::Raw {
             client_id: id,
-            client_secret: secret,
+            client_secret: raw_secret.unwrap_or(""),
         }
     } else {
         unified_key_service::OauthClientCredentialsInput::None
@@ -1703,19 +1702,19 @@ pub async fn update_key(
                 source_key_id: copy_from.expect("copy_present"),
             }
         } else if raw_present {
-            let (Some(id), Some(secret)) = (raw_id, raw_secret) else {
+            let Some(id) = raw_id else {
                 return Err(AppError::BadRequest(
                     "oauth_client_id and oauth_client_secret must be supplied together".to_string(),
                 ));
             };
-            if id.is_empty() || secret.is_empty() {
+            if id.is_empty() {
                 return Err(AppError::BadRequest(
                     "oauth_client_id and oauth_client_secret must be supplied together".to_string(),
                 ));
             }
             unified_key_service::OauthClientCredentialsInput::Raw {
                 client_id: id,
-                client_secret: secret,
+                client_secret: raw_secret.unwrap_or(""),
             }
         } else {
             unified_key_service::OauthClientCredentialsInput::None
@@ -2063,19 +2062,19 @@ pub async fn update_key(
                 source_key_id: copy_from.expect("copy_present"),
             }
         } else if raw_present {
-            let (Some(id), Some(secret)) = (raw_id, raw_secret) else {
+            let Some(id) = raw_id else {
                 return Err(AppError::BadRequest(
                     "oauth_client_id and oauth_client_secret must be supplied together".to_string(),
                 ));
             };
-            if id.is_empty() || secret.is_empty() {
+            if id.is_empty() {
                 return Err(AppError::BadRequest(
                     "oauth_client_id and oauth_client_secret must be supplied together".to_string(),
                 ));
             }
             unified_key_service::OauthClientCredentialsInput::Raw {
                 client_id: id,
-                client_secret: secret,
+                client_secret: raw_secret.unwrap_or(""),
             }
         } else {
             unified_key_service::OauthClientCredentialsInput::None

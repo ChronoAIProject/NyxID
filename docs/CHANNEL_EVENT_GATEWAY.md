@@ -1874,6 +1874,12 @@ so replay does not resend confirmed or uncertain media. Relay recovery preserves
 complete multipart answer text instead of applying the native 32,000-character
 cap; the encrypted replay document remains bounded below MongoDB’s document limit.
 
+Terminal answer publication fences the exact raw BSON source snapshot for the
+event and assistant message in the publication transaction. Typed defaults and
+nested document ordering are not reconstructed for this comparison, so legacy
+rows remain readable while deletion, rebinding and source edits still refuse
+publication.
+
 Supplemental relay-source text takes the local adapter path described above,
 so recovery GETs and replay see the same answer bytes as turns without a notice.
 A notice never claims, detaches or fences recovery. No supplemental attempt adds

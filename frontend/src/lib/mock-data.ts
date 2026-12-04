@@ -2719,7 +2719,8 @@ const MOCK_HANDLERS: MockHandler[] = [
   (p) => (p === "/users/me/primary-org" ? MOCK_ORGS[0] : undefined),
 
   // Billing
-  (p) => (p === "/billing/wallet" ? MOCK_BILLING_WALLET : undefined),
+  (p, q) => (p === "/billing/wallet" && q.get("owner_id") ? { ...MOCK_BILLING_WALLET, owner_id: q.get("owner_id")! } : undefined),
+  (p) => (p === "/billing/wallet/readiness" ? { status: "ready", reason: null, retryable: false, retry_after_seconds: null, wallet: { ...MOCK_BILLING_WALLET, created: false } } : undefined),
   (p, q) =>
     p === "/billing/usage"
       ? mockBillingUsage(q.get("period") ?? "30d", q.get("bucket"))

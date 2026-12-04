@@ -193,6 +193,51 @@ Older servers return 404 for `/wallet/view`; clients must show an unavailable
 state and never fall back to the provisioning GET. A supported `null` response
 means "No billing account yet."
 
+New personal web/native clients observe `GET /api/v1/billing/wallet/readiness`.
+The route uses the same first-party Person credential policy as `/wallet/view`,
+loads the authoritative active personal owner and rejects any `owner_id` query
+with 400. It never resolves organization management authority. Every supported
+observation returns 200 with `Cache-Control: private, no-store` and all five keys:
+`status`, nullable `reason`, `retryable`, nullable integer `retry_after_seconds`,
+and nullable `wallet`. Only `ready` contains the existing `BillingWalletResponse`
+with `created:false`; web retains its authorized exact balances, collection/plan
+and explicit payment controls. Native consumes only readiness metadata and keeps
+balances in the minimal `/wallet/view` projection; provider IDs and purchase offers
+are not stored/rendered in native billing state. Neither GET calls a provider,
+writes financial state, enqueues setup nor requests a refresh.
+
+| status | reason | retryable | retry_after_seconds | wallet |
+| --- | --- | --- | --- | --- |
+| `ready` | null | false | null | existing wallet DTO |
+| `provisioning` | `setup_pending` | true | 5 | null |
+| `provisioning` | `accounting_not_ready` | true | 5 | null |
+| `failed` | `provider_unavailable` or `setup_failed` | true | 5–60 | null |
+| `disabled` | `billing_disabled`, `provider_not_configured` or `rollout_disabled` | false | null | null |
+| `not_eligible` | `account_ineligible` | false | null | null |
+
+Gate order is credential/authoritative owner, global billing/provider configuration,
+personal rollout, exact-accounting readiness, committed wallet, then setup metadata.
+Ready means a stored committed wallet, including a real zero balance, and does not
+claim live provider health, payment enrollment or spending entitlement. A missing
+setup row is pending only because this server's durable active-user discovery
+worker owns recovery. Observation failures retain sanitized HTTP errors and never
+become ready/zero. Backend-owned creation, retries, billing enablement and crash
+recovery follow [the lifecycle contract](USAGE_BILLING_LAGO_SPEC.md#7-lagoclient-stateless-io--provisioning--reconcile-p2).
+
+Clients refetch pending or retryable failures using server advice clamped to 5–60
+seconds, while focused, foreground and online, for a finite 120-second automatic
+window per activation. Budget exhaustion preserves useful pending/retry guidance
+and manual refresh; focus/reconnect may start another bounded window. Stop on
+ready, disabled, not eligible or a terminal `failed` with `retryable:false`.
+Unknown states/reasons are unavailable. HTTP/transport failures use the same finite
+budget. A 404/405 readiness route is an unsupported server, never evidence of
+pending setup; native may retain independently returned read-only wallet data.
+New personal display never falls back to provisioning GET/POST. Grants,
+allowances and usage remain independently readable when wallet state is unknown
+or absent. Organization administration/setup and explicit payment actions retain
+their separate routes and permissions. Deploy this compatible backend before
+migrating clients.
+
 For mixed billing lanes, the allowance unit selector follows [the metering and allowance rules](USAGE_BILLING_LAGO_SPEC.md#40-metadata-only-route-context-r1).
 
 ### Administrator credit allocations
@@ -283,8 +328,10 @@ Billing and Usage, including the embedded account panel, share a prominent curre
 `GET /api/v1/billing/benefits` summary's exact `unreserved` grant credits with
 picocredit arithmetic. A negative wallet remains visible separately; it does not
 reduce grants that can independently fund usage. Overdraft is excluded. Suspension
-or a missing wallet makes the spendable headline zero and explains the restriction;
-pre-restriction balances remain visible in the breakdown. The default compact
+makes its wallet share unavailable and explains the restriction; pre-restriction
+balances remain visible in the breakdown. A missing or unknown wallet does not
+fabricate a zero wallet or complete aggregate headline. Independently returned
+grant credits, free allowances and usage remain inspectable. The default compact
 view shows the total, a subdued credit unit, wallet action and a chevron
 **View breakdown** button with expanded state and controlled-region semantics.
 Wallet/grant subtotals and allowances are below that disclosure. Allowances
@@ -306,8 +353,10 @@ Each selected metric/window shows independent frozen-period limits, consumed,
 effectively held and remaining units, plus reset/expiry. Patterned holds remain
 distinct from consumption; at most five allowances appear per group page.
 
-Wallet and benefit queries are scoped to the signed-in identity and selected
-billing owner and refresh every 30 seconds while the page is visible. Switching
+Queries are scoped to the signed-in identity and selected billing owner. Benefit
+and organization wallet reads refresh every 30 seconds while the page is visible.
+Personal readiness uses the bounded setup checks and ordinary focus/reconnect,
+manual and payment invalidations defined above. Switching
 between Personal and an administered organization resets the grant page and
 prevents the previous account's balances from carrying over. Incomplete reads show Unavailable, not a
 partial total. Failed refreshes label retained balances stale and expose Retry;
@@ -316,6 +365,15 @@ of historical usage filters. Funding stays matching allowances first, then eligi
 grants in expiry order, then wallet credits.
 
 ### Empty / error states
+
+Personal clients use the readiness states above and offer read-only **Check again**
+when setup is pending, failed or its automatic refresh budget is exhausted. They
+show no **Provision Wallet** action. Organization administrators retain explicit
+setup for an absent wallet and explicit subscription repair. The legacy client
+states below retain compatibility for older clients. Ready balances refresh on
+focus/reconnect, manual refresh and confirmed-payment invalidation; completion of
+setup polling does not disable ordinary current-balance refresh. Query caches and
+cancellation are scoped to authenticated actor and selected owner.
 
 | State                                           | Trigger                                                                                                                                                                                                                                                                                                                          |
 | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -624,7 +682,9 @@ numbers and no receipts.
 
 ## 7. Limits to keep in mind
 
-- This is the personal billing page. Organization BYOK usage needs a separate owner-scoped view.
+- Personal readiness and organization wallet administration use their respective
+  contracts; the [owner-selection contract](BILLING_OPERATIONS.md#organization-wallets-in-the-web-app)
+  preserves organization permissions.
 - The personal usage API returns period aggregates, not hourly/daily time buckets. All time
   is capped at 3,650 days for Usage but unbounded for Top-up history.
 - Metered requests and bytes are not unique traffic counts. Each metric keeps its own units;
@@ -639,8 +699,9 @@ numbers and no receipts.
 - Receipt availability means eligible, not already generated. Receipt generation can require retry.
 - When Lago is unreachable, top-up history may use its existing local-session fallback and omit
   invoice/receipt data. The frontend does not infer that missing provider information is payment success.
-- The existing wallet provisioning/unconfigured behavior is retained; billing readiness must be
-  verified before payment or provisioning actions become available.
+- Personal setup follows the read-only readiness contract above. Organization
+  setup and explicit payment actions require their existing readiness and ACLs;
+  observing the page never starts payment or enrollment.
 
 ### NyxBot model reporting
 

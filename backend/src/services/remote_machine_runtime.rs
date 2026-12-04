@@ -404,7 +404,7 @@ pub(crate) async fn pending_resume_initialization(
         || machine.writer_admitted
         || machine.native_uncertainty.is_some()
         || !funding_is_live(machine, now)
-        || !(has_never_submitted_stop(machine)
+        || !(has_verified_generation_stop(machine)
             || super::remote_machine_native::predecessor_stopped(machine))
     {
         return Ok(false);
@@ -1323,6 +1323,39 @@ pub fn has_never_submitted_stop(machine: &ManagedMachine) -> bool {
                 && e.writer_fence == machine.writer_fence
         })
 }
+/// Stop proof for the current generation; an older Sandbox may still be retained.
+pub fn has_verified_generation_stop(machine: &ManagedMachine) -> bool {
+    has_never_submitted_stop(machine)
+        || (pre_sandbox_resources_absent(machine)
+            && machine.last_runtime_evidence.as_ref().is_some_and(|e| {
+                e.source == "kubernetes-create-refused"
+                    && e.physically_stopped
+                    && e.runtime_generation == machine.runtime_generation
+                    && e.credential_epoch == machine.credential_epoch
+                    && e.writer_fence == machine.writer_fence
+            }))
+}
+
+fn pre_sandbox_resources_absent(machine: &ManagedMachine) -> bool {
+    machine.sandbox_uid.is_none()
+        && machine.pvc_uid.is_none()
+        && machine.pvc_name.is_none()
+        && machine.pod_uid.is_none()
+        && machine.native_pv_uid.is_none()
+        && machine.native_pv_name.is_none()
+        && machine.native_node_name.is_none()
+        && machine.native_node_uid.is_none()
+        && machine.native_uncertainty.is_none()
+        && machine.last_heartbeat_at.is_none()
+        && machine.bootstrap_delivery_id.is_none()
+        && !machine.writer_admitted
+}
+
+/// Initial-allocation proof, distinct from a never-submitted retained generation.
+pub fn has_verified_zero_runtime_stop(machine: &ManagedMachine) -> bool {
+    pre_sandbox_resources_absent(machine) && has_verified_generation_stop(machine)
+}
+
 /// Must precede every external Running intent. Once marked, timeouts and missing
 /// resources cannot use local no-submission proof. The first free native lease
 /// is persisted before rendering its Sandbox intent; later retries retain it.
@@ -1366,11 +1399,36 @@ pub async fn finalize_never_submitted(
     billing: Option<Arc<BillingService>>,
     machine: &ManagedMachine,
 ) -> AppResult<bool> {
+    finalize_zero_runtime(db, billing, machine, false).await
+}
+
+/// Called only after a current Kubernetes GET proves that no Sandbox exists.
+pub async fn finalize_pre_sandbox_refused(
+    db: &Database,
+    billing: Option<Arc<BillingService>>,
+    machine: &ManagedMachine,
+) -> AppResult<bool> {
+    if !pre_sandbox_resources_absent(machine)
+        || (machine.runtime_submission_started_at.is_none()
+            && !(machine.free_slot && machine.runtime_generation >= 1))
+    {
+        return Ok(false);
+    }
+    finalize_zero_runtime(db, billing, machine, true).await
+}
+
+async fn finalize_zero_runtime(
+    db: &Database,
+    billing: Option<Arc<BillingService>>,
+    machine: &ManagedMachine,
+    pre_sandbox_absent: bool,
+) -> AppResult<bool> {
     if !matches!(
         machine.resource_state,
         ResourceState::Stopping | ResourceState::Deleting
     ) || machine.writer_admitted
         || machine.bootstrap_delivery_id.is_some()
+        || machine.native_uncertainty.is_some()
     {
         return Ok(false);
     }
@@ -1384,17 +1442,25 @@ pub async fn finalize_never_submitted(
                 .ok_or(AppError::MachineNotAllowed)?,
         )
     };
-    let never_submitted = if let Some(run) = &contract {
+    let refused = pre_sandbox_absent && machine.runtime_submission_started_at.is_some();
+    let never_submitted = if pre_sandbox_absent {
+        contract.as_ref().is_none_or(|run| {
+            run.ready_ns.is_none() && run.runtime_generation == machine.runtime_generation
+        })
+    } else if let Some(run) = &contract {
         run.ready_ns.is_none()
             && ((run.runtime_generation == machine.runtime_generation + 1)
                 || (run.runtime_generation == machine.runtime_generation
                     && machine.runtime_submission_started_at.is_none()
                     && machine.pod_uid.is_none()))
     } else {
-        machine.runtime_generation == 0
+        machine.runtime_generation <= 1
+            && machine.pod_uid.is_none()
             && machine.runtime_submission_started_at.is_none()
             && machine.sandbox_uid.is_none()
             && machine.pvc_uid.is_none()
+            && machine.native_node_name.is_none()
+            && machine.native_node_uid.is_none()
     };
     if !never_submitted {
         return Ok(false);
@@ -1414,8 +1480,11 @@ pub async fn finalize_never_submitted(
                     && !super::remote_machine_operation_service::delete_creation_responsibilities_terminal_in_session(&db_owned,session,&snapshot).await? {
                     return Err(AppError::Conflict("creation_result_unknown".into()));
                 }
+                if snapshot.sandbox_uid.is_none() && !super::remote_machine_operation_service::pre_sandbox_responsibilities_absent_in_session(&db_owned,session,&snapshot).await? {
+                    return Err(AppError::Conflict("creation_result_unknown".into()));
+                }
                 let current=db_owned.collection::<MachineRuntimeRun>(RUN_COLLECTION).find_one(doc!{"_id":&run.id}).session(&mut *session).await?.ok_or(AppError::MachineNotAllowed)?;
-                if current.stop_ns.is_none(){billing_tx.prove_machine_stopped_in_session(session,&run.id,run.runtime_generation,Utc::now(),&format!("never-submitted:{}:{}",snapshot.node_id,run.id)).await?;}
+                if current.stop_ns.is_none(){billing_tx.prove_machine_stopped_in_session(session,&run.id,run.runtime_generation,Utc::now(),&format!("{}:{}:{}",if refused {"create-refused"} else {"never-submitted"},snapshot.node_id,run.id)).await?;}
                 for _ in 0..8{if billing_tx.finalize_machine_interval_in_session(session,&run.id).await?.is_none(){break;}}
                 Ok(())
             }.await;api_key_mutation_service::transaction_result(result)
@@ -1452,6 +1521,12 @@ pub async fn finalize_never_submitted(
         };
     let fence = uuid::Uuid::new_v4().to_string();
     let now = Utc::now();
+    let unscheduled_generation = (machine.sandbox_uid.is_some()
+        && machine.native_node_name.is_none()
+        && machine.native_node_uid.is_none()
+        && (machine.native_stop_unscheduled_generation == Some(machine.runtime_generation)
+            || machine.predecessor_node_exempt_generation == Some(generation)))
+    .then_some(generation);
     let evidence = crate::models::remote_machine::RuntimeEvidence {
         sandbox_uid: machine.sandbox_uid.clone().unwrap_or_default(),
         pod_uid: None,
@@ -1461,20 +1536,32 @@ pub async fn finalize_never_submitted(
         ready: false,
         physically_stopped: true,
         observed_at: now,
-        source: "lifecycle-never-submitted".into(),
+        source: if refused {
+            "kubernetes-create-refused"
+        } else {
+            "lifecycle-never-submitted"
+        }
+        .into(),
         provider_evidence_ref: Some(format!(
-            "never-submitted:{}:{}",
-            machine.node_id, generation
+            "{}:{}:{}",
+            if refused {
+                "create-refused"
+            } else {
+                "never-submitted"
+            },
+            machine.node_id,
+            generation
         )),
     };
     let db_owned = db.clone();
     let machine = machine.clone();
     db_owned.client().start_session().await?.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run2(async move|session|{
         let result:AppResult<bool>=async{
-            let changed=db_owned.collection::<Document>(MACHINES).update_one(doc!{"_id":&machine.node_id,"revision":machine.revision,"resource_state":"stopping"},doc!{"$set":{"resource_state":"paused","billing_state":"suspended","cleanup_state":"not_required","runtime_generation":generation,"credential_epoch":epoch,"writer_fence":&fence,"pod_uid":bson::Bson::Null,"runtime_submission_started_at":bson::Bson::Null,"last_runtime_evidence":bson::to_bson(&evidence).map_err(|_|AppError::Internal("runtime evidence encoding".into()))?,"updated_at":bson::DateTime::from_chrono(now)},"$inc":{"revision":1_i64}}).session(&mut *session).await?;
+            if machine.sandbox_uid.is_none() && !super::remote_machine_operation_service::pre_sandbox_responsibilities_absent_in_session(&db_owned,session,&machine).await? { return Ok(false); }
+            let changed=db_owned.collection::<Document>(MACHINES).update_one(doc!{"_id":&machine.node_id,"revision":machine.revision,"resource_state":"stopping"},doc!{"$set":{"resource_state":"paused","billing_state":"suspended","authorization_state":"revoked","cleanup_state":"not_required","runtime_generation":generation,"credential_epoch":epoch,"writer_fence":&fence,"pod_uid":bson::Bson::Null,"runtime_submission_started_at":bson::Bson::Null,"native_stop_unscheduled_generation":unscheduled_generation,"last_runtime_evidence":bson::to_bson(&evidence).map_err(|_|AppError::Internal("runtime evidence encoding".into()))?,"updated_at":bson::DateTime::from_chrono(now)},"$inc":{"revision":1_i64}}).session(&mut *session).await?;
             if changed.matched_count!=1 {return Ok(false);}
             if let Some(id)=&machine.active_operation_id {
-                db_owned.collection::<Document>(crate::models::remote_machine_operation::COLLECTION_NAME).update_one(doc!{"_id":id,"action":"pause","terminal_at":bson::Bson::Null},doc!{"$set":{"state":"succeeded","cleanup_state":"not_required","terminal_at":bson::DateTime::from_chrono(now),"updated_at":bson::DateTime::from_chrono(now)}}).session(&mut *session).await?;
+                db_owned.collection::<Document>(crate::models::remote_machine_operation::COLLECTION_NAME).update_one(doc!{"_id":id,"action":"pause","terminal_at":bson::Bson::Null},doc!{"$set":{"state":"succeeded","error_code":bson::Bson::Null,"error_message":bson::Bson::Null,"next_attempt_at":bson::Bson::Null,"cleanup_state":"not_required","terminal_at":bson::DateTime::from_chrono(now),"updated_at":bson::DateTime::from_chrono(now)}}).session(&mut *session).await?;
                 db_owned.collection::<Document>(crate::models::remote_machine_outbox::COLLECTION_NAME).update_many(doc!{"operation_id":id},doc!{"$set":{"state":"applied","claimed_until":bson::Bson::Null,"claim_id":bson::Bson::Null,"updated_at":bson::DateTime::from_chrono(now)}}).session(&mut *session).await?;
             }
             Ok(true)

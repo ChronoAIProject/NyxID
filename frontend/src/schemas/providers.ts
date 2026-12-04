@@ -225,7 +225,7 @@ export const createProviderSchema = z
     if (
       data.token_endpoint_auth_method === "none" &&
       (data.provider_type !== "oauth2" ||
-        mode !== "admin" ||
+        !["admin", "both"].includes(mode) ||
         !data.supports_pkce ||
         !!data.client_secret?.trim())
     ) {
@@ -329,7 +329,7 @@ export const updateProviderSchema = z
     if (
       data.token_endpoint_auth_method === "none" &&
       (data.provider_type !== "oauth2" ||
-        (data.credential_mode ?? "admin") !== "admin" ||
+        !["admin", "both"].includes(data.credential_mode ?? "admin") ||
         !data.supports_pkce ||
         !!data.client_secret?.trim())
     ) {

@@ -13,6 +13,11 @@ import {
   modelOptions,
 } from "./nyxbot-access-controls";
 
+vi.mock("@tanstack/react-router", async (original) => ({
+  ...(await original<typeof import("@tanstack/react-router")>()),
+  Link: ({ children, to }: { children: import("react").ReactNode; to: string }) => <a href={to}>{children}</a>,
+}));
+
 const at = "2026-10-12T00:00:00Z";
 const thread = `nyxa-${"a".repeat(32)}`;
 let writes: { method: string; endpoint: string; body: unknown }[];

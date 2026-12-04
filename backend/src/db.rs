@@ -497,6 +497,7 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
     crate::services::security_effect_service::ensure_indexes(db).await?;
     crate::services::node_credential_delivery::ensure_indexes(db).await?;
     crate::services::catalog_skill_service::ensure_indexes(db).await?;
+    crate::services::skill_template_catalog_service::ensure_indexes(db).await?;
     crate::services::assistant_nyxagent::ensure_indexes(db).await?;
     crate::services::assistant_notification_service::ensure_indexes(db).await?;
     crate::services::cma_session_origin::ensure_indexes(db).await?;
@@ -3897,6 +3898,22 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         .await?;
     db.collection::<Document>(crate::models::billing_fx::SNAPSHOTS)
         .create_index(IndexModel::builder().keys(doc! {"owner_id":1}).build())
+        .await?;
+    let setups = db.collection::<Document>(crate::models::billing_wallet_setup::COLLECTION_NAME);
+    setups
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"owner_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    setups
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"next_attempt_at":1,"_id":1})
+                .build(),
+        )
         .await?;
     // ── billing_wallet ──
     let billing_wallet = db.collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME);

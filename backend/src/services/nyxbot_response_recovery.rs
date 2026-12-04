@@ -255,7 +255,7 @@ async fn finish_bound(
     row: &GatewayResponse,
     text: Option<&str>,
     failed: bool,
-    source: Option<(&NyxbotEvent, &AssistantMessage)>,
+    source: Option<(&Document, &Document)>,
 ) -> AppResult<()> {
     if row.terminal {
         return Ok(());
@@ -314,11 +314,9 @@ async fn finish_bound(
     let changed = super::transaction_service::run_db_only(db, &context, |session, (db, row, update, source)| {
         Box::pin(async move {
             if let Some((event, message)) = source {
-                let event = bson::to_document(event).map_err(|_| unavailable())?;
-                let message = bson::to_document(message).map_err(|_| unavailable())?;
                 for (collection, saved, fields) in [
-                    (EVENTS, &event, &["_id","user_id","channel_id","partition","conversation_id","turn_id","relay_message_id","delivery"][..]),
-                    (crate::models::assistant_message::COLLECTION_NAME, &message, &["_id","user_id","conversation_id","turn_id","role","text","status","error_code","error_detail"][..]),
+                    (EVENTS, event, &["_id","user_id","channel_id","partition","conversation_id","turn_id","relay_message_id","delivery"][..]),
+                    (crate::models::assistant_message::COLLECTION_NAME, message, &["_id","user_id","conversation_id","turn_id","role","text","status","error_code","error_detail"][..]),
                 ] {
                     let filter = pinned_source_filter(saved, fields)?;
                     if db.collection::<Document>(collection).update_one(filter,doc!{"$inc":{"response_recovery_fence":1_i64}}).session(&mut *session).await?.matched_count!=1 {
@@ -444,18 +442,22 @@ where
             doc! {"$set":{"checked_at":bson::DateTime::now()}},
         )
         .await?;
-    let Some(event) = db
-        .collection::<NyxbotEvent>(EVENTS)
+    // Pin the BSON actually read. Re-serializing typed models can add defaults
+    // or reorder nested documents, which would reject an unchanged legacy row.
+    let Some(event_source) = db
+        .collection::<Document>(EVENTS)
         .find_one(doc! {"_id":&row.event_key,"user_id":&row.user_id})
         .await?
     else {
         return finish(db, keys, row, None, true).await;
     };
+    let event: NyxbotEvent =
+        bson::from_document(event_source.clone()).map_err(|_| unavailable())?;
     if let (Some(conversation), Some(turn)) = (&event.conversation_id, &event.turn_id) {
         use crate::models::assistant_message::COLLECTION_NAME as MESSAGES;
-        if let Some(message) = db.collection::<AssistantMessage>(MESSAGES).find_one(doc! {"user_id":super::org_channel_service::event_actor(&event),
+        if let Some(message_source) = db.collection::<Document>(MESSAGES).find_one(doc! {"user_id":super::org_channel_service::event_actor(&event),
             "conversation_id":conversation,"turn_id":turn,"role":"assistant", "status":{"$in":["completed","failed","cancelled","interrupted"]}}).await? {
-            let source_message = message.clone();
+            let message: AssistantMessage = bson::from_document(message_source.clone()).map_err(|_| unavailable())?;
             let org_guest = event.delivery.as_ref().and_then(|d| d.origin.org_execution.as_ref()).is_some_and(|e| e.guest);
             let language = event.delivery.as_ref().and_then(|d| d.notice_language);
             let (mut text, failed) = if message.status == "completed" {
@@ -487,7 +489,7 @@ where
                 // replay cannot change the answer or repeat uncertain sends.
                 text = relay_images(text).await;
             }
-            finish_bound(db,keys,row,Some(&text),failed,Some((&event,&source_message))).await?;
+            finish_bound(db,keys,row,Some(&text),failed,Some((&event_source,&message_source))).await?;
         } else {
             let mut body=payload(keys,row).await?;
             if body.progress() {
@@ -655,7 +657,13 @@ mod source_binding_tests {
             BTreeMap::new(),
         );
         storage::install(&keys, &mut row, &body).await.unwrap();
-        for scenario in ["deleted", "rebound", "message_changed", "healthy"] {
+        for scenario in [
+            "deleted",
+            "rebound",
+            "message_changed",
+            "healthy",
+            "legacy_defaults",
+        ] {
             db.collection::<Document>(EVENTS)
                 .delete_many(doc! {})
                 .await
@@ -668,12 +676,29 @@ mod source_binding_tests {
                 .delete_many(doc! {})
                 .await
                 .unwrap();
-            db.collection::<NyxbotEvent>(EVENTS)
-                .insert_one(&event)
+            let event_source = bson::to_document(&event).unwrap();
+            let mut message_source = bson::to_document(&message).unwrap();
+            if scenario == "legacy_defaults" {
+                message_source.insert(
+                    "error_detail",
+                    doc! {
+                        "turn_id":"turn","occurred_at":bson::DateTime::from_chrono(now),
+                        "continuations":0,"stage":"permit"
+                    },
+                );
+                let typed: AssistantMessage = bson::from_document(message_source.clone()).unwrap();
+                assert_ne!(
+                    message_source.get("error_detail"),
+                    bson::to_document(&typed).unwrap().get("error_detail"),
+                    "the fixture must differ from a typed round trip"
+                );
+            }
+            db.collection::<Document>(EVENTS)
+                .insert_one(&event_source)
                 .await
                 .unwrap();
-            db.collection::<AssistantMessage>(crate::models::assistant_message::COLLECTION_NAME)
-                .insert_one(&message)
+            db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME)
+                .insert_one(&message_source)
                 .await
                 .unwrap();
             db.collection::<GatewayResponse>(RESPONSES)
@@ -710,16 +735,20 @@ mod source_binding_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let outcome = finish_bound(
-                &db,
-                &keys,
-                &row,
-                Some(&message.text),
-                false,
-                Some((&event, &message)),
-            )
-            .await;
-            if scenario == "healthy" {
+            let outcome = if scenario == "legacy_defaults" {
+                refresh(&db, &keys, &row, std::future::ready).await
+            } else {
+                finish_bound(
+                    &db,
+                    &keys,
+                    &row,
+                    Some(&message.text),
+                    false,
+                    Some((&event_source, &message_source)),
+                )
+                .await
+            };
+            if matches!(scenario, "healthy" | "legacy_defaults") {
                 outcome.unwrap();
                 let saved = db
                     .collection::<GatewayResponse>(RESPONSES)

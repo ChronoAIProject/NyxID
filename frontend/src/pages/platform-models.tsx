@@ -1,3 +1,4 @@
+import { NyxBotPricing } from "@/components/assistant/nyxbot-pricing";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { usePlatformModels } from "@/hooks/use-platform-models";
@@ -23,6 +24,7 @@ export function PlatformModelsPage() {
         title={translateUi("Platform Models")}
         description={translateUi("Models available to your account. Entitlement, execution readiness and prices are checked independently.")}
       />
+      <NyxBotPricing />
       <SaveError error={query.error} />
       {query.isLoading && <p className="type-body">{translateUi("Loading models…")}</p>}
       {!query.isLoading && !query.error && models.length === 0 && (

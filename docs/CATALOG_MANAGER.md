@@ -211,8 +211,8 @@ NyxID numeric error code. Device-code providers can use an ID without a secret
 when their vendor permits it.
 
 Public OAuth2 applications use `token_endpoint_auth_method: none`, require
-PKCE and `credential_mode: admin`, and accept a client ID without a secret.
-Only Admins can configure them. The provider form hides the secret for this
+PKCE and `credential_mode: admin` or `both`, and accept a client ID without a secret.
+Only Admins can administer these provider settings. `both` mode also lets each user choose a separate public app by supplying its client ID; this does not grant provider-administration permission. The provider form hides the secret for this
 method; the CLI's `set-credentials`, provider wizard and catalog manifests
 require only the client ID. Existing confidential methods still require both
 values. Clear an existing application's credentials before switching between

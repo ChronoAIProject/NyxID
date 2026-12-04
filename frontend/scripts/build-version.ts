@@ -130,6 +130,9 @@ export function buildVersion(buildId: string, commit: string | null): Plugin {
           for (const imported of chunk.imports) visit(imported);
         };
         for (const chunk of Object.values(bundle)) {
+          if (chunk.type === "asset" && chunk.fileName.startsWith("assets/app-entry-hint-")) {
+            assets.add(chunk.fileName);
+          }
           if (chunk.type === "chunk" && (
             (chunk.isEntry && !chunk.isDynamicEntry) ||
             chunk.facadeModuleId === path.join(root, "src/app-entry.tsx")

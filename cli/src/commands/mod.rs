@@ -159,5 +159,6 @@ mod managed_billing;
 pub mod nyxbot;
 
 pub mod admin_assistant;
+pub mod admin_skill_templates;
 pub mod models;
 pub(crate) mod zoho_lark_transfer;

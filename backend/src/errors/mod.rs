@@ -157,6 +157,9 @@ pub enum AppError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    #[error("Skillset selection changed; reload or manage attached skillsets")]
+    SkillsetConflict(skill_read::SkillsetConflictReason),
+
     #[error("Conflict: {message}")]
     CmaSandboxSlotOccupied {
         message: &'static str,
@@ -991,6 +994,7 @@ impl AppError {
             Self::CrashReportConsentRequired => StatusCode::FORBIDDEN,
             Self::NotFound(_) | Self::MonitoringNotConfigured => StatusCode::NOT_FOUND,
             Self::Conflict(_)
+            | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. }
@@ -1253,6 +1257,7 @@ impl AppError {
             | Self::AssistantMissingAccess(_) => 1002,
             Self::NotFound(_) => 1003,
             Self::Conflict(_)
+            | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. } => 1004,
@@ -1563,6 +1568,7 @@ impl AppError {
             Self::AssistantMissingAccess(_) => "missing_access",
             Self::NotFound(_) => "not_found",
             Self::Conflict(_)
+            | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. } => "conflict",
@@ -1845,6 +1851,12 @@ impl AppError {
     }
 
     /// The same client-safe payload for JSON responses and streaming errors.
+    /// User-visible text for HTTP, tool results and streaming transports.
+    /// Internal diagnostics stay in protected server logs.
+    pub fn public_message(&self) -> String {
+        self.response_body().message
+    }
+
     pub fn response_body(&self) -> ErrorResponse {
         if let Self::BillingRecoveryFailed { source, .. }
         | Self::BillingRecoveryWaiting { source } = self
@@ -1896,6 +1908,7 @@ impl AppError {
             )),
             AppError::CmaSandboxSlotOccupied { details, .. } => Some(details.as_ref().clone()),
             AppError::SkillPublication(failure) => Some(serde_json::json!(failure)),
+            AppError::SkillsetConflict(reason) => Some(serde_json::json!({"reason": reason})),
             AppError::MemoryWrite(reason) => {
                 Some(serde_json::json!({"reason": reason, "category": reason.category()}))
             }
@@ -1956,7 +1969,10 @@ impl AppError {
                 {
                     format!("Skill draft failed validation ({}); details unavailable.", diagnostic.rule)
                 }
-                other => other.to_string(),
+                Self::ExternalTokenInvalid(_) => "External ID token is invalid".into(),
+            Self::DevicePollSignatureInvalid(_) => "Invalid device poll signature".into(),
+            Self::ChannelWebhookVerificationFailed(_) => "Webhook verification failed".into(),
+            other => other.to_string(),
             },
             session_token: mfa_session_token,
             consent_url,
@@ -2023,6 +2039,38 @@ impl From<crate::models::credits::CreditsError> for AppError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crypto_operation_public_errors_hide_failure_classes_and_diagnostics() {
+        for detail in [
+            "bad encoding",
+            "bad signature",
+            "unknown key",
+            "SECRET_KMS_DETAIL",
+        ] {
+            for (error, expected) in [
+                (
+                    AppError::ExternalTokenInvalid(detail.into()),
+                    "External ID token is invalid",
+                ),
+                (
+                    AppError::DevicePollSignatureInvalid(detail.into()),
+                    "Invalid device poll signature",
+                ),
+                (
+                    AppError::ChannelWebhookVerificationFailed(detail.into()),
+                    "Webhook verification failed",
+                ),
+            ] {
+                assert_eq!(error.response_body().message, expected);
+                assert_eq!(error.public_message(), expected);
+                assert!(
+                    error.to_string().contains(detail),
+                    "protected diagnostic is retained"
+                );
+            }
+        }
+    }
+
     #[test]
     fn invocation_diagnostic_error_preserves_source_and_redacts_handle() {
         let error = AppError::InvocationDiagnostic {

@@ -12,6 +12,7 @@ import { multilingualPreview } from "./dev/multilingual-preview"
 import { templateSignInPreview } from "./dev/template-sign-in-preview"
 import { machineSeccomp } from "./scripts/machine-seccomp"
 import { buildVersion } from "./scripts/build-version"
+import { appEntryHint } from "./scripts/app-entry-hint"
 import { buildLegalMarkdown, buildRobots, getPublicOrigin } from "./scripts/public-origin.mjs"
 
 const backendUrl = process.env.BACKEND_URL || "http://localhost:3001"
@@ -206,6 +207,11 @@ function docsSync(): Plugin {
     configResolved(config) {
       isBuild = config.command === "build"
       outputDir = path.resolve(config.root, config.build.outDir)
+      // Vite snapshots publicDir before buildStart when serving a fresh checkout.
+      if (!isBuild) {
+        const errors = lint(sync())
+        if (errors.length) config.logger.warn(`[docs] publish-gate lint:\n  - ${errors.join("\n  - ")}`)
+      }
     },
     writeBundle() {
       if (!isBuild) return
@@ -225,11 +231,11 @@ function docsSync(): Plugin {
       }
     },
     buildStart() {
+      if (!isBuild) return
       const errors = lint(sync())
       if (!errors.length) return
       const msg = `docs publish-gate lint failed:\n  - ${errors.join("\n  - ")}`
-      if (isBuild) this.error(msg)
-      else this.warn(msg)
+      this.error(msg)
     },
     configureServer(server) {
       server.watcher.add(srcDir)
@@ -257,6 +263,7 @@ const APP_VERSION = JSON.parse(fs.readFileSync(path.resolve(__dirname, "package.
 
 export default defineConfig({
   plugins: [
+    appEntryHint(__dirname),
     ...(process.env.NYXID_TEMPLATE_PREVIEW === "1" ? [templateSignInPreview()] : []),
     ...(process.env.NYXID_MULTILINGUAL_PREVIEW === "1" ? [multilingualPreview()] : []),
     ...(process.env.NYXID_ROUTING_PREVIEW === "1" ? [routingPreview(backendUrl, expectedOrigin)] : []),

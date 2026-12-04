@@ -593,8 +593,9 @@ async fn key_authority_request_command_counts() {
             // Provisioned key inserts pass the personal erasure fence (#2859).
             Case::Provision => 73,
             Case::Grant => 4,
-            // The new key insert passes the personal erasure fence (#2859).
-            Case::Create => 19,
+            // The new key insert passes the personal erasure fence (#2859)
+            // and catalog authority is read before endpoint metadata (CASA).
+            Case::Create => 20,
             Case::Pause => 3,
             Case::Revoke => 13,
         };

@@ -667,6 +667,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/logout", post(handlers::auth::logout))
         .route("/refresh", post(handlers::auth::refresh))
         .route("/cli-token", post(handlers::auth::cli_token))
+        .route(
+            "/cli-code/redeem",
+            post(handlers::social_auth::redeem_cli_code),
+        )
         .route("/verify-email", post(handlers::auth::verify_email))
         .route("/forgot-password", post(handlers::auth::forgot_password))
         .route("/reset-password", post(handlers::auth::reset_password))
@@ -1501,6 +1505,27 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/usage", get(handlers::admin_usage::get_usage))
         .route(
+            "/assistant/skill-templates",
+            get(handlers::skill_template_catalog::list),
+        )
+        .route(
+            "/assistant/skill-templates/reconcile",
+            post(handlers::skill_template_catalog::reconcile)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/assistant/skill-templates/{slug}/source-preview",
+            get(handlers::skill_template_catalog::preview),
+        )
+        .route(
+            "/assistant/skill-templates/{slug}",
+            put(handlers::skill_template_catalog::set).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/assistant/skill-templates/{slug}/publish",
+            post(handlers::skill_template_catalog::publish).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
             "/assistant/system-skills",
             get(handlers::assistant_system_skills::get).put(handlers::assistant_system_skills::set),
         )
@@ -2333,6 +2358,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/profile/sync", post(handlers::billing::sync_profile))
         .route("/wallet/view", get(handlers::billing::view_wallet))
+        .route(
+            "/wallet/readiness",
+            get(handlers::billing::wallet_readiness),
+        )
         .route("/topup", post(handlers::billing::create_topup))
         .route("/topups", get(handlers::billing::list_topups))
         .route(
@@ -2723,6 +2752,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/{id}/deny", post(handlers::login_approval::deny));
 
     let api_v1_public = Router::new()
+        .route(
+            "/public/skill-templates",
+            get(handlers::skill_template_catalog::public_list),
+        )
         .merge(public_nyxbot_model_billing_routes!(
             register_billing_routes,
             Router::new()
@@ -3070,6 +3103,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/nyxagent/drafts", post(handlers::assistant_uploads::draft))
         .route(
+            "/nyxagent/skill-templates",
+            get(handlers::skill_template_catalog::person_list),
+        )
+        .route(
+            "/nyxagent/skill-templates/{slug}/overview",
+            get(handlers::agent_skills::template_overview),
+        )
+        .route(
             "/nyxagent/skill-templates/{slug}/start",
             post(handlers::agent_skills::start_template)
                 .layer(axum::extract::DefaultBodyLimit::max(256)),
@@ -3212,6 +3253,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             put(handlers::assistant_system_skills::toggle),
         )
         .route(
+            "/nyxagent/agents/{id}/skillsets",
+            put(handlers::agent_skills::remove_skillsets),
+        )
+        .route(
             "/nyxagent/agents/{id}/skills",
             get(handlers::agent_skills::get).put(handlers::agent_skills::set),
         )
@@ -3312,6 +3357,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/nyxagent/agents/{id}/memory/{note_id}",
             delete(handlers::assistant_team::delete_memory),
+        )
+        .route(
+            "/nyxagent/settings/organizations",
+            get(handlers::assistant_team::get_organization_limits),
+        )
+        .route(
+            "/nyxagent/settings/organizations/{org_id}",
+            axum::routing::put(handlers::assistant_team::update_organization_limit),
         )
         .route(
             "/nyxagent/settings",
@@ -4190,6 +4243,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::oidc_discovery::oauth_authorization_server_metadata),
         )
         .route("/jwks.json", get(handlers::oidc_discovery::jwks))
+        .route(
+            "/apex/{provider_id}/jwks.json",
+            get(handlers::providers::apex_jwks),
+        )
         .route(
             "/oauth-protected-resource",
             get(handlers::oidc_discovery::oauth_protected_resource),
