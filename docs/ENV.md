@@ -959,8 +959,7 @@ remediation work.
 
 `CONTEXTUAL_RECORD_WRITES` defaults to `false`. Converted encrypted-field writers preserve the exact legacy encrypted format
 and omit contextual version markers during reader staging. Node registration,
-rotation, transfer and managed activation use that compatibility path. Sensitive
-header edits require writer cutover and never fall back to new plaintext storage.
+rotation, transfer and managed activation use that compatibility path. All configured default-header writes require writer cutover and never fall back to new plaintext storage. Static startup catalog seeds keep their compatible plaintext form while contextual writes are off and use record-bound encrypted storage when they are on.
 Existing legacy readers remain available through `ALLOW_LEGACY_RECORD_READS=true`.
 
 Startup validates both settings together. The supported modes are:
