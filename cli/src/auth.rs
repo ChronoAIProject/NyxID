@@ -42,6 +42,7 @@ const REFRESH_LOCK_FILE_NAME: &str = ".refresh.lock";
 const BASE_URL_FILE_NAME: &str = "base_url";
 const USER_ID_FILE_NAME: &str = "user_id";
 const CALLBACK_TIMEOUT_SECS: u64 = 120;
+const MAX_CALLBACK_REQUEST_BYTES: usize = 4096;
 
 /// Extract the `sub` claim (NyxID user UUID) from a JWT access token.
 /// Decodes the payload section only; does not verify the signature, since
@@ -1142,22 +1143,81 @@ pub async fn run_logout(base_url: &str, profile: Option<&str>) -> Result<()> {
     let base_url = base_url.trim_end_matches('/');
     // Remote revocation is best effort. An unsafe destination or client setup
     // failure must never send the credential or prevent guarded local cleanup.
-    let revoked = if let Some(token) = &token
+    #[derive(PartialEq)]
+    enum RemoteLogout {
+        Revoked,
+        AlreadyInvalid,
+        Unconfirmed,
+    }
+    let remote_outcome = if let Some(token) = &token
         && let Ok(client) = build_credential_http_client_for_url(profile, base_url)
     {
-        let request = if restricted {
-            client.delete(format!("{base_url}/api/v1/auth/agent-key/self"))
-        } else {
-            client.post(format!("{base_url}/api/v1/auth/logout"))
-        };
-        request
-            .bearer_auth(token.as_str())
-            .timeout(std::time::Duration::from_secs(5))
-            .send()
-            .await
-            .is_ok_and(|response| response.status().is_success())
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let request = if restricted {
+                client.delete(format!("{base_url}/api/v1/auth/agent-key/self"))
+            } else {
+                client.post(format!("{base_url}/api/v1/auth/logout"))
+            };
+            let response = match request.bearer_auth(token.as_str()).send().await {
+                Ok(response) => response,
+                Err(_) => return RemoteLogout::Unconfirmed,
+            };
+            if response.status().is_success() {
+                return RemoteLogout::Revoked;
+            }
+            if restricted || response.status() != reqwest::StatusCode::UNAUTHORIZED {
+                return RemoteLogout::Unconfirmed;
+            }
+            // Serialize with other CLI refreshes and re-read the captured login.
+            // A new login must never be refreshed or revoked by old logout work.
+            let Ok(_refresh_lock) = acquire_refresh_lock(profile) else {
+                return RemoteLogout::Unconfirmed;
+            };
+            if login_generation(profile) != generation
+                || read_saved_token_for(profile).as_deref() != Some(token.as_str())
+            {
+                return RemoteLogout::Unconfirmed;
+            }
+            let Some(refresh) = read_saved_refresh_token_for(profile).map(zeroize::Zeroizing::new)
+            else {
+                return RemoteLogout::Unconfirmed;
+            };
+            match exchange_refresh_token(&client, base_url, refresh.as_str()).await {
+                RefreshExchange::Renewed {
+                    access_token,
+                    refresh_token,
+                } => {
+                    // Local logout owns the cleanup. Never publish this pair to
+                    // storage where it could overwrite a replacement account.
+                    let access = zeroize::Zeroizing::new(access_token);
+                    let _refresh = zeroize::Zeroizing::new(refresh_token);
+                    client
+                        .post(format!("{base_url}/api/v1/auth/logout"))
+                        .bearer_auth(access.as_str())
+                        .send()
+                        .await
+                        .map_or(RemoteLogout::Unconfirmed, |response| {
+                            if response.status().is_success() {
+                                RemoteLogout::Revoked
+                            } else {
+                                RemoteLogout::Unconfirmed
+                            }
+                        })
+                }
+                RefreshExchange::Rejected(rejection) => {
+                    if rejection.reason != RefreshRejectionReason::Other {
+                        RemoteLogout::AlreadyInvalid
+                    } else {
+                        RemoteLogout::Unconfirmed
+                    }
+                }
+                RefreshExchange::Network(_) => RemoteLogout::Unconfirmed,
+            }
+        })
+        .await
+        .unwrap_or(RemoteLogout::Unconfirmed)
     } else {
-        false
+        RemoteLogout::Unconfirmed
     };
     let _lock = acquire_refresh_lock(profile)?;
     if login_generation(profile) != generation
@@ -1170,8 +1230,10 @@ pub async fn run_logout(base_url: &str, profile: Option<&str>) -> Result<()> {
     }
     clear_token_for(profile)?;
 
-    if revoked {
+    if remote_outcome == RemoteLogout::Revoked {
         eprintln!("Logged out. Credential revoked on the server and cleared locally.");
+    } else if remote_outcome == RemoteLogout::AlreadyInvalid {
+        eprintln!("Logged out. Server credential was already invalid; local credential cleared.");
     } else {
         eprintln!(
             "Logged out. Local credential cleared; server-side revocation could not be confirmed."
@@ -1236,8 +1298,10 @@ async fn run_browser_login(
         .port();
 
     let state = generate_state();
-    let auth_url =
-        build_cli_auth_url(&frontend_url, port, &state).map_err(BrowserLoginError::Other)?;
+    let verifier = zeroize::Zeroizing::new(format!("{}{}", generate_state(), generate_state()));
+    let challenge = cli_code_challenge(&verifier);
+    let auth_url = build_cli_auth_url(&frontend_url, port, &state, &challenge)
+        .map_err(BrowserLoginError::Other)?;
 
     eprintln!("Opening browser to log in...");
     eprintln!();
@@ -1253,7 +1317,10 @@ async fn run_browser_login(
         return Err(BrowserLoginError::CannotOpenBrowser(e));
     }
 
-    let callback = wait_for_callback(listener, &state).await?;
+    let code = wait_for_callback(listener, &state).await?;
+    let callback = redeem_cli_callback_code(base_url, profile, &code, &verifier)
+        .await
+        .map_err(BrowserLoginError::Other)?;
     replace_login_files(profile, || {
         save_base_url_for(profile, base_url)?;
         save_tokens_for(
@@ -1276,10 +1343,51 @@ struct CallbackTokens {
     refresh_token: Option<String>,
 }
 
+fn cli_code_challenge(verifier: &str) -> String {
+    use sha2::{Digest, Sha256};
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+async fn redeem_cli_callback_code(
+    base_url: &str,
+    profile: Option<&str>,
+    code: &str,
+    verifier: &str,
+) -> Result<CallbackTokens> {
+    #[derive(Deserialize)]
+    struct Delivery {
+        access_token: String,
+        refresh_token: String,
+    }
+    let response = build_credential_http_client_for_url(profile, base_url)?
+        .post(format!(
+            "{}/api/v1/auth/cli-code/redeem",
+            base_url.trim_end_matches('/')
+        ))
+        .json(&serde_json::json!({"code": code, "code_verifier": verifier}))
+        .send()
+        .await
+        .context("Failed to redeem CLI sign-in code")?;
+    if !response.status().is_success() {
+        bail!("CLI sign-in code was not accepted. Run nyxid login again.");
+    }
+    let delivery: Delivery = response
+        .json()
+        .await
+        .context("Invalid CLI sign-in response")?;
+    if delivery.access_token.is_empty() || delivery.refresh_token.is_empty() {
+        bail!("Invalid CLI sign-in response");
+    }
+    Ok(CallbackTokens {
+        access_token: delivery.access_token,
+        refresh_token: Some(delivery.refresh_token),
+    })
+}
+
 async fn wait_for_callback(
     listener: TcpListener,
     expected_state: &str,
-) -> std::result::Result<CallbackTokens, BrowserLoginError> {
+) -> std::result::Result<String, BrowserLoginError> {
     listener
         .set_nonblocking(true)
         .context("Failed to set listener to non-blocking")
@@ -1288,77 +1396,101 @@ async fn wait_for_callback(
         .context("Failed to create async listener")
         .map_err(BrowserLoginError::CallbackIo)?;
 
-    let timeout = tokio::time::sleep(std::time::Duration::from_secs(CALLBACK_TIMEOUT_SECS));
-    tokio::pin!(timeout);
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(CALLBACK_TIMEOUT_SECS);
 
     loop {
-        tokio::select! {
-            accept = listener.accept() => {
-                let (mut stream, _) = accept
-                    .context("Failed to accept connection")
-                    .map_err(BrowserLoginError::CallbackIo)?;
-                let mut buf = vec![0u8; 8192];
-                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await
-                    .context("Failed to read request")
-                    .map_err(BrowserLoginError::CallbackIo)?;
-                let request = String::from_utf8_lossy(&buf[..n]);
-
-                if let Some(tokens) = parse_callback_request(&request, expected_state) {
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{}",
-                        callback_success_html()
-                    );
-                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
-                    return Ok(tokens);
-                }
-
-                let response = "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n";
-                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
-            }
-            () = &mut timeout => {
-                return Err(BrowserLoginError::CallbackTimedOut);
-            }
+        let (mut stream, _) = tokio::time::timeout_at(deadline, listener.accept())
+            .await
+            .map_err(|_| BrowserLoginError::CallbackTimedOut)?
+            .context("Failed to accept connection")
+            .map_err(BrowserLoginError::CallbackIo)?;
+        let read_deadline =
+            deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+        let request =
+            tokio::time::timeout_at(read_deadline, read_callback_request(&mut stream)).await;
+        let code = match request {
+            Ok(Ok(Some(request))) => parse_callback_request(&request, expected_state),
+            _ => None,
+        };
+        if let Some(code) = code {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n{}",
+                callback_success_html()
+            );
+            let _ = tokio::time::timeout_at(
+                deadline,
+                tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()),
+            )
+            .await;
+            return Ok(code);
         }
+
+        let response =
+            "HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        let _ = tokio::time::timeout_at(
+            read_deadline,
+            tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()),
+        )
+        .await;
     }
 }
 
-fn parse_callback_request(request: &str, expected_state: &str) -> Option<CallbackTokens> {
+async fn read_callback_request(
+    stream: &mut tokio::net::TcpStream,
+) -> std::io::Result<Option<String>> {
+    let mut request = Vec::new();
+    let mut chunk = [0_u8; 256];
+    while request.len() < MAX_CALLBACK_REQUEST_BYTES {
+        let count = tokio::io::AsyncReadExt::read(stream, &mut chunk).await?;
+        if count == 0 {
+            return Ok(None);
+        }
+        request.extend_from_slice(&chunk[..count]);
+        if request.len() > MAX_CALLBACK_REQUEST_BYTES {
+            return Ok(None);
+        }
+        if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            return Ok(String::from_utf8(request).ok());
+        }
+    }
+    Ok(None)
+}
+
+fn parse_callback_request(request: &str, expected_state: &str) -> Option<String> {
+    if request.len() > MAX_CALLBACK_REQUEST_BYTES {
+        return None;
+    }
     let first_line = request.lines().next()?;
-    let path = first_line.split_whitespace().nth(1)?;
-    if !path.starts_with("/callback") {
+    let parts: Vec<_> = first_line.split_whitespace().collect();
+    if parts.len() != 3 || parts[0] != "GET" || !matches!(parts[2], "HTTP/1.0" | "HTTP/1.1") {
         return None;
     }
-
-    let query = path.split('?').nth(1)?;
-    let params: std::collections::HashMap<&str, &str> = query
-        .split('&')
-        .filter_map(|pair| {
-            let mut parts = pair.splitn(2, '=');
-            Some((parts.next()?, parts.next()?))
-        })
-        .collect();
-
-    let state = *params.get("state")?;
-    if state != expected_state {
+    let query = parts[1].strip_prefix("/callback?")?;
+    if query.contains('#') {
         return None;
     }
-
-    let token = *params.get("access_token")?;
-    if token.is_empty() {
+    let params: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    if params.len() != 2 {
         return None;
     }
-
-    let access_token = urlencoding::decode(token).ok()?.into_owned();
-    let refresh_token = params
-        .get("refresh_token")
-        .and_then(|t| urlencoding::decode(t).ok())
-        .map(|t| t.into_owned())
-        .filter(|t| !t.is_empty());
-
-    Some(CallbackTokens {
-        access_token,
-        refresh_token,
-    })
+    let mut code = None;
+    let mut state = None;
+    for (name, value) in params {
+        match name.as_ref() {
+            "code" if code.is_none() => code = Some(value.into_owned()),
+            "state" if state.is_none() => state = Some(value.into_owned()),
+            _ => return None,
+        }
+    }
+    if expected_state.is_empty() || state.as_deref() != Some(expected_state) {
+        return None;
+    }
+    let code = code?;
+    if code.len() != 64 || !code.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(code)
 }
 
 fn generate_state() -> String {
@@ -1374,14 +1506,19 @@ fn callback_success_html() -> &'static str {
 <head><title>NyxID CLI</title></head>
 <body style="display:flex;align-items:center;justify-content:center;min-height:100vh;font-family:system-ui;background:#0f172a;color:#e2e8f0">
 <div style="text-align:center">
-<h2>Login successful</h2>
-<p style="color:#94a3b8">You can close this tab and return to your terminal.</p>
+<h2>Authorization received</h2>
+<p style="color:#94a3b8">Return to your terminal to finish signing in. You can close this tab.</p>
 </div>
 </body>
 </html>"#
 }
 
-fn build_cli_auth_url(frontend_url: &str, port: u16, state: &str) -> Result<String> {
+fn build_cli_auth_url(
+    frontend_url: &str,
+    port: u16,
+    state: &str,
+    challenge: &str,
+) -> Result<String> {
     let mut url = url::Url::parse(&format!("{}/cli-auth", frontend_url.trim_end_matches('/')))
         .context("Invalid frontend URL")?;
     {
@@ -1389,6 +1526,7 @@ fn build_cli_auth_url(frontend_url: &str, port: u16, state: &str) -> Result<Stri
         query.append_pair("port", &port.to_string());
         query.append_pair("state", state);
         query.append_pair("client_ua", CLI_USER_AGENT);
+        query.append_pair("code_challenge", challenge);
     }
     Ok(url.into())
 }
@@ -1615,56 +1753,141 @@ mod tests {
         assert!(path.to_string_lossy().ends_with("refresh_token"));
     }
 
-    #[test]
-    fn parses_valid_callback_request() {
-        let request =
-            "GET /callback?access_token=tok_abc123&state=deadbeef HTTP/1.1\r\nHost: 127.0.0.1\r\n";
-        let result = parse_callback_request(request, "deadbeef").expect("should parse");
-        assert_eq!(result.access_token, "tok_abc123");
-        assert!(result.refresh_token.is_none());
+    fn callback_request(query: &str) -> String {
+        format!("GET /callback?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
     }
 
     #[test]
-    fn parses_callback_with_refresh_token() {
-        let request = "GET /callback?access_token=tok_abc&refresh_token=ref_xyz&state=deadbeef HTTP/1.1\r\nHost: 127.0.0.1\r\n";
-        let result = parse_callback_request(request, "deadbeef").expect("should parse");
-        assert_eq!(result.access_token, "tok_abc");
-        assert_eq!(result.refresh_token.as_deref(), Some("ref_xyz"));
+    fn callback_accepts_only_one_code_and_matching_state() {
+        let code = "a".repeat(64);
+        assert_eq!(
+            parse_callback_request(
+                &callback_request(&format!("code={code}&state=deadbeef")),
+                "deadbeef"
+            ),
+            Some(code.clone())
+        );
+        for query in [
+            format!("code={code}&state=wrong"),
+            format!("code={code}&state=deadbeef&state=deadbeef"),
+            format!("code={code}&code={code}&state=deadbeef"),
+            format!("code={code}&state=deadbeef&access_token=bearer"),
+            "access_token=bearer&refresh_token=refresh&state=deadbeef".into(),
+            "code=short&state=deadbeef".into(),
+            format!("code={code}&state=deadbeef#fragment"),
+        ] {
+            assert!(
+                parse_callback_request(&callback_request(&query), "deadbeef").is_none(),
+                "{query}"
+            );
+        }
+        let valid = callback_request(&format!("code={code}&state=deadbeef"));
+        for request in [
+            valid.replace("GET ", "POST "),
+            valid.replace("/callback?", "/callback-other?"),
+            format!("{valid}{}", "x".repeat(4096)),
+        ] {
+            assert!(parse_callback_request(&request, "deadbeef").is_none());
+        }
     }
 
-    #[test]
-    fn rejects_wrong_state() {
-        let request =
-            "GET /callback?access_token=tok_abc123&state=wrong HTTP/1.1\r\nHost: 127.0.0.1\r\n";
-        assert!(parse_callback_request(request, "deadbeef").is_none());
+    #[tokio::test]
+    async fn callback_reads_fragmented_headers_and_ignores_invalid_requests() {
+        use tokio::io::AsyncWriteExt;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let waiter = tokio::spawn(async move {
+            super::wait_for_callback(listener, "deadbeef")
+                .await
+                .unwrap()
+        });
+        let mut invalid = tokio::net::TcpStream::connect(address).await.unwrap();
+        invalid
+            .write_all(callback_request("access_token=old&state=deadbeef").as_bytes())
+            .await
+            .unwrap();
+        drop(invalid);
+        let code = "b".repeat(64);
+        let request = callback_request(&format!("code={code}&state=deadbeef"));
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(&request.as_bytes()[..17]).await.unwrap();
+        tokio::task::yield_now().await;
+        stream.write_all(&request.as_bytes()[17..]).await.unwrap();
+        assert_eq!(waiter.await.unwrap(), code);
     }
 
-    #[test]
-    fn rejects_non_callback_path() {
-        let request = "GET /other?access_token=tok_abc123&state=deadbeef HTTP/1.1\r\n";
-        assert!(parse_callback_request(request, "deadbeef").is_none());
+    #[tokio::test]
+    async fn callback_redeems_code_and_verifier_in_body_without_redirecting() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, method, path},
+        };
+        let server = MockServer::start().await;
+        let code = "a".repeat(64);
+        let verifier = "b".repeat(64);
+        Mock::given(method("POST"))
+            .and(path("/api/v1/auth/cli-code/redeem"))
+            .and(body_json(
+                serde_json::json!({"code":code,"code_verifier":verifier}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"access_token":"access","refresh_token":"refresh"}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tokens = super::redeem_cli_callback_code(&server.uri(), None, &code, &verifier)
+            .await
+            .unwrap();
+        assert_eq!(tokens.access_token, "access");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("refresh"));
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests[0].url.query().is_none());
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/auth/cli-code/redeem"))
+            .respond_with(ResponseTemplate::new(307).insert_header(
+                "location",
+                format!("{}/should-not-receive-credentials", server.uri()),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(
+            super::redeem_cli_callback_code(&server.uri(), None, &code, &verifier)
+                .await
+                .is_err()
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[test]
     fn success_html_is_not_empty() {
-        assert!(callback_success_html().contains("Login successful"));
+        assert!(callback_success_html().contains("Authorization received"));
     }
 
     #[test]
-    fn build_cli_auth_url_includes_cli_user_agent() {
-        let auth_url = build_cli_auth_url("https://app.example.com/", 43123, "deadbeef")
-            .expect("should build");
-        let parsed = url::Url::parse(&auth_url).expect("valid URL");
+    fn build_cli_auth_url_keeps_verifier_out_of_url() {
+        let verifier = "a".repeat(64);
+        let challenge = super::cli_code_challenge(&verifier);
+        let auth_url =
+            build_cli_auth_url("https://app.example.com/", 43123, "deadbeef", &challenge)
+                .expect("should build");
+        assert!(!auth_url.contains(&verifier));
+        let parsed = url::Url::parse(&auth_url).unwrap();
         let params = parsed
             .query_pairs()
             .collect::<std::collections::HashMap<_, _>>();
-
         assert_eq!(parsed.path(), "/cli-auth");
         assert_eq!(params.get("port").map(|v| v.as_ref()), Some("43123"));
         assert_eq!(params.get("state").map(|v| v.as_ref()), Some("deadbeef"));
         assert_eq!(
             params.get("client_ua").map(|v| v.as_ref()),
             Some(CLI_USER_AGENT)
+        );
+        assert_eq!(
+            params.get("code_challenge").map(|v| v.as_ref()),
+            Some(challenge.as_str())
         );
     }
 

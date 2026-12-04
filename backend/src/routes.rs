@@ -667,6 +667,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/logout", post(handlers::auth::logout))
         .route("/refresh", post(handlers::auth::refresh))
         .route("/cli-token", post(handlers::auth::cli_token))
+        .route(
+            "/cli-code/redeem",
+            post(handlers::social_auth::redeem_cli_code),
+        )
         .route("/verify-email", post(handlers::auth::verify_email))
         .route("/forgot-password", post(handlers::auth::forgot_password))
         .route("/reset-password", post(handlers::auth::reset_password))

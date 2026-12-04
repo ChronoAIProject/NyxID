@@ -1342,6 +1342,30 @@ fn parse_mobile_app_return_schemes(raw: Option<&str>) -> Result<Vec<String>, &'s
     Ok(schemes)
 }
 
+/// Credential lifetimes are validated before issuing any tokens. Stateful
+/// refresh retains its configured window; stateless issuers have a 24-hour cap.
+fn token_lifetime(name: &str, value: Option<&str>, default: i64, stateless: bool) -> i64 {
+    let ttl = value
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map_or(default, |raw| {
+            raw.parse::<i64>()
+                .unwrap_or_else(|_| panic!("{name} must be an integer number of seconds"))
+        });
+    assert!(ttl > 0, "{name} must be positive");
+    assert!(
+        !stateless || ttl <= 86_400,
+        "{name} must be at most 86400 seconds"
+    );
+    let duration = chrono::Duration::try_seconds(ttl)
+        .unwrap_or_else(|| panic!("{name} exceeds the supported lifetime"));
+    assert!(
+        chrono::Utc::now().checked_add_signed(duration).is_some(),
+        "{name} exceeds the supported lifetime"
+    );
+    ttl
+}
+
 impl AppConfig {
     /// Load configuration from environment variables.
     /// Panics on missing required variables to fail fast at startup.
@@ -1426,30 +1450,12 @@ impl AppConfig {
             chrono_probe_url: env::var("CHRONO_PROBE_URL").ok().map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()),
             invocation_diagnostics_enabled: parse_bool_env("INVOCATION_DIAGNOSTICS_ENABLED", false),
             domain_aliases: domain_aliases::DomainAliases::from_env(),
-            jwt_access_ttl_secs: env::var("JWT_ACCESS_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(900),
-            jwt_relay_reply_ttl_secs: env::var("JWT_RELAY_REPLY_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1800),
-            jwt_relay_callback_ttl_secs: env::var("JWT_RELAY_CALLBACK_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(300),
-            jwt_relay_access_ttl_secs: env::var("JWT_RELAY_ACCESS_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(300),
-            jwt_assistant_forward_ttl_secs: env::var("JWT_ASSISTANT_FORWARD_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(300),
-            jwt_refresh_ttl_secs: env::var("JWT_REFRESH_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(604800),
+            jwt_access_ttl_secs: token_lifetime("JWT_ACCESS_TTL_SECS", env::var("JWT_ACCESS_TTL_SECS").ok().as_deref(), 900, true),
+            jwt_relay_reply_ttl_secs: token_lifetime("JWT_RELAY_REPLY_TTL_SECS", env::var("JWT_RELAY_REPLY_TTL_SECS").ok().as_deref(), 1800, true),
+            jwt_relay_callback_ttl_secs: token_lifetime("JWT_RELAY_CALLBACK_TTL_SECS", env::var("JWT_RELAY_CALLBACK_TTL_SECS").ok().as_deref(), 300, true),
+            jwt_relay_access_ttl_secs: token_lifetime("JWT_RELAY_ACCESS_TTL_SECS", env::var("JWT_RELAY_ACCESS_TTL_SECS").ok().as_deref(), 300, true),
+            jwt_assistant_forward_ttl_secs: token_lifetime("JWT_ASSISTANT_FORWARD_TTL_SECS", env::var("JWT_ASSISTANT_FORWARD_TTL_SECS").ok().as_deref(), 300, true),
+            jwt_refresh_ttl_secs: token_lifetime("JWT_REFRESH_TTL_SECS", env::var("JWT_REFRESH_TTL_SECS").ok().as_deref(), 604800, false),
             release_integrity_manifest_url: env::var("RELEASE_INTEGRITY_MANIFEST_URL")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -1540,10 +1546,7 @@ impl AppConfig {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(3600),
 
-            sa_token_ttl_secs: env::var("SA_TOKEN_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(3600),
+            sa_token_ttl_secs: token_lifetime("SA_TOKEN_TTL_SECS", env::var("SA_TOKEN_TTL_SECS").ok().as_deref(), 3600, true),
 
             telemetry_dsn: env::var("NYXID_TELEMETRY_DSN")
                 .ok()
@@ -1712,14 +1715,8 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
-            node_registration_token_ttl_secs: env::var("NODE_REGISTRATION_TOKEN_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(3600),
-            node_pending_credential_ttl_secs: env::var("NODE_PENDING_CREDENTIAL_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(86_400),
+            node_registration_token_ttl_secs: token_lifetime("NODE_REGISTRATION_TOKEN_TTL_SECS", env::var("NODE_REGISTRATION_TOKEN_TTL_SECS").ok().as_deref(),3600,false),
+            node_pending_credential_ttl_secs: token_lifetime("NODE_PENDING_CREDENTIAL_TTL_SECS",env::var("NODE_PENDING_CREDENTIAL_TTL_SECS").ok().as_deref(),86_400,false),
             node_max_per_user: env::var("NODE_MAX_PER_USER")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -3070,6 +3067,56 @@ mod mobile_app_return_scheme_tests {
             assert!(
                 parse_mobile_app_return_schemes(Some(invalid)).is_err(),
                 "{invalid}"
+            );
+        }
+    }
+    #[test]
+    fn credential_lifetimes_reject_invalid_configuration() {
+        for name in [
+            "JWT_ACCESS_TTL_SECS",
+            "JWT_RELAY_REPLY_TTL_SECS",
+            "JWT_RELAY_CALLBACK_TTL_SECS",
+            "JWT_RELAY_ACCESS_TTL_SECS",
+            "JWT_ASSISTANT_FORWARD_TTL_SECS",
+            "SA_TOKEN_TTL_SECS",
+        ] {
+            for invalid in ["0", "-1", "86401", "9223372036854775807", "invalid"] {
+                assert!(
+                    std::panic::catch_unwind(|| super::token_lifetime(
+                        name,
+                        Some(invalid),
+                        900,
+                        true
+                    ))
+                    .is_err(),
+                    "{name} {invalid}"
+                );
+            }
+            for valid in ["1", "86400"] {
+                assert_eq!(
+                    super::token_lifetime(name, Some(valid), 900, true),
+                    valid.parse::<i64>().unwrap()
+                );
+            }
+            assert_eq!(super::token_lifetime(name, None, 900, true), 900);
+            for blank in ["", "  "] {
+                assert_eq!(super::token_lifetime(name, Some(blank), 900, true), 900);
+            }
+            assert_eq!(super::token_lifetime(name, Some(" 900 "), 1, true), 900);
+        }
+        assert_eq!(
+            super::token_lifetime("JWT_REFRESH_TTL_SECS", Some("604800"), 604800, false),
+            604800
+        );
+        for invalid in ["0", "-1", "9223372036854775807", "invalid"] {
+            assert!(
+                std::panic::catch_unwind(|| super::token_lifetime(
+                    "JWT_REFRESH_TTL_SECS",
+                    Some(invalid),
+                    604800,
+                    false
+                ))
+                .is_err()
             );
         }
     }

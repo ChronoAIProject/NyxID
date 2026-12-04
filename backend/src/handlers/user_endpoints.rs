@@ -230,7 +230,7 @@ pub async fn list_endpoints(
         (actor, org_service::OwnerAccess::Direct)
     };
     let mut endpoints = user_endpoint_service::list_endpoints(&state.db, &user_id_str).await?;
-    if let Some(scope) = auth_user.api_key_service_scope() {
+    if let Some(scope) = auth_user.api_key_service_scope().or(access.service_scope()) {
         let scope: Vec<String> = scope
             .iter()
             .filter(|id| access.allows_resource(id))
@@ -636,9 +636,100 @@ mod tests {
         test_user_service,
     };
     use axum::extract::State;
+    use uuid::Uuid;
 
     fn tele() -> TelemetryContext {
         TelemetryContext::default()
+    }
+
+    #[tokio::test]
+    async fn scoped_human_admin_endpoint_listing_matches_detail_authority() {
+        use crate::models::org_membership::{COLLECTION_NAME as MEMBERS, OrgMembership, OrgRole};
+        let db = connect_test_database("casa_scoped_endpoint_list")
+            .await
+            .expect("MongoDB required");
+        let org = Uuid::new_v4().to_string();
+        let actor = Uuid::new_v4().to_string();
+        db.collection::<crate::models::user::User>(crate::models::user::COLLECTION_NAME)
+            .insert_many([
+                crate::test_utils::test_user(&org, crate::models::user::UserType::Org),
+                crate::test_utils::test_user(&actor, crate::models::user::UserType::Person),
+            ])
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        let mut endpoints = Vec::new();
+        for label in ["allowed", "hidden", "orphan"] {
+            let endpoint = crate::test_utils::test_user_endpoint(
+                &Uuid::new_v4().to_string(),
+                &org,
+                label,
+                "https://example.com",
+                None,
+                None,
+            );
+            if label != "orphan" {
+                let service = crate::test_utils::test_user_service(
+                    &Uuid::new_v4().to_string(),
+                    &org,
+                    label,
+                    &endpoint.id,
+                    None,
+                    None,
+                );
+                ids.push(service.id.clone());
+                db.collection::<crate::models::user_service::UserService>(USER_SERVICES)
+                    .insert_one(service)
+                    .await
+                    .unwrap();
+            }
+            endpoints.push(endpoint);
+        }
+        db.collection::<UserEndpoint>(USER_ENDPOINTS)
+            .insert_many(&endpoints)
+            .await
+            .unwrap();
+        db.collection::<OrgMembership>(MEMBERS)
+            .insert_one(crate::test_utils::test_membership(
+                &org,
+                &actor,
+                OrgRole::Admin,
+                Some(vec![ids[0].clone()]),
+            ))
+            .await
+            .unwrap();
+        let state = test_app_state(db.clone());
+        let Json(page) = list_endpoints(
+            State(state.clone()),
+            test_auth_user(&actor),
+            Query(EndpointListQuery {
+                org_id: Some(org.clone()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.endpoints.len(), 1);
+        assert_eq!(page.endpoints[0].id, endpoints[0].id);
+        assert!(
+            load_readable_endpoint(&state, &actor, &endpoints[1].id, None)
+                .await
+                .is_err()
+        );
+        db.collection::<OrgMembership>(MEMBERS)
+            .update_one(
+                doc! {"member_user_id":&actor},
+                doc! {"$set":{"allowed_service_ids":bson::Bson::Null}},
+            )
+            .await
+            .unwrap();
+        let Json(page) = list_endpoints(
+            State(state),
+            test_auth_user(&actor),
+            Query(EndpointListQuery { org_id: Some(org) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.endpoints.len(), 3);
     }
 
     #[tokio::test]

@@ -831,7 +831,7 @@ db.audit_log.aggregate([
 | `JWT_PRIVATE_KEY_PATH` | `keys/private.pem` | `/etc/nyxid/keys/private.pem`     |
 | `JWT_PUBLIC_KEY_PATH`  | `keys/public.pem`  | `/etc/nyxid/keys/public.pem`      |
 | `JWT_ISSUER`           | Same as `BASE_URL` | Leave unset (uses `BASE_URL`)     |
-| `JWT_ACCESS_TTL_SECS`  | `900` (15 min)     | `900` or lower                    |
+| `JWT_ACCESS_TTL_SECS`  | `900` (15 min)     | `1`–`900`; startup maximum `86400` |
 | `JWT_REFRESH_TTL_SECS` | `604800` (7 days)  | `604800` or lower                 |
 
 ### Rate Limiting
