@@ -66,6 +66,8 @@ pub struct BillingReservation {
     pub layers: Vec<LayerReservation>,
 }
 
+// Flag-off compatibility entrypoint retained for existing behavioral fixtures.
+#[cfg(test)]
 pub async fn gate_and_reserve(
     db: &mongodb::Database,
     lago: Option<&dyn LagoApi>,

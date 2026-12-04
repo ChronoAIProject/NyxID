@@ -400,10 +400,10 @@ pub async fn reserve_gross_in_session(
     layer: &mut LayerReservation,
     base: Credits,
 ) -> AppResult<Credits> {
-    if let Some(enrollment) = &wallet.stripe_enrollment {
-        if !enrollment.reversal_holds.is_empty() {
-            return Err(AppError::WalletPaymentReview);
-        }
+    if let Some(enrollment) = &wallet.stripe_enrollment
+        && !enrollment.reversal_holds.is_empty()
+    {
+        return Err(AppError::WalletPaymentReview);
     }
     if base == Credits::ZERO {
         return Ok(base);
@@ -411,19 +411,18 @@ pub async fn reserve_gross_in_session(
     if layer.country_tax_required {
         super::country_tax::require_ready_in_session(db, session, wallet).await?;
     }
-    if let Some(enrollment) = &wallet.stripe_enrollment {
-        if wallet.lago_wallet_id.as_deref() != Some(enrollment.lago_wallet_id.as_str())
+    if let Some(enrollment) = &wallet.stripe_enrollment
+        && (wallet.lago_wallet_id.as_deref() != Some(enrollment.lago_wallet_id.as_str())
             || wallet.lago_subscription_id.as_deref()
                 != Some(enrollment.lago_subscription_id.as_str())
             || wallet.has_payment_instrument
             || !enrollment
                 .usage_verified_until
-                .is_some_and(|until| until > Utc::now())
-        {
-            return Err(AppError::BillingProviderUnavailable(
-                "The Stripe-funded Lago usage period requires verification".into(),
-            ));
-        }
+                .is_some_and(|until| until > Utc::now()))
+    {
+        return Err(AppError::BillingProviderUnavailable(
+            "The Stripe-funded Lago usage period requires verification".into(),
+        ));
     }
     let profile = db
         .collection::<BillingTaxProfile>(COLLECTION_NAME)

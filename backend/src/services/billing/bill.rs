@@ -159,6 +159,8 @@ pub fn project_current(raw: &Value, profile: &BillingTaxProfile) -> AppResult<Cu
         total: cents(usage, "total_amount_cents")?,
     })
 }
+// Flag-off compatibility entrypoint retained for existing behavioral fixtures.
+#[cfg(test)]
 pub async fn current(
     db: &mongodb::Database,
     lago: &dyn LagoApi,

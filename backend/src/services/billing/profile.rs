@@ -93,6 +93,8 @@ struct Save<'a> {
     key: &'a [u8],
     country_tax_enabled: bool,
 }
+// Flag-off compatibility entrypoint retained for existing behavioral fixtures.
+#[cfg(test)]
 pub async fn save(
     db: &Database,
     owner: &str,
