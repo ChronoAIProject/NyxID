@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    handlers::{health::worker_health_router, job_metrics},
-    test_utils::test_app_config,
-};
+use crate::{handlers::health::worker_health_router, test_utils::test_app_config};
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
@@ -10,34 +7,47 @@ use axum::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-async fn get(app: &axum::Router, path: &str) -> axum::response::Response {
-    app.clone()
-        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+async fn scrape(jobs: &Arc<Jobs>, runtime: &Runtime) -> String {
+    let response = metrics::router(jobs.clone(), runtime.clone())
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
         .await
-        .unwrap()
-}
-
-async fn scrape(app: &axum::Router) -> std::collections::BTreeMap<String, f64> {
-    let response = get(app, "/metrics").await;
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(
         response.headers()["content-type"],
         "text/plain; version=0.0.4; charset=utf-8"
     );
-    let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
-    let text = std::str::from_utf8(&bytes).unwrap();
-    assert!(text.ends_with('\n'));
-    let mut samples = std::collections::BTreeMap::new();
-    for line in text.lines().filter(|line| !line.starts_with('#')) {
-        let (series, value) = line.split_once(' ').unwrap();
-        assert!(
-            samples
-                .insert(series.to_owned(), value.parse().unwrap())
-                .is_none()
-        );
-    }
-    samples
+    String::from_utf8(
+        to_bytes(response.into_body(), 16384)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+fn sample(text: &str, name: &str) -> f64 {
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} ")))
+        .unwrap_or_else(|| panic!("missing sample {name}"))
+        .parse()
+        .unwrap()
+}
+
+async fn scrape_samples(
+    jobs: &Arc<Jobs>,
+    runtime: &Runtime,
+) -> std::collections::BTreeMap<String, f64> {
+    scrape(jobs, runtime)
+        .await
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let (series, value) = line.split_once(' ').unwrap();
+            (series.to_owned(), value.parse().unwrap())
+        })
+        .collect()
 }
 
 #[tokio::test(start_paused = true)]
@@ -45,8 +55,7 @@ async fn metrics_export_all_fixed_series_and_retain_failures_across_scrapes() {
     let config = test_app_config();
     let jobs = Arc::new(Jobs::new(&config));
     let runtime = Runtime::default();
-    let app = job_metrics::router(jobs.clone(), runtime.clone());
-    let initial = scrape(&app).await;
+    let initial = scrape_samples(&jobs, &runtime).await;
     assert_eq!(initial.len(), 46);
     assert_eq!(initial["nyxid_draining"], 0.0);
     for job in [
@@ -59,18 +68,18 @@ async fn metrics_export_all_fixed_series_and_retain_failures_across_scrapes() {
         let enabled = job != "chain_verify";
         let state = if enabled { "starting" } else { "disabled" };
         assert_eq!(
-            initial[&format!(r#"nyxid_job_enabled{{job="{job}"}}"#)],
+            initial[&format!(r#"nyxid_job_enabled{{worker="{job}"}}"#)],
             f64::from(enabled)
         );
         for label in ["starting", "live", "failed", "stale", "disabled"] {
             assert_eq!(
-                initial[&format!(r#"nyxid_job_state{{job="{job}",state="{label}"}}"#)],
+                initial[&format!(r#"nyxid_job_state{{worker="{job}",state="{label}"}}"#)],
                 f64::from(state == label)
             );
         }
         for field in ["heartbeat", "last_success", "last_failure"] {
             assert_eq!(
-                initial[&format!(r#"nyxid_job_{field}_timestamp_seconds{{job="{job}"}}"#)],
+                initial[&format!(r#"nyxid_job_{field}_timestamp_seconds{{worker="{job}"}}"#)],
                 0.0
             );
         }
@@ -86,51 +95,285 @@ async fn metrics_export_all_fixed_series_and_retain_failures_across_scrapes() {
         })
         .await
         .unwrap();
-    let recovered = scrape(&app).await;
+    let recovered = scrape_samples(&jobs, &runtime).await;
     assert_eq!(
-        recovered[r#"nyxid_job_state{job="billing_reconcile",state="live"}"#],
+        recovered[r#"nyxid_job_state{worker="billing_reconcile",state="live"}"#],
         1.0
     );
     assert_eq!(
-        recovered[r#"nyxid_job_state{job="billing_reconcile",state="starting"}"#],
+        recovered[r#"nyxid_job_state{worker="billing_reconcile",state="starting"}"#],
         0.0
     );
     assert_eq!(
-        recovered[r#"nyxid_job_state{job="billing_reconcile",state="failed"}"#],
+        recovered[r#"nyxid_job_state{worker="billing_reconcile",state="failed"}"#],
         0.0
     );
     assert_eq!(
-        recovered[r#"nyxid_job_last_failure_timestamp_seconds{job="billing_reconcile"}"#],
-        failure.timestamp_micros() as f64 / 1_000_000.0
+        recovered[r#"nyxid_job_last_failure_timestamp_seconds{worker="billing_reconcile"}"#],
+        failure.timestamp_millis() as f64 / 1000.0
     );
     assert_eq!(
-        recovered[r#"nyxid_job_last_success_timestamp_seconds{job="billing_reconcile"}"#],
+        recovered[r#"nyxid_job_last_success_timestamp_seconds{worker="billing_reconcile"}"#],
         0.0
     );
     worker.finish(false);
     jobs.turn_sweep.finish(true);
     runtime.begin_drain();
-    let failed = scrape(&app).await;
+    let failed = scrape_samples(&jobs, &runtime).await;
     assert_eq!(failed["nyxid_draining"], 1.0);
     assert_eq!(
-        failed[r#"nyxid_job_state{job="billing_reconcile",state="failed"}"#],
+        failed[r#"nyxid_job_state{worker="billing_reconcile",state="failed"}"#],
         1.0
     );
     assert_eq!(
-        failed[r#"nyxid_job_state{job="billing_reconcile",state="live"}"#],
+        failed[r#"nyxid_job_state{worker="billing_reconcile",state="live"}"#],
         0.0
     );
     assert_eq!(
-        failed[r#"nyxid_job_last_success_timestamp_seconds{job="turn_sweep"}"#],
+        failed[r#"nyxid_job_last_success_timestamp_seconds{worker="turn_sweep"}"#],
         jobs.turn_sweep
             .status()
             .last_success_at
             .unwrap()
-            .timestamp_micros() as f64
-            / 1_000_000.0
+            .timestamp_millis() as f64
+            / 1000.0
     );
-    let restarted = job_metrics::router(Arc::new(Jobs::new(&config)), Runtime::default());
-    assert_eq!(scrape(&restarted).await, initial);
+    let restarted = Arc::new(Jobs::new(&config));
+    assert_eq!(
+        scrape_samples(&restarted, &Runtime::default()).await,
+        initial
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
+    let mut config = test_app_config();
+    config.channel_poll_interval_secs = 0;
+    config.chain_verify_interval_secs = 3600;
+    let jobs = Arc::new(Jobs::new(&config));
+    let runtime = Runtime::default();
+    let initial = scrape(&jobs, &runtime).await;
+    assert!(initial.ends_with('\n'));
+    assert_eq!(
+        initial
+            .lines()
+            .filter(|line| line.starts_with("# HELP "))
+            .count(),
+        6
+    );
+    let types: Vec<_> = initial
+        .lines()
+        .filter(|line| line.starts_with("# TYPE "))
+        .collect();
+    assert_eq!(types.len(), 6);
+    assert!(types.iter().all(|line| line.ends_with(" gauge")));
+    let mut identities = std::collections::BTreeSet::new();
+    for line in initial.lines().filter(|line| !line.starts_with('#')) {
+        let (identity, value) = line.split_once(' ').unwrap();
+        assert!(identities.insert(identity), "duplicate sample {identity}");
+        assert!(value.parse::<f64>().unwrap().is_finite());
+        if let Some((_, labels)) = identity.split_once('{') {
+            for label in labels.strip_suffix('}').unwrap().split(',') {
+                let (name, _) = label.split_once('=').unwrap();
+                assert!(
+                    matches!(name, "worker" | "state"),
+                    "unexpected label {name}"
+                );
+            }
+        } else {
+            assert_eq!(identity, "nyxid_draining");
+        }
+    }
+    assert_eq!(
+        initial
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .count(),
+        46
+    );
+    assert_eq!(sample(&initial, "nyxid_draining"), 0.0);
+    for (job, status) in jobs.snapshot() {
+        assert_eq!(
+            sample(&initial, &format!("nyxid_job_enabled{{worker=\"{job}\"}}")),
+            f64::from(job != "channel_polls")
+        );
+        for state in ["starting", "live", "failed", "stale", "disabled"] {
+            assert_eq!(
+                sample(
+                    &initial,
+                    &format!("nyxid_job_state{{worker=\"{job}\",state=\"{state}\"}}")
+                ),
+                f64::from(state == status.status)
+            );
+        }
+        for metric in ["heartbeat", "last_success", "last_failure"] {
+            assert_eq!(
+                sample(
+                    &initial,
+                    &format!("nyxid_job_{metric}_timestamp_seconds{{worker=\"{job}\"}}")
+                ),
+                0.0
+            );
+        }
+    }
+    jobs.turn_sweep.finish(false);
+    jobs.channel_polls.finish(true);
+    let reset = Arc::new(Jobs::new(&config));
+    assert_eq!(scrape(&reset, &runtime).await, initial);
+    assert_eq!(
+        sample(
+            &scrape(&jobs, &runtime).await,
+            "nyxid_job_heartbeat_timestamp_seconds{worker=\"channel_polls\"}"
+        ),
+        0.0
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn metrics_match_json_preserve_between_scrape_failure_and_never_refresh_a_stopped_replica() {
+    let config = test_app_config();
+    let jobs = Arc::new(Jobs::new(&config));
+    let other = Arc::new(Jobs::new(&config));
+    let runtime = Runtime::default();
+    scrape(&jobs, &runtime).await;
+    jobs.turn_sweep.finish(false);
+    let failed = scrape(&jobs, &runtime).await;
+    assert_eq!(
+        sample(
+            &failed,
+            "nyxid_job_state{worker=\"turn_sweep\",state=\"failed\"}"
+        ),
+        1.0
+    );
+    jobs.turn_sweep.finish(true);
+    // This entire failure/recovery also happened between the other replica's scrapes.
+    other.turn_sweep.finish(false);
+    other.turn_sweep.finish(true);
+    let recovered = scrape(&jobs, &runtime).await;
+    let failure = sample(
+        &recovered,
+        "nyxid_job_last_failure_timestamp_seconds{worker=\"turn_sweep\"}",
+    );
+    assert!(failure > 0.0);
+    assert_eq!(
+        failure,
+        sample(
+            &failed,
+            "nyxid_job_last_failure_timestamp_seconds{worker=\"turn_sweep\"}"
+        )
+    );
+    assert_eq!(
+        sample(
+            &recovered,
+            "nyxid_job_state{worker=\"turn_sweep\",state=\"failed\"}"
+        ),
+        0.0
+    );
+    assert!(
+        sample(
+            &scrape(&other, &runtime).await,
+            "nyxid_job_last_failure_timestamp_seconds{worker=\"turn_sweep\"}"
+        ) > 0.0
+    );
+    for _ in 0..6 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        other.turn_sweep.finish(true);
+        let text = scrape(&jobs, &runtime).await;
+        for (job, status) in jobs.snapshot() {
+            for state in ["starting", "live", "failed", "stale", "disabled"] {
+                assert_eq!(
+                    sample(
+                        &text,
+                        &format!("nyxid_job_state{{worker=\"{job}\",state=\"{state}\"}}")
+                    ),
+                    f64::from(state == status.status)
+                );
+            }
+        }
+        assert_eq!(
+            sample(
+                &text,
+                "nyxid_job_heartbeat_timestamp_seconds{worker=\"turn_sweep\"}"
+            ),
+            sample(
+                &recovered,
+                "nyxid_job_heartbeat_timestamp_seconds{worker=\"turn_sweep\"}"
+            )
+        );
+    }
+    assert_eq!(
+        sample(
+            &scrape(&jobs, &runtime).await,
+            "nyxid_job_state{worker=\"turn_sweep\",state=\"stale\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        sample(
+            &scrape(&other, &runtime).await,
+            "nyxid_job_state{worker=\"turn_sweep\",state=\"live\"}"
+        ),
+        1.0
+    );
+    runtime.begin_drain();
+    let drained = scrape(&jobs, &runtime).await;
+    assert_eq!(sample(&drained, "nyxid_draining"), 1.0);
+    assert_eq!(
+        sample(
+            &drained,
+            "nyxid_job_state{worker=\"turn_sweep\",state=\"stale\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        sample(&scrape(&other, &Runtime::default()).await, "nyxid_draining"),
+        0.0
+    );
+}
+
+#[tokio::test]
+async fn metrics_listener_has_no_internal_or_public_routes() {
+    let jobs = Arc::new(Jobs::new(&test_app_config()));
+    let runtime = Runtime::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = metrics::Listener::serve(listener, jobs, runtime.clone());
+    let client = reqwest::Client::new();
+    for path in [
+        "/",
+        "/health",
+        "/ready",
+        "/internal/v1/health/jobs",
+        "/internal/v1/nodes",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    runtime.begin_drain();
+    let response = client
+        .get(format!("http://{addr}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        sample(&response.text().await.unwrap(), "nyxid_draining"),
+        1.0
+    );
+    drop(server);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while tokio::net::TcpStream::connect(addr).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("metrics listener closes after its owner is dropped");
 }
 
 #[tokio::test(start_paused = true)]
@@ -138,9 +381,7 @@ async fn stopped_worker_goes_stale_even_while_scraped_and_another_replica_runs()
     let mut config = test_app_config();
     config.chain_verify_interval_secs = 3600;
     let jobs = Arc::new(Jobs::new(&config));
-    let other_replica = Arc::new(Jobs::new(&config));
-    let metrics = job_metrics::router(jobs.clone(), Runtime::default());
-    let other_metrics = job_metrics::router(other_replica.clone(), Runtime::default());
+    let other_replica = Jobs::new(&config);
     let worker = jobs.chain_verify.clone();
     let task = tokio::spawn(async move {
         let runtime = Runtime::default();
@@ -159,33 +400,50 @@ async fn stopped_worker_goes_stale_even_while_scraped_and_another_replica_runs()
         let status = jobs.chain_verify.status();
         assert_eq!(status.status, "live");
         assert_eq!(status.last_success_at, Some(last_success));
+        assert_eq!(
+            sample(
+                &scrape(&jobs, &Runtime::default()).await,
+                "nyxid_job_state{worker=\"chain_verify\",state=\"live\"}"
+            ),
+            1.0
+        );
     }
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    let heartbeat = r#"nyxid_job_heartbeat_timestamp_seconds{job="chain_verify"}"#;
-    let stale = r#"nyxid_job_state{job="chain_verify",state="stale"}"#;
-    let live = r#"nyxid_job_state{job="chain_verify",state="live"}"#;
-    let last_heartbeat = jobs
-        .chain_verify
-        .status()
-        .heartbeat_at
-        .unwrap()
-        .timestamp_micros() as f64
-        / 1_000_000.0;
+    let heartbeat = jobs.chain_verify.status().heartbeat_at;
     for seconds in (10..=80).step_by(10) {
         tokio::time::advance(Duration::from_secs(10)).await;
         other_replica.chain_verify.finish(true);
-        let stopped = scrape(&metrics).await;
-        assert_eq!(stopped[heartbeat], last_heartbeat);
-        assert_eq!(stopped[stale], f64::from(seconds >= 60));
-        assert_eq!(stopped[live], f64::from(seconds < 60));
-        assert_eq!(scrape(&other_metrics).await[live], 1.0);
         let status = jobs.snapshot();
         assert_eq!(status["chain_verify"].last_success_at, Some(last_success));
         assert_eq!(
             status["chain_verify"].status,
             if seconds >= 60 { "stale" } else { "live" }
         );
+        let text = scrape(&jobs, &Runtime::default()).await;
+        assert_eq!(
+            sample(
+                &text,
+                "nyxid_job_state{worker=\"chain_verify\",state=\"stale\"}"
+            ),
+            f64::from(seconds >= 60)
+        );
+        assert_eq!(
+            sample(
+                &text,
+                "nyxid_job_state{worker=\"chain_verify\",state=\"live\"}"
+            ),
+            f64::from(seconds < 60)
+        );
+        assert_eq!(
+            sample(
+                &text,
+                "nyxid_job_heartbeat_timestamp_seconds{worker=\"chain_verify\"}"
+            ),
+            heartbeat.unwrap().timestamp_millis() as f64 / 1000.0
+        );
+        assert_eq!(jobs.chain_verify.status().heartbeat_at, heartbeat);
+        assert_eq!(other_replica.chain_verify.status().status, "live");
     }
 }
 
@@ -299,27 +557,36 @@ async fn internal_response_has_only_fixed_metadata_and_reports_unstarted_disable
 async fn worker_health_is_absent_from_the_public_listener() {
     let state = crate::test_utils::test_app_state_no_db().await;
     let (public, private) = crate::routes::build_router_with_state(state.clone());
-    let metrics = job_metrics::router(state.jobs.clone(), state.shutdown.clone());
-    let app = public.merge(private).with_state(state.clone());
+    let app = public.merge(private).with_state(state);
     for path in ["/internal/v1/health/jobs", "/metrics"] {
-        assert_eq!(get(&app, path).await.status(), StatusCode::NOT_FOUND);
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
-    for path in ["/health", "/ready", "/internal/v1/health/jobs"] {
-        assert_eq!(get(&metrics, path).await.status(), StatusCode::NOT_FOUND);
-    }
-    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    for bind in [
-        None,
-        Some("invalid".into()),
-        Some(occupied.local_addr().unwrap().to_string().into()),
-    ] {
-        assert!(
-            job_metrics::start(bind, state.jobs.clone(), state.shutdown.clone())
-                .await
-                .is_none()
-        );
-        assert_eq!(get(&app, "/ready").await.status(), StatusCode::OK);
-    }
+}
+
+#[tokio::test]
+async fn metrics_are_absent_from_the_internal_listener() {
+    let state = crate::test_utils::test_app_state_no_db().await;
+    let app = crate::services::node_dispatch::internal_router(
+        state.node_dispatch.clone(),
+        crate::services::node_ws_manager::node_proxy_ws_message_size_limit(
+            state.config.proxy_max_body_size,
+        ),
+        Duration::from_secs(state.config.internal_duplex_handshake_timeout_secs),
+    )
+    .merge(worker_health_router(
+        state.jobs.clone(),
+        state.shutdown.clone(),
+    ));
+    let response = app
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -351,7 +618,8 @@ async fn aborting_the_real_scheduler_expires_its_last_successful_empty_scan() {
 
 #[tokio::test(start_paused = true)]
 async fn intentionally_bounded_delivery_wait_remains_live_and_keeps_its_deadline() {
-    let job = Job::new(true);
+    let jobs = Arc::new(Jobs::new(&test_app_config()));
+    let job = jobs.schedules.clone();
     let worker = job.clone();
     let task = tokio::spawn(async move {
         worker
@@ -362,13 +630,98 @@ async fn intentionally_bounded_delivery_wait_remains_live_and_keeps_its_deadline
             .await
     });
     tokio::task::yield_now().await;
+    let initial_heartbeat = sample(
+        &scrape(&jobs, &Runtime::default()).await,
+        "nyxid_job_heartbeat_timestamp_seconds{worker=\"schedules\"}",
+    );
+    // Tokio's paused clock does not advance the UTC clock used by exposition.
+    // Wait for a distinct UTC millisecond before the next worker observation.
+    let clock_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while Utc::now().timestamp_millis() as f64 / 1000.0 <= initial_heartbeat {
+        assert!(std::time::Instant::now() < clock_deadline);
+        tokio::task::yield_now().await;
+    }
     for _ in 0..11 {
         tokio::time::advance(HEARTBEAT).await;
         tokio::task::yield_now().await;
         assert_eq!(job.status().status, "live");
         assert!(job.status().last_success_at.is_none());
+        let text = scrape(&jobs, &Runtime::default()).await;
+        assert_eq!(
+            sample(
+                &text,
+                "nyxid_job_state{worker=\"schedules\",state=\"live\"}"
+            ),
+            1.0
+        );
+        assert_eq!(
+            sample(
+                &text,
+                "nyxid_job_last_success_timestamp_seconds{worker=\"schedules\"}"
+            ),
+            0.0
+        );
+        assert!(
+            sample(
+                &text,
+                "nyxid_job_heartbeat_timestamp_seconds{worker=\"schedules\"}"
+            ) > initial_heartbeat
+        );
     }
     tokio::time::advance(HEARTBEAT).await;
     assert!(task.await.unwrap().is_err());
     assert_eq!(job.status().status, "failed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn metrics_lease_contender_does_not_claim_a_successful_billing_pass() {
+    let jobs = Arc::new(Jobs::new(&test_app_config()));
+    jobs.billing_reconcile.progress();
+    jobs.billing_reconcile
+        .observe(async {
+            skipped();
+            Ok::<_, ()>(())
+        })
+        .await
+        .unwrap();
+    let text = scrape(&jobs, &Runtime::default()).await;
+    assert_eq!(
+        sample(
+            &text,
+            "nyxid_job_state{worker=\"billing_reconcile\",state=\"live\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        sample(
+            &text,
+            "nyxid_job_last_success_timestamp_seconds{worker=\"billing_reconcile\"}"
+        ),
+        0.0
+    );
+}
+
+#[test]
+fn metrics_config_rejects_invalid_addresses() {
+    for address in ["", "localhost:9091", "9091", "0.0.0.0:65536"] {
+        let mut config = test_app_config();
+        config.metrics_bind_addr = address.to_owned();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || config.validate_metrics_config()
+            ))
+            .is_err(),
+            "{address}"
+        );
+    }
+    for address in [
+        "127.0.0.1:9091",
+        "0.0.0.0:9091",
+        "[::1]:9091",
+        "127.0.0.1:0",
+    ] {
+        let mut config = test_app_config();
+        config.metrics_bind_addr = address.to_owned();
+        config.validate_metrics_config();
+    }
 }

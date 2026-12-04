@@ -535,13 +535,6 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Work (a): finite managed-provider setup progress and terminal result, not an idle subscription.",
     ),
     (
-        "handlers/job_metrics.rs",
-        "start",
-        "tokio::spawn",
-        1,
-        "Server owns an AbortOnDropHandle. The metrics listener reads memory during drain and closes on the runtime stop token. Scrapes hold no execution or cleanup work.",
-    ),
-    (
         "handlers/llm_gateway.rs",
         "build_filtered_response",
         "body_stream",
@@ -911,6 +904,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "tokio::task::spawn_blocking",
         1,
         "Status awaits a bounded local HMAC keyset read and commitment calculation. The blocking task owns no database writes or provider requests.",
+    ),
+    (
+        "services/job_health/metrics.rs",
+        "serve",
+        "tokio::spawn",
+        1,
+        "Memory-only metrics listener: Listener retains its handle through intentional drain and aborts it on server-scope exit. No durable work or ownership; scrapes must not hold the drain open.",
     ),
     (
         "services/key_lifecycle/load_gate.rs",

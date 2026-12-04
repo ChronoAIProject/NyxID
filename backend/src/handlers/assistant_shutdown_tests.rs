@@ -308,6 +308,29 @@ enum ProcessDrain {
 async fn actual_server_process(scenario: ProcessDrain) {
     let idle_observers = scenario == ProcessDrain::IdleObservers;
     use std::process::{Command, Stdio};
+    async fn assert_metrics(client: &reqwest::Client, addr: std::net::SocketAddr, draining: bool) {
+        let response = client
+            .get(format!("http://{addr}/metrics"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let text = response.text().await.unwrap();
+        assert_eq!(
+            text.lines().filter(|line| !line.starts_with('#')).count(),
+            46
+        );
+        assert!(
+            text.lines()
+                .any(|line| line == format!("nyxid_draining {}", u8::from(draining)))
+        );
+        assert!(text.contains("worker=\"turn_sweep\""));
+    }
     struct Child(CommandChild);
     type CommandChild = std::process::Child;
     impl Drop for Child {
@@ -353,6 +376,11 @@ async fn actual_server_process(scenario: ProcessDrain) {
     );
     let public_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let internal_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let metrics_listener = (scenario == ProcessDrain::SlowTurn)
+        .then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let metrics_addr = metrics_listener
+        .as_ref()
+        .map(|listener| listener.local_addr().unwrap());
     let port = public_listener.local_addr().unwrap().port();
     let internal = internal_listener.local_addr().unwrap();
     let base = format!("http://127.0.0.1:{port}");
@@ -361,7 +389,7 @@ async fn actual_server_process(scenario: ProcessDrain) {
     database_url.set_path(state.db.name());
     let output = directory.path().join("server.log");
     let log = std::fs::File::create(&output).unwrap();
-    drop((public_listener, internal_listener));
+    drop((public_listener, internal_listener, metrics_listener));
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .env_clear()
@@ -386,6 +414,10 @@ async fn actual_server_process(scenario: ProcessDrain) {
         .env("AUDIT_CHAIN_HMAC_KEY", "02".repeat(32))
         .env("BILLING_LEDGER_HMAC_KEY", "03".repeat(32))
         .env("INTERNAL_BIND_ADDR", internal.to_string())
+        .env(
+            "METRICS_BIND_ADDR",
+            metrics_addr.map_or_else(|| "127.0.0.1:0".to_owned(), |addr| addr.to_string()),
+        )
         .env("INTERNAL_ADVERTISE_URL", format!("http://{internal}"))
         .env("INSTANCE_NAME", "drain-process-test")
         .env("NO_COLOR", "1")
@@ -434,6 +466,31 @@ async fn actual_server_process(scenario: ProcessDrain) {
         "server startup timeout: {}",
         std::fs::read_to_string(&output).unwrap()
     );
+    if let Some(addr) = metrics_addr {
+        assert_metrics(&client, addr, false).await;
+        for base in [&base, &format!("http://{internal}")] {
+            assert_eq!(
+                client
+                    .get(format!("{base}/metrics"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        for path in ["/health", "/internal/v1/health/jobs"] {
+            assert_eq!(
+                client
+                    .get(format!("http://{addr}{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
     let start_data = loop {
         if let Some(row) = find_drain_audit_row(&state, "backend_process_started").await {
             break row.get_document("event_data").unwrap().clone();
@@ -771,6 +828,9 @@ async fn actual_server_process(scenario: ProcessDrain) {
             .status(),
         StatusCode::OK
     );
+    if let Some(addr) = metrics_addr {
+        assert_metrics(&client, addr, true).await;
+    }
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(chunk) = stream.next().await {
             bytes.extend_from_slice(&chunk.unwrap());
@@ -796,6 +856,15 @@ async fn actual_server_process(scenario: ProcessDrain) {
         "server exit: {}",
         std::fs::read_to_string(&output).unwrap()
     );
+    if let Some(addr) = metrics_addr {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while tokio::net::TcpStream::connect(addr).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("metrics listener closes when the server exits");
+    }
     let audit = drain_audit(&state).await;
     assert_eq!(audit.get_i64("turns_completed_during_drain").unwrap(), 1);
     assert_eq!(audit.get_i64("tracked_units_at_finish").unwrap(), 0);

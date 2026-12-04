@@ -191,6 +191,17 @@ logged) without appearing as a readiness blocker.
 See [Remote Machine deployment](../deploy/remote-machine/README.md) for the
 matching approved-runtime ConfigMap values.
 
+## Private worker metrics
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `METRICS_BIND_ADDR` | `127.0.0.1:9091` | Always-enabled, independent Prometheus listener serving only `/metrics`. Numeric IP:port required (IPv6 in brackets); empty/malformed config and bind failures abort startup. Use `0.0.0.0:9091` in Kubernetes with monitoring-namespace-only NetworkPolicy. No HTTP authentication. Never publish this port through a public Service, ingress, HTTPRoute or NyxID proxy. Port 0 is supported for isolated tests; production discovery must use a fixed port matching Pod annotations. |
+
+Scrapes read only process-local worker observations and never affect business
+readiness. See [worker monitoring](SERVICE_MONITORING.md#background-worker-health)
+for the six metric families, restart/drain semantics, Pod discovery and rollout
+acceptance and the deployment and monitoring owners’ verification responsibilities.
+
 ## Cluster coordination
 
 NyxID uses MongoDB for shared ownership, leases, replay checks, rate windows,
@@ -203,7 +214,6 @@ listener through a public Service, ingress, or load balancer.
 | `INSTANCE_NAME` | `POD_NAME`, `HOSTNAME`, or `nyxid-backend` | Process label; any value is supported, including shared names or generated Deployment pod names. Generation IDs separately fence ownership and leases. No readiness naming convention is required. |
 | `SECURITY_ROLLOUT_REPLICAS` | *(empty)* | Optional comma-separated diagnostic roster, still parsed/published for old binaries. Absent, missing, duplicate or differing names never refuse this binary. A matching roster with drained=true makes first recording immediate; otherwise support settles for 90 seconds. No configuration is required. See [security readiness](SECURITY_ROLLOUT_READINESS.md). |
 | `SECURITY_ROLLOUT_DRAINED` | `false` | Optional legacy diagnostic assertion, still published for old binaries. False/absent is advisory here and does not block serving, flag enables, publication or automatic activation. True plus a clean roster enables immediate recording. This does not change independent data-migration drain requirements. |
-| `METRICS_BIND_ADDR` | *(unset, disabled)* | IP socket address for the separate, unauthenticated worker metrics listener. Use `127.0.0.1:9091` for local inspection or a collector-reachable pod interface protected by NetworkPolicy. Invalid values (including empty) and bind failures log an error and leave metrics offline. See [per-pod scraping](DEPLOYMENT.md#private-worker-metrics). |
 | `INTERNAL_BIND_ADDR` | `127.0.0.1:3002` | Bind address for the private authenticated listener. Multi-replica deployments must bind it to a peer-reachable interface, such as `0.0.0.0:3002` inside a pod network. |
 | `INTERNAL_ADVERTISE_URL` | `POD_IP`, detected local IP, `HOSTNAME`, then `127.0.0.1` | Peer-reachable base URL stored in ownership records. NyxID detects a local routable IP when `POD_IP` is unset and `INTERNAL_BIND_ADDR` is non-loopback. Every generated URL uses the port from `INTERNAL_BIND_ADDR`. Set this variable to override detection with an internal pod IP or private DNS URL. Never set the public ingress URL. |
 | `INTERNAL_DISPATCH_HMAC_KEY` | legacy derivation from `ENCRYPTION_KEY`, then JWT PEM | Optional 32-byte hex override (64 hex characters) used during legacy HMAC preparation. A configured `HMAC_KEYSET_PATH` is authoritative after adoption. All replicas must retain the same final domain key; changing an override against a durable pin fails startup. |
