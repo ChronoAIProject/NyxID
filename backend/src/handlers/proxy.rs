@@ -15097,8 +15097,10 @@ pub(crate) mod proxy_resolution_integration_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let default = catalog
-                .default_request_headers
+            let defaults = crate::services::default_header_service::catalog(Some(&enc), &catalog)
+                .await
+                .unwrap();
+            let default = defaults
                 .as_ref()
                 .unwrap()
                 .iter()
