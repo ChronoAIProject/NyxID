@@ -119,7 +119,7 @@ impl Fixture {
                 if let Some(status)=s.customer_status {return ResponseTemplate::new(status);}
                 return ResponseTemplate::new(200).set_body_json(json!({"customer":{"external_id":customer,"lago_id":customer_uuid,"billing_entity_code":"seller_sg","country":s.country,"currency":"USD","timezone":"UTC","taxes":if s.malformed_customer_taxes {json!("malformed")}else{json!(s.customer_taxes)}}}));
             }
-            if path.ends_with(&format!("/subscriptions/{subscription}")){return ResponseTemplate::new(200).set_body_json(json!({"subscription":{"external_id":subscription,"external_customer_id":customer,"plan":{"code":"usage","taxes":s.plan_taxes,"charges":if s.malformed_plan {json!("malformed")}else{json!(s.charges)}}}}));}
+            if path.ends_with(&format!("/subscriptions/{}",urlencoding::encode(&subscription))){return ResponseTemplate::new(200).set_body_json(json!({"subscription":{"external_id":subscription,"external_customer_id":customer,"plan":{"code":"usage","taxes":s.plan_taxes,"charges":if s.malformed_plan {json!("malformed")}else{json!(s.charges)}}}}));}
             if path.ends_with("/billing_entities/seller_sg"){return ResponseTemplate::new(200).set_body_json(json!({"billing_entity":{"code":"seller_sg","country":s.seller_country.as_deref().unwrap_or("SG"),"eu_tax_management":s.eu_tax_management,"taxes":s.entity_taxes}}));}
             ResponseTemplate::new(404)
         }).mount(&provider).await;
@@ -169,6 +169,8 @@ impl Fixture {
         .await
         .unwrap()
     }
+    // Strict success only. A handled assignment503 persists pending state and
+    // returns Ok; deliberate provider READ failures use explicit error asserts.
     async fn run(&self) {
         country_tax::reconcile_owner(
             &self.db,
@@ -257,6 +259,18 @@ async fn country_sg_with_or_without_tax_id_assigns_usage_tax_once() {
                 .unwrap();
         }
         f.run().await;
+        let subscription_path = format!(
+            "/api/v1/subscriptions/{}",
+            urlencoding::encode(f.wallet.lago_subscription_id.as_deref().unwrap())
+        );
+        let requests = f.provider.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.method == "GET" && request.url.path() == subscription_path),
+            "the real escaped subscription read must reach the fixture"
+        );
+        assert!(subscription_path.contains("%3A"));
         let ready = f.state().await;
         assert_eq!(ready.status, Status::Ready);
         assert_eq!(ready.reason, "sg_gst_auto_assigned");
@@ -1016,11 +1030,10 @@ async fn country_ready_read_failure_keeps_ready_without_quiet_claim_or_noop_audi
     let audits = f.audit_count().await;
     f.expire_retry().await;
     f.remote.lock().unwrap().customer_status = Some(503);
-    assert!(
-        country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900).await,
+        Err(AppError::BillingProviderUnavailable(_))
+    ));
     let after = f.state().await;
     assert_eq!(after.status, Status::Ready);
     assert_eq!(after.revision, before.revision);
@@ -1137,7 +1150,14 @@ async fn country_capability_unsupported_and_transient_errors_have_distinct_readi
         let result =
             country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900).await;
         assert_eq!(f.state().await.status, expected);
-        assert_eq!(result.is_err(), expected == Status::ProviderRetryPending);
+        if expected == Status::ProviderRetryPending {
+            assert!(matches!(
+                result,
+                Err(AppError::BillingProviderUnavailable(_))
+            ));
+        } else {
+            result.unwrap();
+        }
         assert!(f.remote.lock().unwrap().posts.is_empty());
         assert!(f.state().await.pending_operation.is_none());
         f.claim_released().await;
@@ -1242,8 +1262,8 @@ async fn country_admin_read_error_paths_always_release_common_claim() {
         for _ in 0..2 {
             let error = f.reverify().await.unwrap_err();
             assert!(
-                !matches!(error,AppError::Conflict(ref reason) if reason.contains("still active")),
-                "{mode} leaked the preceding read-only claim"
+                matches!(error, AppError::BillingProviderUnavailable(_)),
+                "{mode} must return the intended provider read error, not leaked claim contention: {error:?}"
             );
             f.claim_released().await;
             assert_eq!(f.state().await.status, Status::TaxConfigConflict);
@@ -1403,7 +1423,10 @@ async fn country_concurrent_human_hold_wins_over_read_only_provider_error() {
             resume.notify_one();
         }
     );
-    assert!(result.is_err());
+    assert!(matches!(
+        result,
+        Err(AppError::BillingProviderUnavailable(_))
+    ));
     let held = f.state().await;
     assert_eq!(held.status, Status::CountryChangeReviewRequired);
     assert_eq!(held.country.as_deref(), Some("US"));
@@ -1426,11 +1449,10 @@ async fn country_definitive_receipt_readback_error_keeps_provenance_without_quie
     let op = f.state().await.pending_operation.unwrap();
     f.expire_retry().await;
     f.remote.lock().unwrap().customer_status = Some(503);
-    assert!(
-        country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900).await,
+        Err(AppError::BillingProviderUnavailable(_))
+    ));
     let after = f.state().await;
     assert_eq!(after.status, Status::ProviderRetryPending);
     assert_eq!(after.pending_operation, Some(op.clone()));
@@ -1441,11 +1463,10 @@ async fn country_definitive_receipt_readback_error_keeps_provenance_without_quie
     // matching-receipt knowledge even if receipt GET itself is now unavailable.
     f.remote.lock().unwrap().receipt_status = Some(503);
     f.expire_retry().await;
-    assert!(
-        country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900).await,
+        Err(AppError::BillingProviderUnavailable(_))
+    ));
     let repeated = f.state().await;
     assert_eq!(repeated.pending_operation, Some(op));
     assert_eq!(repeated.managed_country.as_deref(), Some("SG"));
@@ -1569,11 +1590,10 @@ async fn country_cold_owner_transient_failure_persists_retry_and_due_converges()
         } else {
             f.remote.lock().unwrap().capability_status = Some(503);
         }
-        assert!(
-            country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900)
-                .await
-                .is_err()
-        );
+        assert!(matches!(
+            country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900).await,
+            Err(AppError::BillingProviderUnavailable(_))
+        ));
         let retry = f.state().await;
         assert_eq!(retry.status, Status::ProviderRetryPending);
         assert_eq!(retry.revision, 1);
@@ -1675,11 +1695,10 @@ async fn country_managed_country_change_holds_in_profile_transaction_before_read
         f.run().await;
         f.expire_retry().await;
         f.remote.lock().unwrap().customer_status = Some(503);
-        assert!(
-            country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900)
-                .await
-                .is_err()
-        );
+        assert!(matches!(
+            country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900).await,
+            Err(AppError::BillingProviderUnavailable(_))
+        ));
         let before = f.state().await;
         assert_eq!(before.status, Status::ProviderRetryPending);
         assert!(
