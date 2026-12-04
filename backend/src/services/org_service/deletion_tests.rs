@@ -247,8 +247,8 @@ async fn org_deletion_request_command_counts() {
     );
     assert_eq!(
         commands.len(),
-        81,
-        "includes pending-transfer discovery, transactional funding-link revocation, the organization's assistant_settings cascade and two country-tax state/customer-claim deletes"
+        82,
+        "includes inherited #3205 billing_profiles and #3168 assistant_settings cleanup, pending-transfer discovery and transactional funding-link revocation; #3236 adds only the billing_country_tax_states and billing_lago_customer_claims deletes"
     );
     f.state.db.drop().await.unwrap();
 }
@@ -343,8 +343,8 @@ async fn org_deletion_retry_reuses_relayed_marker_without_second_requested_event
     );
     assert_eq!(
         commands.len(),
-        80,
-        "retry repeats financial departure checks, the assistant_settings cascade and two country-tax state/customer-claim deletes, omitting the requested intent insert"
+        81,
+        "retry retains inherited #3205 billing_profiles and #3168 assistant_settings cleanup and financial departure checks; #3236 adds only the billing_country_tax_states and billing_lago_customer_claims deletes, omitting the requested intent insert"
     );
     relay_twice(&f).await;
     assert_eq!(count(&f, "audit_log", REQUESTED).await, 1);
