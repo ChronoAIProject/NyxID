@@ -14,6 +14,7 @@ fn credits(seconds: i64) -> Credits {
 
 fn layer(seconds: i64) -> LayerReservation {
     LayerReservation {
+        country_tax_required: false,
         layer: BillingLayer::Platform,
         metric: BillingMetric::MachineRunningSeconds,
         lago_metric_code: "remote_machine_running_seconds_version_one".into(),

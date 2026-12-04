@@ -167,6 +167,8 @@ async fn fixture(label: &str) -> Fixture {
         billing_enabled: true,
         billing_allocations_enabled: false,
         billing_stripe_purchases: None,
+        billing_stripe_checkout_buyer_details: false,
+        billing_country_tax: Default::default(),
         ..test_utils::test_app_config()
     };
     let lago = Arc::new(LocalLago {

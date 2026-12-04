@@ -83,6 +83,8 @@ pub(crate) struct Stripe {
     previous_secret: Option<Zeroizing<String>>,
     pub(super) lago_secret: Zeroizing<String>,
     pub(super) settings: StripeSettings,
+    pub(super) country_tax: super::country_tax::CountryTaxPolicy,
+    pub(super) country_tax_ttl_secs: u64,
     return_url: String,
 }
 
@@ -102,6 +104,12 @@ struct Customer {
 
 #[derive(Deserialize)]
 pub(super) struct Checkout {
+    // Untrusted buyer fields stay untyped until capture; malformed details must
+    // never prevent independent financial verification/settlement.
+    #[serde(default)]
+    pub customer_details: serde_json::Value,
+    #[serde(default)]
+    pub custom_fields: serde_json::Value,
     pub id: String,
     pub url: Option<String>,
     pub livemode: bool,
@@ -206,6 +214,16 @@ pub(super) struct EventObject {
 }
 
 impl Stripe {
+    pub(crate) fn with_country_tax(
+        mut self,
+        policy: super::country_tax::CountryTaxPolicy,
+        ttl_secs: u64,
+    ) -> Self {
+        self.country_tax = policy;
+        self.country_tax_ttl_secs = ttl_secs;
+        self
+    }
+
     pub(super) fn new(settings: StripeSettings, frontend_url: &str) -> AppResult<Self> {
         let key = std::env::var("BILLING_STRIPE_PURCHASE_KEY").map_err(|_| unavailable())?;
         let secret =
@@ -262,6 +280,8 @@ impl Stripe {
             lago_secret: Zeroizing::new(lago_secret),
             settings,
             return_url: return_url.into(),
+            country_tax: Default::default(),
+            country_tax_ttl_secs: 900,
         })
     }
 
@@ -333,8 +353,11 @@ impl Stripe {
         owner_id: &str,
         customer_id: &str,
         input: &super::lago_client::LagoCustomerProfileSync,
-    ) -> AppResult<()> {
-        self.verify_customer(owner_id, customer_id).await?;
+    ) -> Result<(), super::lago_client::ProfileSyncError> {
+        use super::lago_client::ProfileSyncError;
+        self.verify_customer(owner_id, customer_id)
+            .await
+            .map_err(|_| ProfileSyncError::DefiniteNoWrite)?;
         let a = input.address.as_ref();
         let form = vec![
             ("name", input.name.clone()),
@@ -367,20 +390,32 @@ impl Stripe {
                 input.legal_number.clone().unwrap_or_default(),
             ),
         ];
-        let customer: Customer = self
-            .request(
-                Method::POST,
-                &format!("customers/{}", urlencoding::encode(customer_id)),
-                &form,
-                None,
+        let response = self
+            .http
+            .post(
+                self.api
+                    .join(&format!("customers/{}", urlencoding::encode(customer_id)))
+                    .map_err(|_| ProfileSyncError::DefiniteNoWrite)?,
             )
-            .await?;
+            .bearer_auth(self.key.as_str())
+            .header("Stripe-Version", STRIPE_API_VERSION)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| ProfileSyncError::transport(true, &e))?;
+        if !response.status().is_success() {
+            return Err(ProfileSyncError::response(true, response.status()));
+        }
+        let customer: Customer = response
+            .json()
+            .await
+            .map_err(|_| ProfileSyncError::Uncertain)?;
         if customer.id != customer_id
             || customer.deleted
             || customer.livemode != self.settings.mode.livemode()
             || customer.metadata.get("nyxid_owner_id").map(String::as_str) != Some(owner_id)
         {
-            return Err(unavailable());
+            return Err(ProfileSyncError::Uncertain);
         }
         Ok(())
     }
@@ -431,51 +466,73 @@ impl Stripe {
     ) -> AppResult<Checkout> {
         self.verify_customer(owner_id, &purchase.customer_id)
             .await?;
-        self.request(
-            Method::POST,
-            "checkout/sessions",
-            &[
-                ("mode", "payment".into()),
-                ("customer", purchase.customer_id.clone()),
-                ("client_reference_id", purchase_id.into()),
-                ("success_url", purchase.return_url.clone()),
-                ("cancel_url", purchase.return_url.clone()),
+        let mut form = vec![
+            ("mode", "payment".into()),
+            ("customer", purchase.customer_id.clone()),
+            ("client_reference_id", purchase_id.into()),
+            ("success_url", purchase.return_url.clone()),
+            ("cancel_url", purchase.return_url.clone()),
+            (
+                "expires_at",
+                purchase.checkout_expires_at.timestamp().to_string(),
+            ),
+            ("adaptive_pricing[enabled]", "false".into()),
+            ("billing_address_collection", "required".into()),
+            ("customer_update[address]", "auto".into()),
+            ("customer_update[name]", "auto".into()),
+            ("invoice_creation[enabled]", "true".into()),
+            (
+                "invoice_creation[invoice_data][footer]",
+                PREPAYMENT_RECEIPT.into(),
+            ),
+            ("line_items[0][quantity]", amount_credits.to_string()),
+            ("line_items[0][price_data][currency]", "usd".into()),
+            (
+                "line_items[0][price_data][unit_amount]",
+                purchase.unit_amount_minor.to_string(),
+            ),
+            (
+                "line_items[0][price_data][product_data][name]",
+                "NyxID credits".into(),
+            ),
+            ("metadata[nyxid_purchase_id]", purchase_id.into()),
+            (
+                "payment_intent_data[metadata][nyxid_purchase_id]",
+                purchase_id.into(),
+            ),
+            (
+                "invoice_creation[invoice_data][metadata][nyxid_purchase_id]",
+                purchase_id.into(),
+            ),
+        ];
+        if purchase.checkout_params_version
+            == crate::models::billing_topup_session::StripeCheckoutParamsVersion::BuyerDetailsV1
+        {
+            form.extend([
+                ("tax_id_collection[enabled]", "true".into()),
+                ("tax_id_collection[required]", "never".into()),
+                ("custom_fields[0][key]", "companyname".into()),
+                ("custom_fields[0][type]", "text".into()),
+                ("custom_fields[0][optional]", "true".into()),
+                ("custom_fields[0][text][maximum_length]", "200".into()),
+                ("custom_fields[0][label][type]", "custom".into()),
                 (
-                    "expires_at",
-                    purchase.checkout_expires_at.timestamp().to_string(),
+                    "custom_fields[0][label][custom]",
+                    "Company / legal name".into(),
                 ),
-                ("adaptive_pricing[enabled]", "false".into()),
-                ("billing_address_collection", "required".into()),
-                ("customer_update[address]", "auto".into()),
-                ("customer_update[name]", "auto".into()),
-                ("invoice_creation[enabled]", "true".into()),
+                ("custom_fields[1][key]", "companyuen".into()),
+                ("custom_fields[1][type]", "text".into()),
+                ("custom_fields[1][optional]", "true".into()),
+                ("custom_fields[1][text][maximum_length]", "64".into()),
+                ("custom_fields[1][label][type]", "custom".into()),
                 (
-                    "invoice_creation[invoice_data][footer]",
-                    PREPAYMENT_RECEIPT.into(),
+                    "custom_fields[1][label][custom]",
+                    "Company registration / UEN".into(),
                 ),
-                ("line_items[0][quantity]", amount_credits.to_string()),
-                ("line_items[0][price_data][currency]", "usd".into()),
-                (
-                    "line_items[0][price_data][unit_amount]",
-                    purchase.unit_amount_minor.to_string(),
-                ),
-                (
-                    "line_items[0][price_data][product_data][name]",
-                    "NyxID credits".into(),
-                ),
-                ("metadata[nyxid_purchase_id]", purchase_id.into()),
-                (
-                    "payment_intent_data[metadata][nyxid_purchase_id]",
-                    purchase_id.into(),
-                ),
-                (
-                    "invoice_creation[invoice_data][metadata][nyxid_purchase_id]",
-                    purchase_id.into(),
-                ),
-            ],
-            Some(purchase_id),
-        )
-        .await
+            ]);
+        }
+        self.request(Method::POST, "checkout/sessions", &form, Some(purchase_id))
+            .await
     }
 
     pub(super) async fn checkout(&self, id: &str) -> AppResult<Checkout> {
@@ -707,6 +764,7 @@ mod tests {
             "product_tax_code",
             "automatic_tax",
             "tax_id_collection",
+            "custom_fields",
             "tax_behavior",
         ] {
             let mut obsolete = settings.clone();

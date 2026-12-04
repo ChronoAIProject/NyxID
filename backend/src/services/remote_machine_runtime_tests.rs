@@ -393,6 +393,8 @@ async fn fixture(label: &str) -> Fixture {
         billing_enabled: true,
         billing_allocations_enabled: false,
         billing_stripe_purchases: None,
+        billing_stripe_checkout_buyer_details: false,
+        billing_country_tax: Default::default(),
         lago_api_url: None,
         lago_wallet_transfer_v1: false,
         lago_api_key: None,

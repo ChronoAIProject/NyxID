@@ -1652,6 +1652,7 @@ async fn admitted_funded_call_settles_frozen_usage_once_after_price_and_credenti
         wallet_id: wallet.id.clone(),
         total_reserved_credits: hold,
         layers: vec![LayerReservation {
+            country_tax_required: false,
             metric: BillingMetric::VoiceSeconds,
             lago_metric_code: ctx.platform_lago_metric_code.clone(),
             layer: BillingLayer::Platform,

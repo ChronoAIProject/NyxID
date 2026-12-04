@@ -1,0 +1,1742 @@
+//! Country readiness exercises real MongoDB transactions and the real HTTP client.
+use super::*;
+use crate::{
+    models::{
+        billing_country_tax_state::{
+            BillingCountryTaxState as TaxState, CountryTaxReadiness as Status,
+        },
+        billing_profile::{BillingAddress, BillingCustomerType, BillingProfile},
+        credits::Credits,
+    },
+    services::{
+        audit_service::AuditActor,
+        billing::{
+            country_tax::{self, CountryTaxPolicy},
+            lago_client::LagoClient,
+            profile::{self, ProfileUpdate},
+        },
+    },
+};
+use axum::extract::State;
+use serde_json::{Value, json};
+use std::sync::Mutex;
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+#[derive(Default)]
+struct ProviderState {
+    customer_taxes: Vec<Value>,
+    entity_taxes: Vec<Value>,
+    plan_taxes: Vec<Value>,
+    charges: Vec<Value>,
+    receipts: std::collections::HashMap<String, Value>,
+    posts: Vec<Value>,
+    reads: Vec<String>,
+    fail_post: bool,
+    commit_before_failure: bool,
+    capability: bool,
+    country: String,
+    capability_status: Option<u16>,
+    capability_supported: Option<bool>,
+    receipt_status: Option<u16>,
+    customer_status: Option<u16>,
+    seller_country: Option<String>,
+    eu_tax_management: bool,
+    definition_org_default: bool,
+    definition_rate: Option<String>,
+    malformed_customer_taxes: bool,
+    malformed_plan: bool,
+    draft_refresh_pending: bool,
+}
+struct Fixture {
+    db: mongodb::Database,
+    owner: String,
+    wallet: BillingWallet,
+    lago: LagoClient,
+    provider: MockServer,
+    remote: Arc<Mutex<ProviderState>>,
+    policy: CountryTaxPolicy,
+    key: Vec<u8>,
+    actor: AuditActor,
+}
+impl Fixture {
+    async fn new() -> Self {
+        let db = crate::test_utils::connect_transaction_test_database("b3236country").await;
+        for collection in [
+            "billing_profiles",
+            "billing_country_tax_states",
+            "billing_lago_customer_claims",
+            "billing_tax_profiles",
+        ] {
+            db.collection::<bson::Document>(collection)
+                .create_index(
+                    IndexModel::builder()
+                        .keys(doc! {"owner_id":1})
+                        .options(IndexOptions::builder().unique(true).build())
+                        .build(),
+                )
+                .await
+                .unwrap();
+        }
+        let owner = insert_owner(&db).await;
+        let fake = Arc::new(FakeLago::default());
+        let state = billing_route_state(db.clone(), fake, 0);
+        let wallet = state.billing.ensure_wallet(&owner).await.unwrap().wallet;
+        let key = state.audit_chain_hmac_key.as_slice().to_vec();
+        let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&owner));
+        let provider = MockServer::start().await;
+        let remote = Arc::new(Mutex::new(ProviderState {
+            capability: true,
+            country: "SG".into(),
+            charges: vec![json!({"billable_metric_code":"metric","taxes":[]})],
+            ..Default::default()
+        }));
+        let observed = remote.clone();
+        let customer = wallet.lago_customer_id.clone();
+        let subscription = wallet.lago_subscription_id.clone().unwrap();
+        let customer_uuid = Uuid::new_v4().to_string();
+        Mock::given(any()).respond_with(move |req:&wiremock::Request| {
+            let mut s=observed.lock().unwrap();let path=req.url.path().to_owned();s.reads.push(format!("{} {path}",req.method));
+            let tax=json!({"code":"sg_gst_9","name":"Singapore GST","rate":s.definition_rate.as_deref().unwrap_or("9"),"applied_to_organization":s.definition_org_default});
+            if path.ends_with("/customer_tax_assignment/capabilities") {return ResponseTemplate::new(s.capability_status.unwrap_or(if s.capability{200}else{404})).set_body_json(json!({"supported":s.capability_supported.unwrap_or(true),"protocol_version":1,"apply_taxes_locked":true,"receipt_table_ready":true,"upstream_commit":"32efd35931cca340050c2623d811b14e75d78de9"}));}
+            if path.ends_with("/customer_tax_assignments") && req.method=="POST" {
+                let body:Value=serde_json::from_slice(&req.body).unwrap();let input=body["customer_tax_assignment"].clone();s.posts.push(input.clone());let id=input["operation_id"].as_str().unwrap().to_owned();
+                if let Some(prior)=s.receipts.get(&id){return ResponseTemplate::new(200).set_body_json(json!({"customer_tax_assignment":prior}));}
+                let failing=s.fail_post;
+                if failing&&!s.commit_before_failure{return ResponseTemplate::new(503)}
+                let outcome=if s.customer_taxes.is_empty(){s.customer_taxes=vec![tax.clone()];"applied"}else{"conflict_existing"};
+                let mut receipt=input;receipt["outcome"]=json!(outcome);receipt["observed_tax_codes"]=json!(s.customer_taxes.iter().map(|t|t["code"].as_str().unwrap()).collect::<Vec<_>>());receipt["created_at"]=json!("2026-12-04T00:00:00Z");s.receipts.insert(id,receipt.clone());
+                return ResponseTemplate::new(if failing{503}else{200}).set_body_json(json!({"customer_tax_assignment":receipt}));
+            }
+            if path.contains("/customer_tax_assignments/") {
+                if let Some(status)=s.receipt_status {return ResponseTemplate::new(status);}
+                let id=path.rsplit('/').next().unwrap();
+                return s.receipts.get(id).filter(|r|req.url.query_pairs().any(|(k,v)|k=="customer_external_id"&&Some(v.as_ref())==r["customer_external_id"].as_str()))
+                    .map_or(ResponseTemplate::new(404),|r|ResponseTemplate::new(200).set_body_json(json!({"customer_tax_assignment":r,"draft_refresh_pending":s.draft_refresh_pending})));
+            }
+            if path.ends_with("/taxes/sg_gst_new") {return ResponseTemplate::new(200).set_body_json(json!({"tax":{"code":"sg_gst_new","name":"Changed configured GST","rate":"9","applied_to_organization":false}}));}
+            if path.ends_with("/taxes/sg_gst_9") {return ResponseTemplate::new(200).set_body_json(json!({"tax":tax}));}
+            if path.ends_with(&format!("/customers/{customer}"))||path.ends_with("/customers") {
+                if let Some(status)=s.customer_status {return ResponseTemplate::new(status);}
+                return ResponseTemplate::new(200).set_body_json(json!({"customer":{"external_id":customer,"lago_id":customer_uuid,"billing_entity_code":"seller_sg","country":s.country,"currency":"USD","timezone":"UTC","taxes":if s.malformed_customer_taxes {json!("malformed")}else{json!(s.customer_taxes)}}}));
+            }
+            if path.ends_with(&format!("/subscriptions/{}",urlencoding::encode(&subscription))){return ResponseTemplate::new(200).set_body_json(json!({"subscription":{"external_id":subscription,"external_customer_id":customer,"plan":{"code":"usage","taxes":s.plan_taxes,"charges":if s.malformed_plan {json!("malformed")}else{json!(s.charges)}}}}));}
+            if path.ends_with("/billing_entities/seller_sg"){return ResponseTemplate::new(200).set_body_json(json!({"billing_entity":{"code":"seller_sg","country":s.seller_country.as_deref().unwrap_or("SG"),"eu_tax_management":s.eu_tax_management,"taxes":s.entity_taxes}}));}
+            ResponseTemplate::new(404)
+        }).mount(&provider).await;
+        let lago = LagoClient::new(provider.uri(), "synthetic-profile-api-key".into()).unwrap();
+        let policy = CountryTaxPolicy {
+            enabled: true,
+            tax_code: Some("sg_gst_9".into()),
+            expected_rate_percent: Some("9".parse().unwrap()),
+            seller_entity_codes: vec!["seller_sg".into()],
+            api_key: zeroize::Zeroizing::new("synthetic-dedicated-key".into()),
+            secret: zeroize::Zeroizing::new("synthetic-secret-longer-than-thirty-two-bytes".into()),
+        };
+        Self {
+            db,
+            owner,
+            wallet,
+            lago,
+            provider,
+            remote,
+            policy,
+            key,
+            actor,
+        }
+    }
+    async fn save(&self, country: Option<&str>) -> BillingProfile {
+        profile::save_with_country(
+            &self.db,
+            &self.owner,
+            ProfileUpdate {
+                customer_type: BillingCustomerType::Individual,
+                legal_name: None,
+                registration_number: None,
+                tax_id: None,
+                address: country.map(|c| BillingAddress {
+                    line1: None,
+                    line2: None,
+                    city: None,
+                    state: None,
+                    postal_code: None,
+                    country: c.into(),
+                }),
+            },
+            &self.actor,
+            &self.key,
+            true,
+        )
+        .await
+        .unwrap()
+    }
+    // Strict success only. A handled assignment503 persists pending state and
+    // returns Ok; deliberate provider READ failures use explicit error asserts.
+    async fn run(&self) {
+        country_tax::reconcile_owner(
+            &self.db,
+            &self.lago,
+            &self.owner,
+            &self.policy,
+            &self.key,
+            900,
+        )
+        .await
+        .unwrap();
+    }
+    async fn state(&self) -> TaxState {
+        self.db
+            .collection::<TaxState>("billing_country_tax_states")
+            .find_one(doc! {"owner_id":&self.owner})
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    async fn audit_count(&self) -> u64 {
+        self.db.collection::<bson::Document>("audit_log").count_documents(doc! {"event_type":"billing_country_tax_readiness_updated","event_data.owner_id":&self.owner}).await.unwrap()
+    }
+    async fn claim_released(&self) {
+        let row = self
+            .db
+            .collection::<bson::Document>("billing_lago_customer_claims")
+            .find_one(doc! {"_id":&self.owner})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            row.get("token").is_none_or(|v| v == &bson::Bson::Null),
+            "read-only claim leaked: {row:?}"
+        );
+    }
+    async fn reverify(&self) -> AppResult<()> {
+        country_tax::reverify(
+            &self.db,
+            &self.lago,
+            &self.owner,
+            country_tax::ReverifyCountryTax {
+                reason: "Operator verified current country tax baseline".into(),
+            },
+            country_tax::ReverifyContext {
+                actor: &self.actor,
+                key: &self.key,
+                policy: &self.policy,
+                ttl: 900,
+            },
+        )
+        .await
+    }
+    async fn hold(&self, status: Status) {
+        self.db.collection::<bson::Document>("billing_country_tax_states").update_one(doc! {"owner_id":&self.owner},doc! {"$set":{"status":bson::to_bson(&status).unwrap(),"reason":"fixture_review_hold","next_retry_at":null}}).await.unwrap();
+    }
+    async fn expire_retry(&self) {
+        self.db
+            .collection::<bson::Document>("billing_lago_customer_claims")
+            .update_one(
+                doc! {"_id":&self.owner},
+                doc! {"$set":{"claim_until":bson::DateTime::from_millis(0)}},
+            )
+            .await
+            .unwrap();
+        self.db
+            .collection::<bson::Document>("billing_country_tax_states")
+            .update_one(
+                doc! {"owner_id":&self.owner},
+                doc! {"$set":{"next_retry_at":bson::DateTime::from_millis(0)}},
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn country_sg_with_or_without_tax_id_assigns_usage_tax_once() {
+    for with_tax_id in [false, true] {
+        let f = Fixture::new().await;
+        let p = f.save(Some("SG")).await;
+        if with_tax_id {
+            f.db.collection::<bson::Document>("billing_profiles")
+                .update_one(doc! {"_id":&p.id}, doc! {"$set":{"tax_id":"OPTIONAL-GST"}})
+                .await
+                .unwrap();
+        }
+        f.run().await;
+        let subscription_path = format!(
+            "/api/v1/subscriptions/{}",
+            urlencoding::encode(f.wallet.lago_subscription_id.as_deref().unwrap())
+        );
+        let requests = f.provider.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.method == "GET" && request.url.path() == subscription_path),
+            "the real escaped subscription read must reach the fixture"
+        );
+        assert!(subscription_path.contains("%3A"));
+        let ready = f.state().await;
+        assert_eq!(ready.status, Status::Ready);
+        assert_eq!(ready.reason, "sg_gst_auto_assigned");
+        assert!(ready.pending_operation.is_none());
+        assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+        country_tax::require_ready(&f.db, &f.wallet).await.unwrap();
+        let tax =
+            f.db.collection::<crate::models::billing_tax_profile::BillingTaxProfile>(
+                "billing_tax_profiles",
+            )
+            .find_one(doc! {"owner_id":&f.owner})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::services::billing::taxes::snapshot(&tax, "metric")
+                .unwrap()
+                .rate_percent,
+            "9".parse::<Credits>().unwrap()
+        );
+        let wallet =
+            f.db.collection::<BillingWallet>(BILLING_WALLET)
+                .find_one(doc! {"owner_id":&f.owner})
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(wallet.tax_generation >= 2);
+        f.run().await;
+        assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+        assert!(
+            f.provider
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .all(|r| r.url.path().ends_with("/nyxid/customer_tax_assignments")),
+            "never stock customer tax replacement"
+        );
+        f.db.drop().await.unwrap();
+    }
+}
+#[tokio::test]
+async fn country_missing_unsupported_and_foreign_never_certify_empty_cache() {
+    for mode in ["missing", "unsupported", "foreign", "entity_sg_foreign"] {
+        let f = Fixture::new().await;
+        f.save(if mode == "missing" {
+            None
+        } else if mode.contains("foreign") {
+            Some("US")
+        } else {
+            Some("SG")
+        })
+        .await;
+        if mode.contains("foreign") {
+            f.remote.lock().unwrap().country = "US".into();
+        }
+        if mode == "unsupported" {
+            f.remote.lock().unwrap().capability = false;
+        }
+        if mode == "entity_sg_foreign" {
+            f.remote.lock().unwrap().entity_taxes =
+                vec![json!({"code":"sg_gst_9","name":"SG GST","rate":"9"})];
+        }
+        f.run().await;
+        assert_eq!(
+            f.state().await.status,
+            match mode {
+                "missing" => Status::MissingBillingCountry,
+                "unsupported" => Status::TaxAssignmentUnsupported,
+                _ => Status::NonSgReviewRequired,
+            }
+        );
+        assert!(matches!(
+            country_tax::require_ready(&f.db, &f.wallet).await,
+            Err(AppError::BillingProviderUnavailable(_))
+        ));
+        assert!(f.remote.lock().unwrap().posts.is_empty());
+        f.db.drop().await.unwrap();
+    }
+}
+#[tokio::test]
+async fn country_preserves_overrides_and_full_but_not_partial_charge_precedence() {
+    for mode in [
+        "operator",
+        "plan",
+        "all_charges",
+        "partial",
+        "qualified_foreign",
+    ] {
+        let f = Fixture::new().await;
+        f.save(Some(if mode == "qualified_foreign" {
+            "US"
+        } else {
+            "SG"
+        }))
+        .await;
+        if mode == "qualified_foreign" {
+            f.remote.lock().unwrap().country = "US".into();
+        }
+        let exemption = json!({"code":"operator_qualified_0","name":"Operator policy","rate":"0"});
+        {
+            let mut s = f.remote.lock().unwrap();
+            match mode {
+                "operator" | "qualified_foreign" => s.customer_taxes = vec![exemption.clone()],
+                "plan" => s.plan_taxes = vec![exemption.clone()],
+                "all_charges" => {
+                    s.charges = vec![json!({"billable_metric_code":"metric","taxes":[exemption]})]
+                }
+                _ => s
+                    .charges
+                    .push(json!({"billable_metric_code":"other","taxes":[exemption]})),
+            }
+        }
+        f.run().await;
+        assert_eq!(f.state().await.status, Status::Ready);
+        assert_eq!(
+            f.remote.lock().unwrap().posts.len(),
+            usize::from(mode == "partial")
+        );
+        f.db.drop().await.unwrap();
+    }
+}
+#[tokio::test]
+async fn country_uncertain_receipt404_retries_identical_operation_and_body() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.remote.lock().unwrap().fail_post = true;
+    f.run().await;
+    let pending = f.state().await;
+    assert_eq!(pending.status, Status::ProviderRetryPending);
+    let immutable = pending.pending_operation.unwrap();
+    f.run().await;
+    assert_eq!(
+        f.remote.lock().unwrap().posts.len(),
+        1,
+        "quiet interval forbids resend"
+    );
+    f.expire_retry().await;
+    f.remote.lock().unwrap().fail_post = false;
+    f.run().await;
+    assert_eq!(f.state().await.status, Status::Ready);
+    let calls = f.remote.lock().unwrap().posts.clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[1]["operation_id"], immutable.operation_id);
+    f.db.drop().await.unwrap();
+}
+#[tokio::test]
+async fn country_committed_receipt_recovers_then_operator_removal_never_reapplies() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    {
+        let mut s = f.remote.lock().unwrap();
+        s.fail_post = true;
+        s.commit_before_failure = true;
+    }
+    f.run().await;
+    assert!(f.state().await.pending_operation.is_some());
+    f.expire_retry().await;
+    f.run().await;
+    assert_eq!(f.state().await.status, Status::Ready);
+    assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+    f.remote.lock().unwrap().customer_taxes.clear();
+    f.expire_retry().await;
+    f.run().await;
+    assert_eq!(f.state().await.status, Status::TaxConfigConflict);
+    assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+    f.db.drop().await.unwrap();
+}
+#[tokio::test]
+async fn country_profile_version_country_change_and_first_entry_are_transactional() {
+    let f = Fixture::new().await;
+    f.save(None).await;
+    f.run().await;
+    assert_eq!(f.state().await.status, Status::MissingBillingCountry);
+    let p = f.save(Some("SG")).await;
+    assert_eq!(f.state().await.status, Status::PendingEvaluation);
+    f.run().await;
+    let before = f.remote.lock().unwrap().reads.len();
+    let next = profile::save_with_country(
+        &f.db,
+        &f.owner,
+        ProfileUpdate {
+            customer_type: BillingCustomerType::Company,
+            legal_name: Some("Changed name only".into()),
+            registration_number: None,
+            tax_id: None,
+            address: p.address,
+        },
+        &f.actor,
+        &f.key,
+        true,
+    )
+    .await
+    .unwrap();
+    let ready = f.state().await;
+    assert_eq!(ready.status, Status::Ready);
+    assert_eq!(ready.evaluated_profile_version, next.version);
+    assert_eq!(f.remote.lock().unwrap().reads.len(), before);
+    f.save(Some("US")).await;
+    assert_eq!(f.state().await.status, Status::CountryChangeReviewRequired);
+    f.run().await;
+    assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+    f.db.drop().await.unwrap();
+}
+#[tokio::test]
+async fn country_and_real_profile_sync_contend_on_same_common_claim() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let fake = Arc::new(FakeLago {
+        profile_safe: Some(true),
+        profile_gate: Some((entered.clone(), resume.clone())),
+        ..Default::default()
+    });
+    let (db, owner, wallet) = (f.db.clone(), f.owner.clone(), f.wallet.clone());
+    let writer = fake.clone();
+    let sync = tokio::spawn(async move {
+        profile::sync(&db, writer.as_ref(), None, &owner, Some(&wallet))
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    f.run().await;
+    assert!(f.remote.lock().unwrap().posts.is_empty());
+    let active =
+        f.db.collection::<bson::Document>("billing_lago_customer_claims")
+            .find_one(doc! {"_id":&f.owner})
+            .await
+            .unwrap()
+            .unwrap();
+    let token = active.get_str("token").unwrap().to_owned();
+    country_tax::claim::release(&f.db, &f.owner, "wrong-token")
+        .await
+        .unwrap();
+    assert_eq!(
+        f.db.collection::<bson::Document>("billing_lago_customer_claims")
+            .find_one(doc! {"_id":&f.owner})
+            .await
+            .unwrap()
+            .unwrap()
+            .get_str("token")
+            .unwrap(),
+        token
+    );
+    resume.notify_one();
+    sync.await.unwrap();
+    f.run().await;
+    assert_eq!(f.state().await.status, Status::Ready);
+    assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+    f.db.drop().await.unwrap();
+}
+#[tokio::test]
+async fn country_flag_off_has_no_state_provider_calls_or_admission_hold() {
+    let mut f = Fixture::new().await;
+    f.policy.enabled = false;
+    country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.db.collection::<bson::Document>("billing_country_tax_states")
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(f.provider.received_requests().await.unwrap().is_empty());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_repeated_human_edits_cannot_release_verified_country_review() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.run().await;
+    f.save(Some("US")).await;
+    f.save(Some("US")).await;
+    assert_eq!(f.state().await.status, Status::CountryChangeReviewRequired);
+    assert_eq!(f.state().await.verified_country.as_deref(), Some("SG"));
+    f.run().await;
+    assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+    assert_eq!(f.state().await.status, Status::CountryChangeReviewRequired);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_public_read_is_readonly_and_export_excludes_operation_and_claims() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.remote.lock().unwrap().fail_post = true;
+    f.run().await;
+    let before = f.state().await;
+    assert!(before.pending_operation.is_some());
+    let mut state = billing_route_state(f.db.clone(), Arc::new(FakeLago::default()), 0);
+    state.config.billing_country_tax = f.policy.clone();
+    let requests = f.provider.received_requests().await.unwrap().len();
+    let response = crate::handlers::billing::get_country_tax(
+        State(state),
+        crate::test_utils::test_auth_user(&f.owner),
+        axum::extract::Query(crate::handlers::billing::ProvisionWalletRequest { owner_id: None }),
+    )
+    .await
+    .unwrap();
+    let dto = serde_json::to_value(response.0).unwrap();
+    assert_eq!(dto["status"], "provider_retry_pending");
+    assert_eq!(dto["country"], "SG");
+    assert_eq!(dto["enabled"], true);
+    assert_eq!(f.state().await.revision, before.revision);
+    assert_eq!(
+        f.provider.received_requests().await.unwrap().len(),
+        requests,
+        "GET cannot trigger provider work"
+    );
+    let export = crate::services::account_export_service::build_admitted(
+        &f.db,
+        &f.owner,
+        tokio::time::Instant::now(),
+    )
+    .await
+    .unwrap();
+    let json = serde_json::to_value(export).unwrap();
+    let items = json
+        .pointer("/sections/billing/country_tax/items")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["status"], "provider_retry_pending");
+    assert_eq!(items[0]["country"], "SG");
+    for private in [
+        "pending_operation",
+        "pending_checkout_id",
+        "effective_tax_fingerprint",
+        "attempts",
+        "next_retry_at",
+        "revision",
+        "token",
+        "claim_until",
+    ] {
+        assert!(
+            items[0].get(private).is_none(),
+            "private field leaked: {private}"
+        );
+    }
+    assert!(
+        json.pointer("/sections/billing/billing_lago_customer_claims")
+            .is_none()
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_common_claim_quiet_window_fences_admin_and_profile_writers() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.remote.lock().unwrap().fail_post = true;
+    f.run().await;
+    let before = f.state().await;
+    let fake = FakeLago {
+        profile_safe: Some(true),
+        ..Default::default()
+    };
+    profile::sync(&f.db, &fake, None, &f.owner, Some(&f.wallet))
+        .await
+        .unwrap();
+    assert!(
+        fake.profile_names.lock().unwrap().is_empty(),
+        "profile cannot steal country uncertain claim"
+    );
+    let error = country_tax::reverify(
+        &f.db,
+        &f.lago,
+        &f.owner,
+        country_tax::ReverifyCountryTax {
+            reason: "Verify pending country assignment".into(),
+        },
+        country_tax::ReverifyContext {
+            actor: &f.actor,
+            key: &f.key,
+            policy: &f.policy,
+            ttl: 900,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, AppError::Conflict(_)));
+    assert_eq!(f.state().await.revision, before.revision);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_admin_reverify_requires_human_admin_audits_policy_and_honors_erasure() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.run().await;
+    f.save(Some("US")).await;
+    {
+        let mut s = f.remote.lock().unwrap();
+        s.country = "US".into();
+        s.customer_taxes =
+            vec![json!({"code":"operator_foreign_0","name":"Verified foreign policy","rate":"0"})];
+    }
+    crate::services::role_service::seed_system_roles(&f.db)
+        .await
+        .unwrap();
+    let role = crate::services::role_service::get_platform_role_ids(&f.db)
+        .await
+        .unwrap()
+        .admin;
+    f.db.collection::<bson::Document>("users")
+        .update_one(doc! {"_id":&f.owner}, doc! {"$set":{"role_ids":[role]}})
+        .await
+        .unwrap();
+    let mut state = billing_route_state(f.db.clone(), Arc::new(FakeLago::default()), 0);
+    state.config.billing_country_tax = f.policy.clone();
+    for method in [
+        crate::mw::auth::AuthMethod::ApiKey,
+        crate::mw::auth::AuthMethod::AccessToken,
+    ] {
+        let mut auth = crate::test_utils::test_auth_user(&f.owner);
+        auth.auth_method = method.clone();
+        if method == crate::mw::auth::AuthMethod::AccessToken {
+            auth.oauth_client_id = Some("synthetic-client".into());
+        }
+        let error = crate::handlers::admin_billing::reverify_country_tax(
+            State(state.clone()),
+            auth,
+            axum::extract::Path(f.owner.clone()),
+            Json(country_tax::ReverifyCountryTax {
+                reason: "Operator verified foreign exemption".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+    }
+    country_tax::reverify(
+        &f.db,
+        &f.lago,
+        &f.owner,
+        country_tax::ReverifyCountryTax {
+            reason: "Operator verified foreign exemption".into(),
+        },
+        country_tax::ReverifyContext {
+            actor: &f.actor,
+            key: &f.key,
+            policy: &f.policy,
+            ttl: 900,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.state().await.status, Status::Ready);
+    assert_eq!(f.state().await.reason, "preserved_qualified_non_sg_policy");
+    let audit=f.db.collection::<bson::Document>("audit_log").find_one(doc! {"event_type":"billing_country_tax_reverify_requested","event_data.owner_id":&f.owner}).await.unwrap().unwrap();
+    assert_eq!(
+        audit
+            .get_document("event_data")
+            .unwrap()
+            .get_str("reason")
+            .unwrap(),
+        "Operator verified foreign exemption"
+    );
+    assert!(
+        audit.get("entry_hash").is_some(),
+        "reverify uses actual chained audit"
+    );
+    let posts = f.remote.lock().unwrap().posts.len();
+    crate::services::personal_erasure_service::accept(&f.db, &f.owner, &f.owner, None)
+        .await
+        .unwrap();
+    assert!(
+        country_tax::reverify(
+            &f.db,
+            &f.lago,
+            &f.owner,
+            country_tax::ReverifyCountryTax {
+                reason: "Cannot resurrect erased owner".into()
+            },
+            country_tax::ReverifyContext {
+                actor: &f.actor,
+                key: &f.key,
+                policy: &f.policy,
+                ttl: 900
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(f.remote.lock().unwrap().posts.len(), posts);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn personal_wallet_lifecycle_ready_is_independent_of_country_readiness() {
+    let f = Fixture::new().await;
+    f.save(None).await;
+    f.run().await;
+    let before = f.state().await;
+    assert_eq!(before.status, Status::MissingBillingCountry);
+    crate::services::feature_flag_service::set_platform_override(
+        &f.db,
+        crate::services::feature_flag_service::BILLING_FLAG_KEY,
+        &crate::services::feature_flag_service::FlagTarget::Global,
+        true,
+        "country-lifecycle-test",
+    )
+    .await
+    .unwrap();
+    let fake = Arc::new(FakeLago::default());
+    let mut config = test_app_config();
+    config.billing_enabled = true;
+    config.billing_country_tax = f.policy.clone();
+    let billing = BillingService::new_with_lago(f.db.clone(), Arc::new(config), fake.clone());
+    let requests = f.provider.received_requests().await.unwrap().len();
+    let observed = crate::services::billing::wallet_setup::readiness(&f.db, &billing, &f.owner)
+        .await
+        .unwrap();
+    assert_eq!(observed.status, "ready");
+    assert!(observed.wallet.is_some());
+    assert!(matches!(
+        country_tax::require_ready(&f.db, &f.wallet).await,
+        Err(AppError::BillingProviderUnavailable(_))
+    ));
+    assert!(
+        !billing.ensure_wallet(&f.owner).await.unwrap().created,
+        "warm wallet lookup retains existing lifecycle identity"
+    );
+    assert_eq!(f.state().await.revision, before.revision);
+    assert_eq!(
+        f.provider.received_requests().await.unwrap().len(),
+        requests
+    );
+    assert_eq!(fake.wallet_creates.load(Ordering::SeqCst), 0);
+    assert!(fake.profile_names.lock().unwrap().is_empty());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_routes_use_actual_public_and_admin_router_paths() {
+    let f = Fixture::new().await;
+    f.save(None).await;
+    f.run().await;
+    crate::services::feature_flag_service::set_platform_override(
+        &f.db,
+        crate::services::feature_flag_service::BILLING_FLAG_KEY,
+        &crate::services::feature_flag_service::FlagTarget::Global,
+        true,
+        "country-router-test",
+    )
+    .await
+    .unwrap();
+    crate::services::role_service::seed_system_roles(&f.db)
+        .await
+        .unwrap();
+    let admin = crate::services::role_service::get_platform_role_ids(&f.db)
+        .await
+        .unwrap()
+        .admin;
+    f.db.collection::<bson::Document>("users")
+        .update_one(doc! {"_id":&f.owner}, doc! {"$set":{"role_ids":[admin]}})
+        .await
+        .unwrap();
+    let mut state = billing_route_state(f.db.clone(), Arc::new(FakeLago::default()), 0);
+    state.config.billing_country_tax = f.policy.clone();
+    let token = route_access_token(&state, &f.owner);
+    let (public, private) = crate::routes::build_router_with_state(state.clone());
+    let app = public.merge(private).with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("http://{address}/api/v1/billing/country-tax"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let dto: Value = response.json().await.unwrap();
+    assert_eq!(dto["owner_id"], f.owner);
+    assert_eq!(dto["status"], "missing_billing_country");
+    let wrong = client
+        .get(format!(
+            "http://{address}/api/v1/billing/billing/country-tax"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), reqwest::StatusCode::NOT_FOUND);
+    let response = client
+        .post(format!(
+            "http://{address}/api/v1/admin/billing/country-tax/{}/reverify",
+            f.owner
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"reason":"Verify missing country without inventing readiness"}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::NO_CONTENT, "{body}");
+    let profile = client
+        .get(format!("http://{address}/api/v1/billing/profile"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        profile.status(),
+        reqwest::StatusCode::OK,
+        "Invoice Details stays accessible during country refusal"
+    );
+    assert_eq!(f.state().await.status, Status::MissingBillingCountry);
+    // Exercise the actual router's read-only admin failure path and existing
+    // AppError response serialization, including its public Display prefix.
+    f.save(Some("SG")).await;
+    f.run().await;
+    f.hold(Status::TaxConfigConflict).await;
+    f.db.collection::<bson::Document>(BILLING_WALLET)
+        .update_one(
+            doc! {"owner_id":&f.owner},
+            doc! {"$set":{"lago_subscription_id":null}},
+        )
+        .await
+        .unwrap();
+    let refused = client
+        .post(format!(
+            "http://{address}/api/v1/admin/billing/country-tax/{}/reverify",
+            f.owner
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"reason":"Verify actual public provider-error contract"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::PAYMENT_REQUIRED);
+    let error: Value = refused.json().await.unwrap();
+    assert_eq!(error["error"], "billing_provider_unavailable");
+    assert_eq!(error["error_code"], 11302);
+    assert_eq!(
+        error["message"],
+        "Billing provider unavailable: Billing country tax readiness requires verification"
+    );
+    assert_eq!(f.state().await.status, Status::TaxConfigConflict);
+    f.claim_released().await;
+    server.abort();
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_delayed_applied_receipt_retains_sg_provenance_after_country_change() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    {
+        let mut s = f.remote.lock().unwrap();
+        s.fail_post = true;
+        s.commit_before_failure = true;
+    }
+    f.run().await;
+    f.save(Some("US")).await;
+    f.remote.lock().unwrap().country = "US".into();
+    f.expire_retry().await;
+    f.run().await;
+    let held = f.state().await;
+    assert_eq!(held.status, Status::TaxConfigConflict);
+    assert_eq!(held.managed_country.as_deref(), Some("SG"));
+    assert_eq!(held.managed_tax_code.as_deref(), Some("sg_gst_9"));
+    assert!(held.pending_operation.is_none());
+    assert!(matches!(f.reverify().await, Err(AppError::Conflict(_))));
+    f.claim_released().await;
+    assert_eq!(f.state().await.status, Status::TaxConfigConflict);
+    assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+    f.remote.lock().unwrap().customer_taxes =
+        vec![json!({"code":"operator_us_0","rate":"0","name":"Qualified foreign policy"})];
+    f.reverify().await.unwrap();
+    assert_eq!(f.state().await.status, Status::Ready);
+    assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_definitive_receipt_config_drift_is_terminal_with_managed_provenance() {
+    for config_change in ["seller_country", "expected_rate"] {
+        let mut f = Fixture::new().await;
+        f.save(Some("SG")).await;
+        {
+            let mut s = f.remote.lock().unwrap();
+            s.fail_post = true;
+            s.commit_before_failure = true;
+        }
+        f.run().await;
+        if config_change == "seller_country" {
+            f.remote.lock().unwrap().seller_country = Some("US".into());
+        } else {
+            f.policy.expected_rate_percent = Some("10".parse().unwrap());
+        }
+        f.expire_retry().await;
+        f.run().await;
+        let held = f.state().await;
+        assert_eq!(held.status, Status::TaxConfigConflict);
+        assert!(held.pending_operation.is_none());
+        assert_eq!(held.managed_country.as_deref(), Some("SG"));
+        assert_eq!(held.managed_tax_code.as_deref(), Some("sg_gst_9"));
+        let requests = f.remote.lock().unwrap().reads.len();
+        f.expire_retry().await;
+        f.run().await;
+        assert_eq!(
+            f.remote.lock().unwrap().reads.len(),
+            requests,
+            "terminal conflict cannot become a provider retry loop"
+        );
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn country_every_admin_hold_precedes_pending_receipt_and_provider_work() {
+    for status in [
+        Status::CountryChangeReviewRequired,
+        Status::TaxConfigConflict,
+        Status::EuAutoTaxGuardHeld,
+    ] {
+        let f = Fixture::new().await;
+        f.save(Some("SG")).await;
+        f.remote.lock().unwrap().fail_post = true;
+        f.run().await;
+        f.hold(status).await;
+        f.save(None).await;
+        f.expire_retry().await;
+        f.remote.lock().unwrap().receipt_status = Some(503);
+        let before = f.state().await;
+        let requests = f.remote.lock().unwrap().reads.len();
+        f.run().await;
+        let after = f.state().await;
+        assert_eq!(after.status, status);
+        assert_eq!(after.pending_operation, before.pending_operation);
+        assert_eq!(after.managed_tax_code, before.managed_tax_code);
+        assert_eq!(f.remote.lock().unwrap().reads.len(), requests);
+        f.claim_released().await;
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn country_ready_read_failure_keeps_ready_without_quiet_claim_or_noop_audit() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.run().await;
+    let before = f.state().await;
+    let audits = f.audit_count().await;
+    f.expire_retry().await;
+    f.remote.lock().unwrap().customer_status = Some(503);
+    assert!(matches!(
+        country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900).await,
+        Err(AppError::BillingProviderUnavailable(_))
+    ));
+    let after = f.state().await;
+    assert_eq!(after.status, Status::Ready);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(
+        after.effective_tax_fingerprint,
+        before.effective_tax_fingerprint
+    );
+    assert_eq!(f.audit_count().await, audits);
+    f.claim_released().await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_admin404_changed_qualified_context_keeps_operation_then_recognizes_late_receipt() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.remote.lock().unwrap().fail_post = true;
+    f.run().await;
+    let op = f.state().await.pending_operation.unwrap();
+    f.save(Some("US")).await;
+    {
+        let mut s = f.remote.lock().unwrap();
+        s.country = "US".into();
+        s.customer_taxes =
+            vec![json!({"code":"operator_us_0","name":"Qualified foreign policy","rate":"0"})];
+    }
+    f.expire_retry().await;
+    f.run().await;
+    assert_eq!(f.state().await.status, Status::TaxConfigConflict);
+    let before = f.state().await;
+    for _ in 0..2 {
+        let error = f.reverify().await.unwrap_err();
+        assert!(
+            matches!(error,AppError::Conflict(ref reason) if reason.contains("Pending operation"))
+        );
+        let after = f.state().await;
+        assert_eq!(after.pending_operation, Some(op.clone()));
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.managed_tax_code, before.managed_tax_code);
+        f.claim_released().await;
+    }
+    // A late original commit remains bound to the immutable request even after
+    //404 plus quiet expiry and an independently qualified replacement readback.
+    {
+        let mut s = f.remote.lock().unwrap();
+        let mut receipt = serde_json::to_value(&op).unwrap();
+        receipt["outcome"] = json!("applied");
+        receipt["observed_tax_codes"] = json!(["sg_gst_9"]);
+        receipt["created_at"] = json!("2026-12-04T00:00:00Z");
+        s.receipts.insert(op.operation_id.clone(), receipt);
+        s.customer_taxes = vec![json!({"code":"sg_gst_9","name":"SG GST","rate":"9"})];
+    }
+    assert!(matches!(f.reverify().await, Err(AppError::Conflict(_))));
+    let after = f.state().await;
+    assert!(after.pending_operation.is_none());
+    assert_eq!(after.managed_country.as_deref(), Some("SG"));
+    assert_eq!(after.managed_tax_code.as_deref(), Some("sg_gst_9"));
+    assert_eq!(after.status, Status::TaxConfigConflict);
+    f.claim_released().await;
+    f.remote.lock().unwrap().customer_taxes =
+        vec![json!({"code":"operator_us_0","name":"Qualified foreign policy","rate":"0"})];
+    f.reverify().await.unwrap();
+    assert_eq!(f.state().await.status, Status::Ready);
+    assert_eq!(
+        f.remote.lock().unwrap().posts.len(),
+        1,
+        "no new operation or re-assignment on404 or late receipt"
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_applied_pending_draft_refresh_preserves_operation_and_provenance_on_hold() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    {
+        let mut s = f.remote.lock().unwrap();
+        s.fail_post = true;
+        s.commit_before_failure = true;
+        s.draft_refresh_pending = true;
+    }
+    f.run().await;
+    let op = f.state().await.pending_operation.unwrap();
+    f.save(Some("US")).await;
+    f.remote.lock().unwrap().country = "US".into();
+    f.expire_retry().await;
+    f.run().await;
+    let held = f.state().await;
+    assert_eq!(held.status, Status::TaxConfigConflict);
+    assert_eq!(held.pending_operation, Some(op.clone()));
+    assert_eq!(held.managed_country.as_deref(), Some("SG"));
+    assert!(matches!(f.reverify().await, Err(AppError::Conflict(_))));
+    f.claim_released().await;
+    assert_eq!(f.state().await.pending_operation, Some(op));
+    assert_eq!(f.state().await.status, Status::TaxConfigConflict);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_capability_unsupported_and_transient_errors_have_distinct_readiness() {
+    for (status, supported, expected) in [
+        (503, false, Status::TaxAssignmentUnsupported),
+        (502, true, Status::ProviderRetryPending),
+        (503, true, Status::ProviderRetryPending),
+        (404, true, Status::TaxAssignmentUnsupported),
+    ] {
+        let f = Fixture::new().await;
+        f.save(Some("SG")).await;
+        {
+            let mut s = f.remote.lock().unwrap();
+            s.capability_status = Some(status);
+            s.capability_supported = Some(supported);
+        }
+        let result =
+            country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900).await;
+        assert_eq!(f.state().await.status, expected);
+        if expected == Status::ProviderRetryPending {
+            assert!(matches!(
+                result,
+                Err(AppError::BillingProviderUnavailable(_))
+            ));
+        } else {
+            result.unwrap();
+        }
+        assert!(f.remote.lock().unwrap().posts.is_empty());
+        assert!(f.state().await.pending_operation.is_none());
+        f.claim_released().await;
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn country_org_default_definition_refuses_before_any_write_ahead_or_post() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.remote.lock().unwrap().definition_org_default = true;
+    f.run().await;
+    assert_eq!(f.state().await.status, Status::TaxConfigConflict);
+    assert!(f.state().await.pending_operation.is_none());
+    assert!(f.remote.lock().unwrap().posts.is_empty());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_managed_rate_drift_holds_until_provider_policy_is_corrected() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.run().await;
+    f.remote.lock().unwrap().customer_taxes[0]["rate"] = json!("10");
+    f.expire_retry().await;
+    f.run().await;
+    assert_eq!(f.state().await.status, Status::TaxConfigConflict);
+    assert_eq!(
+        f.state().await.managed_tax_code.as_deref(),
+        Some("sg_gst_9")
+    );
+    assert!(matches!(f.reverify().await, Err(AppError::Conflict(_))));
+    f.claim_released().await;
+    assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_admin_reverify_accepts_qualified_sg_entity_default_without_assignment() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.run().await;
+    f.remote.lock().unwrap().customer_taxes.clear();
+    f.expire_retry().await;
+    f.run().await;
+    assert_eq!(f.state().await.status, Status::TaxConfigConflict);
+    f.remote.lock().unwrap().entity_taxes =
+        vec![json!({"code":"sg_gst_9","name":"SG GST","rate":"9"})];
+    f.reverify().await.unwrap();
+    assert_eq!(f.state().await.status, Status::Ready);
+    assert_eq!(
+        f.state().await.reason,
+        "sg_entity_default_already_effective"
+    );
+    assert!(f.state().await.managed_tax_code.is_none());
+    assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+    f.claim_released().await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_admin_read_error_paths_always_release_common_claim() {
+    for mode in [
+        "subscription",
+        "transport",
+        "customer_tax_shape",
+        "plan_shape",
+        "receipt_transport",
+    ] {
+        let f = Fixture::new().await;
+        f.save(Some("SG")).await;
+        if mode == "receipt_transport" {
+            f.remote.lock().unwrap().fail_post = true;
+            f.run().await;
+            f.expire_retry().await;
+            f.hold(Status::TaxConfigConflict).await;
+            f.remote.lock().unwrap().receipt_status = Some(503);
+        } else {
+            f.run().await;
+            f.hold(Status::TaxConfigConflict).await;
+        }
+        match mode {
+            "subscription" => {
+                f.db.collection::<bson::Document>(BILLING_WALLET)
+                    .update_one(
+                        doc! {"owner_id":&f.owner},
+                        doc! {"$set":{"lago_subscription_id":null}},
+                    )
+                    .await
+                    .unwrap();
+            }
+            "transport" => f.remote.lock().unwrap().customer_status = Some(503),
+            "customer_tax_shape" => f.remote.lock().unwrap().malformed_customer_taxes = true,
+            "plan_shape" => {
+                let mut remote = f.remote.lock().unwrap();
+                remote.customer_taxes.clear();
+                remote.malformed_plan = true;
+            }
+            _ => {}
+        }
+        for _ in 0..2 {
+            let error = f.reverify().await.unwrap_err();
+            if matches!(mode, "customer_tax_shape" | "plan_shape") {
+                // Malformed policy is a failed qualified baseline, not a
+                // transport failure. Require its exact controlled refusal.
+                assert!(
+                    matches!(error, AppError::Conflict(ref reason)
+                    if reason == "Verify or correct the provider tax policy before reverify"),
+                    "{mode}: {error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(error, AppError::BillingProviderUnavailable(_)),
+                    "{mode} must return the intended provider read error, not leaked claim contention: {error:?}"
+                );
+            }
+            f.claim_released().await;
+            assert_eq!(f.state().await.status, Status::TaxConfigConflict);
+        }
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn country_due_queue_prioritizes_actionable_rows_over_large_inactive_and_ready_prefixes() {
+    for actionable in [Status::PendingEvaluation, Status::ProviderRetryPending] {
+        let f = Fixture::new().await;
+        f.save(Some("SG")).await;
+        let template = f.state().await;
+        let mut rows = Vec::new();
+        for (tier, status) in [
+            Status::MissingBillingCountry,
+            Status::NonSgReviewRequired,
+            Status::Ready,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for index in 0..65 {
+                let mut row = template.clone();
+                row.id = format!("0000-{tier}-{index:03}");
+                row.owner_id = format!("inactive-{tier}-{index:03}");
+                row.status = status;
+                row.reason = "queue_fixture".into();
+                // All sort before the actionable row in the old mixed queue.
+                row.next_retry_at = Some(chrono::DateTime::<Utc>::UNIX_EPOCH);
+                rows.push(row);
+            }
+        }
+        f.db.collection::<TaxState>("billing_country_tax_states")
+            .insert_many(&rows)
+            .await
+            .unwrap();
+        f.db.collection::<bson::Document>("billing_country_tax_states")
+            .update_one(
+                doc! {"owner_id":&f.owner},
+                doc! {"$set":{"status":bson::to_bson(&actionable).unwrap(),"next_retry_at":null}},
+            )
+            .await
+            .unwrap();
+        country_tax::reconcile_due(&f.db, &f.lago, &f.policy, &f.key, 900)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.state().await.status,
+            Status::Ready,
+            "actionable {actionable:?} starved behind 195 rows"
+        );
+        assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+        assert_eq!(
+            f.db.collection::<TaxState>("billing_country_tax_states")
+                .count_documents(doc! {"reason":"queue_fixture"})
+                .await
+                .unwrap(),
+            195
+        );
+        f.claim_released().await;
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn country_periodic_ready_and_excluded_rows_emit_no_noop_audits_or_revisions() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.run().await;
+    let before = f.state().await;
+    let audits = f.audit_count().await;
+    for status in [Status::MissingBillingCountry, Status::NonSgReviewRequired] {
+        let mut row = before.clone();
+        row.id = Uuid::new_v4().to_string();
+        row.owner_id = Uuid::new_v4().to_string();
+        row.status = status;
+        row.reason = "excluded_noop_fixture".into();
+        row.next_retry_at = Some(chrono::DateTime::<Utc>::UNIX_EPOCH);
+        f.db.collection::<TaxState>("billing_country_tax_states")
+            .insert_one(row)
+            .await
+            .unwrap();
+    }
+    for _ in 0..2 {
+        f.expire_retry().await;
+        let reads = f.remote.lock().unwrap().reads.len();
+        assert_eq!(
+            country_tax::reconcile_due(&f.db, &f.lago, &f.policy, &f.key, 900)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            f.remote.lock().unwrap().reads.len() > reads,
+            "Ready must still verify live provider policy"
+        );
+        let after = f.state().await;
+        assert_eq!(after.status, Status::Ready);
+        assert_eq!(after.reason, before.reason);
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(
+            after.effective_tax_fingerprint,
+            before.effective_tax_fingerprint
+        );
+        assert!(after.next_retry_at.unwrap() >= Utc::now() + Duration::seconds(895));
+        assert_eq!(f.audit_count().await, audits);
+        assert_eq!(
+            f.db.collection::<TaxState>("billing_country_tax_states")
+                .count_documents(doc! {"reason":"excluded_noop_fixture","revision":before.revision})
+                .await
+                .unwrap(),
+            2
+        );
+        f.claim_released().await;
+    }
+    assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_concurrent_human_hold_wins_over_read_only_provider_error() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.run().await;
+    f.expire_retry().await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let on_enter = entered.clone();
+    let on_resume = resume.clone();
+    let app = Router::new().fallback(move || {
+        let entered = on_enter.clone();
+        let resume = on_resume.clone();
+        async move {
+            entered.notify_one();
+            resume.notified().await;
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let gated = LagoClient::new(
+        format!("http://{address}"),
+        "synthetic-read-only-key".into(),
+    )
+    .unwrap();
+    let (result, ()) = tokio::join!(
+        country_tax::reconcile_owner(&f.db, &gated, &f.owner, &f.policy, &f.key, 900),
+        async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+                .await
+                .unwrap();
+            f.save(Some("US")).await;
+            assert_eq!(f.state().await.status, Status::CountryChangeReviewRequired);
+            resume.notify_one();
+        }
+    );
+    assert!(matches!(
+        result,
+        Err(AppError::BillingProviderUnavailable(_))
+    ));
+    let held = f.state().await;
+    assert_eq!(held.status, Status::CountryChangeReviewRequired);
+    assert_eq!(held.country.as_deref(), Some("US"));
+    assert_eq!(held.managed_country.as_deref(), Some("SG"));
+    f.claim_released().await;
+    server.abort();
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_definitive_receipt_readback_error_keeps_provenance_without_quiet_lock() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    {
+        let mut s = f.remote.lock().unwrap();
+        s.fail_post = true;
+        s.commit_before_failure = true;
+    }
+    f.run().await;
+    let op = f.state().await.pending_operation.unwrap();
+    f.expire_retry().await;
+    f.remote.lock().unwrap().customer_status = Some(503);
+    assert!(matches!(
+        country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900).await,
+        Err(AppError::BillingProviderUnavailable(_))
+    ));
+    let after = f.state().await;
+    assert_eq!(after.status, Status::ProviderRetryPending);
+    assert_eq!(after.pending_operation, Some(op.clone()));
+    assert_eq!(after.managed_country.as_deref(), Some("SG"));
+    assert_eq!(after.managed_tax_code.as_deref(), Some("sg_gst_9"));
+    f.claim_released().await;
+    // A later acquisition (or process restart) must retain the durable
+    // matching-receipt knowledge even if receipt GET itself is now unavailable.
+    f.remote.lock().unwrap().receipt_status = Some(503);
+    f.expire_retry().await;
+    assert!(matches!(
+        country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900).await,
+        Err(AppError::BillingProviderUnavailable(_))
+    ));
+    let repeated = f.state().await;
+    assert_eq!(repeated.pending_operation, Some(op));
+    assert_eq!(repeated.managed_country.as_deref(), Some("SG"));
+    assert!(repeated.next_retry_at.unwrap() < Utc::now() + Duration::seconds(70));
+    f.claim_released().await;
+    {
+        let mut remote = f.remote.lock().unwrap();
+        remote.customer_status = None;
+        remote.receipt_status = None;
+    }
+    f.expire_retry().await;
+    f.run().await;
+    assert_eq!(f.state().await.status, Status::Ready);
+    assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_committed_refresh_replay_error_has_no_new_uncertain_tax_write_fence() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    {
+        let mut s = f.remote.lock().unwrap();
+        s.fail_post = true;
+        s.commit_before_failure = true;
+        s.draft_refresh_pending = true;
+    }
+    f.run().await;
+    let op = f.state().await.pending_operation.unwrap();
+    f.expire_retry().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path(
+            "/api/v1/nyxid/customer_tax_assignments",
+        ))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .mount(&f.provider)
+        .await;
+    f.run().await;
+    let after = f.state().await;
+    assert_eq!(after.status, Status::ProviderRetryPending);
+    assert_eq!(after.pending_operation, Some(op));
+    assert_eq!(after.managed_country.as_deref(), Some("SG"));
+    assert_eq!(after.managed_tax_code.as_deref(), Some("sg_gst_9"));
+    assert!(after.next_retry_at.unwrap() < Utc::now() + Duration::seconds(70));
+    f.claim_released().await;
+    let requests = f.provider.received_requests().await.unwrap();
+    assert_eq!(
+        requests.iter().filter(|r| r.method == "POST").count(),
+        2,
+        "unknown original write and exactly one committed refresh replay"
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_admin404_same_eligible_context_replays_only_original_operation() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.remote.lock().unwrap().fail_post = true;
+    f.run().await;
+    let op = f.state().await.pending_operation.unwrap();
+    f.expire_retry().await;
+    f.hold(Status::TaxConfigConflict).await;
+    f.remote.lock().unwrap().fail_post = false;
+    f.reverify().await.unwrap();
+    let after = f.state().await;
+    assert_eq!(after.status, Status::Ready);
+    assert!(after.pending_operation.is_none());
+    assert_eq!(after.managed_country.as_deref(), Some("SG"));
+    {
+        let remote = f.remote.lock().unwrap();
+        assert_eq!(remote.posts.len(), 2);
+        assert_eq!(remote.posts[0], serde_json::to_value(&op).unwrap());
+        assert_eq!(
+            remote.posts[1], remote.posts[0],
+            "admin404 must preserve exact ID and body"
+        );
+    }
+    f.claim_released().await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_cold_owner_transient_failure_persists_retry_and_due_converges() {
+    for failure in ["tax_config", "capability"] {
+        let f = Fixture::new().await;
+        // Real flag-off profile writer models a pre-rollout owner: no country
+        // state has ever been created, while profile and wallet are legitimate.
+        profile::save(
+            &f.db,
+            &f.owner,
+            ProfileUpdate {
+                customer_type: BillingCustomerType::Individual,
+                legal_name: None,
+                registration_number: None,
+                tax_id: None,
+                address: Some(BillingAddress {
+                    line1: None,
+                    line2: None,
+                    city: None,
+                    state: None,
+                    postal_code: None,
+                    country: "SG".into(),
+                }),
+            },
+            &f.actor,
+            &f.key,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.db.collection::<TaxState>("billing_country_tax_states")
+                .count_documents(doc! {"owner_id":&f.owner})
+                .await
+                .unwrap(),
+            0
+        );
+        if failure == "tax_config" {
+            f.remote.lock().unwrap().customer_status = Some(503);
+        } else {
+            f.remote.lock().unwrap().capability_status = Some(503);
+        }
+        assert!(matches!(
+            country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900).await,
+            Err(AppError::BillingProviderUnavailable(_))
+        ));
+        let retry = f.state().await;
+        assert_eq!(retry.status, Status::ProviderRetryPending);
+        assert_eq!(retry.revision, 1);
+        assert!(retry.next_retry_at.is_some());
+        assert!(retry.pending_operation.is_none());
+        f.claim_released().await;
+        {
+            let mut remote = f.remote.lock().unwrap();
+            remote.customer_status = None;
+            remote.capability_status = None;
+        }
+        f.expire_retry().await;
+        assert_eq!(
+            country_tax::reconcile_due(&f.db, &f.lago, &f.policy, &f.key, 900)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(f.state().await.status, Status::Ready);
+        assert_eq!(f.remote.lock().unwrap().posts.len(), 1);
+        f.claim_released().await;
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn country_receipt404_replay_refuses_policy_drift_and_full_coverage_in_both_paths() {
+    for change in [
+        "tax_code",
+        "tax_rate",
+        "plan_coverage",
+        "all_charge_coverage",
+    ] {
+        for path in ["ordinary", "admin"] {
+            let mut f = Fixture::new().await;
+            f.save(Some("SG")).await;
+            f.remote.lock().unwrap().fail_post = true;
+            f.run().await;
+            let op = f.state().await.pending_operation.unwrap();
+            f.expire_retry().await;
+            match change {
+                "tax_code" => f.policy.tax_code = Some("sg_gst_new".into()),
+                "tax_rate" => {
+                    f.policy.expected_rate_percent = Some("10".parse().unwrap());
+                    f.remote.lock().unwrap().definition_rate = Some("10".into());
+                }
+                "plan_coverage" => {
+                    f.remote.lock().unwrap().plan_taxes =
+                        vec![json!({"code":"operator_plan_0","name":"Full plan policy","rate":"0"})]
+                }
+                "all_charge_coverage" => {
+                    f.remote.lock().unwrap().charges = vec![
+                        json!({"billable_metric_code":"metric","taxes":[{"code":"operator_charge_0","name":"Full charge policy","rate":"0"}]}),
+                    ]
+                }
+                _ => unreachable!(),
+            }
+            f.remote.lock().unwrap().fail_post = false;
+            if path == "admin" {
+                f.hold(Status::TaxConfigConflict).await;
+                let error = f.reverify().await.unwrap_err();
+                assert!(
+                    matches!(error,AppError::Conflict(ref reason) if reason.contains("pending_operation_receipt_not_definitive")),
+                    "{change}: {error:?}"
+                );
+            } else {
+                f.run().await;
+            }
+            let held = f.state().await;
+            assert_eq!(held.status, Status::TaxConfigConflict, "{change}/{path}");
+            assert_eq!(held.pending_operation, Some(op.clone()));
+            assert!(held.managed_country.is_none());
+            let requests = f.provider.received_requests().await.unwrap();
+            assert_eq!(
+                requests.iter().filter(|r| r.method == "POST").count(),
+                1,
+                "{change}/{path}: no second POST is eligible"
+            );
+            assert_eq!(
+                f.remote.lock().unwrap().posts,
+                vec![serde_json::to_value(op).unwrap()]
+            );
+            f.claim_released().await;
+            f.db.drop().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn country_managed_country_change_holds_in_profile_transaction_before_ready() {
+    for country in [None, Some("US")] {
+        let f = Fixture::new().await;
+        f.save(Some("SG")).await;
+        {
+            let mut remote = f.remote.lock().unwrap();
+            remote.fail_post = true;
+            remote.commit_before_failure = true;
+        }
+        f.run().await;
+        f.expire_retry().await;
+        f.remote.lock().unwrap().customer_status = Some(503);
+        assert!(matches!(
+            country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900).await,
+            Err(AppError::BillingProviderUnavailable(_))
+        ));
+        let before = f.state().await;
+        assert_eq!(before.status, Status::ProviderRetryPending);
+        assert!(
+            before.verified_country.is_none(),
+            "fixture must never have reached Ready"
+        );
+        assert_eq!(before.managed_country.as_deref(), Some("SG"));
+        assert!(before.pending_operation.is_some());
+        let requests = f.remote.lock().unwrap().reads.len();
+        for _ in 0..2 {
+            f.save(country).await;
+            let after = f.state().await;
+            assert_eq!(after.status, Status::CountryChangeReviewRequired);
+            assert_eq!(after.country.as_deref(), country);
+            assert_eq!(after.managed_country, before.managed_country);
+            assert_eq!(after.pending_operation, before.pending_operation);
+            assert!(matches!(
+                country_tax::require_ready(&f.db, &f.wallet).await,
+                Err(AppError::BillingProviderUnavailable(_))
+            ));
+        }
+        f.run().await;
+        assert_eq!(
+            f.remote.lock().unwrap().reads.len(),
+            requests,
+            "immediate hold cannot perform provider work"
+        );
+        f.claim_released().await;
+        f.db.drop().await.unwrap();
+    }
+}

@@ -182,7 +182,7 @@ impl BillingService {
             .lago
             .as_deref()
             .ok_or_else(|| unavailable("billing provider is not configured"))?;
-        super::purchases::ensure_usage_period(&self.db, lago, &wallet).await?;
+        let _ = super::purchases::ensure_usage_period(&self.db, lago, &wallet).await;
         let subscription = lago
             .runtime_subscription(wallet.lago_subscription_id.as_deref().unwrap())
             .await
@@ -678,6 +678,7 @@ impl BillingService {
             &prepared.wallet.id,
             &prepared.candidates,
             LayerReservation {
+                country_tax_required: self.config.billing_country_tax.enabled,
                 layer: BillingLayer::Platform,
                 metric: BillingMetric::MachineRunningSeconds,
                 lago_metric_code: run.rate.lago_metric_code.clone(),

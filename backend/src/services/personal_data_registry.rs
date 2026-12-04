@@ -1231,6 +1231,22 @@ pub static ENTRIES: &[Entry] = &[
         why: "billing_invoice_fx_snapshots retains invoice identity and exact numeric USD/SGD presentation and correction history; no mutable buyer or seller details.",
     },
     Entry {
+        collection: "billing_country_tax_states",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("billing"),
+        export_selector: ExportSelector::Person("owner_id"),
+        why: "billing_country_tax_states retains prospective owner-scoped ISO country readiness and provider-operation metadata; deleted on erasure or organization deletion, with no buyer names, address, UEN or GST ID.",
+    },
+    Entry {
+        collection: "billing_lago_customer_claims",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "billing_lago_customer_claims contains only transient common per-owner outbound profile/country coordination and is deleted on erasure or organization deletion.",
+    },
+    Entry {
         collection: "billing_profiles",
         owner: OwnerSelector::Fields(&["owner_id"]),
         erasure: Erasure::LocalInventory,
