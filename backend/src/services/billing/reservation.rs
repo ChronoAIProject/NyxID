@@ -22,7 +22,6 @@ use super::lago_client::{Entitlement, LagoApi};
 use super::route_context::BillingRouteContext;
 
 const RECOVERY_BATCH_SIZE: i64 = 100;
-const SETTLEMENT_LOCK_RETRIES: usize = 4;
 const SETTLEMENT_STRANDED_AFTER_SECS: i64 = 30;
 const SETTLEMENT_RETRY_BASE_SECS: i64 = 30;
 const SETTLEMENT_RETRY_MAX_SECS: i64 = 30 * 60;
@@ -121,6 +120,9 @@ pub async fn gate_and_reserve(
     let layers = estimate_layer_reservations(db, ctx, rate_cache_ttl_secs).await?;
     // Best effort before the transaction: benefit-only admissions must survive
     // tax provider outages. Wallet funding checks freshness in the transaction.
+    if wallet.stripe_enrollment.is_some() {
+        super::purchases::ensure_usage_period(db, lago, &wallet).await?;
+    }
     let _ = super::taxes::ensure_fresh(db, lago, &wallet, rate_cache_ttl_secs).await;
     let result = if ctx.managed_admission.is_some() {
         crate::services::managed_execution_service::validate_reserved_rates(ctx, &layers)?;
@@ -171,7 +173,8 @@ pub async fn try_reserve_prepaid(
                                 {
                                     "$add": [
                                         "$pending_lago_debits",
-                                        { "$ifNull": ["$pending_topup_expiry_credits", 0_i64] }
+                                        { "$ifNull": ["$pending_topup_expiry_credits", 0_i64] },
+                                        { "$ifNull": ["$pending_transfer_out_credits", 0_i64] }
                                     ]
                                 }
                             ]
@@ -224,6 +227,10 @@ pub async fn apply_settlement_for_row(
     row: &UsageMeterRow,
     actual_credits: Credits,
 ) -> AppResult<bool> {
+    let _turn = match row.wallet_id.as_deref() {
+        Some(wallet) => Some(super::contention::wallet_turn(db, wallet).await),
+        None => None,
+    };
     let usage_rows = db.collection::<UsageMeterRow>(USAGE_METER);
     if row.released {
         if let Some(wallet_id) = row.wallet_id.as_deref() {
@@ -368,7 +375,8 @@ async fn ensure_wallet_settlement_lock(
     lock: &WalletSettlementLock,
 ) -> AppResult<()> {
     let wallets = db.collection::<Document>(BILLING_WALLET);
-    for _ in 0..SETTLEMENT_LOCK_RETRIES {
+    let mut budget = super::contention::Budget::new();
+    loop {
         let update = wallets
             .update_one(
                 doc! {
@@ -391,13 +399,29 @@ async fn ensure_wallet_settlement_lock(
             return Ok(());
         }
 
-        let Some(active) = load_wallet_settlement_lock(db, wallet_id, owner_id).await? else {
-            continue;
-        };
-        if active.row_id == lock.row_id {
-            return Ok(());
+        if let Some(active) = load_wallet_settlement_lock(db, wallet_id, owner_id).await? {
+            if active.row_id == lock.row_id {
+                return Ok(());
+            }
+            if let Err(error) =
+                complete_wallet_settlement_lock(db, wallet_id, owner_id, &active).await
+            {
+                if !super::contention::retryable(&error) {
+                    return Err(error);
+                }
+                tracing::debug!("Wallet settlement helper is waiting for its owner");
+            } else {
+                // The helper cleared an operation. Compete for the free slot
+                // immediately, retaining the same attempt and deadline limits.
+                if budget.retry_immediately() {
+                    continue;
+                }
+                break;
+            }
         }
-        complete_wallet_settlement_lock(db, wallet_id, owner_id, &active).await?;
+        if !budget.retry().await {
+            break;
+        }
     }
 
     Err(super::recovery_batch::waiting(AppError::Internal(format!(
@@ -460,10 +484,10 @@ async fn complete_wallet_settlement_lock(
             .await?
             > 0;
         if !released {
-            return Err(AppError::Internal(format!(
+            return Err(super::recovery_batch::waiting(AppError::Internal(format!(
                 "billing wallet settlement lock references unfinished usage row {}",
                 lock.row_id
-            )));
+            ))));
         }
     }
 
@@ -916,6 +940,9 @@ pub(crate) async fn recover_retryable_settlements_at(
                 Ok(true) => stats.recovered += 1,
                 Ok(false) => {}
                 Err(error) => {
+                    if super::recovery_batch::is_wait(&error) {
+                        return Err(error);
+                    }
                     match record_settlement_failure(db, &claimed, now).await? {
                         SettlementFailureDisposition::RetryScheduled(_) => stats.retried += 1,
                         SettlementFailureDisposition::DeadLettered(_) => stats.dead_lettered += 1,
@@ -1095,8 +1122,9 @@ pub(crate) async fn estimate_layer_reservations(
             {
                 return Err(super::model_tariffs::unavailable("rate_changed"));
             }
-            component.max_quantity
+            ctx.model_component_ceiling(component)
         } else if !ctx.has_native_text_bound()
+            && !ctx.has_llm_token_bound(metric)
             && (layer == BillingLayer::Resale
                 || (ctx.platform_components.is_empty() && metric.is_legacy()))
         {
@@ -1418,6 +1446,7 @@ mod tests {
         BillingWallet {
             snapshot_generation: 0,
             tax_generation: 0,
+            stripe_enrollment: None,
             tax_guard_token: None,
             id: Uuid::new_v4().to_string(),
             owner_id: owner_id.to_string(),
@@ -1429,6 +1458,8 @@ mod tests {
             reserved_credits: crate::models::credits::Credits::from_whole(0),
             pending_lago_debits: crate::models::credits::Credits::from_whole(0),
             pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+            pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+            active_wallet_transfer: None,
             has_payment_instrument: false,
             overdraft_cap_credits: crate::models::credits::Credits::from_whole(0),
             suspended: false,

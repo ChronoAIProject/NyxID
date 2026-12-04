@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api-client";
 import type {
+  OrgRole,
   CreateOrgRequest,
   OrgListItem,
   OrgListResponse,
@@ -173,6 +174,38 @@ export function useRedeemInvite() {
       void queryClient.invalidateQueries({ queryKey: orgsQueryKeys.list() });
       void queryClient.invalidateQueries({ queryKey: ["user-services"] });
       void queryClient.invalidateQueries({ queryKey: ["keys"] });
+    },
+  });
+}
+
+interface PendingInvitation {
+  id: string;
+  org_id: string;
+  org_name: string;
+  role: OrgRole;
+  expires_at: string;
+}
+
+export function usePendingOrgInvitations() {
+  return useQuery({
+    queryKey: [...orgsQueryKeys.all, "invitations"],
+    queryFn: () => api.get<PendingInvitation[]>("/orgs/me/invitations"),
+  });
+}
+
+export function useMembershipDecision() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (action: { kind: "accept" | "decline" | "leave"; id: string }) => {
+      const id = encodeURIComponent(action.id);
+      return api.post(action.kind === "leave" ? `/orgs/${id}/leave` : `/orgs/me/invitations/${id}/${action.kind}`, {});
+    },
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: orgsQueryKeys.all }),
+        queryClient.invalidateQueries({ queryKey: ["user-services"] }),
+        queryClient.invalidateQueries({ queryKey: ["keys"] }),
+      ]);
     },
   });
 }

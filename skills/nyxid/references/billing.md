@@ -140,7 +140,7 @@ or upstream behavior. Verify those independently before enabling access.
 ```sh
 nyxid billing wallet --owner-id "$OWNER_UUID" --output json
 nyxid billing wallet --provision --owner-id "$OWNER_UUID"
-nyxid billing topup --amount-credits 5 --open
+nyxid billing topup --amount-credits 20 --open
 nyxid admin credits grant issue --user "$PILOT_UUID_OR_EMAIL" --amount 5 --service telnyx-platform --reason "Attended Telnyx pilot" --output json > grant.json
 nyxid admin credits grant list --user "$PILOT_UUID_OR_EMAIL" --output json
 nyxid admin credits grant revoke "$GRANT_UUID"
@@ -251,3 +251,8 @@ It shows service/credential-class token quantities and exact gross, wallet,
 grant and allowance costs. Compare an attended window with provider usage; it
 cannot provide per-execution settlement evidence. Public tariff list rates do
 not prove vendor invoice parity.
+
+Stripe credit packs are untaxed prepayments. The Stripe purchase document is a
+prepayment receipt, not a tax invoice; GST is charged on wallet-funded usage on
+the monthly Lago usage tax invoice. See [Stripe credit purchases](../../../docs/BILLING_OPERATIONS.md#stripe-owned-credit-purchases)
+for enrollment, payment-review holds, refunds and merchant acceptance.

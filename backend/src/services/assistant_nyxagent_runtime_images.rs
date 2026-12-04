@@ -91,17 +91,25 @@ impl ToolImages {
         row: &AssistantConversation,
         credential: &AssistantCredential,
         policy: Option<BillingRoutePolicy>,
+        expected_window: Option<&str>,
     ) -> Result<bool, TurnError> {
         self.parts.clear();
         self.note.clear();
         self.pending.clear();
-        let refreshed = if row.collaboration.is_some() {
+        let retained = super::super::execution_permission_dispatch::proposals::retained_turn(row);
+        let refreshed = if retained {
+            super::super::assistant_turn_restart::validate_replay(&state.db, row, expected_window)
+                .await
+        } else if row.collaboration.is_some() {
             crate::services::collaboration_group_service::runtime::refresh(&state.db, row).await
         } else {
             engine::get(&state.db, &row.user_id, &row.id).await
         };
         let current = match refreshed {
             Ok(current) => current,
+            Err(error) if retained => {
+                return Err(super::retained_guard_error(error, "image_prepare"));
+            }
             Err(_) => {
                 tracing::warn!("Optional tool image preparation could not read the conversation");
                 return Ok(false);
@@ -298,6 +306,101 @@ pub(crate) async fn renew(
         json!({"turn_id":turn.turn_id,"continuation":round,"reason":"tool_images","image_round":round}),
     );
     Ok(())
+}
+
+pub(super) fn image_rejected(error: &TurnError) -> bool {
+    error.code == "image_input_unsupported"
+        || error.upstream_code.as_deref() == Some("image_input_unsupported")
+}
+
+pub(super) async fn settle_pdf_request(
+    state: &AppState,
+    row: &AssistantConversation,
+    pdf: &mut uploads::pdf_vision::Delivery,
+    unavailable: Option<&str>,
+    completed: bool,
+) -> Result<(), TurnError> {
+    if pdf.settle_request(unavailable, completed) {
+        record_pdf_outcomes(state, row, &pdf.reports).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn record_pdf_outcomes(
+    state: &AppState,
+    row: &AssistantConversation,
+    reports: &[(String, crate::models::assistant_upload::PdfCoverage)],
+) -> Result<(), TurnError> {
+    if reports.is_empty() {
+        return Ok(());
+    }
+    let Some(turn) = row.active_turn.as_ref() else {
+        return Err(TurnError::internal("cancelled", "turn_missing"));
+    };
+    let db = state.db.clone();
+    let conversation_id = row.id.clone();
+    let user_id = row.user_id.clone();
+    let turn_id = turn.turn_id.clone();
+    let fence = engine::WorkerFence::matching(row, doc! {"active_turn.stop_requested": false})
+        .map_err(|_| TurnError::internal("cancelled", "stop"))?;
+    let reports = reports.to_vec();
+    let mut session = db
+        .client()
+        .start_session()
+        .await
+        .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
+    let result = session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let operation: AppResult<()> = async {
+                // Serialize with Stop, settlement and same-turn worker reclaim.
+                let now = bson::DateTime::now();
+                let started_after = bson::DateTime::from_chrono(
+                    Utc::now() - chrono::Duration::seconds(engine::ACTIVE_TURN_TTL_SECS),
+                );
+                let mut filter = fence.clone();
+                filter.insert("$or", bson::to_bson(&[
+                    doc! {"active_turn.lease_expires_at": {"$gt": now}},
+                    doc! {"active_turn.lease_expires_at": bson::Bson::Null,
+                          "active_turn.started_at": {"$gt": started_after}},
+                ]).map_err(|_| AppError::Internal("PDF coverage fence encoding failed".into()))?);
+                let touched = db
+                    .collection::<bson::Document>(
+                        crate::models::assistant_conversation::COLLECTION_NAME,
+                    )
+                    .update_one(filter, doc! {"$currentDate":{"updated_at":true}})
+                    .session(&mut *session)
+                    .await?;
+                if touched.matched_count != 1 {
+                    return Err(AppError::AssistantTurnRequired);
+                }
+                for (id, pdf) in &reports {
+                    let value = mongodb::bson::to_bson(pdf)
+                        .map_err(|_| AppError::Internal("PDF coverage encoding failed".into()))?;
+                    let update = doc! {"$set":{"attachments.$.pdf":value}};
+                    db.collection::<mongodb::bson::Document>(
+                        crate::models::assistant_message::COLLECTION_NAME,
+                    )
+                    .update_one(
+                        doc! {"user_id":&user_id,"conversation_id":&conversation_id,"turn_id":&turn_id,"role":{"$ne":"assistant"},"attachments.id":id},
+                        update,
+                    )
+                    .session(&mut *session)
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            crate::services::api_key_mutation_service::transaction_result(operation)
+        })
+        .await
+        .map_err(crate::services::api_key_mutation_service::map_transaction_error);
+    match result {
+        Ok(()) => Ok(()),
+        Err(AppError::AssistantTurnRequired) => Err(TurnError::internal("cancelled", "stop")),
+        Err(_) => Err(TurnError::internal("assistant_unavailable", "prepare")),
+    }
 }
 
 #[cfg(test)]

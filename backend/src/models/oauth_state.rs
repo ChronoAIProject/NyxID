@@ -6,13 +6,40 @@ use super::bson_datetime;
 pub const COLLECTION_NAME: &str = "oauth_states";
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct PendingOAuthCallback {
+    pub id: String,
+    pub encrypted_code: String,
+    /// Unmarked persisted callbacks use the contextual v3 format.
+    #[serde(default = "pending_callback_context_version")]
+    pub context_version: i32,
+    /// Normalized RFC 6749 error; no provider-controlled description is retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_error: Option<String>,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub expires_at: DateTime<Utc>,
+}
+
+fn pending_callback_context_version() -> i32 {
+    3
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apex_issuing_app: Option<super::user_api_key::OAuthIssuingApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apex_revision: Option<i64>,
     #[serde(rename = "_id")]
     pub id: String,
     pub user_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_context: Option<crate::models::service_change_event::HistoryContext>,
     pub provider_config_id: String,
+    /// Absent for device flows and launches from older replicas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_proof_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_callback: Option<PendingOAuthCallback>,
     pub code_verifier: Option<String>,
     /// Outbound provider authorization parameter; independent of popup correlation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,7 +120,11 @@ mod tests {
     #[test]
     fn bson_roundtrip() {
         let state = OAuthState {
+            apex_issuing_app: None,
+            apex_revision: None,
             history_context: crate::services::service_history::context::current(),
+            launch_proof_hash: None,
+            pending_callback: None,
             id: uuid::Uuid::new_v4().to_string(),
             user_id: uuid::Uuid::new_v4().to_string(),
             provider_config_id: uuid::Uuid::new_v4().to_string(),
@@ -134,7 +165,11 @@ mod tests {
     #[test]
     fn bson_roundtrip_device_code_flow() {
         let state = OAuthState {
+            apex_issuing_app: None,
+            apex_revision: None,
             history_context: crate::services::service_history::context::current(),
+            launch_proof_hash: None,
+            pending_callback: None,
             id: uuid::Uuid::new_v4().to_string(),
             user_id: uuid::Uuid::new_v4().to_string(),
             provider_config_id: uuid::Uuid::new_v4().to_string(),
@@ -168,7 +203,11 @@ mod tests {
         let sa_id = uuid::Uuid::new_v4().to_string();
         let redirect = "/admin/service-accounts/some-sa-id".to_string();
         let state = OAuthState {
+            apex_issuing_app: None,
+            apex_revision: None,
             history_context: crate::services::service_history::context::current(),
+            launch_proof_hash: None,
+            pending_callback: None,
             id: uuid::Uuid::new_v4().to_string(),
             user_id: uuid::Uuid::new_v4().to_string(),
             provider_config_id: uuid::Uuid::new_v4().to_string(),

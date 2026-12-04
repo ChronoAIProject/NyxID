@@ -1,6 +1,7 @@
 pub(crate) mod app_management_observations;
 pub mod assistant_trace;
 pub mod auth;
+pub mod browser_cookies;
 pub mod csrf;
 pub mod rate_limit;
 pub mod request_trace;

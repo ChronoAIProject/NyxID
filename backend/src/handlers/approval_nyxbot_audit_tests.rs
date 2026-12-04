@@ -188,7 +188,8 @@ async fn nyxbot_policy_request_commands() {
         "APPROVAL_REQUEST change=NyxBot count={} {commands:?}",
         commands.len()
     );
-    assert_eq!(commands.len(), 17);
+    // Auto-allow receipts fence the owner, conversation and captured input before commit.
+    assert_eq!(commands.len(), 23);
     let upsert = commands
         .iter()
         .position(|(cmd, coll)| cmd == "findAndModify" && coll == CONFIGS)
@@ -196,10 +197,10 @@ async fn nyxbot_policy_request_commands() {
     assert_eq!(
         &commands[upsert + 1..upsert + 5],
         &[
-            ("insert".into(), INTENTS.into()),
-            ("commitTransaction".into(), "".into()),
             ("update".into(), GRANTS.into()),
             ("update".into(), REQUESTS.into()),
+            ("insert".into(), INTENTS.into()),
+            ("commitTransaction".into(), "".into()),
         ]
     );
     assert_eq!(f.rows(INTENTS).await.len(), 1);

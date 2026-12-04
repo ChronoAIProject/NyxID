@@ -21,6 +21,7 @@ export const FEATURE_FLAG = {
   // Off permits mobile social first-factor holders to sign in without MFA.
   MOBILE_MFA: "auth:mobile-mfa",
   OAUTH_REFRESH_CLIENT_AUTH: "auth:oauth-refresh-client-auth-v1",
+  STAGING_QR_LOGIN: "auth:staging-qr-login",
   INVITATION_CODE: "auth:invitation-code",
   OAUTH_EXACT_REDIRECTS: "auth:oauth-exact-redirects-v1",
   APP_TOKEN_MANAGEMENT: "auth:app-token-management-v1",
@@ -28,6 +29,7 @@ export const FEATURE_FLAG = {
   MOBILE_NEW_DOMAINS: "mobile:new-domains",
   AI_ASSISTANT: "experimental:ai-assistant",
   BILLING: "experimental:billing",
+  ORG_CREDIT_FUNDING: "experimental:org-credit-funding",
   CMA_SANDBOX_BILLING: "experimental:cma-sandbox-billing",
   CMA_SANDBOX_RATE_SYNC: "experimental:cma-sandbox-rate-sync",
   INFERENCE_PLATFORM_MODELS: "inference:platform-models",
@@ -50,6 +52,8 @@ export const FEATURE_FLAG = {
   SHARED_AGENTS: "assistant:shared-agents",
   // Default off: the Notifications bell, feed, sidebar unread markers and push switches.
   ASSISTANT_NOTIFICATIONS: "assistant:notifications",
+  // Default off: personalised blob avatars, moods and the avatar editor.
+  ASSISTANT_AVATARS: "assistant:avatars",
   MACHINE_CAPABILITIES: "assistant:machine-capabilities",
   ORG_INSTRUCTION: "assistant:org-instruction-v1",
   EXECUTION_PERMISSIONS: "permissions:execution-v1",
@@ -63,6 +67,7 @@ export const FEATURE_FLAG = {
   CHANNEL_GUEST_MEDIA: "assistant:channel-guest-media",
   ATTACHMENT_WRITES: "assistant:attachment-writes",
   AGENT_LEARNING: "assistant:agent-learning",
+  SYSTEM_SKILLS: "assistant:system-skills",
   SKILL_PIN_DISABLE: "assistant:skill-pin-disable",
   // NYX skill template outlines; off by default, piloted per person.
   SKILL_RUNS: "assistant:skill-runs",

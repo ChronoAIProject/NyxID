@@ -63,6 +63,9 @@ pub struct BillingRouteContext {
     pub billing_owner_id: String,
     pub actor_user_id: String,
     pub api_key_id: Option<String>,
+    pub(crate) turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
+    pub(crate) requested_model_label: Option<String>,
+    direct_model_execution: bool,
     pub(crate) assistant_source: Option<String>,
     pub user_service_id: Option<String>,
     pub catalog_service_id: Option<String>,
@@ -84,6 +87,8 @@ pub struct BillingRouteContext {
     pub request_bytes: i64,
     /// Purpose-confined public text execution reserves its bounded full response.
     native_text_bound: Option<(i64, i64, i64)>,
+    llm_token_bound: Option<super::llm_bound::LlmTokenBound>,
+    model_invocation_bound: bool,
     pub requested_images: i64,
     /// Duration reserved before forwarding a voice window. Ordinary routes use zero.
     pub requested_voice_seconds: i64,
@@ -144,6 +149,9 @@ impl BillingRouteContext {
         {
             self.billing_owner_id.clone_from(&chat.user_id);
         }
+        if let Some(chat) = chat.filter(|c| c.user_id == self.billing_owner_id) {
+            self.turn_usage.clone_from(&chat.turn_usage);
+        }
         self
     }
 
@@ -153,6 +161,7 @@ impl BillingRouteContext {
         orchestration: bool,
         model_execution: bool,
     ) -> Self {
+        self.direct_model_execution = model_execution && !verified && !orchestration;
         self.assistant_source = Some(
             if orchestration {
                 "orchestration"
@@ -260,6 +269,9 @@ impl BillingRouteContext {
             actor_user_id,
             api_key_id,
             assistant_source: Some("other".into()),
+            turn_usage: None,
+            requested_model_label: None,
+            direct_model_execution: false,
             org_channel_guest: None,
             user_service_id,
             catalog_service_id,
@@ -293,6 +305,8 @@ impl BillingRouteContext {
             model_tariff: None,
             request_bytes: 0,
             native_text_bound: None,
+            llm_token_bound: None,
+            model_invocation_bound: false,
             requested_images: 1,
             requested_voice_seconds: 0,
             voice_initial_window: false,
@@ -407,6 +421,25 @@ impl BillingRouteContext {
         )))
     }
 
+    pub(crate) fn set_requested_model(&mut self, model: Option<&str>) {
+        if self.direct_model_execution && self.turn_usage.is_none() {
+            self.requested_model_label = model
+                .filter(|s| crate::services::llm_usage_service::valid_model_identifier(s))
+                .map(str::to_owned);
+        }
+    }
+
+    pub(crate) fn capture_requested_model(&mut self, body: &[u8]) {
+        #[derive(serde::Deserialize)]
+        struct Selection<'a> {
+            model: &'a str,
+        }
+        if self.direct_model_execution {
+            let selection = serde_json::from_slice::<Selection<'_>>(body).ok();
+            self.set_requested_model(selection.map(|s| s.model));
+        }
+    }
+
     pub fn with_request_body(mut self, body: Option<&[u8]>) -> Self {
         self.request_bytes = body.map_or(0, |b| i64::try_from(b.len()).unwrap_or(i64::MAX));
         self.requested_images = if self
@@ -421,6 +454,72 @@ impl BillingRouteContext {
             1
         };
         self
+    }
+
+    /// Ordinary text ingress opts in explicitly; dedicated execution keeps its own bounds.
+    pub(crate) fn with_llm_request_bound(
+        mut self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        content_length: Option<u64>,
+        body_limit: usize,
+    ) -> Self {
+        let Some(protocol) = super::llm_bound::protocol(method, path) else {
+            return self.with_request_body(body);
+        };
+        let (bound, images) =
+            super::llm_bound::estimate(protocol, body, content_length, body_limit);
+        self.request_bytes = body.map_or(0, |b| i64::try_from(b.len()).unwrap_or(i64::MAX));
+        self.llm_token_bound = Some(bound);
+        self.requested_images = if self
+            .platform_specs()
+            .any(|(m, _)| m == BillingMetric::Images)
+        {
+            images
+        } else {
+            1
+        };
+        self
+    }
+
+    pub(crate) fn has_llm_token_bound(&self, metric: BillingMetric) -> bool {
+        self.llm_token_bound.is_some()
+            && matches!(
+                metric,
+                BillingMetric::Tokens | BillingMetric::InputTokens | BillingMetric::OutputTokens
+            )
+    }
+
+    /// Only the validated stateless gateway executes one candidate and one invocation.
+    pub(crate) fn with_model_invocation_bound(mut self) -> Self {
+        self.model_invocation_bound = true;
+        self
+    }
+
+    pub(crate) fn model_component_ceiling(
+        &self,
+        component: &crate::models::platform_model_tariff::TariffComponent,
+    ) -> i64 {
+        use crate::models::platform_model_tariff::Selector;
+        let Some(selected) = self
+            .model_tariff
+            .as_ref()
+            .filter(|_| self.model_invocation_bound)
+        else {
+            return component.max_quantity;
+        };
+        let bounds = &selected.tariff().bounds;
+        let ceiling = match component.selector {
+            Selector::Output
+            | Selector::Reasoning
+            | Selector::ImageOutput
+            | Selector::AudioOutput => bounds.max_output_tokens,
+            Selector::Images => bounds.max_images,
+            Selector::Requests => 1,
+            _ => bounds.max_input_tokens,
+        };
+        component.max_quantity.min(ceiling)
     }
 
     pub fn platform_specs(&self) -> impl Iterator<Item = (BillingMetric, &str)> {
@@ -471,6 +570,14 @@ impl BillingRouteContext {
                 | BillingMetric::SandboxMemoryMibSeconds
                 | BillingMetric::SandboxDiskGibSeconds => 0,
             };
+        }
+        if let Some(bound) = self.llm_token_bound {
+            match metric {
+                BillingMetric::Tokens => return bound.input.saturating_add(bound.output),
+                BillingMetric::InputTokens => return bound.input,
+                BillingMetric::OutputTokens => return bound.output,
+                _ => {}
+            }
         }
         if self.requested_voice_seconds > 0 {
             return match metric {
@@ -534,7 +641,9 @@ mod tests {
         use crate::services::assistant_acknowledgement_service::ChatAuthority;
         let mut chat = ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
+            channel_guest: None,
             platform_model_context: None,
             automation_work: None,
             execution_group_id: None,
@@ -614,7 +723,9 @@ mod tests {
         use crate::services::assistant_acknowledgement_service::ChatAuthority;
         let chat = ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
+            channel_guest: None,
             platform_model_context: None,
             automation_work: None,
             execution_group_id: None,
@@ -683,6 +794,23 @@ mod tests {
             assert_eq!(row.assistant_source.as_deref(), Some(expected));
         }
     }
+    #[test]
+    fn model_readout_accepts_only_a_direct_callers_selected_identifier() {
+        for (verified, outer, execution, expected) in [
+            (true, false, true, None),
+            (false, true, true, None),
+            (false, false, false, None),
+            (false, false, true, Some("chosen-name")),
+        ] {
+            let mut ctx = context_for(CredentialClass::UserOwned)
+                .with_assistant_provenance(verified, outer, execution);
+            ctx.capture_requested_model(br#"{"model":"chosen-name"}"#);
+            assert_eq!(ctx.requested_model_label.as_deref(), expected);
+            ctx.capture_requested_model(br#"{"response":{"model":"reported-name"}}"#);
+            assert!(ctx.requested_model_label.is_none());
+        }
+    }
+
     fn context_for(credential_class: CredentialClass) -> BillingRouteContext {
         let billing = ServiceBilling {
             managed_execution: None,

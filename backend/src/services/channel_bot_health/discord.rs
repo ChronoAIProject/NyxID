@@ -1,4 +1,4 @@
-//! Read-only intake evidence. Selection is never connection or delivery proof.
+//! Intake evidence sampled by the native status sweep and projected by health reads.
 use std::collections::{HashMap, HashSet};
 
 use bson::{Document, doc};
@@ -18,46 +18,96 @@ pub const RELAY_STOPPED: &str = "discord_relay_stopped";
 pub const RELAY_BLOCKED: &str = "discord_relay_blocked";
 pub const RELAY_UNCONFIRMED: &str = "discord_relay_unconfirmed";
 pub const NATIVE_UNCONFIRMED: &str = "discord_native_intake_unconfirmed";
+pub const NATIVE_CONNECTION_DOWN: &str = "discord_native_connection_down";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Intake {
     pub receiving_side: &'static str,
     pub state: String,
     pub code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_connection_failure: Option<AttemptFailure>,
     pub block_reason: Option<&'static str>,
     pub handed_over_at: Option<String>,
     pub last_inbound_at: Option<String>,
 }
 
-pub(super) fn project(
+#[derive(Clone, Debug, Serialize)]
+pub struct AttemptFailure {
+    pub code: String,
+    pub at: String,
+}
+
+fn native_intake(channel: Option<&NyxbotChannel>) -> Intake {
+    let evidence = channel.and_then(|c| {
+        c.gateway_intake
+            .as_ref()
+            .filter(|i| Some(&i.binding_id) == c.binding_id.as_ref())
+    });
+    let last = evidence.and_then(|i| {
+        i.last_inbound_at
+            .filter(|at| i.handed_over_at.is_none_or(|handover| *at >= handover))
+    });
+    Intake {
+        receiving_side: "native_gateway",
+        state: if last.is_some() {
+            "event_observed"
+        } else {
+            "unconfirmed"
+        }
+        .into(),
+        code: last.is_none().then_some(NATIVE_UNCONFIRMED),
+        block_reason: None,
+        last_connection_failure: None,
+        handed_over_at: evidence.and_then(|i| i.handed_over_at.map(|at| at.to_rfc3339())),
+        last_inbound_at: last.map(|at| at.to_rfc3339()),
+    }
+}
+
+pub(crate) fn project(
     bot: &ChannelBot,
     channel: Option<&NyxbotChannel>,
     block: Option<&'static str>,
     live_lease: bool,
 ) -> Intake {
-    if native(channel) {
-        let evidence = channel.and_then(|c| {
-            c.gateway_intake
-                .as_ref()
-                .filter(|i| Some(&i.binding_id) == c.binding_id.as_ref())
-        });
-        let last = evidence.and_then(|i| {
-            i.last_inbound_at
-                .filter(|at| i.handed_over_at.is_none_or(|handover| *at >= handover))
-        });
-        return Intake {
-            receiving_side: "native_gateway",
-            state: if last.is_some() {
-                "event_observed"
-            } else {
-                "unconfirmed"
-            }
-            .into(),
-            code: last.is_none().then_some(NATIVE_UNCONFIRMED),
-            block_reason: None,
-            handed_over_at: evidence.and_then(|i| i.handed_over_at.map(|at| at.to_rfc3339())),
-            last_inbound_at: last.map(|t| t.to_rfc3339()),
+    if let Some(row) = channel.filter(|row| native(Some(row))) {
+        let mut intake = native_intake(Some(row));
+        if !crate::services::nyxbot_gateway_source::ready(row) {
+            return intake;
+        }
+        let same_source = |binding: &str, remote: &str, bot_id: &str| {
+            row.binding_id.as_deref() == Some(binding)
+                && row.gateway_channel_id.as_deref() == Some(remote)
+                && matches!(&row.gateway_source, Some(GatewaySource::Discord { bot_id: source }) if source == bot_id && source == &bot.platform_bot_id)
         };
+        let observation = row.gateway_discord_connection.as_ref().filter(|saved| {
+            same_source(&saved.binding_id, &saved.gateway_channel_id, &saved.bot_id)
+        });
+        if observation.is_some_and(|saved| saved.down) {
+            intake.state = "connection_down".into();
+            intake.code = Some(NATIVE_CONNECTION_DOWN);
+        }
+        let evidence = row
+            .gateway_intake
+            .as_ref()
+            .filter(|i| row.binding_id.as_ref() == Some(&i.binding_id));
+        if let Some(attempt) = row.gateway_discord_attempt.as_ref().filter(|failure| {
+            same_source(
+                &failure.binding_id,
+                &failure.gateway_channel_id,
+                &failure.bot_id,
+            ) && !observation.is_some_and(|saved| !saved.down && saved.observed_at >= failure.at)
+                && !evidence.is_some_and(|i| {
+                    i.last_inbound_at >= Some(failure.at) || i.handed_over_at > Some(failure.at)
+                })
+        }) && let Some(code) = &attempt.failure_code
+        {
+            intake.last_connection_failure = Some(AttemptFailure {
+                code: code.clone(),
+                at: attempt.at.to_rfc3339(),
+            });
+        }
+        return intake;
     }
     let state = bot
         .diagnostics
@@ -78,6 +128,7 @@ pub(super) fn project(
         state: state.into(),
         code,
         block_reason: block,
+        last_connection_failure: None,
         handed_over_at: None,
         last_inbound_at: bot.diagnostics.last_inbound_at.map(|t| t.to_rfc3339()),
     }
@@ -197,6 +248,7 @@ pub async fn load(db: &Database, bots: &[ChannelBot]) -> AppResult<HashMap<Strin
                     state: "not_enabled".into(),
                     code: None,
                     block_reason: None,
+                    last_connection_failure: None,
                     handed_over_at: None,
                     last_inbound_at: bot.diagnostics.last_inbound_at.map(|at| at.to_rfc3339()),
                 },
@@ -286,6 +338,28 @@ fn release_block_reason(row: &Document) -> &'static str {
 }
 
 pub fn advice(intake: &Intake) -> Option<super::Recommendation> {
+    if matches!(
+        intake.code,
+        Some(NATIVE_UNCONFIRMED | NATIVE_CONNECTION_DOWN)
+    ) && let Some(failure) = &intake.last_connection_failure
+    {
+        let guidance = match failure.code.as_str() {
+            "disallowed_intents" => {
+                "Check Message Content Intent in Discord Developer Portal > Bot > Privileged Gateway Intents. Verified apps need Discord approval."
+            }
+            "authentication_failed" | "discovery_unauthorized" => {
+                "Check the bot token for this Discord application."
+            }
+            _ => "Ask a gateway administrator to inspect native Discord intake.",
+        };
+        return Some(super::advice(
+            "contact_admin",
+            format!(
+                "The Agent Event Gateway reported a failed Discord connection attempt at {} ({}). {guidance}",
+                failure.at, failure.code
+            ),
+        ));
+    }
     let (action, text) = match intake.code? {
         RELAY_BLOCKED if intake.block_reason == Some("readiness_unavailable") => (
             "contact_admin",
@@ -293,7 +367,7 @@ pub fn advice(intake: &Intake) -> Option<super::Recommendation> {
         ),
         RELAY_BLOCKED if intake.block_reason == Some("create_outcome_unconfirmed") => (
             "contact_admin",
-            "NyxID could not confirm whether the gateway created this bot connection. The gateway currently reports it as not found, but cannot yet confirm the record was never created. NyxID keeps checking automatically, up to one hour apart. Relay intake stays paused until cleanup is confirmed and the 90-second safety drain finishes, so a second Discord session cannot start.",
+            "The gateway reports this connection as missing and cannot yet confirm the record was never created. NyxID keeps checking automatically, up to one hour apart. Ask a platform administrator to review the release using the link to this bot’s NyxID page and verify with the gateway that the original request can no longer complete. Relay intake stays paused until cleanup is confirmed and the 90-second drain finishes, so a second Discord session cannot start.",
         ),
         RELAY_BLOCKED if intake.block_reason == Some("preserved") => (
             "contact_admin",
@@ -342,6 +416,10 @@ pub fn advice(intake: &Intake) -> Option<super::Recommendation> {
             "verify",
             "Discord relay intake is not confirmed connected. Check the reported state, bot token, Message Content Intent and channel permissions. A stale connected report is not live connection proof.",
         ),
+        NATIVE_CONNECTION_DOWN => (
+            "contact_admin",
+            "The Agent Event Gateway reports that its native Discord connection is down or stale. Ask an administrator to check CMA native intake and restore the connection. NyxID retains this channel’s native assignment.",
+        ),
         NATIVE_UNCONFIRMED => (
             "contact_admin",
             "Intake is assigned to the native Agent Event Gateway, but no authenticated event is confirmed for this hand-over. Gateway selection does not confirm connection health. Send a message and ask an administrator to check CMA native intake; NyxID has not switched this bot back to relay.",
@@ -351,9 +429,14 @@ pub fn advice(intake: &Intake) -> Option<super::Recommendation> {
     Some(super::advice(action, text.into()))
 }
 
+pub const INTAKE_CODES: &[&str] = &[
+    RELAY_STOPPED,
+    RELAY_BLOCKED,
+    RELAY_UNCONFIRMED,
+    NATIVE_UNCONFIRMED,
+    NATIVE_CONNECTION_DOWN,
+];
+
 pub fn is_intake_code(code: &str) -> bool {
-    matches!(
-        code,
-        RELAY_STOPPED | RELAY_BLOCKED | RELAY_UNCONFIRMED | NATIVE_UNCONFIRMED
-    )
+    INTAKE_CODES.contains(&code)
 }

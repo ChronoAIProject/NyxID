@@ -19,7 +19,7 @@ use std::{
 };
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use mongodb::{
     ClientSession, Database, IndexModel,
     bson::{self, Document, doc},
@@ -48,6 +48,7 @@ use crate::{
             PushState, SourceType,
         },
         assistant_settings::NotificationPushPreferences,
+        guest_approval_refusal::COLLECTION_NAME as GUEST_NOTIFICATIONS,
         nyxbot_channel::{COLLECTION_NAME as CHANNELS, THREADS_COLLECTION_NAME as CHANNEL_THREADS},
         org_channel::MESSAGES as ORG_CHANNEL_MESSAGES,
         org_membership::COLLECTION_NAME as ORG_MEMBERSHIPS,
@@ -307,8 +308,39 @@ async fn creation_push_plan(
 // Indexes
 // ---------------------------------------------------------------------------
 
+fn feed_collection(source: &NotificationSource) -> &'static str {
+    if source.source_type == SourceType::AgentGrants {
+        GUEST_NOTIFICATIONS
+    } else {
+        COLLECTION_NAME
+    }
+}
+
 pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
-    let collection = db.collection::<Document>(COLLECTION_NAME);
+    for collection_name in [COLLECTION_NAME, GUEST_NOTIFICATIONS] {
+        ensure_feed_indexes(db, collection_name).await?;
+    }
+    db.collection::<Document>(PUSH_SOURCES)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"sent_at": 1})
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(std::time::Duration::from_secs(3600))
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(PUSH_SOURCES)
+        .create_index(IndexModel::builder().keys(doc! {"user_id": 1}).build())
+        .await?;
+    ensure_worker_state(db).await?;
+    Ok(())
+}
+
+async fn ensure_feed_indexes(db: &Database, collection_name: &str) -> mongodb::error::Result<()> {
+    let collection = db.collection::<Document>(collection_name);
     collection
         .create_index(
             IndexModel::builder()
@@ -395,22 +427,6 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                 .build(),
         )
         .await?;
-    db.collection::<Document>(PUSH_SOURCES)
-        .create_index(
-            IndexModel::builder()
-                .keys(doc! {"sent_at": 1})
-                .options(
-                    IndexOptions::builder()
-                        .expire_after(std::time::Duration::from_secs(3600))
-                        .build(),
-                )
-                .build(),
-        )
-        .await?;
-    db.collection::<Document>(PUSH_SOURCES)
-        .create_index(IndexModel::builder().keys(doc! {"user_id": 1}).build())
-        .await?;
-    ensure_worker_state(db).await?;
     Ok(())
 }
 
@@ -526,7 +542,7 @@ async fn record_in_session(
     };
     let mut document = bson::to_document(&row)
         .map_err(|_| AppError::Internal("Notification serialization failed".into()))?;
-    let collection = db.collection::<Document>(COLLECTION_NAME);
+    let collection = db.collection::<Document>(feed_collection(&row.source));
     if !coalesced {
         collection
             .update_one(doc! {"_id": &row.id}, doc! {"$setOnInsert": document})
@@ -566,6 +582,36 @@ async fn record_in_session(
         .session(&mut *session)
         .await?;
     Ok(())
+}
+
+pub(crate) async fn record_guest_refusal(
+    db: &Database,
+    session: &mut ClientSession,
+    recipient: &str,
+    agent: &str,
+    service: &str,
+) -> AppResult<()> {
+    record_in_session(
+        db,
+        session,
+        NewRow {
+            user_id: recipient,
+            kind: NotificationKind::AgentUpdate,
+            source: NotificationSource {
+                source_type: SourceType::AgentGrants,
+                id: deterministic_id(agent, service),
+                agent_id: Some(agent.into()),
+                refusal_service_id: Some(service.into()),
+                ..Default::default()
+            },
+            id: None,
+            outcome: None,
+            reason: Some(super::guest_approval_refusal_service::REASON.into()),
+            card_expires_at: None,
+            push: PushPlan::Pending,
+        },
+    )
+    .await
 }
 
 /// The run is the write fence. Trigger deletion writes every non-terminal run in
@@ -698,6 +744,7 @@ pub async fn record_turn_settled_in_session(
         .and_then(|channel| channel.org_execution.as_ref())
         .is_some_and(|execution| execution.guest);
     if (turn.notifications_enabled != Some(true) && !org_guest)
+        || super::channel_guest_access::is_hosted_conversation_namespace(&row.id)
         || row.guest_model_setup
         || row.collaboration.is_some()
         || row.group_id.is_some()
@@ -973,7 +1020,9 @@ pub async fn record_card_pending_in_session(
     card: &AssistantAcknowledgement,
     conversation: &AssistantConversation,
 ) -> AppResult<()> {
-    if card.status != "pending" {
+    if card.status != "pending"
+        || super::channel_guest_access::is_hosted_conversation_namespace(&conversation.id)
+    {
         return Ok(());
     }
     let audience = conversation
@@ -1432,7 +1481,7 @@ pub fn reason_copy(code: &str) -> String {
         "continuation_limit_exceeded" => "The run reached its continuation limit.".into(),
         "coordinator_protocol_unsupported" => "The run used an unsupported completion protocol.".into(),
         code if code.starts_with("push_") => automation::message(code).into(),
-        code => TurnError::new(code).message,
+        code => TurnError::new(code).message.to_string(),
     }
 }
 
@@ -1446,6 +1495,7 @@ fn rfc3339(at: DateTime<Utc>) -> String {
 
 #[derive(Clone, Debug, Default)]
 pub struct ListQuery {
+    pub include_agent_grants: bool,
     pub cursor: Option<String>,
     pub limit: usize,
     pub unread_only: bool,
@@ -1476,6 +1526,9 @@ pub struct NotificationActor {
     pub id: Option<String>,
     pub name: String,
     pub display_name: Option<String>,
+    /// Agent actors only; absent means clients derive the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<super::assistant_avatar_service::AvatarView>,
     pub kind: Option<String>,
 }
 
@@ -1486,6 +1539,7 @@ impl NotificationActor {
             id: None,
             name: "NyxID".into(),
             display_name: None,
+            avatar: None,
             kind: None,
         }
     }
@@ -1555,6 +1609,7 @@ pub async fn list(state: &AppState, user_id: &str, query: &ListQuery) -> AppResu
     let as_of = Utc::now();
     let limit = query.limit.clamp(1, MAX_LIST_LIMIT);
     let mut filter = doc! {fields::USER_ID: user_id};
+    filter.extend(public_notification_sources());
     if query.unread_only {
         filter.insert("unread", true);
     }
@@ -1585,12 +1640,26 @@ pub async fn list(state: &AppState, user_id: &str, query: &ListQuery) -> AppResu
     if !clauses.is_empty() {
         filter.insert("$and", clauses);
     }
+    let page_size = limit as i64 + 1;
+    let page = vec![
+        doc! {"$match": filter},
+        doc! {"$sort": {"updated_at": -1, "_id": -1}},
+        doc! {"$limit": page_size},
+    ];
+    let mut pipeline = page;
+    if query.include_agent_grants {
+        let guest_page = pipeline.clone();
+        pipeline.extend([
+            doc! {"$unionWith": {"coll": GUEST_NOTIFICATIONS, "pipeline": guest_page}},
+            doc! {"$sort": {"updated_at": -1, "_id": -1}},
+            doc! {"$limit": page_size},
+        ]);
+    }
     let mut rows: Vec<AssistantNotification> = state
         .db
-        .collection(COLLECTION_NAME)
-        .find(filter)
-        .sort(doc! {"updated_at": -1, "_id": -1})
-        .limit(limit as i64 + 1)
+        .collection::<Document>(COLLECTION_NAME)
+        .aggregate(pipeline)
+        .with_type()
         .await?
         .try_collect()
         .await?;
@@ -1928,6 +1997,14 @@ async fn load_lookups(
             agent_ids.insert(id.to_owned());
         }
     }
+    let mut agent_projection = doc! {"_id": 1, "name": 1, "display_name": 1, "avatar": 1, "kind": 1, "destroyed_at": 1, "user_id": 1};
+    if rows
+        .iter()
+        .any(|row| row.source.source_type == SourceType::AgentGrants)
+    {
+        agent_projection.insert("guest_approval_refusals", 1);
+        agent_projection.insert("grants", 1);
+    }
     let agents = if agent_ids.is_empty() {
         HashMap::new()
     } else {
@@ -1936,7 +2013,7 @@ async fn load_lookups(
                 db,
                 AGENTS,
                 doc! {"_id": {"$in": ids(&agent_ids)}},
-                doc! {"_id": 1, "name": 1, "display_name": 1, "kind": 1, "destroyed_at": 1},
+                agent_projection,
             )
             .await?,
         )
@@ -1991,6 +2068,18 @@ async fn load_lookups(
     );
     org_ids.extend(groups.values().filter_map(org_of_group));
     org_ids.extend(channels.values().filter_map(org_of_channel));
+    org_ids.extend(
+        rows.iter()
+            .filter(|row| row.source.source_type == SourceType::AgentGrants)
+            .filter_map(|row| {
+                agents
+                    .get(row.source.agent_id.as_deref()?)?
+                    .get_str("user_id")
+                    .ok()
+            })
+            .filter(|owner| *owner != user_id)
+            .map(str::to_owned),
+    );
     let (memberships, active_orgs): (HashMap<String, String>, HashSet<String>) =
         if org_ids.is_empty() {
             (HashMap::new(), HashSet::new())
@@ -2275,6 +2364,65 @@ fn build_source(
         return Built::Purge;
     }
     match row.kind {
+        NotificationKind::AgentUpdate if source.source_type == SourceType::AgentGrants => {
+            let Some((agent_id, service_id)) = source
+                .agent_id
+                .as_deref()
+                .zip(source.refusal_service_id.as_deref())
+            else {
+                return Built::Purge;
+            };
+            let Some(agent) = lookups.agents.get(agent_id) else {
+                return Built::Purge;
+            };
+            if agent.get_datetime("destroyed_at").is_ok() {
+                return Built::Purge;
+            }
+            let Some(owner) = agent.get_str("user_id").ok() else {
+                return Built::Hidden;
+            };
+            if owner != user_id && !lookups.org_admin(owner) {
+                return Built::Hidden;
+            }
+            let granted = agent.get_document("grants").ok().is_some_and(|grants| {
+                ["service_ids", "platform_service_ids"].iter().any(|field| {
+                    grants
+                        .get_array(field)
+                        .is_ok_and(|ids| ids.iter().any(|id| id.as_str() == Some(service_id)))
+                })
+            });
+            if !granted {
+                return Built::Purge;
+            }
+            let Some(signal) = agent
+                .get_document("guest_approval_refusals")
+                .ok()
+                .and_then(|signals| signals.get_document(service_id).ok())
+            else {
+                return Built::Purge;
+            };
+            let service = signal.get_str("service_name").unwrap_or(service_id);
+            let method = signal.get_str("method").unwrap_or("HTTP");
+            let template = signal
+                .get_str("path_template")
+                .unwrap_or("(unlisted route)");
+            let url = AssistantPage::AgentDetails {
+                agent: agent_id,
+                tab: super::assistant_links::AGENT_DETAILS_GRANTS,
+            }
+            .url(frontend);
+            let preview = preview_text(&format!(
+                "{service} · {method} {template}. Allow this operation with a service rule or change the connection owner’s approval setting."
+            ));
+            ready(item(
+                row,
+                service.into(),
+                "Guest call refused for approval".into(),
+                preview,
+                url,
+                resolved,
+            ))
+        }
         NotificationKind::ChatUpdate if source.lane.is_some() => {
             // Organization channel lane: the row references the chat's public
             // transcript only; a guest's hidden lane is never read.
@@ -2642,6 +2790,11 @@ fn agent_identity(lookups: &Lookups, id: &str) -> Option<NotificationActor> {
             .ok()
             .filter(|name| !name.trim().is_empty())
             .map(|name| label(name, 80)),
+        avatar: agent
+            .get_document("avatar")
+            .ok()
+            .and_then(|avatar| bson::from_document(avatar.clone()).ok())
+            .map(|avatar| super::assistant_avatar_service::AvatarView::from(&avatar)),
         kind: Some(kind.to_owned()),
     })
 }
@@ -2654,6 +2807,15 @@ fn build(
     lookups: &Lookups,
     now: DateTime<Utc>,
 ) -> Built {
+    if super::channel_guest_access::is_hosted_conversation_namespace(&row.source.id)
+        || row
+            .source
+            .conversation_id
+            .as_deref()
+            .is_some_and(super::channel_guest_access::is_hosted_conversation_namespace)
+    {
+        return Built::Hidden;
+    }
     let mut built = build_source(user_id, frontend, row, lookups, now);
     if let Built::Item { item, .. } = &mut built {
         let source = &row.source;
@@ -2700,6 +2862,7 @@ fn build(
                 id: source.trigger_id.clone(),
                 name: item.title.clone(),
                 display_name: None,
+                avatar: None,
                 kind: None,
             }
         } else {
@@ -2727,6 +2890,7 @@ fn build(
                             id: message.get_str("author_user_id").ok().map(str::to_owned),
                             name: label(name, 80),
                             display_name: None,
+                            avatar: None,
                             kind: None,
                         };
                     }
@@ -2751,7 +2915,7 @@ pub async fn resolve_items(
     let lookups = load_lookups(db, user_id, &rows).await?;
     let now = Utc::now();
     let mut items = Vec::with_capacity(rows.len());
-    let mut purge_ids = Vec::new();
+    let mut purge_ids = HashMap::<String, Vec<String>>::new();
     let mut resolve: HashMap<&'static str, Vec<String>> = HashMap::new();
     for row in &rows {
         match build(user_id, &state.config.frontend_url, row, &lookups, now) {
@@ -2764,13 +2928,16 @@ pub async fn resolve_items(
                 }
                 items.push(*built);
             }
-            Built::Purge => purge_ids.push(row.id.clone()),
+            Built::Purge => purge_ids
+                .entry(feed_collection(&row.source).into())
+                .or_default()
+                .push(row.id.clone()),
             Built::Hidden => {}
         }
     }
-    if !purge_ids.is_empty() {
-        db.collection::<Document>(COLLECTION_NAME)
-            .delete_many(doc! {"_id": {"$in": purge_ids}, fields::USER_ID: user_id})
+    for (collection, ids) in purge_ids {
+        db.collection::<Document>(&collection)
+            .delete_many(doc! {"_id": {"$in": ids}, fields::USER_ID: user_id})
             .await?;
     }
     for (label, ids) in resolve {
@@ -2821,10 +2988,21 @@ fn lookup_by_id(from: &str, local: &str, as_: &str, projection: Document) -> Doc
     }}
 }
 
+fn public_notification_sources() -> Document {
+    doc! {
+        fields::SOURCE_CONVERSATION_ID: super::channel_guest_access::exclude_hosted_conversations(),
+        fields::SOURCE_ID: super::channel_guest_access::exclude_hosted_conversations(),
+    }
+}
+
 /// The summary's live access check, mirroring [`Lookups`] inside the single
 /// aggregate: every referenced parent is joined by id and the person's
 /// current membership is joined for organization-owned sources.
-fn summary_pipeline(user_id: &str, now: bson::DateTime) -> Vec<Document> {
+fn summary_pipeline(
+    user_id: &str,
+    now: bson::DateTime,
+    include_agent_grants: bool,
+) -> Vec<Document> {
     let needs_decision = NotificationKind::NeedsDecision.as_str();
     let missing_or_null = |field: &str| doc! {"$in": [{"$type": field}, ["missing", "null"]]};
     let present = |array: &str| doc! {"$gt": [{"$size": array}, 0]};
@@ -2893,7 +3071,7 @@ fn summary_pipeline(user_id: &str, now: bson::DateTime) -> Vec<Document> {
         thread_ok,
         {"$switch": {"branches": [
             {"case": {"$eq": ["$source.lane", LANE_ORG_GUEST]},
-             "then": {"$and": [{"$eq": ["$chan0.user_id", user_id]}, org_active.clone(), admin_ok]}},
+             "then": {"$and": [{"$eq": ["$chan0.user_id", user_id]}, org_active.clone(), admin_ok.clone()]}},
         ], "default": conv_ok.clone()}},
     ]};
     let run_ok = doc! {"$and": [
@@ -2922,6 +3100,12 @@ fn summary_pipeline(user_id: &str, now: bson::DateTime) -> Vec<Document> {
         {"$gt": ["$card0.expires_at", now]},
     ]};
     let visible = doc! {"$switch": {"branches": [
+        {"case": {"$eq": ["$source.type", "agent_grants"]}, "then": {"$and": [
+            present("$specialist"), missing_or_null("$specialist0.destroyed_at"),
+            {"$or": [{"$eq": ["$specialist0.user_id", user_id]}, {"$and": [org_active, admin_ok]}]},
+            {"$in": ["$source.refusal_service_id", {"$concatArrays": [{"$ifNull": ["$specialist0.grants.service_ids", []]}, {"$ifNull": ["$specialist0.grants.platform_service_ids", []]}]}]},
+            {"$ne": [{"$type": {"$getField": {"field": "$source.refusal_service_id", "input": "$specialist0.guest_approval_refusals"}}}, "missing"]},
+        ]}},
         {"case": {"$eq": ["$kind", needs_decision]}, "then": card_ok},
         {"case": {"$in": ["$kind", [
             NotificationKind::AutomationResult.as_str(),
@@ -2932,17 +3116,26 @@ fn summary_pipeline(user_id: &str, now: bson::DateTime) -> Vec<Document> {
         {"case": {"$eq": ["$kind", NotificationKind::GroupMention.as_str()]}, "then": grp_ok.clone()},
     ], "default": {"$cond": [missing_or_null("$source.group_id"), conv_ok, grp_ok]}}};
     let org_of = doc! {"$ifNull": [
-        "$conv0.agent_owner_id",
+        "$specialist0.user_id", "$conv0.agent_owner_id",
         {"$ifNull": ["$grp0.user_id", "$chan0.org_specialist.org_id"]},
     ]};
-    vec![
-        doc! {"$match": {
-            fields::USER_ID: user_id, "unread": true, "resolved_at": bson::Bson::Null,
-            "$or": [
-                {fields::KIND: {"$ne": needs_decision}},
-                {"card_expires_at": {"$gt": now}},
-            ],
-        }},
+    let mut filter = public_notification_sources();
+    filter.extend(doc! {
+        fields::USER_ID: user_id, "unread": true, "resolved_at": bson::Bson::Null,
+        "$or": [
+            {fields::KIND: {"$ne": needs_decision}},
+            {"card_expires_at": {"$gt": now}},
+        ],
+    });
+    let mut pipeline = vec![doc! {"$match": &filter}];
+    if include_agent_grants {
+        pipeline.push(doc! {"$unionWith": {"coll": GUEST_NOTIFICATIONS, "pipeline": [
+            {"$match": filter},
+            lookup_by_id(AGENTS, fields::SOURCE_AGENT_ID, "specialist", doc! {"user_id":1,"destroyed_at":1,"grants":1,"guest_approval_refusals":1}),
+            {"$set":{"specialist0":{"$first":"$specialist"}}}
+        ]}});
+    }
+    pipeline.extend([
         lookup_by_id(
             CONVERSATIONS,
             fields::SOURCE_CONVERSATION_ID,
@@ -3051,13 +3244,18 @@ fn summary_pipeline(user_id: &str, now: bson::DateTime) -> Vec<Document> {
                 {"$limit": SUMMARY_SOURCES as i64 + 1},
             ],
         }},
-    ]
+    ]);
+    pipeline
 }
 
 /// One aggregate: unseen active rows (timed-out cards excluded) whose source
 /// the person can still see, unseen pending decisions, and a bounded
 /// per-source breakdown for sidebar dots.
-pub async fn summary(db: &Database, user_id: &str) -> AppResult<Summary> {
+pub async fn summary(
+    db: &Database,
+    user_id: &str,
+    include_agent_grants: bool,
+) -> AppResult<Summary> {
     let mut by_kind: BTreeMap<String, i64> = NotificationKind::ALL
         .into_iter()
         .map(|kind| (kind.as_str().to_owned(), 0))
@@ -3065,7 +3263,7 @@ pub async fn summary(db: &Database, user_id: &str) -> AppResult<Summary> {
     let now = bson_date(Utc::now());
     let mut cursor = db
         .collection::<Document>(COLLECTION_NAME)
-        .aggregate(summary_pipeline(user_id, now))
+        .aggregate(summary_pipeline(user_id, now, include_agent_grants))
         .await?;
     let Some(result) = cursor.try_next().await? else {
         return Ok(Summary {
@@ -3130,6 +3328,7 @@ pub enum ReadScope {
     /// Everything that was already there when the person looked.
     All {
         before: DateTime<Utc>,
+        include_agent_grants: bool,
     },
 }
 
@@ -3137,7 +3336,8 @@ pub enum ReadScope {
 pub async fn mark_read(db: &Database, user_id: &str, scope: ReadScope) -> AppResult<u64> {
     let now = Utc::now();
     let mut filter = doc! {fields::USER_ID: user_id, "unread": true};
-    match scope {
+    filter.extend(public_notification_sources());
+    let include_agent_grants = match scope {
         ReadScope::Ids(ids) => {
             if ids.is_empty() || ids.len() > MAX_READ_IDS {
                 return Err(AppError::BadRequest(format!(
@@ -3145,6 +3345,7 @@ pub async fn mark_read(db: &Database, user_id: &str, scope: ReadScope) -> AppRes
                 )));
             }
             filter.insert("_id", doc! {"$in": ids});
+            true // A push tap can acknowledge the specific row it opened.
         }
         ReadScope::Source { source_type, id } => {
             let mut matches = vec![doc! {
@@ -3159,22 +3360,31 @@ pub async fn mark_read(db: &Database, user_id: &str, scope: ReadScope) -> AppRes
                 SourceType::Group | SourceType::CollaborationGroup => {
                     matches.push(doc! {fields::SOURCE_GROUP_ID: &id});
                 }
-                SourceType::ChannelChat | SourceType::Trigger => {}
+                SourceType::ChannelChat | SourceType::Trigger | SourceType::AgentGrants => {}
             }
             filter.insert("$or", matches);
+            source_type == SourceType::AgentGrants
         }
-        ReadScope::All { before } => {
+        ReadScope::All {
+            before,
+            include_agent_grants,
+        } => {
             filter.insert("updated_at", doc! {"$lte": bson_date(before)});
+            include_agent_grants
         }
+    };
+    let update = doc! {"$set": {"unread": false, "read_at": bson_date(now)}};
+    let mut count = 0;
+    for collection in
+        std::iter::once(COLLECTION_NAME).chain(include_agent_grants.then_some(GUEST_NOTIFICATIONS))
+    {
+        count += db
+            .collection::<Document>(collection)
+            .update_many(filter.clone(), update.clone())
+            .await?
+            .modified_count;
     }
-    Ok(db
-        .collection::<Document>(COLLECTION_NAME)
-        .update_many(
-            filter,
-            doc! {"$set": {"unread": false, "read_at": bson_date(now)}},
-        )
-        .await?
-        .modified_count)
+    Ok(count)
 }
 
 // ---------------------------------------------------------------------------
@@ -3199,27 +3409,27 @@ fn push_source_slot(row: &AssistantNotification) -> String {
 /// Compare-and-set the push barrier on a queued or claimed row.
 async fn push_transition(
     db: &Database,
-    id: &str,
+    row: &AssistantNotification,
     from: &[&str],
     attempt: Option<&str>,
     set: Document,
 ) -> AppResult<bool> {
-    let mut filter = doc! {"_id": id, "push.state": {"$in": from}};
+    let mut filter = doc! {"_id": &row.id, "push.state": {"$in": from}};
     if let Some(attempt) = attempt {
         filter.insert("push.attempt", attempt);
     }
     Ok(db
-        .collection::<Document>(COLLECTION_NAME)
+        .collection::<Document>(feed_collection(&row.source))
         .update_one(filter, doc! {"$set": set})
         .await?
         .matched_count
         == 1)
 }
 
-async fn push_skip(db: &Database, id: &str, code: &str) -> AppResult<()> {
+async fn push_skip(db: &Database, row: &AssistantNotification, code: &str) -> AppResult<()> {
     push_transition(
         db,
-        id,
+        row,
         &["pending", "retrying"],
         None,
         doc! {"push.state": "skipped", "push.code": code},
@@ -3270,6 +3480,7 @@ pub(crate) async fn claim_push(db: &Database, row: &AssistantNotification) -> Ap
     let mut session = db.client().start_session().await?;
     let work_db = db.clone();
     let row_id = row.id.clone();
+    let collection = db.collection::<AssistantNotification>(feed_collection(&row.source));
     session
         .start_transaction()
         .and_run2(async move |session| {
@@ -3278,8 +3489,7 @@ pub(crate) async fn claim_push(db: &Database, row: &AssistantNotification) -> Ap
                 let now = Utc::now();
                 let attempt = Uuid::new_v4().to_string();
                 // Due now: queued, or a retry whose time has come.
-                let Some(current) = db
-                    .collection::<AssistantNotification>(COLLECTION_NAME)
+                let Some(current) = collection
                     .find_one(doc! {"_id": &row_id, "$or": [
                         {"push.state": "pending"},
                         {"push.state": "retrying", "push.retry_at": {"$lte": bson_date(now)}},
@@ -3291,7 +3501,7 @@ pub(crate) async fn claim_push(db: &Database, row: &AssistantNotification) -> Ap
                 };
                 crate::services::erasure_admission::fence_in_session(db, &current.user_id, session)
                     .await?;
-                let rows = db.collection::<Document>(COLLECTION_NAME);
+                let rows = collection.clone_with_type::<Document>();
                 let settle =
                     |set: Document| rows.update_one(doc! {"_id": &current.id}, doc! {"$set": set});
                 if current.resolved_at.is_some() || !current.unread {
@@ -3458,7 +3668,7 @@ pub(crate) async fn requeue_claimed(db: &Database, claimed: &ClaimedPush) -> App
             let db = &work_db;
             let operation: AppResult<()> = async {
                 let row = &claimed.row;
-                db.collection::<Document>(COLLECTION_NAME)
+                db.collection::<Document>(feed_collection(&row.source))
                     .update_one(
                         doc! {"_id": &row.id, "push.state": "sending",
                         "push.attempt": &claimed.attempt},
@@ -3536,14 +3746,7 @@ pub(crate) async fn settle_push(
             false,
         ),
     };
-    push_transition(
-        db,
-        &claimed.row.id,
-        &["sending"],
-        Some(&claimed.attempt),
-        set,
-    )
-    .await?;
+    push_transition(db, &claimed.row, &["sending"], Some(&claimed.attempt), set).await?;
     // A refusal or unavailability is a definite non-send: the reservations
     // return whether or not the barrier CAS still matched.
     if release {
@@ -3677,8 +3880,8 @@ fn note(first_error: &mut Option<AppError>, result: AppResult<()>) {
 /// for the next sweep; one person's failure never blocks another's rows.
 pub async fn sweep_with<F, Fut>(state: &AppState, send: F) -> AppResult<()>
 where
-    F: Fn(String, String, String, HashMap<String, String>) -> Fut,
-    Fut: std::future::Future<Output = Result<automation::Outcome, &'static str>>,
+    F: Fn(String, String, String, HashMap<String, String>) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<automation::Outcome, &'static str>> + Send,
 {
     sweep_with_concurrency(state, PUSH_CONCURRENCY, send).await
 }
@@ -3689,8 +3892,8 @@ async fn sweep_with_concurrency<F, Fut>(
     send: F,
 ) -> AppResult<()>
 where
-    F: Fn(String, String, String, HashMap<String, String>) -> Fut,
-    Fut: std::future::Future<Output = Result<automation::Outcome, &'static str>>,
+    F: Fn(String, String, String, HashMap<String, String>) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<automation::Outcome, &'static str>> + Send,
 {
     let Some(_work) = state.shutdown.background() else {
         return Ok(());
@@ -3698,7 +3901,7 @@ where
     with_worker_lease(
         &state.db,
         PUSH_WORKER_TIMEOUT,
-        sweep_batch(state, concurrency, send),
+        sweep_batch(state, concurrency, send).boxed(),
     )
     .await
 }
@@ -3760,10 +3963,40 @@ where
     released
 }
 
+async fn due_pushes(db: &Database, now: DateTime<Utc>) -> AppResult<Vec<AssistantNotification>> {
+    let mut pending: Vec<AssistantNotification> = Vec::new();
+    for collection in [
+        db.collection::<AssistantNotification>(COLLECTION_NAME),
+        db.collection::<AssistantNotification>(GUEST_NOTIFICATIONS),
+    ] {
+        // A claim older than the window is ambiguous and never resent.
+        collection
+            .update_many(
+                doc! {"push.state": "sending", "push.claimed_at": {"$lte": bson_date(now - Duration::minutes(PUSH_SENDING_STALE_MINUTES))}},
+                doc! {"$set": {"push.state": "unknown", "push.code": "push_delivery_unknown"}},
+            )
+            .await?;
+        let rows: Vec<AssistantNotification> = collection
+            .find(doc! {"$or": [
+                {"push.state": "pending"},
+                {"push.state": "retrying", "push.retry_at": {"$lte": bson_date(now)}},
+            ]})
+            .sort(doc! {"created_at": 1})
+            .limit(PUSH_BATCH)
+            .await?
+            .try_collect()
+            .await?;
+        pending.extend(rows);
+    }
+    pending.sort_by_key(|row| row.created_at);
+    pending.truncate(PUSH_BATCH as usize);
+    Ok(pending)
+}
+
 async fn sweep_batch<F, Fut>(state: &AppState, concurrency: usize, send: F) -> AppResult<()>
 where
-    F: Fn(String, String, String, HashMap<String, String>) -> Fut,
-    Fut: std::future::Future<Output = Result<automation::Outcome, &'static str>>,
+    F: Fn(String, String, String, HashMap<String, String>) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<automation::Outcome, &'static str>> + Send,
 {
     let deadline = tokio::time::Instant::now() + PUSH_SWEEP_TIMEOUT;
     let db = &state.db;
@@ -3775,25 +4008,7 @@ where
             resolution_update(now, "expired"),
         )
         .await?;
-    // A claim older than the window is ambiguous and never resent.
-    db.collection::<Document>(COLLECTION_NAME)
-        .update_many(
-            doc! {"push.state": "sending",
-            "push.claimed_at": {"$lte": bson_date(now - Duration::minutes(PUSH_SENDING_STALE_MINUTES))}},
-            doc! {"$set": {"push.state": "unknown", "push.code": "push_delivery_unknown"}},
-        )
-        .await?;
-    let pending: Vec<AssistantNotification> = db
-        .collection(COLLECTION_NAME)
-        .find(doc! {"$or": [
-            {"push.state": "pending"},
-            {"push.state": "retrying", "push.retry_at": {"$lte": bson_date(now)}},
-        ]})
-        .sort(doc! {"created_at": 1})
-        .limit(PUSH_BATCH)
-        .await?
-        .try_collect()
-        .await?;
+    let pending = due_pushes(db, now).boxed().await?;
     let mut flags: HashMap<String, bool> = HashMap::new();
     let mut preferences: HashMap<String, NotificationPushPreferences> = HashMap::new();
     let mut due: Vec<(String, Vec<AssistantNotification>)> = Vec::new();
@@ -3803,10 +4018,7 @@ where
         // and enforces seen/limit/cap gates authoritatively.
         // A failed cheap skip leaves the row due; it is recorded, not fatal.
         if row.resolved_at.is_some() || !row.unread {
-            note(
-                &mut first_error,
-                push_skip(db, &row.id, "already_seen").await,
-            );
+            note(&mut first_error, push_skip(db, &row, "already_seen").await);
             continue;
         }
         let user = row.user_id.clone();
@@ -3824,7 +4036,7 @@ where
             },
         };
         if !enabled {
-            note(&mut first_error, push_skip(db, &row.id, "flag_off").await);
+            note(&mut first_error, push_skip(db, &row, "flag_off").await);
             continue;
         }
         let preference = match preferences.get(&user) {
@@ -3849,7 +4061,7 @@ where
         if !push_preferred(&preference, push_kind(&row)) {
             note(
                 &mut first_error,
-                push_skip(db, &row.id, "preference_off").await,
+                push_skip(db, &row, "preference_off").await,
             );
             continue;
         }
@@ -3863,7 +4075,7 @@ where
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        match prepare_for_person(state, &user, rows).await {
+        match prepare_for_person(state, &user, rows).boxed().await {
             Ok(rows) => prepared.extend(rows),
             Err(error) => {
                 tracing::warn!(target: "nyxid::assistant_notifications", user_id = %user,
@@ -3872,12 +4084,11 @@ where
             }
         }
     }
-    let mut deliveries = futures::stream::iter(
-        prepared
-            .into_iter()
-            .map(|(row, built)| deliver_one(state, &send, row, built, deadline)),
-    )
-    .buffer_unordered(concurrency);
+    let jobs: Vec<_> = prepared
+        .into_iter()
+        .map(|(row, built)| deliver_one(state, &send, row, built, deadline))
+        .collect();
+    let mut deliveries = futures::stream::iter(jobs).buffer_unordered(concurrency);
     while let Some(result) = deliveries.next().await {
         note(&mut first_error, result);
     }
@@ -3914,7 +4125,7 @@ async fn prepare_for_person(
     let mut ready = Vec::new();
     for row in rows {
         let Some(built) = prepared.remove(&row.id) else {
-            push_skip(db, &row.id, "source_unavailable").await?;
+            push_skip(db, &row, "source_unavailable").await?;
             continue;
         };
         ready.push((row, built));
@@ -3932,15 +4143,15 @@ async fn deliver_one<F, Fut>(
     deadline: tokio::time::Instant,
 ) -> AppResult<()>
 where
-    F: Fn(String, String, String, HashMap<String, String>) -> Fut,
-    Fut: std::future::Future<Output = Result<automation::Outcome, &'static str>>,
+    F: Fn(String, String, String, HashMap<String, String>) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<automation::Outcome, &'static str>> + Send,
 {
     if tokio::time::Instant::now() >= deadline {
         return Ok(());
     }
     let db = &state.db;
     // The barrier is taken immediately before the provider call.
-    let claimed = match claim_push(db, &row).await? {
+    let claimed = match claim_push(db, &row).boxed().await? {
         Claim::Claimed(claimed) => *claimed,
         Claim::Skipped | Claim::NotClaimed => return Ok(()),
     };

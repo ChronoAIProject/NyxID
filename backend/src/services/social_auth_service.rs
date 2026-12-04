@@ -1,3 +1,5 @@
+pub(crate) mod invite;
+
 use chrono::Utc;
 use mongodb::bson::{self, doc};
 use serde::Deserialize;
@@ -17,7 +19,20 @@ pub enum SocialProvider {
     Apple,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum BrowserFlow {
+    Query,
+    FormPostWithNonce,
+}
+
 impl SocialProvider {
+    pub(crate) fn browser_flow(self) -> BrowserFlow {
+        match self {
+            Self::Google | Self::GitHub => BrowserFlow::Query,
+            Self::Apple => BrowserFlow::FormPostWithNonce,
+        }
+    }
+
     /// Parse from URL path segment. Returns None for unsupported providers.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
@@ -48,6 +63,9 @@ pub struct SocialProfile {
 
 pub(crate) fn configured_callback_base<'a>(config: &'a AppConfig, origin: Option<&str>) -> &'a str {
     // Callers pass a server-selected request origin, never a client redirect URL.
+    if config.browser_sso.isolated_cookies && origin == Some(config.frontend_url.as_str()) {
+        return config.frontend_url.trim_end_matches('/');
+    }
     config
         .accepted_base_urls()
         .find(|base| Some(*base) == origin)
@@ -317,8 +335,10 @@ struct GitHubUser {
 
 #[derive(Deserialize)]
 struct GitHubEmail {
-    email: String,
+    email: Option<String>,
+    #[serde(default)]
     primary: bool,
+    #[serde(default)]
     verified: bool,
 }
 
@@ -453,15 +473,18 @@ async fn fetch_github_primary_email(
             AppError::SocialAuthFailed("Invalid email response from GitHub".to_string())
         })?;
 
-    // Prefer primary + verified, then any verified
-    if let Some(primary) = emails.iter().find(|e| e.primary && e.verified) {
-        return Ok(primary.email.clone());
-    }
-    if let Some(verified) = emails.iter().find(|e| e.verified) {
-        return Ok(verified.email.clone());
-    }
+    verified_github_email(&emails)
+}
 
-    Err(AppError::SocialAuthNoEmail)
+fn verified_github_email(emails: &[GitHubEmail]) -> AppResult<String> {
+    emails
+        .iter()
+        .filter(|e| e.verified)
+        .filter_map(|e| Some((e.primary, e.email.as_deref()?.trim())))
+        .filter(|(_, email)| validator::ValidateEmail::validate_email(email))
+        .min_by_key(|(primary, _)| !primary)
+        .map(|(_, email)| email.to_owned())
+        .ok_or(AppError::SocialAuthNoEmail)
 }
 
 async fn fetch_google_profile(
@@ -608,6 +631,7 @@ fn resolve_social_login(
         avatar_url: profile.avatar_url.clone(),
         email_verified: true,
         email_verification_token: None,
+        email_verification_expires_at: None,
         password_reset_token: None,
         password_reset_expires_at: None,
         is_active: true,
@@ -720,11 +744,6 @@ pub async fn find_or_create_user_with_invite(
         }),
         SocialLoginOutcome::CreateNew(mut new_user) => {
             if !allow_new_users {
-                // Registration is gated by invite codes (issue #179). Social
-                // providers don't carry an invite code through the OAuth
-                // redirect, so first-time social sign-ups are blocked when
-                // the gate is enabled: the user must register via
-                // email+invite first, then link their social provider.
                 tracing::info!(
                     provider = %profile.provider.as_str(),
                     "First-time social sign-up rejected: invite code required"
@@ -745,10 +764,14 @@ pub async fn find_or_create_user_with_invite(
                         error => error,
                     })?;
             } else {
-                users
-                    .insert_one(&new_user)
-                    .await
-                    .map_err(map_social_link_error)?;
+                Box::pin(super::auth_service::insert_user_with_wallet_setup(
+                    db, &new_user,
+                ))
+                .await
+                .map_err(|error| match error {
+                    AppError::DatabaseError(error) => map_social_link_error(error),
+                    error => error,
+                })?;
             }
             super::billing::schedules::eligibility::after_user_created(
                 db,
@@ -873,6 +896,7 @@ mod tests {
             crash_reporting: Default::default(),
             port: 3001,
             shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+            admin_setup_secret_hash: None,
             auth_device_eight_char_codes: false,
             resource_request_proof_enabled: false,
             base_url: "http://localhost:3001".to_string(),
@@ -914,6 +938,7 @@ mod tests {
             contextual_record_writes: true,
             rate_limit_per_second: 10,
             rate_limit_burst: 30,
+            cma_creation_outcome_epoch: None,
             platform_service_rate_limit_per_second: 2,
             platform_service_rate_limit_burst: 10,
             trusted_proxy_ips: vec![],
@@ -932,6 +957,7 @@ mod tests {
             telemetry_host: None,
             share_analytics: false,
             cookie_domain: None,
+            browser_sso: Default::default(),
             telegram_bot_token: None,
             telegram_webhook_secret: None,
             telegram_webhook_url: None,
@@ -962,6 +988,8 @@ mod tests {
             instance_name: "test-backend".to_string(),
             automation_continuation_v2_enabled: false,
             security_rollout: Default::default(),
+            admin_mfa_enforcement: Default::default(),
+            auth_verification_legacy_cutoff_at: None,
             internal_bind_addr: "127.0.0.1:3002".to_string(),
             internal_advertise_url: "http://127.0.0.1:3002".to_string(),
             internal_dispatch_hmac_key: None,
@@ -987,6 +1015,7 @@ mod tests {
             node_max_ws_connections: 100,
             node_max_stream_duration_secs: 300,
             node_hmac_signing_enabled: true,
+            zoho_lark_transfer_prerelease_drained: false,
             proxy_max_body_size: 100 * 1024 * 1024,
             llm_max_body_size: 10 * 1024 * 1024,
             proxy_stream_idle_timeout_secs: 60,
@@ -1022,11 +1051,17 @@ mod tests {
             cloud_response_cache_max_entries: 256,
             billing_enabled: false,
             billing_allocations_enabled: false,
+            billing_stripe_purchases: None,
             lago_api_url: None,
+            lago_wallet_transfer_v1: false,
             lago_api_key: None,
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,
             lago_webhook_secret: None,
+            billing_fx_max_age_days: 90,
+            billing_sg_gst_tax_codes: vec!["sg_gst_9".into()],
+            billing_sg_entity_codes: vec![],
+            lago_file_origin_allowlist: vec![],
             billing_reconcile_interval_secs: 300,
             billing_rate_cache_ttl_secs: 900,
             billing_reservation_abandon_secs: 600,
@@ -1180,6 +1215,7 @@ mod tests {
             avatar_url: None,
             email_verified: true,
             email_verification_token: None,
+            email_verification_expires_at: None,
             password_reset_token: None,
             password_reset_expires_at: None,
             is_active: true,

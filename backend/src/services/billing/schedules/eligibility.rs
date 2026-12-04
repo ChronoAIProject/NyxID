@@ -39,6 +39,12 @@ pub async fn after_user_created(db: &mongodb::Database, user_id: &str, created_a
 }
 
 pub async fn after_human_login(db: &mongodb::Database, user_id: &str) {
+    // Keep the lifecycle transaction future off the already large login/MFA
+    // handler frames in unoptimized builds.
+    Box::pin(crate::services::billing::wallet_setup::after_human_login(
+        db, user_id,
+    ))
+    .await;
     after_eligible(db, user_id, Eligibility::Login, Utc::now()).await;
 }
 
@@ -72,7 +78,7 @@ async fn after_eligible(
     source: Eligibility<'_>,
     at: DateTime<Utc>,
 ) {
-    let work = grant_on_eligibility(db, user_id, source, at, Utc::now());
+    let work = grant_on_eligibility(db, user_id, source, at, calendar_now());
     match tokio::time::timeout(FOREGROUND_BUDGET, work).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(user_id, ?source, %error, "Scheduled credits deferred"),
@@ -183,7 +189,7 @@ async fn load_calendar_periods(
     clauses: &[bson::Document],
     now: DateTime<Utc>,
 ) -> AppResult<()> {
-    let now = Utc::now().max(now);
+    let now = calendar_now().max(now);
     // Only the worker and admin seeding open calendar periods. Read the
     // frozen targets first so a live schedule edit cannot hide today's grant.
     let periods: Vec<bson::Document> = db
@@ -286,7 +292,7 @@ async fn grant_current_period(
     now: DateTime<Utc>,
 ) -> AppResult<()> {
     // Earlier units or reads may have crossed the period or expiry boundary.
-    let now = Utc::now().max(now);
+    let now = calendar_now().max(now);
     #[cfg(test)]
     let now = tests::calendar_check_time(now);
     if schedule_period(schedule.recurrence, now).start != period.period_start
@@ -297,7 +303,8 @@ async fn grant_current_period(
     let (grant, inserted) = if let Some(grant) = persisted {
         (grant, false)
     } else {
-        let grants = grants_for_recipients(schedule, period, vec![user_id.to_owned()], now);
+        let mut grants = grants_for_recipients(schedule, period, vec![user_id.to_owned()], now);
+        super::super::grants::disable_org_transfer_for_org_recipients(db, &mut grants).await?;
         let outcome = insert_grant_chunk(db, &grants).await?;
         let grant = db
             .collection::<CreditGrant>(CREDIT_GRANTS)

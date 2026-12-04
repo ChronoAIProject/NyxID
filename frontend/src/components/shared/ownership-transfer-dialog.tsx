@@ -95,14 +95,16 @@ export function OwnershipTransferDialog({
     busy.current = true;
     setError(null);
     try {
-      await transferMutation.mutateAsync({
+      const result = await transferMutation.mutateAsync({
         new_owner_user_id: review.preview.new_owner_user_id,
         expected_version: review.preview.version,
         request_id: review.requestId,
       });
-      toast.success(translateUi("Ownership of {{value1}} transferred", { value1: review.preview.name }));
+      toast.success(result?.pending
+        ? translateUi("Transfer requested. The recipient can accept it in Organizations.")
+        : translateUi("Ownership of {{value1}} transferred", { value1: review.preview.name }));
       onClose();
-      onTransferred?.();
+      if (!result?.pending) onTransferred?.();
     } catch (cause) {
       setError(errorMessage(cause));
       if (cause instanceof ApiError && cause.status === 409) setReview(null);

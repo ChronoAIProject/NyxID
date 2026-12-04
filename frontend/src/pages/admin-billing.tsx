@@ -1,3 +1,5 @@
+import { BillingFxRates } from "@/components/admin-billing/fx-rates";
+import { MachineRuntimeRates } from "@/components/admin-billing/machine-runtime-rates";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -119,6 +121,8 @@ export function AdminBillingPage() {
         <TabsContent value="settings" className="space-y-4">
           <SettingsTab canWrite={canWrite} />
           <CmaRateCards canWrite={canWrite} />
+          <MachineRuntimeRates canWrite={canWrite} />
+          {canWrite && <BillingFxRates />}
         </TabsContent>
       </Tabs>
     </div>

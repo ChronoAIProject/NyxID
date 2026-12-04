@@ -1,6 +1,7 @@
 use super::{binding, coordinator, profiles, protocol, session};
 use crate::{
     AppState,
+    errors::AppError,
     models::{
         assistant_agent::{AgentKind, AssistantAgent, GuestAccess},
         assistant_conversation::AssistantConversation,
@@ -41,6 +42,7 @@ use uuid::Uuid;
 fn binding(profile: Profile, owner: &str) -> Binding {
     let now = Utc::now();
     Binding {
+        parent_channel_bot_id: None,
         id: Uuid::new_v4().to_string(),
         user_id: owner.into(),
         profile,
@@ -192,8 +194,26 @@ async fn connection(
         .insert_one(row)
         .await
         .unwrap();
-    let encrypted = state.encryption_keys.encrypt(raw.as_bytes()).await.unwrap();
-    state.db.collection::<bson::Document>(crate::models::user_api_key::COLLECTION_NAME).insert_one(doc!{"_id":kid,"user_id":owner,"label":slug,"credential_type":auth,"credential_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:encrypted},"status":"active","credential_epoch":1_i64,"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}).await.unwrap();
+    let mut key = doc! {
+        "_id": &kid, "user_id": owner, "label": slug, "credential_type": auth,
+        "status": "active", "credential_epoch": 1_i64,
+        "created_at": bson::DateTime::now(), "updated_at": bson::DateTime::now(),
+    };
+    key.extend(
+        crate::services::credential_test_fixtures::api_key_fields(
+            &state.encryption_keys,
+            &kid,
+            owner,
+            raw.as_bytes(),
+        )
+        .await,
+    );
+    state
+        .db
+        .collection::<bson::Document>(crate::models::user_api_key::COLLECTION_NAME)
+        .insert_one(key)
+        .await
+        .unwrap();
     id
 }
 async fn persist_binding(state: &AppState, b: &Binding) {
@@ -399,11 +419,28 @@ async fn fixture_with_model(
             fields.insert("platform_key", doc! {"enabled":true,"audience":"public"});
             fields.insert("requires_user_credential", false);
             fields.insert("service_category", "internal");
+            let mut service = state
+                .db
+                .collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
+                .find_one(doc! {"_id": catalog})
+                .await
+                .unwrap()
+                .unwrap();
+            crate::services::credential_test_fixtures::catalog_secret(
+                &state.encryption_keys,
+                &mut service,
+                b"test-model",
+            )
+            .await;
+            fields.insert(
+                "secret_context_versions",
+                bson::to_bson(&service.secret_context_versions).unwrap(),
+            );
             fields.insert(
                 "credential_encrypted",
                 bson::Binary {
                     subtype: bson::spec::BinarySubtype::Generic,
-                    bytes: state.encryption_keys.encrypt(b"test-model").await.unwrap(),
+                    bytes: service.credential_encrypted,
                 },
             );
             state.db.collection::<bson::Document>("user_services").update_one(doc!{"_id":&model},doc!{"$set":{"credential_binding":"platform","source":"auto_provision","api_key_id":bson::Bson::Null}}).await.unwrap();
@@ -569,7 +606,7 @@ async fn run_turn(f: &Fixture, s: &CallSession, event: &str, text: &str) -> Stri
         settlement
             .error
             .as_ref()
-            .map(|error| (error.code, error.stage)),
+            .map(|error| (error.code, error.stage.as_str())),
         f.requests.lock().await.len(),
         f.callback_codes.lock().await
     );
@@ -1575,6 +1612,7 @@ async fn admitted_funded_call_settles_frozen_usage_once_after_price_and_credenti
     let wallet = BillingWallet {
         snapshot_generation: 0,
         tax_generation: 0,
+        stripe_enrollment: None,
         tax_guard_token: None,
         id: Uuid::new_v4().to_string(),
         owner_id: owner.clone(),
@@ -1586,6 +1624,8 @@ async fn admitted_funded_call_settles_frozen_usage_once_after_price_and_credenti
         reserved_credits: Credits::ZERO,
         pending_lago_debits: Credits::ZERO,
         pending_topup_expiry_credits: Credits::ZERO,
+        pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+        active_wallet_transfer: None,
         has_payment_instrument: false,
         overdraft_cap_credits: Credits::ZERO,
         suspended: false,
@@ -1996,6 +2036,112 @@ async fn receipt_recovers_response_lost_send_without_replay_and_rejects_second_j
 }
 
 #[tokio::test]
+async fn channel_guest_call_adapters_close_unclassified_utterances_and_preserve_flag_off() {
+    use crate::services::{
+        channel_guest_access as guest,
+        feature_flag_service::{self as flags, FlagTarget},
+        security_readiness_service::ready_test_replica,
+    };
+    let mut fixture = fixture(Profile::TwilioSms, false).await;
+    let state = &fixture.state;
+    let db = &state.db;
+    let parent = Uuid::new_v4().to_string();
+    let stamp = bson::DateTime::now();
+    db.collection::<bson::Document>("channel_bots").insert_one(doc! {
+        "_id":&parent, "user_id":&fixture.b.user_id, "platform":"telegram", "label":"Call parent",
+        "bot_token_encrypted":bson::Binary { subtype:bson::spec::BinarySubtype::Generic, bytes:vec![] },
+        "platform_bot_id":"test", "platform_bot_username":"test", "webhook_registered":false,
+        "webhook_secret_hash":"", "status":"active", "is_active":true, "created_at":stamp, "updated_at":stamp,
+        "guest_access_v1":true, "guest_access_v1_revision":1_i64,
+    }).await.unwrap();
+    session::require_legacy_guest_lane(db, &fixture.b)
+        .await
+        .unwrap();
+    fixture.b.parent_channel_bot_id = Some(parent.clone());
+    db.collection::<bson::Document>(BINDINGS)
+        .update_one(
+            doc! {"_id": &fixture.b.id},
+            doc! {"$set": {"parent_channel_bot_id": &parent}},
+        )
+        .await
+        .unwrap();
+    let binding = &fixture.b;
+    let (call, _) = session::prepare(
+        state,
+        binding,
+        "guest-lane-test",
+        "+14155550199",
+        &binding.phone_number,
+    )
+    .await
+    .unwrap();
+    assert!(
+        session::require_legacy_guest_lane(db, binding)
+            .await
+            .is_ok()
+    );
+    ready_test_replica(db).await;
+    crate::test_utils::init_test_audit_chain_hmac_key();
+    let actor = crate::services::audit_service::AuditActor {
+        user_id: binding.user_id.clone(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    };
+    guest::set_pilot(
+        db,
+        guest::PilotSelection {
+            bot_ids: Some(vec![parent]),
+            fleet: false,
+        },
+        &actor,
+    )
+    .await
+    .unwrap();
+    flags::set_platform_override(db, guest::FLAG, &FlagTarget::Global, true, &binding.user_id)
+        .await
+        .unwrap();
+    let mut tx = db.client().start_session().await.unwrap();
+    tx.start_transaction().await.unwrap();
+    guest::update_activation_in_session(db, &mut tx, true)
+        .await
+        .unwrap();
+    tx.commit_transaction().await.unwrap();
+    assert!(matches!(
+        session::admit(
+            state,
+            binding,
+            &call,
+            "sms:fixture",
+            "unverified caller",
+            None
+        )
+        .await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert!(matches!(
+        session::fence(state, &call).await,
+        Err(AppError::Forbidden(_))
+    ));
+    flags::set_platform_override(
+        db,
+        guest::FLAG,
+        &FlagTarget::Global,
+        false,
+        &binding.user_id,
+    )
+    .await
+    .unwrap();
+    assert!(
+        session::require_legacy_guest_lane(db, binding)
+            .await
+            .is_ok()
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn prepared_session_cannot_outlive_removed_binding_and_reused_claim_is_write_fenced() {
     let f = fixture(Profile::TwilioSms, false).await;
     super::management::disable(&f.state, &f.b.user_id, &f.b.id)
@@ -2279,6 +2425,7 @@ async fn fund_sms(f: &mut Fixture) {
         .insert_one(BillingWallet {
             snapshot_generation: 0,
             tax_generation: 0,
+            stripe_enrollment: None,
             tax_guard_token: None,
             id: Uuid::new_v4().to_string(),
             owner_id: f.b.user_id.clone(),
@@ -2290,6 +2437,8 @@ async fn fund_sms(f: &mut Fixture) {
             reserved_credits: Credits::ZERO,
             pending_lago_debits: Credits::ZERO,
             pending_topup_expiry_credits: Credits::ZERO,
+            pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+            active_wallet_transfer: None,
             has_payment_instrument: false,
             overdraft_cap_credits: Credits::ZERO,
             suspended: false,
@@ -3326,12 +3475,12 @@ async fn platform_binding(f: &mut Fixture) -> ProviderAccount {
     let r = binding::live(&f.state, &f.b).await.unwrap();
     let mut catalog = r.service;
     catalog.requires_user_credential = false;
-    catalog.credential_encrypted = f
-        .state
-        .encryption_keys
-        .encrypt(b"carrier-fixture")
-        .await
-        .unwrap();
+    crate::services::credential_test_fixtures::catalog_secret(
+        &f.state.encryption_keys,
+        &mut catalog,
+        b"carrier-fixture",
+    )
+    .await;
     catalog.platform_key = Some(PlatformKeyConfig {
         purpose: Default::default(),
         enabled: true,
@@ -3431,6 +3580,7 @@ async fn trusted_platform_key_rotation_and_forged_ingress_never_control_another_
     );
     assert!(commands.lock().await.is_empty());
     let input = binding::SetupInput {
+        parent_channel_bot_id: None,
         adapter_id: profiles::id(f.b.profile).into(),
         contract_version: 1,
         label: "forged key".into(),
@@ -3707,14 +3857,30 @@ async fn sms_final_dispatch_uses_refreshed_material_without_replacing_credential
         .unwrap()
         .unwrap();
     let raw = format!("{}:refreshed-auth-token", f.b.account_id);
-    let encrypted = f
-        .state
-        .encryption_keys
-        .encrypt(raw.as_bytes())
+    let id = connection.api_key_id.as_deref().unwrap();
+    let keys = &f.state.encryption_keys;
+    let field = "credential_encrypted";
+    let bytes = crate::services::credential_record_service::encrypt(
+        keys,
+        crate::models::user_api_key::COLLECTION_NAME,
+        id,
+        &connection.user_id,
+        field,
+        raw.as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut set = doc! {field: bson::Binary {subtype:bson::spec::BinarySubtype::Generic, bytes}};
+    let mut unset = bson::Document::new();
+    crate::services::credential_record_service::mark_classic_update(
+        &mut set, &mut unset, keys, field,
+    );
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::user_api_key::COLLECTION_NAME)
+        .update_one(doc! {"_id": id}, doc! {"$set": set, "$unset": unset})
         .await
         .unwrap();
-    f.state.db.collection::<bson::Document>(crate::models::user_api_key::COLLECTION_NAME)
-        .update_one(doc! {"_id":connection.api_key_id.as_deref().unwrap()}, doc! {"$set":{"credential_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:encrypted}}}).await.unwrap();
     let seen = Arc::new(AtomicUsize::new(0));
     let count = seen.clone();
     let expected = format!(
@@ -4053,10 +4219,11 @@ async fn guest_model_adapter(profile: Profile, platform: bool, owner_first: bool
     assert!(
         result.error.is_none(),
         "{profile:?}/platform={platform}/owner_first={owner_first}: {:?}; {text}",
-        result
-            .error
-            .as_ref()
-            .map(|error| (error.code, error.stage, error.metadata.as_ref()))
+        result.error.as_ref().map(|error| (
+            error.code,
+            error.stage.as_str(),
+            error.metadata.as_ref()
+        ))
     );
     assert_eq!(text, "The office opens at nine.");
     assert_eq!(
@@ -4212,5 +4379,195 @@ async fn guest_1995_sms_refusal_is_sent_to_the_inbound_sender() {
             .unwrap(),
         0
     );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn nyxagent_egress_uses_its_turn_key_for_explicit_policy_blocks() {
+    use crate::services::{
+        assistant_nyxagent_egress as egress,
+        platform_manager_contract::{
+            NyxAgentExecutionContext, NyxAgentRequest, RuntimeCredential, TurnRef,
+        },
+    };
+    let f = fixture(Profile::TwilioRelay, false).await;
+    let s = active_session(&f, "key-policy-call").await;
+    let claim = session::admit(&f.state, &f.b, &s, "utterance", "Read the FAQ", None)
+        .await
+        .unwrap();
+    let key_id = claim.credential.api_key_id.clone();
+    let credential = RuntimeCredential {
+        api_key_id: key_id.clone(),
+        raw_key: claim.credential.raw_key,
+    };
+    let authority = NyxAgentExecutionContext::Owner {
+        attempt: None,
+        user_id: f.b.user_id.clone(),
+        turn: TurnRef {
+            conversation_id: claim.conversation.id,
+            turn_id: claim.conversation.active_turn.unwrap().turn_id,
+        },
+        platform_origin: None,
+    };
+    let other = crate::services::key_service::create_api_key(
+        &f.state.db,
+        &f.b.user_id,
+        "sibling",
+        "proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let catalog = f
+        .state
+        .db
+        .collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
+        .find_one(doc! {"slug":engine::SERVICE_SLUG})
+        .await
+        .unwrap()
+        .unwrap();
+    let transport = egress::channel(f.state.clone(), s);
+    let configs = f
+        .state
+        .db
+        .collection::<bson::Document>("service_approval_configs");
+    for effect in ["deny", "require_approval"] {
+        for keys in [vec![other.id.clone()], vec![key_id.clone()], vec![]] {
+            configs
+                .delete_many(doc! {"service_id":&catalog.id})
+                .await
+                .unwrap();
+            configs.insert_one(doc! {"_id":Uuid::new_v4().to_string(),"user_id":&f.b.user_id,"service_id":&catalog.id,"service_name":"NyxAgent",
+                "approval_required":false,"rules":[{"resource_pattern":"*","effect":effect,"api_key_ids":&keys}],
+                "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}).await.unwrap();
+            let result = transport
+                .request(
+                    &authority,
+                    &credential,
+                    NyxAgentRequest {
+                        method: axum::http::Method::GET,
+                        relative_path: "v1/models".into(),
+                        body: None,
+                        idempotency_key: Uuid::new_v4().to_string(),
+                        destination: None,
+                        billing_policy: Some(
+                            crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
+                                crate::services::billing::BillingIngress::Proxy,
+                            ),
+                        ),
+                    },
+                )
+                .await;
+            match effect {
+                "deny" if keys.is_empty() || keys.contains(&key_id) => {
+                    assert!(matches!(result, Err(crate::errors::AppError::Forbidden(_))));
+                }
+                "require_approval" if keys.contains(&key_id) => {
+                    assert!(matches!(
+                        result,
+                        Err(crate::errors::AppError::ApprovalUnsupported)
+                    ));
+                }
+                _ => {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn credit_holds_nyxagent_transport_error_records_task_exit() {
+    use crate::services::{
+        assistant_nyxagent_egress as egress,
+        platform_manager_contract::{
+            NyxAgentExecutionContext, NyxAgentRequest, RuntimeCredential, TurnRef,
+        },
+    };
+    let mut f = fixture(Profile::TwilioRelay, false).await;
+    let session = active_session(&f, "credit-hold-transport-exit").await;
+    let claim = session::admit(&f.state, &f.b, &session, "utterance", "Read the FAQ", None)
+        .await
+        .unwrap();
+    let authority = NyxAgentExecutionContext::Owner {
+        user_id: f.b.user_id.clone(),
+        turn: TurnRef {
+            conversation_id: claim.conversation.id,
+            turn_id: claim.conversation.active_turn.unwrap().turn_id,
+        },
+        platform_origin: None,
+        attempt: None,
+    };
+    let credential = RuntimeCredential {
+        api_key_id: claim.credential.api_key_id,
+        raw_key: claim.credential.raw_key,
+    };
+    let mut state = f.state.clone();
+    let mut config = state.config.clone();
+    config.billing_enabled = true;
+    state.billing = Arc::new(crate::services::billing::BillingService::new(
+        state.db.clone(),
+        Arc::new(config),
+    ));
+    crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+    let upstream = f.tasks.pop().unwrap();
+    upstream.abort();
+    let _ = upstream.await;
+    let transport = egress::channel(state, session);
+    assert!(
+        transport
+            .request(
+                &authority,
+                &credential,
+                NyxAgentRequest {
+                    method: axum::http::Method::POST,
+                    relative_path: "v1/responses".into(),
+                    body: Some(json!({"input":"Read the FAQ"})),
+                    idempotency_key: "credit-hold-exit".into(),
+                    destination: None,
+                    billing_policy: Some(
+                        crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
+                            crate::services::billing::BillingIngress::Proxy
+                        )
+                    ),
+                }
+            )
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let row = f
+                .state
+                .db
+                .collection::<bson::Document>(crate::models::usage_meter::COLLECTION_NAME)
+                .find_one(doc! {})
+                .await
+                .unwrap();
+            if row
+                .as_ref()
+                .and_then(|r| r.get_document("forwarded_owner").ok())
+                .is_some_and(|owner| owner.get_datetime("exited_at").is_ok())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the real NyxAgent egress records exit on its live generation");
+    assert!(f.requests.lock().await.is_empty());
+    crate::services::security_readiness_service::stop_test_replica(&f.state.db).await;
     f.state.db.drop().await.unwrap();
 }

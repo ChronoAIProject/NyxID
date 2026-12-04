@@ -1,5 +1,8 @@
 use super::*;
-use crate::{handlers::health::worker_health_router, test_utils::test_app_config};
+use crate::{
+    handlers::{health::worker_health_router, job_metrics},
+    test_utils::test_app_config,
+};
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
@@ -7,12 +10,137 @@ use axum::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+async fn get(app: &axum::Router, path: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn scrape(app: &axum::Router) -> std::collections::BTreeMap<String, f64> {
+    let response = get(app, "/metrics").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.ends_with('\n'));
+    let mut samples = std::collections::BTreeMap::new();
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
+        let (series, value) = line.split_once(' ').unwrap();
+        assert!(
+            samples
+                .insert(series.to_owned(), value.parse().unwrap())
+                .is_none()
+        );
+    }
+    samples
+}
+
+#[tokio::test(start_paused = true)]
+async fn metrics_export_all_fixed_series_and_retain_failures_across_scrapes() {
+    let config = test_app_config();
+    let jobs = Arc::new(Jobs::new(&config));
+    let runtime = Runtime::default();
+    let app = job_metrics::router(jobs.clone(), runtime.clone());
+    let initial = scrape(&app).await;
+    assert_eq!(initial.len(), 46);
+    assert_eq!(initial["nyxid_draining"], 0.0);
+    for job in [
+        "turn_sweep",
+        "schedules",
+        "billing_reconcile",
+        "channel_polls",
+        "chain_verify",
+    ] {
+        let enabled = job != "chain_verify";
+        let state = if enabled { "starting" } else { "disabled" };
+        assert_eq!(
+            initial[&format!(r#"nyxid_job_enabled{{job="{job}"}}"#)],
+            f64::from(enabled)
+        );
+        for label in ["starting", "live", "failed", "stale", "disabled"] {
+            assert_eq!(
+                initial[&format!(r#"nyxid_job_state{{job="{job}",state="{label}"}}"#)],
+                f64::from(state == label)
+            );
+        }
+        for field in ["heartbeat", "last_success", "last_failure"] {
+            assert_eq!(
+                initial[&format!(r#"nyxid_job_{field}_timestamp_seconds{{job="{job}"}}"#)],
+                0.0
+            );
+        }
+    }
+    let worker = &jobs.billing_reconcile;
+    worker.finish(false);
+    let failure = worker.status().last_failure_at.unwrap();
+    worker.progress();
+    worker
+        .observe(async {
+            skipped();
+            Ok::<_, ()>(())
+        })
+        .await
+        .unwrap();
+    let recovered = scrape(&app).await;
+    assert_eq!(
+        recovered[r#"nyxid_job_state{job="billing_reconcile",state="live"}"#],
+        1.0
+    );
+    assert_eq!(
+        recovered[r#"nyxid_job_state{job="billing_reconcile",state="starting"}"#],
+        0.0
+    );
+    assert_eq!(
+        recovered[r#"nyxid_job_state{job="billing_reconcile",state="failed"}"#],
+        0.0
+    );
+    assert_eq!(
+        recovered[r#"nyxid_job_last_failure_timestamp_seconds{job="billing_reconcile"}"#],
+        failure.timestamp_micros() as f64 / 1_000_000.0
+    );
+    assert_eq!(
+        recovered[r#"nyxid_job_last_success_timestamp_seconds{job="billing_reconcile"}"#],
+        0.0
+    );
+    worker.finish(false);
+    jobs.turn_sweep.finish(true);
+    runtime.begin_drain();
+    let failed = scrape(&app).await;
+    assert_eq!(failed["nyxid_draining"], 1.0);
+    assert_eq!(
+        failed[r#"nyxid_job_state{job="billing_reconcile",state="failed"}"#],
+        1.0
+    );
+    assert_eq!(
+        failed[r#"nyxid_job_state{job="billing_reconcile",state="live"}"#],
+        0.0
+    );
+    assert_eq!(
+        failed[r#"nyxid_job_last_success_timestamp_seconds{job="turn_sweep"}"#],
+        jobs.turn_sweep
+            .status()
+            .last_success_at
+            .unwrap()
+            .timestamp_micros() as f64
+            / 1_000_000.0
+    );
+    let restarted = job_metrics::router(Arc::new(Jobs::new(&config)), Runtime::default());
+    assert_eq!(scrape(&restarted).await, initial);
+}
+
 #[tokio::test(start_paused = true)]
 async fn stopped_worker_goes_stale_even_while_scraped_and_another_replica_runs() {
     let mut config = test_app_config();
     config.chain_verify_interval_secs = 3600;
-    let jobs = Jobs::new(&config);
-    let other_replica = Jobs::new(&config);
+    let jobs = Arc::new(Jobs::new(&config));
+    let other_replica = Arc::new(Jobs::new(&config));
+    let metrics = job_metrics::router(jobs.clone(), Runtime::default());
+    let other_metrics = job_metrics::router(other_replica.clone(), Runtime::default());
     let worker = jobs.chain_verify.clone();
     let task = tokio::spawn(async move {
         let runtime = Runtime::default();
@@ -34,14 +162,29 @@ async fn stopped_worker_goes_stale_even_while_scraped_and_another_replica_runs()
     }
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    for seconds in (10..=60).step_by(10) {
+    let heartbeat = r#"nyxid_job_heartbeat_timestamp_seconds{job="chain_verify"}"#;
+    let stale = r#"nyxid_job_state{job="chain_verify",state="stale"}"#;
+    let live = r#"nyxid_job_state{job="chain_verify",state="live"}"#;
+    let last_heartbeat = jobs
+        .chain_verify
+        .status()
+        .heartbeat_at
+        .unwrap()
+        .timestamp_micros() as f64
+        / 1_000_000.0;
+    for seconds in (10..=80).step_by(10) {
         tokio::time::advance(Duration::from_secs(10)).await;
         other_replica.chain_verify.finish(true);
+        let stopped = scrape(&metrics).await;
+        assert_eq!(stopped[heartbeat], last_heartbeat);
+        assert_eq!(stopped[stale], f64::from(seconds >= 60));
+        assert_eq!(stopped[live], f64::from(seconds < 60));
+        assert_eq!(scrape(&other_metrics).await[live], 1.0);
         let status = jobs.snapshot();
         assert_eq!(status["chain_verify"].last_success_at, Some(last_success));
         assert_eq!(
             status["chain_verify"].status,
-            if seconds == 60 { "stale" } else { "live" }
+            if seconds >= 60 { "stale" } else { "live" }
         );
     }
 }
@@ -156,17 +299,27 @@ async fn internal_response_has_only_fixed_metadata_and_reports_unstarted_disable
 async fn worker_health_is_absent_from_the_public_listener() {
     let state = crate::test_utils::test_app_state_no_db().await;
     let (public, private) = crate::routes::build_router_with_state(state.clone());
-    let response = public
-        .merge(private)
-        .with_state(state)
-        .oneshot(
-            Request::get("/internal/v1/health/jobs")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let metrics = job_metrics::router(state.jobs.clone(), state.shutdown.clone());
+    let app = public.merge(private).with_state(state.clone());
+    for path in ["/internal/v1/health/jobs", "/metrics"] {
+        assert_eq!(get(&app, path).await.status(), StatusCode::NOT_FOUND);
+    }
+    for path in ["/health", "/ready", "/internal/v1/health/jobs"] {
+        assert_eq!(get(&metrics, path).await.status(), StatusCode::NOT_FOUND);
+    }
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for bind in [
+        None,
+        Some("invalid".into()),
+        Some(occupied.local_addr().unwrap().to_string().into()),
+    ] {
+        assert!(
+            job_metrics::start(bind, state.jobs.clone(), state.shutdown.clone())
+                .await
+                .is_none()
+        );
+        assert_eq!(get(&app, "/ready").await.status(), StatusCode::OK);
+    }
 }
 
 #[tokio::test]

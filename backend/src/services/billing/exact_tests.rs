@@ -1093,6 +1093,7 @@ async fn mixed_account_lifecycle_balances_after_issue_hold_release_expire_revoke
         .unwrap();
     exact_migration::run(&db).await.unwrap();
     let input = grants::IssueCreditGrantInput {
+        allow_org_transfer: false,
         amount: None,
         service_limits: Vec::new(),
         request_id: None,
@@ -1159,11 +1160,13 @@ async fn mixed_account_lifecycle_balances_after_issue_hold_release_expire_revoke
     assert_accounts(&db).await;
     let now = Utc::now();
     let operation = crate::models::billing_wallet::PurchasedCreditExpiryOperation {
+        provider_targeted: false,
         operation_id: "expiry".into(),
         processing_token: "worker".into(),
         lease_until: now + chrono::Duration::minutes(1),
         amount: "0.12345".parse().unwrap(),
         items: vec![crate::models::billing_wallet::PurchasedCreditExpiryItem {
+            transferred_lot_id: None,
             lago_purchase_transaction_id: "purchase".into(),
             reference_id: "purchase".into(),
             amount: "0.12345".parse().unwrap(),
@@ -2736,3 +2739,6 @@ async fn voice_funding_zero_observed_startup_releases_wallet_and_request_fee() {
 
 #[path = "model_tariff_accounting_tests.rs"]
 mod model_tariff_accounting_tests;
+
+#[path = "credit_hold_tests.rs"]
+mod credit_hold_tests;

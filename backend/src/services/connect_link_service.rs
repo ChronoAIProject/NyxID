@@ -1779,6 +1779,7 @@ mod tests {
             connection_webhook_url: None,
             connection_webhook_secret_encrypted: None,
             connection_webhook_key_id: None,
+            secret_context_versions: Default::default(),
             connection_webhook_enabled: false,
             created_by: Some("test".to_string()),
             created_at: now,
@@ -1846,6 +1847,10 @@ mod tests {
 
     fn test_oauth_provider() -> ProviderConfig {
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: format!("connect-link-oauth-{}", Uuid::new_v4()),
@@ -2074,10 +2079,13 @@ mod tests {
             let server = MockServer::start().await;
             let mut provider = test_oauth_provider();
             provider.default_scopes = Some(vec!["read:user".to_string(), "read:org".to_string()]);
-            provider.client_id_encrypted =
-                Some(state.encryption_keys.encrypt(b"test-client").await.unwrap());
-            provider.client_secret_encrypted =
-                Some(state.encryption_keys.encrypt(b"test-secret").await.unwrap());
+            crate::services::credential_test_fixtures::provider_client(
+                &state.encryption_keys,
+                &mut provider,
+                "test-client",
+                Some("test-secret"),
+            )
+            .await;
             if device {
                 provider.provider_type = "device_code".to_string();
                 provider.device_code_url = Some(format!("{}/device", server.uri()));
@@ -2155,7 +2163,7 @@ mod tests {
                     change_group_id: Uuid::new_v4().to_string(),
                     operation: "test_request".into(),
                 };
-                let Json(completed) = context::scope(
+                let (launch_headers, Json(completed)) = context::scope(
                     context,
                     // Keep the endpoint future off the smaller test-harness stack.
                     Box::pin(handlers::complete_connect_link(
@@ -2202,9 +2210,19 @@ mod tests {
                     assert_eq!(history.actor.app_id.as_deref(), Some(app_id.as_str()));
                     assert_eq!(history.actor.person_id.as_deref(), Some(actor.as_str()));
                     if attempt == 0 {
+                        let cookie = launch_headers[axum::http::header::SET_COOKIE]
+                            .to_str()
+                            .unwrap()
+                            .split(';')
+                            .next()
+                            .unwrap();
+                        let mut callback_headers = HeaderMap::new();
+                        callback_headers
+                            .insert(axum::http::header::COOKIE, cookie.parse().unwrap());
                         let redirect = Box::pin(user_tokens::generic_oauth_callback(
                             State(state.clone()),
                             crate::mw::auth::OptionalAuthUser(None),
+                            callback_headers,
                             Query(user_tokens::GenericOAuthCallbackQuery {
                                 code: None,
                                 state: Some(params["state"].clone()),
@@ -2427,24 +2445,18 @@ mod tests {
                 .await
                 .expect("serve terminal webhook receiver")
         });
-        let client = insert_oauth_client(&db, "Webhook App", Vec::new()).await;
+        let mut client = insert_oauth_client(&db, "Webhook App", Vec::new()).await;
         let keys = std::sync::Arc::new(crate::test_utils::test_encryption_keys());
-        let encrypted_secret = keys
-            .encrypt(b"terminal-webhook-secret")
-            .await
-            .expect("encrypt terminal webhook secret");
+        crate::services::credential_test_fixtures::connection_webhook_secret(
+            &keys,
+            &mut client,
+            "terminal-webhook-secret",
+        )
+        .await;
+        client.connection_webhook_url = Some(format!("http://{address}/events"));
+        client.connection_webhook_enabled = true;
         db.collection::<OauthClient>(OAUTH_CLIENTS)
-            .update_one(
-                doc! { "_id": &client.id },
-                doc! { "$set": {
-                    "connection_webhook_url": format!("http://{address}/events"),
-                    "connection_webhook_secret_encrypted": bson::Binary {
-                        subtype: bson::spec::BinarySubtype::Generic,
-                        bytes: encrypted_secret,
-                    },
-                    "connection_webhook_enabled": true,
-                }},
-            )
+            .replace_one(doc! {"_id": &client.id}, &client)
             .await
             .expect("configure terminal webhook");
         db.collection::<ConnectLink>(CONNECT_LINKS)
@@ -2524,22 +2536,19 @@ mod tests {
         let _delivery_origin =
             crate::services::resource_adapter::register_test_origin(&format!("http://{address}"));
         tokio::spawn(async move { axum::serve(listener, receiver).await.unwrap() });
-        let client = insert_oauth_client(&db, "Outbox App", Vec::new()).await;
+        let mut client = insert_oauth_client(&db, "Outbox App", Vec::new()).await;
         let keys = std::sync::Arc::new(crate::test_utils::test_encryption_keys());
-        let encrypted = keys.encrypt(b"outbox-secret").await.unwrap();
+        crate::services::credential_test_fixtures::connection_webhook_secret(
+            &keys,
+            &mut client,
+            "outbox-secret",
+        )
+        .await;
+        client.connection_webhook_url = Some(format!("http://{address}/events"));
+        client.connection_webhook_enabled = true;
+        client.connection_webhook_key_id = Some("key_outbox".into());
         db.collection::<OauthClient>(OAUTH_CLIENTS)
-            .update_one(
-                doc! { "_id": &client.id },
-                doc! { "$set": {
-                    "connection_webhook_url": format!("http://{address}/events"),
-                    "connection_webhook_secret_encrypted": bson::Binary {
-                        subtype: bson::spec::BinarySubtype::Generic,
-                        bytes: encrypted,
-                    },
-                    "connection_webhook_key_id": "key_outbox",
-                    "connection_webhook_enabled": true,
-                }},
-            )
+            .replace_one(doc! {"_id": &client.id}, &client)
             .await
             .unwrap();
         let event_id = Uuid::new_v4().to_string();
@@ -2691,24 +2700,18 @@ mod tests {
                 .expect("serve expiry webhook receiver")
         });
 
-        let client = insert_oauth_client(&db, "Expiry Webhook App", Vec::new()).await;
+        let mut client = insert_oauth_client(&db, "Expiry Webhook App", Vec::new()).await;
         let keys = std::sync::Arc::new(crate::test_utils::test_encryption_keys());
-        let encrypted_secret = keys
-            .encrypt(b"expiry-webhook-secret")
-            .await
-            .expect("encrypt expiry webhook secret");
+        crate::services::credential_test_fixtures::connection_webhook_secret(
+            &keys,
+            &mut client,
+            "expiry-webhook-secret",
+        )
+        .await;
+        client.connection_webhook_url = Some(format!("http://{address}/events"));
+        client.connection_webhook_enabled = true;
         db.collection::<OauthClient>(OAUTH_CLIENTS)
-            .update_one(
-                doc! { "_id": &client.id },
-                doc! { "$set": {
-                    "connection_webhook_url": format!("http://{address}/events"),
-                    "connection_webhook_secret_encrypted": bson::Binary {
-                        subtype: bson::spec::BinarySubtype::Generic,
-                        bytes: encrypted_secret,
-                    },
-                    "connection_webhook_enabled": true,
-                }},
-            )
+            .replace_one(doc! {"_id": &client.id}, &client)
             .await
             .expect("configure expiry webhook");
         db.collection::<ConnectLink>(CONNECT_LINKS)

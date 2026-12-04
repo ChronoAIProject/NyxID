@@ -44,10 +44,37 @@ pub enum TurnOrigin {
     Trigger,
 }
 
+/// Display-only identity for a channel setup notice. Kept out of model input.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChannelBotNotice {
+    pub kind: String,
+    pub platform: String,
+    pub bot_label: Option<String>,
+    pub bot_username: Option<String>,
+    pub agent: Option<String>,
+}
+
+impl std::fmt::Debug for ChannelBotNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChannelBotNotice([REDACTED])")
+    }
+}
+
 /// A server-authored wake-up item waiting for the agent's next event turn.
 /// `text` is NyxID-authored and bounded; it never carries secrets.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AgentEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_bot: Option<Box<ChannelBotNotice>>,
+    /// Producer's authority for a delegated result. A personal producer records the actor as owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_owner_id: Option<String>,
+    #[serde(default)]
+    pub source_org_use_revision: i64,
+    #[serde(default)]
+    pub source_eligibility_revision: i64,
+    #[serde(flatten)]
+    pub member_use: super::org_membership::MemberUse,
     /// Extended, JSON-quoted channel notice. Older readers receive an explicitly
     /// marked excerpt in `text` within their existing event-rendering budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,6 +136,16 @@ pub struct AgentEvent {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChannelTurnContext {
+    /// Native identifiers captured from the exact verified inbound source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_message: Option<ChannelSourceMessage>,
+    /// Exact earlier-bound channel uploads; private input metadata, never rendered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_attachment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_guest: Option<super::channel_guest_access::GuestTurn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta_grant: Option<super::channel_meta::GrantRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_completeness: Option<super::channel_message::TextCompleteness>,
     /// Exact server-validated organization source, retained independently of
@@ -130,6 +167,22 @@ pub struct ChannelTurnContext {
     pub original_message: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChannelSourceMessage {
+    #[serde(default)]
+    pub platform_message_id: String,
+    #[serde(default)]
+    pub platform_chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_thread_id: Option<String>,
+}
+
+impl std::fmt::Debug for ChannelSourceMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChannelSourceMessage([REDACTED])")
+    }
+}
+
 impl std::fmt::Debug for AgentEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("AgentEvent([REDACTED])")
@@ -137,6 +190,11 @@ impl std::fmt::Debug for AgentEvent {
 }
 
 impl AgentEvent {
+    pub(crate) fn set_source_member_use(&mut self, revision: super::org_membership::MemberUse) {
+        self.source_org_use_revision = revision.org_use_revision;
+        self.source_eligibility_revision = revision.eligibility_revision;
+    }
+
     /// Carry the server-proven owner invocation family.
     pub fn for_invocation(mut self, id: Option<&str>) -> Self {
         self.invocation_id = id.map(str::to_owned);
@@ -274,17 +332,36 @@ pub struct TurnActivity {
     pub label: String,
     #[serde(default)]
     pub digest: Option<String>,
-    /// Additive semantic retry identity; `digest` retains the legacy exact call.
+    /// Legacy normalized native identity, consumed by older Retry readers.
     #[serde(default)]
     pub retry_identity: Option<String>,
+    /// Decoded business identity; v2 preserves literal provider types.
+    #[serde(default)]
+    pub business_identity: Option<String>,
     /// `running`, `completed`, or `error`.
     pub status: String,
     #[serde(default)]
-    pub failure: Option<ToolFailure>,
+    pub failure: Option<ActivityFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_recovery: Option<MemoryRecovery>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub started_at: DateTime<Utc>,
     #[serde(default, with = "crate::models::bson_datetime::optional")]
     pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// Content-free linkage between a rejected memory write and one recovery part.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MemoryRecovery {
+    pub failed_activity_id: String,
+    pub part: u8,
+    pub total: u8,
+    /// Native write evidence. A turn can settle while an activity is still running.
+    #[serde(default)]
+    pub committed: bool,
+    /// Retain the claim for deduplication when history can only show an independent save.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlinked: bool,
 }
 
 /// Additive strings keep old replicas readable. State is refreshed from the
@@ -310,6 +387,23 @@ pub struct ActivityExecution {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActivityFailure {
+    #[serde(flatten)]
+    pub classification: ToolFailure,
+    /// Fixed provider diagnostic text, with all request and response values removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_detail: Option<String>,
+}
+
+impl std::ops::Deref for ActivityFailure {
+    type Target = ToolFailure;
+
+    fn deref(&self) -> &ToolFailure {
+        &self.classification
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolFailure {
     pub kind: String,
     /// Closed native diagnostic code only; never tool text or arguments.
@@ -323,6 +417,8 @@ pub struct ToolFailure {
 /// `assistant_attachments`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnAttachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf: Option<super::assistant_upload::PdfCoverage>,
     #[serde(default, flatten)]
     pub artifact: super::generated_artifact::Metadata,
 
@@ -354,6 +450,19 @@ pub struct ToolProgress {
     pub started: i64,
     pub calls: i64,
     pub digest: String,
+}
+
+/// Modern matching keeps literal provider types separate from historical hashes.
+/// The parallel retry_digests remains available to older readers during rollout.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RetryMatch {
+    pub identities: Vec<String>,
+    pub historical_digests: Vec<String>,
+    pub historical_provider_tools: Vec<String>,
+    #[serde(default)]
+    pub historical_native_tools: Vec<String>,
+    /// Generic historical labels also require review for native writes.
+    pub provider_review_required: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -397,6 +506,12 @@ pub struct EngineWorkerInstance {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StreamReply {
+    /// Actual producing request; absence is the retained foreground expectation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_key: Option<String>,
+    /// Exact retained permission identity; absent on ordinary/historical streams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_authority: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream: Option<SubscriberCheckpoint>,
     pub message_id: String,
@@ -427,7 +542,29 @@ pub struct OutputPartLength {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackgroundRefusal {
+    pub window_key: String,
+    pub status: u16,
+    pub code: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActiveTurn {
+    /// Server-authored scope survives event drift and an authorized foreground downgrade.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub execution_permission_resume: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_refusal: Option<BackgroundRefusal>,
+    /// Durable provisional unsent IDs, retained across a later batch expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_local_retirements: Option<Vec<String>>,
+    /// Only an observed, fenced whole-batch expiry makes delivery exclusive.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub execution_local_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_task_source: Option<super::assistant_group_task::ProposalSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_guest: Option<super::channel_guest_access::GuestTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_eligibility: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -532,6 +669,8 @@ pub struct ActiveTurn {
     /// with the same tool and arguments is refused (`retry_duplicate_action`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retry_digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_match: Option<RetryMatch>,
     /// The running response, not the previous committed response head.
     #[serde(default)]
     pub running_response: Option<Box<RunningResponse>>,
@@ -627,6 +766,9 @@ pub struct ExecutionAttempt {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestartAdmission {
+    /// A fenced local terminal disposition; retained material cannot be replayed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_recovery_unavailable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continued_after_restart: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -681,6 +823,8 @@ pub struct ThreadSecretFence {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReattachWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_authority: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub channel_capacity_retry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -694,6 +838,8 @@ pub struct ReattachWindow {
     pub terminal: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<mongodb::bson::Binary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_context_version: Option<u8>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub capacity_deadline: DateTime<Utc>,
     #[serde(
@@ -822,8 +968,39 @@ pub enum TitleSource {
     User,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GallerySkillState {
+    Queued,
+    Admitted,
+    Cancelled,
+    Unavailable,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GallerySkillLaunch {
+    pub slug: String,
+    pub reference: super::catalog_skill_revision::SkillReference,
+    pub state: GallerySkillState,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GallerySkillsetLaunch {
+    pub slug: String,
+    pub reference: super::ornn_skillset::SkillsetReference,
+    pub state: GallerySkillState,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AssistantConversation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gallery_skill: Option<GallerySkillLaunch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gallery_skillset: Option<GallerySkillsetLaunch>,
+    /// A visitor session belongs to one provider consent. Owner homes use
+    /// per-turn provenance and never acquire this whole-conversation parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta_grant: Option<super::channel_meta::GrantRef>,
     /// Hot-path hint only. Receipt cleanup never depends on this marker.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automation_v2: bool,
@@ -904,6 +1081,9 @@ pub struct AssistantConversation {
     /// Stable agent owner binding; the conversation itself belongs to the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_owner_id: Option<String>,
+    /// Specialist use revision at which the current thread credential was admitted.
+    #[serde(flatten)]
+    pub member_use: super::org_membership::MemberUse,
     /// Actor-owned private history survives withdrawal of personal-agent sharing.
     #[serde(default)]
     pub shared_agent_thread: bool,
@@ -931,8 +1111,11 @@ pub struct AssistantConversation {
     /// go. Cleared when the owner writes in the NyxID app.
     #[serde(default)]
     pub reply_channel: Option<ChannelOrigin>,
-    /// Chats still owed the newest turn's answer (they asked the same
-    /// question while it ran); taken once by the settlement hook.
+    /// The consent that selected the current asynchronous reply destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_channel_meta_grant: Option<super::channel_meta::GrantRef>,
+    /// Legacy slot for older delivery hooks. Current settlements preserve it
+    /// and publish their own destinations on the exact reply.
     #[serde(default)]
     pub deliver_also: Vec<ChannelOrigin>,
     /// Set on a member's hidden thread in a group chat: the agent speaks in
@@ -955,6 +1138,9 @@ pub struct AssistantConversation {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct InstructionBinding {
+    /// Initial instructions plus accepted text inputs in this live session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_input_chars: Option<u32>,
     pub session_id: String,
     pub fingerprint: String,
     /// None when adopting a legacy session whose initial context had no marker.
@@ -974,6 +1160,16 @@ impl AssistantConversation {
             .as_ref()
             .filter(|fence| fence.api_key_id == self.credential_api_key_id)
             .map_or(0, |fence| fence.min_state_version)
+    }
+
+    pub(crate) fn owns_agent(&self, agent_id: &str) -> bool {
+        self.agent_id.as_deref() == Some(agent_id)
+            && self
+                .agent_owner_id
+                .as_ref()
+                .is_none_or(|owner| owner == &self.user_id)
+            && !self.shared_agent_thread
+            && self.collaboration.is_none()
     }
 
     pub fn is_subagent(&self) -> bool {

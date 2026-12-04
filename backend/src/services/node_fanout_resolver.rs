@@ -22,6 +22,7 @@ pub async fn resolve_credential_fan_out_targets(
     owner_user_id: &str,
     service_id: &str,
 ) -> AppResult<Vec<FanOutTarget>> {
+    require_catalog_write_access(db, actor_user_id, owner_user_id, service_id).await?;
     let primary_node_id = resolve_primary_user_service_node(db, owner_user_id, service_id).await?;
     let bindings = load_active_node_bindings(db, owner_user_id, service_id).await?;
     let ordered = collect_ordered_node_ids(primary_node_id, bindings);
@@ -37,11 +38,8 @@ pub async fn resolve_credential_fan_out_targets(
         let Some(node) = nodes.get(node_id.as_str()) else {
             continue;
         };
-        let access = org_service::resolve_owner_access(db, actor_user_id, &node.user_id).await?;
-        if !access.can_write() || !access.allows_resource(service_id) {
-            return Err(AppError::Forbidden(
-                "Not allowed to fan out credentials to one or more node targets".to_string(),
-            ));
+        if node.user_id != owner_user_id {
+            require_catalog_write_access(db, actor_user_id, &node.user_id, service_id).await?;
         }
         targets.push(FanOutTarget {
             node_id: node.id.clone(),
@@ -54,6 +52,31 @@ pub async fn resolve_credential_fan_out_targets(
         ));
     }
     Ok(targets)
+}
+
+// Membership scopes contain concrete UserService IDs, never catalog IDs.
+async fn require_catalog_write_access(
+    db: &mongodb::Database,
+    actor: &str,
+    owner: &str,
+    catalog: &str,
+) -> AppResult<()> {
+    let access = org_service::resolve_owner_access(db, actor, owner).await?;
+    let denied = || {
+        AppError::Forbidden("Not allowed to fan out credentials to one or more node targets".into())
+    };
+    if !access.can_write() {
+        return Err(denied());
+    }
+    if let Some(scope) = access.service_scope() {
+        let allowed = crate::services::service_history::collection::<UserService>(db, USER_SERVICES)
+            .find_one(doc! {"user_id":owner,"catalog_service_id":catalog,"is_active":true,"_id":{"$in":scope}})
+            .await?;
+        if allowed.is_none() {
+            return Err(denied());
+        }
+    }
+    Ok(())
 }
 
 async fn resolve_primary_user_service_node(
@@ -223,6 +246,74 @@ mod tests {
             .insert_one(service)
             .await
             .expect("insert user service");
+    }
+
+    #[tokio::test]
+    async fn resolver_rejects_foreign_owner_before_target_presence_and_uses_concrete_scope() {
+        use crate::models::org_membership::{COLLECTION_NAME as MEMBERS, OrgMembership, OrgRole};
+        let db = test_db("fanout_owner_before_targets").await;
+        let actor = Uuid::new_v4().to_string();
+        let org = Uuid::new_v4().to_string();
+        let foreign = Uuid::new_v4().to_string();
+        db.collection(USERS)
+            .insert_many([
+                test_user(&actor, UserType::Person),
+                test_user(&org, UserType::Org),
+                test_user(&foreign, UserType::Person),
+            ])
+            .await
+            .unwrap();
+        assert!(matches!(
+            resolve_credential_fan_out_targets(&db, &actor, &foreign, "missing").await,
+            Err(AppError::Forbidden(_))
+        ));
+        let member = crate::test_utils::test_membership(
+            &org,
+            &actor,
+            OrgRole::Admin,
+            Some(vec!["connection-a".into()]),
+        );
+        db.collection::<OrgMembership>(MEMBERS)
+            .insert_one(&member)
+            .await
+            .unwrap();
+        let node = test_node(&org, NodeStatus::Offline);
+        db.collection::<Node>(NODES)
+            .insert_one(&node)
+            .await
+            .unwrap();
+        insert_user_service(
+            &db,
+            test_user_service(
+                "connection-a",
+                &org,
+                "a",
+                "endpoint",
+                Some("catalog-a"),
+                Some(&node.id),
+            ),
+        )
+        .await;
+        db.collection::<NodeServiceBinding>(NODE_SERVICE_BINDINGS)
+            .insert_one(test_binding(&org, &node.id, "catalog-a", 0))
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_credential_fan_out_targets(&db, &actor, &org, "catalog-a")
+                .await
+                .unwrap()[0]
+                .node_id,
+            node.id
+        );
+        assert!(matches!(
+            resolve_credential_fan_out_targets(&db, &actor, &org, "connection-a").await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            resolve_credential_fan_out_targets(&db, &actor, &org, "catalog-b").await,
+            Err(AppError::Forbidden(_))
+        ));
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]

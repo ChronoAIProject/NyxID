@@ -320,6 +320,31 @@ pub async fn virtual_service_for(
     chat: &acks::ChatAuthority,
 ) -> McpToolService {
     let mut service = virtual_service(chat);
+    if super::agent_skillset_service::visible(db, chat)
+        .await
+        .unwrap_or(false)
+    {
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::skillset_endpoint());
+    }
+
+    if super::assistant_group_task::proposal::visible(db, chat)
+        .await
+        .unwrap_or(false)
+    {
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::group_task_proposal_endpoint());
+    }
+    if super::assistant_group_task::receipt_tool_visible(db, chat)
+        .await
+        .unwrap_or(false)
+    {
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::group_task_endpoint());
+    }
     if chat.is_orchestrator()
         && !chat.guest
         && !chat.collaboration_thread
@@ -567,7 +592,29 @@ fn error_result_inner(
                 value,
             };
         }
-        AppError::SkillDraftValidation(_) | AppError::MemoryWrite(_) | AppError::SkillRead(_) => {
+        AppError::SkillPublication(failure) => {
+            let instructions = match failure.reason {
+                "verify_failed" => {
+                    "Report that setup is incomplete. The skill was not attached because NyxID could not verify it. Give the recovery step. Do not draft or publish again."
+                }
+                "publication_ambiguous" => {
+                    "Report that setup is incomplete and the save was not confirmed. Give the recovery step. Do not draft again or guess a cause."
+                }
+                _ => {
+                    "Report that setup is incomplete and the skill was not saved. Give the reported reason and recovery step. Do not guess a cause."
+                }
+            };
+            return ToolResult {
+                permission_request: None,
+                is_error: true,
+                value: json!({"error": body.error, "error_code": body.error_code,
+                    "message": body.message, "details": body.details, "instructions": instructions}),
+            };
+        }
+        AppError::OperationScope { .. }
+        | AppError::SkillDraftValidation(_)
+        | AppError::MemoryWrite(_)
+        | AppError::SkillRead(_) => {
             return ToolResult {
                 permission_request: None,
                 is_error: true,
@@ -1083,11 +1130,17 @@ impl AccountTools<'_> {
             }
             "delete_channel_bot" => {
                 let bot = self.managed_bot(user, text(args, "bot_id")).await?;
-                format!(
+                let mut summary = format!(
                     "Delete {}channel bot '{}' and all its routes",
                     self.org_prefix(user, &bot.user_id).await?,
                     short(&bot.label)
-                )
+                );
+                if super::channel_adapters::meta::is_meta(&bot.platform)
+                    && bot.credential_source != "platform"
+                {
+                    summary.push_str(". After unsubscribe, NyxID erases this inbox's guest conversations, message records and delivery history.");
+                }
+                summary
             }
             "delete_channel_route" => {
                 let route = self.managed_route(user, text(args, "route_id")).await?;
@@ -1299,7 +1352,7 @@ impl AccountTools<'_> {
                         })
                         .collect();
                 Ok(
-                    json!({"adapters":adapters,"setup_enabled":enabled,"setup_reason":if enabled{None}else{Some("disabled")},"setup_url":format!("{}/assistant?panel=nyxbot",self.config.frontend_url.trim_end_matches('/')),"setup_instructions":"After all API replicas are upgraded, an administrator can enable nyxbot:service-adapters. Open NyxBot Settings, Phone and speech connections. Select an owner-configured specialist; for a Notion FAQ grant Notion and set Guest access to Read. Public callers never inherit owner authority."}),
+                    json!({"adapters":adapters,"setup_enabled":enabled,"setup_reason":if enabled{None}else{Some("disabled")},"setup_url":super::assistant_links::AssistantPage::NyxBotSettings { section: Some("channels/adapters") }.url(&self.config.frontend_url),"setup_instructions":"After all API replicas are upgraded, an administrator can enable nyxbot:service-adapters. Open NyxBot settings, Chats & channels, Adapter bindings. Select an owner-configured specialist; for a Notion FAQ grant Notion and set Guest access to Read. Public callers never inherit owner authority."}),
                 )
             }
             "list_channel_bots" => {
@@ -1335,10 +1388,29 @@ impl AccountTools<'_> {
             "update_channel_bot" | "delete_channel_bot" => {
                 let bot = self.managed_bot(user, text(args, "bot_id")).await?;
                 // Org bots are managed as their org, like in the UI.
-                let user = bot.user_id.as_str();
+                let owner = bot.user_id.as_str();
                 let adapter =
                     channel_adapters::resolve_adapter(&bot.platform, self.token_exchange_cache)?;
                 if name == "delete_channel_bot" {
+                    if super::channel_adapters::meta::is_meta(&bot.platform) {
+                        let cleanup = channel_bot_service::delete_meta_bot(
+                            self.db,
+                            self.config,
+                            self.http,
+                            self.keys,
+                            &bot,
+                            user,
+                        )
+                        .await?;
+                        let mut result =
+                            json!({"local_delivery_stopped": true, "webhook_cleanup": cleanup});
+                        if cleanup == Some("failed") {
+                            result["next_step"] = json!(
+                                "NyxID has stopped delivery and will retry removing the inbox subscription."
+                            );
+                        }
+                        return Ok(result);
+                    }
                     channel_bot_service::delete_bot(
                         self.db,
                         self.config,
@@ -1346,18 +1418,21 @@ impl AccountTools<'_> {
                         self.keys,
                         adapter.as_ref(),
                         &bot.id,
-                        user,
+                        owner,
                     )
                     .await?;
                     Ok(json!({"deleted": true}))
                 } else {
-                    let bot = channel_bot_service::update_bot(
+                    let bot = channel_bot_service::update_bot_as_actor(
                         self.db,
                         self.keys,
                         self.http,
                         adapter.as_ref(),
                         &bot.id,
-                        user,
+                        channel_bot_service::UpdateBotAuthority {
+                            actor_id: user,
+                            owner_id: owner,
+                        },
                         channel_bot_service::UpdateBotParams {
                             x_events: None,
                             label: args["label"].as_str(),

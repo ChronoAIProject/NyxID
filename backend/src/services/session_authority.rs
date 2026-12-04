@@ -1,4 +1,5 @@
 //! Shared query boundaries between completed logins and first-factor challenges.
+use super::mcp_session_storage;
 use crate::models::mcp_notification::COLLECTION_NAME as MCP_NOTIFICATIONS;
 use crate::models::mcp_session::{MCP_SESSION_COLLECTION, MCP_SESSION_SLOT_COLLECTION};
 use crate::models::refresh_token::COLLECTION_NAME as REFRESH_TOKENS;
@@ -117,21 +118,22 @@ pub async fn mcp_fallback_assurance(
         let context = (db.clone(), user.id.clone(), mcp_session_id.to_owned());
         super::transaction_service::run_db_only(db, &context, |tx, c| Box::pin(async move {
             let (db, user, id) = c;
+            let storage_ids = mcp_session_storage::keys_for_wire(id);
             let removed = db.collection::<Document>(MCP_SESSION_COLLECTION)
-                .delete_one(doc! {"_id": id, "user_id": user, "parent_session_id": null,
+                .delete_one(doc! {"_id": {"$in": &storage_ids}, "user_id": user, "parent_session_id": null,
                     "session_fallback_allowed": true, "created_at": {"$lte": bson::DateTime::from_chrono(
                         chrono::Utc::now() - chrono::Duration::seconds(super::token_service::SESSION_TTL_SECS))}})
                 .session(&mut *tx).await?;
             if removed.deleted_count == 0 { return Ok(()); }
             for collection in [MCP_SESSION_SLOT_COLLECTION, MCP_NOTIFICATIONS] {
-                db.collection::<Document>(collection).delete_many(doc! {"session_id": id})
+                db.collection::<Document>(collection).delete_many(doc! {"session_id": {"$in": &storage_ids}})
                     .session(&mut *tx).await?;
             }
             super::audit_service::log_actor_event_in_transaction(db, tx,
                 &super::audit_service::AuditActor {user_id: user.clone(), ip_address: None,
                     user_agent: None, api_key_id: None, api_key_name: None},
                 "mfa_unassured_session_rejected",
-                serde_json::json!({"session_id": id, "source": "mcp_legacy_expired"})).await
+                serde_json::json!({"session_id": mcp_session_storage::hash(id), "source": "mcp_legacy_expired"})).await
         })).await?;
         return Err(AppError::Unauthorized(
             "MFA verification required; sign in again".into(),
@@ -227,6 +229,7 @@ pub async fn reject_unassured(
             if changed.modified_count == 0 {
                 return Ok(());
             }
+            super::browser_sso_provider::revoke_source(db, tx, id).await?;
             db.collection::<Document>(REFRESH_TOKENS)
                 .update_many(
                     doc! {"user_id": user, "session_id": id, "revoked": false},
@@ -316,7 +319,7 @@ pub(crate) async fn revoke_all_in_transaction(
     db.collection::<Document>(USERS)
         .update_one(
             doc! {"_id": user_id},
-            doc! {"$inc": {"mfa_state_version": 1_i64}},
+            doc! {"$inc": {"mfa_state_version": 1_i64, "browser_sso_generation": 1_i64}},
         )
         .session(&mut *transaction)
         .await?;
@@ -336,6 +339,7 @@ pub(crate) async fn revoke_all_in_transaction(
         )
         .session(&mut *transaction)
         .await?;
+    revoke_session_fallback_mcp_in_transaction(db, user_id, transaction).await?;
     Ok(result.modified_count)
 }
 
@@ -349,6 +353,13 @@ pub(crate) async fn revoke_other_sessions_in_transaction(
     current_session_id: Option<&str>,
     transaction: &mut mongodb::ClientSession,
 ) -> crate::errors::AppResult<u64> {
+    db.collection::<Document>(USERS)
+        .update_one(
+            doc! {"_id": user_id},
+            doc! {"$inc": {"browser_sso_generation": 1_i64}},
+        )
+        .session(&mut *transaction)
+        .await?;
     let mut filter = doc! {"user_id": user_id, "revoked": false};
     if let Some(current) = current_session_id {
         filter.insert("_id", doc! {"$ne": current});
@@ -393,9 +404,19 @@ pub(crate) async fn revoke_other_sessions_in_transaction(
         .session(&mut *transaction)
         .await?;
 
-    // MCP fallback sessions are bearer-less authority and must not outlive
-    // the login they were derived from. Delete the rows and their slot/
-    // notification records while the account transition is still fenced.
+    revoke_session_fallback_mcp_in_transaction(db, user_id, transaction).await?;
+    Ok(changed.modified_count)
+}
+
+/// MCP fallback sessions are bearer-less authority and must not outlive the
+/// login they were derived from. Delete this user's fallback rows and their
+/// slot/notification records while the account transition is still fenced.
+/// Bearer-authorized MCP sessions and other users' rows are untouched.
+async fn revoke_session_fallback_mcp_in_transaction(
+    db: &mongodb::Database,
+    user_id: &str,
+    transaction: &mut mongodb::ClientSession,
+) -> crate::errors::AppResult<()> {
     let mcp = db.collection::<Document>(MCP_SESSION_COLLECTION);
     let mut mcp_cursor = mcp
         .find(doc! {"user_id": user_id, "session_fallback_allowed": true})
@@ -419,5 +440,5 @@ pub(crate) async fn revoke_other_sessions_in_transaction(
             .session(&mut *transaction)
             .await?;
     }
-    Ok(changed.modified_count)
+    Ok(())
 }

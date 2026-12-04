@@ -20,14 +20,10 @@ pub(crate) use source::{eligible, pin_pool};
 pub(crate) const READINESS: &str = "permissions:execution-authoring-v2";
 
 pub(crate) fn proposal(row: &ApprovalRequest) -> AppResult<&ProposalV2> {
-    row.execution_proposal
-        .as_ref()
-        .filter(|e| e.version == 2 && e.v1.is_none())
-        .and_then(|e| e.v2.as_ref())
-        .ok_or_else(conflict)
-}
-fn aad(id: &str) -> String {
-    format!("execution-proposal:v2:{id}")
+    match Arm::of(row)? {
+        Arm::V2(p) => Ok(p),
+        Arm::Assistant(_, _) => Err(conflict()),
+    }
 }
 pub(crate) fn pending(row: &ApprovalRequest, frontend_url: &str) -> AppError {
     if (row.status == "pending" || row.status == "approved") && row.expires_at > Utc::now() {
@@ -76,6 +72,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         );
         return Ok(None);
     }
+    let mut endpoint_row = None;
     let endpoint_digest = if let Some(id) = effect
         .endpoint
         .filter(|id| *id != crate::services::mcp_service::GENERIC_PROXY_ENDPOINT_ID)
@@ -98,7 +95,9 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
             );
             return Ok(None);
         }
-        Some(endpoint_digest(&row)?)
+        let digest = endpoint_digest(&row)?;
+        endpoint_row = Some(row);
+        Some(digest)
     } else {
         None
     };
@@ -163,6 +162,11 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         crate::services::notification_service::approval_timeout_secs(db, &context.actor).await?
     };
     let mut end = now + Duration::seconds(i64::from(timeout));
+    let wait_budget = crate::services::approval_service::connected_budget_deadline(timeout)
+        .filter(|_| !background_allowed);
+    if let Some(deadline) = wait_budget {
+        end = end.min(deadline);
+    }
     if let Some(t) = &task {
         end = end.min(t.hard_deadline);
     }
@@ -206,7 +210,9 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         return Err(refused());
     }
     let id = Uuid::new_v4().to_string();
-    let encrypted = keys.encrypt_with_aad(&encoded, aad(&id).as_bytes()).await?;
+    let (encrypted, payload_context_version) = Slot::V2
+        .seal(keys, &id, &context.actor, Field::Payload, &encoded)
+        .await?;
     if encrypted.len() > MAX_PAYLOAD {
         tracing::info!(
             reason = "encrypted_payload_too_large",
@@ -225,10 +231,10 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
             ),
         )
         && !sensitive_inputs(effect);
-    let compiled = scope(effect, reusable).or_else(|error| {
+    let compiled = scope(effect, context, endpoint_row.as_ref(), reusable).or_else(|error| {
         if reusable {
             reusable = false;
-            scope(effect, false)
+            scope(effect, context, endpoint_row.as_ref(), false)
         } else {
             Err(error)
         }
@@ -264,6 +270,13 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         satisfies: effect.floors.to_vec(),
         revision: 1,
     };
+    if !scope_covers(context, effect, &contract)? {
+        tracing::info!(
+            reason = "scope_not_representable",
+            "Execution proposal uses legacy prompts"
+        );
+        return Ok(None);
+    }
     let authority_digest = snapshot.digest();
     let locator = locator(context, chat)?;
     let source_digest = fingerprint(
@@ -344,6 +357,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         choices,
         review: review_v2(db, context, chat, effect, reusable, &task, gaps).await?,
         payload: Some(binary(encrypted)),
+        payload_context_version,
         state: "pending".into(),
         grant_id: None,
         selected_choice: None,
@@ -351,6 +365,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         resume_turn_id: None,
         claimed_at: None,
         result: None,
+        result_context_version: None,
         failure_code: None,
     };
     let group_binding = if let Some(chat) = chat {
@@ -365,6 +380,11 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         None
     };
     let request = ApprovalRequest {
+        fresh_decision: false,
+        caller_api_key_id: None,
+        approval_protocol: None,
+        grant_expiry_days_snapshot: None,
+        org_policy: None,
         activity_outcome: None,
         activity_execution: None,
         execution_proposal: Some(ExecutionProposal {
@@ -383,7 +403,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         requester_type: "api_key".into(),
         requester_id: key_row.id.clone(),
         requester_label: Some(label(&key_row.name)),
-        operation_summary: format!("{} {}", effect.method, label(effect.path)),
+        operation_summary: operation_label(effect.method, effect.path),
         action_description: Some("Review an execution permission".into()),
         http_method: Some(effect.method.into()),
         resource: Some(label(effect.path)),
@@ -444,7 +464,14 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
     })).await.map_err(crate::services::api_key_mutation_service::map_transaction_error)?;
     // Send before the connected waiter starts polling. Failure cannot roll back
     // the committed review; the sweep can claim an unclaimed notification.
-    if delivery::notify_once(state, &committed).await.is_err() {
+    let notice = delivery::notify_once(state, &committed);
+    let notice_failed = if wait_budget.is_some() {
+        let remaining = (end - Utc::now()).to_std().unwrap_or_default();
+        !matches!(tokio::time::timeout(remaining, notice).await, Ok(Ok(_)))
+    } else {
+        notice.await.is_err()
+    };
+    if notice_failed {
         tracing::warn!(
             reason = "execution_notification_failed",
             "Execution permission notification failed"

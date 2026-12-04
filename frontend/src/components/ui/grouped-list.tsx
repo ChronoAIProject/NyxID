@@ -38,14 +38,14 @@ export function GroupedList({
   ...props
 }: ComponentProps<"section"> & {
   readonly info?: string;
-  readonly search?: DrawerSearchMetadata;
+  readonly search?: DrawerSearchMetadata | false;
   readonly title?: string;
   readonly footer?: ReactNode;
 }) {
   const drawer = useContext(DrawerSectionInfoContext);
   const help = info ?? (drawer && title ? drawerSectionInfo(title) : undefined);
   const id = useId();
-  const metadata = search ?? (drawer && title ? { id: `section-${id}`, title } : undefined);
+  const metadata = search === false ? undefined : search ?? (drawer && title ? { id: `section-${id}`, title } : undefined);
   const searchTarget = useDrawerSearchTarget(metadata ? { ...metadata, keywords: `${metadata.keywords ?? ""} ${help ?? ""}` } : undefined);
   const [footerContainer, setFooterContainer] = useState<HTMLDivElement | null>(
     null,
@@ -157,15 +157,17 @@ export function GroupedRow({
 }
 
 export function GroupedDisclosure({
+  leading,
   children,
   accessory,
   search,
   className,
   ...props
-}: ComponentProps<"button"> & { readonly accessory?: ReactNode; readonly search?: DrawerSearchMetadata }) {
+}: ComponentProps<"button"> & { readonly leading?: ReactNode; readonly accessory?: ReactNode; readonly search?: DrawerSearchMetadata }) {
   return (
-    <GroupedRow asChild interactive className={className} search={search}>
+    <GroupedRow asChild interactive className={className} search={search} leading={leading}>
       <button type="button" {...props}>
+        {leading && <span className="shrink-0 text-text-tertiary [&>svg]:size-[1.125em]">{leading}</span>}
         <span className="min-w-0 flex-1 break-words">{children}</span>
         {accessory}
         <ChevronRight

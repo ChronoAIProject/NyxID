@@ -177,10 +177,11 @@ describe("ChannelBotHealthCard", () => {
 
 it("shows native hand-over evidence without presenting selection as healthy", async () => {
   mockGet.mockResolvedValue(health({platform:"discord", recommended_action:"contact_admin", recommended_action_text:"No native event confirmed.",
-    discord_intake:{receiving_side:"native_gateway",state:"unconfirmed",code:"discord_native_intake_unconfirmed",block_reason:null,handed_over_at:"2026-11-07T00:00:00Z",last_inbound_at:null}}));
+    discord_intake:{receiving_side:"native_gateway",state:"unconfirmed",code:"discord_native_intake_unconfirmed",last_connection_failure:{code:"disallowed_intents",at:"2026-11-07T00:00:01Z"},block_reason:null,handed_over_at:"2026-11-07T00:00:00Z",last_inbound_at:null}}));
   renderCard();
   expect(await screen.findByText("Agent Event Gateway")).toBeInTheDocument();
   expect(screen.getByText("unconfirmed (discord_native_intake_unconfirmed)")).toBeInTheDocument();
+  expect(screen.getByText(/\(disallowed_intents\)/)).toBeInTheDocument();
   expect(screen.getByText("Last confirmed inbound")).toBeInTheDocument();
   expect(screen.queryByText("Healthy")).not.toBeInTheDocument();
   expect(screen.queryByText("Webhook", {exact:true})).not.toBeInTheDocument();
@@ -371,6 +372,9 @@ it.each([
 it.each([
   ["prepared", "answer_prepared", "none", "Answer prepared", "Healthy"],
   ["confirmed", "platform_delivery_confirmed", "none", "Delivery confirmed", "Healthy"],
+  ["partial", "partial_delivery", "verify", "Partially delivered", "Needs attention"],
+  ["rejected", "refused_before_dispatch", "reconnect", "Refused before sending", "Needs attention"],
+  ["rejected", "platform_refused", "reconnect", "Refused by the platform", "Needs attention"],
   ["unconfirmed", "gateway_does_not_confirm", "none", "Delivery not confirmed by the gateway", "Healthy"],
   ["unconfirmed", "delivery_sending", "none", "Sending answer", "Healthy"],
   ["unconfirmed", "gateway_receipt_pending", "none", "Awaiting delivery confirmation", "Healthy"],
@@ -408,4 +412,45 @@ it.each([
   expect(screen.getByText(label)).toBeVisible();
   expect(screen.getByText(explanation)).toBeVisible();
   expect(screen.queryByText("需要注意")).not.toBeInTheDocument();
+});
+
+it.each(["telegram", "telegram-new"])("shows the last gateway refusal without changing verification truth for %s", async (platform) => {
+  mockGet.mockResolvedValue(health({ platform, can_write: false, status: "active", webhook_registered: true,
+    nyxbot_status: "failed", nyxbot_last_error: "gateway_rejected_request", recommendation_cause: "gateway_rejected_request",
+    nyxbot_setup_diagnostic: {operation:"create",outcome:"rejected",http_status:400,field:"/name",problem_code:"invalid_request"},
+    recommended_action:"contact_admin",recommended_action_text:"gateway_rejected_request: Last connection attempt: rejected." }));
+  renderCard();
+  expect(await screen.findByText(/Last connection attempt: The gateway rejected the connection request/)).toBeVisible();
+  expect(screen.getByText("Needs attention")).toBeVisible();
+  expect(screen.queryByRole("button",{name:"Verify"})).not.toBeInTheDocument();
+  expect(mockPost).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["en", "Last connection attempt: The gateway has not registered"],
+  ["zh-CN", "上次连接尝试：网关尚未将"],
+  ["zh-TW", "上次連線嘗試：閘道尚未將"],
+])("localizes missing-provider recovery in %s", async (language, text) => {
+  mockGet.mockResolvedValue(health({platform:"telegram",nyxbot_status:"failed",nyxbot_last_error:"gateway_provider_not_registered",recommendation_cause:"gateway_provider_not_registered",
+    recommended_action:"contact_admin",recommended_action_text:"gateway_provider_not_registered: Last connection attempt: missing."}));
+  renderCard();
+  await screen.findByText(/Last connection attempt/);
+  await act(async () => {await appI18n.changeLanguage(language);});
+  expect(screen.getByText((value)=>value.startsWith(text))).toBeVisible();
+  expect(mockPost).not.toHaveBeenCalled();
+});
+
+it("retains a bot fault recommendation despite failed gateway history", async () => {
+  mockGet.mockResolvedValue(health({platform:"telegram",nyxbot_status:"failed",nyxbot_last_error:"gateway_rejected_request",
+    recommended_action:"reconnect",recommended_action_text:"Reconnect the Telegram account, then select Verify."}));
+  renderCard();
+  expect(await screen.findByText("Reconnect the Telegram account, then select Verify.")).toBeVisible();
+  expect(screen.queryByText(/Last connection attempt/)).not.toBeInTheDocument();
+});
+
+it("renders an older response without guessing a setup cause from prose", async () => {
+  mockGet.mockResolvedValue(health({platform:"telegram",nyxbot_status:"failed",nyxbot_last_error:"gateway_rejected_request",
+    recommended_action:"contact_admin",recommended_action_text:"gateway_rejected_request: older server guidance"}));
+  renderCard();
+  expect(await screen.findByText("gateway_rejected_request: older server guidance")).toBeVisible();
 });

@@ -1,4 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useAuthStore } from "@/stores/auth-store";
+import type { ServiceApprovers, ServiceApproversDraft } from "@/schemas/service-approvers";
 import { api } from "@/lib/api-client";
 import type {
   NotificationSettings,
@@ -21,8 +23,12 @@ import type {
 
 // --- Notification Settings ---
 
-export function useNotificationSettings() {
+export function useNotificationSettings(options: {
+  enabled?: boolean;
+  refetchInterval?: number;
+} = {}) {
   return useQuery({
+    ...options,
     queryKey: ["notifications", "settings"],
     queryFn: async (): Promise<NotificationSettings> => {
       return api.get<NotificationSettings>("/notifications/settings");
@@ -251,6 +257,35 @@ export function useServiceApprovalConfigs(orgId?: string) {
   });
 }
 
+export function useOrgServiceApprovers(orgId: string, serviceId: string) {
+  const client = useQueryClient();
+  const actor = useAuthStore((state) => state.user?.id);
+  const key = ["approvals", "service-configs", orgId, serviceId, "approvers", actor];
+  const authorityGuard = () => {
+    if (!actor || useAuthStore.getState().user?.id !== actor) throw new Error("Account changed");
+  };
+  const path = `/approvals/service-configs/${encodeURIComponent(serviceId)}/approvers?org_id=${encodeURIComponent(orgId)}`;
+  const policy = useQuery({
+    queryKey: key,
+    enabled: Boolean(actor),
+    gcTime: 0,
+    retry: false,
+    queryFn: () => api.get<ServiceApprovers>(path, { authorityGuard }),
+  });
+  const replace = useMutation({
+    mutationFn: (body: ServiceApproversDraft & { config_id: string; expected_revision: number }) =>
+      api.put<ServiceApprovers>(path, body, { authorityGuard }),
+    retry: false,
+    onSuccess: async (saved) => {
+      await client.cancelQueries({ queryKey: key });
+      client.setQueryData(key, saved);
+      void client.invalidateQueries({ queryKey: ["approvals", "requests"] });
+      void client.invalidateQueries({ queryKey: ["approvals", "grants"] });
+    },
+  });
+  return { policy, replace };
+}
+
 export function useSetServiceApprovalConfig() {
   const queryClient = useQueryClient();
 
@@ -261,13 +296,20 @@ export function useSetServiceApprovalConfig() {
       approvalMode,
       rules,
       defaultEffect,
+      grantExpiryDays,
+      expectedRevision,
+      disabled,
       orgId,
     }: {
       readonly serviceId: string;
       readonly approvalRequired?: boolean;
       readonly approvalMode?: ApprovalMode;
       readonly rules?: readonly ApprovalRule[];
-      readonly defaultEffect?: ApprovalEffect;
+      readonly defaultEffect?: ApprovalEffect | null;
+      /** Days (1 to 365) a remembered approval lasts under this policy. */
+      readonly grantExpiryDays?: number | null;
+      readonly expectedRevision?: string;
+      readonly disabled?: boolean;
       /** When set, the policy is set on the given org's behalf. Caller
        *  must be an admin of that org. The org's policy is dominant for
        *  org-shared services. */
@@ -277,6 +319,8 @@ export function useSetServiceApprovalConfig() {
         ? `/approvals/service-configs/${serviceId}?org_id=${encodeURIComponent(orgId)}`
         : `/approvals/service-configs/${serviceId}`;
       return api.put<SetServiceApprovalConfigResponse>(path, {
+        ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
+        ...(disabled !== undefined ? { disabled } : {}),
         ...(approvalRequired !== undefined
           ? { approval_required: approvalRequired }
           : {}),
@@ -284,6 +328,9 @@ export function useSetServiceApprovalConfig() {
         ...(rules !== undefined ? { rules } : {}),
         ...(defaultEffect !== undefined
           ? { default_effect: defaultEffect }
+          : {}),
+        ...(grantExpiryDays !== undefined
+          ? { grant_expiry_days: grantExpiryDays }
           : {}),
       });
     },
@@ -302,19 +349,38 @@ export function useDeleteServiceApprovalConfig() {
     mutationFn: async ({
       serviceId,
       orgId,
+      expectedRevision,
     }: {
       readonly serviceId: string;
       readonly orgId?: string;
+      readonly expectedRevision?: string;
     }): Promise<DeleteServiceApprovalConfigResponse> => {
       const path = orgId
         ? `/approvals/service-configs/${serviceId}?org_id=${encodeURIComponent(orgId)}`
         : `/approvals/service-configs/${serviceId}`;
-      return api.delete<DeleteServiceApprovalConfigResponse>(path);
+      const suffix = expectedRevision === undefined ? "" : `${orgId ? "&" : "?"}expected_revision=${encodeURIComponent(expectedRevision)}`;
+      return api.delete<DeleteServiceApprovalConfigResponse>(path + suffix);
     },
     onSuccess: (_, variables) => {
       void queryClient.invalidateQueries({
         queryKey: ["approvals", "service-configs", variables.orgId ?? "personal"],
       });
     },
+  });
+}
+
+/**
+ * Old replicas return 404: authoring stays unavailable until the whole fleet
+ * supports it.
+ */
+export function useApprovalAuthoringCapabilities() {
+  return useQuery({
+    queryKey: ["approvals", "authoring-capabilities"],
+    queryFn: () =>
+      api.get<{
+        personal_rules: boolean;
+      }>("/approvals/capabilities"),
+    staleTime: 0,
+    retry: false,
   });
 }

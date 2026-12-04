@@ -49,6 +49,8 @@ import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label, FieldHelp } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
+import { ContributeCredits, TransferHistory, FundingLinkPanel } from "@/components/billing/billing-org-funding";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { PageHeader } from "@/components/shared/page-header";
 import { useBreadcrumbLabel } from "@/components/layout/dashboard-layout";
 import { ApiError } from "@/lib/api-client";
@@ -67,7 +69,7 @@ import {
   type OrgDetailTab,
   parseTab,
 } from "@/lib/url-tabs";
-import { useOrg, useUpdateOrg, useDeleteOrg } from "@/hooks/use-orgs";
+import { useOrg, useUpdateOrg, useDeleteOrg, useMembershipDecision } from "@/hooks/use-orgs";
 import {
   useOrgMembers,
   useUpdateMember,
@@ -124,6 +126,8 @@ export function OrgDetailPage() {
   const updateMemberMutation = useUpdateMember();
   const removeMemberMutation = useRemoveMember();
   const cancelInviteMutation = useCancelInvite();
+  const membershipDecision = useMembershipDecision();
+  const [leaveOpen, setLeaveOpen] = useState(false);
   const deleteOrgMutation = useDeleteOrg();
 
   useBreadcrumbLabel(org?.display_name);
@@ -332,8 +336,29 @@ export function OrgDetailPage() {
             <OrgAvatar avatarUrl={org.avatar_url} displayName={org.display_name} className="h-14 w-14" />
           )
         }
-        actions={<RoleBadge role={org.your_role} />}
+        actions={<div className="flex items-center gap-3">
+          <RoleBadge role={org.your_role} />
+          {(isAdmin || org.your_role === "member") && org.enabled_features?.includes(FEATURE_FLAG.ORG_CREDIT_FUNDING) && <ContributeCredits orgId={org.id} />}
+          <Button variant="outline" onClick={() => setLeaveOpen(true)}>{translateUi("Leave organization")}</Button>
+        </div>}
       />
+      {org.your_role === "member" && org.enabled_features?.includes(FEATURE_FLAG.ORG_CREDIT_FUNDING) && <div className="space-y-3"><FundingLinkPanel orgId={org.id} mineOnly /><TransferHistory orgId={org.id} mineOnly /></div>}
+
+      <Dialog open={leaveOpen} onOpenChange={setLeaveOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{translateUi("Leave organization")}</DialogTitle>
+            <DialogDescription>{translateUi("You will lose access to this organization’s shared services.")}</DialogDescription>
+          </DialogHeader>
+          {membershipDecision.error && <p role="alert">{membershipDecision.error.message}</p>}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setLeaveOpen(false)}>{translateUi("Cancel")}</Button>
+            <Button variant="destructive" disabled={membershipDecision.isPending} onClick={() =>
+              membershipDecision.mutate({ kind: "leave", id: orgId }, { onSuccess: () => void navigate({ to: "/orgs" }) })
+            }>{translateUi("Leave organization")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Tabs value={tab} onValueChange={(value) => setTab(value as OrgDetailTab)}>
         <TabsList>
@@ -509,7 +534,7 @@ export function OrgDetailPage() {
                         <div key={invite.id} className="relative rounded-xl border border-border/50 bg-card p-4">
                           {!isRedeemed && !isExpired && (
                             <div className="absolute right-3 top-3 flex gap-1">
-                              <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => void handleCopyInviteLink(invite.id, invite.nonce)} title={translateUi("Copy invite link")}>
+                              <Button variant="ghost" size="icon" className="h-7 w-7" disabled={invite.targeted} onClick={() => void handleCopyInviteLink(invite.id, invite.nonce)} title={translateUi("Copy invite link")}>
                                 {copiedInviteId === invite.id ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
                               </Button>
                               <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => void handleCancelInvite(invite.id)}>
@@ -517,7 +542,7 @@ export function OrgDetailPage() {
                               </Button>
                             </div>
                           )}
-                          <p className="pr-20 text-14 font-mono text-foreground break-all">{invite.nonce}</p>
+                          <p className="pr-20 text-14 font-mono text-foreground break-all">{invite.targeted ? translateUi("Targeted invitation") : invite.nonce}</p>
                           <div className="mt-2 flex flex-wrap gap-1.5">
                             <RoleBadge role={invite.role} />
                             {isRedeemed ? <Badge variant="success">{translateUi("Redeemed")}</Badge> : isExpired ? <Badge variant="warning">{translateUi("Expired")}</Badge> : <Badge variant="info">{translateUi("Pending")}</Badge>}
@@ -572,7 +597,7 @@ export function OrgDetailPage() {
                             <TableRow key={invite.id}>
                               <TableCell>
                                 <span className="break-all text-13 text-foreground">
-                                  {invite.nonce}
+                                  {invite.targeted ? translateUi("Targeted invitation") : invite.nonce}
                                 </span>
                               </TableCell>
                               <TableCell>
@@ -604,6 +629,7 @@ export function OrgDetailPage() {
                                         variant="ghost"
                                         size="icon"
                                         className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                                        disabled={invite.targeted}
                                         onClick={() =>
                                           void handleCopyInviteLink(
                                             invite.id,

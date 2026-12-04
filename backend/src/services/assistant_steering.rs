@@ -90,6 +90,61 @@ pub fn unavailable(row: &AssistantConversation, turn_id: &str) -> Option<&'stati
 
 /// Called before each request and immediately at response.created. The turn ID
 /// and Stop flag fence late stream frames and continuation gaps on all replicas.
+pub(crate) async fn set_running_response_owned(
+    db: &Database,
+    row: &AssistantConversation,
+    response: Option<&RunningResponse>,
+    window_key: Option<&str>,
+) -> AppResult<bool> {
+    if !super::execution_permission_dispatch::proposals::retained_turn(row) {
+        return set_running_response(db, row, response).await;
+    }
+    let context = (db, row, response, window_key);
+    super::transaction_service::run_db_only(db, &context, |session, (db, row, response, key)| {
+        Box::pin(async move {
+            super::assistant_turn_restart::fence_recovery_in_session(db, session, row, *key)
+                .await?;
+            let mut filter = super::assistant_nyxagent::WorkerFence::matching(
+                row,
+                doc! {"active_turn.stop_requested": false},
+            )?;
+            match key {
+                Some(key) => {
+                    filter.insert("active_turn.restart_admission.window.key", *key);
+                }
+                None => {
+                    filter.insert("active_turn.restart_admission.window", bson::Bson::Null);
+                }
+            }
+            if let Some(response) = response {
+                filter.insert("credential_api_key_id", &response.credential_api_key_id);
+                if key.is_some() {
+                    filter.insert(
+                        "active_turn.restart_admission.window.terminal",
+                        doc! {"$ne": true},
+                    );
+                }
+            }
+            let encoded = bson::to_bson(response).map_err(|_| AppError::AssistantTurnRequired)?;
+            let changed = db
+                .collection::<AssistantConversation>(CONVERSATIONS)
+                .update_one(
+                    filter,
+                    doc! {"$set": {"active_turn.running_response": encoded}},
+                )
+                .session(session)
+                .await?
+                .matched_count
+                == 1;
+            if !changed {
+                return Err(AppError::AssistantTurnRequired);
+            }
+            Ok(true)
+        })
+    })
+    .await
+}
+
 pub async fn set_running_response(
     db: &Database,
     row: &AssistantConversation,
@@ -187,7 +242,17 @@ pub async fn reserve(
             row.message_count += 1;
             row.updated_at = now;
             conversations.replace_one(doc! {"_id": &id, "user_id": &owner}, &row).session(&mut *session).await?;
-            messages.insert_one(&message).session(&mut *session).await?;
+            let grants = engine::turn_meta_grants(row.active_turn.as_ref().ok_or(AppError::AssistantTurnRequired)?);
+            if grants.is_empty() {
+                messages.insert_one(&message).session(&mut *session).await?;
+            } else {
+                for grant in &grants {
+                    super::channel_meta_service::scopes::fence_reference(&db, session, grant, true).await?;
+                }
+                let mut stored = bson::to_document(&message).map_err(|_| AppError::Internal("Steering receipt unavailable".into()))?;
+                stored.insert("meta_grants", bson::to_bson(&grants).map_err(|_| AppError::Internal("Steering receipt unavailable".into()))?);
+                db.collection::<bson::Document>(MESSAGES).insert_one(stored).session(&mut *session).await?;
+            }
             Ok(Admission::Dispatch(message))
         }).await;
         transactions::transaction_result(operation)

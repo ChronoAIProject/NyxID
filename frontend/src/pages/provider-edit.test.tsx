@@ -6,6 +6,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/lib/api-client";
+import { useAuthStore } from "@/stores/auth-store";
 import type { ProviderConfig } from "@/types/api";
 import { ProviderEditPage } from "./provider-edit";
 
@@ -51,11 +52,16 @@ const provider: ProviderConfig = {
 function renderEditor(
   credentialMode: ProviderConfig["credential_mode"] = "both",
   authorizationNonceRequired?: boolean,
+  clientAuth: string = "client_secret_basic",
+  hasClient = true,
 ) {
   vi.spyOn(api, "get").mockResolvedValue({
     ...provider,
     credential_mode: credentialMode,
     authorization_nonce_required: authorizationNonceRequired,
+    token_endpoint_auth_method: clientAuth,
+    has_client_id: hasClient,
+    has_client_secret: hasClient && clientAuth !== "none" && clientAuth !== "private_key_jwt",
   });
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -68,7 +74,78 @@ function renderEditor(
 }
 
 describe("ProviderEditPage", () => {
-  beforeEach(() => vi.restoreAllMocks());
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    useAuthStore.setState({ user: null });
+  });
+
+  function signInAdmin() {
+    useAuthStore.setState({ user: {
+      id: "admin", email: "admin@example.com", display_name: null,
+      avatar_url: null, email_verified: true, mfa_enabled: false,
+      is_admin: true, is_active: true, created_at: "2026-09-01T00:00:00Z",
+    } });
+  }
+
+  it("reviews an Admin's explicit client clear without sending typed credentials", async () => {
+    signInAdmin();
+    const put = vi.spyOn(api, "put").mockResolvedValue(provider);
+    const user = userEvent.setup();
+    renderEditor();
+    await user.type(await screen.findByLabelText(/^Client ID/), "unsaved-id");
+    await user.click(screen.getByRole("button", { name: "Clear OAuth client" }));
+    expect(put).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Review changes" })).toHaveTextContent("Connections may stop refreshing");
+    await user.click(screen.getByRole("button", { name: "Confirm changes" }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith("/providers/twitter-provider", {
+      clear_client_credentials: true,
+    }));
+  });
+
+  it("clears an unsaved secret when an Admin selects a public PKCE client", async () => {
+    signInAdmin();
+    const put = vi.spyOn(api, "put").mockResolvedValue(provider);
+    const user = userEvent.setup();
+    renderEditor("admin", undefined, "client_secret_basic", false);
+    await user.type(await screen.findByLabelText(/^Client Secret/), "discard-this-secret");
+    await user.click(screen.getByLabelText("Token endpoint authentication:"));
+    await user.click(screen.getByRole("option", { name: "Public client (PKCE, no secret)" }));
+    expect(screen.queryByLabelText(/^Client Secret/)).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText(/^Client ID/), "public-id");
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    await user.click(await screen.findByRole("button", { name: "Confirm changes" }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith("/providers/twitter-provider", {
+      client_id: "public-id", token_endpoint_auth_method: "none",
+    }));
+  });
+
+  it("reviews switching an existing public client from Admin Only to Admin or User without replacing credentials", async () => {
+    signInAdmin();
+    const put = vi.spyOn(api, "put").mockResolvedValue({ ...provider, token_endpoint_auth_method: "none", has_client_secret: false });
+    const user = userEvent.setup();
+    renderEditor("admin", undefined, "none");
+    await user.click(await screen.findByLabelText("Credential Mode"));
+    await user.click(screen.getByRole("option", { name: "Admin or User" }));
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(put).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole("button", { name: "Confirm changes" }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith("/providers/twitter-provider", { credential_mode: "both" }));
+    expect(screen.queryByLabelText(/^Client Secret/)).not.toBeInTheDocument();
+  });
+
+  it("saves only the client ID for a managed public PKCE app", async () => {
+    const put = vi.spyOn(api, "put").mockResolvedValue(provider);
+    const user = userEvent.setup();
+    renderEditor("admin", undefined, "none");
+    const clientId = await screen.findByLabelText(/^Client ID/);
+    expect(screen.queryByLabelText(/^Client Secret/)).not.toBeInTheDocument();
+    await user.type(clientId, "public-client-id");
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    await user.click(await screen.findByRole("button", { name: "Confirm changes" }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith("/providers/twitter-provider", {
+      client_id: "public-client-id",
+    }));
+  });
 
   it("submits OAuth app credentials without retyping the configured URLs", async () => {
     const put = vi.spyOn(api, "put").mockResolvedValue(provider);
@@ -103,6 +180,30 @@ describe("ProviderEditPage", () => {
       expect(body).not.toHaveProperty(field);
     }
   });
+
+  it.each(["metadata", "disable"] as const)(
+    "saves managed signing provider %s without submitting its authentication method",
+    async (edit) => {
+      signInAdmin();
+      const put = vi.spyOn(api, "put").mockResolvedValue(provider);
+      const user = userEvent.setup();
+      renderEditor("admin", undefined, "private_key_jwt");
+      const name = await screen.findByLabelText("Name");
+      expect(screen.queryByLabelText("Token endpoint authentication:")).not.toBeInTheDocument();
+      if (edit === "metadata") {
+        await user.clear(name);
+        await user.type(name, "Managed APEX metadata");
+      } else {
+        await user.click(screen.getByRole("switch", { name: "Active" }));
+      }
+      await user.click(screen.getByRole("button", { name: "Save Changes" }));
+      await user.click(await screen.findByRole("button", { name: "Confirm changes" }));
+      await waitFor(() => expect(put).toHaveBeenCalledWith("/providers/twitter-provider",
+        edit === "metadata" ? { name: "Managed APEX metadata" } : { is_active: false },
+      ));
+      expect(put.mock.calls[0]?.[1]).not.toHaveProperty("token_endpoint_auth_method");
+    },
+  );
 
   it("preserves enabled nonce when changing only the provider name", async () => {
     const put = vi.spyOn(api, "put").mockResolvedValue({ ...provider, authorization_nonce_required: true });

@@ -11,6 +11,7 @@ pub enum State {
     Prepared,
     Confirmed,
     Rejected,
+    Partial,
     Unconfirmed,
 }
 
@@ -18,6 +19,8 @@ pub enum State {
 pub struct Delivery {
     pub state: State,
     pub reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 const STREAM_WITHOUT_RECEIPT: &str = "gateway_does_not_confirm";
@@ -34,6 +37,10 @@ impl Delivery {
                 "The platform confirmed delivery of the latest answer.",
             ),
             State::Prepared => ("none", "The latest answer is prepared for delivery."),
+            State::Partial => (
+                "verify",
+                "Only part of the answer reached the chat. Check the chat before asking again.",
+            ),
             State::Rejected => (
                 "reconnect",
                 "The answer could not be sent. Check the chat and reconnect the channel if the bot has lost access.",
@@ -62,6 +69,14 @@ impl Delivery {
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Observation {
     state: String,
+    #[serde(default)]
+    accepted_reason: Option<String>,
+    #[serde(default)]
+    settled_at: Option<DateTime>,
+    #[serde(default)]
+    lookup_started: bool,
+    #[serde(default)]
+    lookup_pending: bool,
     created_at: DateTime,
     #[serde(default)]
     gateway_refused: bool,
@@ -73,13 +88,28 @@ pub(crate) struct Observation {
 
 impl Observation {
     fn delivery(&self, now: chrono::DateTime<chrono::Utc>) -> Option<Delivery> {
+        let receipt = match self.accepted_reason.as_deref() {
+            Some("platform_confirmed") => Some((State::Confirmed, "platform_confirmed")),
+            Some("refused_before_dispatch") => Some((State::Rejected, "refused_before_dispatch")),
+            Some("platform_refused") => Some((State::Rejected, "platform_refused")),
+            Some("partial_delivery") => Some((State::Partial, "partial_delivery")),
+            Some("delivery_unconfirmed") => Some((State::Unconfirmed, "delivery_unconfirmed")),
+            _ => None,
+        };
+        if let Some((state, reason)) = receipt {
+            return Some(Delivery {
+                state,
+                reason,
+                settled_at: self.settled_at.map(|t| t.to_chrono()),
+            });
+        }
         let (state, reason) = match self.state.as_str() {
+            _ if self.lookup_pending => (State::Unconfirmed, RECEIPT_PENDING),
+            _ if self.lookup_started => (State::Unconfirmed, "platform_delivery_unconfirmed"),
             "preparing_text" | "prepared" => (State::Prepared, "answer_prepared"),
             "sent" => (State::Confirmed, "platform_delivery_confirmed"),
             "refused" if self.gateway_refused => (State::Rejected, "gateway_reply_rejected"),
             "refused" => (State::Rejected, "answer_delivery_refused"),
-            // Neither the stream nor exposed stored output has a negotiated primary-answer
-            // receipt today. Resolve the advertised receipt here when the gateway adds it.
             "streamed" | "unconfirmed" => (State::Unconfirmed, STREAM_WITHOUT_RECEIPT),
             "sending" | "unknown" if self.state == "sending" || self.receipt_pending => {
                 let reason = if now - self.created_at.to_chrono() > DELIVERY_GRACE {
@@ -94,7 +124,11 @@ impl Observation {
             "unknown" => (State::Unconfirmed, "platform_delivery_unconfirmed"),
             _ => return None,
         };
-        Some(Delivery { state, reason })
+        Some(Delivery {
+            state,
+            reason,
+            settled_at: None,
+        })
     }
 }
 
@@ -144,15 +178,25 @@ pub(crate) fn response_filter() -> Document {
     doc! {"answer_delivery":{"$in":["prepared","unconfirmed"]}}
 }
 
+fn lookup_pending() -> Document {
+    doc! {"$and":[{"$eq":[{"$type":"$accepted_answer.due"},"date"]},{"$gt":["$accepted_answer.expires_at","$$NOW"]}]}
+}
+
 pub(crate) fn event_lookup() -> Document {
     let mut filter = event_filter();
-    filter.insert("$expr", doc! {"$eq":["$user_id","$$owner"]});
+    filter.insert("$expr", doc! {"$and":[{"$eq":["$user_id","$$owner"]},{"$or":[
+        {"$eq":[{"$type":"$accepted_answer"},"missing"]},{"$and":[
+            {"$eq":["$accepted_answer.answer.binding_id","$$binding"]},{"$eq":["$accepted_answer.answer.channel_id","$$remote"]},
+            {"$eq":["$accepted_answer.agent_key_id","$$key"]}]}]}]});
     filter.insert("expires_at", doc! {"$gt":DateTime::now()});
     doc! {"$lookup":{
     "from":EVENTS_COLLECTION_NAME, "localField":"_id","foreignField":"channel_id",
-    "let":{"owner":"$user_id"},
+    "let":{"owner":"$user_id","binding":"$binding_id","remote":"$gateway_channel_id","key":"$agent_api_key_id"},
     "pipeline":[{"$match":filter},{"$sort":{"created_at":-1,"_id":-1}},{"$limit":1},
         {"$project":{"_id":0,"created_at":1,"state":"$delivery.state",
+            "accepted_reason":"$accepted_answer.result.reason","settled_at":"$accepted_answer.result.settled_at",
+            "lookup_pending":lookup_pending(),
+            "lookup_started":{"$eq":[{"$ifNull":["$accepted_answer.started",false]},true]},
             "gateway_refused":{"$isNumber":"$delivery.gateway_observation.status"},
             "receipt_started_at":"$delivery.preparation.gateway_receipt.started_at",
             "receipt_pending":{"$eq":[{"$ifNull":["$delivery.preparation.gateway_receipt.pending",false]},true]}}}],
@@ -168,9 +212,17 @@ pub(crate) fn response_lookup() -> Document {
     );
     doc! {"$lookup":{
     "from":nyxbot_gateway_response::COLLECTION_NAME,"localField":"_id","foreignField":"channel_id",
-    "let":{"owner":"$user_id","binding":{"$ifNull":["$binding_id",Bson::Null]}},
+    "let":{"owner":"$user_id","binding":{"$ifNull":["$binding_id",Bson::Null]},"remote":"$gateway_channel_id","key":"$agent_api_key_id"},
     "pipeline":[{"$match":filter},{"$sort":{"created_at":-1,"_id":-1}},{"$limit":1},
-        {"$project":{"_id":0,"created_at":1,"state":"$answer_delivery"}}],
+        {"$lookup":{"from":EVENTS_COLLECTION_NAME,"localField":"event_key","foreignField":"_id",
+         "let":{"response":"$response_id"},"pipeline":[{"$match":{"$expr":{"$and":[
+             {"$eq":["$accepted_answer.answer.response_id","$$response"]},{"$eq":["$accepted_answer.answer.channel_id","$$remote"]},
+             {"$eq":["$accepted_answer.answer.binding_id","$$binding"]},{"$eq":["$accepted_answer.agent_key_id","$$key"]}]}}},
+             {"$project":{"reason":"$accepted_answer.result.reason","settled_at":"$accepted_answer.result.settled_at","started":"$accepted_answer.started","pending":lookup_pending()}}],"as":"receipt"}},
+        {"$project":{"_id":0,"created_at":1,"state":"$answer_delivery",
+            "accepted_reason":{"$first":"$receipt.reason"},"settled_at":{"$first":"$receipt.settled_at"},
+            "lookup_pending":{"$ifNull":[{"$first":"$receipt.pending"},false]},
+            "lookup_started":{"$ifNull":[{"$first":"$receipt.started"},false]}}}],
     "as":"answer_responses"}}
 }
 
@@ -188,6 +240,10 @@ mod tests {
             let observation = Observation {
                 state: state.into(),
                 created_at,
+                accepted_reason: None,
+                settled_at: None,
+                lookup_started: false,
+                lookup_pending: false,
                 gateway_refused: false,
                 receipt_pending,
                 receipt_started_at: None,

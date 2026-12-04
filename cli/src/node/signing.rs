@@ -90,45 +90,53 @@ pub fn verify_request_signature(
             .get("target_id")
             .is_none_or(serde_json::Value::is_null) =>
         {
-            format!("{timestamp}\n{nonce}\n{method}\n{path}\n{query}\n{body}")
+            zeroize::Zeroizing::new([timestamp, nonce, method, path, query, body].join("\n"))
         }
-        Some(version) if version.as_u64() == Some(2) => {
-            let fields = [
-                "service_id",
-                "service_slug",
-                "target_id",
-                "base_url",
-                "method",
-                "path",
-                "timestamp",
-                "nonce",
-            ];
+        Some(version) if matches!(version.as_u64(), Some(2 | 3)) => {
+            let selected = version.as_u64() == Some(2);
+            let fields = ["service_id", "service_slug", "method", "timestamp", "nonce"];
             if fields
                 .iter()
                 .any(|field| request[*field].as_str().is_none_or(str::is_empty))
             {
                 return false;
             }
-            let origin = request["base_url"].as_str().unwrap();
-            if url::Url::parse(origin).ok().is_none_or(|url| {
-                url.scheme() != "https" || url.origin().ascii_serialization() != origin
-            }) {
+            let Some(origin) = request["base_url"].as_str() else {
+                return false;
+            };
+            if request["path"].as_str().is_none() {
                 return false;
             }
-            serde_json::json!([
-                "nyxid-node-http.v2",
+            if selected {
+                if request["path"].as_str().is_none_or(str::is_empty)
+                    || request["target_id"].as_str().is_none_or(str::is_empty)
+                    || url::Url::parse(origin).ok().is_none_or(|url| {
+                        url.scheme() != "https" || url.origin().ascii_serialization() != origin
+                    })
+                {
+                    return false;
+                }
+            } else if !request["target_id"].is_null() {
+                return false;
+            }
+            nyxid_service_adapters::secret_json::to_secret_string(&[
+                if selected {
+                    "nyxid-node-http.v2"
+                } else {
+                    "nyxid-node-http.v3"
+                },
                 timestamp,
                 nonce,
-                request["service_id"],
-                request["service_slug"],
-                request["target_id"],
+                request["service_id"].as_str().unwrap(),
+                request["service_slug"].as_str().unwrap(),
+                request["target_id"].as_str().unwrap_or(""),
                 origin,
                 method,
                 path,
                 query,
                 body,
             ])
-            .to_string()
+            .expect("string fields serialize to JSON")
         }
         _ => return false,
     };
@@ -206,6 +214,30 @@ pub fn verify_ssh_node_exec_signature(
     let message = format!(
         "{timestamp}\n{nonce}\n{request_id}\n{service_slug}\n{principal}\n{auth_mode}\n{command_hash}"
     );
+    if let Some(version) = request.get("signature_version") {
+        if version.as_u64() != Some(2) {
+            return false;
+        }
+        let Ok(key) = hex::decode(secret_hex).map(zeroize::Zeroizing::new) else {
+            return false;
+        };
+        let Ok(expected) = hex::decode(expected_signature) else {
+            return false;
+        };
+        let mut command = Hmac::<Sha256>::new_from_slice(&key).expect("HMAC key");
+        command.update(message.as_bytes());
+        let command = hex::encode(command.finalize().into_bytes());
+        let host = request["target_host"].as_str();
+        let port = request["target_port"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok());
+        if host.is_none_or(str::is_empty) || port.is_none() {
+            return false;
+        }
+        return nyxid_machine::signing::ssh_destination_mac(&key, &command, host, port)
+            .verify_slice(&expected)
+            .is_ok();
+    }
     verify_signature(secret_hex, expected_signature, &message)
 }
 
@@ -258,14 +290,39 @@ pub fn verify_ws_proxy_signature(
     let path = request["path"].as_str().unwrap_or("");
     let query = request["query"].as_str().unwrap_or("");
 
-    let message =
-        format!("{timestamp}\n{nonce}\n{session_id}\n{service_slug}\n{base_url}\n{path}\n{query}");
+    if [
+        timestamp,
+        nonce,
+        session_id,
+        service_slug,
+        base_url,
+        path,
+        query,
+    ]
+    .iter()
+    .any(|field| field.bytes().any(|byte| byte.is_ascii_control()))
+    {
+        return false;
+    }
+
+    let message = zeroize::Zeroizing::new(
+        [
+            timestamp,
+            nonce,
+            session_id,
+            service_slug,
+            base_url,
+            path,
+            query,
+        ]
+        .join("\n"),
+    );
     verify_signature(secret_hex, expected_signature, &message)
 }
 
 fn verify_signature(secret_hex: &str, expected_signature: &str, message: &str) -> bool {
     let secret_bytes = match hex::decode(secret_hex) {
-        Ok(b) => b,
+        Ok(b) => zeroize::Zeroizing::new(b),
         Err(_) => return false,
     };
 

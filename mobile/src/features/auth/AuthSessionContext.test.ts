@@ -26,7 +26,7 @@ function setup(initialPending?: Promise<unknown>, config?: {language: Language; 
     '../../lib/auth/authEpoch': {advanceAuthEpoch: () => {}},
     '../../lib/notifications/pushNotifications': {capturePushLogout: async () => ({}), activatePushAfterLogin: async () => {}, deactivatePushOnLogout: async () => {}},
     '../../lib/notifications/approvalRefreshSignal': {clearPendingApprovalRefreshSignal: () => {}},
-    '../../lib/api/http': {getCurrentUserProfileRequest: async () => {if(config?.profile==='unavailable')throw Error('offline');return {email:'denied@example.test'};}, refreshAccessTokenIfNeeded: async () => {}, setSessionInvalidationListener: () => {}},
+    '../../lib/api/http': {revokeSessionAfterLogout: async () => true,getCurrentUserProfileRequest: async () => {if(config?.profile==='unavailable')throw Error('offline');return {email:'denied@example.test'};}, refreshAccessTokenIfNeeded: async () => {}, setSessionInvalidationListener: () => {}},
     '../../lib/env': {ALLOWED_EMAILS: config ? ['allowed@example.test'] : [], isEmailAllowed: () => !config},
     '../../lib/telemetry': Object.fromEntries(['reset','identify','shutdownTelemetry','initTelemetry','readExpoTelemetryConfig'].map(key => [key, () => {}])),
     '../../lib/consent': {useMobileConsent: () => ({enabled: false, isHydrated: true})},
@@ -87,7 +87,7 @@ test('M2622-03 durable sign-out retries a failed tombstone without waiting for p
     '../../lib/auth/authEpoch': {advanceAuthEpoch() {}},
     '../../lib/notifications/pushNotifications': {activatePushAfterLogin: async () => {},capturePushLogout: async () => ({accessToken:'token'}),deactivatePushOnLogout: async () => {teardowns++; await push.promise;}},
     '../../lib/notifications/approvalRefreshSignal': {clearPendingApprovalRefreshSignal() {}},
-    '../../lib/api/http': {refreshAccessTokenIfNeeded: async () => {},setSessionInvalidationListener() {}},
+    '../../lib/api/http': {revokeSessionAfterLogout: async () => true,refreshAccessTokenIfNeeded: async () => {},setSessionInvalidationListener() {}},
     '../../lib/env': {ALLOWED_EMAILS:[],isEmailAllowed: () => true},
     '../../lib/telemetry': Object.fromEntries(['reset','identify','shutdownTelemetry','initTelemetry','readExpoTelemetryConfig'].map(k => [k, () => {}])),
     '../../lib/consent': {useMobileConsent: () => ({enabled:false,isHydrated:true})},
@@ -142,6 +142,9 @@ test('M2622-03 push capture faults cannot gate sign-out and teardown captures th
     let account: string | null = 'a';
     let capturedAccess: string | undefined;
     const teardowns: any[] = [];
+    const order: string[] = [];
+    const revoked: any[] = [];
+    const pushGate = deferred<void>();
     const client = {clear() {}, cancelQueries: async () => {}};
     const h = hookHarness<any>({
     "../../lib/crashReporting/runtime": {crashLifecycle: null},
@@ -157,9 +160,9 @@ test('M2622-03 push capture faults cannot gate sign-out and teardown captures th
           if (mode === 'reject') throw Error('push storage unavailable');
           if (mode === 'hang') return new Promise(() => {});
           return {accessToken, registration: null};},
-        deactivatePushOnLogout: async (capture: unknown) => {teardowns.push(capture);return true;}},
+        deactivatePushOnLogout: async (capture: unknown) => {order.push("push");teardowns.push(capture);await pushGate.promise;order.push("push-finished");return true;}},
       '../../lib/notifications/approvalRefreshSignal': {clearPendingApprovalRefreshSignal() {}},
-      '../../lib/api/http': {refreshAccessTokenIfNeeded: async () => {}, setSessionInvalidationListener() {}},
+      '../../lib/api/http': {revokeSessionAfterLogout: async (session: unknown) => {order.push("revoke");revoked.push(session);return false;},refreshAccessTokenIfNeeded: async () => {}, setSessionInvalidationListener() {}},
       '../../lib/env': {ALLOWED_EMAILS: [], isEmailAllowed: () => true},
       '../../lib/telemetry': Object.fromEntries(['reset', 'identify', 'shutdownTelemetry', 'initTelemetry', 'readExpoTelemetryConfig'].map(key => [key, () => {}])),
       '../../lib/consent': {useMobileConsent: () => ({enabled: false, isHydrated: true})},
@@ -176,6 +179,16 @@ test('M2622-03 push capture faults cannot gate sign-out and teardown captures th
       assert.equal(teardowns[0]?.accessToken, jwt('rotated'));
       assert.equal(h.value().props.value.isAuthenticated, false);
       assert.equal(await createSessionCoordinator(storage, () => {}).load(), null);
-    } finally {h.unmount();}
+      assert.deepEqual(order, ['push']);
+      // A replacement login is independent of delayed old-account revocation.
+      const replacement = {accessToken:'replacement',refreshToken:'replacement-refresh',userId:'b'};
+      await h.value().props.value.signInWithSession(replacement);
+      pushGate.resolve(); await h.settle();
+      assert.deepEqual(order, ['push','push-finished','revoke']);
+      assert.equal(revoked[0].accessToken, jwt('rotated'));
+      assert.equal(revoked[0].refreshToken, 'successor');
+      assert.equal(coordinator.peek()?.accessToken, 'replacement');
+      assert.equal(h.value().props.value.isAuthenticated, true);
+    } finally {pushGate.resolve();h.unmount();}
   });
 });

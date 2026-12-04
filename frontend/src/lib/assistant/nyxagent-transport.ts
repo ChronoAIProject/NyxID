@@ -94,6 +94,7 @@ function toolCalls(
       startedAt: Date.parse(activity.started_at),
       finishedAt: activity.ended_at ? Date.parse(activity.ended_at) : undefined,
       failure: activity.failure,
+      ...(activity.memory_recovery ? { memoryRecovery: activity.memory_recovery } : {}),
       decision: activity.decision,
     })),
   };
@@ -111,6 +112,7 @@ function images(
   return {
     images: attachments.map((attachment) => ({
       id: attachment.id,
+      ...(attachment.pdf ? { pdf: attachment.pdf } : {}),
       expired: attachment.expired,
       endpoint: `${path(conversationId)}/attachments/${encodeURIComponent(attachment.id)}`,
       contentType: attachment.content_type,
@@ -119,6 +121,12 @@ function images(
         filename: attachment.filename ?? undefined,
         source: attachment.source ?? undefined,
         resultVersion: attachment.result_version ?? undefined,
+        previewKind: attachment.preview_kind ?? undefined,
+        size: attachment.size,
+        expiresAt: attachment.expires_at ?? undefined,
+      } : attachment.origin === "tool" && (attachment.preview_kind === "video" || attachment.source === "cma") ? {
+        filename: attachment.filename ?? undefined,
+        source: attachment.source ?? undefined,
         previewKind: attachment.preview_kind ?? undefined,
         size: attachment.size,
         expiresAt: attachment.expires_at ?? undefined,
@@ -237,6 +245,7 @@ export class NyxAgentTransport {
   private rowRevisions = new Map<string, number>();
   private pendingTitles = new Map<string, string>();
   private listeners = new Set<() => void>();
+  private historyReadObservers = new Set<(id: string) => (error: unknown) => void>();
   private index = new Map<string, NyxAgentConversation>();
   private histories = new Map<string, NyxAgentHistory>();
   private historyRequests = new Map<string, number>();
@@ -263,6 +272,12 @@ export class NyxAgentTransport {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   };
+
+  /** Capture source authority before I/O, including pagination and internal refreshes. */
+  observeHistoryReads(observer: (id: string) => (error: unknown) => void): () => void {
+    this.historyReadObservers.add(observer);
+    return () => this.historyReadObservers.delete(observer);
+  }
 
   readonly getRevision = () => this.revision;
 
@@ -319,11 +334,14 @@ export class NyxAgentTransport {
     return this.live.get(id)?.conversation ?? this.histories.get(id)?.conversation ?? this.index.get(id);
   }
 
-  /** Drop every cached thread of an agent that was deleted permanently. */
+  /** Drop locally held conversations when an agent is removed or access ends. */
   forgetAgent(agentId: string) {
     this.mutationRevision += 1;
     for (const row of this.getConversations(agentId)) {
       this.rowRevisions.set(row.id, (this.rowRevisions.get(row.id) ?? 0) + 1);
+      this.live.get(row.id)?.controller.abort();
+      this.live.delete(row.id);
+      this.decisionViews.delete(row.id);
       this.index.delete(row.id);
       this.histories.delete(row.id);
       this.consumedRetries.delete(row.id);
@@ -399,7 +417,7 @@ export class NyxAgentTransport {
     } while (cursor);
     if (mutationRevision !== this.mutationRevision) return this.getConversations(agentId);
     for (const [id, turn] of this.live) {
-      if (id !== "draft" && (!agentId || turn.conversation.agent?.id === agentId)) {
+      if (isNyxAgentConversationId(id) && (!agentId || turn.conversation.agent?.id === agentId)) {
         const current = rows.get(id);
         if (current) {
           turn.conversation = { ...turn.conversation, title: current.title, title_source: current.title_source };
@@ -420,6 +438,7 @@ export class NyxAgentTransport {
 
   async history(id: string, beforeSeq?: number, reviewCard?: string | null) {
     const generation = this.identity();
+    const onError = [...this.historyReadObservers].map((observe) => observe(id));
     const request = (this.historyRequests.get(id) ?? 0) + 1;
     this.historyRequests.set(id, request);
     // Internal refreshes and pagination retain the linked card. The route
@@ -439,11 +458,16 @@ export class NyxAgentTransport {
     );
     let response: unknown;
     try {
-      response = await fetchHistory(card ? `${endpoint}&card=${encodeURIComponent(card)}` : endpoint);
+      try {
+        response = await fetchHistory(card ? `${endpoint}&card=${encodeURIComponent(card)}` : endpoint);
+      } catch (error) {
+        // Older replicas reject the additive query field; ordinary history still works.
+        if (!card || !(error instanceof ApiError) || error.status !== 400) throw error;
+        response = await fetchHistory(endpoint);
+      }
     } catch (error) {
-      // Older replicas reject the additive query field; ordinary history still works.
-      if (!card || !(error instanceof ApiError) || error.status !== 400) throw error;
-      response = await fetchHistory(endpoint);
+      for (const refuse of onError) refuse(error);
+      throw error;
     } finally {
       this.requests.delete(controller);
     }
@@ -675,6 +699,7 @@ export class NyxAgentTransport {
         turnId: message.turn_id,
         status: failed ? "error" : message.error_code === "cancelled" ? "stopped" : message.status === "completed" ? "complete" : "unknown",
         error: failed ? storedError(message.error_code, message.error_detail?.capacity_wait_ms, message.turn_metadata?.failure_reason?.model_route?.reason) : undefined,
+        channelBotNotices: message.turn_metadata?.channel_bot_notices,
         channelDelivery: message.turn_metadata?.channel_delivery,
         turnMetadata: message.turn_metadata ? { attempts: message.turn_metadata.attempts, capacityWaitMs: message.turn_metadata.capacity_wait_ms } : undefined,
         errorDetail: message.error_detail ? { failureReason: message.turn_metadata?.failure_reason, attempts: message.error_detail.attempts, capacityWaitMs: message.error_detail.capacity_wait_ms, upstreamCode: message.upstream_error_code, stage: message.error_detail.stage, httpStatus: message.error_detail.http_status, upstreamRequestId: message.error_detail.upstream_request_id, responseId: message.error_detail.response_id, continuations: message.error_detail.continuations, turnId: message.error_detail.turn_id, occurredAt: message.error_detail.occurred_at } : undefined,
@@ -854,17 +879,25 @@ export class NyxAgentTransport {
         return { ...message, decisions };
       });
     }
-    // Proxy approvals block the running tool call until decided; show them
-    // at the tail while the turn waits.
+    // Only pending proxy approvals belong at the tail while a tool waits.
+    // Settled requests keep their creation position when newer turns arrive.
+    const pendingApprovals: ChatMessage[] = [];
     for (const approval of history?.approvals ?? []) {
-      messages.push({
+      const receipt: ChatMessage = {
         id: `nyxagent-approval:${approval.id}`,
         role: "system",
         content: approval.summary,
         timestamp: Date.parse(approval.created_at),
         status: "complete",
-      });
+      };
+      if (!approval.status || approval.status === "pending") {
+        pendingApprovals.push(receipt);
+      } else {
+        const position = messages.findIndex((message) => message.timestamp > receipt.timestamp);
+        messages.splice(position < 0 ? messages.length : position, 0, receipt);
+      }
     }
+    messages.push(...pendingApprovals);
     // Rows rebuilt above with identical fields keep their previous object.
     const previousViews = this.views.get(id ?? "draft");
     const views = new Map<string, ChatMessage>();
@@ -907,16 +940,18 @@ export class NyxAgentTransport {
       readonly adoptExisting?: boolean;
       readonly retryOf?: string;
       readonly acknowledgementId?: string;
+      /** Isolate a handoff's optimistic state from the composer's draft. */
+      readonly clientDraftKey?: `handoff:${string}`;
     } = {},
   ) {
     const generation = this.identity();
-    if (this.isRunning(id)) throw new Error("A turn is already active.");
+    if (!id && options.clientDraftKey ? this.live.has(options.clientDraftKey) : this.isRunning(id)) throw new Error("A turn is already active.");
     if ((!text.trim() && !options.attachmentIds?.length && !options.attachments?.length && !options.retryOf) || [...text].length > 32768) {
       throw new Error("Message must contain 1 to 32768 characters.");
     }
     const controller = new AbortController();
     this.requests.add(controller);
-    let key = id ?? "draft";
+    let key = id ?? options.clientDraftKey ?? "draft";
     const now = new Date().toISOString();
     const model = (!id ? options.model : undefined) ?? this.getModel(id);
     const userMessageId = crypto.randomUUID();
@@ -1018,7 +1053,7 @@ export class NyxAgentTransport {
             ...(options.acknowledgementId ? { acknowledgement_id: options.acknowledgementId } : {}),
             ...(options.attachmentIds?.length ? { attachment_ids: options.attachmentIds } : {}),
           },
-          headers: { Accept: "text/event-stream", "Accept-Language": assistantTitleLanguage() },
+          headers: { Accept: "text/event-stream", "Accept-Language": assistantTitleLanguage(), "X-NyxID-Chat-Capabilities": "nyxbot-handoff-v1" },
           signal: controller.signal,
           creditsDenial: {
             key: `assistant:nyxagent:${key}:${userMessageId}`,

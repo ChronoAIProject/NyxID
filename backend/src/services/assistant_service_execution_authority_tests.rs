@@ -770,3 +770,101 @@ async fn model_2142_consent_survives_access_mode_change_without_changing_action_
         .is_ok()
     );
 }
+
+#[tokio::test]
+async fn unproved_model_callback_preserves_marker_and_exposes_real_owner_card() {
+    let f = orchestrator_fixture("unproved_model_callback_owner_card").await;
+    let owner = org(&f).await;
+    let catalog_id = catalog(&f).await;
+    let connection_id = connection(&f, &owner, "current-model-card", Some(&catalog_id)).await;
+    mode(&f, AccessMode::Nyxmode).await;
+    let producing = begin_model_attempt(&f.state.db, &f.row).await.unwrap();
+    let markers = f.state.db.collection::<Document>(COLLECTION);
+    // Synthetic callback records model successive producers under the same
+    // authenticated turn. The actual HTTP consumer has no originating token.
+    markers.update_one(doc! {"_id":&producing},doc! {"$set":{
+        "generation":"synthetic-successor-generation","refused_card_id":"synthetic-prior-card",
+    }}).await.unwrap();
+    let before = markers
+        .find_one(doc! {"_id":&producing})
+        .await
+        .unwrap()
+        .unwrap();
+    let body = br#"{"model":"m","messages":[{"role":"user","content":"hello"}]}"#;
+    let refusal = raw(&f, &connection_id, &owner, body, None, &HeaderMap::new())
+        .await
+        .refusal
+        .unwrap();
+    assert_eq!(refusal["error"], "acknowledgement_required");
+    let card = refusal["acknowledgement_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        before,
+        markers
+            .find_one(doc! {"_id":&producing})
+            .await
+            .unwrap()
+            .unwrap(),
+        "an unproved refusal cannot overwrite the successor marker"
+    );
+    let human = test_utils::test_auth_user(&f.owner);
+    let axum::Json(history) = crate::handlers::assistant_nyxagent::history(
+        axum::extract::State(f.state.clone()),
+        human.clone(),
+        axum::extract::Path(f.row.id.clone()),
+        axum::extract::Query(serde_json::from_value(json!({"card":card,"limit":50})).unwrap()),
+    )
+    .await
+    .unwrap();
+    let history = serde_json::to_value(history).unwrap();
+    assert!(
+        history["acknowledgements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == card && entry["status"] == "pending")
+    );
+    let axum::Json(decided) = crate::handlers::assistant_nyxagent::decide_acknowledgement(
+        axum::extract::State(f.state.clone()),
+        human,
+        axum::extract::Path((f.row.id.clone(), card.clone())),
+        axum::Json(serde_json::from_value(json!({"decision":"allow"})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(serde_json::to_value(decided).unwrap()["status"], "allowed");
+    let allowed = raw(
+        &f,
+        &connection_id,
+        &owner,
+        body,
+        Some(&card),
+        &HeaderMap::new(),
+    )
+    .await;
+    assert!(allowed.refusal.is_none());
+    assert!(allowed.admission.is_some());
+    assert_eq!(
+        before,
+        markers
+            .find_one(doc! {"_id":&producing})
+            .await
+            .unwrap()
+            .unwrap(),
+        "an unproved successful callback cannot clear another generation's marker"
+    );
+    assert!(
+        finish_model_attempt(&f.state.db, &producing, &f.row, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        before,
+        markers
+            .find_one(doc! {"_id":&producing})
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    f.state.db.drop().await.unwrap();
+}

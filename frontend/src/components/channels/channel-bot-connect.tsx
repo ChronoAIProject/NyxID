@@ -12,10 +12,13 @@ export interface ChannelBotConnectProps {
   readonly platform: ChannelPlatform;
   readonly label: string;
   readonly orgId: string | null;
+  /** Contextual registration may resume only requests owned by this account. */
+  readonly expectedOwnerId?: string;
   readonly form: UseFormReturn<CreateChannelBotFormData>;
   readonly fullPage?: boolean;
   readonly stayInPlace?: boolean;
   readonly returnTo?: string;
+  readonly initialRequestId?: string;
   readonly preferManual?: boolean;
   readonly onConnected: (id: string, replace?: boolean, result?: CreateChannelBotResponse, botLabel?: string) => void;
   readonly renderFields: (state: {

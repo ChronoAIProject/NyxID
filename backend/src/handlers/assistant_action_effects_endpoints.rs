@@ -980,6 +980,10 @@ mod tests {
 
     fn grant_provider() -> ProviderConfig {
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "github".to_string(),
@@ -1498,15 +1502,13 @@ mod tests {
             .await;
         let mut provider = grant_provider();
         provider.revocation.as_mut().unwrap().url = format!("{}/applications", remote.uri());
-        provider.client_id_encrypted =
-            Some(state.encryption_keys.encrypt(b"test-app").await.unwrap());
-        provider.client_secret_encrypted = Some(
-            state
-                .encryption_keys
-                .encrypt(b"test-app-secret")
-                .await
-                .unwrap(),
-        );
+        crate::handlers::credential_record_fixtures::set_provider_client(
+            &state.encryption_keys,
+            &mut provider,
+            "test-app",
+            Some("test-app-secret"),
+        )
+        .await;
         crate::test_utils::init_test_audit_chain_hmac_key();
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)

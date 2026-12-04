@@ -77,6 +77,7 @@ it("retains dirty drafts without prompting during the same drawer's latest-threa
 });
 
 it.each([
+  ["/assistant?panel=nyxbot&panelTab=tasks", "/assistant?panel=nyxbot&panelTab=automations", "/assistant"],
   ["/settings?tab=profile", "/settings?tab=security", "/keys"],
   ["/assistant?panel=settings&panelTab=profile", "/assistant?panel=settings&panelTab=security&c=adopted", "/assistant?c=adopted"],
 ])("retains settings drafts across tab replacement and guards leaving %s", async (initial, tab, leave) => {
@@ -97,5 +98,31 @@ it.each([
   await userEvent.click(screen.getByRole("button", { name: "Discard" }));
   await waitFor(() => expect(history.location.href).toBe(leave));
   expect(screen.getByText("Draft discarded")).toBeInTheDocument();
+  history.destroy();
+});
+
+it("retains only explicitly declared panel navigation and still guards changes to the underlying view", async () => {
+  const history=createMemoryHistory({initialEntries:["/assistant?create=org"]});
+  vi.mocked(useRouter).mockReturnValue({history} as ReturnType<typeof useRouter>);
+  const retainedSearchKeys=["panel","panelTab"] as const;
+  function Draft() {
+    const [dirty,setDirty]=useState(true);
+    useGroupedDraft({dirty,discard:() => setDirty(false)});
+    return <><GroupedDraftDialog/><p>{dirty ? "Draft retained" : "Draft discarded"}</p></>;
+  }
+  render(<GroupedDraftBoundary navigation retainedSearchKeys={retainedSearchKeys}><Draft/></GroupedDraftBoundary>);
+  await act(async () => history.push("/assistant?create=org&panel=nyxbot&panelTab=tasks%2Forganizations"));
+  await waitFor(() => expect(history.location.search).toContain("panel=nyxbot"));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  await act(async () => history.push("/assistant?create=org"));
+  await waitFor(() => expect(history.location.search).toBe("?create=org"));
+  expect(screen.getByText("Draft retained")).toBeInTheDocument();
+  await act(async () => history.push("/assistant?create=personal&panel=nyxbot"));
+  expect(await screen.findByRole("dialog",{name:"Discard unsaved changes?"})).toBeVisible();
+  await userEvent.click(screen.getByRole("button",{name:"Keep editing"}));
+  await act(async () => history.push("/keys?panel=nyxbot"));
+  expect(await screen.findByRole("dialog",{name:"Discard unsaved changes?"})).toBeVisible();
+  expect(history.location.pathname).toBe("/assistant");
+  await userEvent.click(screen.getByRole("button",{name:"Keep editing"}));
   history.destroy();
 });

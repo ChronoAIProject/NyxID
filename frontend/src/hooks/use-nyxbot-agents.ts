@@ -1,10 +1,15 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
+import type { AvatarConfig } from "@/lib/assistant/agent-avatar-model";
+import { avatarPatch } from "@/schemas/agent-avatar";
 import type {
   AssistantAgent,
   AssistantAgentCreate,
   AssistantAgentGrantsRequest,
   AssistantAgentList,
+  AssistantAgentDetail,
+  AssistantGroup,
+  AssistantGroupMessages,
   AssistantAgentUpdate,
   NyxAgentChannelChatSettings,
   NyxAgentSettingsUpdate,
@@ -19,6 +24,8 @@ import { useAgentOwnerMutation } from "./use-agent-owner-mutation";
 
 export const nyxBotQueryKeys = {
   root: (userId: string | undefined) => ["assistant", "nyxagent", userId] as const,
+  activity: (userId: string | undefined) =>
+    ["assistant", "nyxagent", userId, "agent-activity"] as const,
   /** Prefix of the agent list and every agent detail. */
   agents: (userId: string | undefined) => ["assistant", "nyxagent", userId, "agents"] as const,
   agent: (userId: string | undefined, agentId: string | undefined) =>
@@ -32,6 +39,7 @@ export const nyxBotQueryKeys = {
     agentId === undefined
       ? (["assistant", "nyxagent", userId, "threads"] as const)
       : (["assistant", "nyxagent", userId, "threads", agentId] as const),
+  orgLimits: (userId: string | undefined) => ["assistant", "nyxagent", userId, "organization-limits"] as const,
   settings: (userId: string | undefined) =>
     ["assistant", "nyxagent", userId, "settings"] as const,
   models: (userId: string | undefined) => ["assistant", "nyxagent", userId, "models"] as const,
@@ -58,7 +66,7 @@ export function nyxBotOf(agents: readonly AssistantAgent[] | undefined) {
 }
 
 /** NyxBot and every specialist, destroyed ones included (the UI filters). */
-export function useNyxBotAgents(enabled = true) {
+export function useNyxBotAgents(enabled = true, options: { readonly refetchOnMount?: "always" } = {}) {
   const userId = useAuthStore((state) => state.user?.id);
   const live = useNyxAgentLiveConnected();
   return useQuery({
@@ -66,6 +74,7 @@ export function useNyxBotAgents(enabled = true) {
     queryFn: () => nyxBotApi.agents(true),
     enabled: enabled && Boolean(userId),
     retry: false,
+    ...options,
     refetchInterval: (query) => livePollInterval(agentsPollInterval(query.state.data), live),
   });
 }
@@ -105,6 +114,7 @@ function useAgentsMutation<TVariables, TResult>(
     onSettled: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: nyxBotQueryKeys.agents(userId) }),
+        queryClient.invalidateQueries({ queryKey: nyxBotQueryKeys.orgLimits(userId) }),
         queryClient.invalidateQueries({ queryKey: nyxBotQueryKeys.guestReadiness(userId) }),
         ...(alsoChannels
           ? [queryClient.invalidateQueries({ queryKey: nyxBotQueryKeys.channels(userId) })]
@@ -122,6 +132,48 @@ export function useUpdateNyxBotAgent() {
   return useAgentsMutation(({ id, ...body }: AssistantAgentUpdate & { id: string }) =>
     nyxBotApi.updateAgent(id, body),
   );
+}
+
+/** Save (object) or clear (null) an agent's avatar; human-only PATCH. */
+export function useUpdateAgentAvatar() {
+  const client = useQueryClient();
+  return useAgentOwnerMutation({
+    mutationFn: async ({ id, avatar }: { id: string; avatar: AvatarConfig | null }, guard) => {
+      const owner = useAuthStore.getState().user!.id;
+      const body = avatarPatch(avatar);
+      await nyxBotApi.updateAgent(id, body, guard);
+      guard();
+      const agentsKey = nyxBotQueryKeys.agents(owner);
+      const groupsKey = [...nyxBotQueryKeys.root(owner), "groups"];
+      // Discard reads admitted before the write so they cannot restore the old appearance.
+      await Promise.all([
+        client.cancelQueries({ queryKey: agentsKey }),
+        client.cancelQueries({ queryKey: groupsKey }),
+      ]);
+      guard();
+      const appearance = <T extends { id: string; avatar?: AvatarConfig | null }>(agent: T): T =>
+        agent.id === id ? { ...agent, avatar: body.avatar } : agent;
+      client.setQueriesData<AssistantAgentList | AssistantAgentDetail>({ queryKey: agentsKey }, (data) => {
+        if (!data) return data;
+        return "agents" in data
+          ? { ...data, agents: data.agents.map(appearance) }
+          : { ...data, agent: appearance(data.agent) };
+      });
+      const groupAppearance = (group: AssistantGroup): AssistantGroup => ({ ...group, members: group.members.map(appearance) });
+      client.setQueriesData<AssistantGroup[] | AssistantGroupMessages>({ queryKey: groupsKey }, (data) => {
+        if (!data) return data;
+        return Array.isArray(data) ? data.map(groupAppearance) : {
+          ...data,
+          group: groupAppearance(data.group),
+          messages: data.messages.map((message) => ({ ...message, agent: message.agent ? appearance(message.agent) : message.agent })),
+        };
+      });
+    },
+    onSettled: (owner) => Promise.all([
+      client.invalidateQueries({ queryKey: nyxBotQueryKeys.agents(owner) }),
+      client.invalidateQueries({ queryKey: [...nyxBotQueryKeys.root(owner), "groups"] }),
+    ]),
+  });
 }
 
 export function useSetNyxBotAgentGrants() {
@@ -163,8 +215,14 @@ export function useUpdateNyxBotSettings() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (update: NyxAgentSettingsUpdate) => nyxBotApi.updateSettings(update),
+    onMutate: () => queryClient.cancelQueries({ queryKey: nyxBotQueryKeys.settings(userId) }),
     onSuccess: (settings) => {
       queryClient.setQueryData(nyxBotQueryKeys.settings(userId), settings);
+      queryClient.setQueryData<AssistantAgentList>(nyxBotQueryKeys.agents(userId), (current) =>
+        current ? {...current, limits:settings} : current);
+      void queryClient.invalidateQueries({ queryKey: ["agent-skills", userId] });
+      void queryClient.invalidateQueries({ queryKey: ["attached-skill-preview", userId] });
+      void queryClient.invalidateQueries({queryKey:nyxBotQueryKeys.agents(userId)});
     },
   });
 }
@@ -378,4 +436,26 @@ export function useChangeNyxAgentModel() {
 
 export function usePreviewOrgChannel() {
   return useMutation({ mutationFn: ({ botId, agentId, channelId }: { botId: string; agentId: string; channelId?: string }) => nyxBotApi.previewChannel(botId, agentId, channelId) });
+}
+
+export function useNyxBotOrgLimits(enabled: boolean) {
+  const userId = useAuthStore((s) => s.user?.id);
+  return useQuery({queryKey:nyxBotQueryKeys.orgLimits(userId), queryFn:nyxBotApi.organizationLimits,
+    enabled:enabled && Boolean(userId), retry:false, staleTime:0, refetchOnMount:"always"});
+}
+export function useUpdateNyxBotOrgLimit() {
+  const userId = useAuthStore((s) => s.user?.id);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn:({orgId, max_live_subagents}:{orgId:string;max_live_subagents:number}) =>
+      nyxBotApi.updateOrganizationLimit(orgId, max_live_subagents),
+    onSuccess: async (entry) => {
+      client.setQueryData<import("@/schemas/assistant-nyxagent").NyxBotOrgLimits>(nyxBotQueryKeys.orgLimits(userId), (current) =>
+        current ? {...current, organizations:current.organizations.map((org) => org.org_id === entry.org_id ? entry : org)} : current);
+      await Promise.all([
+        client.invalidateQueries({queryKey:nyxBotQueryKeys.orgLimits(userId)}),
+        client.invalidateQueries({queryKey:nyxBotQueryKeys.agents(userId)}),
+      ]);
+    },
+  });
 }

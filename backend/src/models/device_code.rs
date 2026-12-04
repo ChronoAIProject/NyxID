@@ -20,6 +20,8 @@ pub enum DeviceCodeStatus {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserCodeGen {
     pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_nonce: Option<String>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub generated_at: DateTime<Utc>,
 }
@@ -38,6 +40,8 @@ pub struct DeviceCode {
     pub approved_org_id: Option<String>,
     pub issued_api_key_id: Option<String>,
     pub issued_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_context_version: Option<u8>,
     #[serde(default, with = "crate::models::bson_bytes::optional")]
     pub delivery_api_key_encrypted: Option<Vec<u8>>,
     #[serde(default, with = "crate::models::bson_bytes::optional")]
@@ -137,6 +141,7 @@ mod tests {
             hw_id: "esp32-p4-lab".to_string(),
             suggested_label: Some("Lab Camera".to_string()),
             user_code_history: vec![UserCodeGen {
+                display_nonce: None,
                 code: "ABCD-EFGH-JKLM".to_string(),
                 generated_at: now,
             }],
@@ -145,6 +150,7 @@ mod tests {
             approved_org_id: None,
             issued_api_key_id: None,
             issued_node_id: None,
+            delivery_context_version: None,
             delivery_api_key_encrypted: None,
             delivery_refresh_token_encrypted: None,
             refresh_token_hash: None,

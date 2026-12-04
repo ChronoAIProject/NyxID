@@ -103,6 +103,7 @@ async fn prepare_org_user(
         avatar_url: avatar_url.map(|s| s.to_string()),
         email_verified: false,
         email_verification_token: None,
+        email_verification_expires_at: None,
         password_reset_token: None,
         password_reset_expires_at: None,
         is_active: true,
@@ -252,7 +253,7 @@ pub fn remote_credential_integrity_verification_opt_out(user: &User) -> bool {
 /// permanently undeletable, because the soft-deleted row stays in
 /// the collection forever.
 ///
-/// **Cascaded** (deleted alongside the org user record): memberships,
+/// **Cascaded** (deleted alongside the org user record): assistant settings, memberships,
 /// invites, decided approval requests (approved/rejected/expired),
 /// expired/revoked approval grants, soft-deleted blocker tombstones
 /// (user services, legacy service connections, API keys, service
@@ -664,9 +665,18 @@ pub async fn delete_org_user(
     db.collection::<bson::Document>(crate::models::channel_conversation::COLLECTION_NAME)
         .delete_many(doc! { "user_id": org_user_id })
         .await?;
-    db.collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
-        .delete_many(doc! { "user_id": org_user_id })
+    let bots = db.collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME);
+    let mut bot_ids = bots
+        .find(doc! { "user_id": org_user_id, "channel_guest_data_present": true })
+        .projection(doc! { "_id": 1 })
         .await?;
+    while let Some(row) = bot_ids.try_next().await? {
+        let id = row
+            .get_str("_id")
+            .map_err(|_| AppError::Internal("Malformed channel bot ID".into()))?;
+        super::channel_bot_service::purge_guest_data(db, id).await?;
+    }
+    bots.delete_many(doc! { "user_id": org_user_id }).await?;
     // OpenClaw channel mappings. Hard-deleted, no blocker, no platform-
     // side cleanup: NyxID never registers anything with OpenClaw -- the
     // user manually pastes the per-mapping webhook secret into their
@@ -688,6 +698,9 @@ pub async fn delete_org_user(
     // `/notifications/*` endpoint via `get_or_create_channel`.
     db.collection::<bson::Document>(crate::models::notification_channel::COLLECTION_NAME)
         .delete_many(doc! { "user_id": org_user_id })
+        .await?;
+    db.collection::<bson::Document>(crate::models::assistant_settings::COLLECTION_NAME)
+        .delete_one(doc! {"_id":org_user_id})
         .await?;
     // Cascade memberships
     crate::services::org_role_scope_service::delete_all_for_org(db, org_user_id).await?;
@@ -817,27 +830,6 @@ pub async fn create_membership(
         scope_source,
         allowed_service_ids,
         None,
-    )
-    .await
-}
-
-pub async fn create_membership_as(
-    db: &mongodb::Database,
-    org_user_id: &str,
-    member_user_id: &str,
-    role: OrgRole,
-    scope_source: MemberScopeSource,
-    allowed_service_ids: Option<Vec<String>>,
-    actor: &super::audit_service::AuditActor,
-) -> AppResult<OrgMembership> {
-    membership::create(
-        db,
-        org_user_id,
-        member_user_id,
-        role,
-        scope_source,
-        allowed_service_ids,
-        Some(actor),
     )
     .await
 }
@@ -1110,12 +1102,14 @@ pub enum OwnerAccess {
     AsOrgAdmin {
         org_user_id: String,
         membership_id: String,
+        eligibility_revision: i64,
         allowed_service_ids: Option<Vec<String>>,
     },
     /// The actor is a Member or Viewer of the owning org. Read-only access.
     AsOrgMember {
         org_user_id: String,
         membership_id: String,
+        eligibility_revision: i64,
         role: OrgRole,
         allowed_service_ids: Option<Vec<String>>,
     },
@@ -1124,6 +1118,36 @@ pub enum OwnerAccess {
 }
 
 impl OwnerAccess {
+    /// Effective concrete-service restriction, shared by list and action gates.
+    pub fn service_scope(&self) -> Option<&[String]> {
+        match self {
+            Self::Direct => None,
+            Self::Forbidden => Some(&[]),
+            Self::AsOrgAdmin {
+                allowed_service_ids,
+                ..
+            }
+            | Self::AsOrgMember {
+                allowed_service_ids,
+                ..
+            } => allowed_service_ids.as_deref(),
+        }
+    }
+
+    pub(crate) fn eligibility_revision(&self) -> i64 {
+        match self {
+            Self::AsOrgAdmin {
+                eligibility_revision,
+                ..
+            }
+            | Self::AsOrgMember {
+                eligibility_revision,
+                ..
+            } => *eligibility_revision,
+            Self::Direct | Self::Forbidden => 0,
+        }
+    }
+
     /// Whether the actor can perform a write/mutate operation on the resource.
     /// Does not account for per-resource scope -- callers must ALSO call
     /// [`Self::allows_resource`] with the target resource id.
@@ -1227,21 +1251,29 @@ pub async fn resolve_owner_access(
     };
     let effective_scope =
         crate::services::org_role_scope_service::effective_scope_for_membership(db, &m).await?;
-    let membership_id = m.id.clone();
+    Ok(access_for_membership(m, effective_scope))
+}
 
-    Ok(match m.role {
+pub(crate) fn access_for_membership(
+    m: OrgMembership,
+    effective_scope: Option<Vec<String>>,
+) -> OwnerAccess {
+    let membership_id = m.id;
+    match m.role {
         OrgRole::Admin => OwnerAccess::AsOrgAdmin {
-            org_user_id: owner.id,
+            org_user_id: m.org_user_id,
             membership_id,
+            eligibility_revision: m.eligibility_revision,
             allowed_service_ids: effective_scope,
         },
         OrgRole::Member | OrgRole::Viewer => OwnerAccess::AsOrgMember {
-            org_user_id: owner.id,
+            org_user_id: m.org_user_id,
             membership_id,
+            eligibility_revision: m.eligibility_revision,
             role: m.role,
             allowed_service_ids: effective_scope,
         },
-    })
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1421,6 +1453,7 @@ mod tests {
         let admin = OwnerAccess::AsOrgAdmin {
             org_user_id: "org-1".to_string(),
             membership_id: "m-1".to_string(),
+            eligibility_revision: 0,
             allowed_service_ids: None,
         };
         assert!(admin.can_write());
@@ -1429,6 +1462,7 @@ mod tests {
         let member = OwnerAccess::AsOrgMember {
             org_user_id: "org-1".to_string(),
             membership_id: "m-2".to_string(),
+            eligibility_revision: 0,
             role: OrgRole::Member,
             allowed_service_ids: None,
         };
@@ -1438,6 +1472,7 @@ mod tests {
         let viewer = OwnerAccess::AsOrgMember {
             org_user_id: "org-1".to_string(),
             membership_id: "m-3".to_string(),
+            eligibility_revision: 0,
             role: OrgRole::Viewer,
             allowed_service_ids: None,
         };
@@ -1463,6 +1498,7 @@ mod tests {
         let admin = OwnerAccess::AsOrgAdmin {
             org_user_id: "org".to_string(),
             membership_id: "m".to_string(),
+            eligibility_revision: 0,
             allowed_service_ids: Some(vec!["svc-1".to_string(), "svc-2".to_string()]),
         };
         assert!(admin.allows_resource("svc-1"));
@@ -1475,6 +1511,7 @@ mod tests {
         let member = OwnerAccess::AsOrgMember {
             org_user_id: "org".to_string(),
             membership_id: "m".to_string(),
+            eligibility_revision: 0,
             role: OrgRole::Member,
             allowed_service_ids: Some(vec!["svc-1".to_string()]),
         };
@@ -1487,6 +1524,7 @@ mod tests {
         let member = OwnerAccess::AsOrgMember {
             org_user_id: "org".to_string(),
             membership_id: "m".to_string(),
+            eligibility_revision: 0,
             role: OrgRole::Member,
             allowed_service_ids: None,
         };
@@ -1498,6 +1536,7 @@ mod tests {
         let member = OwnerAccess::AsOrgMember {
             org_user_id: "org".to_string(),
             membership_id: "m".to_string(),
+            eligibility_revision: 0,
             role: OrgRole::Member,
             allowed_service_ids: Some(vec![]),
         };
@@ -1517,6 +1556,7 @@ mod tests {
             avatar_url: None,
             email_verified: false,
             email_verification_token: None,
+            email_verification_expires_at: None,
             password_reset_token: None,
             password_reset_expires_at: None,
             is_active: true,
@@ -1669,6 +1709,7 @@ mod tests {
         let admin = OwnerAccess::AsOrgAdmin {
             org_user_id: "org".to_string(),
             membership_id: "m".to_string(),
+            eligibility_revision: 0,
             allowed_service_ids: None,
         };
         assert!(admin.allows_any_resource(&[]));
@@ -1680,6 +1721,7 @@ mod tests {
         let admin = OwnerAccess::AsOrgAdmin {
             org_user_id: "org".to_string(),
             membership_id: "m".to_string(),
+            eligibility_revision: 0,
             allowed_service_ids: Some(vec!["svc-1".to_string(), "svc-2".to_string()]),
         };
         // One match is enough
@@ -1695,6 +1737,7 @@ mod tests {
         let admin = OwnerAccess::AsOrgAdmin {
             org_user_id: "org".to_string(),
             membership_id: "m".to_string(),
+            eligibility_revision: 0,
             allowed_service_ids: Some(vec!["svc-1".to_string()]),
         };
         assert!(!admin.allows_any_resource(&[]));
@@ -1705,6 +1748,7 @@ mod tests {
         let member = OwnerAccess::AsOrgMember {
             org_user_id: "org".to_string(),
             membership_id: "m".to_string(),
+            eligibility_revision: 0,
             role: OrgRole::Member,
             allowed_service_ids: Some(vec!["svc-3".to_string()]),
         };
@@ -1717,6 +1761,7 @@ mod tests {
         let member = OwnerAccess::AsOrgMember {
             org_user_id: "org".to_string(),
             membership_id: "m".to_string(),
+            eligibility_revision: 0,
             role: OrgRole::Viewer,
             allowed_service_ids: None,
         };
@@ -1729,6 +1774,7 @@ mod tests {
         let member = OwnerAccess::AsOrgMember {
             org_user_id: "org".to_string(),
             membership_id: "m".to_string(),
+            eligibility_revision: 0,
             role: OrgRole::Member,
             allowed_service_ids: Some(vec![]),
         };
@@ -1743,6 +1789,7 @@ mod tests {
         let admin = OwnerAccess::AsOrgAdmin {
             org_user_id: "org-1".to_string(),
             membership_id: "m-1".to_string(),
+            eligibility_revision: 0,
             allowed_service_ids: Some(vec!["svc-1".to_string()]),
         };
         assert!(admin.can_write());
@@ -1754,6 +1801,7 @@ mod tests {
         let viewer = OwnerAccess::AsOrgMember {
             org_user_id: "org-1".to_string(),
             membership_id: "m-1".to_string(),
+            eligibility_revision: 0,
             role: OrgRole::Viewer,
             allowed_service_ids: Some(vec![]),
         };
@@ -1766,6 +1814,7 @@ mod tests {
         let access = OwnerAccess::AsOrgAdmin {
             org_user_id: "org-1".to_string(),
             membership_id: "m-1".to_string(),
+            eligibility_revision: 0,
             allowed_service_ids: None,
         };
         let cloned = access.clone();

@@ -96,6 +96,9 @@ impl Fixture {
         db.collection("service_approval_configs")
             .insert_one(
                 crate::models::service_approval_config::ServiceApprovalConfig {
+                    disabled: false,
+                    grant_expiry_days: None,
+                    approvers: Default::default(),
                     id: Uuid::new_v4().to_string(),
                     user_id: owner.clone(),
                     service_id: catalog.clone(),
@@ -163,8 +166,12 @@ impl Fixture {
             &context,
             None,
             &self.key,
-            &self.connection,
-            &self.owner,
+            BindingRequest {
+                connection: &self.connection,
+                owner: &self.owner,
+                method: "GET",
+                path: Some(&CanonicalPath::from_rest_decoded("/status").unwrap()),
+            },
         )
         .await
         .unwrap();
@@ -308,6 +315,7 @@ impl Fixture {
             None,
             &self.key,
             Effect {
+                rest_path: None,
                 connection: &self.connection,
                 owner: &self.owner,
                 target,
@@ -600,18 +608,39 @@ async fn claimed_before_send_crash_never_resets_the_operation() {
 
 #[tokio::test]
 async fn mcp_endpoint_and_generic_preparation_share_the_decision_and_send_once() {
-    use tracing::instrument::WithSubscriber;
-    let captured = migration_tests::Capture::default();
     let f = Fixture::new("execution_mcp_covered").await;
     f.enroll(true).await;
-    let endpoint = test_utils::test_service_endpoint(&f.catalog, "status", "GET", "/status");
+    f.store(&f.grant().await).await;
+    check_covered_mcp_calls(&f, "GET").await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn assistant_mcp_covered_write_skips_action_and_service_review_on_both_entry_points() {
+    let (f, _) = proposal_tests::assistant("execution_mcp_covered_write").await;
+    seed_for_chat(
+        &f.state,
+        &f.auth().await,
+        &f.connection,
+        &f.catalog,
+        "PUT",
+        "/status",
+    )
+    .await;
+    check_covered_mcp_calls(&f, "PUT").await;
+    f.cleanup().await;
+}
+
+async fn check_covered_mcp_calls(f: &Fixture, method: &str) {
+    use tracing::instrument::WithSubscriber;
+    let captured = migration_tests::Capture::default();
+    let endpoint = test_utils::test_service_endpoint(&f.catalog, "status", method, "/status");
     f.state
         .db
         .collection("service_endpoints")
         .insert_one(endpoint)
         .await
         .unwrap();
-    f.store(&f.grant().await).await;
     for generic in [false, true] {
         let tool = "execution-fixture__status";
         let params = if generic {
@@ -619,7 +648,7 @@ async fn mcp_endpoint_and_generic_preparation_share_the_decision_and_send_once()
         } else {
             json!({"name":tool,"arguments":{}})
         };
-        let response = f
+        let send = f
             .router()
             .oneshot(
                 Request::builder()
@@ -633,8 +662,10 @@ async fn mcp_endpoint_and_generic_preparation_share_the_decision_and_send_once()
                     ))
                     .unwrap(),
             )
-            .with_subscriber(captured.subscriber())
+            .with_subscriber(captured.subscriber());
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), send)
             .await
+            .expect("covered call entered a wait")
             .unwrap();
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
@@ -643,7 +674,12 @@ async fn mcp_endpoint_and_generic_preparation_share_the_decision_and_send_once()
         assert!(body.get("error").is_none(), "{body}");
         assert_eq!(body["result"]["isError"], false, "{body}");
     }
-    assert_eq!(f.server.received_requests().await.unwrap().len(), 2);
+    let sent = f.server.received_requests().await.unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent.iter()
+            .all(|r| r.method.as_str() == method && r.url.path() == "/status")
+    );
     assert_eq!(
         captured.0.lock().unwrap().len(),
         2,
@@ -658,7 +694,6 @@ async fn mcp_endpoint_and_generic_preparation_share_the_decision_and_send_once()
             .all(|event| event["cause"] == "permission_covered")
     );
     f.no_prompts().await;
-    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -793,6 +828,7 @@ async fn unmarked_coordinator_adds_zero_database_commands() {
         "GET",
         "status",
         None,
+        None,
         b"",
         &Default::default(),
         None,
@@ -810,6 +846,7 @@ async fn unmarked_coordinator_adds_zero_database_commands() {
             None,
             &key.id,
             Effect {
+                rest_path: None,
                 connection: &f.connection,
                 owner: &f.owner,
                 target: &target,
@@ -856,6 +893,7 @@ async fn unmarked_coordinator_adds_zero_database_commands() {
         &mut target,
         "GET",
         "status",
+        None,
         None,
         b"",
         &Default::default(),
@@ -1035,8 +1073,12 @@ pub(crate) async fn seed_for_chat(
         context,
         Some(chat),
         &chat.api_key_id,
-        connection,
-        &chat.user_id,
+        BindingRequest {
+            connection,
+            owner: &chat.user_id,
+            method,
+            path: Some(&CanonicalPath::from_mcp_built(path).unwrap()),
+        },
     )
     .await
     .unwrap();
@@ -1579,6 +1621,7 @@ async fn narrowing_key_after_authentication_cannot_establish_coverage() {
             "GET",
             "status",
             None,
+            None,
             b"",
             &Default::default(),
             None,
@@ -1617,6 +1660,7 @@ async fn enrollment_disable_fences_even_an_admitted_legacy_gap() {
         &mut target,
         "GET",
         "status",
+        None,
         None,
         b"raw payload",
         &headers,
@@ -1779,6 +1823,7 @@ async fn covered_risk_keeps_webhook_policy_delegation_and_org_instruction_floors
         Some(chat),
         &key.id,
         Effect {
+            rest_path: None,
             connection: &connection,
             owner: &f.owner,
             target: &target,
@@ -2478,6 +2523,7 @@ async fn policy_change_during_admission_cannot_become_the_coverage_baseline() {
         None,
         &f.key,
         Effect {
+            rest_path: None,
             connection: &f.connection,
             owner: &f.owner,
             target: &target,
@@ -2595,6 +2641,7 @@ async fn specialized_model_transport_claims_once_and_binds_the_actual_request() 
     );
     let context = RequestContext::enrolled(Some(1), &f.owner, &f.key, None).unwrap();
     let effect = || Effect {
+        rest_path: None,
         connection: &f.connection,
         owner: &f.owner,
         target: &target,

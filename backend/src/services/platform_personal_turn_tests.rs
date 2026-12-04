@@ -1178,6 +1178,7 @@ async fn async_result_settlement_retains_original_destination_across_new_revisio
         }
         let now = chrono::Utc::now();
         let watch = AsyncServiceOperation {
+            meta_contexts: Vec::new(),
             artifact_catalog_service_id: None,
             artifact_mode: None,
             artifact_result: None,
@@ -1450,7 +1451,10 @@ async fn personal_platform_settlement_notifies_only_the_linked_person_when_enabl
                 .url(&state.config.frontend_url)
             );
             assert_eq!(
-                feed::summary(db, &row.user_id).await.unwrap().unread_count,
+                feed::summary(db, &row.user_id, false)
+                    .await
+                    .unwrap()
+                    .unread_count,
                 1
             );
             engine::delete(db, &row.user_id, &turn.conversation_id)
@@ -1572,6 +1576,9 @@ async fn personal_platform_notifications_ignore_web_continuations_and_purge_on_u
         engine::get(db, owner, id).await.is_ok(),
         "unlink retains saved conversation history"
     );
-    assert_eq!(feed::summary(db, owner).await.unwrap().unread_count, 0);
+    assert_eq!(
+        feed::summary(db, owner, false).await.unwrap().unread_count,
+        0
+    );
     db.drop().await.unwrap();
 }

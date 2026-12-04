@@ -14,6 +14,9 @@ pub struct AssistantCmaCreation {
     pub method: String,
     pub path: String,
     pub idempotency_key: String,
+    /// Immutable CMA-side covered key, distinct from the caller key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_key: Option<String>,
     pub request_hash: String,
     pub sandbox_ref_id: String,
     pub sandbox_generation: i64,
@@ -21,6 +24,9 @@ pub struct AssistantCmaCreation {
     #[serde(default)]
     pub expected_workspace_id: Option<String>,
     pub submission_state: String,
+    /// This generation was settled from owner inventory without proof of non-creation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub released_by_inventory: bool,
     pub operation_id: Option<String>,
     pub cma_agent_id: Option<String>,
     #[serde(default)]
@@ -66,11 +72,13 @@ mod tests {
             method: "POST".into(),
             path: "/api/v1/agents".into(),
             idempotency_key: "private-key".into(),
+            covered_key: Some("private-covered-key".into()),
             request_hash: "hash".into(),
             sandbox_ref_id: "slot".into(),
             sandbox_generation: 1,
             creates_sandbox: false,
             expected_workspace_id: None,
+            released_by_inventory: false,
             submission_state: "pending".into(),
             operation_id: None,
             cma_agent_id: None,
@@ -95,6 +103,7 @@ mod tests {
             assert!(document.get_datetime(key).is_ok());
         }
         assert!(!format!("{row:?}").contains("private-key"));
+        assert!(!format!("{row:?}").contains("private-covered-key"));
         assert!(!format!("{row:?}").contains("ciphertext"));
     }
 }

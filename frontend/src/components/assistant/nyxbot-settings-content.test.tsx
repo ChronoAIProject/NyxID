@@ -1,11 +1,18 @@
-import { confirmChanges } from "@/test-helpers/confirm-changes";
 import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogTitle,
-  DialogDescription,
-} from "@/components/ui/dialog";
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import {
+  GroupedDialog,
+  GroupedDialogContent,
+} from "@/components/ui/grouped-dialog";
+import { withAccountPanelSearch } from "@/lib/assistant/account-panel-search";
+import { useChannelBots } from "@/hooks/use-channel-bots";
+import { confirmChanges } from "@/test-helpers/confirm-changes";
+import { DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import {
   act,
   cleanup,
@@ -20,9 +27,26 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
+import { nyxAgentSettingsSchema } from "@/schemas/assistant-nyxagent";
 import { NyxBotSettingsContent } from "./nyxbot-settings-content";
 import { loadPersonalBindings } from "@/lib/platform-personal";
+import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
 
+vi.mock("@/hooks/use-nyxagent-live", () => ({ useNyxAgentLive: vi.fn() }));
+const summaryState = vi.hoisted(() => ({
+  fetching: false,
+  triggers: [] as { id: string; status: string; delivery: { type: string } }[],
+}));
+vi.mock("@/hooks/use-triggers", () => ({
+  useTriggers: () => ({
+    data: { triggers: summaryState.triggers },
+    isFetching: summaryState.fetching,
+    isSuccess: true,
+    isPending: false,
+    error: null,
+  }),
+}));
 vi.mock("@/lib/platform-personal", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/platform-personal")>()),
   loadPersonalBindings: vi.fn(),
@@ -45,15 +69,16 @@ vi.mock("@/hooks/use-channel-adapters", () => ({
 }));
 
 vi.mock("@/hooks/use-channel-bots", () => ({
-  useChannelBots: () => ({
+  useChannelBots: vi.fn(() => ({
     isPending: false,
+    isSuccess: true,
     error: null,
     refetch: vi.fn(),
     data: [
       { id: "bot-tg", platform: "telegram", label: "Home bot" },
-      { id: "bot-dc", platform: "discord", label: "Dev Notifications" },
+      { id: "bot-dc", platform: "discord", label: "Dev Notifications", user_id: "org-1", owner_kind: "org" },
     ],
-  }),
+  })),
 }));
 
 const json = (value: unknown, status = 200) =>
@@ -62,6 +87,7 @@ const json = (value: unknown, status = 200) =>
     headers: { "content-type": "application/json" },
   });
 
+let organizations: {org_id:string;name:string;slug:string;role:"admin"|"member";can_edit:boolean;live_specialists:number;max_live_subagents:number}[];
 let settingsRead: "ready" | "pending" | "error";
 let saveError: boolean;
 let settings: Record<string, unknown>;
@@ -102,12 +128,15 @@ let writes: { method: string; endpoint: string; body: unknown }[];
 let client: QueryClient;
 
 beforeEach(() => {
+  summaryState.triggers = [];
+  summaryState.fetching = false;
   vi.mocked(loadPersonalBindings).mockReset().mockResolvedValue({
     bindings: [],
     next_before_id: null,
   });
   useAuthStore.getState().setUser({
     id: "owner",
+    capabilities: { enabled_features: [FEATURE_FLAG.NYXAGENT_ENGINE, FEATURE_FLAG.ASSISTANT_NOTIFICATIONS] },
     email: "owner@example.com",
     display_name: "Owner",
     avatar_url: null,
@@ -119,6 +148,7 @@ beforeEach(() => {
   });
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   writes = [];
+  organizations = [];
   settingsRead = "ready";
   saveError = false;
   settings = {
@@ -171,6 +201,13 @@ beforeEach(() => {
     const method = init.method ?? "GET";
     const body = init.body ? (JSON.parse(String(init.body)) as unknown) : null;
     if (method !== "GET") writes.push({ method, endpoint, body });
+    if (endpoint === "/assistant/nyxagent/settings/organizations") return json({organizations,max_live_subagents_limit:32});
+    const orgPut = /^\/assistant\/nyxagent\/settings\/organizations\/(.+)$/.exec(endpoint);
+    if (orgPut && method === "PUT") {
+      const org = organizations.find((entry) => entry.org_id === orgPut[1])!;
+      Object.assign(org,body);
+      return json(org);
+    }
     if (endpoint.startsWith("/assistant/nyxagent/agents")) {
       return json({
         agents: [
@@ -280,37 +317,67 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   client.clear();
+  vi.restoreAllMocks();
   globalThis.__nyxidAssistantHttpMock = undefined;
   useAuthStore.getState().setUser(null);
 });
 
-function renderPage() {
+let panelRouter: ReturnType<typeof createRouter>;
+function renderPage(section?: string) {
+  const root = createRootRoute();
+  const route = createRoute({
+    getParentRoute: () => root,
+    path: "/assistant",
+    validateSearch: withAccountPanelSearch(() => ({})),
+    component: () => (
+      <GroupedDialog open>
+        <GroupedDialogContent scrollMode="body">
+          <DialogTitle className="sr-only">NyxBot settings</DialogTitle>
+          <DialogDescription>All agents</DialogDescription>
+          <NyxBotSettingsContent />
+        </GroupedDialogContent>
+      </GroupedDialog>
+    ),
+  });
+  panelRouter = createRouter({
+    routeTree: root.addChildren([route]),
+    history: createMemoryHistory({
+      initialEntries: [
+        `/assistant?panel=nyxbot${section ? `&panelTab=${encodeURIComponent(section)}` : ""}`,
+      ],
+    }),
+  });
   render(
     <QueryClientProvider client={client}>
-      <Dialog open>
-        <DialogContent scrollMode="body">
-          <DialogTitle>NyxBot settings</DialogTitle>
-          <DialogDescription>All agents</DialogDescription>
-          <DialogBody>
-            <NyxBotSettingsContent />
-          </DialogBody>
-        </DialogContent>
-      </Dialog>
+      <RouterProvider router={panelRouter} />
     </QueryClientProvider>,
   );
   return userEvent.setup({ delay: null });
 }
+async function go(section?: string) {
+  await act(() =>
+    panelRouter.navigate({
+      to: "/assistant",
+      search: { panel: "nyxbot", panelTab: section },
+      replace: true,
+    }),
+  );
+}
 
 it("exposes phone setup only after the server enables the adapter rollout", async () => {
-  renderPage();
+  const user = renderPage("channels");
+  await screen.findByRole("heading", { name: "Chats & channels" });
   expect(
-    screen.queryByRole("region", { name: "Phone and speech connections" }),
+    screen.queryByRole("button", { name: "Adapter bindings" }),
   ).not.toBeInTheDocument();
   act(() =>
     useAuthStore.getState().setUser({
       ...useAuthStore.getState().user!,
       capabilities: { enabled_features: [FEATURE_FLAG.NYXBOT_ADAPTERS] },
     }),
+  );
+  await user.click(
+    await screen.findByRole("button", { name: "Adapter bindings" }),
   );
   expect(
     await screen.findByRole("region", { name: "Phone and speech connections" }),
@@ -321,12 +388,10 @@ it("exposes phone setup only after the server enables the adapter rollout", asyn
 // Auto (the default) confirms sensitive and destructive actions, Full access
 // is the old "off" position and carries the same warning.
 it("confirms destructive actions by default and saves only a changed access mode", async () => {
-  const user = renderPage();
+  const user = renderPage("permissions");
   const page = await screen.findByRole("dialog", { name: "NyxBot settings" });
-  const mode = await within(page).findByRole("combobox", {
-    name: "Access mode",
-  });
-  expect(mode).toHaveTextContent("Auto");
+  const mode = await within(page).findByRole("radio", { name: /^Auto / });
+  expect(mode).toHaveAttribute("aria-checked", "true");
   expect(
     within(page).getByText(
       "Acts on its own; asks before sensitive or destructive actions.",
@@ -339,12 +404,12 @@ it("confirms destructive actions by default and saves only a changed access mode
     within(page).queryByText(/without asking you first/),
   ).not.toBeInTheDocument();
 
-  await user.click(mode);
-  await user.click(await screen.findByRole("option", { name: "Full access" }));
-  expect(mode).toHaveTextContent("Full access");
+  const full = screen.getByRole("radio", { name: /^Full access / });
+  await user.click(full);
+  expect(full).toHaveAttribute("aria-checked", "true");
   expect(
     within(page).getByText(
-      /deletes keys, channel bots, services and\s+nodes and changes access without asking you first/,
+      "Automatically approves actions within the agent's existing permissions and records them in chat. Protected organization connections can still require your instruction or approval.",
     ),
   ).toBeVisible();
   const save = within(page).getByRole("button", { name: "Save changes" });
@@ -365,75 +430,50 @@ it("confirms destructive actions by default and saves only a changed access mode
       within(page).queryByRole("button", { name: "Save changes" }),
     ).not.toBeInTheDocument(),
   );
-  expect(mode).toHaveTextContent("Full access");
+  expect(full).toHaveAttribute("aria-checked", "true");
 });
 
-it("asks before every change in Ask every time and explains the specialist request policy", async () => {
-  const user = renderPage();
-  const page = await screen.findByRole("dialog", { name: "NyxBot settings" });
-  const requests = await within(page).findByRole("combobox", {
-    name: "Specialist access requests",
-  });
-  expect(requests).toHaveTextContent("Deny requests");
+it("edits both permission groups through one reviewed save", async () => {
+  const user = renderPage("permissions");
+  await user.click(
+    await screen.findByRole("radio", { name: /^Ask every time / }),
+  );
   expect(
-    within(page).getByText(
-      /A specialist you talk to directly tells you what it is missing and continues; you grant it in the specialist's details/,
-    ),
-  ).toBeVisible();
-  // Denied mode: a direct chat is never handed to NyxBot; only assigned work reports there.
-  expect(
-    within(page).getByText(
+    screen.getByText(
       /Only work NyxBot assigned, or work in a group NyxBot is in, reports to NyxBot instead/,
     ),
   ).toBeVisible();
-  await user.click(within(page).getByRole("combobox", { name: "Access mode" }));
-  await user.click(
-    await screen.findByRole("option", { name: "Ask every time" }),
-  );
+  await user.click(screen.getByRole("radio", { name: /^Route to NyxBot / }));
   expect(
-    within(page).getByText(
-      "Asks before every action that changes something. Reading never asks.",
-    ),
-  ).toBeVisible();
-  await user.click(requests);
-  await user.click(
-    await screen.findByRole("option", { name: "Route to NyxBot" }),
-  );
-  expect(
-    within(page).getByText(
-      /For work NyxBot assigned, or in a group with NyxBot, a specialist's request goes to NyxBot, which approves or denies it/,
-    ),
-  ).toBeVisible();
-  // Routed mode never claims that a direct chat with a specialist is handed to NyxBot.
-  expect(
-    within(page).getByText(
-      /A specialist you talk to directly still tells you what it is missing/,
-    ),
-  ).toBeVisible();
-  await user.click(within(page).getByRole("button", { name: "Save changes" }));
+    screen
+      .getByRole("button", { name: "Save changes" })
+      .closest("[inert], [aria-hidden=true]"),
+  ).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
   await confirmChanges();
   await waitFor(() =>
-    expect(writes.at(-1)?.body).toEqual({
-      access_mode: "ask_every_time",
-      specialist_access_requests: "routed_to_nyxbot",
-    }),
+    expect(writes.map((write) => write.body)).toEqual([
+      { access_mode: "ask_every_time", specialist_access_requests: "routed_to_nyxbot" },
+    ]),
   );
 });
 
 it("validates specialist limits against the server limits before saving", async () => {
-  const user = renderPage();
+  const user = renderPage("tasks");
   const page = await screen.findByRole("dialog", { name: "NyxBot settings" });
   const live = await within(page).findByRole("spinbutton", {
     name: "Live specialists",
   });
   expect(live).toHaveValue(8);
-  expect(within(page).getByText(/spend credits faster/)).toBeVisible();
+  expect(within(page).getAllByText(/spend credits faster/).some(node => !node.closest("[hidden], [aria-hidden=true]"))).toBe(true);
   await user.clear(live);
   await user.type(live, "40");
   await user.click(within(page).getByRole("button", { name: "Save changes" }));
   await confirmChanges();
   expect(await within(page).findByText("Must be at most 32")).toBeVisible();
   expect(writes).toEqual([]);
+  const continuations = screen.getByRole("spinbutton", { name: "Automatic task continuations" });
+  expect(live.closest("[data-grouped-list]")).not.toBe(continuations.closest("[data-grouped-list]"));
   fireEvent.change(live, { target: { value: "12" } });
   await user.click(within(page).getByRole("button", { name: "Save changes" }));
   await confirmChanges();
@@ -443,7 +483,7 @@ it("validates specialist limits against the server limits before saving", async 
 });
 
 it("saves group hand-off limits within the server's bounds", async () => {
-  const user = renderPage();
+  const user = renderPage("tasks");
   const page = await screen.findByRole("dialog", { name: "NyxBot settings" });
   const perMessage = await within(page).findByRole("spinbutton", {
     name: "Group hand-offs per message",
@@ -475,7 +515,7 @@ it("saves group hand-off limits within the server's bounds", async () => {
 });
 
 it("lists connected bots with their agent, relinks one, and connects another to a chosen agent", async () => {
-  const user = renderPage();
+  const user = renderPage("channels");
   const page = await screen.findByRole("dialog", { name: "NyxBot settings" });
   const connected = await within(page).findByRole("list", {
     name: "Connected channel bots",
@@ -543,7 +583,7 @@ it("lists connected bots with their agent, relinks one, and connects another to 
 });
 
 it("opens a bot's chats and saves who can talk and how it answers", async () => {
-  const user = renderPage();
+  const user = renderPage("channels");
   const page = await screen.findByRole("dialog", { name: "NyxBot settings" });
   const connected = await within(page).findByRole("list", {
     name: "Connected channel bots",
@@ -602,7 +642,9 @@ it("opens a bot's chats and saves who can talk and how it answers", async () => 
       body: { allow_posts: true },
     }),
   );
-  await user.click(within(page).getByRole("button", { name: "Back to Channels" }));
+  await user.click(
+    within(page).getByRole("button", { name: "Back to Channels" }),
+  );
   const audience = within(page).getByRole("region", {
     name: "Who can talk to this bot · Home bot",
   });
@@ -622,76 +664,44 @@ it("opens a bot's chats and saves who can talk and how it answers", async () => 
   );
 });
 
-function settingsSection(title: string) {
-  const heading = screen.getByRole("heading", { name: title });
-  return within(heading.closest("section")!);
-}
-
-it("keeps Automations and Channel bots available while General loads", async () => {
+it("keeps root categories available with no guessed summaries while settings load", async () => {
   settingsRead = "pending";
-  renderPage();
-  expect(
-    await settingsSection("General").findByRole("status"),
-  ).toHaveTextContent("Loading settings...");
-  expect(screen.getByRole("heading", { name: "General" })).toBeVisible();
-  expect(screen.getByRole("heading", { name: "Automations" })).toBeVisible();
-  expect(
-    screen.getByRole("button", { name: "Timezone and automation budgets" }),
-  ).toBeVisible();
+  const user = renderPage();
+  const permissions = await screen.findByRole("button", {
+    name: "Permissions",
+  });
+  expect(permissions).not.toHaveTextContent("Auto");
+  expect(screen.getByRole("button", { name: "Automations 0" })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Tasks & specialists" }));
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    "Loading settings...",
+  );
+  await user.click(screen.getByRole("button", { name: "NyxBot settings" }));
+  await user.click(screen.getByRole("button", { name: "Chats & channels 2" }));
   expect(
     await screen.findByRole("list", { name: "Connected channel bots" }),
   ).toHaveTextContent("Home bot");
-  expect(
-    screen.queryByRole("form", { name: "NyxBot preferences" }),
-  ).not.toBeInTheDocument();
 });
 
-it("shows General's load error with retry without hiding the other sections", async () => {
+it("shows load errors with retry and retains independent channel and personal-link pages", async () => {
   settingsRead = "error";
   vi.mocked(loadPersonalBindings).mockRejectedValue(
     new Error("Links unavailable"),
   );
-  const user = renderPage();
-  expect(
-    await screen.findByText(
-      "Could not load settings. NyxBot is temporarily unavailable. Try again shortly.",
-    ),
-  ).toBeVisible();
-  expect(
-    screen.getByRole("button", { name: "Timezone and automation budgets" }),
-  ).toBeVisible();
-  expect(
-    await screen.findByRole("list", { name: "Connected channel bots" }),
-  ).toHaveTextContent("Home bot");
-  const personalLinks = screen.getByRole("region", {
-    name: "Personal chat links",
-  });
-  expect(
-    await within(personalLinks).findByText(
-      "Personal chat links are unavailable.",
-    ),
-  ).toBeVisible();
-  expect(
-    within(personalLinks).getByRole("button", { name: "Retry" }),
-  ).toBeVisible();
+  const user = renderPage("permissions");
+  expect((await screen.findAllByText(/Could not load settings/)).find(element => !element.closest("[hidden]"))).toBeVisible();
   settingsRead = "ready";
-  await user.click(
-    settingsSection("General").getByRole("button", { name: "Retry" }),
-  );
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByRole("radio", { name: /^Auto / })).toBeVisible();
+  await go("channels/links");
   expect(
-    await screen.findByRole("form", {
-      name: "NyxBot preferences",
-    }),
-  ).toBeVisible();
-  expect(vi.mocked(loadPersonalBindings)).toHaveBeenCalledTimes(1);
-  expect(
-    within(personalLinks).getByRole("button", { name: "Retry" }),
+    await screen.findByText("Personal chat links are unavailable."),
   ).toBeVisible();
 });
 
 it("keeps dirty values and reports a failed General save inline", async () => {
   saveError = true;
-  const user = renderPage();
+  const user = renderPage("tasks");
   const live = await screen.findByRole("spinbutton", {
     name: "Live specialists",
   });
@@ -707,21 +717,20 @@ it("keeps dirty values and reports a failed General save inline", async () => {
 
 it("saves dirty General and Automation forms in order through one bar with independent payloads", async () => {
   settings.timezone = "UTC";
-  const user = renderPage();
+  const user = renderPage("tasks");
   const live = await screen.findByRole("spinbutton", {
     name: "Live specialists",
   });
   fireEvent.change(live, { target: { value: "12" } });
-  await user.click(
-    screen.getByRole("button", { name: "Timezone and automation budgets" }),
-  );
+  await go("automations");
+  await screen.findByRole("spinbutton", { name: "Runs per hour" });
   const hourly = screen.getByRole("spinbutton", { name: "Runs per hour" });
   fireEvent.change(hourly, { target: { value: "4" } });
   expect(
     screen.getAllByRole("region", { name: "Unsaved changes" }),
   ).toHaveLength(1);
   expect(
-    screen.getByText("Unsaved: NyxBot preferences, automation preferences"),
+    screen.getByText("Unsaved: Tasks & specialists, automation preferences"),
   ).toBeInTheDocument();
   expect(
     [...document.forms].every((form) => !form.parentElement?.closest("form")),
@@ -731,12 +740,7 @@ it("saves dirty General and Automation forms in order through one bar with indep
   await waitFor(() =>
     expect(writes.map((write) => write.body)).toEqual([
       { max_live_subagents: 12 },
-      {
-        timezone: "UTC",
-        schedule_minimum_minutes: 5,
-        trigger_runs_per_hour: 4,
-        trigger_runs_per_day: 300,
-      },
+      { trigger_runs_per_hour: 4 },
     ]),
   );
   await waitFor(() =>
@@ -748,28 +752,27 @@ it("saves dirty General and Automation forms in order through one bar with indep
 
 it("keeps failed General changes dirty while Automation preferences succeed", async () => {
   settings.timezone = "UTC";
-  const user = renderPage();
+  const user = renderPage("tasks");
   const live = await screen.findByRole("spinbutton", {
     name: "Live specialists",
   });
   fireEvent.change(live, { target: { value: "12" } });
   saveError = true;
-  await user.click(
-    screen.getByRole("button", { name: "Timezone and automation budgets" }),
-  );
+  await go("automations");
+  await screen.findByRole("spinbutton", { name: "Runs per hour" });
   const hourly = screen.getByRole("spinbutton", { name: "Runs per hour" });
   fireEvent.change(hourly, { target: { value: "4" } });
   await user.click(screen.getByRole("button", { name: "Save changes" }));
   await confirmChanges();
   await waitFor(() => expect(writes).toHaveLength(2));
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "NyxBot is temporarily unavailable",
-  );
+  await go("tasks");
+  expect(await screen.findByRole("alert")).toHaveTextContent("NyxBot is temporarily unavailable");
+  await go("automations");
   expect(live).toHaveValue(12);
-  expect(screen.getByText("Unsaved: NyxBot preferences")).toBeInTheDocument();
-  expect(
-    screen.queryByRole("spinbutton", { name: "Runs per hour" }),
-  ).not.toBeInTheDocument();
+  expect(screen.getByText("Unsaved: Tasks & specialists")).toBeInTheDocument();
+  expect(screen.getByRole("spinbutton", { name: "Runs per hour" })).toHaveValue(
+    4,
+  );
   saveError = false;
   await user.click(screen.getByRole("button", { name: "Save changes" }));
   await confirmChanges();
@@ -782,7 +785,7 @@ it("keeps failed General changes dirty while Automation preferences succeed", as
 
 it("defaults new private chat posting off on legacy responses and saves without changing existing chats", async () => {
   const user = userEvent.setup({ delay: null });
-  renderPage();
+  renderPage("channels");
   const connected = await screen.findByRole("list", {
     name: "Connected channel bots",
   });
@@ -825,7 +828,7 @@ it("defaults new private chat posting off on legacy responses and saves without 
 });
 it("keeps the posting switch unchanged and exposes a save failure", async () => {
   const user = userEvent.setup({ delay: null });
-  renderPage();
+  renderPage("channels");
   postsError = true;
   const connected = await screen.findByRole("list", {
     name: "Connected channel bots",
@@ -843,4 +846,366 @@ it("keeps the posting switch unchanged and exposes a save failure", async () => 
     ),
   );
   expect(toggle).not.toBeChecked();
+});
+
+it("normalizes a removed nested task page and returns focus to the root row", async () => {
+  const user = renderPage("tasks/specialists");
+  const heading = await screen.findByRole("heading", { name: "Tasks & specialists", level: 2 });
+  await waitFor(() => expect(heading).toHaveFocus());
+  expect(panelRouter.state.location.search).toEqual({ panel: "nyxbot", panelTab: "tasks" });
+  await user.click(screen.getByRole("button", { name: "NyxBot settings" }));
+  expect(screen.getByRole("button", { name: "Tasks & specialists" })).toHaveFocus();
+});
+
+it("falls back from disabled adapters to channels and replaces the URL", async () => {
+  renderPage("channels/adapters");
+  expect(
+    await screen.findByRole("heading", { name: "Chats & channels", level: 2 }),
+  ).toBeVisible();
+  await waitFor(() =>
+    expect(panelRouter.state.location.search).toEqual({
+      panel: "nyxbot",
+      panelTab: "channels",
+    }),
+  );
+  expect(new URLSearchParams(panelRouter.state.location.searchStr).get("panelTab")).toBe("channels");
+  expect(
+    screen.queryByRole("button", { name: "Adapter bindings" }),
+  ).not.toBeInTheDocument();
+});
+
+it("retains a dirty draft on refetch errors and applies live values to pristine fields", async () => {
+  renderPage("tasks");
+  const live = await screen.findByRole("spinbutton", {
+    name: "Live specialists",
+  });
+  fireEvent.change(live, { target: { value: "12" } });
+  act(() =>
+    client.setQueryData(nyxBotQueryKeys.settings("owner"), {
+      ...client.getQueryData(nyxBotQueryKeys.settings("owner"))!,
+      max_live_subagents: 20,
+      max_concurrent_subagent_turns: 5,
+    }),
+  );
+  expect(live).toHaveValue(12);
+  await waitFor(() => expect(screen.getByRole("spinbutton", { name: "Specialists working at once" })).toHaveValue(5));
+  settingsRead = "error";
+  await act(() =>
+    client.invalidateQueries({ queryKey: nyxBotQueryKeys.settings("owner") }),
+  );
+  expect((await screen.findAllByText(/Could not load settings/)).find(element => !element.closest("[hidden]"))).toBeVisible();
+  expect(live).toHaveValue(12);
+  await go();
+  expect(
+    screen.getByRole("button", { name: "Permissions" }),
+  ).not.toHaveTextContent("Auto");
+  await go("tasks");
+  expect(
+    screen.getByRole("spinbutton", { name: "Live specialists" }),
+  ).toHaveValue(12);
+});
+
+it("guards dirty Back once and retains the draft when editing continues", async () => {
+  const user = renderPage("tasks");
+  const live = await screen.findByRole("spinbutton", {
+    name: "Live specialists",
+  });
+  fireEvent.change(live, { target: { value: "12" } });
+  await user.click(screen.getByRole("button", { name: "NyxBot settings" }));
+  const guard = await screen.findByRole("dialog", {
+    name: "Discard unsaved changes?",
+  });
+  await user.click(within(guard).getByRole("button", { name: "Keep editing" }));
+  expect(live).toHaveValue(12);
+  await user.click(screen.getByRole("button", { name: "NyxBot settings" }));
+  await user.click(
+    within(await screen.findByRole("dialog", { name: "Discard unsaved changes?" })).getByRole("button", {
+      name: "Discard",
+    }),
+  );
+  await waitFor(() =>
+    expect(panelRouter.state.location.search).toEqual({
+      panel: "nyxbot",
+    }),
+  );
+  expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
+});
+
+
+it("summarizes saved mode, active assistant automations, push kinds and bot count", async () => {
+  settings.notifications = { push: { automation_result: true, automation_problem: false, needs_decision: true, agent_update: false, chat_update: false, group_mention: false } };
+  summaryState.triggers = [
+    { id: "active", status: "active", delivery: { type: "assistant" } },
+    { id: "paused", status: "paused", delivery: { type: "assistant" } },
+    { id: "webhook", status: "active", delivery: { type: "webhook" } },
+  ];
+  renderPage();
+  expect(await screen.findByRole("button", { name: "Permissions Auto" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Automations 1" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Notifications 2 on" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Chats & channels 2" })).toBeVisible();
+});
+
+it("keeps loaded automation summaries during a background refresh", async () => {
+  summaryState.fetching = true;
+  summaryState.triggers = [{ id: "active", status: "active", delivery: { type: "assistant" } }];
+  renderPage();
+  expect(await screen.findByRole("button", { name: "Automations 1" })).toHaveTextContent("1");
+});
+
+
+it("keeps the saved automation summary during a refetch and shows Off for disabled push", async () => {
+  summaryState.fetching = true;
+  settings.notifications = { push: { automation_result: false, automation_problem: false, needs_decision: false, agent_update: false, chat_update: false, group_mention: false } };
+  renderPage();
+  expect(await screen.findByRole("button", { name: "Notifications Off" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Automations 0" })).toBeVisible();
+});
+
+it.each(["unknown", "tasks/", "[\"tasks\"]"])("normalizes invalid section %s to the root URL", async (section) => {
+  renderPage(section);
+  await waitFor(() => expect(panelRouter.state.location.search).toEqual({ panel: "nyxbot" }));
+  await waitFor(() => expect(new URLSearchParams(panelRouter.state.location.searchStr).has("panelTab")).toBe(false));
+  expect(screen.getByRole("button", { name: "Tasks & specialists" })).toBeVisible();
+});
+
+
+it("hides notifications and replaces its unavailable deep link with the root", async () => {
+  const owner = useAuthStore.getState().user!;
+  useAuthStore.getState().setUser({ ...owner, capabilities: { enabled_features: [FEATURE_FLAG.NYXAGENT_ENGINE] } });
+  renderPage("notifications");
+  await waitFor(() => expect(panelRouter.state.location.search).toEqual({ panel: "nyxbot" }));
+  expect(new URLSearchParams(panelRouter.state.location.searchStr).has("panelTab")).toBe(false);
+  expect(screen.queryByRole("button", { name: /^Notifications/ })).not.toBeInTheDocument();
+});
+
+it("uses named radio groups with keyboard selection", async () => {
+  const user = renderPage("permissions");
+  const auto = await screen.findByRole("radio", { name: /^Auto / });
+  expect(screen.getByRole("radiogroup", { name: "Access mode" })).toBeVisible();
+  let group = screen.getByRole("radiogroup", { name: "Access mode" });
+  const tabStops = () => within(group).getAllByRole("radio").filter(row => row.tabIndex === 0);
+  expect(tabStops()).toEqual([auto]);
+  expect(within(group).getAllByRole("radio").filter(row => row !== auto).every(row => row.tabIndex === -1)).toBe(true);
+  auto.focus();
+  await user.keyboard("{ArrowUp}");
+  expect(screen.getByRole("radio", { name: /^Full access / })).toHaveAttribute("aria-checked", "true");
+  expect(tabStops()).toEqual([screen.getByRole("radio", { name: /^Full access / })]);
+  await go("permissions");
+  group = screen.getByRole("radiogroup", { name: "Specialist access requests" });
+  const deny = within(group).getByRole("radio", { name: /^Deny requests / });
+  expect(screen.getByRole("radiogroup", { name: "Specialist access requests" })).toBeVisible();
+  expect(tabStops()).toEqual([deny]);
+  deny.focus();
+  await user.keyboard("{End}");
+  expect(screen.getByRole("radio", { name: /^Route to NyxBot / })).toHaveFocus();
+  expect(screen.getByRole("radio", { name: /^Route to NyxBot / })).toHaveAttribute("aria-checked", "true");
+  expect(tabStops()).toEqual([screen.getByRole("radio", { name: /^Route to NyxBot / })]);
+});
+
+it("counts the same all-scope inventory, including organisation bots, shown in Channels", async () => {
+  const user = renderPage();
+  await user.click(await screen.findByRole("button", { name: "Chats & channels 2" }));
+  expect(vi.mocked(useChannelBots)).toHaveBeenCalledWith({ scope: "all" });
+  expect(await screen.findByRole("listitem", { name: "Home bot connection" })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Connect another bot" }));
+  expect(screen.getByText("Dev Notifications", { exact: true })).toBeVisible();
+});
+
+it("gates built-in specialist settings and saves only the selected mode", async () => {
+  const user = renderPage("tasks");
+  await screen.findByRole("heading", { name: "Tasks & specialists", level: 2 });
+  expect(
+    screen.queryByRole("combobox", { name: "Built-in skills for specialists" }),
+  ).not.toBeInTheDocument();
+  act(() =>
+    useAuthStore.getState().setUser({
+      ...useAuthStore.getState().user!,
+      capabilities: { enabled_features: [FEATURE_FLAG.SYSTEM_SKILLS] },
+    }),
+  );
+  const choice = await screen.findByRole("combobox", {
+    name: "Built-in skills for specialists",
+  });
+  expect(choice).toHaveTextContent("Use NyxBot’s choices as the default");
+  await user.click(choice);
+  await user.click(
+    await screen.findByRole("option", {
+      name: "Apply NyxBot’s choices to all specialists",
+    }),
+  );
+  const save = screen.getByRole("button", { name: "Save changes" });
+  expect(save).toBeEnabled();
+  await user.click(save);
+  await confirmChanges();
+  await waitFor(() =>
+    expect(
+      writes.some(
+        (write) =>
+          JSON.stringify(write.body) ===
+          JSON.stringify({ system_skills_for_specialists: "override" }),
+      ),
+    ).toBe(true),
+  );
+});
+
+function organizationFixtures() {
+  organizations = [
+    {org_id:"org-admin",name:"Metacortex",slug:"metacortex",role:"admin",can_edit:true,live_specialists:8,max_live_subagents:8},
+    {org_id:"org-other",name:"Other team",slug:"other",role:"admin",can_edit:true,live_specialists:2,max_live_subagents:8},
+    {org_id:"org-member",name:"Member team",slug:"member",role:"member",can_edit:false,live_specialists:3,max_live_subagents:8},
+  ];
+  useAuthStore.getState().setUser({...useAuthStore.getState().user!, capabilities:{enabled_features:[FEATURE_FLAG.ORG_AGENTS]}});
+}
+it("edits only the changed organization's limit through the shared save bar and keeps member limits read-only", async () => {
+  organizationFixtures();
+  const user = renderPage("tasks/organizations");
+  const field = await screen.findByRole("spinbutton", {name:"Metacortex: Maximum live specialists"});
+  expect(screen.queryByRole("spinbutton",{name:"Member team: Maximum live specialists"})).not.toBeInTheDocument();
+  expect(screen.getByText("Only organization admins can change this.")).toBeVisible();
+  const memberTitle = screen.getByText("Member team");
+  expect(memberTitle).toHaveClass("type-field-label", "text-muted-foreground");
+  const memberRow = memberTitle.closest("[data-grouped-row]")!;
+  const memberValue = within(memberRow as HTMLElement).getByText("8", { exact: true });
+  expect(memberValue).toHaveClass("w-20", "text-right", "type-input");
+  expect(field).toHaveClass("w-20", "text-right", "type-input");
+  fireEvent.change(field,{target:{value:"12"}});
+  await user.click(screen.getByRole("button",{name:"Save changes"}));
+  await confirmChanges();
+  await waitFor(() => expect(writes).toEqual([{method:"PUT",endpoint:"/assistant/nyxagent/settings/organizations/org-admin",body:{max_live_subagents:12}}]));
+  expect([...document.forms].every((form) => !form.parentElement?.closest("form"))).toBe(true);
+});
+it("warns below the live count and validates the organization ceiling", async () => {
+  organizationFixtures();
+  const user = renderPage("tasks/organizations");
+  const field = await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
+  fireEvent.change(field,{target:{value:"4"}});
+  expect(screen.getByText("Lower than the number already live (8). Existing specialists are kept; new ones can be created only after enough are destroyed.")).toBeVisible();
+  fireEvent.change(field,{target:{value:"0"}});
+  expect(screen.getByText("0 stops new specialists. Existing ones are kept.")).toBeVisible();
+  expect(screen.queryByText(/fewer than 0/)).not.toBeInTheDocument();
+  fireEvent.change(field,{target:{value:"33"}});
+  await user.click(screen.getByRole("button",{name:"Save changes"}));
+  await confirmChanges();
+  expect(await screen.findByText("Must be at most 32")).toBeVisible();
+  expect(writes).toEqual([]);
+});
+it("focuses the organization heading after a deep link renders", async () => {
+  organizationFixtures();
+  await userEvent.setup().keyboard("{Enter}");
+  renderPage("tasks/organizations");
+  await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
+  const heading=screen.getByRole("heading",{name:"Organization agents"});
+  await waitFor(() => expect(heading).toHaveFocus());
+  expect(heading).toHaveAttribute("tabindex", "-1");
+  expect(heading).toHaveClass("outline-none");
+});
+it.each([
+  {live:0, hint:"0 stops new specialists."},
+  {live:3, hint:"0 stops new specialists. Existing ones are kept."},
+])("explains a zero organization cap with $live live specialists", async ({live,hint}) => {
+  organizationFixtures();
+  organizations[0]!.live_specialists=live;
+  renderPage("tasks/organizations");
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
+  fireEvent.change(field,{target:{value:"0"}});
+  const message=screen.getByText(hint,{exact:true});
+  expect(message).toHaveAttribute("role","status");
+  expect(message).toBeVisible();
+});
+it("hides organization limits without memberships or the rollout flag", async () => {
+  useAuthStore.getState().setUser({...useAuthStore.getState().user!,capabilities:{enabled_features:[FEATURE_FLAG.ORG_AGENTS]}});
+  renderPage("tasks/organizations");
+  expect(await screen.findByText("No organizations available")).toBeVisible();
+  expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
+  act(() => {organizationFixtures();useAuthStore.getState().setUser({...useAuthStore.getState().user!,capabilities:{enabled_features:[]}});});
+  expect(screen.queryByRole("heading",{name:"Organization agents"})).not.toBeInTheDocument();
+});
+
+it("focuses cached organization deep links after dialog autofocus and keeps Enter on the reviewed save path", async () => {
+  organizationFixtures();
+  client.setQueryData(nyxBotQueryKeys.settings("owner"),nyxAgentSettingsSchema.parse(settings));
+  client.setQueryData(nyxBotQueryKeys.orgLimits("owner"),{organizations,max_live_subagents_limit:32});
+  const user=renderPage("tasks/organizations");
+  await waitFor(() => expect(screen.getByRole("heading",{name:"Organization agents"})).toHaveFocus());
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
+  fireEvent.change(field,{target:{value:"12"}});
+  await user.click(field);
+  await user.keyboard("{Enter}");
+  expect(writes).toEqual([]);
+  expect(await screen.findByRole("dialog", {name:"Review changes"})).toBeVisible();
+});
+
+it("preserves native Enter-to-review for personal limits", async () => {
+  const user=renderPage("tasks");
+  const field=await screen.findByRole("spinbutton",{name:"Live specialists"});
+  expect(screen.getByRole("form",{name:"Tasks & specialists"})).toBeInstanceOf(HTMLFormElement);
+  fireEvent.change(field,{target:{value:"12"}});
+  await user.click(field);
+  await user.keyboard("{Enter}");
+  expect(await screen.findByRole("dialog",{name:"Review changes"})).toBeVisible();
+  expect(writes).toEqual([]);
+  await confirmChanges();
+  await waitFor(() => expect(writes).toEqual([{method:"PUT",endpoint:"/assistant/nyxagent/settings",body:{max_live_subagents:12}}]));
+});
+it.each(["pending","error"] as const)("keeps organization forms available while personal settings are %s", async (state) => {
+  organizationFixtures();
+  settingsRead=state;
+  const user=renderPage("tasks/organizations");
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
+  expect(screen.queryByRole("form",{name:"Tasks & specialists"})).not.toBeInTheDocument();
+  expect([...document.forms].every((form) => !form.parentElement?.closest("form"))).toBe(true);
+  fireEvent.change(field,{target:{value:"12"}});
+  await user.click(field);
+  await user.keyboard("{Enter}");
+  expect(await screen.findByRole("dialog",{name:"Review changes"})).toBeVisible();
+  expect(writes).toEqual([]);
+});
+
+it("keeps zero and one organization caps and the personal range",async () => {
+  organizationFixtures();
+  organizations[0]!.live_specialists=1;
+  organizations[0]!.max_live_subagents=1;
+  organizations[1]!.live_specialists=0;
+  organizations[1]!.max_live_subagents=0;
+  renderPage("tasks/organizations");
+  expect(await screen.findByRole("spinbutton", {name:"Metacortex: Maximum live specialists"})).toHaveValue(1);
+  expect(screen.getByRole("spinbutton", {name:"Other team: Maximum live specialists"})).toHaveValue(0);
+  await go("tasks");
+  expect(await screen.findByText("0–32 · Your personal specialists. 0 stops new ones.")).toBeVisible();
+});
+
+it("refetches cached organization capacity on mounting settings and updates pristine fields",async () => {
+  organizationFixtures();
+  client.setDefaultOptions({queries:{retry:false,staleTime:60_000}});
+  organizations[0]={...organizations[0]!,live_specialists:1,max_live_subagents:1};
+  const fresh={organizations,max_live_subagents_limit:32};
+  client.setQueryData(nyxBotQueryKeys.orgLimits("owner"),{...fresh,organizations:organizations.map(org =>
+    org.org_id === "org-admin" ? {...org,max_live_subagents:2} : org)});
+  const read=vi.spyOn(nyxBotApi,"organizationLimits");
+  renderPage("tasks/organizations");
+  await waitFor(() => expect(screen.getByRole("spinbutton",{name:"Metacortex: Maximum live specialists"})).toHaveValue(1));
+  expect(read).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("button",{name:"Save changes"})).not.toBeInTheDocument();
+});
+
+it("preserves a dirty organization draft during capacity refresh and discards to the fresh cap",async () => {
+  organizationFixtures();
+  client.setDefaultOptions({queries:{retry:false,staleTime:60_000}});
+  organizations[0]={...organizations[0]!,live_specialists:1,max_live_subagents:1};
+  const fresh={organizations,max_live_subagents_limit:32};
+  client.setQueryData(nyxBotQueryKeys.orgLimits("owner"),{...fresh,organizations:organizations.map(org =>
+    org.org_id === "org-admin" ? {...org,max_live_subagents:2} : org)});
+  let finish!: (value:typeof fresh) => void;
+  const read=vi.spyOn(nyxBotApi,"organizationLimits").mockImplementationOnce(() => new Promise(resolve => {finish=resolve;}));
+  const user=renderPage("tasks/organizations");
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex: Maximum live specialists"});
+  expect(field).toHaveValue(2);
+  fireEvent.change(field,{target:{value:"4"}});
+  await waitFor(() => expect(read).toHaveBeenCalledOnce());
+  await act(async () => {finish(fresh);});
+  expect(field).toHaveValue(4);
+  await user.click(screen.getByRole("button",{name:"Discard"}));
+  await waitFor(() => expect(field).toHaveValue(1));
+  expect(writes).toEqual([]);
 });

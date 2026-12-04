@@ -20,21 +20,49 @@ const ERROR_LABELS: Record<string, string> = {
   get required_service_not_connected() { return translateUi("Connect a Required Service"); },
 };
 
+// Query strings carry identifiers only. Public copy comes from this allowlist.
+const ERROR_MESSAGES = new Map<string, () => string>([
+  ["invalid_request", () => translateUi("The authorization request is invalid.")],
+  ["invalid_redirect_uri", () => translateUi("Contact the application developer to verify its registered redirect URI.")],
+  ["not_found", () => translateUi("Confirm you are using the correct application and restart authorization.")],
+  ["bad_request", () => translateUi("Restart authorization from the application and try again.")],
+  ["validation_error", () => translateUi("Restart authorization from the application and try again.")],
+  ["unauthorized", () => translateUi("Sign in and retry authorization.")],
+  ["authentication_failed", () => translateUi("Sign in and retry authorization.")],
+  ["login_required", () => translateUi("Sign in and retry authorization.")],
+  ["forbidden", () => translateUi("Use an account with access to the requested application or service.")],
+  ["mfa_required", () => translateUi("Complete multi-factor authentication and restart authorization.")],
+  ["mfa_step_up_required", () => translateUi("Complete multi-factor authentication and restart authorization.")],
+  ["invalid_scope", () => translateUi("The requested scope is invalid. Contact the application developer.")],
+  ["invalid_target", () => translateUi("Use an account with access to the requested application or service.")],
+  ["pkce_verification_failed", () => translateUi("PKCE verification failed. Restart authorization.")],
+  ["consent_required", () => translateUi("Restart authorization and review the requested permissions.")],
+  ["conflict", () => translateUi("Your authorization details changed. Start a new authorization request.")],
+  ["social_auth_deactivated", () => translateUi("Contact your administrator to restore account access before retrying.")],
+  ["required_service_not_connected", () => translateUi("Connect the required service, then retry authorization.")],
+  ["oauth_authority_unavailable", () => translateUi("Authorization is temporarily unavailable. Try again shortly.")],
+  ["rate_limited", () => translateUi("Wait a moment and retry authorization.")],
+]);
+
 export function OAuthErrorPage() {
   useUiTranslation();
   useApplyTheme();
   const navigate = useNavigate();
   const search = new URLSearchParams(window.location.search);
-  const code = search.get("code") ?? "unknown_error";
-  const message =
-    search.get("message") ??
-    "An unexpected error occurred during authorization.";
-  const serviceSlug = search.get("service_slug")?.trim() ?? "";
-  const serviceName = search.get("service_name")?.trim() || serviceSlug;
+  const requestedCode = search.get("code") ?? "unknown_error";
+  const code = ERROR_MESSAGES.has(requestedCode)
+    ? requestedCode
+    : "unknown_error";
+  const message = ERROR_MESSAGES.get(code)?.()
+    ?? translateUi("An unexpected error occurred during authorization.");
+  const requestedSlug = search.get("service_slug") ?? "";
+  const serviceSlug = /^[a-z0-9_-]+$/.test(requestedSlug) ? requestedSlug : "";
   const isMissingRequiredService =
     code === "required_service_not_connected" && serviceSlug.length > 0;
 
-  const title = ERROR_LABELS[code] ?? "Authorization Error";
+  const title = Object.prototype.hasOwnProperty.call(ERROR_LABELS, code)
+    ? ERROR_LABELS[code]
+    : translateUi("Authorization Error");
   const connectServiceUrl = `/keys?tab=services&slug=${encodeURIComponent(serviceSlug)}`;
 
   return (
@@ -63,17 +91,12 @@ export function OAuthErrorPage() {
           </CardHeader>
           <CardContent className="space-y-4">
             <p className="text-14 text-muted-foreground">
-              {isMissingRequiredService
-                ? translateUi("{{value1}} is required by this app but is not connected to your NyxID account. Connect it, then retry authorization.", { value1: serviceName })
-                : message}
+              {message}
             </p>
             {isMissingRequiredService && (
               <div className="flex items-center gap-3 rounded-lg border border-border bg-muted px-3 py-3">
                 <ServiceIcon slug={serviceSlug} size="md" />
                 <div className="min-w-0">
-                  <p className="truncate type-secondary-emphasis text-foreground">
-                    {serviceName}
-                  </p>
                   <p className="truncate text-13 text-text-tertiary">
                     {serviceSlug}
                   </p>

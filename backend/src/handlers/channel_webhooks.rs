@@ -281,6 +281,13 @@ pub(crate) async fn channel_webhook_with_producers(
             {
                 Ok(response) => webhook_response(response, empty_ack_is_text),
                 Err(e) => {
+                    if matches!(
+                        e.downcast_ref::<crate::errors::AppError>(),
+                        Some(crate::errors::AppError::SecurityReadinessUnavailable)
+                    ) {
+                        return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")])
+                            .into_response();
+                    }
                     tracing::warn!(bot_id = %bot_id, platform = %platform, error_code = ?e.downcast_ref::<crate::errors::AppError>().map(|error| error.error_code()), "channel webhook processing failed (suppressed)");
                     webhook_response(None, empty_ack_is_text)
                 }
@@ -375,6 +382,67 @@ pub(super) async fn dispatch_platform_webhook(
     body: &[u8],
 ) -> crate::errors::AppResult<()> {
     dispatch_platform_webhook_with_producers(state, platform, headers, body, None).await
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct SharedDispatchPauseHandle {
+    pub(crate) bot_id: String,
+    pub(crate) reached: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static SHARED_DISPATCH_PAUSE: SharedDispatchPauseHandle;
+}
+
+#[cfg(test)]
+pub(crate) fn new_shared_dispatch_pause(bot_id: &str) -> SharedDispatchPauseHandle {
+    SharedDispatchPauseHandle {
+        bot_id: bot_id.to_owned(),
+        reached: std::sync::Arc::new(tokio::sync::Notify::new()),
+        release: std::sync::Arc::new(tokio::sync::Notify::new()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn dispatch_platform_webhook_with_pause(
+    state: &AppState,
+    platform: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    pause: SharedDispatchPauseHandle,
+) -> crate::errors::AppResult<()> {
+    SHARED_DISPATCH_PAUSE
+        .scope(
+            pause,
+            dispatch_platform_webhook_with_producers(state, platform, headers, body, None),
+        )
+        .await
+}
+
+#[cfg(test)]
+async fn pause_shared_dispatch_after_lookup(bot_id: &str) {
+    let handle = SHARED_DISPATCH_PAUSE.try_with(Clone::clone).ok();
+    let Some(handle) = handle.filter(|handle| handle.bot_id == bot_id) else {
+        return;
+    };
+    handle.reached.notify_one();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        handle.release.notified(),
+    )
+    .await
+    .expect("the test must release dispatch after resuming the inbox");
+}
+
+fn meta_delivery_hold_observed(bot: &crate::models::channel_bot::ChannelBot) -> bool {
+    crate::services::channel_adapters::meta::is_meta(&bot.platform)
+        && (bot.status == "suspended"
+            || bot.meta_binding.as_ref().is_some_and(|binding| {
+                binding.operator_suspended || binding.subscription == "suspended"
+            }))
 }
 
 pub(crate) async fn dispatch_platform_webhook_with_producers(
@@ -479,18 +547,33 @@ pub(crate) async fn dispatch_platform_webhook_with_producers(
             );
             continue;
         };
-        // Reuse per-bot verification and phone filtering for managed credentials.
-        if handle_webhook_inner_with_producers(
-            state,
-            &bot.id,
-            platform,
-            headers,
-            body,
-            producers.clone(),
-        )
-        .await
-        .is_err()
-        {
+        #[cfg(test)]
+        pause_shared_dispatch_after_lookup(&bot.id).await;
+        let observed_meta_hold = meta_delivery_hold_observed(&bot);
+        // Keep a hold seen at lookup so a concurrent resume cannot admit DMs from this batch.
+        let result = if observed_meta_hold {
+            handle_webhook_inner_with_producers_and_bot(
+                state,
+                &bot.id,
+                platform,
+                headers,
+                body,
+                producers.clone(),
+                Some(bot.clone()),
+            )
+            .await
+        } else {
+            handle_webhook_inner_with_producers(
+                state,
+                &bot.id,
+                platform,
+                headers,
+                body,
+                producers.clone(),
+            )
+            .await
+        };
+        if result.is_err() {
             tracing::warn!(platform, bot_id = %bot.id, "platform webhook bot processing failed");
         }
     }
@@ -577,6 +660,27 @@ pub(crate) async fn handle_webhook_inner_with_producers(
     body: &[u8],
     producers: Option<ManagerProducers>,
 ) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+    handle_webhook_inner_with_producers_and_bot(
+        state,
+        bot_id,
+        expected_platform,
+        headers,
+        body,
+        producers,
+        None,
+    )
+    .await
+}
+
+async fn handle_webhook_inner_with_producers_and_bot(
+    state: &AppState,
+    bot_id: &str,
+    expected_platform: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    producers: Option<ManagerProducers>,
+    looked_up_bot: Option<crate::models::channel_bot::ChannelBot>,
+) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
     let intercepted = crate::services::platform_entry_ingress_service::intercept(
         state,
         bot_id,
@@ -610,12 +714,13 @@ pub(crate) async fn handle_webhook_inner_with_producers(
             return Ok(response);
         }
     }
-    handle_webhook_inner_with_deps(
+    handle_webhook_inner_with_deps_and_bot(
         WebhookHandlerDeps::from(state),
         bot_id,
         expected_platform,
         headers,
         body,
+        looked_up_bot,
     )
     .await
 }
@@ -653,12 +758,24 @@ async fn diagnose_x_refusal(
 
 type WebhookResult = Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>>;
 
+#[cfg(test)]
 fn handle_webhook_inner_with_deps<'a>(
     state: WebhookHandlerDeps<'a>,
     bot_id: &'a str,
     expected_platform: &'a str,
     headers: &'a HeaderMap,
     body: &'a [u8],
+) -> futures::future::BoxFuture<'a, WebhookResult> {
+    handle_webhook_inner_with_deps_and_bot(state, bot_id, expected_platform, headers, body, None)
+}
+
+fn handle_webhook_inner_with_deps_and_bot<'a>(
+    state: WebhookHandlerDeps<'a>,
+    bot_id: &'a str,
+    expected_platform: &'a str,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    looked_up_bot: Option<crate::models::channel_bot::ChannelBot>,
 ) -> futures::future::BoxFuture<'a, WebhookResult> {
     // Construct the large dispatch future outside caller poll frames, including
     // concurrent deliveries. Signature verification and admission stay inside.
@@ -668,6 +785,7 @@ fn handle_webhook_inner_with_deps<'a>(
         expected_platform,
         headers,
         body,
+        looked_up_bot,
     ))
 }
 
@@ -677,14 +795,18 @@ async fn handle_webhook_inner_impl(
     expected_platform: &str,
     headers: &HeaderMap,
     body: &[u8],
+    looked_up_bot: Option<crate::models::channel_bot::ChannelBot>,
 ) -> WebhookResult {
     // Look up the bot
-    let bot = match channel_bot_service::get_bot(state.db, bot_id).await {
-        Ok(b) => b,
-        Err(_) => {
-            tracing::debug!(bot_id = %bot_id, "webhook for unknown bot");
-            return Ok(None);
-        }
+    let bot = match looked_up_bot {
+        Some(bot) => bot,
+        None => match channel_bot_service::get_bot(state.db, bot_id).await {
+            Ok(b) => b,
+            Err(_) => {
+                tracing::debug!(bot_id = %bot_id, "webhook for unknown bot");
+                return Ok(None);
+            }
+        },
     };
 
     // Verify the bot platform matches the webhook route
@@ -720,7 +842,8 @@ async fn handle_webhook_inner_impl(
     // Allow pending_webhook bots through to verification -- they'll be promoted
     // after signature verification succeeds (not before).
     let is_pending_webhook = bot.status == "pending_webhook";
-    if !is_pending_webhook && bot.status != "active" {
+    let meta_control_hold = meta_delivery_hold_observed(&bot);
+    if !is_pending_webhook && bot.status != "active" && !meta_control_hold {
         diagnose_x_refusal(state, &bot, headers, body, Outcome::BotInactive).await;
         tracing::debug!(bot_id = %bot_id, status = %bot.status, "webhook for non-active bot");
         return Ok(None);
@@ -732,7 +855,17 @@ async fn handle_webhook_inner_impl(
         },
     )?;
 
-    let snapshot = if adapter.records_verification_result() {
+    #[cfg(test)]
+    let adapter = crate::services::assistant_channel_media::TEST_ADAPTERS
+        .lock()
+        .unwrap()
+        .get(bot_id)
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::from(adapter));
+
+    let snapshot_required = adapter.records_verification_result()
+        || crate::services::channel_adapters::meta::is_meta(&bot.platform);
+    let snapshot = if snapshot_required {
         crate::services::channel_verification_service::CredentialSnapshot::load(
             state.db,
             adapter.as_ref(),
@@ -742,7 +875,7 @@ async fn handle_webhook_inner_impl(
     } else {
         crate::services::channel_verification_service::CredentialSnapshot::local(&bot)
     };
-    let verify_secrets = if adapter.records_verification_result() {
+    let verify_secrets = if snapshot_required {
         snapshot
             .secrets(state.encryption_keys, adapter.as_ref())
             .await
@@ -788,6 +921,15 @@ async fn handle_webhook_inner_impl(
         }
     };
 
+    adapter
+        .apply_webhook_state(state.db, &bot, &prepared.body, &snapshot)
+        .await?;
+    // Held Meta installations still project authenticated control evidence,
+    // but their ordinary DMs must never enter relay admission. This check is
+    // deliberately after signature, app, asset and control-state processing.
+    if meta_control_hold {
+        return Ok(None);
+    }
     if let Some(challenge_response) = prepared.challenge_response {
         // This proves only callback reachability with the current verification
         // secrets. It is not a message, a route check, or member verification.
@@ -928,7 +1070,9 @@ async fn handle_webhook_inner_impl(
             return Err(Box::new(error));
         }
     };
-
+    if crate::services::channel_adapters::meta::is_meta(&bot.platform) && messages.is_empty() {
+        inbound_diagnostics::record(state.db, &bot, Outcome::EmptyBatch).await;
+    }
     if bot.platform == "x" {
         let outcomes = crate::services::channel_adapters::x::filtered_webhook_outcomes(
             &prepared.body,
@@ -956,6 +1100,7 @@ async fn handle_webhook_inner_impl(
 
 #[cfg(test)]
 mod tests {
+    use crate::handlers::credential_record_fixtures::{BotSecret, KeySecret};
     use std::{sync::Arc, time::Duration};
 
     use super::*;
@@ -997,15 +1142,25 @@ mod tests {
                 "credential_mode": "user", "supports_pkce": true, "created_by": &owner,
                 "created_at": bson::DateTime::now(), "updated_at": bson::DateTime::now(),
             }).await.unwrap();
-        let token = state.encryption_keys.encrypt(b"user-token").await.unwrap();
-        db.collection::<bson::Document>(crate::models::user_api_key::COLLECTION_NAME)
-            .insert_one(doc! {
-                "_id": &connection, "user_id": &owner, "label": "X", "credential_type": "oauth2",
-                "credential_source": "platform", "provider_config_id": &provider, "status": "active",
-                "token_scopes": REQUIRED_SCOPES.join(" "),
-                "access_token_encrypted": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: token },
-                "created_at": bson::DateTime::now(), "updated_at": bson::DateTime::now(),
-            }).await.unwrap();
+        KeySecret::AccessToken
+            .insert(
+                &db,
+                &state.encryption_keys,
+                doc! {
+                    "_id": &connection,
+                    "user_id": &owner,
+                    "label": "X",
+                    "credential_type": "oauth2",
+                    "credential_source": "platform",
+                    "provider_config_id": &provider,
+                    "status": "active",
+                    "token_scopes": REQUIRED_SCOPES.join(" "),
+                    "created_at": bson::DateTime::now(),
+                    "updated_at": bson::DateTime::now(),
+                },
+                b"user-token",
+            )
+            .await;
         let adapter = resolve_adapter("x", &state.token_exchange_cache).unwrap();
         platform_credential_service::update(
             &db,
@@ -1227,17 +1382,26 @@ mod tests {
         let api_key_id = uuid::Uuid::new_v4().to_string();
         let (callback_url, received, shutdown_tx) =
             spawn_callback_server_with_outcome(callback_status).await;
-        let encrypted_secret = state.encryption_keys.encrypt(b"app-secret").await.unwrap();
-        db.collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
-            .insert_one(doc! {
-                "_id": &bot_id, "user_id": &owner_id, "platform": platform, "label": "Retry test",
-                "platform_bot_id": "123456", "platform_bot_username": "support",
+        BotSecret::AppSecret.insert(
+            &db,
+            &state.encryption_keys,
+            doc! {
+                "_id": &bot_id,
+                "user_id": &owner_id,
+                "platform": platform,
+                "label": "Retry test",
+                "platform_bot_id": "123456",
+                "platform_bot_username": "support",
                 "bot_token_encrypted": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: vec![1] },
-                "app_secret_encrypted": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: encrypted_secret },
                 "webhook_secret_hash": hex::encode(Sha256::digest(b"verify-token")),
-                "webhook_registered": !concurrent_first, "status": if concurrent_first { "pending_webhook" } else { "active" }, "is_active": true,
-                "created_at": bson::DateTime::now(), "updated_at": bson::DateTime::now(),
-            }).await.unwrap();
+                "webhook_registered": !concurrent_first,
+                "status": if concurrent_first { "pending_webhook" } else { "active" },
+                "is_active": true,
+                "created_at": bson::DateTime::now(),
+                "updated_at": bson::DateTime::now(),
+            },
+            b"app-secret",
+        ).await;
         db.collection::<bson::Document>(API_KEYS)
             .insert_one(doc! {
                 "_id": &api_key_id, "user_id": &owner_id, "name": "agent", "key_prefix": "nyxid_ag",
@@ -1678,6 +1842,7 @@ mod tests {
             crash_reporting: Default::default(),
             port: 3001,
             shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+            admin_setup_secret_hash: None,
             auth_device_eight_char_codes: false,
             resource_request_proof_enabled: false,
             base_url: "http://localhost:3001".to_string(),
@@ -1721,6 +1886,7 @@ mod tests {
             contextual_record_writes: true,
             rate_limit_per_second: 10,
             rate_limit_burst: 30,
+            cma_creation_outcome_epoch: None,
             platform_service_rate_limit_per_second: 2,
             platform_service_rate_limit_burst: 10,
             trusted_proxy_ips: vec![],
@@ -1736,6 +1902,7 @@ mod tests {
             chain_verify_interval_secs: 0,
             sa_token_ttl_secs: 3600,
             cookie_domain: None,
+            browser_sso: Default::default(),
             telegram_bot_token: None,
             telegram_webhook_secret: None,
             telegram_webhook_url: None,
@@ -1766,6 +1933,8 @@ mod tests {
             instance_name: "test-backend".to_string(),
             automation_continuation_v2_enabled: false,
             security_rollout: Default::default(),
+            admin_mfa_enforcement: Default::default(),
+            auth_verification_legacy_cutoff_at: None,
             internal_bind_addr: "127.0.0.1:3002".to_string(),
             internal_advertise_url: "http://127.0.0.1:3002".to_string(),
             internal_dispatch_hmac_key: None,
@@ -1789,6 +1958,7 @@ mod tests {
             node_max_ws_connections: 100,
             node_max_stream_duration_secs: 300,
             node_hmac_signing_enabled: true,
+            zoho_lark_transfer_prerelease_drained: false,
             proxy_max_body_size: 100 * 1024 * 1024,
             llm_max_body_size: 10 * 1024 * 1024,
             proxy_stream_idle_timeout_secs: 60,
@@ -1824,11 +1994,17 @@ mod tests {
             cloud_response_cache_max_entries: 256,
             billing_enabled: false,
             billing_allocations_enabled: false,
+            billing_stripe_purchases: None,
             lago_api_url: None,
+            lago_wallet_transfer_v1: false,
             lago_api_key: None,
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,
             lago_webhook_secret: None,
+            billing_fx_max_age_days: 90,
+            billing_sg_gst_tax_codes: vec!["sg_gst_9".into()],
+            billing_sg_entity_codes: vec![],
+            lago_file_origin_allowlist: vec![],
             billing_reconcile_interval_secs: 300,
             billing_rate_cache_ttl_secs: 900,
             billing_reservation_abandon_secs: 600,
@@ -2030,14 +2206,15 @@ mod tests {
         let conversation_id = uuid::Uuid::new_v4().to_string();
         let (callback_url, received_requests, shutdown_tx) = spawn_mock_callback_server().await;
 
-        let verification_token_encrypted = encryption_keys.encrypt(b"verify_token").await.unwrap();
-
-        let bot = crate::models::channel_bot::ChannelBot {
+        let mut bot = crate::models::channel_bot::ChannelBot {
+            meta_binding: None,
             manager_instance: None,
             diagnostics: Default::default(),
             x_events: None,
             last_verification: None,
             ownership_version: 0,
+            guest_access_v1: false,
+            guest_access_v1_revision: 0,
             id: bot_id.clone(),
             user_id: user_id.clone(),
             platform: platform.to_string(),
@@ -2051,6 +2228,8 @@ mod tests {
             poll_error_count: 0,
             last_poll_notice: None,
             error: None,
+            credential_continuity: None,
+            secret_context_versions: Default::default(),
             registration_pin_encrypted: None,
             webhook_secret_encrypted: None,
             managed_setup: None,
@@ -2071,8 +2250,7 @@ mod tests {
             webhook_secret_hash: hex::encode(Sha256::digest(b"telegram-secret")),
             app_id: (platform != "telegram").then(|| "cli_test".into()),
             app_secret_encrypted: None,
-            lark_verification_token_encrypted: (platform != "telegram")
-                .then_some(verification_token_encrypted),
+            lark_verification_token_encrypted: None,
             lark_encrypt_key_encrypted: None,
             public_key: None,
             status: "pending_webhook".to_string(),
@@ -2080,6 +2258,12 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
+
+        if platform != "telegram" {
+            BotSecret::LarkVerificationToken
+                .set(&encryption_keys, &mut bot, b"verify_token")
+                .await;
+        }
 
         let api_key = crate::models::api_key::ApiKey {
             permission_policy_id: None,
@@ -2643,6 +2827,7 @@ mod tests {
 #[cfg(test)]
 mod whatsapp_activation_tests {
     use super::*;
+    use crate::handlers::credential_record_fixtures::BotSecret;
     use hmac::{Hmac, Mac};
     use serde_json::json;
     use sha2::Sha256;
@@ -2650,20 +2835,28 @@ mod whatsapp_activation_tests {
     async fn whatsapp_phone() -> (AppState, String, serde_json::Value) {
         let db = crate::test_utils::connect_transaction_test_database("wa_activation_shapes").await;
         let state = crate::test_utils::test_app_state(db.clone());
-        let secret = state
-            .encryption_keys
-            .encrypt(b"test-app-secret")
-            .await
-            .unwrap();
         let id = uuid::Uuid::new_v4().to_string();
-        db.collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME).insert_one(doc! {
-            "_id":&id,"user_id":uuid::Uuid::new_v4().to_string(),"platform":"whatsapp","label":"test",
-            "platform_bot_id":"123","platform_bot_username":"+123","app_id":"456",
-            "bot_token_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:vec![1]},
-            "app_secret_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:secret},
-            "webhook_secret_hash":"unused","webhook_registered":false,"status":"pending_webhook","is_active":true,
-            "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
-        }).await.unwrap();
+        BotSecret::AppSecret.insert(
+            &db,
+            &state.encryption_keys,
+            doc! {
+                "_id": &id,
+                "user_id": uuid::Uuid::new_v4().to_string(),
+                "platform": "whatsapp",
+                "label": "test",
+                "platform_bot_id": "123",
+                "platform_bot_username": "+123",
+                "app_id": "456",
+                "bot_token_encrypted": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: vec![1] },
+                "webhook_secret_hash": "unused",
+                "webhook_registered": false,
+                "status": "pending_webhook",
+                "is_active": true,
+                "created_at": bson::DateTime::now(),
+                "updated_at": bson::DateTime::now(),
+            },
+            b"test-app-secret",
+        ).await;
         let valid = json!({"object":"whatsapp_business_account","entry":[{"id":"456","changes":[{"field":"messages","value":{
             "messaging_product":"whatsapp","metadata":{"phone_number_id":"123"},
             "messages":[{"id":"wamid.1","from":"789","type":"text","text":{"body":"hello"}}]

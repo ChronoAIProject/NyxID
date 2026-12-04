@@ -152,6 +152,34 @@ test("automatic machine and saved-login receipts parse without claiming the oper
   assert.equal(groupDecisions([automatic, automatic])[0]?.count, 2);
 });
 
+test("mounted archive owner cards explain mandatory confirmation in every language, including legacy cards", async () => {
+  const { setAppTranslationLanguage } = await import("../../i18n/appTranslation");
+  try {
+    for (const typed of [false, true]) {
+      const choices: string[] = [];
+      const props = { row: acknowledgementSchema.parse({ ...ack, kind: "action",
+        tool_name: "nyx__archive_zoho_attachment", confirmation: { risk: "sensitive", reason: "policy",
+          ...(typed ? { mandatory: "zoho_lark_archive" } : {}) } }),
+        selected: true, disabled: false, deciding: false, onDecision: (choice: string) => choices.push(choice) };
+      const x = render("./AssistantAcknowledgementCard.tsx", "AssistantAcknowledgementCard", props);
+      for (const [language, reason] of [
+        ["zh-CN", "归档此附件需要你的确认，在“完全访问”模式下也是如此。"],
+        ["zh-TW", "封存此附件需要你的確認，在「完整存取」模式下也是如此。"],
+        ["en", "Archiving this attachment requires your confirmation, including in Full access."],
+      ] as const) {
+        setAppTranslationLanguage(language);
+        x.h.render();
+        assert.ok(x.text().includes(reason));
+        assert.doesNotMatch(x.text(), /This machine's or saved login's confirmation setting asks/);
+      }
+      assert.deepEqual(choices, []);
+      x.nodes().find((node) => node.props.label === "Allow")!.props.onPress();
+      assert.deepEqual(choices, ["allow"]);
+      x.h.unmount();
+    }
+  } finally { setAppTranslationLanguage("en"); }
+});
+
 test("CMA presentation matches queued, approval, failure, unknown submission, stopped tracking and completed-result states", () => {
   for (const [patch, label] of [
     [{}, "Queued"],

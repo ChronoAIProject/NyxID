@@ -410,6 +410,7 @@ async fn voice_responses_backfill_preserves_admin_model_choices() {
         ("old-default", false, None),
         ("old-admin", true, None),
         ("chosen", true, Some("admin-task-model")),
+        ("stored", false, Some("gpt-6-luna")),
     ] {
         let mut service = dummy_service();
         service.id = id.into();
@@ -467,9 +468,10 @@ async fn voice_responses_backfill_preserves_admin_model_choices() {
         .unwrap();
     assert_eq!(preserved.inference, cleared.inference);
     for (id, expected) in [
-        ("old-default", Some("gpt-6-luna")),
-        ("old-admin", Some("gpt-6-luna")),
+        ("old-default", Some("gpt-6.2-sol")),
+        ("old-admin", Some("gpt-6.2-sol")),
         ("chosen", Some("admin-task-model")),
+        ("stored", Some("gpt-6-luna")),
         ("explicit-null", None),
     ] {
         let row = rows.find_one(doc! {"_id":id}).await.unwrap().unwrap();

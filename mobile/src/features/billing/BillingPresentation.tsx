@@ -6,7 +6,7 @@ import type { BillingAllowance, BillingGrant, BillingWallet, serviceUsage } from
 import { balanceRows } from "./balanceSummary";
 
 /** Balance and included benefits as iOS groups: label on the left, value on the right. */
-export function BillingWalletCard({ wallet, grants, allowances, now }: { wallet: BillingWallet; grants: BillingGrant[]; allowances: BillingAllowance[]; now: number;
+export function BillingWalletCard({ wallet, grants, allowances, now }: { wallet?: BillingWallet | null; grants: BillingGrant[]; allowances: BillingAllowance[]; now: number;
 }) {
   useAppLanguage();
   const rows = balanceRows(wallet, grants, allowances, now);
@@ -15,7 +15,8 @@ export function BillingWalletCard({ wallet, grants, allowances, now }: { wallet:
   for (const row of rows) if (row.group) groups.set(row.group, [...(groups.get(row.group) ?? []), row]);
   return (
     <>
-    <SettingsGroup title={translateApp("Balance")} inset={false}>
+    {(wallet || credits.length > 0) && <SettingsGroup title={translateApp("Balance")} inset={false}>
+      {wallet &&
       <SettingsRow label={translateApp("Available credits")}
           value={wallet.available === null ? translateApp("Unavailable")
               : translateApp("{{credits}} credits", {
@@ -25,13 +26,13 @@ export function BillingWalletCard({ wallet, grants, allowances, now }: { wallet:
         valueTone={wallet.available?.startsWith("-") ? "danger" : "default"}
         accessibilityLabel={translateApp("Available credits: {{credits}}", {
             credits: formatCredits(wallet.available),
-          })} />
+          })} />}
       {credits.map((row) => (
-          <SettingsRow key={row.key} label={row.label} value={`${row.value}${row.unit === "" ? "" : ` ${row.unit ?? "credits"}`}`}
+          <SettingsRow key={row.key} label={row.label} value={row.unit == null ? translateApp("{{credits}} credits", { credits: row.value }) : [row.value, row.unit].filter(Boolean).join(" ")}
         valueTone={row.value.startsWith("-") ? "danger" : "default"}
         accessibilityLabel={(row.unit === "" ? translateApp("{{label}}: {{amount}}", { label: row.label, amount: row.exactValue ?? row.value}) : translateApp("{{label}}: {{amount}} {{unit}}", { label: row.label, amount: row.exactValue ?? row.value, unit: row.unit ?? translateApp("credits") }))} />
         ))}
-    </SettingsGroup>
+    </SettingsGroup>}
     {[...groups].map(([group, items]) => (
         <SettingsGroup key={group} title={translateApp("Included · {{group}}", { group: group})} inset={false}>
       {items.map((row) => (

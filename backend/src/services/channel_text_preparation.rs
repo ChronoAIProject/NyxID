@@ -16,9 +16,19 @@ pub const MANAGER_LEASE_SECS: i64 = 120;
 
 #[derive(Clone)]
 pub enum Parent {
-    SavedReply { id: String, claim: String },
-    Manager { id: String, claim: String },
-    Scheduled { id: String, claim: String },
+    SavedReply {
+        id: String,
+        claim: String,
+        source: Document,
+    },
+    Manager {
+        id: String,
+        claim: String,
+    },
+    Scheduled {
+        id: String,
+        claim: String,
+    },
 }
 impl Parent {
     fn collection(&self) -> &'static str {
@@ -30,8 +40,14 @@ impl Parent {
     }
     fn filter(&self) -> Document {
         match self {
-            Self::SavedReply { id, claim } => {
-                doc! {"_id":id,"role":"assistant","handoff_delivery_lease":claim,"$expr":{"$gt":["$handoff_delivery_due_at","$$NOW"]}}
+            Self::SavedReply { id, claim, source } => {
+                let mut checks = vec![doc! {"$gt":["$handoff_delivery_due_at","$$NOW"]}];
+                checks.extend(
+                    source.iter().map(
+                        |(field, value)| doc! {"$eq":[format!("${field}"),{"$literal":value}]},
+                    ),
+                );
+                doc! {"_id":id,"role":"assistant","handoff_delivery_lease":claim,"$expr":{"$and":checks}}
             }
             Self::Manager { id, claim } => doc! {"_id":id,"state":"dispatching","claim_id":claim,
             "$expr":{"$and":[{"$gt":["$expires_at","$$NOW"]},
@@ -58,6 +74,7 @@ impl Parent {
 
 struct Boundary {
     db: Database,
+    meta_grant: Option<crate::models::channel_meta::GrantRef>,
     parent: Parent,
     id: String,
     fingerprint: String,
@@ -86,6 +103,7 @@ pub async fn with_part<F: Future>(
             .scope(
                 Arc::new(Boundary {
                     db: db.clone(),
+                    meta_grant: row.meta_grant.clone(),
                     parent,
                     id: row.id.clone(),
                     fingerprint: row.fingerprint.clone(),
@@ -130,10 +148,15 @@ pub async fn claim(
             "preparation": {"version":1, "lease_until":{"$add":["$$NOW", PREPARATION_SECS*1000]}},
         },
     );
-    let changed = db
-        .collection::<Document>(COLLECTION_NAME)
-        .update_one(filter, vec![doc! {"$set": set}])
-        .await?;
+    let changed = super::channel_meta_service::scopes::update_record(
+        db,
+        row.meta_grant.as_ref(),
+        true,
+        COLLECTION_NAME,
+        filter,
+        vec![doc! {"$set":set}],
+    )
+    .await?;
     if changed.matched_count == 1 {
         #[cfg(test)]
         {
@@ -170,6 +193,9 @@ async fn commit_effect(boundary: Arc<Boundary>) -> AppResult<()> {
         .and_run(boundary, |session, boundary| {
             Box::pin(async move {
                 let result: AppResult<()> = async {
+                    if let Some(grant)=&boundary.meta_grant {
+                        super::channel_meta_service::scopes::fence_reference(&boundary.db,session,grant,true).await?;
+                    }
                     // The parent write conflicts with recovery, so a survivor cannot
                     // replace its claim between this check and the part transition.
                     let parent = boundary
@@ -238,7 +264,7 @@ pub async fn release(
     attempt: &str,
 ) -> AppResult<bool> {
     let prefix = format!("parts.{index}");
-    Ok(db.collection::<Document>(COLLECTION_NAME).update_one(
+    Ok(super::channel_meta_service::scopes::update_record(db,row.meta_grant.as_ref(),false,COLLECTION_NAME,
         doc! {"_id":&row.id,format!("{prefix}.state"):"pending",format!("{prefix}.attempt_id"):attempt,format!("{prefix}.preparation.version"):1},
         doc! {"$unset":{format!("{prefix}.preparation"):""}},
     ).await?.matched_count==1)
@@ -456,5 +482,53 @@ mod tests {
         boundary(&db, &row, &survivor, 0, &current).await.unwrap();
         assert!(!release(&db, &row, 0, &current).await.unwrap());
         db.drop().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    #[tokio::test]
+    async fn saved_reply_parent_requires_the_rendered_source_at_the_final_effect_barrier() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("saved_reply_parent_source").await;
+        let collection =
+            db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME);
+        let source = doc! {"user_id":"owner","conversation_id":"chat","turn_id":"turn","text":"original","status":"completed","handoff_delivery":{"agent_id":"agent","targets":[]}};
+        let mut row = source.clone();
+        row.extend(doc!{"_id":"reply","role":"assistant","handoff_delivery_lease":"claim","handoff_delivery_due_at":bson::DateTime::from_chrono(chrono::Utc::now()+chrono::Duration::minutes(1))});
+        let parent = Parent::SavedReply {
+            id: "reply".into(),
+            claim: "claim".into(),
+            source,
+        };
+        for change in [false, true] {
+            let mut current = row.clone();
+            if change {
+                current.insert("turn_id", "successor");
+                current.insert("text", "replacement");
+            }
+            collection
+                .replace_one(doc! {"_id":"reply"}, &current)
+                .upsert(true)
+                .await
+                .unwrap();
+            let changed = collection
+                .update_one(parent.filter(), parent.touch())
+                .await
+                .unwrap();
+            assert_eq!(changed.matched_count, u64::from(!change));
+            if change {
+                assert_eq!(
+                    collection
+                        .find_one(doc! {"_id":"reply"})
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    current
+                );
+            }
+        }
+        crate::test_utils::drop_test_database(&db).await;
     }
 }

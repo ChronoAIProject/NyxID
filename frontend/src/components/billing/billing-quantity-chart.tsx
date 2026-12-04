@@ -1,3 +1,4 @@
+import { BILLING_FIELD_LABELS } from "@/lib/billing-sections";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useTextSize } from "@/hooks/use-text-size";
@@ -171,7 +172,7 @@ function QuantityPanel({
           aria-label={
             empty
               ? translateUi("Empty quantity graph by {{value1}}: {{value2}}. No metrics selected.", { value1: dimensions[comparison].toLowerCase(), value2: visiblePoints.map((point) => point.name).join("; ") })
-              : translateUi("{{value1}} by {{value2}} for the selected period: {{value3}}", { value1: label, value2: dimensions[comparison].toLowerCase(), value3: visiblePoints.map((point) => `${point.name}: ${plottedSeries.map((item) => `${item.label} ${point.values[item.key] == null ? "not recorded" : number(point.values[item.key]!)}`).join(", ")}`).join("; ") })
+              : translateUi("{{value1}} by {{value2}} for the selected period: {{value3}}", { value1: label, value2: dimensions[comparison].toLowerCase(), value3: visiblePoints.map((point) => `${point.name}: ${plottedSeries.map((item) => `${item.label} ${point.values[item.key] == null ? translateUi("not recorded") : number(point.values[item.key]!)}`).join(", ")}`).join("; ") })
           }
         >
           <ChartContainer
@@ -307,7 +308,7 @@ export function BillingQuantityChart({
     <div className="usage-quantity-chart">
       <header>
         <div>
-          <h4>{translateUi("Quantity overview")}</h4>
+          <h4>{translateUi(BILLING_FIELD_LABELS.meteredQuantities)}</h4>
           <p className="fine-print">{translateUi("Totals for the selected billing period")}</p>
         </div>
       </header>

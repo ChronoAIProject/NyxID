@@ -1,3 +1,4 @@
+import { nyxBotChannelError } from "@/lib/assistant/nyxbot-channel-errors";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { toast } from "sonner";
@@ -27,7 +28,11 @@ function answerLabel(answer: NonNullable<ChannelBotHealth["answer_delivery"]>): 
   switch (answer.state) {
     case "prepared": return translateUi("Answer prepared");
     case "confirmed": return translateUi("Delivery confirmed");
-    case "rejected": return translateUi("Delivery rejected");
+    case "partial": return translateUi("Partially delivered");
+    case "rejected":
+      if (answer.reason === "refused_before_dispatch") return translateUi("Refused before sending");
+      if (answer.reason === "platform_refused") return translateUi("Refused by the platform");
+      return translateUi("Delivery rejected");
     case "unconfirmed":
       switch (answer.reason) {
         case "gateway_does_not_confirm": return translateUi("Delivery not confirmed by the gateway");
@@ -56,6 +61,15 @@ function Row({
 }
 
 /** Delivery diagnostics and the server's recovery recommendation. */
+// A server-selected current setup recommendation. Other bot faults keep their
+// own recommendation even when the last failed setup remains in diagnostics.
+function setupAdvice(data: ChannelBotHealth): string | null {
+  const code = data.recommendation_cause;
+  if (!code) return null;
+  const guidance = translateUi(nyxBotChannelError(code));
+  return translateUi("Last connection attempt: {{guidance}} Retry after correcting the issue; health does not probe the gateway.", { guidance });
+}
+
 export function ChannelBotHealthCard({ botId }: { readonly botId: string }) {
   useUiTranslation();
   const health = useChannelBotHealth(botId);
@@ -73,7 +87,7 @@ export function ChannelBotHealthCard({ botId }: { readonly botId: string }) {
   const outbound = errorLine(d.last_outbound_error);
   const webhook = errorLine(d.last_webhook_error);
   const answer = data.answer_delivery;
-  const answerNeedsAttention = answer?.state === "rejected" || (
+  const answerNeedsAttention = answer?.state === "rejected" || answer?.state === "partial" || (
     answer?.state === "unconfirmed"
     && !["gateway_does_not_confirm", "delivery_sending", "gateway_receipt_pending"].includes(answer.reason)
   );
@@ -124,6 +138,7 @@ export function ChannelBotHealthCard({ botId }: { readonly botId: string }) {
         <Row label={translateUi("Intake evidence")} value={`${data.discord_intake.state}${data.discord_intake.code ? ` (${data.discord_intake.code})` : ""}`} />
         <Row label={translateUi("Last confirmed inbound")} value={when(data.discord_intake.last_inbound_at)} />
         {data.discord_intake.handed_over_at && <Row label={translateUi("Handed over")} value={when(data.discord_intake.handed_over_at)} />}
+        {data.discord_intake.last_connection_failure && <Row label={translateUi("Last Discord connection failure")} value={`${when(data.discord_intake.last_connection_failure.at)} (${data.discord_intake.last_connection_failure.code})`} />}
         {data.discord_intake.block_reason && <Row label={translateUi("Intake blocked by")} value={data.discord_intake.block_reason} />}
       </>}
       <Row
@@ -149,6 +164,10 @@ export function ChannelBotHealthCard({ botId }: { readonly botId: string }) {
           })}
         />
       )}
+      {["messenger", "instagram"].includes(data.platform) && <>
+        <Row label={translateUi("Last successful agent callback")} value={when(d.inbound_outcomes?.callback_accepted?.at ?? null)} />
+        <Row label={translateUi("Failed agent callbacks")} value={String(d.inbound_outcomes?.callback_failed?.count ?? 0)} />
+      </>}
       {inboundOutcomes.length > 0 && (
         <details>
           <summary className="cursor-pointer type-secondary text-muted-foreground">
@@ -194,7 +213,7 @@ export function ChannelBotHealthCard({ botId }: { readonly botId: string }) {
           healthy ? "text-14 text-muted-foreground" : "text-14 text-warning"
         }
       >
-        {translateUi(data.recommended_action_text)}
+        {setupAdvice(data) ?? translateUi(data.recommended_action_text)}
       </p>
       {action && (
         <Button

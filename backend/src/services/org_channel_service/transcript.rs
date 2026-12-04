@@ -37,7 +37,7 @@ pub(crate) async fn adopt_private_partition(
         gateway.to_owned(),
     );
     crate::services::transaction_service::run_db_only(db, &context, |tx, (db, channel, relay, gateway)| Box::pin(async move {
-        super::fence_management(db, tx, channel, &channel.user_id).await?;
+        super::fence_binding_authority(db, tx, channel, &channel.user_id,false).await?;
         let binding = channel.org_specialist.as_ref().ok_or_else(super::denied)?;
         let threads = db.collection::<crate::models::nyxbot_channel::NyxbotThread>("nyxbot_threads");
         let Some(legacy) = threads.find_one(doc!{"channel_id":&channel.id,"user_id":&channel.user_id,"kind":"private",
@@ -70,24 +70,71 @@ pub(crate) async fn adopt_private_partition(
     })).await
 }
 
+#[cfg(test)]
 pub(crate) async fn lane(
     db: &Database,
     origin: &ChannelOrigin,
     actor: &str,
     agent: &str,
 ) -> AppResult<(String, bool)> {
+    lane_for_grant(db, origin, actor, agent, None).await
+}
+
+pub(crate) async fn lane_for_grant(
+    db: &Database,
+    origin: &ChannelOrigin,
+    actor: &str,
+    agent: &str,
+    grant: Option<&crate::models::channel_meta::GrantRef>,
+) -> AppResult<(String, bool)> {
     let e = origin.org_execution.as_ref().ok_or_else(super::denied)?;
     let filter = doc! {"channel_id":&origin.nyxbot_channel_id,"partition":&origin.partition,"actor_id":actor,
     "agent_id":agent,"binding_revision":&e.revision,"guest_revision":&e.guest_revision,"sender_hash":if e.guest {e.sender_hash.as_str()} else {""}};
     let rows = db.collection::<Document>(LANES);
-    let result=rows.update_one(filter.clone(),doc!{"$setOnInsert":{"_id":uuid::Uuid::new_v4().to_string(),
-        "org_id":&e.org_id,"conversation_id":format!("nyxa-{}",uuid::Uuid::new_v4().simple()),"created_at":bson::DateTime::now()}}).upsert(true).await;
+    let revision = e.member_use.eligibility_revision;
+    let same_revision = doc! {"$eq":[{"$ifNull":["$eligibility_revision",0_i64]},revision]};
+    let mut writable = filter.clone();
+    writable.insert("$or", bson::bson!([{"eligibility_revision":{"$exists":false}},{"eligibility_revision":{"$lte":revision}}]));
+    if let Some(grant) = grant {
+        let reserved = format!("nyxa-{}", uuid::Uuid::new_v4().simple());
+        let lane=crate::services::transaction_service::run_db_only(db,&(db,grant,&writable,&reserved,e,&same_revision),|tx,&(db,grant,filter,reserved,e,same_revision)| {
+            Box::pin(async move {
+                crate::services::channel_meta_service::scopes::fence_reference(db,tx,grant,true).await?;
+                db.collection::<Document>(LANES).find_one_and_update(filter.clone(),vec![doc! {"$set":{
+                    "_id":{"$ifNull":["$_id",uuid::Uuid::new_v4().to_string()]},"org_id":{"$literal":&e.org_id},
+                    "created_at":{"$ifNull":["$created_at","$$NOW"]},"eligibility_revision":e.member_use.eligibility_revision,
+                    "conversation_id":{"$cond":[{"$and":[same_revision,{"$eq":["$meta_grant.grant_id",&grant.grant_id]}]},"$conversation_id",reserved]},
+                    "meta_grant":{"$literal":bson::to_bson(grant).map_err(|_|super::denied())?},
+                    "channel_bot_id":{"$literal":&grant.bot_id},
+                }}]).upsert(true).return_document(mongodb::options::ReturnDocument::After).session(tx).await?.ok_or_else(super::denied)
+            })
+        }).await?;
+        let id = lane
+            .get_str("conversation_id")
+            .map_err(|_| super::denied())?
+            .to_owned();
+        let exists = db
+            .collection::<Document>("assistant_conversations")
+            .find_one(doc! {"_id":&id,"user_id":actor})
+            .await?
+            .is_some();
+        return Ok((id, exists));
+    }
+    let reserved = format!("nyxa-{}", uuid::Uuid::new_v4().simple());
+    let result = rows.update_one(writable,vec![doc! {"$set":{
+        "_id":{"$ifNull":["$_id",uuid::Uuid::new_v4().to_string()]},
+        "org_id":{"$literal":&e.org_id},"created_at":{"$ifNull":["$created_at","$$NOW"]},
+        "eligibility_revision":revision,"conversation_id":{"$cond":[same_revision,{"$ifNull":["$conversation_id",&reserved]},&reserved]}
+    }}]).upsert(true).await;
     if let Err(error) = result
         && !crate::services::assistant_team_service::is_duplicate(&error)
     {
         return Err(error.into());
     }
     let lane = rows.find_one(filter).await?.ok_or_else(super::denied)?;
+    if super::eligibility_revision(&lane)? != revision {
+        return Err(super::denied());
+    }
     let id = lane
         .get_str("conversation_id")
         .map_err(|_| super::denied())?
@@ -204,6 +251,8 @@ pub(crate) async fn publish(
     );
     completeness.truncated |= source.is_some_and(|info| info.truncated);
     let message = GroupMessage {
+        owner_task_source: false,
+        task_proposal: None,
         collaboration: None,
         activities: Vec::new(),
         org_group: true,

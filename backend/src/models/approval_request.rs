@@ -105,8 +105,26 @@ pub struct ExactServiceApprovalBinding {
     pub redemption: Option<ExactServiceApprovalRedemption>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct GrantExpiryDefault {
+    pub days: u32,
+    pub policy_override: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApprovalRequest {
+    /// An explicit key-specific Ask must remain available even in Full access.
+    #[serde(default)]
+    pub fresh_decision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_api_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_protocol: Option<String>,
+    /// Remembered-approval default captured when this request was issued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_expiry_days_snapshot: Option<GrantExpiryDefault>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_policy: Option<super::service_approval_config::OrgPolicyStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,17 +246,8 @@ pub struct ApprovalRequest {
     #[serde(default)]
     pub decision_idempotency_key: Option<String>,
 
-    /// Users who were notified of this approval request and are authorized
-    /// to decide on it. For personal approvals this is `[user_id]`. For
-    /// org-policy approvals (where the org has set a `service_approval_config`
-    /// on a shared service) this is the list of admin user_ids of the
-    /// owning org at the time the request was created. The decide endpoint
-    /// allows any user in this list to approve/reject in addition to
-    /// `request.user_id` (for backward compat with pre-org rows where this
-    /// field is empty).
-    ///
-    /// Default `vec![]` so legacy rows deserialize cleanly; the decide
-    /// endpoint treats an empty list as "fall back to user_id only".
+    /// Delivery snapshot. For an organization, recheck the person's live Admin
+    /// role, service scope and approval policy before disclosure or decision.
     #[serde(default)]
     pub notify_user_ids: Vec<String>,
 
@@ -272,6 +281,11 @@ mod tests {
 
     fn make_approval_request() -> ApprovalRequest {
         ApprovalRequest {
+            fresh_decision: false,
+            caller_api_key_id: None,
+            approval_protocol: None,
+            grant_expiry_days_snapshot: None,
+            org_policy: None,
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,

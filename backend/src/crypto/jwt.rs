@@ -139,6 +139,8 @@ pub struct Claims {
     /// Agent key ID that triggered the relay (for scope inheritance).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_api_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_guest_assignment: Option<String>,
     /// Agent key name (for audit attribution).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_api_key_name: Option<String>,
@@ -187,6 +189,8 @@ pub struct Cnf {
 }
 
 pub const RELAY_REPLY_AUDIENCE: &str = "channel-relay/reply";
+pub(crate) const GUEST_RELAY_REPLY_AUDIENCE: &str = "channel-relay/guest-reply-v1";
+const GUEST_RELAY_DATA_AUDIENCE: &str = "channel-relay/guest-data-v1";
 pub const RELAY_REPLY_TOKEN_TYPE: &str = "relay_reply";
 const RELAY_REPLY_CLOCK_SKEW_SECS: i64 = 60;
 pub const RELAY_CALLBACK_AUDIENCE: &str = "channel-relay/callback";
@@ -357,19 +361,19 @@ impl JwtKeys {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|_| AppError::Unauthorized("Invalid token".into()))?;
         if header.alg != Algorithm::RS256 {
-            return Err(AppError::Unauthorized("Invalid token algorithm".into()));
+            return Err(AppError::Unauthorized("Invalid token".into()));
         }
         let kid = header
             .kid
             .as_deref()
-            .ok_or_else(|| AppError::Unauthorized("Missing token key identifier".into()))?;
+            .ok_or_else(|| AppError::Unauthorized("Invalid token".into()))?;
         if kid == self.kid {
             return Ok(&self.decoding);
         }
         self.retained
             .get(kid)
             .map(|(key, _)| key)
-            .ok_or_else(|| AppError::Unauthorized("Unknown token key identifier".into()))
+            .ok_or_else(|| AppError::Unauthorized("Invalid token".into()))
     }
 
     pub fn public_keys(&self, legacy_active: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -644,6 +648,7 @@ fn generate_access_token_for_client(
         cnf,
         relay: None,
         relay_api_key_id: None,
+        relay_guest_assignment: None,
         relay_api_key_name: None,
         relay_allowed_service_ids: None,
         relay_allowed_node_ids: None,
@@ -732,6 +737,7 @@ pub fn generate_assistant_forward_access_token(
         cnf: None,
         relay: None,
         relay_api_key_id: None,
+        relay_guest_assignment: None,
         relay_api_key_name: None,
         relay_allowed_service_ids: None,
         relay_allowed_node_ids: None,
@@ -777,6 +783,26 @@ pub fn generate_relay_access_token(
     rbac: Option<&RbacClaimData>,
     agent_scope: &RelayAgentScope,
 ) -> Result<String, AppError> {
+    generate_relay_access_token_with_assignment(
+        keys,
+        config,
+        user_id,
+        scope,
+        rbac,
+        agent_scope,
+        None,
+    )
+}
+
+pub(crate) fn generate_relay_access_token_with_assignment(
+    keys: &JwtKeys,
+    config: &AppConfig,
+    user_id: &Uuid,
+    scope: &str,
+    rbac: Option<&RbacClaimData>,
+    agent_scope: &RelayAgentScope,
+    relay_guest_assignment: Option<String>,
+) -> Result<String, AppError> {
     let now = Utc::now().timestamp();
 
     let claims = Claims {
@@ -805,6 +831,7 @@ pub fn generate_relay_access_token(
         cnf: None,
         relay: Some(true),
         relay_api_key_id: Some(agent_scope.api_key_id.clone()),
+        relay_guest_assignment,
         relay_api_key_name: Some(agent_scope.api_key_name.clone()),
         relay_allowed_service_ids: Some(agent_scope.allowed_service_ids.clone()),
         relay_allowed_node_ids: Some(agent_scope.allowed_node_ids.clone()),
@@ -835,11 +862,69 @@ pub fn generate_relay_reply_token(
     inbound_message_id: &str,
     platform: &str,
 ) -> Result<String, AppError> {
+    sign_relay_reply_token(
+        keys,
+        config,
+        api_key_id,
+        conversation_id,
+        inbound_message_id,
+        platform,
+        RELAY_REPLY_AUDIENCE,
+    )
+}
+
+pub(crate) fn generate_guest_relay_reply_token(
+    keys: &JwtKeys,
+    config: &AppConfig,
+    api_key_id: &str,
+    conversation_id: &str,
+    inbound_message_id: &str,
+    platform: &str,
+) -> Result<String, AppError> {
+    sign_relay_reply_token(
+        keys,
+        config,
+        api_key_id,
+        conversation_id,
+        inbound_message_id,
+        platform,
+        GUEST_RELAY_REPLY_AUDIENCE,
+    )
+}
+
+pub(crate) fn generate_guest_relay_data_token(
+    keys: &JwtKeys,
+    config: &AppConfig,
+    api_key_id: &str,
+    conversation_id: &str,
+    inbound_message_id: &str,
+    platform: &str,
+) -> Result<String, AppError> {
+    sign_relay_reply_token(
+        keys,
+        config,
+        api_key_id,
+        conversation_id,
+        inbound_message_id,
+        platform,
+        GUEST_RELAY_DATA_AUDIENCE,
+    )
+}
+
+fn sign_relay_reply_token(
+    keys: &JwtKeys,
+    config: &AppConfig,
+    api_key_id: &str,
+    conversation_id: &str,
+    inbound_message_id: &str,
+    platform: &str,
+    audience: &str,
+) -> Result<String, AppError> {
     let now = Utc::now().timestamp();
 
     let claims = RelayReplyClaims {
         iss: config.jwt_issuer.clone(),
-        aud: RELAY_REPLY_AUDIENCE.to_string(),
+        aud: audience.to_string(),
         exp: now + config.jwt_relay_reply_ttl_secs,
         iat: now,
         jti: Uuid::new_v4().to_string(),
@@ -921,6 +1006,7 @@ pub fn generate_refresh_token(
         cnf: None,
         relay: None,
         relay_api_key_id: None,
+        relay_guest_assignment: None,
         relay_api_key_name: None,
         relay_allowed_service_ids: None,
         relay_allowed_node_ids: None,
@@ -979,6 +1065,7 @@ pub fn reissue_refresh_token(
         cnf: None,
         relay: None,
         relay_api_key_id: None,
+        relay_guest_assignment: None,
         relay_api_key_name: None,
         relay_allowed_service_ids: None,
         relay_allowed_node_ids: None,
@@ -1140,6 +1227,7 @@ fn generate_delegated_access_token_inner(
         cnf: None,
         relay: None,
         relay_api_key_id: None,
+        relay_guest_assignment: None,
         relay_api_key_name: None,
         relay_allowed_service_ids: None,
         relay_allowed_node_ids: None,
@@ -1226,6 +1314,27 @@ pub fn generate_id_token(
         .map_err(|e| AppError::Internal(format!("Failed to encode ID token: {e}")))
 }
 
+/// Issue a short-lived subject assertion that carries no application authority.
+pub fn generate_browser_sso_id_token(
+    keys: &JwtKeys,
+    issuer: &str,
+    subject: &Uuid,
+    audience: &str,
+    nonce: &str,
+    access_token: &str,
+    ttl: i64,
+) -> Result<String, AppError> {
+    let iat = Utc::now().timestamp();
+    let hash = Sha256::digest(access_token.as_bytes());
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(keys.kid.clone());
+    encode(&header, &serde_json::json!({
+        "iss": issuer, "sub": subject, "aud": audience, "iat": iat, "exp": iat + ttl,
+        "nonce": nonce, "at_hash": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&hash[..16]),
+    }), &keys.encoding)
+    .map_err(|_| AppError::Internal("Could not sign browser SSO assertion".into()))
+}
+
 /// Extract the RSA public key as a JWK (JSON Web Key) for the JWKS endpoint.
 pub fn public_key_jwk(public_pem: &str) -> Result<serde_json::Value, AppError> {
     use base64::Engine as _;
@@ -1291,6 +1400,7 @@ pub fn generate_service_account_token(
         cnf: None,
         relay: None,
         relay_api_key_id: None,
+        relay_guest_assignment: None,
         relay_api_key_name: None,
         relay_allowed_service_ids: None,
         relay_allowed_node_ids: None,
@@ -1344,10 +1454,41 @@ pub fn verify_token(keys: &JwtKeys, config: &AppConfig, token: &str) -> Result<C
 }
 
 /// Verify and decode a relay reply token.
+#[cfg(test)]
 pub fn validate_relay_reply_token(
     keys: &JwtKeys,
     config: &AppConfig,
     token: &str,
+) -> Result<RelayReplyClaims, AppError> {
+    decode_relay_reply_token(keys, config, token, &[RELAY_REPLY_AUDIENCE])
+}
+
+pub(crate) fn validate_channel_reply_token(
+    keys: &JwtKeys,
+    config: &AppConfig,
+    token: &str,
+) -> Result<RelayReplyClaims, AppError> {
+    decode_relay_reply_token(
+        keys,
+        config,
+        token,
+        &[RELAY_REPLY_AUDIENCE, GUEST_RELAY_REPLY_AUDIENCE],
+    )
+}
+
+pub(crate) fn validate_guest_relay_data_token(
+    keys: &JwtKeys,
+    config: &AppConfig,
+    token: &str,
+) -> Result<RelayReplyClaims, AppError> {
+    decode_relay_reply_token(keys, config, token, &[GUEST_RELAY_DATA_AUDIENCE])
+}
+
+fn decode_relay_reply_token(
+    keys: &JwtKeys,
+    config: &AppConfig,
+    token: &str,
+    allowed_audiences: &[&str],
 ) -> Result<RelayReplyClaims, AppError> {
     let mut validation = Validation::new(Algorithm::RS256);
     // Expiry, audience, and required-claim enforcement is done manually below
@@ -1379,7 +1520,7 @@ pub fn validate_relay_reply_token(
     }
 
     if claims.token_type != RELAY_REPLY_TOKEN_TYPE
-        || claims.aud != RELAY_REPLY_AUDIENCE
+        || !allowed_audiences.contains(&claims.aud.as_str())
         || !config.accepts_jwt_issuer(&claims.iss)
     {
         return Err(AppError::Unauthorized(
@@ -1525,6 +1666,7 @@ mod tests {
             crash_reporting: Default::default(),
             port: 3001,
             shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+            admin_setup_secret_hash: None,
             auth_device_eight_char_codes: false,
             resource_request_proof_enabled: false,
             base_url: "http://localhost:3001".to_string(),
@@ -1566,6 +1708,7 @@ mod tests {
             contextual_record_writes: true,
             rate_limit_per_second: 10,
             rate_limit_burst: 30,
+            cma_creation_outcome_epoch: None,
             platform_service_rate_limit_per_second: 2,
             platform_service_rate_limit_burst: 10,
             trusted_proxy_ips: vec![],
@@ -1584,6 +1727,7 @@ mod tests {
             telemetry_host: None,
             share_analytics: false,
             cookie_domain: None,
+            browser_sso: Default::default(),
             telegram_bot_token: None,
             telegram_webhook_secret: None,
             telegram_webhook_url: None,
@@ -1614,6 +1758,8 @@ mod tests {
             instance_name: "test-backend".to_string(),
             automation_continuation_v2_enabled: false,
             security_rollout: Default::default(),
+            admin_mfa_enforcement: Default::default(),
+            auth_verification_legacy_cutoff_at: None,
             internal_bind_addr: "127.0.0.1:3002".to_string(),
             internal_advertise_url: "http://127.0.0.1:3002".to_string(),
             internal_dispatch_hmac_key: None,
@@ -1639,6 +1785,7 @@ mod tests {
             node_max_ws_connections: 100,
             node_max_stream_duration_secs: 300,
             node_hmac_signing_enabled: true,
+            zoho_lark_transfer_prerelease_drained: false,
             proxy_max_body_size: 100 * 1024 * 1024,
             llm_max_body_size: 10 * 1024 * 1024,
             proxy_stream_idle_timeout_secs: 60,
@@ -1674,11 +1821,17 @@ mod tests {
             cloud_response_cache_max_entries: 256,
             billing_enabled: false,
             billing_allocations_enabled: false,
+            billing_stripe_purchases: None,
             lago_api_url: None,
+            lago_wallet_transfer_v1: false,
             lago_api_key: None,
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,
             lago_webhook_secret: None,
+            billing_fx_max_age_days: 90,
+            billing_sg_gst_tax_codes: vec!["sg_gst_9".into()],
+            billing_sg_entity_codes: vec![],
+            lago_file_origin_allowlist: vec![],
             billing_reconcile_interval_secs: 300,
             billing_rate_cache_ttl_secs: 900,
             billing_reservation_abandon_secs: 600,
@@ -1937,6 +2090,93 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[tokio::test]
+    async fn verification_failure_classes_have_identical_public_responses() {
+        use axum::{body::to_bytes, response::IntoResponse};
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let (keys, config) = test_keys_and_config();
+        let valid = generate_access_token(
+            &keys,
+            &config,
+            &Uuid::new_v4(),
+            "",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut claims = verify_token(&keys, &config, &valid).unwrap();
+        let missing_kid = encode(&Header::new(Algorithm::RS256), &claims, &keys.encoding).unwrap();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(Uuid::new_v4().to_string());
+        let unknown_kid = encode(&header, &claims, &keys.encoding).unwrap();
+        header.alg = Algorithm::HS256;
+        header.kid = Some(keys.kid.clone());
+        let unsupported_algorithm = encode(
+            &header,
+            &claims,
+            &EncodingKey::from_secret(crate::crypto::token::generate_random_token().as_bytes()),
+        )
+        .unwrap();
+        let parts: Vec<_> = valid.split('.').collect();
+        let mut signature = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        signature[0] ^= 1;
+        let bad_signature = format!(
+            "{}.{}.{}",
+            parts[0],
+            parts[1],
+            URL_SAFE_NO_PAD.encode(signature)
+        );
+        let no_algorithm = format!(
+            "{}.{}.",
+            URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({"alg":"none","kid":keys.kid})).unwrap()
+            ),
+            parts[1],
+        );
+        header.alg = Algorithm::RS256;
+        claims.iss = "https://wrong-issuer.example".into();
+        let wrong_issuer = encode(&header, &claims, &keys.encoding).unwrap();
+        claims.iss = config.jwt_issuer.clone();
+        claims.aud = "wrong-audience".into();
+        let wrong_audience = encode(&header, &claims, &keys.encoding).unwrap();
+        let mut expected_body = None;
+        for token in [
+            "invalid.jwt.token".to_owned(),
+            missing_kid,
+            unknown_kid,
+            unsupported_algorithm,
+            no_algorithm,
+            bad_signature,
+            wrong_issuer,
+            wrong_audience,
+        ] {
+            let error = verify_token(&keys, &config, &token).unwrap_err();
+            assert!(
+                matches!(&error, AppError::Unauthorized(message) if message == "Invalid token")
+            );
+            let response = error.into_response();
+            assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["message"], "Unauthorized: Invalid token");
+            if let Some(expected) = &expected_body {
+                assert_eq!(&body, expected);
+            } else {
+                expected_body = Some(body);
+            }
+        }
+        claims.aud = config.jwt_audience().to_owned();
+        claims.exp = Utc::now().timestamp() - 3600;
+        let expired = encode(&header, &claims, &keys.encoding).unwrap();
+        assert!(matches!(
+            verify_token(&keys, &config, &expired),
+            Err(AppError::TokenExpired)
+        ));
+    }
+
     #[test]
     fn verify_token_rejects_expired_token() {
         let (keys, config) = test_keys_and_config();
@@ -1966,6 +2206,7 @@ mod tests {
             cnf: None,
             relay: None,
             relay_api_key_id: None,
+            relay_guest_assignment: None,
             relay_api_key_name: None,
             relay_allowed_service_ids: None,
             relay_allowed_node_ids: None,
@@ -2088,6 +2329,7 @@ mod tests {
             cnf: None,
             relay: None,
             relay_api_key_id: None,
+            relay_guest_assignment: None,
             relay_api_key_name: None,
             relay_allowed_service_ids: None,
             relay_allowed_node_ids: None,

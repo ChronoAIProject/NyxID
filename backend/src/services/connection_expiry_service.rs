@@ -327,6 +327,7 @@ fn connection_webhook_data(
 
 #[cfg(test)]
 mod tests {
+    use crate::services::credential_record_service::fixtures;
     use std::sync::Arc;
 
     use chrono::Utc;
@@ -460,6 +461,7 @@ mod tests {
             connection_webhook_url: Some(url),
             connection_webhook_secret_encrypted: Some(encrypted_secret),
             connection_webhook_key_id: None,
+            secret_context_versions: Default::default(),
             connection_webhook_enabled: true,
             created_by: Some(owner.to_string()),
             created_at: now,
@@ -475,6 +477,10 @@ mod tests {
     ) -> ProviderConfig {
         let now = Utc::now();
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: id.to_string(),
             slug: "test-provider".to_string(),
@@ -526,11 +532,14 @@ mod tests {
         let encryption_keys = test_encryption_keys();
         let user_id = Uuid::new_v4().to_string();
         let provider_id = Uuid::new_v4().to_string();
-        let client_id_encrypted = encryption_keys.encrypt(b"test-client-id").await.unwrap();
-        let client_secret_encrypted = encryption_keys
-            .encrypt(b"test-client-secret")
-            .await
-            .unwrap();
+        let client_id_encrypted =
+            fixtures::provider(&provider_id, "client_id_encrypted", b"test-client-id").await;
+        let client_secret_encrypted = fixtures::provider(
+            &provider_id,
+            "client_secret_encrypted",
+            b"test-client-secret",
+        )
+        .await;
         let provider = oauth_provider(
             &provider_id,
             token_url,
@@ -556,19 +565,32 @@ mod tests {
             .unwrap();
 
         let now = Utc::now();
+        let token_id = Uuid::new_v4().to_string();
         let token = UserProviderToken {
             secret_context_versions: Default::default(),
-            id: Uuid::new_v4().to_string(),
-            user_id,
+            id: token_id.clone(),
+            user_id: user_id.clone(),
             provider_config_id: provider_id,
             connection_id: None,
             credential_user_id: None,
             token_type: "oauth2".to_string(),
             access_token_encrypted: Some(
-                encryption_keys.encrypt(b"existing-access").await.unwrap(),
+                fixtures::token(
+                    &token_id,
+                    &user_id,
+                    "access_token_encrypted",
+                    b"existing-access",
+                )
+                .await,
             ),
             refresh_token_encrypted: Some(
-                encryption_keys.encrypt(b"existing-refresh").await.unwrap(),
+                fixtures::token(
+                    &token_id,
+                    &user_id,
+                    "refresh_token_encrypted",
+                    b"existing-refresh",
+                )
+                .await,
             ),
             token_scopes: Some("openid".to_string()),
             expires_at: Some(now - chrono::Duration::minutes(1)),
@@ -766,7 +788,10 @@ mod tests {
         )
         .await
         .expect("transient refresh failure should fall back to the existing access token");
-        assert_eq!(active.access_token.as_deref(), Some("existing-access"));
+        assert_eq!(
+            active.access_token.as_ref().map(|s| s.as_str()),
+            Some("existing-access")
+        );
 
         let stored_token = db
             .collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
@@ -815,7 +840,10 @@ mod tests {
         )
         .await
         .expect("terminal refresh failure should still return the existing access token once");
-        assert_eq!(active.access_token.as_deref(), Some("existing-access"));
+        assert_eq!(
+            active.access_token.as_ref().map(|s| s.as_str()),
+            Some("existing-access")
+        );
 
         let stored_token = db
             .collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
@@ -909,10 +937,15 @@ mod tests {
         });
 
         let keys = Arc::new(test_encryption_keys());
-        let encrypted_secret = keys
-            .encrypt(b"webhook-signing-secret")
-            .await
-            .expect("encrypt webhook secret");
+        let encrypted_secret = crate::services::oauth_client_webhook_record::encrypt(
+            &fixtures::staged_keys(),
+            &app_id,
+            &user_id,
+            crate::services::oauth_client_webhook_record::CONNECTION,
+            "webhook-signing-secret",
+        )
+        .await
+        .unwrap();
         db.collection::<OauthClient>(OAUTH_CLIENTS)
             .insert_one(webhook_client(
                 &app_id,

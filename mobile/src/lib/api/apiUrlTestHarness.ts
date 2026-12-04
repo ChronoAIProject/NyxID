@@ -7,6 +7,7 @@ import ts from "typescript";
 import { ApiError } from "./ApiError";
 import * as responseError from "./responseError";
 import { createSessionRefresh, isRefreshRefusal } from "../auth/sessionRefresh";
+import { revokeCapturedSession } from "../auth/sessionLogout";
 import { executeAuthenticatedRequest } from "./authenticatedTransport";
 import { guardedJsonTransport } from "./guardedTransport";
 import { translateApp } from "../../i18n/appTranslation";
@@ -31,6 +32,7 @@ export function loadApiConsumers(api: ApiUrlModule, fetch: typeof globalThis.fet
     "../../i18n/localizedError": { localizedError },
     "./connectionState": { assistantConnection: { observe: (send: () => Promise<unknown>) => send() } },
     "../auth/sessionRefresh": { createSessionRefresh, isRefreshRefusal },
+    "../auth/sessionLogout": { revokeCapturedSession },
     "expo/fetch": { fetch },
     "./authenticatedTransport": { executeAuthenticatedRequest },
     "./approvalAdapter": {},

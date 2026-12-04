@@ -212,7 +212,24 @@ async fn inbound_impl_inner(
         return Ok(Some(Inbound::Silent("refused_empty_content")));
     }
     let sender = Sender {
+        source_message: crate::services::channel_turn_context::followed_source_message(
+            row,
+            &source,
+            &facts.chat_id,
+            facts.native_thread_id.as_deref(),
+        ),
         truncated_original_bytes,
+        // Native followed events have no relay-message pointer. Reuse this
+        // exact retained source after binding its provider chat/sender/thread.
+        guest_facts: crate::services::channel_guest_access::transport::stored_facts(
+            &bot,
+            &source,
+            &facts.chat_id,
+            sender_id,
+            facts.native_thread_id.as_deref(),
+        ),
+        guest_mode: None,
+        native_discord_activity: None,
         original_kind: None,
         media: crate::services::telegram_input::stored_attachments(&source.attachments),
         original_message: canonical_platform(&row.platform) != "telegram"
@@ -648,11 +665,13 @@ async fn inbound_impl_inner(
             row,
             &child,
             &sender,
-            text,
-            binding.guest,
-            addressed,
-            Some(binding.clone()),
-            event_key,
+            ChatTurnInput {
+                text,
+                guest: binding.guest,
+                addressed,
+                binding: Some(binding.clone()),
+                event_key,
+            },
         ))
         .await
     };
@@ -703,8 +722,8 @@ async fn inbound_impl_inner(
         }
         Ok(Inbound::Silent(_)) => None,
         Ok(Inbound::Busy) => Some(Notice::FollowBusy.text(settings.notice_language).into()),
-        Ok(Inbound::Turn(receiver)) => {
-            let _ = final_reply(receiver).await;
+        Ok(Inbound::Turn(turn)) => {
+            let _ = final_reply(turn.receiver).await;
             late_delivery::process(state, event_key).await;
             None
         }
@@ -898,6 +917,16 @@ async fn send_impl(
     }
     if let Some(decision) = decision.as_mut() {
         decision.anchor = super::supplemental::Anchor::ThreadBinding;
+        if decision.needs_post_turn_claim() {
+            bound_image_audience(state, &channel, owner, origin, conversation).await?;
+            super::supplemental::prepare_result_text(&text, &channel.platform, "")?;
+            if !decision
+                .claim_result(state, owner, conversation, origin)
+                .await?
+            {
+                return Ok(());
+            }
+        }
         decision.dispatch(crate::handlers::nyxbot::supplemental::Egress::LocalRelay);
     }
     let outcome = send_bound_reply(

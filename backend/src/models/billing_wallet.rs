@@ -29,6 +29,8 @@ crate::exact_credit_model! {
     pub struct PurchasedCreditExpiryItem {
         pub lago_purchase_transaction_id: String,
         pub reference_id: String,
+        #[serde(default)]
+        pub transferred_lot_id: Option<String>,
         #[serde(with = "crate::models::credits::whole")]
         pub amount: Credits,
         #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
@@ -47,6 +49,8 @@ crate::exact_credit_model! {
     #[derive(Clone, Debug, Serialize, ToSchema, PartialEq, Eq)]
     pub struct PurchasedCreditExpiryOperation {
         pub operation_id: String,
+        #[serde(default)]
+        pub provider_targeted: bool,
         pub processing_token: String,
         #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
         pub lease_until: DateTime<Utc>,
@@ -81,6 +85,33 @@ crate::exact_credit_model! {
     }
 }
 
+/// An explicitly enrolled wallet starts a dedicated Stripe-funded billing period.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct StripeWalletEnrollment {
+    pub stripe_account_id: String,
+    #[serde(default)]
+    pub livemode: bool,
+    pub stripe_customer_id: String,
+    pub lago_wallet_id: String,
+    pub lago_subscription_id: String,
+    pub plan_code: String,
+    #[serde(default, with = "crate::models::bson_datetime::optional")]
+    pub usage_verified_until: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::models::bson_datetime::optional")]
+    pub activated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub reversal_holds: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct WalletTransferLock {
+    pub transfer_id: String,
+    #[serde(with = "super::credits::whole")]
+    pub amount: Credits,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 pub struct BillingWallet {
     #[serde(rename = "_id")]
@@ -98,6 +129,9 @@ pub struct BillingWallet {
     /// Orders owner tax invalidation independently of balance snapshots.
     #[serde(default)]
     pub tax_generation: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(ignore)]
+    pub stripe_enrollment: Option<StripeWalletEnrollment>,
     /// A real write conflict for cold/changed-plan tax publication.
     #[serde(default)]
     #[schema(ignore)]
@@ -117,6 +151,11 @@ pub struct BillingWallet {
     #[serde(default)]
     #[serde(with = "crate::models::credits::whole")]
     pub pending_topup_expiry_credits: Credits,
+    #[serde(default, with = "super::credits::whole")]
+    pub pending_transfer_out_credits: Credits,
+    #[serde(default)]
+    #[schema(ignore)]
+    pub active_wallet_transfer: Option<WalletTransferLock>,
     #[serde(default)]
     pub has_payment_instrument: bool,
     #[serde(default)]
@@ -144,7 +183,8 @@ impl BillingWallet {
         self.balance_credits
             .checked_sub(self.reserved_credits)?
             .checked_sub(self.pending_lago_debits)?
-            .checked_sub(self.pending_topup_expiry_credits)
+            .checked_sub(self.pending_topup_expiry_credits)?
+            .checked_sub(self.pending_transfer_out_credits)
     }
 
     pub fn available_with_overdraft_credits(
@@ -154,7 +194,8 @@ impl BillingWallet {
             .checked_add(self.overdraft_cap_credits)?
             .checked_sub(self.reserved_credits)?
             .checked_sub(self.pending_lago_debits)?
-            .checked_sub(self.pending_topup_expiry_credits)
+            .checked_sub(self.pending_topup_expiry_credits)?
+            .checked_sub(self.pending_transfer_out_credits)
     }
 
     pub fn is_suspended(&self) -> bool {
@@ -174,6 +215,7 @@ mod tests {
         let wallet = BillingWallet {
             snapshot_generation: 0,
             tax_generation: 0,
+            stripe_enrollment: None,
             tax_guard_token: None,
             id: "wallet-1".to_string(),
             owner_id: "owner-1".to_string(),
@@ -185,6 +227,8 @@ mod tests {
             reserved_credits: crate::models::credits::Credits::from_whole(30),
             pending_lago_debits: crate::models::credits::Credits::from_whole(25),
             pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(5),
+            pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+            active_wallet_transfer: None,
             has_payment_instrument: false,
             overdraft_cap_credits: crate::models::credits::Credits::from_whole(0),
             suspended: false,

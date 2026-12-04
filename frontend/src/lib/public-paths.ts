@@ -8,10 +8,26 @@
  * paths belong to NyxID's backend IdP surface.
  */
 export function isPublicPath(path: string): boolean {
+  const websitePath = path.replace(/\/$/, "") || "/";
   return (
-    path === "/" ||
+    path === "/" || path === "/zh" || path.startsWith("/zh/") || path === "/start" ||
+    [
+      "/nyxbot",
+      "/solutions",
+      "/how-it-works",
+      "/security",
+      "/agents",
+      "/integrations",
+      "/pricing",
+      "/contact",
+    ].includes(websitePath) ||
+    /^\/solutions\/[^/]+$/.test(websitePath) ||
+    path === "/activity" ||
+    path === "/activity/" ||
     path === "/login" ||
     path === "/register" ||
+    path === "/testing" ||
+    path === "/testing/welcome" ||
     path === "/nyxbot/onboarding" ||
     path === "/nyxbot/link" ||
     path === "/onboarding" ||
@@ -27,6 +43,8 @@ export function isPublicPath(path: string): boolean {
     path.startsWith("/error") ||
     path.startsWith("/oauth-consent") ||
     path === "/oauth-complete" ||
+    path === "/channel-bots/meta-callback/messenger" ||
+    path === "/channel-bots/meta-callback/instagram" ||
     path === "/oauth-launching" ||
     path === "/cli-auth" ||
     path === "/cli/pair" ||

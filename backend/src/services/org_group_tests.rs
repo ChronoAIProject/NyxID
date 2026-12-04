@@ -42,6 +42,8 @@ async fn enqueue(
 ) -> String {
     let id = Uuid::new_v4().to_string();
     let request = GroupRequest {
+        eligibility_revision: 0,
+        org_use_revisions: Default::default(),
         execution_task: None,
         collaboration: None,
         id: id.clone(),
@@ -1712,6 +1714,26 @@ async fn org_group_pending_cards_batch_acknowledgements_and_bound_approvals() {
                 .contains(card["acknowledgement_id"].as_str().unwrap())
         );
     }
+    let now = bson::DateTime::now();
+    f.state.db.collection::<bson::Document>(crate::models::approval_request::COLLECTION_NAME)
+        .insert_one(doc! {
+            "_id":"participant-card","user_id":&group.user_id,"service_id":"catalog","service_name":"Service",
+            "service_slug":"service","requester_type":"user","requester_id":&f.admin,"operation_summary":"read",
+            "from_org_policy":true,"status":"pending","idempotency_key":"group-card","created_at":now,
+            "expires_at":bson::DateTime::from_chrono(chrono::Utc::now()+chrono::Duration::minutes(5)),
+            "assistant_group":{"group_id":&group.id,"conversation_id":"thread","actor_user_id":&f.admin,"request_id":"chain"}
+        }).await.unwrap();
+    for participant in [&f.admin, &f.member] {
+        let access = access(&f, participant, &group.id).await;
+        let cards = crate::handlers::assistant_group::org_pending_actions(&state, &access)
+            .await
+            .unwrap();
+        let org_card = cards
+            .iter()
+            .find(|card| card["approval_request_id"] == "participant-card")
+            .unwrap();
+        assert_eq!(org_card["can_decide"], participant == &f.admin);
+    }
     f.state.db.drop().await.unwrap();
 }
 
@@ -2088,6 +2110,8 @@ async fn org_group_concurrent_appends_retry_transaction_conflicts_without_duplic
     let first = TransactionCollisionHook::new(barrier.clone());
     let second = TransactionCollisionHook::new(barrier);
     let request = |id: &str| GroupRequest {
+        eligibility_revision: 0,
+        org_use_revisions: Default::default(),
         execution_task: None,
         collaboration: None,
         id: id.into(),
@@ -2349,7 +2373,7 @@ async fn notifications_are_published_by_org_group_settlement_only_for_the_acting
             .items
             .is_empty()
     );
-    let summary = feed::summary(&f.state.db, &f.member).await.unwrap();
+    let summary = feed::summary(&f.state.db, &f.member, false).await.unwrap();
     assert_eq!(summary.unread_count, 1);
     assert_eq!(summary.by_source[0].id, group.id);
     publish(&f, &group.id, &agent, "Second member result", false).await;
@@ -2374,4 +2398,28 @@ async fn notifications_are_published_by_org_group_settlement_only_for_the_acting
     .unwrap();
     assert_eq!(notifications.count_documents(doc! {}).await.unwrap(), 0);
     f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn eligibility_revision_drops_queued_org_group_work() {
+    let f = Fixture::new("member_group_queue").await;
+    let db = &f.state.db;
+    let (agent, _) = f.create().await;
+    let group = create(&f, &agent).await.group;
+    let member = access(&f, &f.member, &group.id).await;
+    let stale = enqueue(&f, &member, &agent, &[]).await;
+    f.repromote_member().await;
+    crate::handlers::org_group::advance(&f.state, &group).await;
+    let queued = db
+        .collection::<GroupRequest>(REQUESTS)
+        .find_one(doc! {"_id":stale})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(queued.pending_agent_ids.is_empty());
+    let member = access(&f, &f.member, &group.id).await;
+    let fresh = enqueue(&f, &member, &agent, &[]).await;
+    let thread = start(&f, &member, &agent, &fresh).await;
+    assert_eq!(thread.member_use.eligibility_revision, 1);
+    db.drop().await.unwrap();
 }

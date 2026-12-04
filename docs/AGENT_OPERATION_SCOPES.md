@@ -66,9 +66,10 @@ operations that stay selected.
 Native `nyxid__set_agent_operations` and `nyxid__request_agent_operations`
 validate the `selection.inputs` dictionary before reading or changing scope
 state. Malformed entries return a bounded field path such as
-`selection.inputs.<endpoint-id>.body: expected path/query/body rules`; the
-error names only the rule location and never echoes rule values. A failed
-validation leaves the existing permission unchanged. The body vocabulary above
+`selection.inputs[0].body: expected path/query/body rules`. The zero-based
+index identifies the entry in the decoded input map. Field paths omit
+caller-supplied keys and rule values. A failed validation leaves the existing
+permission unchanged. The body vocabulary above
 is NyxID's tagged `JsonShape` form, rather than standard JSON Schema.
 
 The **contract digest** (`contract_digest`) is a SHA-256 over the compiled
@@ -122,6 +123,14 @@ webhook automation policy.
   separators, percent signs and controls are rejected). Path case is
   significant, HEAD requires HEAD, method overrides are refused, and forwarding
   uses the matched canonical path.
+- For a typed MCP operation, a colon supplied in a path parameter is data.
+  Scope and input checks see the decoded value (for example, `event:42`).
+  The outgoing segment retains `%3A`. A declared custom-method suffix such
+  as `:append` stays literal and must match the selected operation.
+  A service with an explicit operation allowlist also applies its own path
+  constraints. Raw REST and generic MCP paths follow their existing custom-method grammar.
+  Encoded separators, traversal, empty ordinary parameters and a second layer
+  of percent encoding are refused.
 - Scoped requests and permission-bound requests never follow upstream
   redirects: the authorized URL is the only URL requested, and a 3xx is
   returned to the caller.
@@ -166,15 +175,34 @@ Specialists:
 
 - `GET /api/v1/assistant/nyxagent/agents/{id}/operations`,
   `PUT .../operations/{service_id}` (human owner, expected revision).
-- NyxBot's `nyxid__set_agent_operations` may narrow immediately. Widening,
-  including removing a restriction or changing input limits, requires a one-use
-  owner action card. The card binds the selection's compiled contract digest;
+- NyxBot's `nyxid__set_agent_operations` may narrow immediately. Full access
+  can approve widening with an automatic receipt. Auto, Ask every time and
+  webhook policies that require confirmation use a one-use owner action card. The card binds the selection's compiled contract digest;
   the model must retry with the refusal's `retry_arguments` plus
   `acknowledgement_id`, and an endpoint change after the card was shown makes
   the retry conflict. The global skip-destructive setting cannot bypass it.
 - Specialists cannot change their own scopes; their requests use the
   permission flow with NyxBot as decider and are bound to the contract digest
   computed when the request is raised.
+
+After granting a service, read it with unfiltered `get_agent_operations` to
+completion. Copy the service's `expected_revision` (or `revision` on older
+replicas) to `selection.expected_revision`. Choose IDs from
+`operations[].endpoint_id`. When narrowing, omit `all_operations` and send
+the saved `inputs` for each retained endpoint. Query rules accept `exact`,
+`one_of`, `max_integer` and `max_length`. Path rules accept literal strings
+through `exact` and `one_of`. A first grant starts at revision zero. A
+re-granted service can already have a saved revision and limits.
+
+Native set and request errors retain the public `error` class. Validation
+and conflict responses carry a safe `message` and a stable `details.reason`.
+For a stale scope revision or changed reviewed contract, `details` includes
+`expected_revision` and `current_revision` from validation. Use
+`retry_tool` and `retry_arguments` for a fresh unfiltered read, then review
+the selection before resubmitting. The returned
+revision alone cannot establish the owner's intent. A pending widening card
+carries its own `retry_arguments` for the approved selection. Actions records
+the closed failure reason and shows each later save as a separate attempt.
 
 Agent Keys:
 
@@ -426,3 +454,47 @@ The additional parameters and response fields are additive. Old replicas
 reject the new parameters under their existing closed schema and retain the
 old unpaged result; upgrade all serving replicas before relying on pagination.
 No stored model, execution policy or permission is changed by discovery.
+
+### Filter or save read-only operations
+
+To narrow a newly granted specialist connection in one MCP call, pass the
+exact granted service ID to `nyxid__set_agent_operations`.
+
+```json
+{
+  "subagent": "merchant",
+  "service_id": "<granted connection ID>",
+  "selection": {"expected_revision": 0, "read_only": true}
+}
+```
+
+Use the current revision for a previously edited service. The save transaction
+selects active, published endpoint IDs with the same HTTP/catalog effect class
+as a read action card. A GET can be marked as changing. A POST needs a trusted
+read contract to qualify. Method, catalog marks and the request's default
+effects determine the class. The operation's name and summary have no effect.
+
+A restricted specialist keeps only its previously selected read IDs and their
+saved input limits. A changed contract that would widen access causes a conflict.
+The shorthand excludes explicit path rules and services without matching stable
+endpoints receive an empty selection. More than 256 matching IDs fails the save.
+Later publications require an explicit scope edit to join a saved selection.
+Existing configuration, guest, sharing, webhook approval and Number rollout
+requirements apply. A webhook card binds the compiled contract digest.
+
+After saving, independently read back the same service with unfiltered
+`get_agent_operations`, following its snapshot to completion. Check the saved
+revision, selected IDs and input limits. Verify a known private skill pin with
+the [targeted live pin reader](AGENT_SKILLS.md#packages-and-disclosure). Recover
+missing read output without issuing setup writes again; incomplete source or
+unverified saved state leaves onboarding explicitly incomplete. A large input
+skill does not expand the authored-draft size or format limits.
+
+For an inventory, pass `effect_class` to `nyxid__get_agent_operations` with
+`read`, `change`, `sensitive` or `destructive`. For service endpoints the
+current classifier emits read, change and destructive. Sensitive can return
+an empty inventory. Keep the filter on every cursor call. Each service shows
+only matching published endpoints and their selected IDs and inputs. For a
+complete editable selection including explicit rules, omit `effect_class`.
+Replicas with the older MCP schema reject the new arguments. The saved snapshot
+uses the existing explicit scope format on every replica.

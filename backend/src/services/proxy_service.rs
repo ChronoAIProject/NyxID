@@ -1,4 +1,5 @@
 use crate::models::default_request_header::SecretHeaders;
+use nyxid_service_adapters::SecretText;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
@@ -67,6 +68,7 @@ impl ProxyBody {
 
 /// Result of resolving a proxy target.
 pub struct ProxyTarget {
+    pub(crate) apex_binding: Option<super::apex_oauth_service::ApexBinding>,
     /// Server-resolved catalog identity; absent only for custom endpoints.
     /// A missing catalog row or failed lookup must fail resolution.
     pub catalog_slug: Option<String>,
@@ -273,6 +275,7 @@ impl ProxyTarget {
     pub(crate) async fn direct_destination(
         &self,
         url: &str,
+        path: &str,
     ) -> AppResult<super::proxy_destination::Destination> {
         super::proxy_destination::Destination::for_request(
             self.approved_private_base(),
@@ -280,16 +283,16 @@ impl ProxyTarget {
             url,
         )
         .await
-        .inspect_err(|_| self.log_destination_refusal())
-    }
-
-    fn log_destination_refusal(&self) {
-        tracing::warn!(service_id=%self.service.id, "Direct proxy destination refused");
+        .inspect_err(|failure| failure.log(&self.service, "GET", path, false))
+        .map_err(AppError::from)
     }
 
     fn http_clients(
         &self,
         url: &reqwest::Url,
+        method: &str,
+        path: &str,
+        redirect: bool,
     ) -> AppResult<Arc<super::proxy_destination::http::Clients>> {
         super::proxy_destination::http::for_url(
             self.approved_private_base(),
@@ -297,7 +300,8 @@ impl ProxyTarget {
             url,
             false,
         )
-        .inspect_err(|_| self.log_destination_refusal())
+        .inspect_err(|failure| failure.log(&self.service, method, path, redirect))
+        .map_err(AppError::from)
     }
 
     pub(crate) fn require_credential_materialized(&self) -> AppResult<()> {
@@ -519,8 +523,8 @@ fn is_valid_master_credential_service(service: &DownstreamService) -> bool {
 }
 
 pub(crate) struct PreparedDelegatedRequest {
-    pub path: String,
-    pub query: Option<String>,
+    pub path: SecretText,
+    pub query: Option<SecretText>,
     pub delegated_headers: SecretHeaders,
 }
 
@@ -594,6 +598,15 @@ pub(crate) fn build_effective_outbound_headers(
     // caller, catalog default, delegated credential or node route may supply it.
     outbound_headers
         .retain(|(name, _)| !name.eq_ignore_ascii_case(super::resource_request_proof::HEADER));
+    if let Some(binding) = &target.apex_binding {
+        outbound_headers.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case(super::apex_oauth_service::API_KEY_HEADER)
+        });
+        outbound_headers.push((
+            super::apex_oauth_service::API_KEY_HEADER.into(),
+            binding.api_key.to_string(),
+        ));
+    }
     outbound_headers
 }
 
@@ -1148,20 +1161,20 @@ fn contains_raw_path_breaker(value: &str) -> bool {
 }
 
 fn contains_percent_encoded_path_breaker(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
+    let lower = Zeroizing::new(value.to_ascii_lowercase());
     lower.contains("%2f")
         || lower.contains("%5c")
         || lower.contains("%00")
         || lower.contains("%3f")
         || lower.contains("%23")
         || lower.split('/').any(|segment| {
-            let decoded_dots = segment.replace("%2e", ".");
-            decoded_dots == "." || decoded_dots == ".."
+            let decoded_dots = Zeroizing::new(segment.replace("%2e", "."));
+            matches!(decoded_dots.as_str(), "." | "..")
         })
 }
 
 fn contains_nested_percent_encoded_path_breaker(value: &str) -> bool {
-    let mut current = value.to_string();
+    let mut current = Zeroizing::new(value.to_string());
 
     // Axum decodes one layer before handlers see the wildcard path. Some
     // downstream routers and proxies decode additional layers, so walk a few
@@ -1172,14 +1185,12 @@ fn contains_nested_percent_encoded_path_breaker(value: &str) -> bool {
             return true;
         }
 
-        let decoded = match urlencoding::decode(&current) {
-            Ok(decoded) => decoded.into_owned(),
-            Err(_) => break,
-        };
-
-        if decoded == current {
+        let std::borrow::Cow::Owned(bytes) = urlencoding::decode_binary(current.as_bytes()) else {
             break;
-        }
+        };
+        let Ok(decoded) = crate::crypto::guarded_utf8(Zeroizing::new(bytes)) else {
+            break;
+        };
 
         if contains_raw_path_breaker(&decoded) {
             return true;
@@ -1280,31 +1291,23 @@ pub fn extend_with_path_credential(delegated: &mut Vec<DelegatedCredential>, tar
 pub(crate) fn build_forward_path(
     path: &str,
     delegated_credentials: &[DelegatedCredential],
-) -> AppResult<String> {
+) -> AppResult<SecretText> {
     validate_requested_proxy_path(path)?;
-
-    let mut prefix_segments = Vec::new();
+    let mut parts: Vec<&str> = Vec::new();
     for cred in delegated_credentials {
         if cred.injection_method == "path" {
             validate_path_injection_prefix(&cred.injection_key)?;
             validate_path_injection_credential(&cred.credential)?;
-            prefix_segments.push(format!(
-                "{}{}",
-                cred.injection_key,
-                cred.credential.as_str()
-            ));
+            parts.extend([cred.injection_key.as_str(), cred.credential.as_str(), "/"]);
         }
     }
-
-    let trimmed_path = path.trim_start_matches('/');
-    let final_path = if prefix_segments.is_empty() {
-        trimmed_path.to_string()
-    } else if trimmed_path.is_empty() {
-        prefix_segments.join("/")
+    let path = path.trim_start_matches('/');
+    if path.is_empty() {
+        parts.pop();
     } else {
-        format!("{}/{}", prefix_segments.join("/"), trimmed_path)
-    };
-
+        parts.push(path);
+    }
+    let final_path = SecretText::concat(&parts);
     validate_requested_proxy_path(&final_path)?;
     Ok(final_path)
 }
@@ -1315,9 +1318,10 @@ pub(crate) fn prepare_delegated_request(
     delegated_credentials: &[DelegatedCredential],
 ) -> AppResult<PreparedDelegatedRequest> {
     let mut delegated_headers = SecretHeaders::default();
-    let mut forwarded_query = query
-        .map(str::to_string)
-        .filter(|existing| !existing.is_empty());
+    let mut query_parts = Vec::new();
+    if let Some(query) = query.filter(|q| !q.is_empty()) {
+        query_parts.push(SecretText::from(query));
+    }
 
     for cred in delegated_credentials {
         match cred.injection_method.as_str() {
@@ -1332,16 +1336,12 @@ pub(crate) fn prepare_delegated_request(
                 ));
             }
             "query" => {
-                let encoded = form_urlencoded::Serializer::new(String::new())
+                // Percent encoding uses at most three output bytes per input byte.
+                let capacity = 3 * (cred.injection_key.len() + cred.credential.len()) + 1;
+                let encoded = form_urlencoded::Serializer::new(String::with_capacity(capacity))
                     .append_pair(&cred.injection_key, &cred.credential)
                     .finish();
-                match forwarded_query.as_mut() {
-                    Some(existing) => {
-                        existing.push('&');
-                        existing.push_str(&encoded);
-                    }
-                    None => forwarded_query = Some(encoded),
-                }
+                query_parts.push(SecretText::from(encoded));
             }
             "path" => {}
             _ => {}
@@ -1350,14 +1350,24 @@ pub(crate) fn prepare_delegated_request(
 
     Ok(PreparedDelegatedRequest {
         path: build_forward_path(path, delegated_credentials)?,
-        query: forwarded_query,
+        query: match query_parts.len() {
+            0 | 1 => query_parts.pop(),
+            _ => Some(
+                query_parts
+                    .iter()
+                    .map(SecretText::as_str)
+                    .collect::<Vec<_>>()
+                    .join("&")
+                    .into(),
+            ),
+        },
         delegated_headers,
     })
 }
 
 pub(crate) struct PreparedNodeRequest {
-    pub path: String,
-    pub query: Option<String>,
+    pub path: SecretText,
+    pub query: Option<SecretText>,
     pub headers: SecretHeaders,
 }
 
@@ -1375,14 +1385,17 @@ pub(crate) fn prepare_node_request(
     extra_outbound_headers: &[(String, String)],
 ) -> AppResult<PreparedNodeRequest> {
     target.require_credential_materialized()?;
+    if target.apex_binding.is_some() {
+        return Err(super::apex_oauth_service::reconnect());
+    }
     super::lark_attachment_tool::refuse_reserved_path(path)?;
     let mut node_delegated = delegated.to_vec();
     extend_with_path_credential(&mut node_delegated, target);
     let prepared = prepare_delegated_request(path, query, &node_delegated)?;
     let path = if prepared.path.starts_with('/') {
-        prepared.path.clone()
+        prepared.path
     } else {
-        format!("/{}", prepared.path)
+        SecretText::concat(&["/", &prepared.path])
     };
     if let Some(token) = forwarded_caller_token(target, caller_token, extra_outbound_headers) {
         base_headers.push(("authorization".to_string(), format!("Bearer {token}")));
@@ -1478,6 +1491,7 @@ pub async fn resolve_admin_proxy_target(
 
     if service.auth_method == "none" {
         return Ok(ProxyTarget {
+            apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,
@@ -1508,6 +1522,7 @@ pub async fn resolve_admin_proxy_target(
     let credential = decrypt_master_credential_string(encryption_keys, &authorized).await?;
 
     Ok(ProxyTarget {
+        apex_binding: None,
         catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
         catalog_slug: Some(service.slug.clone()),
         execution_request: None,
@@ -1604,6 +1619,7 @@ pub async fn resolve_curation_proxy_target(
     };
     Ok((
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,
@@ -1724,6 +1740,7 @@ pub async fn resolve_proxy_target(
         let catalog_default_headers = CatalogHeaders::load(Some(encryption_keys), &service).await?;
         let ws_frame_injections = service.ws_frame_injections.clone();
         return Ok(ProxyTarget {
+            apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,
@@ -1779,6 +1796,7 @@ pub async fn resolve_proxy_target(
     let catalog_default_headers = CatalogHeaders::load(Some(encryption_keys), &service).await?;
     let ws_frame_injections = service.ws_frame_injections.clone();
     Ok(ProxyTarget {
+        apex_binding: None,
         catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
         catalog_slug: Some(service.slug.clone()),
         execution_request: None,
@@ -1812,6 +1830,7 @@ pub(crate) async fn resolve_catalog_platform_target(
     if super::platform_key_service::no_auth_platform_service(&service) {
         super::platform_key_service::require(db, &service, owner_id).await?;
         return Ok(ProxyTarget {
+            apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,
@@ -1842,6 +1861,7 @@ pub(crate) async fn resolve_catalog_platform_target(
     service.auth_key_name = auth_key_name.clone();
     service.requires_user_credential = false;
     Ok(ProxyTarget {
+        apex_binding: None,
         catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
         catalog_slug: Some(service.slug.clone()),
         execution_request: None,
@@ -1949,6 +1969,7 @@ pub async fn resolve_proxy_target_lenient(
         let ws_frame_injections = service.ws_frame_injections.clone();
         return Ok((
             ProxyTarget {
+                apex_binding: None,
                 catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(
                     &service,
                 ),
@@ -2028,6 +2049,7 @@ pub async fn resolve_proxy_target_lenient(
     let ws_frame_injections = service.ws_frame_injections.clone();
     Ok((
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,
@@ -2124,6 +2146,7 @@ async fn lookup_service_pool_member(
 
 #[derive(Clone, Copy)]
 pub struct ProxyExecutionContext<'a> {
+    pool: bool,
     assistant_chat: Option<&'a super::assistant_acknowledgement_service::ChatAuthority>,
     shared_access: Option<&'a super::shared_agent_service::RequestAccess>,
     pub connection_expiry_notifier: Option<&'a ConnectionExpiryNotifier>,
@@ -2131,6 +2154,10 @@ pub struct ProxyExecutionContext<'a> {
 }
 
 impl<'a> ProxyExecutionContext<'a> {
+    pub(crate) fn with_pool(mut self) -> Self {
+        self.pool = true;
+        self
+    }
     pub fn with_assistant_chat(
         mut self,
         chat: Option<&'a super::assistant_acknowledgement_service::ChatAuthority>,
@@ -2150,6 +2177,7 @@ impl<'a> ProxyExecutionContext<'a> {
         platform_user_rate_limit: crate::mw::rate_limit::PlatformUserRateLimitPolicy,
     ) -> Self {
         Self {
+            pool: false,
             connection_expiry_notifier,
             platform_user_rate_limit,
             shared_access: None,
@@ -2160,6 +2188,7 @@ impl<'a> ProxyExecutionContext<'a> {
 
 #[derive(Clone, Copy)]
 struct ProxyCredentialResolution<'a> {
+    pool: bool,
     assistant_chat: Option<&'a super::assistant_acknowledgement_service::ChatAuthority>,
     shared_access: Option<&'a super::shared_agent_service::RequestAccess>,
     connection_expiry_notifier: Option<&'a ConnectionExpiryNotifier>,
@@ -2171,6 +2200,7 @@ struct ProxyCredentialResolution<'a> {
 impl<'a> ProxyCredentialResolution<'a> {
     fn materialize(context: ProxyExecutionContext<'a>) -> Self {
         Self {
+            pool: context.pool,
             shared_access: context.shared_access,
             assistant_chat: context.assistant_chat,
             connection_expiry_notifier: context.connection_expiry_notifier,
@@ -2182,6 +2212,7 @@ impl<'a> ProxyCredentialResolution<'a> {
 
     fn read_only_snapshot() -> Self {
         Self {
+            pool: false,
             shared_access: None,
             assistant_chat: None,
             connection_expiry_notifier: None,
@@ -2818,28 +2849,6 @@ async fn resolve_proxy_target_by_user_service_id_with_mode(
             None => return Ok(None),
         };
 
-        // Verify the selected UserService matches the route's identity.
-        // The slug handler passes expected_slug; the catalog-id handler
-        // passes expected_catalog_service_id. Both must match if provided.
-        if let Some(slug) = expected_slug
-            && svc.slug != slug
-        {
-            return Err(AppError::BadRequest(format!(
-                "_nyxid_via UserService '{user_service_id}' has slug '{}', \
-             but the route requested '{slug}'",
-                svc.slug
-            )));
-        }
-        if let Some(catalog_id) = expected_catalog_service_id {
-            let svc_catalog = svc.catalog_service_id.as_deref().unwrap_or("");
-            if svc_catalog != catalog_id {
-                return Err(AppError::BadRequest(format!(
-                    "_nyxid_via UserService '{user_service_id}' belongs to catalog \
-                 service '{svc_catalog}', but the route requested '{catalog_id}'"
-                )));
-            }
-        }
-
         // Access gate: resolve the actor's relationship to the service owner.
         let shared = credential_resolution.shared_access;
         if shared.is_some_and(|a| a.actor() != actor_user_id || !a.allows_resolution(&svc)) {
@@ -2867,9 +2876,36 @@ async fn resolve_proxy_target_by_user_service_id_with_mode(
                 crate::services::org_service::OwnerAccess::Forbidden => false,
             };
         if !allowed {
+            if shared.is_none()
+                && matches!(access, crate::services::org_service::OwnerAccess::Forbidden)
+            {
+                return Ok(None);
+            }
             return Err(AppError::OrgRoleInsufficient(
-                "you do not have proxy access to this service".to_string(),
+                "you do not have proxy access to this service".into(),
             ));
+        }
+
+        // Verify the selected UserService matches the route's identity.
+        // The slug handler passes expected_slug; the catalog-id handler
+        // passes expected_catalog_service_id. Both must match if provided.
+        if let Some(slug) = expected_slug
+            && svc.slug != slug
+        {
+            return Err(AppError::BadRequest(format!(
+                "_nyxid_via UserService '{user_service_id}' has slug '{}', \
+             but the route requested '{slug}'",
+                svc.slug
+            )));
+        }
+        if let Some(catalog_id) = expected_catalog_service_id {
+            let svc_catalog = svc.catalog_service_id.as_deref().unwrap_or("");
+            if svc_catalog != catalog_id {
+                return Err(AppError::BadRequest(format!(
+                    "_nyxid_via UserService '{user_service_id}' belongs to catalog \
+                 service '{svc_catalog}', but the route requested '{catalog_id}'"
+                )));
+            }
         }
 
         // Build the org_routing context if the service is org-owned.
@@ -3114,6 +3150,31 @@ pub async fn find_approval_resolution_hint_by_user_service_id(
         None => return Ok(None),
     };
 
+    let allowed = if let Some(shared) = shared_access {
+        shared.actor() == actor_user_id && shared.allows_resolution(&svc)
+    } else {
+        let access =
+            crate::services::org_service::resolve_owner_access(db, actor_user_id, &svc.user_id)
+                .await?;
+        match &access {
+            crate::services::org_service::OwnerAccess::Direct => true,
+            crate::services::org_service::OwnerAccess::AsOrgAdmin { .. } => {
+                access.allows_resource(&svc.id)
+            }
+            crate::services::org_service::OwnerAccess::AsOrgMember { role, .. } => {
+                role.can_proxy()
+                    && admin_only_allows_role(&svc, *role)
+                    && access.allows_resource(&svc.id)
+            }
+            crate::services::org_service::OwnerAccess::Forbidden => return Ok(None),
+        }
+    };
+    if !allowed {
+        return Err(AppError::OrgRoleInsufficient(
+            "you do not have proxy access to this service".into(),
+        ));
+    }
+
     if let Some(slug) = expected_slug
         && svc.slug != slug
     {
@@ -3131,31 +3192,6 @@ pub async fn find_approval_resolution_hint_by_user_service_id(
                  service '{svc_catalog}', but the route requested '{catalog_id}'"
             )));
         }
-    }
-
-    let allowed = if let Some(shared) = shared_access {
-        shared.actor() == actor_user_id && shared.allows_resolution(&svc)
-    } else {
-        let access =
-            crate::services::org_service::resolve_owner_access(db, actor_user_id, &svc.user_id)
-                .await?;
-        match &access {
-            crate::services::org_service::OwnerAccess::Direct => true,
-            crate::services::org_service::OwnerAccess::AsOrgAdmin { .. } => {
-                access.allows_resource(&svc.id)
-            }
-            crate::services::org_service::OwnerAccess::AsOrgMember { role, .. } => {
-                role.can_proxy()
-                    && admin_only_allows_role(&svc, *role)
-                    && access.allows_resource(&svc.id)
-            }
-            crate::services::org_service::OwnerAccess::Forbidden => false,
-        }
-    };
-    if !allowed {
-        return Err(AppError::OrgRoleInsufficient(
-            "you do not have proxy access to this service".to_string(),
-        ));
     }
 
     Ok(Some(approval_hint_from_user_service(&svc)))
@@ -3427,6 +3463,15 @@ async fn finish_resolution(
     };
     let user_service_default_headers: Vec<DefaultRequestHeader> = Vec::new();
 
+    let apex_catalog = if user_service.catalog_service_id.is_some() { Some(box_resolution_future(|| load_catalog_service_for_user_service(db,&user_service)).await?) } else { None };
+    if let Some(catalog)=&apex_catalog
+        && let Some(provider_id)=&catalog.provider_config_id
+        && let Some(provider)=db.collection::<crate::models::provider_config::ProviderConfig>(crate::models::provider_config::COLLECTION_NAME).find_one(doc!{"_id":provider_id}).await?
+        && provider.apex_profile.is_some() {
+            if pool_selection.is_some() || credential_resolution.pool { return Err(super::apex_oauth_service::pool_refused()); }
+            super::apex_oauth_service::validate_catalog(&provider,catalog)?;
+            if user_service.node_id.is_some() || user_service.credential_binding.as_deref()==Some("platform") { return Err(super::apex_oauth_service::reconnect()); }
+    }
     if uses_catalog_platform_target(&user_service,
         catalog_proxy_authorization.platform_key_configured,
         catalog_proxy_authorization.no_auth_platform_service)
@@ -3511,6 +3556,7 @@ async fn finish_resolution(
         };
         return Ok(UserServiceResolution {
             target: ProxyTarget {
+            apex_binding: None,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
             execution_request: None,
@@ -3560,6 +3606,7 @@ async fn finish_resolution(
 
         return Ok(UserServiceResolution {
             target: ProxyTarget {
+            apex_binding: None,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
             execution_request: None,
@@ -3616,6 +3663,17 @@ async fn finish_resolution(
             AppError::Internal("Data integrity error: API key not found".to_string())
         })?;
 
+    if pool_selection.is_some() || credential_resolution.pool {
+        box_resolution_future(|| super::apex_oauth_service::refuse_pool_service_with_rows(db, &user_service, apex_catalog.as_ref(), Some(&api_key))).await?;
+    }
+    let apex_binding = if let Some(catalog)=&apex_catalog {
+        box_resolution_future(|| super::apex_oauth_service::resource_binding(db, if materialize_credentials {encryption_keys} else {None}, &api_key,&user_service,catalog,&endpoint.url)).await?
+    } else {
+        if api_key.oauth_app_observation.as_ref().and_then(|o|o.issuing_app.as_ref()).is_some() {return Err(super::apex_oauth_service::reconnect());}
+        if let Some(provider_id)=&api_key.provider_config_id
+            && super::apex_oauth_service::provider_is_managed(db,provider_id).await? {return Err(super::apex_oauth_service::reconnect());}
+        None
+    };
     box_resolution_future(|| super::ifttt_oauth_service::validate_credential_route(
         db, api_key.provider_config_id.as_deref(), &user_service.auth_method,
         &endpoint.url, user_service.node_id.as_deref(),
@@ -3670,6 +3728,7 @@ async fn finish_resolution(
 
         return Ok(UserServiceResolution {
             target: ProxyTarget {
+            apex_binding: None,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
             execution_request: None,
@@ -3711,7 +3770,7 @@ async fn finish_resolution(
     }
 
     let credential = if materialize_credentials {
-        let credential = resolve_user_api_key_credential(&api_key, encryption_keys.ok_or_else(||AppError::Internal("Credential materialization requires encryption keys".into()))?).await?;
+        let credential = resolve_user_api_key_credential_admitted(&api_key, encryption_keys.ok_or_else(||AppError::Internal("Credential materialization requires encryption keys".into()))?, apex_binding.is_some()).await?;
         let credential =
             credential.ok_or_else(|| missing_user_api_key_credential_error(&api_key))?;
 
@@ -3742,6 +3801,7 @@ async fn finish_resolution(
 
     Ok(UserServiceResolution {
         target: ProxyTarget {
+            apex_binding,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
             execution_request: None,
@@ -4110,6 +4170,15 @@ pub async fn resolve_agent_credential_override_identity(
         None,
     )
     .await?;
+    if target.apex_binding.is_some()
+        || api_key
+            .oauth_app_observation
+            .as_ref()
+            .and_then(|o| o.issuing_app.as_ref())
+            .is_some()
+    {
+        return Err(super::apex_oauth_service::reconnect());
+    }
     let api_key = maybe_refresh_provider_backed_api_key(
         db,
         encryption_keys,
@@ -4182,6 +4251,34 @@ async fn maybe_refresh_provider_backed_api_key(
         };
     }
 
+    if api_key.credential_type == "oauth2"
+        && let Some(id) = &api_key.provider_config_id
+        && let Some(provider) = db
+            .collection::<ProviderConfig>(PROVIDER_CONFIGS)
+            .find_one(doc! {"_id":id})
+            .await?
+        && let Some(profile) = &provider.apex_profile
+    {
+        super::apex_oauth_service::validate_token(db, Some(encryption_keys), &provider, &api_key)
+            .await?;
+        if !profile.refresh_supported || api_key.refresh_token_encrypted.is_none() {
+            return Ok(api_key);
+        }
+        let needs_refresh = api_key.access_token_encrypted.is_none()
+            || api_key
+                .expires_at
+                .is_none_or(|exp| exp <= chrono::Utc::now() + chrono::Duration::minutes(5));
+        if needs_refresh {
+            return user_token_service::refresh_user_api_key_in_place(
+                db,
+                encryption_keys,
+                &api_key,
+                connection_expiry_notifier,
+            )
+            .await;
+        }
+        return Ok(api_key);
+    }
     let needs_refresh = api_key.credential_type == "oauth2"
         && (api_key.access_token_encrypted.is_none()
             || api_key
@@ -4271,6 +4368,14 @@ async fn resolve_user_api_key_credential(
     api_key: &UserApiKey,
     encryption_keys: &EncryptionKeys,
 ) -> AppResult<Option<Zeroizing<String>>> {
+    resolve_user_api_key_credential_admitted(api_key, encryption_keys, false).await
+}
+
+async fn resolve_user_api_key_credential_admitted(
+    api_key: &UserApiKey,
+    encryption_keys: &EncryptionKeys,
+    apex_admitted: bool,
+) -> AppResult<Option<Zeroizing<String>>> {
     let encrypted = match api_key.credential_type.as_str() {
         // Both inject a minted/refreshed access token (kept in
         // `access_token_encrypted`), not the durable seed credential.
@@ -4291,9 +4396,13 @@ async fn resolve_user_api_key_credential(
     } else {
         "credential_encrypted"
     };
-    let credential = super::credential_record_service::CredentialRecord::key(api_key)
-        .text(encryption_keys, field, encrypted)
-        .await?;
+    let credential = (if apex_admitted {
+        super::credential_record_service::CredentialRecord::key_with_apex_admission(api_key)
+    } else {
+        super::credential_record_service::CredentialRecord::key(api_key)
+    })
+    .text(encryption_keys, field, encrypted)
+    .await?;
 
     if credential.is_empty() {
         Ok(None)
@@ -4827,46 +4936,64 @@ pub(crate) fn forward_request_with_resource_proof<'a>(
     ))
 }
 
+/// Relative references followed before the response was returned to the proxy.
+#[derive(Clone)]
+pub(crate) struct FollowedLocations(pub Vec<reqwest::header::HeaderValue>);
+
 async fn return_or_follow_same_origin(
     target: &ProxyTarget,
     mut client: Client,
     mut request: reqwest::Request,
+    path: &str,
     egress_guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
 ) -> Result<reqwest::Response, ForwardRequestError> {
     use reqwest::header::{
         CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, TRANSFER_ENCODING,
     };
-    for hop in 0.. {
+    let mut followed = Vec::new();
+    let mut response = loop {
         let replay = request.try_clone();
-        let response = client.execute(request).await.map_err(|error| {
-            if hop > 0 && super::proxy_destination::http::refused_connection(&error) {
-                target.log_destination_refusal();
-                ForwardRequestError::Application(super::proxy_destination::refused())
+        let method = request.method().clone();
+        let response = {
+            super::assistant_nyxagent_runtime::upstream_dispatched();
+            client.execute(request)
+        }
+        .await
+        .map_err(|error| {
+            if !followed.is_empty()
+                && let Some(failure) = super::proxy_destination::http::connection_failure(&error)
+            {
+                // The first request already reached the provider.
+                failure.log(&target.service, method.as_str(), path, true);
+                ForwardRequestError::Application(failure.into())
             } else {
                 ForwardRequestError::from(error)
             }
         })?;
         let status = response.status();
-        if hop == 5 || !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
-            return Ok(response);
+        if followed.len() == 5 || !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            break response;
         }
         let Some(mut next) = replay else {
-            return Ok(response);
+            break response;
         };
-        let Some(url) = response
-            .headers()
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
+        let Some(location) = response.headers().get(LOCATION) else {
+            break response;
+        };
+        let Some(url) = location
+            .to_str()
+            .ok()
             .and_then(|location| next.url().join(location).ok())
         else {
-            return Ok(response);
+            break response;
         };
         if next.url().origin() != url.origin()
             || !url.username().is_empty()
             || url.password().is_some()
         {
-            return Ok(response);
+            break response;
         }
+        followed.push(location.clone());
         *next.url_mut() = url;
         next.url_mut().set_fragment(None);
         if status.as_u16() == 303
@@ -4883,13 +5010,32 @@ async fn return_or_follow_same_origin(
                 next.headers_mut().remove(name);
             }
         }
-        client = target.http_clients(next.url())?.ordinary()?;
+        client = target
+            .http_clients(next.url(), next.method().as_str(), path, true)?
+            .ordinary()?;
         if let Some(guard) = egress_guard {
             Box::pin(guard.revalidate()).await?;
         }
         request = next;
+    };
+    if !followed.is_empty() {
+        response
+            .extensions_mut()
+            .insert(FollowedLocations(followed));
     }
-    unreachable!()
+    Ok(response)
+}
+
+async fn begin_fixed_transfer_dispatch(
+    guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
+) -> Result<(), ForwardRequestError> {
+    if let Some(guard) = guard {
+        guard
+            .begin_zoho_lark_dispatch()
+            .await
+            .map_err(ForwardRequestError::PreDispatchRejected)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4914,6 +5060,12 @@ async fn forward_request_with_egress_guard_inner(
     dispatch_caller: Option<&super::service_dispatch_registry::DispatchCaller<'_>>,
     catalog_route: Option<&super::lark_attachment_tool::routing::BotRoute>,
 ) -> Result<reqwest::Response, ForwardRequestError> {
+    let fixed_upload = egress_guard.is_some_and(|guard| guard.is_zoho_lark_upload());
+    let redirects = if fixed_upload {
+        Redirects::Return
+    } else {
+        redirects
+    };
     let mut operation = crate::turn_trace::Operation::start(
         crate::turn_trace::TurnContext::current(),
         crate::turn_trace::Stage::ProxyHeaders,
@@ -4980,24 +5132,21 @@ async fn forward_request_with_egress_guard_inner(
             .map_err(ForwardRequestError::PreDispatchRejected)?,
         None => prepared.path.as_str(),
     };
-    let url = if let Some(q) = prepared.query.as_deref() {
-        format!(
-            "{}/{}?{}",
-            target.base_url.trim_end_matches('/'),
-            wire_path,
-            q
-        )
-    } else {
-        format!(
-            "{}/{}",
-            target.base_url.trim_end_matches('/'),
-            wire_path
-        )
+    let base = target.base_url.trim_end_matches('/');
+    let url = match prepared.query.as_deref() {
+        Some(q) => SecretText::concat(&[base, "/", wire_path, "?", q]),
+        None => SecretText::concat(&[base, "/", wire_path]),
     };
 
-    let url = reqwest::Url::parse(&url).map_err(|_| ForwardRequestError::PreDispatchRejected(super::proxy_destination::refused()))?;
-    let clients = target.http_clients(&url).map_err(ForwardRequestError::PreDispatchRejected)?;
-    let client = if super::credential_verification::checking() {
+    let url = reqwest::Url::parse(&url).map_err(|_| {
+        let failure = super::proxy_destination::Failure::UrlShape;
+        failure.log(&target.service, method.as_str(), path, false);
+        ForwardRequestError::PreDispatchRejected(failure.into())
+    })?;
+    let clients = target.http_clients(&url, method.as_str(), path, false).map_err(ForwardRequestError::PreDispatchRejected)?;
+    let client = if fixed_upload || dispatch_guard.is_some_and(|guard| guard.requires_single_attempt()) {
+        clients.single_attempt()?
+    } else if super::credential_verification::checking() {
         clients.verification()?
     } else {
         clients.ordinary()?
@@ -5148,7 +5297,7 @@ async fn forward_request_with_egress_guard_inner(
     // BLOCKER 1) and two AWS JSON-RPC operations with the same body
     // but different `x-amz-target` headers don't replay each other
     // (BLOCKER 2).
-    let cache_key: Option<String> =
+    let cache_key: Option<SecretText> =
         if cloud_response_cache::is_cacheable_auth_method(&target.auth_method) {
             let body_bytes_for_key: &[u8] = match &body {
                 ProxyBody::Buffered(Some(b)) => b.as_ref(),
@@ -5161,7 +5310,7 @@ async fn forward_request_with_egress_guard_inner(
                 }
             };
             let path_and_query = match prepared.query.as_deref() {
-                Some(q) => format!("{}?{}", prepared.path, q),
+                Some(q) => SecretText::concat(&[&prepared.path, "?", q]),
                 None => prepared.path.clone(),
             };
             // Headers that have actually been attached to the outgoing
@@ -5180,7 +5329,7 @@ async fn forward_request_with_egress_guard_inner(
             if let Some(cached) = cloud_response_cache.get(&key) {
                 tracing::debug!(
                     auth_method = %target.auth_method,
-                    base_url = %target.base_url,
+                    host = %crate::services::url_validation::url_host_for_logs(&target.base_url),
                     "cloud_response_cache hit"
                 );
                 if let Some(guard) = egress_guard {
@@ -5275,9 +5424,16 @@ async fn forward_request_with_egress_guard_inner(
             let token = token_exchange_cache.get_or_fetch(&cache_key, || async {
                 let exchange_url = provider_token_exchange_service::resolve_endpoint(&exchange_config.endpoint, &target.base_url);
                 let url = reqwest::Url::parse(&exchange_url).map_err(|_| super::proxy_destination::refused())?;
-                let client = target.http_clients(&url)?.ordinary()?;
+                let client = target.http_clients(&url, "POST", "/{token_exchange}", false)?.ordinary()?;
                 provider_token_exchange_service::fetch_exchange_token(&client, &target.base_url, exchange_config, &credential_map).await
-            }).await?;
+            }).await.map_err(|error| {
+                if matches!(error, AppError::PoolAttemptTransport(crate::errors::PoolAttemptTransportKind::ResolutionUnavailable)) {
+                    super::proxy_destination::Failure::ResolutionUnavailable.log(&target.service, "POST", "/{token_exchange}", false);
+                    ForwardRequestError::PreDispatchRejected(error)
+                } else {
+                    ForwardRequestError::Application(error)
+                }
+            })?;
             request = provider_token_exchange_service::apply_injection(
                 request,
                 &exchange_config.injection,
@@ -5359,7 +5515,21 @@ async fn forward_request_with_egress_guard_inner(
             .await
             .map_err(ForwardRequestError::PreDispatchRejected)?;
     }
-    let response = if let Some(guard) = dispatch_guard {
+    let response = if let Some(guard) = egress_guard.filter(|guard| guard.has_guest_data()) {
+        if dispatch_guard.is_some() || resource_proof.is_some()
+            || target.execution_permission.is_some() || target.execution_request.is_some()
+        {
+            return Err(ForwardRequestError::PreDispatchRejected(
+                super::channel_guest_access::policy::denied(),
+            ));
+        }
+        let request = request.build()?;
+        guard.authorize_guest_request(&request)
+            .await
+            .map_err(ForwardRequestError::PreDispatchRejected)?;
+        begin_fixed_transfer_dispatch(egress_guard).await?;
+        { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await?
+    } else if let Some(guard) = dispatch_guard {
         let mut request = request.build()?;
         if let Some(proof) = resource_proof {
             proof
@@ -5368,7 +5538,7 @@ async fn forward_request_with_egress_guard_inner(
                 .map_err(ForwardRequestError::PreDispatchRejected)?;
         }
         guard
-            .before_send(&request)
+            .prepare_request(&mut request)
             .await
             .map_err(ForwardRequestError::PreDispatchRejected)?;
         if let Some(permit) = &target.execution_permission {
@@ -5380,7 +5550,8 @@ async fn forward_request_with_egress_guard_inner(
         if let Some(context) = &target.execution_request {
             context.native_dispatched();
         }
-        let result = client.execute(request).await;
+        begin_fixed_transfer_dispatch(egress_guard).await?;
+        let result = { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await;
         if let Some(permit) = &target.execution_permission {
             permit
                 .complete(result.is_ok())
@@ -5407,7 +5578,8 @@ async fn forward_request_with_egress_guard_inner(
         if let Some(context) = &target.execution_request {
             context.native_dispatched();
         }
-        let result = client.execute(request).await;
+        begin_fixed_transfer_dispatch(egress_guard).await?;
+        let result = { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await;
         if let Some(permit) = &target.execution_permission {
             permit
                 .complete(result.is_ok())
@@ -5427,7 +5599,8 @@ async fn forward_request_with_egress_guard_inner(
             if let Some(context) = &target.execution_request {
                 context.native_dispatched();
             }
-            client.execute(request).await.map_err(ForwardRequestError::from)
+            begin_fixed_transfer_dispatch(egress_guard).await?;
+            { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await.map_err(ForwardRequestError::from)
         } else {
             let request = request.build()?;
             if let Some(context) = &target.execution_request {
@@ -5438,8 +5611,11 @@ async fn forward_request_with_egress_guard_inner(
                 && target.service.offering_kind != crate::models::downstream_service::OfferingKind::Tool
                 && !super::telegram_new_api::original_bot_api_request(request.url())
             {
-                return_or_follow_same_origin(target, client, request, egress_guard).await
-            } else { client.execute(request).await.map_err(ForwardRequestError::from) }
+                return_or_follow_same_origin(target, client, request, path, egress_guard).await
+            } else {
+                begin_fixed_transfer_dispatch(egress_guard).await?;
+                { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await.map_err(ForwardRequestError::from)
+            }
         };
         if let Some(permit) = &target.execution_permission {
             permit
@@ -5466,17 +5642,19 @@ async fn forward_request_with_egress_guard_inner(
     Ok(response)
 
     }).await;
-    let result = match result {
-        Err(ForwardRequestError::Transport(error))
-            if super::proxy_destination::http::refused_connection(&error) =>
+    let result = result.map_err(|error| {
+        if let ForwardRequestError::Transport(transport) = &error
+            && let Some(failure) = super::proxy_destination::http::connection_failure(transport)
         {
-            target.log_destination_refusal();
-            Err(ForwardRequestError::PreDispatchRejected(
-                super::proxy_destination::refused(),
-            ))
+            failure.log(&target.service, method.as_str(), path, false);
+            if failure == super::proxy_destination::Failure::ResolutionUnavailable {
+                super::credential_verification::record("not_verified", "check_unavailable");
+            }
+            ForwardRequestError::PreDispatchRejected(failure.into())
+        } else {
+            error
         }
-        result => result,
-    };
+    });
     if let Err(ForwardRequestError::Transport(error)) = &result {
         super::credential_verification::record(
             "not_verified",
@@ -5528,16 +5706,17 @@ fn inject_credential_into_json_body(
     key: &str,
     credential: &str,
 ) -> Result<bytes::Bytes, AppError> {
-    let mut value: serde_json::Value = match existing {
+    use nyxid_service_adapters::secret_json::WireJson;
+    let mut value: WireJson = match existing {
         Some(bytes) if !bytes.is_empty() => serde_json::from_slice(bytes).map_err(|e| {
             AppError::BadRequest(format!(
                 "Body auth method requires a JSON request body: {e}"
             ))
         })?,
-        _ => serde_json::Value::Object(serde_json::Map::new()),
+        _ => serde_json::Value::Object(serde_json::Map::new()).into(),
     };
 
-    let obj = value.as_object_mut().ok_or_else(|| {
+    let obj = value.0.as_object_mut().ok_or_else(|| {
         AppError::BadRequest(
             "Body auth method requires a JSON object as the request body".to_string(),
         )
@@ -5551,11 +5730,11 @@ fn inject_credential_into_json_body(
         );
     }
 
-    let bytes = serde_json::to_vec(&value).map_err(|e| {
+    let bytes = crate::crypto::secret_json::to_secret_string(&value).map_err(|e| {
         AppError::Internal(format!("Failed to re-serialize body after injection: {e}"))
     })?;
 
-    Ok(bytes::Bytes::from(bytes))
+    Ok(bytes::Bytes::from_owner(bytes))
 }
 
 /// Reuse the exact execution resolver's live ACL, destination and credential
@@ -5583,6 +5762,7 @@ pub(crate) async fn read_connection_authority(
 
 #[cfg(test)]
 mod tests {
+    use crate::services::credential_record_service::fixtures;
     mod pooled_http {
         include!("proxy_pool_tests.rs");
     }
@@ -5614,6 +5794,64 @@ mod tests {
         },
     };
     use tokio::{net::TcpListener, sync::mpsc};
+
+    #[tokio::test]
+    async fn foreign_explicit_selector_cannot_reveal_slug_or_catalog_mismatch() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("selector_foreign_diagnostic")
+                .await;
+        let owner = uuid::Uuid::new_v4().to_string();
+        let stranger = uuid::Uuid::new_v4().to_string();
+        db.collection::<User>(USERS)
+            .insert_many([
+                test_user(&owner, UserType::Person),
+                test_user(&stranger, UserType::Person),
+            ])
+            .await
+            .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        db.collection::<crate::models::user_service::UserService>(USER_SERVICES)
+            .insert_one(test_user_service(
+                &id,
+                &owner,
+                "PRIVATE_SLUG",
+                "endpoint",
+                Some("PRIVATE_CATALOG"),
+                None,
+            ))
+            .await
+            .unwrap();
+        for selected in [&id, &uuid::Uuid::new_v4().to_string()] {
+            assert!(
+                resolve_proxy_target_by_user_service_id(
+                    &db,
+                    &test_encryption_keys(),
+                    &stranger,
+                    selected,
+                    Some("wrong-slug"),
+                    None,
+                    test_execution_context()
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            assert!(
+                find_approval_resolution_hint_by_user_service_id(
+                    &db,
+                    &stranger,
+                    selected,
+                    Some("wrong-slug"),
+                    Some("WRONG_CATALOG"),
+                    None
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+        db.drop().await.unwrap();
+    }
 
     #[tokio::test]
     async fn linked_catalog_frame_rules_fail_closed_before_transport_on_missing_or_unreadable_config()
@@ -5994,6 +6232,7 @@ mod tests {
             connection_webhook_url: None,
             connection_webhook_secret_encrypted: None,
             connection_webhook_key_id: None,
+            secret_context_versions: Default::default(),
             connection_webhook_enabled: false,
             created_by: Some(actor_id.clone()),
             created_at: now,
@@ -6279,10 +6518,14 @@ mod tests {
         service.inject_delegation_token = true;
         service.visibility = "public".to_string();
         service.provider_config_id = None;
-        service.credential_encrypted = test_encryption_keys()
-            .encrypt(b"catalog-secret")
-            .await
-            .expect("encrypt catalog credential");
+        service.credential_encrypted = crate::services::catalog_credential_record_service::encrypt(
+            &fixtures::staged_keys(),
+            &service.id,
+            crate::services::catalog_credential_record_service::owner(&service).unwrap(),
+            b"catalog-secret",
+        )
+        .await
+        .unwrap();
 
         db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
             .insert_one(&service)
@@ -7737,7 +7980,13 @@ mod tests {
             ))
             .await
             .unwrap();
-        let encrypted = keys.encrypt(override_secret.as_bytes()).await.unwrap();
+        let encrypted = fixtures::key(
+            &override_credential_id,
+            &user_id,
+            "credential_encrypted",
+            override_secret.as_bytes(),
+        )
+        .await;
         db.collection::<UserApiKey>(USER_API_KEYS)
             .insert_one(UserApiKey {
                 secret_context_versions: Default::default(),
@@ -8134,6 +8383,7 @@ mod tests {
     fn make_proxy_target(base_url: String) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -9193,7 +9443,7 @@ mod tests {
         )
         .expect("delegated request should prepare");
 
-        assert_eq!(prepared.path, "models");
+        assert_eq!(prepared.path.as_str(), "models");
         assert_eq!(
             prepared.query.as_deref(),
             Some("stream=true&api_key=abc+123")
@@ -9624,7 +9874,7 @@ mod tests {
         )
         .expect("delegated request should prepare");
 
-        assert_eq!(prepared.path, "bot123456:ABC-DEF/sendMessage");
+        assert_eq!(prepared.path.as_str(), "bot123456:ABC-DEF/sendMessage");
         assert_eq!(prepared.query.as_deref(), Some("chat_id=123"));
         assert!(
             prepared.delegated_headers.is_empty(),
@@ -9663,6 +9913,57 @@ mod tests {
     }
 
     // ─── inject_credential_into_json_body tests ─────────────────────────
+
+    #[test]
+    fn credential_transport_preserves_body_and_delegated_wire_bytes() {
+        let sentinel = "dummy/quoted\"+λ";
+        let body =
+            inject_credential_into_json_body(Some(br#"{"caller":7}"#), "key", sentinel).unwrap();
+        assert_eq!(
+            body.as_ref(),
+            serde_json::to_vec(&serde_json::json!({"caller":7, "key":sentinel})).unwrap()
+        );
+
+        let request = prepare_delegated_request(
+            "v1/list",
+            Some("a=%2f"),
+            &[DelegatedCredential {
+                provider_slug: "test".into(),
+                injection_method: "query".into(),
+                injection_key: "access".into(),
+                credential: sentinel.to_owned().into(),
+            }],
+        )
+        .unwrap();
+        let query = request.query.unwrap();
+        assert_eq!(query.as_str(), "a=%2f&access=dummy%2Fquoted%22%2B%CE%BB");
+        assert_eq!(format!("{query:?}"), "SecretText([REDACTED])");
+        assert_eq!(serde_json::to_value(&query).unwrap(), query.as_str());
+    }
+
+    #[test]
+    fn body_injection_preserves_nested_duplicate_key_order_and_parse_errors() {
+        let body = br#"{"first":0,"nested":[{"a":0,"b":2,"a":3}],"first":1}"#;
+        let mut expected: serde_json::Value = serde_json::from_slice(body).unwrap();
+        expected["token"] = "dummy-token".into();
+        let actual = inject_credential_into_json_body(Some(body), "token", "dummy-token").unwrap();
+        assert_eq!(actual.as_ref(), serde_json::to_vec(&expected).unwrap());
+
+        for input in [r#"{"x":"dummy-value","y":["#, r#"{"x":"dummy-value"} 1"#] {
+            let parse_error = serde_json::from_str::<serde_json::Value>(input).unwrap_err();
+            let AppError::BadRequest(message) =
+                inject_credential_into_json_body(Some(input.as_bytes()), "token", "dummy-token")
+                    .unwrap_err()
+            else {
+                panic!("expected the JSON body validation error");
+            };
+            assert_eq!(
+                message,
+                format!("Body auth method requires a JSON request body: {parse_error}")
+            );
+            assert!(!message.contains("dummy"));
+        }
+    }
 
     #[test]
     fn body_injection_merges_into_existing_object() {
@@ -9803,6 +10104,7 @@ mod tests {
     fn make_lark_proxy_target(base_url: String) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -10217,6 +10519,7 @@ mod tests {
     fn make_body_auth_target(base_url: String) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -10469,6 +10772,7 @@ mod tests {
     ) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -10890,7 +11194,7 @@ mod tests {
             credential: "TOKEN".to_string().into(),
         }];
         assert_eq!(
-            build_forward_path("v1/send", &creds).unwrap(),
+            build_forward_path("v1/send", &creds).unwrap().as_str(),
             "botTOKEN/v1/send"
         );
     }
@@ -10903,12 +11207,15 @@ mod tests {
             injection_key: "bot".to_string(),
             credential: "T".to_string().into(),
         }];
-        assert_eq!(build_forward_path("", &creds).unwrap(), "botT");
+        assert_eq!(build_forward_path("", &creds).unwrap().as_str(), "botT");
     }
 
     #[test]
     fn build_forward_path_no_creds() {
-        assert_eq!(build_forward_path("/v1/models", &[]).unwrap(), "v1/models");
+        assert_eq!(
+            build_forward_path("/v1/models", &[]).unwrap().as_str(),
+            "v1/models"
+        );
     }
 
     // ---- credential_header_name tests ----
@@ -10916,6 +11223,7 @@ mod tests {
     #[test]
     fn credential_header_name_bearer_returns_authorization() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -10942,6 +11250,7 @@ mod tests {
     #[test]
     fn credential_header_name_header_with_custom_name() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -10968,6 +11277,7 @@ mod tests {
     #[test]
     fn credential_header_name_header_with_empty_key() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -10991,6 +11301,7 @@ mod tests {
     #[test]
     fn credential_header_name_none_method() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11014,6 +11325,7 @@ mod tests {
     #[test]
     fn credential_header_name_query_method() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11037,6 +11349,7 @@ mod tests {
     #[test]
     fn credential_header_name_aws_sigv4() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11094,6 +11407,7 @@ mod tests {
     #[test]
     fn extend_with_path_credential_skips_non_path() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11119,6 +11433,7 @@ mod tests {
     #[test]
     fn extend_with_path_credential_appends_for_path() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11347,6 +11662,7 @@ mod tests {
         let mut ds = test_minimal_downstream();
         ds.token_exchange_config = None;
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11609,7 +11925,7 @@ mod tests {
             credential: "sk-123".to_owned().into(),
         }];
         let result = prepare_delegated_request("/chat", None, &creds).unwrap();
-        assert_eq!(result.path, "chat");
+        assert_eq!(result.path.as_str(), "chat");
         assert_eq!(result.delegated_headers.len(), 1);
         assert_eq!(result.delegated_headers[0].0, "Authorization");
         assert_eq!(result.delegated_headers[0].1, "Bearer sk-123");
@@ -11679,7 +11995,7 @@ mod tests {
     #[test]
     fn prepare_delegated_empty_creds() {
         let result = prepare_delegated_request("/plain", Some("q=1"), &[]).unwrap();
-        assert_eq!(result.path, "plain");
+        assert_eq!(result.path.as_str(), "plain");
         assert_eq!(result.query.as_deref(), Some("q=1"));
         assert!(result.delegated_headers.is_empty());
     }

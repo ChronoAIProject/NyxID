@@ -1,9 +1,12 @@
+import { formatSgdCents } from "@/lib/billing-sgd";
+import { useCappedItems } from "@/hooks/use-capped-items";
+import { BILLING_FIELD_LABELS } from "@/lib/billing-sections";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { useState } from "react";
-import { toast } from "sonner";
+import { ApiError } from "@/lib/api-client";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -20,7 +23,8 @@ import {
   BILLING_INVOICES_PAGE_SIZE,
   useCurrentBill,
   useBillingInvoices,
-  openInvoiceReceipt,
+  downloadUsageInvoice,
+  originalInvoiceReceiptUrl,
 } from "@/hooks/use-billing";
 import { decimalCredits, parseCredits } from "@/lib/credits";
 import type { UsageInvoice } from "@/schemas/billing";
@@ -49,23 +53,37 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
   const [page, setPage] = useState(1);
   const bill = useCurrentBill(enabled, ownerId);
   const currentBill = bill.data;
+  const charges = useCappedItems(currentBill?.charges ?? []);
   const history = useBillingInvoices(page, enabled, ownerId);
+  const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
+  const [originals, setOriginals] = useState<Record<string, string>>({});
   const [downloading, setDownloading] = useState<string | null>(null);
   if (!enabled) return null;
   async function receipt(invoice: UsageInvoice) {
     setDownloading(invoice.id);
+    setDownloadErrors(previous => ({ ...previous, [invoice.id]: "" }));
+    setOriginals(previous => ({ ...previous, [invoice.id]: "" }));
     try {
-      await openInvoiceReceipt(invoice.id, ownerId);
+      await downloadUsageInvoice(invoice.id, ownerId);
     } catch (error) {
-      toast.error(
-        translateErrorMessage(error instanceof Error
-          ? error.message
-          : "The receipt could not be downloaded. Try again shortly."),
-      );
+      setDownloadErrors(previous => ({ ...previous, [invoice.id]: error instanceof Error
+        ? error.message : "The receipt could not be downloaded. Try again shortly." }));
+      const fallbackAvailable = error instanceof ApiError && (error.status === 404 || (
+        error.status === 503 && error.errorResponse.error === "invoice_pdf_unavailable"
+      ));
+      if (fallbackAvailable) {
+        try {
+          const url = await originalInvoiceReceiptUrl(invoice.id, ownerId);
+          setOriginals(previous => ({ ...previous, [invoice.id]: url }));
+        } catch {
+          // Keep the PDF error visible; the same download action can retry.
+        }
+      }
     } finally {
       setDownloading(null);
     }
   }
+
   return (
     <>
       <Card>
@@ -99,7 +117,7 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {currentBill.charges.map((charge, index) => (
+                      {charges.items.map((charge, index) => (
                         <TableRow key={`${charge.metric_code}:${index}`}>
                           <TableCell className="whitespace-normal">
                             {charge.name}
@@ -115,9 +133,10 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
                     </TableBody>
                   </Table>
                 )}
+                {charges.remaining > 0 && <Button variant="ghost" onClick={charges.showAll}>{translateUi("Show all")}</Button>}
                 <dl className="ml-auto max-w-sm space-y-2">
                   <Amount
-                    label={translateUi("Subtotal")}
+                    label={translateUi(BILLING_FIELD_LABELS.subtotal)}
                     amount={currentBill.subtotal}
                     currency={currentBill.currency}
                   />
@@ -140,13 +159,13 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
                     )}
                   <Amount
                     label={
-                      currentBill.tax_breakdown_available ? translateUi("Total tax") : translateUi("Tax")
+                      currentBill.tax_breakdown_available ? translateUi("Total tax") : translateUi(BILLING_FIELD_LABELS.tax)
                     }
                     amount={currentBill.tax_total}
                     currency={currentBill.currency}
                   />
                   <Amount
-                    label={translateUi("Total so far")}
+                    label={translateUi(BILLING_FIELD_LABELS.total)}
                     amount={currentBill.total}
                     currency={currentBill.currency}
                     strong
@@ -161,7 +180,7 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
       </Card>
       <Card>
         <CardHeader>
-          <CardTitle>{translateUi("Past usage invoices")}</CardTitle>
+          <CardTitle>{translateUi(BILLING_FIELD_LABELS.downloadInvoice)}</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4 text-14">
           {history.isLoading ? (
@@ -193,11 +212,13 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
                     isLoading={downloading === invoice.id}
                     disabled={downloading !== null}
                     onClick={() => void receipt(invoice)}
-                  >{translateUi("Download receipt")}</Button>
+                  >{translateUi(BILLING_FIELD_LABELS.downloadReceipt)}</Button>
                 </div>
+                {downloadErrors[invoice.id] && <p role="alert" className="mt-3 type-secondary text-destructive">{translateErrorMessage(downloadErrors[invoice.id])}</p>}
+                {originals[invoice.id] && <a className="type-button underline" href={originals[invoice.id]} target="_blank" rel="noopener noreferrer">{translateUi("Download original invoice (without SGD summary)")}</a>}
                 <dl className="mt-3 space-y-2">
                   <Amount
-                    label={translateUi("Subtotal")}
+                    label={translateUi(BILLING_FIELD_LABELS.subtotal)}
                     amount={invoice.subtotal}
                     currency={invoice.currency}
                   />
@@ -231,6 +252,19 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
                     currency={invoice.currency}
                   />
                 </dl>
+                {invoice.sgd_equivalent && <section className="mt-4 space-y-3 border-t border-border pt-3" aria-label={translateUi("SGD Equivalent Summary")}>
+                  <h3 className="type-card-title">{translateUi("SGD Equivalent Summary")}</h3>
+                  <dl className="space-y-2">
+                    <SgdAmount label={translateUi("Subtotal excl. GST")} cents={invoice.sgd_equivalent.subtotal_cents} />
+                    <SgdAmount label={translateUi("GST")} cents={invoice.sgd_equivalent.tax_cents} />
+                    {BigInt(invoice.sgd_equivalent.rounding_adjustment_cents) !== 0n && <SgdAmount label={translateUi("Rounding adjustment")} cents={invoice.sgd_equivalent.rounding_adjustment_cents} />}
+                    <SgdAmount label={translateUi("Total incl. GST")} cents={invoice.sgd_equivalent.total_cents} strong />
+                    <SgdAmount label={translateUi("Prepaid credits applied")} cents={invoice.sgd_equivalent.prepaid_credits_applied_cents} />
+                    <SgdAmount label={translateUi("Amount due")} cents={invoice.sgd_equivalent.amount_due_cents} />
+                  </dl>
+                  <p className="type-secondary text-muted-foreground">{translateUi("1 USD = {{rate}} SGD · Effective {{date}} · Source: {{source}}", { rate: invoice.sgd_equivalent.fx_rate, date: date(invoice.sgd_equivalent.fx_effective_date), source: invoice.sgd_equivalent.fx_source })}</p>
+                  <p className="type-secondary text-muted-foreground">{translateUi("Each amount is rounded half up to SGD cents. Any difference is shown as a rounding adjustment. Invoice emails and the original invoice download do not include this summary.")}</p>
+                </section>}
               </article>
             ))
           )}
@@ -281,4 +315,11 @@ function Amount({
       <dd className="font-mono tabular-nums">{money(amount, currency)}</dd>
     </div>
   );
+}
+
+function SgdAmount({ label, cents, strong = false }: { label: string; cents: string; strong?: boolean }) {
+  return <div className={`flex flex-wrap justify-between gap-x-4 gap-y-1 ${strong ? "border-t border-border pt-2 type-body-strong" : ""}`}>
+    <dt className="text-muted-foreground">{label}</dt>
+    <dd className="break-all font-mono tabular-nums">{formatSgdCents(cents)}</dd>
+  </div>;
 }

@@ -8,12 +8,12 @@ The CLI authenticates once and reuses a locally stored session for every subsequ
 ## Log in
 
 ```bash
-nyxid login --base-url <BASE_URL>
+nyxid login --base-url https://api.nyxid.ai
 ```
 
-`nyxid login` starts device-code approval and stores the selected identity under `~/.nyxid/`. The approver chooses a full account session or a restricted Agent Key. Use the API base URL for `<BASE_URL>`:
+`nyxid login` starts device-code approval and stores the selected identity under `~/.nyxid/`. The approver chooses a full account session or a restricted Agent Key. After approval, [check your identity and read a connected profile](/docs/cli/getting-started/first-connection). Use the API base URL for your deployment:
 
-- **Hosted:** `https://nyx-api.chrono-ai.fun`
+- **Hosted:** `https://api.nyxid.ai`
 - **Self-host:** `http://localhost:3001` (the API runs on 3001; the web console is on 3000)
 
 ### The default and browser-callback alternative
@@ -211,7 +211,7 @@ contains credential values.
 Every command accepts `--profile <name>` (or the `NYXID_PROFILE` environment variable) to keep separate sessions side by side — for example a personal account and an org account, or hosted vs. local.
 
 ```bash
-nyxid login --profile work --base-url https://nyx-api.chrono-ai.fun
+nyxid login --profile work --base-url https://api.nyxid.ai
 nyxid --profile work whoami
 ```
 

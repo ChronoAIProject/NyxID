@@ -13,6 +13,24 @@
 - **Key principle:** Color is earned. Semantic colors (green/amber/red) do the heavy lifting for status. Purple marks identity, interaction, and the "primary" CTA archetype.
 - **Density:** Compact — the entire UI skews small and tight. Elements are visually cohesive at reduced sizes. If in doubt, go smaller.
 
+## Public website
+
+Public pages follow Chloe’s light/night landing design. English and Chinese share
+the same layouts and artwork. Use Host Grotesk, paper/ink surfaces, neutral rules
+and ink pill buttons; violet marks identity and interactive states. Public styles
+are scoped to `.nyx-public`, with tokens in `public-design.css` and a public theme
+preference independent of the app.
+
+Keep each page focused: NyxBot shows the app and channels, How it works follows a
+request, Your agent explains client setup, Security explains permissions, Pricing
+explains billing, and Tools provides the directory. Solutions uses job tickets.
+Use real app captures with fictional data; retain reduced-motion stills and visible
+availability labels. Shared navigation, locale/theme controls and the complete
+footer keep the pages connected. Production HTML links its page styles and contains
+the readable content before controls and motion load. The homepage hero remains
+visible through hydration and delayed motion loading; channel icons reserve their
+18-by-18-pixel space in the HTML to keep the initial layout stable.
+
 ## Color
 
 ### Primary Accent
@@ -21,7 +39,7 @@
 - **Primary deep:** `#7c5ce0` — for hover states, pressed states
 
 ### Themes and tokens
-The dashboard has dark and light themes (`html.theme-dark` / `html.theme-light`, chosen in Settings → Display; default follows the OS). Always use the semantic tokens below, never raw hex or `white/[α]` classes, so both themes stay correct. Source of truth: `frontend/src/app.css`. Landing/blog are never themed and keep the `@theme` defaults.
+The dashboard has dark and light themes (`html.theme-dark` / `html.theme-light`, chosen in Settings → Display; default follows the OS). Always use the semantic tokens below, never raw hex or `white/[α]` classes, so both themes stay correct. Source of truth: `frontend/src/app.css`. Public marketing pages use the separate scoped tokens described in Public website.
 
 | Token | Dark | Light | Use |
 |---|---|---|---|
@@ -407,9 +425,50 @@ field-specific explanations directly below their field in `text-13 text-text-ter
 actions are destructive-colored rows in their own neutral group.
 
 Single on/off settings and acknowledgments use Switch; Checkbox is reserved for
-multi-select lists. Selection lists use checkmark or switch rows, search when there are more than
-eight items, and scroll internally only for long lists. `GroupedFormScope viewport` gives
-the whole drawer or inline settings surface one dirty-only `GroupedFormBar viewport`. Use a compact row with `py-2`, right-aligned Discard and Save changes; wrap actions to another row when needed and allow long button labels to wrap within their insets. Announce unsaved section names through sr-only live text in the “Unsaved changes” region, with no visible unsaved label. Put this bar outside the scrolling `FormViewport` as a flex sibling, pinned to the viewport bottom. It remains available during search and detail navigation. Mobile sheets track `visualViewport` resize/offset changes so the actions stay above the keyboard; menus use the editing viewport as their collision boundary and scroll their own content above the actions. Save runs each
+multi-select lists. Single-choice selection lists use named radio groups with
+checkmark rows and arrow-key navigation; search when there are more than eight
+items, and scroll internally only for long lists. A page earns its place with a
+list, several related fields or long text. Keep a short field, switch or small
+choice inline on its parent. Use root → page, with existing individual-item
+pages as the only third level; never add a page only to list further pages.
+Retain the explicitly separate channel-binding lists and destructive Delete account page.
+Aim for one phone screen: merge related controls into two or three titled groups,
+and cap growing lists with Show all or pagination. Roots remain short and show
+truthful saved summaries; keep them during background refreshes and omit them
+before first load or on error. Display may use three addressed peer views in one shell.
+Derive parents from section paths; deep links mount ancestors, Back walks one level
+with a replace, and focus returns to the originating row. Preserve existing history
+contracts: Account Settings navigation replaces; Billing tab, owner, period and
+service-filter changes push, while its new drill-ins and parent Back replace.
+Automatic Billing cleanup replaces and consumes top-up actions only once. Agent
+tab changes add no entries (URL replace); formerly local sheet buttons open/close
+with replace, while linked sheet closes retain push. Unavailable pages replace
+to the nearest available ancestor. Keep one form scope and save bar across the tree;
+live values refresh pristine fields while dirty drafts survive.
+Workspace search indexes each page's rendered setting and option labels in the
+current language, alongside synonyms, from the same definitions as the forms.
+Use distinct leading icons only on the first category list of each surface or tab; nested category lists omit them. Root summaries use already loaded values. Unvisited editors must not fetch; retained pages share their original query/form owners.
+Keep settings roots limited to category disclosures and at most one essential
+context sentence per group. Billing roots may also show the existing balance,
+period spend and benefits totals; Usage shows its summary inline. Put charts, tables and history on focused pages.
+Keep short editors at one level. Share section vocabulary, parent derivation and
+availability rules between navigation and search; retain the original form owner
+when its fields are spread across pages. Section cleanup waits for the address and
+rendered route to agree, so a pending navigation cannot erase its destination.
+
+Account Settings alone trials a sidebar and content pane when its available
+container width reaches 42rem. Use the existing selected navigation treatment,
+category icons and a divider between account and app categories; labels have no
+summaries beside visible content. Sidebar search indexes rendered setting labels
+in the current language and uses the drawer's focus/scroll/highlight reveal.
+An absent section shows Profile without a URL write. The pane retains visited
+forms, scrolls independently and owns the same pinned save bar. At narrower
+widths retain the summary root and drill-ins. Keep the dialog name Account
+Settings; title the content region with its category. NyxBot, Billing and agent
+details keep their existing navigation during this trial.
+
+`GroupedFormScope viewport` gives
+the whole drawer or inline settings surface one dirty-only `GroupedFormBar viewport`. Use a compact row with `py-2`, right-aligned Discard and Save changes; wrap actions to another row when needed and allow long button labels to wrap within their insets. Show the pinned unsaved-section summary in the “Unsaved changes” region. Put this bar outside the scrolling `FormViewport` as a flex sibling, pinned to the viewport bottom. It remains available during search and detail navigation. Mobile sheets track `visualViewport` resize/offset changes so the actions stay above the keyboard; menus use the editing viewport as their collision boundary and scroll their own content above the actions. Save runs each
 dirty form in order with its own validation, payload and revision fence. A failed
 form keeps its draft and local error; successful forms stay saved. Discard resets
 all dirty forms in that scope. Save uses `variant="primary"`; Discard uses ghost
@@ -429,7 +488,13 @@ existing behavior requires it.
 inputs and linked errors in row and footer slots. `GroupedDialog`, `GroupedSheet`
 and `GroupedPage` register dirty drafts for X, Escape, overlay, route navigation
 and browser unload. Each dialog isolates its save scope from a settings form
-behind it. Immediate reviewed decisions retain their existing buttons and register
+behind it.
+A dialog that stays mounted under a URL-driven panel may explicitly retain that
+panel's search keys; changing only those keys preserves its draft. Other
+navigation retains the discard guard. A panel opened from a dialog that explicitly
+retains account panels takes the next overlay layer and returns focus to its
+opener on close.
+Immediate reviewed decisions retain their existing buttons and register
 only their acknowledgment draft. Dialogs always show Cancel (ghost/outline) and a
 primary action through `GroupedDialogActions` (or `GroupedFormBar dialog` for a
 coordinated edit). They never show Unsaved or Discard. Edit Save additionally requires
@@ -437,9 +502,10 @@ a dirty form; Create can submit valid pristine defaults. Cancel follows the same
 discard guard as X, Escape and the overlay. Dirty-only bars are for inline drawer
 tabs/drill-ins, the Account Settings and NyxBot settings panels and machine
 settings sheets. Account Settings uses the same background for its header and
-body, segmented tabs, and one save bar outside the tab scroll viewports.
-Visited tabs remain mounted to preserve drafts, and tab changes retain them
-without a discard prompt. Studio `/settings` shares these grouped sections
+body, a short category root, and one save bar outside the page scroll viewports.
+Visited pages remain mounted to preserve drafts. Agent details retains its five
+tabs; tab changes retain drafts without a discard prompt, while detail Back guards
+the departing page and its descendants. Studio `/settings` shares these grouped sections
 and reviewed saves; its page header and route remain intact. Display and
 privacy controls retain their immediate persistence. Persisted
 request retries stay explicit actions, available without a new draft;
@@ -500,6 +566,115 @@ its controls, including wrapped compact headers. Defer rail position and size
 writes to an animation frame outside ResizeObserver delivery: moving the
 rail's top also changes the measured viewport height during header animation.
 
+### Pending decision stack
+
+NyxAgent private chats pin live human decisions above the composer, between its
+error notice and input. Multiple requests share one card with up to two neutral
+layers peeking above it (6px/12px offsets); use `bg-card`, `bg-muted`,
+`border-border`, `rounded-xl` and `shadow-sm`. Layers are decorative and never
+contain controls. The stack owns the frame; its cards omit transcript margins,
+width limits and duplicate outer frames. The user requested this layered pattern
+on 2026-11-26, with an Opus design consultation.
+
+The desktop header says “Needs your decision” or “N requests need your decision”
+(“N decisions” on mobile); a
+separate “1 out of N” pager has labelled Previous/Next buttons and stops at each
+end. A collapse button retains the header and count. Only the front card is
+accessible and interactive; preserve inactive review state with `hidden` and
+`inert`. New requests do not replace the front card. Settled or expired requests
+leave the stack and keep their history; markers provide Review navigation while
+a request is pinned. Do not add bulk approval or decision keyboard shortcuts.
+
+Keep pinned cards compact. Long requests show their title, effect, target and a
+bounded preview; skill drafts also show file/line counts and any scope omissions.
+Their footer offers Review and Deny (or the request's existing dismissal action).
+Allow is available only in full review. Short requests keep direct decision
+controls in the pinned footer. The footer stays outside the card's scroll area,
+whose height is capped at `min(30dvh,14rem)` on mobile and `min(36dvh,20rem)` on
+desktop. Keep the composer visible and reserve the measured dock height below
+the transcript.
+
+Full review uses a desktop dialog and full-height mobile sheet, with one scrolling
+body and an always-visible decision footer. Full skill files wrap without nested
+scrolling; edits open the existing Skills editor. Preserve scope and validity
+choices when review closes and reopens. Opening review focuses its heading;
+closing returns focus to Review, and changing the selected request closes review.
+Count changes use a
+small live announcement, not a live region around the review content. Arrivals
+never steal focus. Resolving the focused card moves focus to the next card's
+header, or the composer when empty, with a 750ms guard on newly promoted
+decision controls. Layer transitions obey both reduced-motion settings.
+
+### Agent avatars
+
+Behind `assistant:avatars`, `shared/agent-avatars/catalog.json` (template
+`face-v1`) and generated geometry provide one mix-and-match system on web and mobile. NyxBot starts with the round
+notched head, tall eyes, brand-purple gradient face, treatment-derived dark
+background and tile frame. Every appearance choice remains editable; the
+original NyxID logo is an optional NyxBot head. Specialists retain the original
+6/4/6 hash split and six tint roles.
+
+- **Identity and paint**: four source heads, six resting eye designs, eleven
+  colour treatments and 35 palette pairs. Background and framing are independent;
+  choosing the treatment-derived background follows that reference treatment.
+  No destructive-red identity palette is introduced. The approved palette
+  extension applies specifically to avatars.
+- **Texture**: nine dither and nine character styles use portable samples and
+  finite vector glyphs. Decorative characters are pixels, never labels or
+  accessibility status; Name fill stays `nyxid·`. This is the narrow exception
+  to the earlier no-text avatar rule.
+- **Framing**: exact even-odd geometry retains real eye holes, including visor
+  pupil islands. 16/20px are crisp stills, 24–44px use vector/quiet analogues,
+  64–95px retain safe static dither, and 96px+ show the selected style. Unsafe
+  coarse eye grids fall back visibly to a crisp analogue without changing the
+  saved choice. Pixel planes keep gradients seam-free at any display scale.
+- **Reactions**: stopping, owner action, waiting, work, drafting and thinking
+  follow authorized observations. Actual capture and playback govern voice;
+  connection and creation events remain separately scoped. Cancellation is
+  neutral. One-shots do not replay on history load, refocus, or ordinary rerender.
+  Real status text and approval controls remain authoritative.
+- **Activity badges**: a static corner glyph supplements existing status text.
+  Private chat resolves the observed turn and roster avatars aggregate the
+  viewer's thread states. Home cards stay still. Web Natural motion uses a
+  local Rive state machine for interruptible eye poses and long holds; the
+  body never pulses or sways. Temporary activity props include a keyboard,
+  wrench/bolt, clock, thought bubble and state cards. Full scenes appear in
+  details; compact props appear in the expanded chat header. Quiet/Reduce Motion
+  hold props still; they never change saved identity. Prop colour/material follows
+  the avatar palette and texture, with thinner edges and less visual weight.
+  Uneven action timing and glances toward the props keep the performance calm.
+  Reply completion retracts
+  the keyboard without a default celebration.
+  Saved Still and Reduce Motion preserve a static face and badge.
+- **Voice**: expanded web/native views show the selected halftone ripple field
+  behind a crisp custom face and real status/name. Twelve colourways include
+  three light fields. Ripple colour is independent of the body appearance.
+  Native switches bounded precomputed frames on the UI thread; Still, Reduce
+  Motion, hidden and background states retain a complete static frame.
+- **Editor and export**: three steps, Face, Style and Motion, edit one draft.
+  The details avatar starts at 112px and collapses to 32px on scroll, with
+  the name and status retained and no divider above the tabs. It shows
+  that draft; chat and roster retain the saved appearance until confirmed.
+  One top Save/Discard row handles avatar changes. Preview actions never save
+  process state. Unknown versions require explicit adoption/reset. Human
+  profile authority and the rollout flag govern saves. The web editor has no
+  download action. Native retains deterministic 512px PNG export/share.
+- **Pixel emotes**: the complete Natural web scene uses one pixel grid and a
+  palette of at most eight colours. Face, eyes and activity props share stepped
+  edges; Rive poses snap to the same grid. The comparison page uses this style
+  for all twelve scenes, with no mixed Flat/Dither/ASCII defaults. Stored
+  appearance continues to supply shape, eyes, palette and material.
+- **Rive**: a script-free local rig controls shared eye apertures through one
+  lazy worker. Shapes, resting eyes, colours and textures remain configurable.
+  Edge-defined outline/inverted character styles retain static eyes, explained
+  in the editor. Hidden work pauses; runtime failure leaves a complete face.
+  Only the hashed Rive worker has the WASM CSP allowance. Native retains the
+  shared renderer pending a separate native runtime proof.
+
+See `docs/chat/13-agent-avatars.md` for rendering, lifecycle, authority,
+caching and validation. The old orb rig remains removed. The new local rig
+and its editable source live in `shared/agent-avatars/rive/`.
+
 ### Agent drawer search
 
 The agent details drawer has matching circular Search and Close header icon
@@ -525,9 +700,7 @@ live render data. Stable IDs identify entries and reveal targets. Index only
 entries shown for the current agent, permissions and flags; no DOM-derived index
 or separate inventory. Match case and diacritic insensitively, requiring every
 query word; rank exact titles, title prefixes, title substrings, then metadata.
-Cap results at 80 and group them in tab order. Channel chat metadata is fetched
-with its existing GET hook while the drawer is mounted so unopened chats are
-searchable; chat controls and mutations keep their existing behavior.
+Cap results at 80 and group them in tab order. Unvisited pages register their available setting labels from the shared vocabulary without mounting editors. Once Channels is first visited, its existing GET hooks index connected bots and unopened chats; chat controls and mutations keep their existing behavior.
 
 Search retains mounted tabs and visited detail pages, including their drafts.
 While searching, one opaque save bar aggregates dirty forms across the drawer,
@@ -691,8 +864,9 @@ capability-gated and NyxBot settings requires the NyxAgent engine. Notification
 settings links to Studio at `/approvals/settings` with a visible Studio hint.
 Open Studio and Log out complete both menus. Studio `/settings` and `/billing`
 retain their pages and chrome. Lago checkout returns to Studio `/billing`.
-Panels push on open and explicit close (Back after close reopens); Settings tabs
-replace, while Billing user changes push and automatic cleanup replaces.
+Panels push on open and explicit close (Back after close reopens). Account,
+NyxBot, agent and Billing section/tab changes replace, as does automatic cleanup;
+Billing owner, period and service-filter changes retain their existing push behavior.
 
 ### Naming reconciliation
 The sidebar label and page title can drift; track this when writing breadcrumbs or copy:
@@ -883,6 +1057,16 @@ Get Started / Shortcuts = actionable setup steps inside the product. Quick Links
 ## Decisions Log
 | Date | Decision | Rationale |
 |------|----------|-----------|
+| 2026-11-30 | Native voice call controls follow the dictation row | User found the Hands-free/Hold to talk toggle buttons poor and asked for a sleek row consistent with dictation, with the whole composer as the Hold to talk target and a small hint saying what to do. A slim status line sits above one 44pt row: outlined microphone, quiet mode label with a ⇅ affordance (one tap switches the current call), the shared dictation level line and a solid End circle. In Hold to talk the whole call area is the press-and-hold target (its own buttons still win their touches), with a small hint (“Press and hold anywhere to speak”, then “Release to send” beside the live line and a violet tint while held); the hint is the accessible Hold to talk control. Voice preferences keeps a segmented control for next-call defaults. See the [voice UI spec](docs/chat/11-voice.md#13-ui-mobile-and-accessibility). |
+| 2026-11-27 | Show the listening mode selector in native voice | User requested visible controls for Hands-free and Hold to talk in the current voice panel. The selector changes the current supported call, with next-call defaults managed separately in preferences. See the [voice UI spec](docs/chat/11-voice.md#13-ui-mobile-and-accessibility). |
+| 2026-11-27 | Restore the native voice composer's pastel aura | User requested the original mint-and-blush halo around the current compact native voice controls while retaining the voice lifecycle and control fixes. The [voice UI spec](docs/chat/11-voice.md#13-ui-mobile-and-accessibility) defines its behavior. |
+| 2026-11-26 | Pending human decisions share a compact pinned card stack | User-requested layering keeps live decisions above the composer, separates the pending count from card position, and returns settled requests to history. Following Opus visual review, long requests open full review with one scrolling body and a fixed decision footer; short requests keep direct controls in a fixed card footer. One interactive copy, stable selection, preserved choices, inert inactive cards and guarded promotion protect exact approvals. |
+| 2026-11-26 | Natural web emotes use an authored Rive controller | Twelve states animate true eye apertures over configurable shared artwork. Home cards stay still; details retain a 112px pinned preview. Local script-free assets and worker-only WASM CSP preserve the existing SPA policy. Native retains the portable renderer. |
+| 2026-11-25 | Shared configurable face kit behind `assistant:avatars` | The source face kit supplies editable heads, eyes, 35 palette pairs, all dither/character styles, and twelve voice ripple colourways. NyxBot starts in brand purple. One portable composition drives web, native and deterministic export; observed process facts drive decoration while status text remains authoritative. |
+| 2026-11-18 | Trial a sidebar and content pane for wide Account Settings only | Search and categories stay beside independently scrolling content at 42rem of available width; phones retain the summary root. Default Profile does not rewrite the URL. |
+| 2026-11-17 | Consolidate settings pages after the first version over-split | Short choices and fields edit inline; related forms share a page. Roots stay short, lists are capped, and existing saves, authority, billing figures and history remain intact. |
+| 2026-11-17 | Account, NyxBot and billing settings use focused section trees | Short roots expose current values; retained pages keep existing saves and authority fences. Slash paths support deep links and translated field-label search. New drill-ins and parent Back replace; Billing tabs/owner/filters still push, and cleanup replaces. Settings navigation adds no entries. Billing figures and checkout contracts are unchanged. |
+| 2026-11-16 | NyxBot settings use a URL-addressable hierarchy | Short category groups lead to retained focused pages with permission, task, automation and channel settings. Section navigation replaces history; one scope preserves reviewed saves and drafts. Live values refresh pristine fields, and NyxBot may change safe settings while approval widening stays with the owner. |
 | 2026-11-05 | Account text and range rows use deliberate shared layouts | Stack account text labels above left-aligned borderless inputs, provide explicit password placeholders and an editable-name affordance, and truncate long read-only email values beside their verification context. RangeControl aligns each label and current value above the slider with one muted helper, in both shells and mobile widths. MFA switches reflect the server state through setup/disable confirmation, announce pending/errors, and prevent dismissal during requests. |
 | 2026-11-05 | Conversation previews require an intentional gesture | Passing pointers leave the rail quiet. Press and drag preview until release; keyboard focus retains its preview. Browser coverage includes virtualized-message jumps, isolated wheel scrolling and one roving tab stop. |
 | 2026-11-05 | Account Settings shares inset grouped editing in both shells | Profile, Security, Sessions, MCP, Display and Privacy use sibling groups and external help. The panel header shares its background; visited segmented tabs retain drafts and one dirty-only viewport bar reviews profile/password edits without exposing passwords. Studio reuses the same forms; immediate actions and URL/focus/dismiss behavior stay intact. Mobile uses the full-width dialog sheet with keyboard-aware actions. |
@@ -1013,9 +1197,17 @@ account pages and QR/terminal quick actions use the retained pull-up surface. Se
 - Every slab header bar, narrow or beside the persistent sidebar, floats its
   controls as these floating buttons, 8pt apart with 12pt side margins:
   Menu/Back (or Show/Hide sidebar), the agent identity (avatar, title,
-  chevron) as one glass pill, then the bell, New chat and More, and crew options.
-  Ordinary devices keep their existing action set and thread/member details;
-  More opens Details directly, or offers Voice preferences and Details during a call. The Duo's chats (folded or
+  chevron) as one glass pill, then New chat and More together in a capsule.
+  More grows that exact measured capsule into an anchored options bubble over
+  the existing chat, then shrinks back on dismissal. The floating surface keeps
+  its top-right anchor, with a rounded theme border and soft floating elevation
+  outside the clipped content; icons yield to Chat details, Notifications when enabled
+  (with its unread count), Settings and Voice preferences during a call. Crew
+  options use the same transition from their single-button capsule to Settings,
+  retaining the crew's existing settings destination. Outside tap, Android Back
+  and accessibility escape reverse the transition. Reduced motion changes size
+  immediately; focus enters the menu and returns to its trigger on dismissal.
+  A selected destination opens only after the bubble/native modal dismisses. The Duo's chats (folded or
   unfolded, either mode) have no bar: these controls sit in the status
   column (below). The chevron always follows the title.
   Every other workspace bar uses the same floating controls, on ordinary
@@ -1223,14 +1415,16 @@ account pages and QR/terminal quick actions use the retained pull-up surface. Se
   Finish circle. Permission, startup, capture and stopping retain the same toolbar.
   Finish adds the words to the draft for editing and explicit Send. Dictation
   errors and their Settings/Dismiss actions sit outside, above the composer pill
-  (user decision 2026-11-11). Only on narrow iOS corner-sensor windows an idle
-  composer is one row:
+  (user decision 2026-11-11). On every window on both iOS and Android an idle
+  Home, private, contextual or crew composer is one row:
   unfocused with an empty or whitespace-only draft (the draft itself is never
   trimmed), Attach, dictation and Send overlay its text line and the permission
-  pill hides. Focus, non-whitespace text, attachments, uploads or dictation
-  restore two rows without remounting the input. Ordinary devices retain the
-  full-width text row and existing toolbar, permission dropdown and input focus
-  behavior. On corner-sensor windows, a tap outside the composer blurs it as the touch ends, so the tapped control still acts on the
+  pill hides. Focus, non-whitespace text or active dictation restore two rows
+  without remounting the input. Attachments retain their own preview strip;
+  uploads do not expand an idle text input. Crew recipients appear above the
+  active input. Input and toolbar use the same compact layout on ordinary and
+  corner-sensor phones, iPad and wide windows (user clarification 2026-11-24).
+  On corner-sensor windows, a tap outside the composer blurs it as the touch ends, so the tapped control still acts on the
   first tap; dragging the transcript dismisses the keyboard. The jump-to-latest arrow
   dips 6pt and springs back as the transcript scrolls to the newest message
   (immediate under Reduce Motion). Chat pages
@@ -1249,12 +1443,20 @@ account pages and QR/terminal quick actions use the retained pull-up surface. Se
   white canvas. Sign-in, device codes, Agent Key login and MFA share this
   treatment. Workspace tokens, dark auth styling and the existing faint brand
   halo remain unchanged.
-- Native pending attachment chips keep their width and text-scaled height through
-  waiting, upload, checking, ready and error states, with a 44pt remove target.
+- Native selected attachments share one horizontal row, with equal square tiles
+  sized to fit three within the actual composer viewport, including padding and
+  gaps. Images and first-page PDF thumbnails hide visible filenames; other files
+  and failed previews show a concise type and filename. All states retain the
+  same square frame. An inset circular remove action has a separate 44pt target.
+  Strong left/right fades appear only toward hidden content, with a localized
+  visible attachment range below the viewport only while it overflows. Range and
+  offset adapt to swipes, resizing and selection changes. Local preview validation
+  runs independently of the serialized upload queue. Full filenames and errors
+  remain accessible, including when visible text truncates.
   A thin bottom bar shows upload progress; waiting/checking gently pulse a short
   segment (static under Reduce Motion). Status text owns accessibility. Ready
-  chips show only the thumbnail/icon, filename and remove control, without a
-  tick or Ready label. Errors keep red text and remove the loader.
+  tiles omit the tick and Ready label. Errors keep red text and remove the loader,
+  preserving a usable local preview when uploading fails.
 - Chat Details, History and Working context are nested pages in the content slab.
   History shares the cursor-paged Recents browser, filtered to the current agent.
   Title edits, deletion and context reset retain dirty/critical-write guards.

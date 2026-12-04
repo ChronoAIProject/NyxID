@@ -63,11 +63,12 @@ The closed schema contains:
 | `span_id`, `parent_span_id` | Nonzero lowercase 16hex ID; parent is optional. |
 | `request_id` | Server-issued UUID v4 for this operation; arbitrary upstream request IDs are excluded. |
 | `phase` | `start`, `end`, `link`, `milestone`. |
-| `stage` | `ingress`, `admission`, `execution`, `capacity_wait`, `engine`, `first_output`, `mcp`, `proxy`, `proxy_headers`, `proxy_body`, `node_headers`, `channel`, `channel_part`, `replay`, `gateway`. |
+| `stage` | `ingress`, `admission`, `execution`, `capacity_wait`, `skill_preload`, `engine`, `runtime_prepare`, `runtime_start`, `model`, `first_output`, `tool`, `mcp`, `proxy`, `proxy_headers`, `proxy_body`, `node_headers`, `channel`, `channel_part`, `replay`, `gateway`, `platform`. The reader also accepts counterpart service stages: NyxAgent runtime preparation/start, model and tool operations, and CMA platform delivery. |
 | `outcome` | `completed`, `failed`, `cancelled`, `unknown`, `streamed`, `silent`, `confirmed`, `rejected`. Optional on nonterminal records. |
 | `duration_ms`, `http_status`, `error_code`, `part_index` | Optional bounded unsigned numbers. Duration is omitted when unmeasured. |
 | `ingress_request_id`, `related_turn_id` | Optional server-issued UUID links; no source capability/platform ID. |
 | `gap_reason` | Optional `missing_parent`, `invalid_parent`, `mismatched_turn`. No claimed victim trace ID is emitted. |
+| `guest_service_failure` | Optional closed reason on an organization channel guest service failure. Correlated records use `mcp` or `proxy`. An uncorrelated record uses `ingress`, shares the gap's server request ID, and carries `gap_reason`. |
 
 No prompt, answer, reasoning, tool argument/result/name, content hash, media,
 raw error, header map, URL/path/query, credential/ciphertext, platform sender,
@@ -89,6 +90,18 @@ terminal milestones even across detached streaming tasks. `node_headers` ends
 at node response headers (or the buffered response), not at a streaming body's
 EOF; the enclosing proxy/engine span and relay diagnostic measure consumption.
 Node internals are not claimed as instrumented.
+
+`skill_preload` emits metadata-only start/end spans around live Ornn skill
+preloading before engine dispatch, for owner turns and enrolled channel guest
+skill turns. A successful outer preload result (`Ok(Ok(_))`) finishes as
+`completed`; an outer error or the 30-second timeout finishes as `failed`.
+Completed preparation can contain the existing unavailable notice for an
+individual skill; it does not certify that every source loaded. Child `proxy`
+operations inherit the preload context. Their durations overlap the enclosing preload and must not be
+summed. No skill bodies, paths or source content enter these records. Counterpart
+NyxAgent `runtime_prepare` and `runtime_start` spans describe runtime setup
+separately from model inference (`model`); their availability depends on the
+counterpart release.
 
 Capacity-wait and first-output timings reuse existing turn observations.
 `gateway` ends after its bounded response body. A successful gateway HTTP
@@ -117,6 +130,12 @@ spans. Missing counterparts, root/terminal records, ingress links and malformed
 or truncated input are shown as partial coverage. Channel milestones are kept
 separate from HTTP transport outcomes. No records means unavailable coverage.
 The reader discards unrecognized fields and never echoes invalid input.
+RFC3339 timestamps accept one through nine fractional digits with `Z` or a
+numeric timezone offset on Python 3.9 and newer. The reader normalizes them to
+UTC at microsecond precision, truncating sub-microsecond digits. Non-string,
+malformed or more-than-nine-digit timestamps are rejected consistently across
+Python versions. Elapsed time continues to use recorded monotonic `duration_ms`;
+rendered wall-clock timestamps do not determine durations.
 
 Bounds: 2 KiB per line, 20,000 selected records, a 20,000-record ingress cache,
 1,000,000 lines and 128 MiB scanned per invocation. Export a narrower window if
@@ -130,6 +149,42 @@ partial `audit_log_turn_trace` index on `(event_data.turn_id, created_at, _id)`
 for string turn IDs, a three-second query limit and a 10,000-row page window.
 Audit history is supplementary: it is not a complete timing trace. Old audits
 without turn metadata remain unchanged and are not retroactively correlated.
+
+### Organization guest Sheets append (#2704)
+
+Use the admitted turn UUID to read the protected NyxID trace. Look for a
+`mcp` or `proxy` milestone with `guest_service_failure`.
+
+- `approval_required` means the effective policy required an approval. Check
+  the connection owner's organization preference and the resolved catalog
+  service's override. Guests cannot request or reuse owner approvals.
+- `approval_denied` means policy blocked the operation outright.
+- `guest_operation_denied` means a guest access or operation check blocked
+  execution. For a Sheets append, check the effective operation access and
+  whether the submitted query had exactly one `insertDataOption=INSERT_ROWS`.
+  This option satisfies a guest operation restriction. Approval is a separate
+  check.
+- `invalid_tool_arguments` means MCP could not prepare the supplied inputs.
+- `downstream_http_error` records a downstream HTTP 4xx or 5xx as `failed`
+  with its status. A 5xx after dispatch leaves the write's effect unknown.
+  Confirm the provider's specific cause and any write using authorized evidence,
+  including the credential's file access and row readback when relevant.
+
+MCP also records the code in the existing tool activity's failure reason.
+Audit records can corroborate execution when present. If an authenticated
+callback has a propagation gap, search for its exact server request ID in the
+protected NDJSON when that ID is available. The gap and any observed failure
+share that ID. Keep those records unlinked from the turn report. Missing
+NyxID records leave tool execution unknown. This reason field covers observed
+decisions and HTTP responses. A timeout or internal error can leave only a
+generic failure record. Use the authorized NyxAgent or gateway trace to determine
+whether a tool attempt was made.
+
+The reported 07:37:25 and 07:39:36 UTC turns on 23 November 2026 lack authorized
+per-turn evidence for the tool attempt, final query, dispatch policy, and
+admission or downstream outcome. These diagnostics are prospective. Live
+acceptance also needs an authorized guest append with row readback and a
+denial on an unrelated workbook through the same connection.
 
 ## Resource budget and rollout
 

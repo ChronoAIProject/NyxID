@@ -55,7 +55,7 @@ async fn in_session(
         .limit(129)
         .session(&mut *tx)
         .await?;
-    let mut raw: Vec<Document> = cursor.stream(&mut *tx).try_collect().await?;
+    let mut raw = read_documents(&mut cursor, tx).await?;
     if raw.is_empty() || raw.len() > 128 {
         return Ok(Outcome::Deferred("request_rows_unavailable"));
     }
@@ -110,6 +110,15 @@ async fn in_session(
         }
     } else {
         None
+    };
+    let exit_cause = if raw.iter().any(|r| {
+        r.get_document("forwarded_owner")
+            .ok()
+            .is_some_and(|o| o.get_datetime("exited_at").is_ok())
+    }) {
+        "owner_task_exited"
+    } else {
+        "owner_generation_absent"
     };
     let recorded = voice_evidence.as_ref().and_then(|e| e.usage.as_ref());
     let applied_policy = if recorded.is_some() {
@@ -234,7 +243,7 @@ async fn in_session(
         key,
         "billing_unknown_request_ended",
         serde_json::json!({
-            "request_id":request,"policy":applied_policy,"rows":metadata,
+            "request_id":request,"policy":applied_policy,"exit_cause":exit_cause,"rows":metadata,
         }),
     )
     .await?;

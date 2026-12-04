@@ -378,6 +378,15 @@ pub struct ManagedMachine {
     pub native_node_name: Option<String>,
     #[serde(default)]
     pub native_node_uid: Option<String>,
+    /// Generation that bound the retained Node identity.
+    #[serde(default)]
+    pub native_node_bound_generation: Option<i64>,
+    #[serde(default)]
+    pub native_stop_unscheduled_generation: Option<i64>,
+    #[serde(default)]
+    pub predecessor_node_exempt_generation: Option<i64>,
+    #[serde(default)]
+    pub workspace_unbound_exempt_generation: Option<i64>,
     #[serde(default)]
     pub native_pv_name: Option<String>,
     #[serde(default)]

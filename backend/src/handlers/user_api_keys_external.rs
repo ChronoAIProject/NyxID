@@ -331,6 +331,25 @@ pub(crate) async fn create_gcp_service_account_key_with_id(
         actor.clone()
     };
 
+    // Resolve every concrete connection before minting a token or storing a key.
+    // A scoped administrator must not rebind a sibling service through creation.
+    let access = org_service::resolve_owner_access(&state.db, &actor, &owner_id).await?;
+    for slug in &body.service_slugs {
+        let service = crate::services::service_history::collection::<
+            crate::models::user_service::UserService,
+        >(&state.db, crate::models::user_service::COLLECTION_NAME)
+        .find_one(doc! {"user_id":&owner_id,"slug":slug,"is_active":true})
+        .await?
+        .ok_or_else(|| AppError::NotFound("Service not found".into()))?;
+        if !access.can_write() || !access.allows_resource(&service.id) {
+            return Err(AppError::NotFound("Service not found".into()));
+        }
+        crate::services::key_service::ensure_api_key_service_scope(
+            auth_user.api_key_service_scope(),
+            &[service.id],
+        )?;
+    }
+
     let scope = body
         .scopes
         .as_deref()
@@ -1552,7 +1571,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scoped_admin_create_gcp_sa_allows_empty_and_out_of_scope_service_slugs() {
+    async fn scoped_admin_create_gcp_sa_checks_every_rebinding_before_mint_or_store() {
         let Some(db) = connect_test_database("h_ext_gcp_sa_scoped_admin_allow").await else {
             return;
         };
@@ -1565,7 +1584,7 @@ mod tests {
             &org_id,
             &admin_id,
             OrgRole::Admin,
-            Some(vec![in_scope_service_id]),
+            Some(vec![in_scope_service_id.clone()]),
         )
         .await;
 
@@ -1578,7 +1597,8 @@ mod tests {
         .await;
 
         let state = test_app_state(db.clone());
-        let (token_uri, _handle) = spawn_gcp_token_server("ya29.scoped-admin").await;
+        let (token_uri, calls, _handle) =
+            spawn_counting_gcp_token_server("ya29.scoped-admin").await;
 
         let empty_body = gcp_sa_body(
             Some("Scoped Admin Empty"),
@@ -1607,22 +1627,52 @@ mod tests {
             &["google-out-of-scope"],
             Some(&org_id),
         );
-        let (_, Json(bound_resp)) = create_gcp_service_account_key(
-            State(state),
+        let error = create_gcp_service_account_key(
+            State(state.clone()),
             test_auth_user(&admin_id),
             Json(out_of_scope_body),
         )
         .await
-        .expect("scoped admin create does not precheck service_slugs scope");
-
+        .unwrap_err();
+        assert!(matches!(error, AppError::NotFound(_)));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "denied rebinding cannot mint a second token"
+        );
+        assert_eq!(
+            db.collection::<UserApiKey>(USER_API_KEYS)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            1
+        );
         let rebound = db
             .collection::<UserService>(USER_SERVICES)
-            .find_one(doc! { "_id": &out_of_scope_service_id })
+            .find_one(doc! {"_id":&out_of_scope_service_id})
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(rebound.api_key_id.as_deref(), Some(bound_resp.id.as_str()));
-        assert_eq!(rebound.auth_method, "bearer");
+        assert!(rebound.api_key_id.is_none());
+        seed_unbound_service(&db, &org_id, &in_scope_service_id, "google-in-scope").await;
+        let body = gcp_sa_body(
+            Some("In scope"),
+            test_gcp_sa_json(&token_uri),
+            &["google-in-scope"],
+            Some(&org_id),
+        );
+        let (_, Json(bound)) =
+            create_gcp_service_account_key(State(state), test_auth_user(&admin_id), Json(body))
+                .await
+                .unwrap();
+        let service = db
+            .collection::<UserService>(USER_SERVICES)
+            .find_one(doc! {"_id":&in_scope_service_id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(service.api_key_id.as_deref(), Some(bound.id.as_str()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

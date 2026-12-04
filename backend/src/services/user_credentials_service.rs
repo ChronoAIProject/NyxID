@@ -295,6 +295,7 @@ pub async fn delete_user_credentials(
 
 /// Resolved OAuth client credentials (decrypted).
 pub struct ResolvedOAuthCredentials {
+    pub signing_key: Option<Zeroizing<String>>,
     pub app_source: super::oauth_app_source::OAuthAppSource,
     pub client_id: Zeroizing<String>,
     pub client_secret: Option<Zeroizing<String>>,
@@ -319,10 +320,32 @@ impl std::fmt::Debug for ResolvedOAuthCredentials {
 
 pub fn provider_has_admin_oauth_credentials(provider: &ProviderConfig) -> bool {
     match provider.provider_type.as_str() {
-        "oauth2" => {
-            // OAuth2 requires both client_id and client_secret for admin credentials
-            provider.client_id_encrypted.is_some() && provider.client_secret_encrypted.is_some()
-        }
+        "oauth2" => match super::oauth_client_auth::ClientAuthMethod::parse(
+            &provider.token_endpoint_auth_method,
+        ) {
+            Ok(super::oauth_client_auth::ClientAuthMethod::PrivateKeyJwt) => {
+                super::apex_oauth_service::validate_method(provider).is_ok()
+                    && provider.client_id_encrypted.is_some()
+                    && provider.client_signing_key_encrypted.is_some()
+                    && provider.apex_api_key_encrypted.is_some()
+                    && provider
+                        .client_assertion
+                        .as_ref()
+                        .is_some_and(|c| c.audience.is_some() && !c.signing_kid.is_empty())
+                    && provider
+                        .apex_profile
+                        .as_ref()
+                        .is_some_and(|p| !p.resources.is_empty())
+            }
+            Ok(super::oauth_client_auth::ClientAuthMethod::PublicNone) => {
+                provider.client_id_encrypted.is_some()
+                    && super::oauth_flow::is_public_oauth_client(provider)
+            }
+            Ok(_) => {
+                provider.client_id_encrypted.is_some() && provider.client_secret_encrypted.is_some()
+            }
+            Err(_) => false,
+        },
         "device_code" => {
             // Device code flow uses public clients -- only client_id is required
             // (no client_secret needed per RFC 8628 section 3.1)
@@ -450,7 +473,16 @@ pub(crate) async fn decrypt_provider_credentials(
         None => None,
     };
 
+    let signing_key = match provider.client_signing_key_encrypted.as_deref() {
+        Some(value) if provider.apex_profile.is_some() => Some(
+            super::credential_record_service::CredentialRecord::provider(provider)
+                .text(encryption_keys, "client_signing_key_encrypted", value)
+                .await?,
+        ),
+        _ => None,
+    };
     Ok(ResolvedOAuthCredentials {
+        signing_key,
         app_source: super::oauth_app_source::OAuthAppSource::Platform,
         client_id,
         client_secret: client_secret.filter(|secret| !secret.is_empty()),
@@ -487,6 +519,7 @@ pub async fn decrypt_claimed_key_oauth_credentials(
     };
 
     Ok(ResolvedOAuthCredentials {
+        signing_key: None,
         app_source: super::oauth_app_source::OAuthAppSource::Byo,
         client_id,
         client_secret: client_secret.filter(|secret| !secret.is_empty()),
@@ -520,6 +553,7 @@ async fn decrypt_user_credentials(
     };
 
     Ok(ResolvedOAuthCredentials {
+        signing_key: None,
         app_source: super::oauth_app_source::OAuthAppSource::Byo,
         client_id,
         client_secret: client_secret.filter(|secret| !secret.is_empty()),
@@ -611,6 +645,7 @@ pub async fn resolve_connection_oauth_credentials(
     };
 
     Ok(Some(ResolvedOAuthCredentials {
+        signing_key: None,
         app_source: super::oauth_app_source::OAuthAppSource::Byo,
         client_id,
         client_secret: client_secret.filter(|secret| !secret.is_empty()),
@@ -629,9 +664,11 @@ pub async fn resolve_connection_oauth_credentials(
 
 #[cfg(test)]
 mod tests {
+    use crate::services::credential_record_service::fixtures;
     #[test]
     fn resolved_oauth_credentials_debug_redacts_client_material() {
         let credentials = super::ResolvedOAuthCredentials {
+            signing_key: None,
             app_source: super::super::oauth_app_source::OAuthAppSource::Byo,
             client_id: "distinctive-resolved-client-id".to_owned().into(),
             client_secret: Some("distinctive-resolved-client-secret".to_owned().into()),
@@ -695,6 +732,27 @@ mod tests {
     #[test]
     fn provider_has_admin_oauth_credentials_oauth2_missing_secret() {
         let provider = make_provider("oauth2", true, false);
+        assert!(!super::provider_has_admin_oauth_credentials(&provider));
+    }
+
+    #[test]
+    fn public_oauth_managed_readiness_requires_id_and_pkce() {
+        let mut provider = make_provider("oauth2", true, false);
+        provider.token_endpoint_auth_method = "none".into();
+        provider.supports_pkce = true;
+        assert!(super::provider_has_admin_oauth_credentials(&provider));
+        provider.credential_mode = "both".into();
+        assert!(super::provider_has_admin_oauth_credentials(&provider));
+        provider.credential_mode = "user".into();
+        assert!(!super::provider_has_admin_oauth_credentials(&provider));
+        provider.credential_mode = "both".into();
+        provider.supports_pkce = false;
+        assert!(!super::provider_has_admin_oauth_credentials(&provider));
+        provider.supports_pkce = true;
+        provider.client_secret_encrypted = Some(vec![1]);
+        assert!(!super::provider_has_admin_oauth_credentials(&provider));
+        provider.client_secret_encrypted = None;
+        provider.client_id_encrypted = None;
         assert!(!super::provider_has_admin_oauth_credentials(&provider));
     }
 
@@ -775,6 +833,10 @@ mod tests {
     ) -> crate::models::provider_config::ProviderConfig {
         let now = Utc::now();
         crate::models::provider_config::ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             slug: "test-provider".to_string(),
@@ -1112,7 +1174,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let encrypted_empty = legacy.encrypt(b"").await.unwrap();
+        let encrypted_empty = fixtures::historical::empty();
         db.collection::<bson::Document>(COLLECTION_NAME).update_one(doc! {"_id":&row.id}, doc! {"$set":{
             "client_secret_encrypted":bson::Binary {subtype:bson::spec::BinarySubtype::Generic,bytes:encrypted_empty}
         }}).await.unwrap();
@@ -1374,10 +1436,11 @@ mod tests {
             return;
         };
         let enc = test_encryption_keys();
-        let cid_enc = enc.encrypt(b"admin-client-id").await.unwrap();
-        let sec_enc = enc.encrypt(b"admin-secret").await.unwrap();
-
         let mut provider = make_provider("oauth2", true, true);
+        let cid_enc =
+            fixtures::provider(&provider.id, "client_id_encrypted", b"admin-client-id").await;
+        let sec_enc =
+            fixtures::provider(&provider.id, "client_secret_encrypted", b"admin-secret").await;
         provider.client_id_encrypted = Some(cid_enc);
         provider.client_secret_encrypted = Some(sec_enc);
         provider.credential_mode = "admin".to_string();
@@ -1470,10 +1533,11 @@ mod tests {
             return;
         };
         let enc = test_encryption_keys();
-        let admin_cid_enc = enc.encrypt(b"admin-cid").await.unwrap();
-        let admin_sec_enc = enc.encrypt(b"admin-sec").await.unwrap();
-
         let mut provider = make_provider("oauth2", true, true);
+        let admin_cid_enc =
+            fixtures::provider(&provider.id, "client_id_encrypted", b"admin-cid").await;
+        let admin_sec_enc =
+            fixtures::provider(&provider.id, "client_secret_encrypted", b"admin-sec").await;
         provider.client_id_encrypted = Some(admin_cid_enc);
         provider.client_secret_encrypted = Some(admin_sec_enc);
         provider.credential_mode = "both".to_string();
@@ -1519,10 +1583,15 @@ mod tests {
             return;
         };
         let enc = test_encryption_keys();
-        let admin_cid_enc = enc.encrypt(b"admin-fallback-cid").await.unwrap();
-        let admin_sec_enc = enc.encrypt(b"admin-fallback-sec").await.unwrap();
-
         let mut provider = make_provider("oauth2", true, true);
+        let admin_cid_enc =
+            fixtures::provider(&provider.id, "client_id_encrypted", b"admin-fallback-cid").await;
+        let admin_sec_enc = fixtures::provider(
+            &provider.id,
+            "client_secret_encrypted",
+            b"admin-fallback-sec",
+        )
+        .await;
         provider.client_id_encrypted = Some(admin_cid_enc);
         provider.client_secret_encrypted = Some(admin_sec_enc);
         provider.credential_mode = "both".to_string();
@@ -1576,10 +1645,11 @@ mod tests {
             return;
         };
         let enc = test_encryption_keys();
-        let cid_enc = enc.encrypt(b"tok-admin-cid").await.unwrap();
-        let sec_enc = enc.encrypt(b"tok-admin-sec").await.unwrap();
-
         let mut provider = make_provider("oauth2", true, true);
+        let cid_enc =
+            fixtures::provider(&provider.id, "client_id_encrypted", b"tok-admin-cid").await;
+        let sec_enc =
+            fixtures::provider(&provider.id, "client_secret_encrypted", b"tok-admin-sec").await;
         provider.client_id_encrypted = Some(cid_enc);
         provider.client_secret_encrypted = Some(sec_enc);
 
@@ -1781,8 +1851,24 @@ mod tests {
         let enc = test_encryption_keys();
         let connection_id = uuid::Uuid::new_v4().to_string();
         let mut key = placeholder_key(&connection_id);
-        key.user_oauth_client_id_encrypted = Some(enc.encrypt(b"cli_marketing").await.unwrap());
-        key.user_oauth_client_secret_encrypted = Some(enc.encrypt(b"super-secret").await.unwrap());
+        key.user_oauth_client_id_encrypted = Some(
+            fixtures::key(
+                &key.id,
+                &key.user_id,
+                "user_oauth_client_id_encrypted",
+                b"cli_marketing",
+            )
+            .await,
+        );
+        key.user_oauth_client_secret_encrypted = Some(
+            fixtures::key(
+                &key.id,
+                &key.user_id,
+                "user_oauth_client_secret_encrypted",
+                b"super-secret",
+            )
+            .await,
+        );
 
         db.collection::<UserApiKey>(USER_API_KEYS)
             .insert_one(&key)

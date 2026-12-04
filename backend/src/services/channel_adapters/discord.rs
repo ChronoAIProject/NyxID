@@ -68,6 +68,13 @@ impl Default for DiscordAdapter {
     }
 }
 
+#[cfg(test)]
+impl DiscordAdapter {
+    pub(crate) fn with_fixture_url(base_url: String) -> Self {
+        Self { base_url }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -462,7 +469,10 @@ impl PlatformAdapter for DiscordAdapter {
                 "Assign an agent in NyxID, then send a DM or @mention the bot in a server channel or thread. Group chats default to mentions; followed threads also need NyxID thread follow enabled. Check Health for Gateway connection or intent/token errors.",
             ],
             fields: &[
-                BOT_TOKEN_FIELD,
+                RegistrationField {
+                    hint: Some(crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_SETUP),
+                    ..BOT_TOKEN_FIELD
+                },
                 RegistrationField {
                     name: "public_key",
                     label: "Public Key",
@@ -907,6 +917,18 @@ mod tests {
                 expected
             );
         }
+        let token_field = adapter
+            .registration()
+            .fields
+            .iter()
+            .find(|field| field.name == "bot_token")
+            .unwrap();
+        assert!(
+            token_field
+                .hint
+                .unwrap()
+                .contains("Privileged Gateway Intents")
+        );
         let instructions = adapter.registration().setup_instructions.join(" ");
         for required in [
             "optional and only needed for slash commands/components",
@@ -987,7 +1009,8 @@ mod tests {
         assert_eq!(
             channel_bot_service::decrypt_bot_token(&state.encryption_keys, &created.bot)
                 .await
-                .unwrap(),
+                .unwrap()
+                .as_str(),
             "private-token"
         );
         // Two prefixes are not silently normalized twice: verification must use
@@ -1351,11 +1374,14 @@ mod tests {
 
     fn make_test_bot(public_key: Option<&str>) -> ChannelBot {
         ChannelBot {
+            meta_binding: None,
             manager_instance: None,
             diagnostics: Default::default(),
             x_events: None,
             last_verification: None,
             ownership_version: 0,
+            guest_access_v1: false,
+            guest_access_v1_revision: 0,
             id: uuid::Uuid::new_v4().to_string(),
             user_id: uuid::Uuid::new_v4().to_string(),
             platform: "discord".to_string(),
@@ -1369,6 +1395,8 @@ mod tests {
             poll_error_count: 0,
             last_poll_notice: None,
             error: None,
+            credential_continuity: None,
+            secret_context_versions: Default::default(),
             registration_pin_encrypted: None,
             webhook_secret_encrypted: None,
             managed_setup: None,

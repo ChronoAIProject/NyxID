@@ -822,6 +822,32 @@ pub async fn write_oauth_tokens_to_key(
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     app_source: Option<OAuthAppSource>,
 ) -> AppResult<()> {
+    write_oauth_tokens_to_key_with_issuing_app(
+        db,
+        encryption_keys,
+        connection_id,
+        access_token,
+        refresh_token,
+        token_scopes,
+        expires_at,
+        app_source,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn write_oauth_tokens_to_key_with_issuing_app(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    connection_id: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    token_scopes: Option<&str>,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    app_source: Option<OAuthAppSource>,
+    issuing_app: Option<&crate::models::user_api_key::OAuthIssuingApp>,
+) -> AppResult<()> {
     use super::credential_record_service as records;
     let selector = doc! {"connection_id":connection_id,"status":{"$nin":["revoked","failed"]}};
     let Some(raw) = db
@@ -905,6 +931,20 @@ pub async fn write_oauth_tokens_to_key(
         "oauth_app_observation",
         oauth_app_observation_expr(app_source, now),
     );
+    if let Some(app) = issuing_app {
+        if refresh_enc.is_none() {
+            set_doc.insert("refresh_token_encrypted", bson::Bson::Null);
+            versions.remove("refresh_token_encrypted");
+            set_doc.insert("secret_context_versions",doc!{"$literal":bson::to_bson(&versions).map_err(|_|AppError::Internal("Invalid version map".into()))?});
+        }
+        if token_scopes.is_none() {
+            set_doc.insert("token_scopes", bson::Bson::Null);
+        }
+        let observation = set_doc
+            .get_document_mut("oauth_app_observation")
+            .map_err(|_| AppError::Internal("Missing OAuth app observation".into()))?;
+        observation.insert("issuing_app", doc!{"$literal":bson::to_bson(app).map_err(|_| AppError::Internal("Invalid issuing application".into()))?});
+    }
 
     // Exclude terminal-status rows from the write. `revoked` / `failed`
     // are terminal by design (matching `sync_provider_token_to_api_keys`
@@ -947,6 +987,7 @@ pub async fn write_oauth_tokens_to_key(
 
 /// Chat-only token write. The attempt nonce is part of the mutation filter,
 /// so a callback from an older popup cannot activate a retried connection.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn write_chat_oauth_tokens_to_key(
     db: &mongodb::Database,
@@ -958,6 +999,34 @@ pub async fn write_chat_oauth_tokens_to_key(
     token_scopes: Option<&str>,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     app_source: Option<OAuthAppSource>,
+) -> AppResult<bool> {
+    write_chat_oauth_tokens_to_key_with_issuing_app(
+        db,
+        encryption_keys,
+        connection_id,
+        attempt_nonce,
+        access_token,
+        refresh_token,
+        token_scopes,
+        expires_at,
+        app_source,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn write_chat_oauth_tokens_to_key_with_issuing_app(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    connection_id: &str,
+    attempt_nonce: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    token_scopes: Option<&str>,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    app_source: Option<OAuthAppSource>,
+    issuing_app: Option<&crate::models::user_api_key::OAuthIssuingApp>,
 ) -> AppResult<bool> {
     use super::credential_record_service as records;
     let mut selector = doc! {"connection_id":connection_id,"status":{"$nin":["revoked","failed"]}};
@@ -1026,6 +1095,20 @@ pub async fn write_chat_oauth_tokens_to_key(
         "oauth_app_observation",
         oauth_app_observation_expr(app_source, now),
     );
+    if let Some(app) = issuing_app {
+        if refresh_enc.is_none() {
+            set_doc.insert("refresh_token_encrypted", bson::Bson::Null);
+            versions.remove("refresh_token_encrypted");
+            set_doc.insert("secret_context_versions",doc!{"$literal":bson::to_bson(&versions).map_err(|_|AppError::Internal("Invalid version map".into()))?});
+        }
+        if token_scopes.is_none() {
+            set_doc.insert("token_scopes", bson::Bson::Null);
+        }
+        let observation = set_doc
+            .get_document_mut("oauth_app_observation")
+            .map_err(|_| AppError::Internal("Missing OAuth app observation".into()))?;
+        observation.insert("issuing_app", doc!{"$literal":bson::to_bson(app).map_err(|_| AppError::Internal("Invalid issuing application".into()))?});
+    }
 
     let result = super::personal_erasure_service::issuance::key_mutation(
         doc! {"connection_id":connection_id},
@@ -2187,6 +2270,7 @@ pub async fn touch_last_used(db: &mongodb::Database, key_id: &str) {
 
 #[cfg(test)]
 mod tests {
+    use crate::services::credential_record_service::fixtures;
     use chrono::Utc;
     use mongodb::bson::doc;
 
@@ -2318,26 +2402,33 @@ mod tests {
             .await
             .unwrap();
 
+        let token_id = uuid::Uuid::new_v4().to_string();
         db.collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
             .insert_one(UserProviderToken {
                 secret_context_versions: Default::default(),
-                id: uuid::Uuid::new_v4().to_string(),
+                id: token_id.clone(),
                 user_id: org_id.clone(),
                 provider_config_id: provider_id.clone(),
                 connection_id: None,
                 credential_user_id: None,
                 token_type: "oauth2".to_string(),
                 access_token_encrypted: Some(
-                    test_encryption_keys()
-                        .encrypt(b"fixture-access")
-                        .await
-                        .unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        &org_id,
+                        "access_token_encrypted",
+                        b"fixture-access",
+                    )
+                    .await,
                 ),
                 refresh_token_encrypted: Some(
-                    test_encryption_keys()
-                        .encrypt(b"fixture-refresh")
-                        .await
-                        .unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        &org_id,
+                        "refresh_token_encrypted",
+                        b"fixture-refresh",
+                    )
+                    .await,
                 ),
                 token_scopes: Some("openid profile".to_string()),
                 expires_at: None,
@@ -2411,26 +2502,33 @@ mod tests {
             .await
             .unwrap();
 
+        let token_id = uuid::Uuid::new_v4().to_string();
         db.collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
             .insert_one(UserProviderToken {
                 secret_context_versions: Default::default(),
-                id: uuid::Uuid::new_v4().to_string(),
+                id: token_id.clone(),
                 user_id: user_id.clone(),
                 provider_config_id: provider_id.clone(),
                 connection_id: None,
                 credential_user_id: None,
                 token_type: "oauth2".to_string(),
                 access_token_encrypted: Some(
-                    test_encryption_keys()
-                        .encrypt(b"fixture-access")
-                        .await
-                        .unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        &user_id,
+                        "access_token_encrypted",
+                        b"fixture-access",
+                    )
+                    .await,
                 ),
                 refresh_token_encrypted: Some(
-                    test_encryption_keys()
-                        .encrypt(b"fixture-refresh")
-                        .await
-                        .unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        &user_id,
+                        "refresh_token_encrypted",
+                        b"fixture-refresh",
+                    )
+                    .await,
                 ),
                 token_scopes: Some("openid profile".to_string()),
                 expires_at: None,
@@ -2999,6 +3097,10 @@ mod tests {
     ) -> OAuthState {
         let now = Utc::now();
         OAuthState {
+            apex_issuing_app: None,
+            apex_revision: None,
+            launch_proof_hash: None,
+            pending_callback: None,
             history_context: crate::services::service_history::context::current(),
             id: uuid::Uuid::new_v4().to_string(),
             user_id: actor_id.to_string(),
@@ -3040,25 +3142,32 @@ mod tests {
 
     async fn provider_token(user_id: &str, provider_id: &str) -> UserProviderToken {
         let now = Utc::now();
+        let token_id = uuid::Uuid::new_v4().to_string();
         UserProviderToken {
             secret_context_versions: Default::default(),
-            id: uuid::Uuid::new_v4().to_string(),
+            id: token_id.clone(),
             user_id: user_id.to_string(),
             provider_config_id: provider_id.to_string(),
             connection_id: None,
             credential_user_id: None,
             token_type: "oauth2".to_string(),
             access_token_encrypted: Some(
-                test_encryption_keys()
-                    .encrypt(b"fixture-access")
-                    .await
-                    .unwrap(),
+                fixtures::token(
+                    &token_id,
+                    user_id,
+                    "access_token_encrypted",
+                    b"fixture-access",
+                )
+                .await,
             ),
             refresh_token_encrypted: Some(
-                test_encryption_keys()
-                    .encrypt(b"fixture-refresh")
-                    .await
-                    .unwrap(),
+                fixtures::token(
+                    &token_id,
+                    user_id,
+                    "refresh_token_encrypted",
+                    b"fixture-refresh",
+                )
+                .await,
             ),
             token_scopes: Some("openid profile".to_string()),
             expires_at: None,
@@ -3567,7 +3676,6 @@ mod tests {
         };
 
         crate::test_utils::init_test_audit_chain_hmac_key();
-        let encryption_keys = test_encryption_keys();
         let now = Utc::now();
         let user_id = uuid::Uuid::new_v4().to_string();
         let provider_id = uuid::Uuid::new_v4().to_string();
@@ -3601,20 +3709,33 @@ mod tests {
             .unwrap();
 
         // Insert a legacy provider token to sync from.
+        let token_id = uuid::Uuid::new_v4().to_string();
         db.collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
             .insert_one(UserProviderToken {
                 secret_context_versions: Default::default(),
-                id: uuid::Uuid::new_v4().to_string(),
+                id: token_id.clone(),
                 user_id: user_id.clone(),
                 provider_config_id: provider_id.clone(),
                 connection_id: None,
                 credential_user_id: None,
                 token_type: "oauth2".to_string(),
                 access_token_encrypted: Some(
-                    encryption_keys.encrypt(b"legacy-access").await.unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        &user_id,
+                        "access_token_encrypted",
+                        b"legacy-access",
+                    )
+                    .await,
                 ),
                 refresh_token_encrypted: Some(
-                    encryption_keys.encrypt(b"fixture-refresh").await.unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        &user_id,
+                        "refresh_token_encrypted",
+                        b"fixture-refresh",
+                    )
+                    .await,
                 ),
                 token_scopes: Some("legacy".to_string()),
                 expires_at: None,
@@ -4109,10 +4230,14 @@ mod tests {
         let now = Utc::now();
         let connection_id = uuid::Uuid::new_v4().to_string();
         let key_id = uuid::Uuid::new_v4().to_string();
-        let existing_refresh = encryption_keys
-            .encrypt(b"existing-refresh-token")
-            .await
-            .unwrap();
+        let owner = uuid::Uuid::new_v4().to_string();
+        let existing_refresh = fixtures::key(
+            &key_id,
+            &owner,
+            "refresh_token_encrypted",
+            b"existing-refresh-token",
+        )
+        .await;
 
         db.collection::<UserApiKey>(super::COLLECTION_NAME)
             .insert_one(UserApiKey {
@@ -4120,15 +4245,18 @@ mod tests {
                 oauth_app_observation: None,
                 credential_source: None,
                 id: key_id.clone(),
-                user_id: uuid::Uuid::new_v4().to_string(),
+                user_id: owner.clone(),
                 label: "preserve-on-reauth".to_string(),
                 credential_type: "oauth2".to_string(),
                 credential_encrypted: None,
                 access_token_encrypted: Some(
-                    encryption_keys
-                        .encrypt(b"previous-access-token")
-                        .await
-                        .unwrap(),
+                    fixtures::key(
+                        &key_id,
+                        &owner,
+                        "access_token_encrypted",
+                        b"previous-access-token",
+                    )
+                    .await,
                 ),
                 refresh_token_encrypted: Some(existing_refresh.clone()),
                 token_scopes: Some("openid profile email".to_string()),
@@ -4243,26 +4371,33 @@ mod tests {
             .await
             .unwrap();
 
+        let token_id = uuid::Uuid::new_v4().to_string();
         db.collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
             .insert_one(UserProviderToken {
                 secret_context_versions: Default::default(),
-                id: uuid::Uuid::new_v4().to_string(),
+                id: token_id.clone(),
                 user_id: user_id.clone(),
                 provider_config_id: provider_id.clone(),
                 connection_id: None,
                 credential_user_id: None,
                 token_type: "oauth2".to_string(),
                 access_token_encrypted: Some(
-                    test_encryption_keys()
-                        .encrypt(b"fixture-access")
-                        .await
-                        .unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        &user_id,
+                        "access_token_encrypted",
+                        b"fixture-access",
+                    )
+                    .await,
                 ),
                 refresh_token_encrypted: Some(
-                    test_encryption_keys()
-                        .encrypt(b"fixture-refresh")
-                        .await
-                        .unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        &user_id,
+                        "refresh_token_encrypted",
+                        b"fixture-refresh",
+                    )
+                    .await,
                 ),
                 token_scopes: Some("read".to_string()),
                 expires_at: None,
@@ -4315,7 +4450,6 @@ mod tests {
         };
 
         crate::test_utils::init_test_audit_chain_hmac_key();
-        let encryption_keys = test_encryption_keys();
         let now = Utc::now();
         let user_id = uuid::Uuid::new_v4().to_string();
         let provider_id = uuid::Uuid::new_v4().to_string();
@@ -4328,20 +4462,33 @@ mod tests {
             .await
             .unwrap();
 
+        let token_id = uuid::Uuid::new_v4().to_string();
         db.collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
             .insert_one(UserProviderToken {
                 secret_context_versions: Default::default(),
-                id: uuid::Uuid::new_v4().to_string(),
+                id: token_id.clone(),
                 user_id: user_id.clone(),
                 provider_config_id: provider_id.clone(),
                 connection_id: None,
                 credential_user_id: None,
                 token_type: "oauth2".to_string(),
                 access_token_encrypted: Some(
-                    encryption_keys.encrypt(b"refresh-access").await.unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        &user_id,
+                        "access_token_encrypted",
+                        b"refresh-access",
+                    )
+                    .await,
                 ),
                 refresh_token_encrypted: Some(
-                    encryption_keys.encrypt(b"fixture-refresh").await.unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        &user_id,
+                        "refresh_token_encrypted",
+                        b"fixture-refresh",
+                    )
+                    .await,
                 ),
                 token_scopes: Some("read".to_string()),
                 expires_at: None,
@@ -5282,10 +5429,13 @@ mod tests {
         let mut token = provider_token(&user_id, &provider_id).await;
         token.token_type = "api_key".to_string();
         token.api_key_encrypted = Some(
-            test_encryption_keys()
-                .encrypt(b"fixture-api-key")
-                .await
-                .unwrap(),
+            fixtures::token(
+                &token.id,
+                &token.user_id,
+                "api_key_encrypted",
+                b"fixture-api-key",
+            )
+            .await,
         );
         token.access_token_encrypted = None;
         token.refresh_token_encrypted = None;
