@@ -213,6 +213,20 @@ describe("WebDeviceLogin", () => {
     deviceState.request = nativeRequest;
   }
 
+  it.each([false, true])("keeps the frontend QR usable by installed scanners when coarse pointer is %s", async (coarse) => {
+    pendingNativeRequest();
+    coarsePointer = coarse;
+    render(<WebDeviceLogin isOpen allowAppHandoff />);
+    await screen.findByAltText("QR code to continue with the NyxID app");
+    expect(mockQrToDataURL).toHaveBeenCalledWith(
+      nativeRequest.verification_uri_complete, expect.anything(),
+    );
+    expect(mockQrToDataURL).not.toHaveBeenCalledWith(
+      nativeRequest.app_verification_uri, expect.anything(),
+    );
+    expect(mockStart).not.toHaveBeenCalled();
+  });
+
   it("only the ready opted-in mobile QR opens a confirmation, without a direct QR href", async () => {
     pendingNativeRequest();
     const user = userEvent.setup();
@@ -287,7 +301,7 @@ describe("WebDeviceLogin", () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Open NyxID app from QR code" }));
     mockQrToDataURL.mockImplementationOnce(() => new Promise<string>((resolve) => { finishNext = resolve; }));
-    deviceState.request = { ...nativeRequest, user_code: "JKMN-PQRS", app_verification_uri: "https://api.example/login/device?user_code=JKMN-PQRS" };
+    deviceState.request = { ...nativeRequest, user_code: "JKMN-PQRS", verification_uri_complete: "https://id.example/login/device?user_code=JKMN-PQRS", app_verification_uri: "https://api.example/login/device?user_code=JKMN-PQRS" };
     rerender(<WebDeviceLogin isOpen allowAppHandoff />);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
@@ -391,7 +405,7 @@ describe("WebDeviceLogin", () => {
     expect(qr.closest("button")).toBeNull();
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
     expect(mockQrToDataURL).toHaveBeenCalledWith(
-      deviceState.request.app_verification_uri ?? deviceState.request.verification_uri_complete,
+      deviceState.request.verification_uri_complete,
       expect.anything(),
     );
   });

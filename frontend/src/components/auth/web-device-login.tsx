@@ -71,7 +71,9 @@ export function WebDeviceLogin({
   const isOpen = controlledOpen ?? internalOpen;
   const appLink = allowAppHandoff ? deviceLogin.request?.app_verification_uri : undefined;
   const isCoarsePointer = useMediaQuery("(pointer: coarse)");
-  const qrPayload = appLink ?? deviceLogin.request?.verification_uri_complete;
+  // Installed scanners may trust the frontend without the native app-link host.
+  // The explicit same-device handoff continues to use appLink separately.
+  const qrPayload = deviceLogin.request?.verification_uri_complete;
   const qrDataUrl = qrImage?.payload === qrPayload ? qrImage?.dataUrl : null;
   const canHandoff = Boolean(isOpen && isCoarsePointer && appLink && qrDataUrl &&
     deviceLogin.phase === "pending" && deviceLogin.remainingSeconds !== 0);

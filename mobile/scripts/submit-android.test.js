@@ -13,6 +13,7 @@ test("Play receipt uses the committed upload even if the selected AAB changes on
     "ci-package-size.js",
     "lib/artifact-size.js",
     "lib/load-env.js",
+    "lib/login-api-origins.js",
   ]) {
     const dest = path.join(dir, "scripts", name);
     fs.mkdirSync(path.dirname(dest), { recursive: true });

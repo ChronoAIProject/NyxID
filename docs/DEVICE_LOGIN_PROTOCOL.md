@@ -18,9 +18,10 @@ for HTTP response shapes.
   must be drained before eight-character v2 issuance. Both readers remain.
   Normalize case, separators and I/L→1, O→0, U→V. Ambiguous retained matches in
   either collection fail closed. Reservations survive insertion failures until TTL.
-- Only `/login` → Continue with the NyxID app (including the `/login` MFA app
-  option) opts into the optional server-returned `app_verification_uri` for QR
-  payloads. It is built from origin-only HTTPS `BASE_URL` and
+- Scannable browser QR payloads use the existing `verification_uri_complete`
+  on the configured frontend origin. Only `/login` → Continue with the NyxID app
+  (including the `/login` MFA app option) opts into a separate handoff using the
+  optional server-returned `app_verification_uri`. It is built from origin-only HTTPS `BASE_URL` and
   `/login/device?user_code=…` only when Apple or Android identity is configured
   and frontend/API origins differ. Configuration does not prove OS association.
   On coarse-pointer devices, only tapping the ready, live QR button opens the
@@ -30,7 +31,7 @@ for HTTP response shapes.
   on request creation, regeneration, mount, polling or resume. The dialog binds
   the exact request object and URL; tap/confirmation recheck the original deadline.
   Close, expiry, terminal state, replacement or eligibility loss retire it.
-  Fine-pointer `/login` keeps a plain native QR for external scanning. Every
+  Fine-pointer `/login` keeps a plain frontend verification QR for external scanning. Every
   non-opted-in consumer, including `/login/device`, `/login/agent-key` request-bound
   verification and onboarding, uses `verification_uri_complete` with no web
   handoff. External scans remain OS-dependent. There is no installation detection
