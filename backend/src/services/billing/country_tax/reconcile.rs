@@ -262,6 +262,10 @@ fn operation(
             .to_string(),
     })
 }
+fn policy_matches_operation(op: &CountryTaxOperation, policy: &CountryTaxPolicy) -> bool {
+    policy.tax_code.as_deref() == Some(op.tax_code.as_str())
+        && op.expected_rate_percent.parse::<Credits>().ok() == policy.expected_rate_percent
+}
 fn operation_context_matches(op: &CountryTaxOperation, config: &LagoTaxConfig) -> bool {
     config.customer["external_id"].as_str() == Some(op.customer_external_id.as_str())
         && config.customer["lago_id"].as_str() == Some(op.expected_customer_id.as_str())
@@ -400,8 +404,7 @@ async fn receipt(
         }
         return Err(claim::unavailable());
     }
-    let policy_current = p.tax_code.as_deref() == Some(op.tax_code.as_str())
-        && op.expected_rate_percent.parse::<Credits>().ok() == p.expected_rate_percent;
+    let policy_current = policy_matches_operation(&op, p);
     if !snapshot_current || !policy_current || r.outcome != "applied" {
         return receipt_conflict(db, c, key).await;
     }
@@ -574,21 +577,22 @@ async fn evaluate(
         publish(db, c, next, false, key).await?;
         return Ok(());
     }
-    if let Some(op) = c.state.pending_operation.as_ref() {
-        if !operation_context_matches(op, &config)
-            || (committed_refresh_pending && !exact_code(&customer, p))
-            || (!committed_refresh_pending && !customer.is_empty())
-        {
-            let next = status(
-                c,
-                Status::TaxConfigConflict,
-                "immutable_pending_context_or_operator_change",
-            );
-            publish(db, c, next, false, key).await?;
-            return Ok(());
-        }
-    }
     let covered = full_plan_coverage(&config)?;
+    if let Some(op) = c.state.pending_operation.as_ref()
+        && (!operation_context_matches(op, &config)
+            || !policy_matches_operation(op, p)
+            || (!committed_refresh_pending && covered)
+            || (committed_refresh_pending && !exact_code(&customer, p))
+            || (!committed_refresh_pending && !customer.is_empty()))
+    {
+        let next = status(
+            c,
+            Status::TaxConfigConflict,
+            "immutable_pending_context_or_operator_change",
+        );
+        publish(db, c, next, false, key).await?;
+        return Ok(());
+    }
     if covered && c.state.pending_operation.is_none() {
         return ready(
             db,
@@ -814,10 +818,7 @@ async fn reconcile_before(
         .collection::<State>(COLLECTION_NAME)
         .find_one(doc! {"owner_id":owner})
         .await?;
-    if current
-        .as_ref()
-        .is_none_or(|value| value.revision != c.state.revision)
-    {
+    if current.as_ref().map_or(0, |value| value.revision) != c.state.revision {
         // A human save/hold won after acquisition. Never replace its decision
         // with this evaluation's error; publication also checks revision/token.
         if !c.uncertain_write {
@@ -1062,6 +1063,8 @@ pub(crate) async fn reverify(
                     //404 cannot consume an immutable operation. Unchanged,
                     // unverified SG eligibility can resume that exact request.
                     pending_same_context = operation_context_matches(&op, &config)
+                        && policy_matches_operation(&op, policy)
+                        && !full_plan_coverage(&config)?
                         && state::country(c.profile.as_ref()).as_deref() == Some("SG")
                         && validated_config(&c, policy, &config).is_ok()
                         && c.state.managed_country.is_none()

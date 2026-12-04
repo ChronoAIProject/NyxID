@@ -970,8 +970,9 @@ BuyerDetailsV1 capture fills an absent canonical address. Terminal skips and
 Legacy orders with no canonical country become `missing_billing_country`;
 raw order country is never a fallback. A newer human save supersedes pending
 capture in its own transaction. An unchanged-country edit advances the evaluated
-profile version without a tax outage. Replacing any verified country requires
-review, including after subsequent edits to the same replacement country.
+profile version without a tax outage. Replacing any verified or managed country
+requires immediate review, including after subsequent edits to the same
+replacement country.
 
 Before the external Lago credit-purchase call, NyxID commits unresolved readiness
 and invalidates tax/Stripe usage verification. A Lago `wallet.updated` can expose
@@ -1013,8 +1014,10 @@ activating the NyxID flag. Missing, old, mixed or unverified capability remains
 NyxID persists the complete immutable operation before POST. Receipt GET is
 read-only. A 404 observes current absence and cannot prove a prior POST will not
 commit: after the quiet interval, retry uses the same operation ID and identical
-payload. This rule also applies to administrator reverify after quiet expiry
-and qualified readback: a changed context retains the exact operation, hold and
+payload only while the original tax code/rate policy still matches and no full
+plan/charge tax coverage has been added. Policy drift or new full coverage holds
+the immutable operation without another POST. This rule also applies to
+administrator reverify after quiet expiry and qualified readback: a changed context retains the exact operation, hold and
 managed provenance and returns recoverable 409
 `pending_operation_receipt_not_definitive`. Only a definitive matched committed
 receipt can consume the operation, after recording any applied SG provenance.

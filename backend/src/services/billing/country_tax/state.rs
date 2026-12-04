@@ -145,7 +145,9 @@ pub(crate) async fn profile_changed_in_session(
         );
         state.status = if held {
             state.status
-        } else if state.verified_country.is_some() && state.verified_country != next_country {
+        } else if (state.verified_country.is_some() && state.verified_country != next_country)
+            || (state.managed_country.is_some() && state.managed_country != next_country)
+        {
             Status::CountryChangeReviewRequired
         } else if next_country.is_none() {
             Status::MissingBillingCountry
