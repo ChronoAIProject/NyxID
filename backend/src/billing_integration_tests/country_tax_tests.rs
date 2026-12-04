@@ -1399,11 +1399,29 @@ async fn country_definitive_receipt_readback_error_keeps_provenance_without_quie
     );
     let after = f.state().await;
     assert_eq!(after.status, Status::ProviderRetryPending);
-    assert_eq!(after.pending_operation, Some(op));
+    assert_eq!(after.pending_operation, Some(op.clone()));
     assert_eq!(after.managed_country.as_deref(), Some("SG"));
     assert_eq!(after.managed_tax_code.as_deref(), Some("sg_gst_9"));
     f.claim_released().await;
-    f.remote.lock().unwrap().customer_status = None;
+    // A later acquisition (or process restart) must retain the durable
+    // matching-receipt knowledge even if receipt GET itself is now unavailable.
+    f.remote.lock().unwrap().receipt_status = Some(503);
+    f.expire_retry().await;
+    assert!(
+        country_tax::reconcile_owner(&f.db, &f.lago, &f.owner, &f.policy, &f.key, 900)
+            .await
+            .is_err()
+    );
+    let repeated = f.state().await;
+    assert_eq!(repeated.pending_operation, Some(op));
+    assert_eq!(repeated.managed_country.as_deref(), Some("SG"));
+    assert!(repeated.next_retry_at.unwrap() < Utc::now() + Duration::seconds(70));
+    f.claim_released().await;
+    {
+        let mut remote = f.remote.lock().unwrap();
+        remote.customer_status = None;
+        remote.receipt_status = None;
+    }
     f.expire_retry().await;
     f.run().await;
     assert_eq!(f.state().await.status, Status::Ready);

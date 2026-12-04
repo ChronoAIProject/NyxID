@@ -74,14 +74,23 @@ async fn acquire(db: &Database, owner: &str, force: bool) -> AppResult<Option<Cl
                 claim::release_in_session(db, tx, owner, token).await?;
                 return Ok(None);
             }
-            let existing_uncertain_operation = value.pending_operation.is_some();
+            // With a pending operation, matching managed provenance is written
+            // only by remember_receipt after exact receipt/request validation.
+            // A new operation cannot be created over managed provenance: the
+            // managed-tax guard holds first, or admin baseline recovery clears
+            // it before reevaluation. Retain receipt knowledge across claims.
+            let receipt_known = value.pending_operation.as_ref().is_some_and(|op| {
+                value.managed_country.as_deref() == Some(op.expected_customer_country.as_str())
+                    && value.managed_tax_code.as_deref() == Some(op.tax_code.as_str())
+            });
+            let existing_uncertain_operation = value.pending_operation.is_some() && !receipt_known;
             Ok(Some(Claim {
                 token: (*token).clone(),
                 state: value,
                 profile,
                 wallet,
                 uncertain_write: existing_uncertain_operation,
-                receipt_known: false,
+                receipt_known,
             }))
         })
     })
