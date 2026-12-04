@@ -1261,10 +1261,20 @@ async fn country_admin_read_error_paths_always_release_common_claim() {
         }
         for _ in 0..2 {
             let error = f.reverify().await.unwrap_err();
-            assert!(
-                matches!(error, AppError::BillingProviderUnavailable(_)),
-                "{mode} must return the intended provider read error, not leaked claim contention: {error:?}"
-            );
+            if matches!(mode, "customer_tax_shape" | "plan_shape") {
+                // Malformed policy is a failed qualified baseline, not a
+                // transport failure. Require its exact controlled refusal.
+                assert!(
+                    matches!(error, AppError::Conflict(ref reason)
+                    if reason == "Verify or correct the provider tax policy before reverify"),
+                    "{mode}: {error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(error, AppError::BillingProviderUnavailable(_)),
+                    "{mode} must return the intended provider read error, not leaked claim contention: {error:?}"
+                );
+            }
             f.claim_released().await;
             assert_eq!(f.state().await.status, Status::TaxConfigConflict);
         }
