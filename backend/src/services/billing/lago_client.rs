@@ -177,6 +177,7 @@ pub trait LagoApi: Send + Sync {
     async fn country_tax_receipt(
         &self,
         _operation_id: &str,
+        _customer_external_id: &str,
         _policy: &super::country_tax::CountryTaxPolicy,
     ) -> Result<
         Option<crate::models::billing_country_tax_state::CountryTaxReceipt>,
@@ -931,12 +932,14 @@ impl LagoApi for LagoClient {
     async fn country_tax_receipt(
         &self,
         operation_id: &str,
+        customer_external_id: &str,
         policy: &super::country_tax::CountryTaxPolicy,
     ) -> Result<
         Option<crate::models::billing_country_tax_state::CountryTaxReceipt>,
         super::country_tax::TaxAssignmentError,
     > {
-        self.assignment_receipt(operation_id, policy).await
+        self.assignment_receipt(operation_id, customer_external_id, policy)
+            .await
     }
     async fn assign_country_tax(
         &self,

@@ -84,6 +84,7 @@ pub(crate) struct Stripe {
     pub(super) lago_secret: Zeroizing<String>,
     pub(super) settings: StripeSettings,
     pub(super) country_tax: super::country_tax::CountryTaxPolicy,
+    pub(super) country_tax_ttl_secs: u64,
     return_url: String,
 }
 
@@ -213,8 +214,13 @@ pub(super) struct EventObject {
 }
 
 impl Stripe {
-    pub(crate) fn with_country_tax(mut self, policy: super::country_tax::CountryTaxPolicy) -> Self {
+    pub(crate) fn with_country_tax(
+        mut self,
+        policy: super::country_tax::CountryTaxPolicy,
+        ttl_secs: u64,
+    ) -> Self {
         self.country_tax = policy;
+        self.country_tax_ttl_secs = ttl_secs;
         self
     }
 
@@ -275,6 +281,7 @@ impl Stripe {
             settings,
             return_url: return_url.into(),
             country_tax: Default::default(),
+            country_tax_ttl_secs: 900,
         })
     }
 

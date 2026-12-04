@@ -29,6 +29,8 @@ struct Claim {
     state: State,
     profile: Option<BillingProfile>,
     wallet: BillingWallet,
+    uncertain_write: bool,
+    receipt_known: bool,
 }
 async fn acquire(db: &Database, owner: &str, force: bool) -> AppResult<Option<Claim>> {
     let token = uuid::Uuid::new_v4().to_string();
@@ -72,11 +74,14 @@ async fn acquire(db: &Database, owner: &str, force: bool) -> AppResult<Option<Cl
                 claim::release_in_session(db, tx, owner, token).await?;
                 return Ok(None);
             }
+            let existing_uncertain_operation = value.pending_operation.is_some();
             Ok(Some(Claim {
                 token: (*token).clone(),
                 state: value,
                 profile,
                 wallet,
+                uncertain_write: existing_uncertain_operation,
+                receipt_known: false,
             }))
         })
     })
@@ -98,7 +103,7 @@ async fn publish(
 async fn publish_with_actor(
     db: &Database,
     c: &mut Claim,
-    mut next: State,
+    next: State,
     quiet: bool,
     key: &[u8],
     actor: Option<(&crate::services::audit_service::AuditActor, &str)>,
@@ -111,27 +116,27 @@ async fn publish_with_actor(
         // competes with expiry/reacquisition. Reading the claim alone is unsafe.
         let own=db.collection::<Document>(crate::models::billing_lago_customer_claim::COLLECTION_NAME).update_one(
             doc! {"_id":&old.owner_id,"token":*token},doc! {"$inc":{"completion_fence":1_i64}}).session(&mut *tx).await?;
-        if own.matched_count!=1{return Ok(false)}
+        if own.matched_count!=1{return Ok(None)}
         let current=db.collection::<State>(COLLECTION_NAME).find_one(doc! {"owner_id":&old.owner_id}).session(&mut *tx).await?;
-        if current.as_ref().is_some_and(|s|s.revision!=old.revision){return Ok(false)}
+        if current.as_ref().is_some_and(|s|s.revision!=old.revision){return Ok(None)}
         let live=db.collection::<Document>("users").update_one(doc! {"_id":&old.owner_id,"is_active":{"$ne":false},"credit_funding_deleting":{"$ne":true}},doc! {"$inc":{"billing_profile_fence":1_i64}}).session(&mut *tx).await?;
-        if live.matched_count!=1{return Ok(false)}
-        state::save_state(db,tx,(*next).clone(),key).await?;
+        if live.matched_count!=1{return Ok(None)}
+        let stored=state::save_state(db,tx,(*next).clone(),key).await?;
         if let Some((actor,reason))=actor {
             crate::services::audit_service::log_actor_event_in_session(db,tx,key,actor,"billing_country_tax_reverify_requested",
                 serde_json::json!({"owner_id":old.owner_id,"previous_status":old.status,"previous_managed_country":old.managed_country,"previous_managed_tax_code":old.managed_tax_code,"reason":reason})).await?;
         }
         if !quiet{claim::release_in_session(db,tx,&old.owner_id,token).await?;}
-        Ok(true)
+        Ok(Some(stored))
     })).await?;
-    if written {
-        next.revision += 1;
-        c.state = next;
+    if let Some(stored) = written {
+        c.state = stored;
+        return Ok(true);
     }
-    if !written && !quiet {
+    if !quiet {
         claim::release(db, &c.wallet.owner_id, &c.token).await?;
     }
-    Ok(written)
+    Ok(false)
 }
 fn status(c: &Claim, value: Status, reason: &str) -> State {
     let mut next = c.state.clone();
@@ -141,7 +146,15 @@ fn status(c: &Claim, value: Status, reason: &str) -> State {
     next.evaluated_profile_version = c.profile.as_ref().map_or(0, |p| p.version);
     next.country = state::country(c.profile.as_ref());
     next.pending_checkout_id = None;
-    next.next_retry_at = Some(Utc::now() + Duration::seconds(60));
+    next.next_retry_at = match value {
+        Status::PendingEvaluation | Status::ProviderRetryPending => {
+            Some(Utc::now() + Duration::seconds(60))
+        }
+        Status::TaxAssignmentUnsupported | Status::PolicyMisconfigured => {
+            Some(Utc::now() + Duration::seconds(300))
+        }
+        _ => None,
+    };
     next
 }
 fn taxes_at(value: &Value) -> AppResult<Vec<(String, Credits)>> {
@@ -270,7 +283,16 @@ async fn ready(
     next.pending_operation = None;
     next.verified_country = next.country.clone();
     next.effective_tax_fingerprint = Some(profile.fingerprint);
-    next.next_retry_at = Some(Utc::now() + Duration::seconds(ttl.min(900) as i64));
+    next.next_retry_at = Some(
+        Utc::now()
+            .checked_add_signed(
+                Duration::try_seconds(
+                    i64::try_from(ttl.max(900)).map_err(|_| claim::unavailable())?,
+                )
+                .ok_or_else(claim::unavailable)?,
+            )
+            .ok_or_else(claim::unavailable)?,
+    );
     next.attempts = 0;
     if managed {
         next.managed_country = Some("SG".into());
@@ -283,66 +305,48 @@ async fn ready(
     publish(db, c, next, false, key).await?;
     Ok(())
 }
-async fn receipt(
+fn held(status: Status) -> bool {
+    matches!(
+        status,
+        Status::CountryChangeReviewRequired
+            | Status::TaxConfigConflict
+            | Status::EuAutoTaxGuardHeld
+    )
+}
+async fn remember_receipt(
     db: &Database,
-    lago: &dyn LagoApi,
     c: &mut Claim,
-    p: &CountryTaxPolicy,
-    r: CountryTaxReceipt,
+    r: &CountryTaxReceipt,
     key: &[u8],
-    ttl: u64,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let op = c
         .state
         .pending_operation
         .as_ref()
         .ok_or_else(claim::unavailable)?;
-    if &r.request != op || r.draft_refresh_pending {
+    if r.request != *op
+        || !matches!(
+            r.outcome.as_str(),
+            "applied" | "conflict_existing" | "conflict_context"
+        )
+    {
         return Err(claim::unavailable());
     }
-    let config = lago
-        .tax_config(
-            &c.wallet.lago_customer_id,
-            c.wallet
-                .lago_subscription_id
-                .as_deref()
-                .ok_or_else(claim::unavailable)?,
-        )
-        .await?;
-    validated_config(c, p, &config)?;
-    let actual = taxes_at(&config.customer)?;
-    let snapshot_current = state::country(c.profile.as_ref()).as_deref() == Some("SG")
-        && c.state.evaluated_profile_version == c.profile.as_ref().map_or(0, |p| p.version);
-    if r.outcome == "applied"
-        && snapshot_current
-        && operation_context_matches(op, &config)
-        && actual.len() == 1
-        && actual[0].0 == op.tax_code
-        && actual[0].1
-            == op
-                .expected_rate_percent
-                .parse()
-                .map_err(|_| claim::unavailable())?
-    {
-        return ready(db, lago, c, "sg_gst_auto_assigned", true, key, ttl).await;
+    c.receipt_known = true;
+    c.uncertain_write = false; // Future tax mutation under this immutable ID is settled.
+    if r.outcome == "applied" {
+        let mut next = c.state.clone();
+        next.managed_country = Some(op.expected_customer_country.clone());
+        next.managed_tax_code = Some(op.tax_code.clone());
+        if next.managed_country != c.state.managed_country
+            || next.managed_tax_code != c.state.managed_tax_code
+        {
+            return publish(db, c, next, true, key).await;
+        }
     }
-    if r.outcome == "conflict_existing"
-        && snapshot_current
-        && operation_context_matches(op, &config)
-        && !actual.is_empty()
-        && c.state.managed_tax_code.is_none()
-    {
-        return ready(
-            db,
-            lago,
-            c,
-            "preserved_operator_customer_tax_override",
-            false,
-            key,
-            ttl,
-        )
-        .await;
-    }
+    Ok(true)
+}
+async fn receipt_conflict(db: &Database, c: &mut Claim, key: &[u8]) -> AppResult<()> {
     let mut next = status(
         c,
         Status::TaxConfigConflict,
@@ -353,6 +357,75 @@ async fn receipt(
     publish(db, c, next, false, key).await?;
     Ok(())
 }
+async fn receipt(
+    db: &Database,
+    lago: &dyn LagoApi,
+    c: &mut Claim,
+    p: &CountryTaxPolicy,
+    r: CountryTaxReceipt,
+    key: &[u8],
+    ttl: u64,
+) -> AppResult<()> {
+    if !remember_receipt(db, c, &r, key).await? {
+        return Ok(());
+    }
+    let op = c
+        .state
+        .pending_operation
+        .as_ref()
+        .ok_or_else(claim::unavailable)?
+        .clone();
+    let snapshot_current = state::country(c.profile.as_ref()).as_deref()
+        == Some(op.expected_customer_country.as_str())
+        && c.state.evaluated_profile_version == c.profile.as_ref().map_or(0, |p| p.version);
+    if r.draft_refresh_pending {
+        if !snapshot_current || r.outcome != "applied" {
+            let mut next = status(
+                c,
+                Status::TaxConfigConflict,
+                "committed_refresh_context_changed",
+            );
+            next.effective_tax_fingerprint = None;
+            publish(db, c, next, false, key).await?;
+            return Ok(());
+        }
+        return Err(claim::unavailable());
+    }
+    let policy_current = p.tax_code.as_deref() == Some(op.tax_code.as_str())
+        && op.expected_rate_percent.parse::<Credits>().ok() == p.expected_rate_percent;
+    if !snapshot_current || !policy_current || r.outcome != "applied" {
+        return receipt_conflict(db, c, key).await;
+    }
+    let config = lago
+        .tax_config(
+            &c.wallet.lago_customer_id,
+            c.wallet
+                .lago_subscription_id
+                .as_deref()
+                .ok_or_else(claim::unavailable)?,
+        )
+        .await?;
+    if validated_config(c, p, &config).is_err() {
+        return receipt_conflict(db, c, key).await;
+    }
+    let actual = match taxes_at(&config.customer) {
+        Ok(v) => v,
+        Err(_) => return receipt_conflict(db, c, key).await,
+    };
+    if r.outcome == "applied"
+        && operation_context_matches(&op, &config)
+        && actual.len() == 1
+        && actual[0].0 == op.tax_code
+        && actual[0].1
+            == op
+                .expected_rate_percent
+                .parse()
+                .map_err(|_| claim::unavailable())?
+    {
+        return ready(db, lago, c, "sg_gst_auto_assigned", true, key, ttl).await;
+    }
+    receipt_conflict(db, c, key).await
+}
 async fn evaluate(
     db: &Database,
     lago: &dyn LagoApi,
@@ -361,6 +434,10 @@ async fn evaluate(
     key: &[u8],
     ttl: u64,
 ) -> AppResult<()> {
+    if held(c.state.status) {
+        claim::release(db, &c.wallet.owner_id, &c.token).await?;
+        return Ok(());
+    }
     if !p.valid() {
         let next = status(c, Status::PolicyMisconfigured, "policy_misconfigured");
         publish(db, c, next, false, key).await?;
@@ -390,7 +467,10 @@ async fn evaluate(
     // Recovery ALWAYS observes the SAME operation receipt before a new decision.
     let mut committed_refresh_pending = false;
     if let Some(op) = c.state.pending_operation.clone() {
-        match lago.country_tax_receipt(&op.operation_id, p).await {
+        match lago
+            .country_tax_receipt(&op.operation_id, &op.customer_external_id, p)
+            .await
+        {
             Ok(Some(r)) if !r.draft_refresh_pending => {
                 taxes::invalidate_owner(db, &c.wallet.owner_id).await?;
                 return receipt(db, lago, c, p, r, key, ttl).await;
@@ -398,6 +478,9 @@ async fn evaluate(
             Ok(Some(r)) => {
                 if r.request != op || r.outcome != "applied" {
                     return Err(claim::unavailable());
+                }
+                if !remember_receipt(db, c, &r, key).await? {
+                    return Ok(());
                 }
                 committed_refresh_pending = true;
                 // GET stays read-only. Only an exact POST replay or the provider
@@ -419,15 +502,16 @@ async fn evaluate(
     }
     let country = state::country(c.profile.as_ref());
     if country.is_none() {
-        let next = status(c, Status::MissingBillingCountry, "missing_billing_country");
+        let next = if c.state.pending_operation.is_some() {
+            status(
+                c,
+                Status::TaxConfigConflict,
+                "immutable_pending_country_missing",
+            )
+        } else {
+            status(c, Status::MissingBillingCountry, "missing_billing_country")
+        };
         publish(db, c, next, false, key).await?;
-        return Ok(());
-    }
-    if matches!(
-        c.state.status,
-        Status::CountryChangeReviewRequired | Status::TaxConfigConflict
-    ) {
-        claim::release(db, &c.wallet.owner_id, &c.token).await?;
         return Ok(());
     }
     let config = lago
@@ -456,23 +540,30 @@ async fn evaluate(
     if config.customer["country"].as_str() != country.as_deref() {
         let next = status(
             c,
-            Status::ProviderRetryPending,
+            if c.state.pending_operation.is_some() {
+                Status::TaxConfigConflict
+            } else {
+                Status::ProviderRetryPending
+            },
             "canonical_country_sync_pending",
         );
         publish(db, c, next, false, key).await?;
         return Ok(());
     }
     let customer = taxes_at(&config.customer)?;
-    if let Some(managed) = &c.state.managed_tax_code {
-        if customer.len() != 1 || customer[0].0 != *managed {
-            let next = status(
-                c,
-                Status::TaxConfigConflict,
-                "managed_tax_removed_or_changed",
-            );
-            publish(db, c, next, false, key).await?;
-            return Ok(());
-        }
+    if let Some(managed) = &c.state.managed_tax_code
+        && (customer.len() != 1
+            || customer[0].0 != *managed
+            || (p.tax_code.as_deref() == Some(managed.as_str())
+                && p.expected_rate_percent != Some(customer[0].1)))
+    {
+        let next = status(
+            c,
+            Status::TaxConfigConflict,
+            "managed_tax_removed_or_changed",
+        );
+        publish(db, c, next, false, key).await?;
+        return Ok(());
     }
     if let Some(op) = c.state.pending_operation.as_ref() {
         if !operation_context_matches(op, &config)
@@ -523,7 +614,9 @@ async fn evaluate(
             db,
             lago,
             c,
-            if exact_code(&customer, p) {
+            if c.state.managed_tax_code.is_some() {
+                "sg_gst_auto_assigned"
+            } else if exact_code(&customer, p) {
                 "sg_customer_already_assigned"
             } else {
                 "preserved_operator_customer_tax_override"
@@ -565,7 +658,17 @@ async fn evaluate(
         publish(db, c, next, false, key).await?;
         return Ok(());
     }
-    if !p.auth_configured() || !lago.country_tax_capability(p).await.unwrap_or(false) {
+    let capable = if p.auth_configured() {
+        lago.country_tax_capability(p).await
+    } else {
+        Err(TaxAssignmentError::Unsupported)
+    };
+    let capable = match capable {
+        Ok(value) => value,
+        Err(TaxAssignmentError::Unsupported) => false,
+        Err(_) => return Err(claim::unavailable()),
+    };
+    if !capable {
         let next = status(
             c,
             Status::TaxAssignmentUnsupported,
@@ -578,6 +681,7 @@ async fn evaluate(
     let definition = lago.country_tax_definition(code).await?;
     let valid = definition.as_ref().is_some_and(|t| {
         t["code"] == code
+            && t["applied_to_organization"] == false
             && t.get("rate")
                 .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
                 .and_then(|s| s.parse::<Credits>().ok())
@@ -623,6 +727,9 @@ async fn evaluate(
         return Ok(());
     }
     taxes::invalidate_owner(db, &c.wallet.owner_id).await?;
+    // Exact replay of a committed receipt can repair refresh work but cannot
+    // mutate taxes again. A replay transport failure is therefore readback work.
+    c.uncertain_write = !c.receipt_known;
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         lago.assign_country_tax(&op, p),
@@ -633,12 +740,14 @@ async fn evaluate(
     match result {
         Ok(Ok(r)) => receipt(db, lago, c, p, r, key, ttl).await,
         other => {
-            let quiet = !matches!(
-                other,
-                Ok(Err(
-                    TaxAssignmentError::Definite | TaxAssignmentError::Unsupported
-                ))
-            );
+            let quiet = !c.receipt_known
+                && !matches!(
+                    other,
+                    Ok(Err(
+                        TaxAssignmentError::Definite | TaxAssignmentError::Unsupported
+                    ))
+                );
+            c.uncertain_write = quiet;
             let mut next = status(
                 c,
                 if matches!(other, Ok(Err(TaxAssignmentError::Unsupported))) {
@@ -662,25 +771,80 @@ pub(crate) async fn reconcile_owner(
     key: &[u8],
     ttl: u64,
 ) -> AppResult<()> {
+    reconcile_before(
+        db,
+        lago,
+        owner,
+        p,
+        key,
+        ttl,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+    )
+    .await
+}
+async fn reconcile_before(
+    db: &Database,
+    lago: &dyn LagoApi,
+    owner: &str,
+    p: &CountryTaxPolicy,
+    key: &[u8],
+    ttl: u64,
+    deadline: tokio::time::Instant,
+) -> AppResult<()> {
     if !p.enabled {
         return Ok(());
     }
     let Some(mut c) = acquire(db, owner, false).await? else {
         return Ok(());
     };
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        evaluate(db, lago, &mut c, p, key, ttl),
-    )
-    .await;
+    let result = tokio::time::timeout_at(deadline, evaluate(db, lago, &mut c, p, key, ttl)).await;
     if matches!(result, Ok(Ok(()))) {
         return Ok(());
     }
-    // Conservative timeout also covers interrupted DB/post-write publication.
-    // Retain the common quiet claim and the immutable write-ahead operation.
-    let mut next = status(&c, Status::ProviderRetryPending, "provider_retry_pending");
-    next.next_retry_at = Some(Utc::now() + Duration::seconds(120));
-    publish(db, &mut c, next, true, key).await?;
+    let current = db
+        .collection::<State>(COLLECTION_NAME)
+        .find_one(doc! {"owner_id":owner})
+        .await?;
+    if current
+        .as_ref()
+        .is_none_or(|value| value.revision != c.state.revision)
+    {
+        // A human save/hold won after acquisition. Never replace its decision
+        // with this evaluation's error; publication also checks revision/token.
+        if !c.uncertain_write {
+            claim::release(db, owner, &c.token).await?;
+        }
+        return match result {
+            Ok(Err(error)) => Err(error),
+            _ => Err(claim::unavailable()),
+        };
+    }
+    // Reads cannot acquire an uncertain-write quiet window. Held state is
+    // never released by ordinary error handling; publication also fences a
+    // concurrent human/admin revision change.
+    if held(c.state.status) {
+        if !c.uncertain_write {
+            claim::release(db, owner, &c.token).await?;
+        }
+    } else {
+        let mut next = if c.state.status == Status::Ready
+            && c.state.pending_operation.is_none()
+            && !c.uncertain_write
+        {
+            c.state.clone()
+        } else {
+            status(&c, Status::ProviderRetryPending, "provider_retry_pending")
+        };
+        next.next_retry_at =
+            Some(Utc::now() + Duration::seconds(if c.uncertain_write { 120 } else { 60 }));
+        let quiet = c.uncertain_write;
+        publish(db, &mut c, next, quiet, key).await?;
+        // A lost publication (for example a concurrent human hold) must not
+        // leave a read-only claim active until its120s expiry.
+        if !quiet {
+            claim::release(db, owner, &c.token).await?;
+        }
+    }
     match result {
         Ok(Err(e)) => Err(e),
         _ => Err(claim::unavailable()),
@@ -696,20 +860,58 @@ pub(crate) async fn reconcile_due(
     if !p.enabled {
         return Ok(0);
     }
-    let mut cursor=db.collection::<State>(COLLECTION_NAME).find(doc! {"status":{"$nin":["pending_checkout_capture","country_change_review_required","tax_config_conflict","eu_auto_tax_guard_held"]},"$or":[{"next_retry_at":null},{"next_retry_at":{"$lte":bson::DateTime::now()}}]}).sort(doc! {"status":1,"next_retry_at":1,"_id":1}).limit(64).await?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-    let mut count = 0;
-    while tokio::time::Instant::now() < deadline && super::super::reconcile::continue_reconcile() {
-        let Some(value) = cursor.try_next().await? else {
-            break;
-        };
-        if let Ok(Ok(())) = tokio::time::timeout_at(
-            deadline,
-            reconcile_owner(db, lago, &value.owner_id, p, key, ttl),
-        )
-        .await
+    let mut visited = 0_i64;
+    let mut count = 0_u64;
+    // Equality prefixes use billing_country_tax_due. Human-action states never
+    // enter this queue; lower tiers consume only unused actionable capacity.
+    for status in [
+        "pending_evaluation",
+        "provider_retry_pending",
+        "tax_assignment_unsupported",
+        "policy_misconfigured",
+        "ready",
+    ] {
+        if visited >= 64
+            || tokio::time::Instant::now() >= deadline
+            || !super::super::reconcile::continue_reconcile()
         {
-            count += 1;
+            break;
+        }
+        let mut filter = doc! {"status":status};
+        if matches!(status, "pending_evaluation" | "provider_retry_pending") {
+            filter.insert(
+                "$or",
+                vec![
+                    doc! {"next_retry_at":null},
+                    doc! {"next_retry_at":{"$lte":bson::DateTime::now()}},
+                ],
+            );
+        } else {
+            filter.insert("next_retry_at", doc! {"$lte":bson::DateTime::now()});
+        }
+        let mut cursor = db
+            .collection::<State>(COLLECTION_NAME)
+            .find(filter)
+            .sort(doc! {"next_retry_at":1,"_id":1})
+            .limit(64 - visited)
+            .await?;
+        while visited < 64
+            && tokio::time::Instant::now() < deadline
+            && super::super::reconcile::continue_reconcile()
+        {
+            let Some(value) = cursor.try_next().await? else {
+                break;
+            };
+            visited += 1;
+            // Timeout includes evaluation, then token-qualified cleanup runs;
+            // dropping the entire owner future would leak read-only claims.
+            if reconcile_before(db, lago, &value.owner_id, p, key, ttl, deadline)
+                .await
+                .is_ok()
+            {
+                count += 1;
+            }
         }
     }
     Ok(count)
@@ -725,6 +927,46 @@ pub(crate) struct ReverifyContext<'a> {
     pub key: &'a [u8],
     pub policy: &'a CountryTaxPolicy,
     pub ttl: u64,
+}
+fn qualified_baseline(
+    c: &Claim,
+    policy: &CountryTaxPolicy,
+    config: &LagoTaxConfig,
+) -> AppResult<bool> {
+    if validated_config(c, policy, config).is_err() {
+        return Ok(false);
+    }
+    let canonical = state::country(c.profile.as_ref());
+    if canonical.is_none() || config.customer["country"].as_str() != canonical.as_deref() {
+        return Ok(false);
+    }
+    let customer = taxes_at(&config.customer)?;
+    let entity = taxes_at(&config.billing_entity)?;
+    if canonical.as_deref() != Some("SG")
+        && customer.iter().any(|(code, _)| {
+            Some(code.as_str()) == policy.tax_code.as_deref()
+                || Some(code.as_str()) == c.state.managed_tax_code.as_deref()
+                || c.state
+                    .pending_operation
+                    .as_ref()
+                    .is_some_and(|op| op.tax_code == *code)
+        })
+    {
+        return Ok(false);
+    }
+    // The configured SG code with a different rate is drift, not an operator
+    // exemption. Explicit other customer overrides, including0%, remain valid.
+    if canonical.as_deref() == Some("SG")
+        && customer.iter().any(|(code, rate)| {
+            Some(code.as_str()) == policy.tax_code.as_deref()
+                && Some(*rate) != policy.expected_rate_percent
+        })
+    {
+        return Ok(false);
+    }
+    Ok(!customer.is_empty()
+        || full_plan_coverage(config)?
+        || (canonical.as_deref() == Some("SG") && exact_code(&entity, policy)))
 }
 pub(crate) async fn reverify(
     db: &Database,
@@ -758,61 +1000,110 @@ pub(crate) async fn reverify(
             "Country tax provider work is still active or capture is pending".into(),
         ));
     };
-    if c.state.status == Status::Ready {
-        claim::release(db, owner, &c.token).await?;
-        return Err(AppError::Conflict(
-            "Country tax readiness is not held".into(),
-        ));
-    }
-    let mut next = status(&c, Status::PendingEvaluation, "operator_reverify_requested");
-    next.next_retry_at = None;
-    next.attempts = 0;
-    if c.state.pending_operation.is_none()
-        && (c.state.managed_country.is_some() || c.state.verified_country.is_some())
-    {
-        let result = lago
-            .tax_config(
-                &c.wallet.lago_customer_id,
-                c.wallet
-                    .lago_subscription_id
-                    .as_deref()
-                    .ok_or_else(claim::unavailable)?,
-            )
-            .await;
-        let config = match result {
-            Ok(v) => v,
-            Err(e) => {
-                claim::release(db, owner, &c.token).await?;
-                return Err(e);
-            }
-        };
-        let taxes = taxes_at(&config.customer)?;
-        // Explicit operator recovery accepts only a verified replacement policy,
-        // never an empty post-success tax set or the old SG tax on a foreign buyer.
-        let canonical = state::country(c.profile.as_ref());
-        let qualified = validated_config(&c, policy, &config).is_ok()
-            && config.customer["country"].as_str() == canonical.as_deref()
-            && (full_plan_coverage(&config)?
-                || !taxes.is_empty()
-                    && (canonical.as_deref() == Some("SG") || !exact_code(&taxes, policy)));
-        if !qualified {
-            claim::release(db, owner, &c.token).await?;
+    // All fallible read-only validation is inside this result scope. One exact
+    // token-qualified release handles every error, including parse/DB errors.
+    let result = async {
+        if c.state.status == Status::Ready {
             return Err(AppError::Conflict(
-                "Verify or correct the provider tax policy before reverify".into(),
+                "Country tax readiness is not held".into(),
             ));
         }
-        next.verified_country = None;
-        next.managed_country = None;
-        next.managed_tax_code = None;
-        next.effective_tax_fingerprint = None;
+        let mut pending_same_context = false;
+        if let Some(op) = c.state.pending_operation.clone() {
+            match lago
+                .country_tax_receipt(&op.operation_id, &op.customer_external_id, policy)
+                .await
+            {
+                Err(_) => return Err(claim::unavailable()),
+                Ok(Some(r)) => {
+                    if !remember_receipt(db, &mut c, &r, key).await? {
+                        return Err(AppError::Conflict(
+                            "Country tax state changed during receipt verification".into(),
+                        ));
+                    }
+                    if r.draft_refresh_pending {
+                        return Err(AppError::Conflict(
+                            "Pending draft refresh is incomplete".into(),
+                        ));
+                    }
+                    let mut next = c.state.clone();
+                    next.pending_operation = None;
+                    if r.outcome == "applied" {
+                        next.status = Status::TaxConfigConflict;
+                        next.reason = "definitive_assignment_requires_review".into();
+                        next.effective_tax_fingerprint = None;
+                        next.next_retry_at = None;
+                    }
+                    if !publish(db, &mut c, next, true, key).await? {
+                        return Err(AppError::Conflict(
+                            "Country tax state changed during receipt verification".into(),
+                        ));
+                    }
+                }
+                Ok(None) => {
+                    let config = lago
+                        .tax_config(
+                            &c.wallet.lago_customer_id,
+                            c.wallet
+                                .lago_subscription_id
+                                .as_deref()
+                                .ok_or_else(claim::unavailable)?,
+                        )
+                        .await?;
+                    //404 cannot consume an immutable operation. Unchanged,
+                    // unverified SG eligibility can resume that exact request.
+                    pending_same_context = operation_context_matches(&op, &config)
+                        && state::country(c.profile.as_ref()).as_deref() == Some("SG")
+                        && validated_config(&c, policy, &config).is_ok()
+                        && c.state.managed_country.is_none()
+                        && c.state.verified_country.is_none()
+                        && taxes_at(&config.customer)?.is_empty()
+                        && taxes_at(&config.billing_entity)?.is_empty();
+                    if !pending_same_context {
+                        return Err(AppError::Conflict(
+                            "pending_operation_receipt_not_definitive: Pending operation outcome requires verification before reverify"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        }
+        let needs_baseline = c.state.managed_country.is_some() || c.state.verified_country.is_some();
+        let mut next = status(&c, Status::PendingEvaluation, "operator_reverify_requested");
+        next.next_retry_at = None;
+        next.attempts = 0;
+        if needs_baseline && !pending_same_context {
+            let config = lago
+                .tax_config(
+                    &c.wallet.lago_customer_id,
+                    c.wallet
+                        .lago_subscription_id
+                        .as_deref()
+                        .ok_or_else(claim::unavailable)?,
+                )
+                .await?;
+            if !qualified_baseline(&c, policy, &config)? {
+                return Err(AppError::Conflict(
+                    "Verify or correct the provider tax policy before reverify".into(),
+                ));
+            }
+            next.verified_country = None;
+            next.managed_country = None;
+            next.managed_tax_code = None;
+            next.effective_tax_fingerprint = None;
+        }
+        if !publish_with_actor(db, &mut c, next, false, key, Some((actor, &input.reason))).await? {
+            return Err(AppError::Conflict(
+                "Country tax state changed during reverify".into(),
+            ));
+        }
+        taxes::invalidate_owner(db, owner).await?;
+        let _ = reconcile_owner(db, lago, owner, policy, key, ttl).await;
+        Ok(())
     }
-    if !publish_with_actor(db, &mut c, next, false, key, Some((actor, &input.reason))).await? {
-        return Err(AppError::Conflict(
-            "Country tax state changed during reverify".into(),
-        ));
+    .await;
+    if result.is_err() {
+        claim::release(db, owner, &c.token).await?;
     }
-    taxes::invalidate_owner(db, owner).await?;
-    // Admin action enqueues/attempts verification; it never invents readiness.
-    let _ = reconcile_owner(db, lago, owner, policy, key, ttl).await;
-    Ok(())
+    result
 }

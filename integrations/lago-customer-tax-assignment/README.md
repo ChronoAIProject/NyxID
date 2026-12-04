@@ -92,10 +92,14 @@ Run the isolated Rails/PostgreSQL/Redis contract only through the task's shared
 resource/E2E admission, on clean pinned source:
 
 ```sh
-./run-contract-test.sh --expected-sha FULL_COMMIT_SHA --output /absolute/new/evidence-directory
+./run-contract-test.sh --expected-sha FULL_COMMIT_SHA \
+  --rust-binary /absolute/pinned/nyxid_server-TEST_HASH \
+  --rust-binary-sha256 FULL_BINARY_SHA256 \
+  --output /absolute/new/evidence-directory
 ```
 
-The driver creates private task-labelled dependencies, publishes no ports,
+The driver creates private task-labelled dependencies and publishes only the
+real HTTP bridge on an ephemeral loopback port. It
 checks exact named case proofs, source pins and OOM flags, and removes only its
 verified owned containers/anonymous volumes after success. Inspect logs omit container environment values before persistence; output directories and logs are owner-only. Failure preserves all
 resources and logs without retry. Its disposable image tag is removed after ownership verification on success and retained on failure. The
@@ -122,7 +126,15 @@ from the parent's exact-source compiled test lane. After the Ruby/PG races it
 creates a private synthetic fixture and serves the same pinned extension on an
 ephemeral `127.0.0.1` port. The real Rust country-assignment adapter executes one
 exact nonignored case over HTTP: capability, missing receipt, apply, immutable
-replay, receipt read, context conflict, credential refusal and independent stock
+replay, matching-customer receipt read, mismatched-customer receipt404, context
+conflict, credential refusal and independent stock
 customer readback. Its exact native pass and `mode=rails_pg` marker are required;
 ordinary mocked execution does not satisfy this lane. No Cargo or production
 Stripe endpoint override is used. Failures preserve resources and evidence.
+
+The Rust bridge child receives only an explicit environment allowlist: `HOME`,
+`USER`, `LOGNAME`, `TMPDIR`, `PATH`, `LANG`, a minimum 8 MiB `RUST_MIN_STACK`,
+and the driver's controlled synthetic fixture and loopback URL bindings.
+Ambient Stripe/Lago, cloud, database and API-key credentials are excluded;
+negative offline cases enforce that exclusion. Parent bridge fixture/URL
+variables are not inherited. The binary SHA256 uses bounded streaming reads.

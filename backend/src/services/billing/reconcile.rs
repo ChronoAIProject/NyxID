@@ -482,20 +482,24 @@ impl BillingReconciler {
                 .await,
             );
         }
-        if self.config.billing_country_tax.enabled && continue_reconcile() {
-            if let Some(lago) = self.lago.as_deref() {
-                report.record(
-                    "country_tax",
-                    super::country_tax::reconcile_due(
-                        &self.db,
-                        lago,
-                        &self.config.billing_country_tax,
-                        crate::services::audit_service::audit_chain_hmac_key().unwrap_or_default(),
-                        self.config.billing_rate_cache_ttl_secs,
-                    )
-                    .await,
-                );
-            }
+        if self.config.billing_country_tax.enabled
+            && continue_reconcile()
+            && let (Some(lago), Some(key)) = (
+                self.lago.as_deref(),
+                crate::services::audit_service::audit_chain_hmac_key(),
+            )
+        {
+            report.record(
+                "country_tax",
+                super::country_tax::reconcile_due(
+                    &self.db,
+                    lago,
+                    &self.config.billing_country_tax,
+                    key,
+                    self.config.billing_rate_cache_ttl_secs,
+                )
+                .await,
+            );
         }
         if !continue_reconcile() {
             return Ok(stats);

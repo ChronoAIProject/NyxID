@@ -1013,7 +1013,14 @@ activating the NyxID flag. Missing, old, mixed or unverified capability remains
 NyxID persists the complete immutable operation before POST. Receipt GET is
 read-only. A 404 observes current absence and cannot prove a prior POST will not
 commit: after the quiet interval, retry uses the same operation ID and identical
-payload. A committed receipt followed by an operator's removal/change holds as
+payload. This rule also applies to administrator reverify after quiet expiry
+and qualified readback: a changed context retains the exact operation, hold and
+managed provenance and returns recoverable 409
+`pending_operation_receipt_not_definitive`. Only a definitive matched committed
+receipt can consume the operation, after recording any applied SG provenance.
+A stale country, seller or tax context then remains `tax_config_conflict`;
+transient readback failure preserves the operation and provenance for readback.
+A committed receipt followed by an operator's removal/change holds as
 `tax_config_conflict`, with no automatic reapplication. Draft-refresh intents
 commit with provider tax writes; exact POST replay or the existing Clock drain
 repairs them without tax re-mutation. A pending committed refresh remains
@@ -1021,13 +1028,31 @@ unresolved. Pre-commit lock503 and post-commit refresh503 retain that same ID.
 
 Profile sync and country reconciliation physically contend on one dedicated
 owner claim. Both retain a 120-second token-qualified quiet fence after an
-uncertain provider outcome; neither steals the other's active claim. New
-wallet-funded reservations require current canonical version/country/customer
+uncertain provider outcome; neither steals the other's active claim. A matched
+committed receipt settles future tax mutation under that ID: subsequent readback
+or exact replay errors release the read-only claim without a fresh quiet fence.
+Every read-only administrator validation error also releases its exact claim.
+Ordinary evaluation preserves all country-change, tax-config and EU tax-guard
+holds before any receipt/provider work; only qualified administrator recovery
+can release them. A concurrent human hold wins over evaluation error handling.
+New wallet-funded reservations require current canonical version/country/customer
 and the verified effective-tax fingerprint. Ordinary, managed, public, pool,
 Sandbox and machine funding all check after allowance/grant allocation; a zero
 wallet share remains eligible during provider failure. Machine funds estimates
 with a positive wallet share and `/billing/bill` quotes fail closed while
 unresolved. Previously admitted work settles from its stored tax snapshot.
+
+The bounded sweep evaluates at most 64 owners within 20 seconds. Status-equality
+queries prioritize pending evaluations and provider retries, then long-backoff
+unsupported or misconfigured policy, then due Ready verification. Missing-country,
+non-SG-review, pending-capture and held states are event-driven and do not consume
+the periodic page. Ready verification runs no more often than the configured tax
+TTL or 900 seconds, whichever is longer, and detects managed-tax removal or rate
+drift while preserving explicit operator policies. Authoritative tax-cache TTL
+still governs new quotes and reservations independently. A read-only provider
+failure retains Ready and its fingerprint, backs off, releases its claim, and
+creates no artificial hold. Unchanged semantic readiness updates refresh only
+scheduling/bookkeeping, without a revision increment or HMAC audit row.
 
 `GET /api/v1/billing/country-tax?owner_id=...` uses the profile's wallet-management
 authorization and billing rollout gate. It returns `owner_id`, `enabled`,
@@ -1052,8 +1077,13 @@ claim or pending capture returns 409. Erasure, deletion and owner checks fence
 all publication. For a previously verified/managed country, verify/correct a
 qualified provider policy first; reverify accepts that current baseline and
 never silently removes or resurrects SG GST. Poll the read-only state for the
-actual result. This action and the separate profile tax-guard release cannot
-substitute for one another.
+actual result. Read errors retain the existing HTTP 402 / 11302
+`billing_provider_unavailable` country-verification response; pending operations,
+active claims and unqualified held baselines return recoverable 409. A qualified
+baseline can be an explicit customer override, full plan/charge tax coverage, or
+exact SG billing-entity GST for a canonical SG buyer. Non-SG recovery refuses any
+remaining managed/configured SG customer tax. This action and the separate
+profile tax-guard release cannot substitute for one another.
 
 Readiness stores ISO country and provider-operation metadata, with no raw buyer
 name/address/UEN/GST ID. Personal erasure and organization deletion remove its

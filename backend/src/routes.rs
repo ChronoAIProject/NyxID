@@ -2356,10 +2356,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/profile",
             get(handlers::billing::get_profile).put(handlers::billing::put_profile),
         )
-        .route(
-            "/billing/country-tax",
-            get(handlers::billing::get_country_tax),
-        )
+        .route("/country-tax", get(handlers::billing::get_country_tax))
         .route("/profile/sync", post(handlers::billing::sync_profile))
         .route("/wallet/view", get(handlers::billing::view_wallet))
         .route(

@@ -1342,7 +1342,10 @@ async fn settled_webhook_and_replay(version: Version, country_unresolved: bool) 
         ..Default::default()
     };
     if country_unresolved {
-        f.stripe = f.stripe.clone().with_country_tax(country_policy.clone());
+        f.stripe = f
+            .stripe
+            .clone()
+            .with_country_tax(country_policy.clone(), 900);
         create_usage_index(&f.db).await;
         insert_fresh_rates(&f.db).await;
     }
@@ -2273,6 +2276,7 @@ async fn stripe_country_capture_terminal_paths_use_only_canonical_country() {
                 seller_entity_codes: vec!["seller_sg".into()],
                 ..Default::default()
             },
+            900,
         );
         let expected = if mode == "canonical" {
             let mut value = input(Some("Canonical company"), None);

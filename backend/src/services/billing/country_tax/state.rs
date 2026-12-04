@@ -57,25 +57,51 @@ pub(super) async fn invalidate_in_session(
         .await?;
     Ok(())
 }
+fn semantic_change(old: &State, next: &State) -> bool {
+    old.status != next.status
+        || old.reason != next.reason
+        || old.lago_customer_id != next.lago_customer_id
+        || old.country != next.country
+        || old.evaluated_profile_version != next.evaluated_profile_version
+        || old.verified_country != next.verified_country
+        || old.managed_country != next.managed_country
+        || old.managed_tax_code != next.managed_tax_code
+        || old.effective_tax_fingerprint != next.effective_tax_fingerprint
+        || old.pending_checkout_id != next.pending_checkout_id
+        || old.pending_operation != next.pending_operation
+}
 pub(super) async fn save_state(
     db: &Database,
     tx: &mut ClientSession,
     mut value: State,
     key: &[u8],
-) -> AppResult<()> {
-    value.revision = value
-        .revision
-        .checked_add(1)
-        .ok_or_else(|| AppError::Conflict("Country tax revision exhausted".into()))?;
+) -> AppResult<State> {
+    let rows = db.collection::<State>(COLLECTION_NAME);
+    let old = rows
+        .find_one(doc! {"owner_id":&value.owner_id})
+        .session(&mut *tx)
+        .await?;
+    let changed = old
+        .as_ref()
+        .is_none_or(|prior| semantic_change(prior, &value));
+    let revision = old.as_ref().map_or(0, |prior| prior.revision);
+    value.revision = if changed {
+        revision
+            .checked_add(1)
+            .ok_or_else(|| AppError::Conflict("Country tax revision exhausted".into()))?
+    } else {
+        revision
+    };
     value.updated_at = Utc::now();
-    db.collection::<State>(COLLECTION_NAME)
-        .replace_one(doc! {"owner_id":&value.owner_id}, &value)
+    rows.replace_one(doc! {"owner_id":&value.owner_id}, &value)
         .upsert(true)
         .session(&mut *tx)
         .await?;
-    crate::services::audit_service::log_system_event_in_session(db,tx,key,"billing_country_tax_readiness_updated",
-        serde_json::json!({"owner_id":value.owner_id,"status":value.status,"reason":value.reason,"profile_version":value.evaluated_profile_version,"revision":value.revision})).await?;
-    Ok(())
+    if changed {
+        crate::services::audit_service::log_system_event_in_session(db,tx,key,"billing_country_tax_readiness_updated",
+            serde_json::json!({"owner_id":value.owner_id,"status":value.status,"reason":value.reason,"profile_version":value.evaluated_profile_version,"revision":value.revision})).await?;
+    }
+    Ok(value)
 }
 pub(crate) async fn profile_changed_in_session(
     db: &Database,
@@ -140,7 +166,7 @@ pub(crate) async fn profile_changed_in_session(
         invalidate_in_session(db, tx, &next.owner_id).await?;
     }
     state.pending_checkout_id = None;
-    save_state(db, tx, state, key).await
+    save_state(db, tx, state, key).await.map(|_| ())
 }
 pub(crate) async fn terminal_capture_in_session(
     db: &Database,
@@ -200,7 +226,7 @@ pub(crate) async fn terminal_capture_in_session(
     value.pending_checkout_id = None;
     value.attempts = 0;
     value.next_retry_at = None;
-    save_state(db, tx, value, key).await
+    save_state(db, tx, value, key).await.map(|_| ())
 }
 pub(crate) async fn before_credit(
     db: &Database,
@@ -232,7 +258,7 @@ pub(crate) async fn before_credit(
         }
         state.country=canonical;state.evaluated_profile_version=version;state.effective_tax_fingerprint=None;
         invalidate_in_session(db,tx,&order.owner_id).await?;
-        save_state(db,tx,state,key).await
+        save_state(db,tx,state,key).await.map(|_|())
     })).await
 }
 fn matches(state: &State, profile: Option<&BillingProfile>, wallet: &BillingWallet) -> bool {

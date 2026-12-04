@@ -629,7 +629,7 @@ pub(super) async fn after_settlement(
                 &order.owner_id,
                 &stripe.country_tax,
                 key,
-                900,
+                stripe.country_tax_ttl_secs,
             )
             .await?;
         }

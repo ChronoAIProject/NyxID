@@ -50,6 +50,19 @@ impl LagoClient {
         ) {
             return Err(Error::Unsupported);
         }
+        // Only the capability endpoint defines a structured503 "unsupported"
+        // response. Other transport/5xx failures remain transient failures.
+        if !mutating
+            && path == "nyxid/customer_tax_assignment/capabilities"
+            && status == StatusCode::SERVICE_UNAVAILABLE
+        {
+            let value: Value = response.json().await.map_err(|_| Error::Definite)?;
+            return if value["supported"] == false {
+                Ok(Some(value))
+            } else {
+                Err(Error::Definite)
+            };
+        }
         if !status.is_success() && !(mutating && status == StatusCode::CONFLICT) {
             return Err(if mutating && status.is_server_error() {
                 Error::Uncertain
@@ -89,11 +102,16 @@ impl LagoClient {
     pub(super) async fn assignment_receipt(
         &self,
         id: &str,
+        customer_external_id: &str,
         policy: &CountryTaxPolicy,
     ) -> Result<Option<CountryTaxReceipt>, Error> {
         self.assignment_request(
             reqwest::Method::GET,
-            &format!("nyxid/customer_tax_assignments/{}", urlencoding::encode(id)),
+            &format!(
+                "nyxid/customer_tax_assignments/{}?customer_external_id={}",
+                urlencoding::encode(id),
+                urlencoding::encode(customer_external_id)
+            ),
             None,
             policy,
         )

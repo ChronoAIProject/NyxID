@@ -28,7 +28,7 @@ async fn country_assignment_http_contract() {
         mock = MockServer::start().await;
         let input = CountryTaxOperation {
             operation_id: uuid::Uuid::new_v4().to_string(),
-            customer_external_id: uuid::Uuid::new_v4().to_string(),
+            customer_external_id: "customer+with/query?marker=1".into(),
             expected_customer_id: uuid::Uuid::new_v4().to_string(),
             expected_billing_entity_code: "seller_sg".into(),
             expected_customer_country: "SG".into(),
@@ -64,7 +64,8 @@ async fn country_assignment_http_contract() {
                 receipts.insert(id,receipt.clone());
                 return ResponseTemplate::new(if applied {200} else {409}).set_body_json(json!({"customer_tax_assignment":receipt}));
             }
-            receipts.get(path.rsplit('/').next().unwrap()).map_or(ResponseTemplate::new(404), |receipt|ResponseTemplate::new(200).set_body_json(json!({"customer_tax_assignment":receipt,"draft_refresh_pending":false})))
+            receipts.get(path.rsplit('/').next().unwrap()).filter(|receipt|r.url.query_pairs().any(|(key,value)| key=="customer_external_id" && Some(value.as_ref())==receipt["customer_external_id"].as_str()))
+                .map_or(ResponseTemplate::new(404), |receipt|ResponseTemplate::new(200).set_body_json(json!({"customer_tax_assignment":receipt,"draft_refresh_pending":false})))
         }).mount(&mock).await;
         (
             mock.uri(),
@@ -91,7 +92,7 @@ async fn country_assignment_http_contract() {
     assert!(client.country_tax_capability(&policy).await.unwrap());
     assert!(
         client
-            .country_tax_receipt(&input.operation_id, &policy)
+            .country_tax_receipt(&input.operation_id, &input.customer_external_id, &policy)
             .await
             .unwrap()
             .is_none()
@@ -107,13 +108,21 @@ async fn country_assignment_http_contract() {
         serde_json::to_value(replay).unwrap()
     );
     let fetched = client
-        .country_tax_receipt(&input.operation_id, &policy)
+        .country_tax_receipt(&input.operation_id, &input.customer_external_id, &policy)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
         serde_json::to_value(&receipt).unwrap(),
         serde_json::to_value(fetched).unwrap()
+    );
+    assert!(
+        client
+            .country_tax_receipt(&input.operation_id, "mismatched-customer", &policy)
+            .await
+            .unwrap()
+            .is_none(),
+        "provider receipt GET must refuse the wrong customer in both mock and real Rails modes"
     );
     let mut conflict = input.clone();
     conflict.operation_id = uuid::Uuid::new_v4().to_string();
@@ -148,7 +157,7 @@ async fn country_assignment_http_contract() {
         assert_eq!(taxes.len(), 1);
         assert_eq!(taxes[0]["code"], input.tax_code);
         println!(
-            "NYXID_COUNTRY_TAX_RUST_HTTP_BRIDGE_PASS mode=rails_pg protocol=1 apply=1 replay=1 receipt=1 conflict=1 auth_refusal=1 customer_tax_count=1"
+            "NYXID_COUNTRY_TAX_RUST_HTTP_BRIDGE_PASS mode=rails_pg protocol=1 apply=1 replay=1 receipt=1 receipt_scope=1 conflict=1 auth_refusal=1 customer_tax_count=1"
         );
     }
 }

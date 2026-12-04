@@ -391,6 +391,8 @@
             crate::handlers::billing::BillTaxResponse,
             crate::handlers::billing::BillingProfileResponse,
             crate::handlers::billing::BillingCountryTaxResponse,
+            crate::models::billing_country_tax_state::CountryTaxReadiness,
+            crate::services::billing::country_tax::ReverifyCountryTax,
             crate::services::billing::profile::ProfileUpdate,
             crate::handlers::billing::SgdInvoiceEquivalentResponse,
             crate::handlers::billing::UsageInvoiceResponse,
@@ -482,6 +484,45 @@ impl utoipa::Modify for SecurityAddon {
 mod tests {
     use super::*;
     use utoipa::OpenApi;
+
+    #[test]
+    fn country_tax_paths_and_referenced_schemas_are_in_generated_openapi() {
+        let document = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &document["components"]["schemas"];
+        let get = &document["paths"]["/api/v1/billing/country-tax"]["get"];
+        assert_eq!(
+            get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/BillingCountryTaxResponse"
+        );
+        assert!(
+            schemas["BillingCountryTaxResponse"]["properties"]["status"]
+                .to_string()
+                .contains("#/components/schemas/CountryTaxReadiness")
+        );
+        let statuses = schemas["CountryTaxReadiness"]["enum"].as_array().unwrap();
+        for status in [
+            "ready",
+            "provider_retry_pending",
+            "tax_config_conflict",
+            "eu_auto_tax_guard_held",
+        ] {
+            assert!(statuses.contains(&serde_json::json!(status)), "{status}");
+        }
+        let post =
+            &document["paths"]["/api/v1/admin/billing/country-tax/{owner_id}/reverify"]["post"];
+        assert_eq!(
+            post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ReverifyCountryTax"
+        );
+        assert!(
+            schemas["ReverifyCountryTax"]["required"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("reason"))
+        );
+        assert!(post["responses"]["204"].is_object());
+        assert!(document["paths"]["/api/v1/billing/billing/country-tax"].is_null());
+    }
 
     #[test]
     fn organization_funding_routes_are_in_generated_openapi() {

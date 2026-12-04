@@ -333,7 +333,10 @@ impl BillingService {
             .clone()
             .and_then(
                 |settings| match stripe::Stripe::new(settings, &config.frontend_url) {
-                    Ok(client) => Some(client.with_country_tax(config.billing_country_tax.clone())),
+                    Ok(client) => Some(client.with_country_tax(
+                        config.billing_country_tax.clone(),
+                        config.billing_rate_cache_ttl_secs,
+                    )),
                     Err(error) => {
                         tracing::error!(%error, "Stripe billing configuration is incomplete");
                         None
@@ -869,7 +872,10 @@ impl BillingService {
 
     #[cfg(test)]
     pub(crate) fn with_stripe(mut self, stripe: stripe::Stripe) -> Self {
-        self.stripe = Some(stripe.with_country_tax(self.config.billing_country_tax.clone()));
+        self.stripe = Some(stripe.with_country_tax(
+            self.config.billing_country_tax.clone(),
+            self.config.billing_rate_cache_ttl_secs,
+        ));
         self
     }
 

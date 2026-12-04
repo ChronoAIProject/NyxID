@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import uuid
+from bridge_environment import native_environment, assert_minimal_environment
 
 ROOT = Path(__file__).resolve().parent
 p = argparse.ArgumentParser()
@@ -168,8 +169,7 @@ try:
     guard()
     case = "services::billing::lago_client::country_assignment::tests::country_assignment_http_contract"
     backend = ROOT.parents[1] / "backend"
-    native_env = os.environ.copy()
-    native_env["RUST_MIN_STACK"] = str(max(8388608, int(native_env.get("RUST_MIN_STACK", "8388608"))))
+    native_env = native_environment(os.environ)
     listed = run("rust-bridge-list", [str(args.rust_binary), "--exact", case, "--list", "--format", "terse"],
                  cwd=backend, child_env=native_env, timeout=30)
     names = re.findall(r"^(.+): test$", listed, re.M)
@@ -224,12 +224,13 @@ try:
         raise RuntimeError("real authenticated Rails capability never became ready")
     guard()
     native_env.update(NYXID_COUNTRY_TAX_BRIDGE_FIXTURE=str(fixture_file), NYXID_COUNTRY_TAX_BRIDGE_URL=url)
+    assert_minimal_environment(native_env)
     output = run("rust-bridge", [str(args.rust_binary), "--exact", case, "--nocapture", "--test-threads=2", "--color", "never"],
                  cwd=backend, child_env=native_env, timeout=120)
     passed = re.findall(r"^test (.+) \.\.\. ok$", output, re.M)
     if passed != [case] or not re.search(r"^running 1 test$", output, re.M) or not re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", output, re.M):
         raise RuntimeError("exact one-case Rust native pass proof missing")
-    marker = "NYXID_COUNTRY_TAX_RUST_HTTP_BRIDGE_PASS mode=rails_pg protocol=1 apply=1 replay=1 receipt=1 conflict=1 auth_refusal=1 customer_tax_count=1"
+    marker = "NYXID_COUNTRY_TAX_RUST_HTTP_BRIDGE_PASS mode=rails_pg protocol=1 apply=1 replay=1 receipt=1 receipt_scope=1 conflict=1 auth_refusal=1 customer_tax_count=1"
     if output.splitlines().count(marker) != 1:
         raise RuntimeError("Rust real Rails/PG transport marker missing")
     manifest["rust_http_bridge"] = {"success": True, "case": case, "cwd": str(backend), "binary": str(args.rust_binary),
