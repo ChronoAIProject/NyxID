@@ -282,10 +282,11 @@ effective current revision, before continuing to source cleanup. This binary
 stamps the effective revision when its local-inventory checkpoint completes;
 its newly completed jobs need no repair scan.
 
-The base local inventory revision is 9 and includes personal group tasks,
-Browser SSO stores, crash reports and `billing_wallet_setups`. The effective
-revision is 10. It adds one to the base revision for personal
-`zoho_lark_transfers` receipts. Completed jobs below revision 10 receive combined
+The base local inventory revision is 10 and includes personal group tasks,
+Browser SSO stores, crash reports, `billing_wallet_setups`,
+`billing_country_tax_states` and `billing_lago_customer_claims`. The effective
+revision is 11. It adds one to the base revision for personal
+`zoho_lark_transfers` receipts. Completed jobs below revision 11 receive combined
 local inventory repair under their surviving admission barrier; removal of a
 receipt leaves the external Drive file with its owner.
 

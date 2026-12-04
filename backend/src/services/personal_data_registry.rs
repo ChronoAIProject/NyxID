@@ -1236,7 +1236,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("billing"),
         export_selector: ExportSelector::Person("owner_id"),
-        why: "Prospective country-tax readiness retains owner-scoped ISO country and provider-operation metadata; deleted on erasure or organization deletion, with no buyer names, address, UEN or GST ID.",
+        why: "billing_country_tax_states retains prospective owner-scoped ISO country readiness and provider-operation metadata; deleted on erasure or organization deletion, with no buyer names, address, UEN or GST ID.",
     },
     Entry {
         collection: "billing_lago_customer_claims",
@@ -1244,7 +1244,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Excluded(ExclusionReason::TransientCoordination),
         export_selector: ExportSelector::None,
-        why: "Common per-owner outbound profile/country claim contains only transient coordination and is deleted on erasure or organization deletion.",
+        why: "billing_lago_customer_claims contains only transient common per-owner outbound profile/country coordination and is deleted on erasure or organization deletion.",
     },
     Entry {
         collection: "billing_profiles",
