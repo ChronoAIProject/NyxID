@@ -282,6 +282,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_admin_cannot_widen_role_scopes_beyond_its_own_scope() {
+        use crate::models::user_service::{COLLECTION_NAME as USER_SERVICES, UserService};
+        use crate::test_utils::test_user_service;
+
+        let (db, org_id, admin_id, _member_id) = setup_org_admin("casa_role_scope_bound")
+            .await
+            .expect("CASA 3.1.1 regression requires MongoDB");
+        let held = Uuid::new_v4().to_string();
+        let other = Uuid::new_v4().to_string();
+        for (id, slug) in [(&held, "held-svc"), (&other, "other-svc")] {
+            db.collection::<UserService>(USER_SERVICES)
+                .insert_one(test_user_service(
+                    id,
+                    &org_id,
+                    slug,
+                    &Uuid::new_v4().to_string(),
+                    None,
+                    None,
+                ))
+                .await
+                .unwrap();
+        }
+        let state = test_app_state(db);
+        let set = |role: &str, ids: Option<Vec<String>>| {
+            set_role_scope(
+                State(state.clone()),
+                test_auth_user(&admin_id),
+                Path((org_id.clone(), role.to_string())),
+                Json(UpdateRoleScopeRequest {
+                    allowed_service_ids: ids,
+                }),
+            )
+        };
+        // While unrestricted, the admin scopes its own (inherited) Admin role.
+        let Json(scoped) = set("admin", Some(vec![held.clone()]))
+            .await
+            .expect("unrestricted admin may scope the admin role");
+        assert_eq!(scoped.allowed_service_ids, Some(vec![held.clone()]));
+
+        // Now scoped: no widening of another role, of itself, or by clearing.
+        for (role, ids) in [
+            ("member", Some(vec![held.clone(), other.clone()])),
+            ("member", None),
+            ("admin", None),
+            ("admin", Some(vec![held.clone(), other.clone()])),
+        ] {
+            let Err(error) = set(role, ids.clone()).await else {
+                panic!("scoped admin widened {role} to {ids:?}");
+            };
+            assert!(
+                matches!(error, AppError::OrgRoleInsufficient(_)),
+                "{error:?}"
+            );
+        }
+        let Err(error) = clear_role_scope(
+            State(state.clone()),
+            test_auth_user(&admin_id),
+            Path((org_id.clone(), "admin".to_string())),
+        )
+        .await
+        else {
+            panic!("scoped admin cleared its own scope to unrestricted");
+        };
+        assert!(
+            matches!(error, AppError::OrgRoleInsufficient(_)),
+            "{error:?}"
+        );
+
+        // Delegating inside its own scope still works.
+        let Json(member) = set("member", Some(vec![held.clone()]))
+            .await
+            .expect("subset delegation");
+        assert_eq!(member.allowed_service_ids, Some(vec![held.clone()]));
+        let stored = org_role_scope_service::get_scope(&state.db, &org_id, OrgRole::Admin)
+            .await
+            .unwrap()
+            .expect("admin role scope");
+        assert_eq!(stored.allowed_service_ids, Some(vec![held]));
+    }
+
+    #[tokio::test]
     async fn role_scope_endpoints_require_admin() {
         let Some((db, org_id, _admin_id, member_id)) =
             setup_org_admin("org_role_scope_handler_auth").await

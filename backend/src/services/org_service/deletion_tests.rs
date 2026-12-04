@@ -247,8 +247,8 @@ async fn org_deletion_request_command_counts() {
     );
     assert_eq!(
         commands.len(),
-        79,
-        "includes pending-transfer discovery, transactional funding-link revocation and the organization's assistant_settings cascade"
+        80,
+        "includes pending-transfer discovery, transactional funding-link revocation, scoped role cleanup and the organization's assistant_settings cascade"
     );
     f.state.db.drop().await.unwrap();
 }
@@ -343,8 +343,8 @@ async fn org_deletion_retry_reuses_relayed_marker_without_second_requested_event
     );
     assert_eq!(
         commands.len(),
-        78,
-        "retry repeats financial departure checks and the assistant_settings cascade, omitting the requested intent insert"
+        79,
+        "retry repeats financial departure checks, scoped role cleanup and the assistant_settings cascade, omitting the requested intent insert"
     );
     relay_twice(&f).await;
     assert_eq!(count(&f, "audit_log", REQUESTED).await, 1);

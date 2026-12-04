@@ -607,7 +607,7 @@ async fn migration_expired_oauth_refreshes_then_executes_without_new_consent() {
         "_id":&provider_id,"slug":"migration-oauth","name":"Fixture","provider_type":"oauth2","is_active":true,
         "created_by":&f.owner,"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now(),
         "token_url":format!("{}/token", tokens.uri()),
-        "token_endpoint_auth_method":"none"
+        "token_endpoint_auth_method":"none","supports_pkce":true
     }).unwrap();
     crate::services::credential_test_fixtures::provider_client(
         &f.state.encryption_keys,

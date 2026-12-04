@@ -321,15 +321,8 @@ pub async fn create_derived_session_tokens(
     user_agent: Option<&str>,
     authority: super::session_authority::DerivedMfaAuthority,
 ) -> AppResult<IssuedTokens> {
-    super::session_authority::require_derived_mfa(authority)?;
-    let prepared = prepare_session_tokens_with_assurance(
-        db,
-        config,
-        jwt_keys,
-        user_id,
-        ip_address,
-        user_agent,
-        authority.verified,
+    let prepared = prepare_derived_session_tokens(
+        db, config, jwt_keys, user_id, ip_address, user_agent, authority,
     )
     .await?;
     let mut transaction = db.client().start_session().await?;
@@ -340,6 +333,29 @@ pub async fn create_derived_session_tokens(
     insert_prepared_session(db, &prepared, &mut transaction).await?;
     super::transaction_service::commit(&mut transaction).await?;
     Ok(prepared.tokens)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_derived_session_tokens(
+    db: &mongodb::Database,
+    config: &AppConfig,
+    jwt_keys: &JwtKeys,
+    user_id: &str,
+    ip_address: Option<&str>,
+    user_agent: Option<&str>,
+    authority: super::session_authority::DerivedMfaAuthority,
+) -> AppResult<PreparedSessionTokens> {
+    super::session_authority::require_derived_mfa(authority)?;
+    prepare_session_tokens_with_assurance(
+        db,
+        config,
+        jwt_keys,
+        user_id,
+        ip_address,
+        user_agent,
+        authority.verified,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -335,14 +335,29 @@ async fn admin_audit_request_command_counts() {
                 // One live-person lookup and one read for each schedule timing.
                 Action::Create => 15,
                 Action::Role => 12,
-                Action::Sessions => 13,
+                Action::Sessions => 14,
                 Action::Update => 10,
                 Action::Status => 13,
-                Action::Password => 15,
+                Action::Password => 16,
                 Action::Email => 7,
             },
             "{action:?}: {commands:?}"
         );
+        if matches!(action, Action::Password | Action::Sessions) {
+            // Revoke-all ends with the shared session-fallback MCP cleanup read,
+            // immediately before the audit intent.
+            let at = |name: &str, collection: &str| {
+                commands
+                    .iter()
+                    .position(|(n, c)| n == name && c == collection)
+            };
+            let cleanup = at("find", "mcp_sessions").expect("MCP fallback cleanup read");
+            assert_eq!(
+                at("insert", INTENTS),
+                Some(cleanup + 1),
+                "{action:?}: {commands:?}"
+            );
+        }
         println!(
             "ADMIN_COMMANDS {action:?} total={} elapsed_us={} commands={commands:?}",
             commands.len(),
@@ -525,7 +540,27 @@ async fn admin_shared_session_revocation_adds_no_commands_or_audit() {
         1
     );
     let commands = f.monitor.lock().unwrap().commands.clone();
-    assert_eq!(commands.len(), 8, "shared revocation: {commands:?}");
+    assert_eq!(commands.len(), 9, "shared revocation: {commands:?}");
+    let observed: Vec<_> = commands
+        .iter()
+        .map(|(name, collection)| (name.as_str(), collection.as_str()))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            ("update", "users"),
+            ("update", "sessions"),
+            ("update", "mfa_challenges"),
+            ("update", "sessions"),
+            ("update", "login_approvals"),
+            ("delete", "mobile_social_deliveries"),
+            ("update", "refresh_tokens"),
+            // Session-fallback MCP cleanup shared with revoke-others; nothing
+            // to delete here, so only the read runs.
+            ("find", "mcp_sessions"),
+            ("commitTransaction", ""),
+        ]
+    );
     assert_eq!(
         f.state
             .db

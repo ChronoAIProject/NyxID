@@ -536,6 +536,8 @@ Invites carry their own `role`, `scope_source`, and optional `allowed_service_id
 
 Changes propagate live to every inheriting membership — no snapshot, no per-member rewrite. Members in `Override` mode are unaffected until they are reset back to `Inherit`.
 
+`PUT` and `DELETE` are bounded by the acting admin's own **effective** scope, checked inside the same audited transaction as the write: the transaction fences the actor and the organization row (as membership changes do), then re-reads the actor's live admin membership and its effective scope. An unrestricted admin may set any scope or clear a row. A scoped admin may only set a scope that is a subset of its own; setting `null`, adding services outside its scope, or `DELETE` (which restores full access) returns `403 OrgRoleInsufficient`. This applies to the Admin role too, so a scoped admin cannot lift its own inherited scope.
+
 ### Personal multi-org tiebreaker
 
 | Method | Path | Auth | Purpose |
