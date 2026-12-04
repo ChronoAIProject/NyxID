@@ -11,15 +11,18 @@ distribution still apply. No new domain, SDK or link-record database is needed.
    (nonblank `APNS_TEAM_ID` + `APNS_TOPIC`) or Android identity, the response
    includes `app_verification_uri`, for example
    `https://api.nyxid.ai/login/device?user_code=ABCD-EFGH`.
-2. Only `/login` → Continue with the NyxID app (including its MFA app option)
-   opts into native QR payloads. On coarse-pointer/touch devices, a ready, live QR
+2. Every scannable QR encodes `verification_uri_complete` on the configured
+   frontend origin, preserving compatibility with installed scanners whose API
+   endpoint uses a different hostname. Only `/login` → Continue with the NyxID app
+   (including its MFA app option) opts into the separate native app-link handoff.
+   On coarse-pointer/touch devices, a ready, live QR
    is an accessible button. Tapping it opens “Open NyxID app?” confirmation for
    that exact login. Cancel, Escape and Close return focus to the QR. Only the
    affirmative “Open NyxID app” link navigates, using `target="_blank"`,
    `rel="noopener noreferrer"` and `referrerPolicy="no-referrer"`. It opens this
    login without scanning: review and approve, then return to the original browser
    tab. Browser fallback keeps that tab and its in-memory poll secret.
-   Fine-pointer `/login` displays a plain native QR for external scanning. Other
+   Fine-pointer `/login` displays a plain web verification QR for external scanning. Other
    consumers, including `/login/device`, `/login/agent-key` request-bound identity
    verification and onboarding, use plain `verification_uri_complete` QR payloads
    with no app action or dialog. Missing/invalid app URLs and HTTP development
@@ -102,6 +105,13 @@ every API host embedded in the mobile build:
 | --- | --- |
 | `/.well-known/apple-app-site-association` | Existing `APNS_TEAM_ID` and `APNS_TOPIC`, matching the Apple team and iOS bundle ID. No APNs private key is needed to serve this file. `/login/device` is already included. |
 | `/.well-known/assetlinks.json` | `ANDROID_APP_PACKAGE` matching the Android application ID, plus `ANDROID_APP_SHA256_CERT_FINGERPRINTS`. |
+
+Production builds configured to call the API through `https://nyxid.ai` retain
+`https://api.nyxid.ai` as trusted API-link metadata and a native association host.
+The build resolver embeds this canonical login origin separately from endpoint
+selection. Preview, approval, polling and other requests still use the selected
+configured API base. Development and unrelated production origins receive no
+additional trust. Native Android HTTPS filters retain their existing opt-in.
 
 Copy the SHA-256 certificate from Google Play Console's **App signing** section,
 not the upload-key certificate. Fingerprints contain 32 colon-separated hex pairs;
@@ -199,13 +209,13 @@ build to change intent filters; an OTA JavaScript update cannot add them.
 | Open another link while the first preview is loading | Only the newest request is displayed. |
 | Expired, completed or malformed code | Clear error/terminal state; no decision is sent automatically. |
 | App absent, iOS sticky Safari choice, in-app browser, or old Android build without the filter | Verify fallback opens the fixed web approval page in another tab and the original poll survives. |
-| Fine-pointer desktop `/login` | Plain native QR for external scanning, with no QR button or web handoff modal/action. |
+| Fine-pointer desktop `/login` | Plain frontend verification QR for external scanning, with no QR button or web handoff modal/action. |
 | Android 11 and below with all manifest hosts present | API hosts and retained OneLink verify and open their supported links. |
 | Untrusted host or added `redirect` / `device_code` query | Cannot select a backend, redirect target or credentials. |
 | Existing custom scheme, OneLink and push links | Retain their existing routing and trust rules. |
 
-For rollback, revert the frontend preference for `app_verification_uri` to use
-`verification_uri_complete`. Keep API fallback and association files available for
+For rollback, disable the frontend's separate app-link handoff while retaining
+`verification_uri_complete` for scannable QR codes. Keep API fallback and association files available for
 distributed links and installed builds. Turning off Android association alone is
 not immediate rollback because devices cache verification. Keep both embedded
 domain sets serving the same request records during domain migration.

@@ -67,7 +67,7 @@ waitlist callbacks.
 
 Independent of the selection, the app trusts both embedded sets:
 
-- QR login accepts web QR codes from both frontends and both API hosts, so it works whichever frontend the backend's `FRONTEND_URL` names. Scanned URLs never choose the backend.
+- QR login accepts web QR codes from both frontends and both API hosts, so it works whichever frontend the backend's `FRONTEND_URL` names. Production profiles using `https://nyxid.ai/api/v1` also retain `https://api.nyxid.ai` as trusted login-link metadata and a native association host, independent of API selection. The build resolver embeds this as `EXPO_PUBLIC_LOGIN_API_ORIGINS`; it does not change either configured API URL. Development and unrelated production profiles acquire no aliases. Scanned URLs never choose the backend.
 - iOS keeps the existing API hosts plus the existing universal-link host until the owner chooses the A or B association set. Android keeps its existing universal-link filter by default; profile-local `DEV_ANDROID_HTTPS_APP_LINKS=true` or `PROD_ANDROID_HTTPS_APP_LINKS=true` adds verified filters for the selected host list using `shared/native-app-links.json` after Asset Links is deployed on every host. React Navigation accepts both API and frontend origins, with host boundaries enforced.
 - `PROD_UNIVERSAL_LINK_HOST` / `PROD_UNIVERSAL_LINK_PATH_PREFIX` (for example `nyxid.onelink.me` / `/REzJ`) are unchanged. Frontend hosts attach to native paths only if the owner selects host set A; otherwise ordinary frontend web links keep opening in the browser.
 
@@ -113,4 +113,4 @@ QR login approval uses the selected API for previews and decisions. Both API dom
 
 To roll back, turn the flag off; apps return to the original domains on their next launch. Keep both domain sets available while any installed app may use them. Builds released before this change have only the original domains and ignore the flag.
 
-The backend's HTTPS `BASE_URL` selects the native login QR origin. `FRONTEND_URL` selects the browser fallback and older QR responses. Both origins must be embedded in supported mobile builds; keep them on the original domains until older builds are no longer in use.
+The backend's HTTPS `BASE_URL` selects the separate native login app-link origin. `FRONTEND_URL` selects the scannable verification QR and browser fallback. Both origins must remain trusted by supported mobile builds; choosing another API alias must preserve canonical login-link trust and native associations.
