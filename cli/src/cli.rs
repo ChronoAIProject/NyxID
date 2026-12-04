@@ -1794,6 +1794,12 @@ pub enum ServiceCommands {
         /// Allow org members with proxy scope to execute this service.
         #[arg(long, conflicts_with = "admin_only")]
         member_access: bool,
+        /// Choose which identity information the connection passes to the downstream service.
+        #[arg(long, value_parser = ["none", "headers", "jwt", "both"])]
+        identity_propagation_mode: Option<String>,
+        /// Set the audience of signed identity assertions for the connection.
+        #[arg(long, value_name = "AUDIENCE")]
+        identity_jwt_audience: Option<String>,
         /// Forward the caller's bearer token to the downstream service.
         #[arg(long, value_name = "BOOL")]
         forward_access_token: Option<bool>,
@@ -4286,6 +4292,10 @@ mod tests {
             "service",
             "update",
             "key-alpha",
+            "--identity-propagation-mode",
+            "jwt",
+            "--identity-jwt-audience",
+            "https://example.com",
             "--forward-access-token",
             "true",
             "--inject-delegation-token",
@@ -4299,12 +4309,19 @@ mod tests {
             Commands::Service {
                 command:
                     ServiceCommands::Update {
+                        identity_propagation_mode,
+                        identity_jwt_audience,
                         forward_access_token,
                         inject_delegation_token,
                         delegation_token_scope,
                         ..
                     },
             } => {
+                assert_eq!(identity_propagation_mode.as_deref(), Some("jwt"));
+                assert_eq!(
+                    identity_jwt_audience.as_deref(),
+                    Some("https://example.com")
+                );
                 assert_eq!(forward_access_token, Some(true));
                 assert_eq!(inject_delegation_token, Some(true));
                 assert_eq!(
