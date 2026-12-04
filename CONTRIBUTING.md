@@ -82,6 +82,11 @@ curl http://localhost:3001/health
 
 ## Development Workflow
 
+Follow the [Engineering Delivery & Agent Workflow](docs/engineering-delivery-workflow.md)
+for GitHub Project lanes, agent handovers, QA/UAT evidence, rework, and issue closure.
+Reference issues with `Refs #N` in PR descriptions and commit messages; close them
+only after the workflow's `Done` gates pass.
+
 1. **Fork and clone** the repository
 2. **Create a feature branch** from `dev`: `git checkout -b feature/your-feature dev`
 3. **Make your changes**, following the conventions below
