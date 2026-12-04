@@ -8,9 +8,14 @@ function setup() {
   let timeout: (() => void) | undefined;
   const harness = hookHarness<boolean>({
     "expo-font": { useFonts: () => fontResult },
-    "@expo-google-fonts/manrope": {},
-    "@expo-google-fonts/space-grotesk": {},
-    "@expo-google-fonts/jetbrains-mono": {},
+    "@expo-google-fonts/manrope/400Regular": {},
+    "@expo-google-fonts/manrope/500Medium": {},
+    "@expo-google-fonts/manrope/600SemiBold": {},
+    "@expo-google-fonts/manrope/700Bold": {},
+    "@expo-google-fonts/space-grotesk/500Medium": {},
+    "@expo-google-fonts/space-grotesk/600SemiBold": {},
+    "@expo-google-fonts/space-grotesk/700Bold": {},
+    "@expo-google-fonts/jetbrains-mono/400Regular": {},
   }, {
     setTimeout(callback: () => void, ms: number) {
       assert.equal(ms, 8000);

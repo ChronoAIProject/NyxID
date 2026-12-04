@@ -51,6 +51,7 @@ impl Registry {
             guest_operation_scopes: Default::default(),
             guest_operation_scope_revisions: Default::default(),
             operation_scopes: Default::default(),
+            system_skill_overrides: Default::default(),
             skills: vec![SkillReference {
                 source: "ornn".into(),
                 skill_id: ID.into(),
@@ -61,6 +62,8 @@ impl Registry {
                 disabled: false,
             }],
             skills_revision: 1,
+            skillsets: Vec::new(),
+            skillset_metadata: Default::default(),
             skill_metadata: BTreeMap::from([(
                 ID.into(),
                 AgentSkillMetadata {
@@ -76,6 +79,7 @@ impl Registry {
             model: "nyxagent/channel".into(),
             owner_model_route: None,
             guest_model_notices: Default::default(),
+            guest_approval_refusals: Default::default(),
             access_mode_override: None,
             home_conversation_id: None,
             memory: vec![],
@@ -249,6 +253,7 @@ async fn saved_preload_is_revision_fenced_and_removable_without_registry_access(
         Some(&loaded),
         &[],
         &guidance,
+        false,
     )
     .unwrap();
     assert!(prepared.instructions().contains("\"SKILL.md\":\"core\""));
@@ -268,6 +273,7 @@ async fn saved_preload_is_revision_fenced_and_removable_without_registry_access(
             Some(&loaded),
             &[],
             &guidance,
+            false,
         )
         .unwrap()
         .reset
@@ -279,6 +285,7 @@ async fn saved_preload_is_revision_fenced_and_removable_without_registry_access(
             Some(&loaded),
             &[],
             "",
+            false,
         )
         .unwrap()
         .reset

@@ -28,9 +28,11 @@ function GuardedDialog({
   );
 }
 
-export function GroupedDialog(props: ComponentProps<typeof Dialog>) {
+export function GroupedDialog({ retainedSearchKeys, ...props }: ComponentProps<typeof Dialog> & {
+  readonly retainedSearchKeys?: readonly string[];
+}) {
   return (
-    <GroupedDraftBoundary navigation={Boolean(props.open)}>
+    <GroupedDraftBoundary navigation={Boolean(props.open)} retainedSearchKeys={retainedSearchKeys}>
       <GroupedFormContext.Provider value={null}>
         <GuardedDialog {...props} />
       </GroupedFormContext.Provider>

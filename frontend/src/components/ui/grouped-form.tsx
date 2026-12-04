@@ -111,9 +111,10 @@ export function GroupedFormBar({ dialog = false, viewport = false }: { readonly 
     >
       {!dialog && (
         <p
-          className="sr-only"
+          className="min-w-0 flex-1 basis-full break-words type-secondary text-text-tertiary sm:basis-32"
           aria-live="polite"
         >{translateUi("Unsaved: ")}{[...new Set(dirty.map((entry) => entry.label))].join(", ")}
+          {dirty.some((entry) => entry.disabled) ? <span className="block text-warning">{translateUi("Resolve or discard blocked changes in {{names}} before saving.", { names: [...new Set(dirty.filter((entry) => entry.disabled).map((entry) => entry.label))].join(", ") })}</span> : null}
         </p>
       )}
       {dialog ? (
@@ -139,12 +140,14 @@ export function GroupedFormBar({ dialog = false, viewport = false }: { readonly 
 /** Dialog actions stay visible even when reviewed defaults are already valid. */
 export function GroupedDialogActions({
   intent = "edit",
+  inline = false,
   cancel,
   saveLabel = "Save changes",
   saveVariant = "primary",
   ...entry
 }: GroupedFormEntry & {
   readonly intent?: "create" | "edit";
+  readonly inline?: boolean;
   readonly cancel?: () => void;
   readonly saveLabel?: string;
   readonly saveVariant?: "primary" | "destructive";
@@ -156,7 +159,11 @@ export function GroupedDialogActions({
   return (
     <ChangeReview entries={[entry]} save={entry.save} disabled={entry.disabled || entry.pending}>{(review) => <>
       {intent === "edit" && <ReviewSubmit review={context?.requestReview ?? review} />}
-      {!coordinated && <GroupedSaveBar role="region" aria-label={translateUi("Form actions")}>
+      {!coordinated && <GroupedSaveBar
+        role="region"
+        aria-label={translateUi("Form actions")}
+        className={inline ? "static z-auto bg-transparent px-0 pt-4 pb-0" : undefined}
+      >
       {cancel ? (
         <Button
           type="button"
@@ -214,7 +221,7 @@ export function GroupedFormActions({
     <ChangeReview entries={[{label, dirty, pending, disabled, save, discard, changes}]} save={save} disabled={disabled || pending}>{(review) => <>
     <ReviewSubmit review={context?.requestReview ?? review} />
     {!coordinated && dirty && <GroupedSaveBar role="region" aria-label={translateUi("Unsaved changes")}>
-      <p className="sr-only" aria-live="polite">{translateUi("Unsaved: ")}{label}
+      <p className="min-w-0 flex-1 basis-full break-words type-secondary text-text-tertiary sm:basis-32" aria-live="polite">{translateUi("Unsaved: ")}{label}
       </p>
       <Button
         type="button"

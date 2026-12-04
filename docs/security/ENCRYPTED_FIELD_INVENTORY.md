@@ -25,7 +25,7 @@ A collection may use separate adapters for different fields.
 | `user_provider_tokens` | `access_token_encrypted`, `refresh_token_encrypted`, `api_key_encrypted` | [credential_record_service.rs](../../backend/src/services/credential_record_service.rs) | Implemented |
 | `user_api_keys` | `credential_encrypted`, `access_token_encrypted`, `refresh_token_encrypted`, `user_oauth_client_id_encrypted`, `user_oauth_client_secret_encrypted` | [credential_record_service.rs](../../backend/src/services/credential_record_service.rs) | Implemented |
 | `user_provider_credentials` | `client_id_encrypted`, `client_secret_encrypted` | [credential_record_service.rs](../../backend/src/services/credential_record_service.rs) | Implemented |
-| `provider_configs` | `client_id_encrypted`, `client_secret_encrypted` | [credential_record_service.rs](../../backend/src/services/credential_record_service.rs) | Implemented |
+| `provider_configs` | `client_id_encrypted`, `client_secret_encrypted`, `client_signing_key_encrypted`, `apex_api_key_encrypted` | [credential_record_service.rs](../../backend/src/services/credential_record_service.rs) | Implemented |
 | `platform_credentials` | `secrets` | [platform_credential_service.rs](../../backend/src/services/platform_credential_service.rs) | Implemented |
 | `nodes` | `signing_secret_encrypted` | [node_service.rs](../../backend/src/services/node_service.rs) | Implemented |
 | `mfa_factors` | `secret_encrypted` | [mfa_service.rs](../../backend/src/services/mfa_service.rs) | Implemented |
@@ -195,6 +195,8 @@ the stored marker. Marker 3 requires authenticated v3. An absent marker permits
 the historical decoder only while legacy reads are enabled. BSON decoding,
 version-map validation and exact-source migration stay in services.
 [Crypto API](../../backend/src/crypto/record_field.rs) · [Storage orchestration](../../backend/src/services/record_field_service.rs)
+
+The dedicated connector store owns `oauth_states.pending_callback.encrypted_code` and its `context_version` marker under the [browser callback storage contract](../BROWSER_SSO_OPERATIONS.md#prepare-the-browser-origins). This transient field is outside the generic OAuth-state migration adapter’s registered paths. Retirement evidence includes retained callback payloads, including expired rows awaiting purge.
 
 - The migration generation’s `provider_proof` authenticates its selected primary
   provider. The runner verifies it separately from the application field registry.
@@ -400,3 +402,15 @@ full source paths are never persisted.
 The generated-artifact adapter handles pending files. Walks and privileged
 lookups for these files and mixed attachments reserve bytes before fetching BSON and
 process one large record per batch, retaining the budget through decrypt/rewrap/CAS.
+
+### Census control records
+
+An administrator starts a dated observational generation at
+`/api/v1/admin/encrypted-records/censuses` and advances it to publication.
+`encrypted_record_census_log` holds the protected journal. The
+`encrypted_record_census_reports` collection holds encrypted checkpoints,
+row contributions, prior dependency edges, findings and family summaries.
+Each child partition is addressed by its ciphertext digest. Both collections
+use the generation's seven-day deadline. Their purpose-bound sealing works
+during the compatible-writer rollout. Application-key retirement requires
+separate lifecycle authorization. The isolated-rig load gate remains open.

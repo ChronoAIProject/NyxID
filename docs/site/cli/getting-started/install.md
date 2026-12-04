@@ -16,6 +16,12 @@ export PATH="$HOME/.local/bin:$PATH"
 
 The installer uses attested prebuilt binaries for macOS x64/arm64 and Linux x64/arm64. Linux arm64 binaries target Ubuntu 20.04 / `glibc 2.31`, so Jetson-class Ubuntu 20.04 hosts use the prebuilt path instead of compiling locally.
 
+Check the installed release, then [sign in](/docs/cli/getting-started/authenticate#log-in) and [read your first connected profile](/docs/cli/getting-started/first-connection).
+
+```bash
+nyxid --version
+```
+
 ## Custom installation paths
 
 The wrapper installs to `${XDG_DATA_HOME:-$HOME/.local/share}/nyxid/versions/vX.Y.Z/nyxid`
@@ -60,18 +66,55 @@ You should see the top-level command list. If `nyxid` is not found, re-run the `
 
 ## Update
 
-Keep the CLI current with its built-in updater — it upgrades the binary to the latest release, then refreshes any installed AI skills:
+Standalone installations use the built-in updater to activate the latest release in the versioned install layout, then refresh any installed AI skills:
 
 ```bash
 nyxid update           # update the CLI, then skills
 nyxid update --check   # see installed vs. latest without installing
+nyxid update --check --json      # machine-readable release and install-source information
+nyxid update --list-versions --output json
 ```
+
+Homebrew/Linuxbrew, global npm/pnpm/yarn, and unmigrated Cargo `~/.cargo/bin`
+installations are managed by their package manager. Binary updates, including
+version pinning, source builds and rollback, refuse in-place replacement before
+acquiring the update lock or contacting GitHub. The refusal names the manager
+and prints its exact upgrade command, such as `brew upgrade nyxid`,
+`npm update -g @nyxids/cli`, `pnpm update -g nyxid-cli`,
+`yarn global upgrade nyxid-cli`, or
+`cargo install --git https://github.com/ChronoAIProject/NyxID nyxid-cli --locked --force`.
+The package/formula name comes from the installation path or a validated
+`NYXID_INSTALL_PACKAGE` override; unrecognized or unsafe names use a safe default.
+These examples describe detection and do not announce published Homebrew or npm packages.
+
+`nyxid update --skills-only` refreshes installed AI skills on managed installations
+without replacing the binary. When no skills are installed, it succeeds without
+a configured base URL or network requests. `--check` and `--list-versions` also remain available.
+Add `--json` or `--output json` to checks, version listings, or binary-update
+refusals for machine-readable output. Managed-install refusal JSON goes to stdout
+with exit code 1 and no stderr output.
+
+To deliberately overwrite a managed binary or migrate a Cargo installation into
+the standalone versioned layout, run `nyxid update --force`. Rollback can use
+`nyxid update --rollback --force`. `--force` cannot be combined with `--check`,
+`--list-versions`, or `--skills-only`. A migrated Cargo symlink that resolves into
+the versions root updates normally without `--force`.
+
+Installation wrappers can set `NYXID_INSTALL_MANAGER` to `homebrew` (or `brew`),
+`npm`, `pnpm`, `yarn`, or `cargo`. Explicit manager choices take precedence over
+path detection, including the versioned-root exemption. `NYXID_INSTALL_MANAGER=none`
+(also `unmanaged` or `standalone`) or `NYXID_CLI_UNMANAGED_INSTALL=1` deliberately
+bypasses managed-install protection. The latter accepts any nonempty value except
+`0`, `false`, `no`, or `off`, ignoring case; it takes precedence over the manager
+override. Unknown nonempty manager values fail binary updates and automatic-update
+enablement before installation. Empty manager values use path detection.
 
 See [Other commands → update](/docs/cli/reference/others#update) for version pinning, rollback, and source builds.
 
 ### Automatic upgrades
 
-Versioned prebuilt installations on macOS and Linux can opt into verified,
+Managed installations refuse `auto enable` after TLS/CA validation and print the
+package-manager upgrade command. Standalone versioned prebuilt installations on macOS and Linux can opt into verified,
 scheduled upgrades:
 
 ```bash

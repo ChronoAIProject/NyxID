@@ -4,11 +4,20 @@ use mongodb::{ClientSession, Database, error::Result};
 #[derive(Debug)]
 pub(super) struct ConcurrentHeadCreation;
 pub(super) fn retryable(error: &mongodb::error::Error) -> bool {
+    if error
+        .get_custom::<crate::services::skill_template_catalog_service::CatalogWriteConflict>()
+        .is_some()
+    {
+        return true;
+    }
     error
         .get_custom::<crate::services::node_credential_delivery::SlotCreationRace>()
         .is_some()
         || error
             .get_custom::<crate::services::node_service::BindingCreationRace>()
+            .is_some()
+        || error
+            .get_custom::<crate::services::mcp_session_storage::ConcurrentMcpClaim>()
             .is_some()
         || error.contains_label("TransientTransactionError")
         || error

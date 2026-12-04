@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // token via the cookie session and bounces it back to the CLI's loopback
 // callback. These tests pin: the loading/invalid/authenticated branches,
 // the unauthenticated → /login redirect (preserving return_to), and the
-// happy-path token POST + 127.0.0.1 callback redirect.
+// S256-bound single-use code delivery to the exact loopback callback.
 
 const { mockNavigate, mockPost, storeState } = vi.hoisted(() => ({
   mockNavigate: vi.fn(),
@@ -33,10 +33,12 @@ vi.mock("@/lib/api-client", async (importOriginal) => ({
 import { ApiError } from "@/lib/api-client";
 import { CliAuthPage } from "./cli-auth";
 
+const challenge = "A".repeat(43);
+const deliveryCode = "a".repeat(64);
 let assignSpy: ReturnType<typeof vi.spyOn>;
 
 function setSearch(params: Record<string, string>) {
-  window.history.replaceState({}, "", `/cli-auth?${new URLSearchParams(params)}`);
+  window.history.replaceState({}, "", `/cli-auth?${new URLSearchParams({ state: "test-state", code_challenge: challenge, ...params })}`);
 }
 
 beforeEach(() => {
@@ -84,6 +86,8 @@ describe("CliAuthPage", () => {
     expect(mockPost).toHaveBeenCalledTimes(1);
     expect(mockPost).toHaveBeenCalledWith("/auth/cli-token", {
       client_ua: undefined,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
     });
     expect(storeState.isAuthenticated).toBe(true);
   });
@@ -98,7 +102,7 @@ describe("CliAuthPage", () => {
     await user.click(screen.getByRole("button", { name: "Authorize CLI sign-in" }));
     expect(await screen.findByRole("region", {name: "Verify this session"})).toBeVisible();
     expect(assignSpy).not.toHaveBeenCalled();
-    mockPost.mockResolvedValueOnce({message: "Session verified"}).mockResolvedValueOnce({access_token: "access", refresh_token: "refresh"});
+    mockPost.mockResolvedValueOnce({message: "Session verified"}).mockResolvedValueOnce({code: deliveryCode});
     await user.type(screen.getByLabelText("Authenticator code"), "123456");
     await user.click(screen.getByRole("button", {name: "Verify & continue"}));
     await waitFor(() => expect(assignSpy).toHaveBeenCalledTimes(1));
@@ -135,7 +139,7 @@ describe("CliAuthPage", () => {
     expect(target.startsWith("/login?return_to=")).toBe(true);
     const returnTo = decodeURIComponent(target.split("return_to=")[1]!);
     expect(returnTo).toBe(
-      `${window.location.origin}/cli-auth?port=5555&state=xyz&client_ua=nyxid%2F1.2`,
+      `${window.location.origin}/cli-auth?port=5555&state=xyz&client_ua=nyxid%2F1.2&code_challenge=${challenge}`,
     );
     // No token request when not authenticated.
     expect(mockPost).not.toHaveBeenCalled();
@@ -171,12 +175,11 @@ describe("CliAuthPage", () => {
     },
   );
 
-  it("mints a CLI token and redirects to the 127.0.0.1 callback with state on the happy path", async () => {
+  it("delivers only a bound code and state to the loopback callback", async () => {
     storeState.isAuthenticated = true;
     setSearch({ port: "5555", state: "st-1", client_ua: "nyxid/9" });
     mockPost.mockResolvedValueOnce({
-      access_token: "acc-123",
-      refresh_token: "ref-456",
+      code: deliveryCode,
     });
 
     render(<CliAuthPage />);
@@ -192,6 +195,8 @@ describe("CliAuthPage", () => {
     await waitFor(() => {
       expect(mockPost).toHaveBeenCalledWith("/auth/cli-token", {
         client_ua: "nyxid/9",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
       });
     });
     await waitFor(() => {
@@ -200,31 +205,32 @@ describe("CliAuthPage", () => {
     const callback = new URL(assignSpy.mock.calls[0]![0] as string);
     expect(callback.origin).toBe("http://127.0.0.1:5555");
     expect(callback.pathname).toBe("/callback");
-    expect(callback.searchParams.get("access_token")).toBe("acc-123");
-    expect(callback.searchParams.get("refresh_token")).toBe("ref-456");
+    expect(callback.searchParams.get("code")).toBe(deliveryCode);
+    expect([...callback.searchParams.keys()].sort()).toEqual(["code", "state"]);
     expect(callback.searchParams.get("state")).toBe("st-1");
   });
 
-  it("omits state from the callback URL when the CLI did not supply one", async () => {
+  it.each<Record<string, string>>([
+    { state: "" }, { code_challenge: "" }, { code_challenge: "invalid" },
+  ])("rejects legacy or unbound callback requests before issuance: %j", (params) => {
+    storeState.isAuthenticated = true;
+    setSearch({ port: "6000", ...params });
+    render(<CliAuthPage />);
+    expect(screen.getByRole("heading", { name: "Invalid CLI Auth Request" })).toBeVisible();
+    expect(mockPost).not.toHaveBeenCalled();
+    expect(assignSpy).not.toHaveBeenCalled();
+  });
+
+  it("does not redirect bearer tokens returned by an older backend", async () => {
     storeState.isAuthenticated = true;
     setSearch({ port: "6000" });
-    mockPost.mockResolvedValueOnce({
-      access_token: "a",
-      refresh_token: "r",
-    });
-
+    mockPost.mockResolvedValueOnce({ access_token: "legacy-access", refresh_token: "legacy-refresh" });
     render(<CliAuthPage />);
     await userEvent.click(screen.getByRole("button", { name: "Authorize CLI sign-in" }));
-
-    await waitFor(() => {
-      expect(assignSpy).toHaveBeenCalledTimes(1);
-    });
-    const callback = new URL(assignSpy.mock.calls[0]![0] as string);
-    expect(callback.searchParams.has("state")).toBe(false);
-    // client_ua is undefined → still POSTs with the undefined value.
-    expect(mockPost).toHaveBeenCalledWith("/auth/cli-token", {
-      client_ua: undefined,
-    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Failed to send token to CLI.");
+    expect(assignSpy).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain("legacy-access");
+    expect(document.body.textContent).not.toContain("legacy-refresh");
   });
 
   it("renders an in-page failure message (no callback redirect) when token minting fails", async () => {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { URL, fileURLToPath } from "node:url";
 import test from "node:test";
+import { appLocale, setAppTranslationLanguage, translateApp } from "../../i18n/appTranslation";
 import { renderSegmentControl } from "../../components/SegmentControl.testHarness";
 import { deferred, hookHarness } from "../assistant/assistantHookTestHarness";
 import * as connectionPresentation from "./connectionPresentation";
@@ -95,11 +96,13 @@ function setup({
   row = connection,
   catalogEntry = entry,
   add = false,
+  browse = false,
   sharedGrant = false,
 }: {
   row?: ServiceConnection;
   catalogEntry?: CatalogEntry;
   add?: boolean;
+  browse?: boolean;
   /** The first removal reports a provider grant shared with other services. */
   sharedGrant?: boolean;
 } = {}) {
@@ -127,6 +130,9 @@ function setup({
       return result;
     };
   const harness = hookHarness<Element>({
+    "../../i18n/LanguageProvider": {
+      useAppLanguage: () => ({ language: appLocale(), t: translateApp }),
+    },
     "react/jsx-runtime": {
       jsx: renderElement,
       jsxs: renderElement,
@@ -272,13 +278,21 @@ function setup({
   const { ServicesScreen } = harness.load(
     fileURLToPath(new URL("./ServicesScreen.tsx", import.meta.url)),
   ) as { ServicesScreen: (props: unknown) => Element };
-  harness.mount(() =>
-    ServicesScreen(
-      add
-        ? { initialCatalogSlug: catalogEntry.slug }
+  // React keeps the state setter passed to the form stable across parent renders.
+  let setFormDirty: (dirty: boolean) => void;
+  const onDirty = (dirty: boolean) => setFormDirty(dirty);
+  harness.mount(() => {
+    const screen = ServicesScreen(
+      add || browse
+        ? { initialCatalogSlug: catalogEntry.slug, preferPlatformKey: browse }
         : { initialConnectionId: row.id },
-    ),
-  );
+    );
+    if (browse && typeof screen.type === "function") {
+      setFormDirty = screen.props.onDirty;
+      return screen.type({ ...screen.props, onDirty });
+    }
+    return screen;
+  });
   const find = (predicate: (item: Element) => boolean) => {
     const item = elements(harness.flush()).find(predicate);
     assert.ok(item, "Expected a matching control in the rendered screen");
@@ -315,6 +329,39 @@ function setup({
       ).props.onPress(),
   };
 }
+
+test("Simplified Chinese connector tabs, credential and removal guidance follow the selected view", () => {
+  const before = appLocale();
+  setAppTranslationLanguage("zh-CN");
+  try {
+    for (const revokesGrant of [false, true]) {
+      const env = setup({
+        row: { ...connection, credential_type: "api_key", revocation: { revokes_grant: revokesGrant } },
+      });
+      env.tab("概览");
+      assert.match(env.text(), /个人 · API 密钥/);
+      assert.match(env.text(), /连接已启用/);
+      env.tab("高级");
+      const footer = env.find(item =>
+        typeof item.props.footer === "string" && item.props.footer.includes("智能体将失去访问权限")
+      ).props.footer;
+      assert.match(footer, /在“概览”中关闭“连接已启用”开关/);
+      assert.match(footer, revokesGrant ? /保留授权，仅移除此连接/ : /撤销为此连接保存的令牌/);
+      assert.doesNotMatch(footer.replaceAll("NyxID", ""), /[a-z]/i);
+      env.button("移除连接").props.onPress();
+      const alert = env.alerts.at(-1)!;
+      assert.equal(alert.title, "移除“Cloudflare Personal”？");
+      assert.equal(alert.buttons[0]?.text, "取消");
+      alert.buttons[0]?.onPress?.();
+      env.tab("历史记录");
+      assert.equal(env.find(item => item.type === "PluginConnectionHistory").props.serviceId, connection.id);
+      assert.deepEqual(env.calls, []);
+      env.harness.unmount();
+    }
+  } finally {
+    setAppTranslationLanguage(before);
+  }
+});
 
 test("a healthy OAuth connection explains provider access without asking to reauthorize", () => {
   const env = setup();
@@ -464,6 +511,36 @@ test("new OAuth setup still creates first and leaves provider scope defaults unt
     method: "initiateOAuth",
     args: ["cloudflare-provider", "created-connection", undefined, undefined],
   });
+  env.harness.unmount();
+});
+
+test("Browse offers native OAuth with an editable connection name and an optional platform credential", async () => {
+  const env = setup({ browse: true, catalogEntry: { ...entry, platform_key: { available: true } } });
+  const choice = env.find(node => node.type === "Switch" && node.props.accessibilityLabel === "Use platform key");
+  assert.equal(choice.props.value, true);
+  choice.props.onValueChange(false);
+  env.header("Connection name").props.onChangeText("My Cloudflare");
+  env.button("Continue to authorization").props.onPress();
+  await env.harness.settle();
+  assert.deepEqual(JSON.parse(JSON.stringify(env.calls[0])), {
+    method: "create", args: [{ service_slug: entry.slug, label: "My Cloudflare" }],
+  });
+  assert.deepEqual(env.calls[1], {
+    method: "initiateOAuth", args: [entry.provider_config_id, "created-connection", undefined, undefined],
+  });
+  assert.deepEqual(env.browsers, ["https://provider.example/authorize?state=bound"]);
+  env.harness.unmount();
+});
+
+test("Browse offers the AWS service-specific Web form for a specialized credential", async () => {
+  const env = setup({ browse: true, catalogEntry: {
+    ...entry, slug: "aws-cost-explorer", auth_method: "aws_sigv4", provider_type: null, provider_config_id: null,
+  } });
+  assert.equal(env.hasButton("Add connection"), false);
+  env.button("Open Web setup").props.onPress();
+  await env.harness.settle();
+  assert.deepEqual(env.browsers, ["https://nyxid.example/keys?slug=aws-cost-explorer"]);
+  assert.deepEqual(env.calls, []);
   env.harness.unmount();
 });
 

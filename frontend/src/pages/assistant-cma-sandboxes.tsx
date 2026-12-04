@@ -45,7 +45,7 @@ import {
 } from "@/schemas/assistant-cma-sandbox";
 import { cn } from "@/lib/utils";
 
-type Action = "rename" | "pause" | "revive" | "retire" | "recover_creation";
+type Action = "rename" | "pause" | "revive" | "retire" | "recover_creation" | "cancel_creation";
 const statusLabels: Record<string, string> = {
   ready: "Running",
   provisioning: "Preparing",
@@ -307,6 +307,11 @@ export function CmaSandboxCard({
             </div>
           </dl>
         </div>
+        <div className="space-y-2 border-b border-border/50 px-5 py-4 sm:px-6 type-secondary text-muted-foreground">
+          <p>{translateUi("Sandbox billing measures allocated CPU in millicore-seconds, RAM in MiB-seconds and retained disk in GiB-seconds. Retained disk can accrue charges while compute is paused.")}</p>
+          <p>{translateUi("This Sandbox reports unknown cost. Its accepted rate and total are not available here; unknown does not mean free. Review the CMA quote and Billing & Usage.")}</p>
+          <Link to="/billing" className="type-action-link text-primary-text">{translateUi("Open Billing & Usage")}</Link>
+        </div>
         <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 sm:px-6">
           <div className="space-y-1 type-meta text-text-tertiary">
             <p className="flex items-center gap-1.5">
@@ -318,6 +323,11 @@ export function CmaSandboxCard({
             {recoveryAvailable && (
               <Button onClick={() => setAction("recover_creation")}>
                 <RefreshCw />{translateUi("Recover creation")}</Button>
+            )}
+            {recoveryAvailable && sandbox.cancel_creation_available && (
+              <Button variant="outline" onClick={() => setAction("cancel_creation")}>
+                {translateUi("Cancel creation")}
+              </Button>
             )}
             <Button
               disabled={!actionable || !["ready", "paused"].includes(status)}
@@ -386,7 +396,9 @@ function SandboxActionDialog({
       ? "Rename environment"
       : action === "recover_creation"
         ? "Recover creation"
-        : action === "pause"
+        : action === "cancel_creation"
+          ? translateUi("Cancel creation")
+          : action === "pause"
           ? "Pause environment"
           : action === "revive"
             ? "Resume environment"
@@ -410,7 +422,7 @@ function SandboxActionDialog({
           idempotencyKey: key,
         };
         const result =
-          action === "recover_creation"
+          (action === "recover_creation" || action === "cancel_creation")
             ? await command.mutateAsync({
                 id: sandbox.id,
                 generation: sandbox.generation,
@@ -451,6 +463,8 @@ function SandboxActionDialog({
               ? translateUi("This is a local display name. The CMA resource ID stays the same.")
               : action === "recover_creation"
                 ? translateUi("Check or retry the original creation request. This allocation stays reserved until CMA confirms the result.")
+                : action === "cancel_creation"
+                  ? translateUi("Cancel a pending covered creation. CMA must confirm its terminal outcome before this account slot can be released.")
                 : action === "retire"
                   ? translateUi("Permanently remove this environment, all Agents, workspaces and files. Submitting retirement does not mean cleanup or billing has completed.")
                   : action === "pause"

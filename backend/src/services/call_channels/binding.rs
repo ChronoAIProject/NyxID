@@ -150,6 +150,9 @@ pub async fn resolve(
     {
         return Err(unavailable());
     }
+    if target.apex_binding.is_some() {
+        return Err(unavailable());
+    }
     let key = std::mem::take(&mut target.credential);
     let method_ok = match profiles::provider(profile) {
         "twilio" => target.auth_method == "basic",
@@ -659,6 +662,8 @@ pub async fn authorize(
         &r.service.id,
         &operation,
         false,
+        // The carrier binding is server-owned; no caller NyxID key exists.
+        None,
     )
     .await?
     {

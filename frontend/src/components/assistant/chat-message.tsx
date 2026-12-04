@@ -135,11 +135,44 @@ function ThinkingBlock({
 }
 
 function toolFailureCopy(
-  failure: { kind: string; status?: number; reason?: string } | null | undefined,
+  failure: { kind: string; status?: number; reason?: string; provider_detail?: string } | null | undefined,
   tool?: string,
 ): string {
   const reason = failure?.kind === "retry_duplicate_action" ? null : larkAttachmentFailureReason(tool, failure?.reason);
   if (reason) return translateUi("Lark attachment write: {{reason}}. Check the saved outcome before retrying.", { reason });
+  if (failure?.kind === "tool_error" && (tool === "nyxid__set_agent_operations" || tool === "nyxid__request_agent_operations")) {
+    switch (failure.reason) {
+      case "scope_revision_changed":
+      case "scope_conflict":
+        return translateUi("The operation scope changed. Read its current revision before retrying.");
+      case "scope_contract_changed":
+        return translateUi("The operation contract changed. Review the current operations before retrying.");
+      case "scope_endpoint_unavailable":
+        return translateUi("A selected endpoint is unavailable. Choose an endpoint from the current service.");
+      case "scope_inputs_invalid":
+        return translateUi("The input limits must match the selected endpoints and their path, query and body rules.");
+      case "scope_rules_invalid":
+        return translateUi("The operation rules must match the service’s supported method and path format.");
+      case "scope_selection_mixed":
+        return translateUi("Choose one selection mode: all operations, read-only, or an explicit selection.");
+      case "scope_size_limit":
+        return translateUi("The operation selection exceeds the allowed size.");
+      case "scope_revision_invalid":
+        return translateUi("The selection needs the nonnegative revision returned by operation discovery.");
+      case "scope_arguments_invalid":
+        return translateUi("Check the specialist, service ID and operation selection fields.");
+      case "scope_service_unavailable":
+        return translateUi("The specialist needs an available service grant for this selection.");
+      case "scope_access_denied":
+        return translateUi("This caller cannot manage the requested operation scope.");
+      case "scope_disabled":
+        return translateUi("Operation scope configuration is disabled.");
+      case "scope_acknowledgement_invalid":
+        return translateUi("This confirmation does not match an approved operation change.");
+      case "scope_write_unconfirmed":
+        return translateUi("NyxID could not confirm the operation change. Read the saved scope before retrying.");
+    }
+  }
   // Fixed native diagnostics only. Unknown/legacy reasons keep the generic copy;
   // neither note contents nor arbitrary tool error messages reach this panel.
   switch (failure?.reason) {
@@ -162,7 +195,7 @@ function toolFailureCopy(
     case "service_status":
       return failure.status == null
         ? translateUi("The service returned an error. No HTTP status is available.")
-        : `The service responded with HTTP ${failure.status}.`;
+        : [`The service responded with HTTP ${failure.status}.`, failure.provider_detail].filter(Boolean).join(" ");
     case "refused":
       return translateUi("NyxID refused this call.");
     case "internal":
@@ -1236,6 +1269,7 @@ export function ChatMessageList({
   emptyDescription,
   footer,
   notice,
+  introduction,
   projectionVersion,
   renderMessage,
   feedbackEnabled = false,
@@ -1246,6 +1280,7 @@ export function ChatMessageList({
   readonly emptyDescription?: ReactNode;
   readonly footer?: ReactNode;
   readonly notice?: ReactNode;
+  readonly introduction?: ReactNode;
   readonly projectionVersion?: string | number;
   readonly renderMessage?: (message: ChatMessage) => ReactNode;
   readonly feedbackEnabled?: boolean;
@@ -1264,6 +1299,7 @@ export function ChatMessageList({
   useEffect(() => () => stopGlideRef.current?.(), []);
   const previousConversationRef = useRef<string | undefined>(undefined);
   const previousUserMessageRef = useRef<string | undefined>(undefined);
+  const previousLastMessageRef = useRef<string | undefined>(undefined);
   const previousWindowedRef = useRef(false);
   const messages = useMemo(
     () => groupVoiceMessages(session?.messages ?? EMPTY_MESSAGES),
@@ -1334,7 +1370,10 @@ export function ChatMessageList({
         const gap = Number.parseFloat(getComputedStyle(content).rowGap);
         if (Number.isFinite(gap)) setRowGap((current) => (current === gap ? current : gap));
       }
+      // An expanded introduction moves the windowed rows without resizing them.
+      if (windowedRef.current) setScrollMargin(listRef.current?.offsetTop ?? 0);
       if (followingRef.current) pinRef.current(false);
+      else setAwayFromLatest(element.scrollHeight - element.clientHeight - element.scrollTop > JUMP_TO_LATEST_DISTANCE);
     });
     observer.observe(element);
     if (content) observer.observe(content);
@@ -1378,16 +1417,19 @@ export function ChatMessageList({
   useLayoutEffect(() => {
     const conversationChanged =
       previousConversationRef.current !== session?.conversationId;
+    const previousTail = messages.findIndex((message) => message.id === previousLastMessageRef.current);
+    const latestUser = messages.findIndex((message) => message.id === latestUserMessageId);
     const newUserMessage = Boolean(
       latestUserMessageId &&
-      previousUserMessageRef.current &&
-      previousUserMessageRef.current !== latestUserMessageId,
+      previousUserMessageRef.current !== latestUserMessageId &&
+      (!previousLastMessageRef.current || (previousTail >= 0 && latestUser > previousTail)),
     );
     const windowedChanged = previousWindowedRef.current !== windowed;
     const jump = conversationChanged || newUserMessage || windowedChanged;
     if (conversationChanged || newUserMessage) followingRef.current = true;
     previousConversationRef.current = session?.conversationId;
     previousUserMessageRef.current = latestUserMessageId;
+    previousLastMessageRef.current = messages.at(-1)?.id;
     previousWindowedRef.current = windowed;
     if (followingRef.current) pinRef.current(jump);
   }, [
@@ -1503,6 +1545,11 @@ export function ChatMessageList({
           className="mx-auto flex min-h-full w-full max-w-[var(--chat-content-width,758px)] flex-col gap-4 pt-6"
           style={{ paddingBottom: Math.max(bottomInset + 24, 96) }}
         >
+          {introduction ? <div className="shrink-0" onClickCapture={(event) => {
+            const summary = event.target instanceof Element ? event.target.closest("summary") : null;
+            // Pause before a native summary toggle and its async content resize.
+            if (summary?.parentElement instanceof HTMLDetailsElement && event.currentTarget.contains(summary)) followingRef.current = false;
+          }}>{introduction}</div> : null}
           {notice ? (
             <div
               role="status"
@@ -1511,7 +1558,7 @@ export function ChatMessageList({
               <div className={BANNER_ROW}>{notice}</div>
             </div>
           ) : null}
-          {!messages.length ? <EmptyState>{emptyDescription}</EmptyState> : null}
+          {!messages.length && !introduction ? <EmptyState>{emptyDescription}</EmptyState> : null}
           {/* One element tree in both modes, so crossing the threshold never
               remounts a row (or restarts a streaming reply's reveal). */}
           <div

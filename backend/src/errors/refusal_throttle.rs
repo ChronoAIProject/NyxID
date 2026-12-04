@@ -66,18 +66,22 @@ impl AppError {
             | Self::ServicePoolSlugTaken(_)
             | Self::ServicePoolMemberInvalid(_)
             | Self::AnonymousIncompatibleBilling(_) => true,
-            Self::InvocationDiagnostic { source, .. } => source.counts_for_refusal_throttle(),
+            Self::OperationScope { source, .. } | Self::InvocationDiagnostic { source, .. } => {
+                source.counts_for_refusal_throttle()
+            }
             Self::Unauthorized(_)
             | Self::OAuthAuthorityUnavailable
             | Self::SkillRead(_)
             | Self::AssistantMissingAccess(_)
             | Self::Conflict(_)
+            | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. }
             | Self::AssistantTurnActive
             | Self::VoiceQueueFull
             | Self::VoiceProviderUnavailable
+            | Self::AttachmentExtractionUnavailable
             | Self::MonitoringUnavailable
             | Self::MonitoringNotConfigured
             | Self::DiagnosticNotReady
@@ -142,8 +146,10 @@ impl AppError {
             | Self::NodeOffline(_)
             | Self::NodeProxyTimeout
             | Self::NodeCredentialMissing(_)
+            | Self::NodeCredentialDestinationMismatch
             | Self::NodeHttpSignatureUnsupported
             | Self::WorkspaceDestinationsNotActivated
+            | Self::LarkTransferUnavailable
             | Self::WsProxyDownstream(_)
             | Self::ClientDisconnected
             | Self::PendingCredentialPubkeyAwaiting(_)
@@ -253,10 +259,14 @@ impl AppError {
             | Self::InsufficientCredits
             | Self::BillingNotConfigured(_)
             | Self::BillingProviderUnavailable(_)
+            | Self::CreditTransferUnsupported(_)
             | Self::ManagedExecutionPending(_)
             | Self::ErasurePreparing
             | Self::PlanEntitlementRequired(_)
-            | Self::WalletSuspended => false,
+            | Self::WalletSuspended
+            | Self::WalletPaymentReview
+            | Self::BillingProfileSyncPending
+            | Self::InvoicePdfUnavailable => false,
         };
         counted
             && self.status_code().is_client_error()
@@ -280,6 +290,7 @@ mod tests {
             AppError::AssistantTurnActive,
             AppError::VoiceQueueFull,
             AppError::VoiceProviderUnavailable,
+            AppError::AttachmentExtractionUnavailable,
             AppError::MonitoringUnavailable,
             AppError::MonitoringNotConfigured,
             AppError::DiagnosticNotReady,
@@ -328,7 +339,9 @@ mod tests {
             AppError::NodeProxyTimeout,
             AppError::NodeCredentialMissing("synthetic".into()),
             AppError::NodeHttpSignatureUnsupported,
+            AppError::NodeCredentialDestinationMismatch,
             AppError::WorkspaceDestinationsNotActivated,
+            AppError::LarkTransferUnavailable,
             AppError::WsProxyDownstream("synthetic".into()),
             AppError::ClientDisconnected,
             AppError::PendingCredentialPubkeyAwaiting("synthetic".into()),

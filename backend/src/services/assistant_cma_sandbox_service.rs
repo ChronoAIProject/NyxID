@@ -27,9 +27,12 @@ use crate::{
         record_field::{self, RecordContext},
     },
     errors::{AppError, AppResult},
-    models::assistant_cma_sandbox::{
-        AssistantCmaSandbox, COLLECTION_NAME, SandboxAdmissionState, SandboxCapacitySource,
-        SandboxObservationState,
+    models::{
+        assistant_cma_creation::{self, AssistantCmaCreation},
+        assistant_cma_sandbox::{
+            AssistantCmaSandbox, COLLECTION_NAME, SandboxAdmissionState, SandboxCapacitySource,
+            SandboxObservationState,
+        },
     },
 };
 
@@ -49,6 +52,11 @@ fn invalid_request() -> AppError {
 }
 fn stale() -> AppError {
     AppError::Conflict("cma_sandbox_generation_changed".into())
+}
+pub(super) fn covered_creation_settled() -> AppError {
+    AppError::Conflict(
+        "CMA creation has settled; use a new Idempotency-Key for a new creation".into(),
+    )
 }
 const OCCUPIED: &str = "cma_sandbox_account_slot_occupied";
 
@@ -309,7 +317,7 @@ fn same_creation(
 
 /// Reserve before dispatch. This method never sends a remote create request.
 /// The same owner/key/hash returns its original identity. Only an explicit
-/// confirmed-not-created outcome can reacquire local capacity. A retired
+/// confirmed-not-created legacy outcome can reacquire local capacity. A retired
 /// resource can never allocate a replacement. External resources use no slot.
 pub async fn begin_creation(
     db: &Database,
@@ -318,6 +326,29 @@ pub async fn begin_creation(
     owner_id: &str,
     idempotency_key: &str,
     request: &[u8],
+) -> AppResult<AssistantCmaSandbox> {
+    begin_creation_with_journal(
+        db,
+        encryption_keys,
+        gateway,
+        owner_id,
+        idempotency_key,
+        request,
+        None,
+    )
+    .await
+}
+
+type CreationJournal<'a> = dyn Fn(&AssistantCmaSandbox) -> AssistantCmaCreation + Send + Sync + 'a;
+
+pub(super) async fn begin_creation_with_journal(
+    db: &Database,
+    encryption_keys: &EncryptionKeys,
+    gateway: &dyn CmaGateway,
+    owner_id: &str,
+    idempotency_key: &str,
+    request: &[u8],
+    journal_for: Option<&CreationJournal<'_>>,
 ) -> AppResult<AssistantCmaSandbox> {
     validate_idempotency_key(idempotency_key)?;
     let normalized = prepare_creation_request(request)?;
@@ -412,13 +443,31 @@ pub async fn begin_creation(
         filter.insert("request_hash", normalized.hash.clone());
         let mut replacement = bson::to_document(&row).map_err(|_| invalid_request())?;
         replacement.remove("_id");
-        let context = (db.clone(), owner_id.to_owned(), filter, replacement);
+        let context = (db.clone(), previous, filter, replacement);
         match super::transaction_service::run_db_only(
             &db,
             &context,
-            |tx, (db, owner, filter, replacement)| {
+            |tx, (db, previous, filter, replacement)| {
                 Box::pin(async move {
-                    super::erasure_admission::fence_in_session(db, owner, tx).await?;
+                    super::erasure_admission::fence_in_session(db, &previous.user_id, tx).await?;
+                    // Recovery may have closed the key since proxy admission
+                    // read its journal. Check it before reacquiring the slot.
+                    if db
+                        .collection::<Document>(assistant_cma_creation::COLLECTION_NAME)
+                        .find_one(doc! {
+                            "user_id": &previous.user_id,
+                            "sandbox_ref_id": &previous.id,
+                            "sandbox_generation": previous.generation,
+                            "idempotency_key": &previous.idempotency_key,
+                            "covered_key": {"$ne": Bson::Null},
+                        })
+                        .projection(doc! {"_id": 1})
+                        .session(&mut *tx)
+                        .await?
+                        .is_some()
+                    {
+                        return Err(covered_creation_settled());
+                    }
                     Ok(db
                         .collection::<AssistantCmaSandbox>(COLLECTION_NAME)
                         .find_one_and_update(filter.clone(), doc! {"$set":replacement})
@@ -446,8 +495,30 @@ pub async fn begin_creation(
             Err(error) => return Err(error),
         }
     }
-    match super::erasure_admission::insert_owned(&db, COLLECTION_NAME, owner_id, &row).await {
-        Ok(_) => Ok(row),
+    let inserted = if let Some(journal_for) = journal_for {
+        let context = (&db, &row, journal_for(&row));
+        super::transaction_service::run_db_only(&db, &context, |tx, (db, row, journal)| {
+            Box::pin(async move {
+                super::erasure_admission::fence_in_session(db, &row.user_id, tx).await?;
+                db.collection::<AssistantCmaSandbox>(COLLECTION_NAME)
+                    .insert_one(*row)
+                    .session(&mut *tx)
+                    .await?;
+                db.collection::<AssistantCmaCreation>(assistant_cma_creation::COLLECTION_NAME)
+                    .insert_one(journal)
+                    .session(tx)
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+    } else {
+        super::erasure_admission::insert_owned(&db, COLLECTION_NAME, owner_id, &row)
+            .await
+            .map(|_| ())
+    };
+    match inserted {
+        Ok(()) => Ok(row),
         Err(error) if duplicate_app_key(&error) => {
             if let Some(row) = creation_by_key(&db, owner_id, idempotency_key).await? {
                 same_creation(row, &service_id, &normalized.hash)
@@ -933,6 +1004,7 @@ pub struct SandboxDto {
     pub cma_sandbox_id: Option<String>,
     pub generation: i64,
     pub occupies_account_slot: bool,
+    pub cancel_creation_available: bool,
     pub admission_state: SandboxAdmissionState,
     pub status: SandboxObservationState,
     pub observation_state: SandboxObservationState,
@@ -958,6 +1030,7 @@ impl From<&AssistantCmaSandbox> for SandboxDto {
             cma_sandbox_id: row.cma_sandbox_id.clone(),
             generation: row.generation,
             occupies_account_slot: row.occupies_account_slot,
+            cancel_creation_available: false,
             admission_state: row.admission_state,
             status: row.observation_state,
             observation_state: row.observation_state,
@@ -988,6 +1061,83 @@ impl From<&AssistantCmaSandbox> for SandboxDto {
             },
         }
     }
+}
+
+fn cancellation_candidate(row: &AssistantCmaSandbox) -> bool {
+    row.occupies_account_slot
+        && row.cma_sandbox_id.is_none()
+        && !matches!(
+            row.admission_state,
+            SandboxAdmissionState::Retiring | SandboxAdmissionState::Retired
+        )
+        && row.idempotency_key.is_some()
+}
+
+/// Reuse an already loaded journal row without changing recovery's database footprint.
+pub(crate) fn dto_with_creation(
+    row: &AssistantCmaSandbox,
+    creation: &AssistantCmaCreation,
+) -> SandboxDto {
+    let mut dto = SandboxDto::from(row);
+    dto.cancel_creation_available = cancellation_candidate(row)
+        && creation.user_id == row.user_id
+        && creation.cma_service_id == row.cma_service_id
+        && creation.sandbox_ref_id == row.id
+        && creation.sandbox_generation == row.generation
+        && creation.creates_sandbox
+        && row.idempotency_key.as_deref() == Some(creation.idempotency_key.as_str())
+        && creation.covered_key.is_some()
+        && creation.path == "/api/v1/agents"
+        && creation.cma_sandbox_id.is_none()
+        && creation.cma_agent_id.is_none()
+        && !matches!(
+            creation.submission_state.as_str(),
+            "confirmed" | "confirmed_not_created"
+        );
+    dto
+}
+
+/// Only local reference IDs leave this bounded lookup; no recovery material is projected.
+async fn cancellable_creations(
+    db: &Database,
+    rows: &[AssistantCmaSandbox],
+) -> AppResult<HashSet<String>> {
+    let candidates: Vec<Document> = rows
+        .iter()
+        .filter(|row| cancellation_candidate(row))
+        .map(|row| {
+            doc! {
+                "user_id": &row.user_id, "cma_service_id": &row.cma_service_id,
+                "sandbox_ref_id": &row.id, "sandbox_generation": row.generation,
+                "creates_sandbox": true, "idempotency_key": row.idempotency_key.as_deref(),
+                "covered_key": {"$type": "string"}, "path": "/api/v1/agents",
+                "cma_sandbox_id": Bson::Null, "cma_agent_id": Bson::Null,
+                "submission_state": {"$nin": ["confirmed", "confirmed_not_created"]},
+            }
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let creations: Vec<Document> = db
+        .collection(assistant_cma_creation::COLLECTION_NAME)
+        .find(doc! {"$or": candidates})
+        .projection(doc! {"_id": 0, "sandbox_ref_id": 1})
+        .await?
+        .try_collect()
+        .await?;
+    Ok(creations
+        .into_iter()
+        .filter_map(|row| row.get_str("sandbox_ref_id").ok().map(str::to_owned))
+        .collect())
+}
+
+pub(crate) async fn owner_dto(db: &Database, row: &AssistantCmaSandbox) -> AppResult<SandboxDto> {
+    let mut dto = SandboxDto::from(row);
+    dto.cancel_creation_available = cancellable_creations(db, std::slice::from_ref(row))
+        .await?
+        .contains(&row.id);
+    Ok(dto)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1034,8 +1184,16 @@ pub async fn list(
             "occupies_account_slot": true,
         })
         .await? as usize;
+    let cancellable = cancellable_creations(db, &rows).await?;
     Ok(SandboxListDto {
-        sandboxes: rows.iter().map(SandboxDto::from).collect(),
+        sandboxes: rows
+            .iter()
+            .map(|row| {
+                let mut dto = SandboxDto::from(row);
+                dto.cancel_creation_available = cancellable.contains(&row.id);
+                dto
+            })
+            .collect(),
         next_cursor,
         occupied,
         limit: 1,
@@ -1120,15 +1278,21 @@ pub async fn detail_live(
 ) -> AppResult<SandboxDto> {
     // Known lifecycle receipts remain recoverable without their original chat
     // or watch; refresh only observes them and never resubmits creation.
-    super::assistant_cma_admission::recover_owner(db, gateway, owner_id).await?;
+    if let Err(error) = super::assistant_cma_admission::recover_owner(db, gateway, owner_id).await {
+        if observation_unavailable(&error) {
+            let row = get_owned(db, owner_id, id).await?;
+            return Ok(unknown_projection(owner_dto(db, &row).await?));
+        }
+        return Err(error);
+    }
     let row = get_owned(db, owner_id, id).await?;
     if row.cma_sandbox_id.is_none() {
-        return Ok(unknown_projection(SandboxDto::from(&row)));
+        return Ok(unknown_projection(owner_dto(db, &row).await?));
     }
     match observe(db, gateway, owner_id, id, row.generation).await {
-        Ok(observed) => Ok(SandboxDto::from(&observed)),
+        Ok(observed) => owner_dto(db, &observed).await,
         Err(error) if observation_unavailable(&error) => {
-            Ok(unknown_projection(SandboxDto::from(&row)))
+            Ok(unknown_projection(owner_dto(db, &row).await?))
         }
         Err(error) => Err(error),
     }
@@ -1158,7 +1322,7 @@ pub async fn update_label(
         .return_document(ReturnDocument::After)
         .await?
         .ok_or_else(stale)?;
-    Ok(SandboxDto::from(&changed))
+    owner_dto(db, &changed).await
 }
 
 /// Resolve an existing parent only through a durable NyxID creation record.
@@ -1249,7 +1413,7 @@ pub async fn command(
     verify_deployment(gateway, &row).await?;
     if row.admission_state == SandboxAdmissionState::Retired && command == SandboxCommand::Retire {
         return Ok(SandboxCommandDto {
-            sandbox: SandboxDto::from(&row),
+            sandbox: owner_dto(&db, &row).await?,
             pending: false,
         });
     }
@@ -1287,7 +1451,7 @@ pub async fn command(
         };
         if row.admission_state == SandboxAdmissionState::Retired {
             return Ok(SandboxCommandDto {
-                sandbox: SandboxDto::from(&row),
+                sandbox: owner_dto(&db, &row).await?,
                 pending: false,
             });
         }
@@ -1323,12 +1487,12 @@ pub async fn command(
                 }
             };
             Ok(SandboxCommandDto {
-                sandbox: SandboxDto::from(&observed),
+                sandbox: owner_dto(&db, &observed).await?,
                 pending: !completed,
             })
         }
         Err(error) if observation_unavailable(&error) => Ok(SandboxCommandDto {
-            sandbox: unknown_projection(SandboxDto::from(&row)),
+            sandbox: unknown_projection(owner_dto(&db, &row).await?),
             pending: acknowledgement.pending
                 || row.admission_state != SandboxAdmissionState::Retired,
         }),
@@ -1373,6 +1537,9 @@ pub async fn events(
         .list_sandbox_events(owner_id, remote_id, cursor)
         .await?)
 }
+
+#[cfg(test)]
+mod historical;
 
 #[cfg(test)]
 mod tests {
@@ -2339,7 +2506,7 @@ mod tests {
         let mut before = fixture_row();
         let body = br#"{"name":"unchanged observation"}"#;
         before.request_hash = Some(prepare_creation_request(body).unwrap().hash);
-        before.request_ciphertext = Some(keys.encrypt(body).await.unwrap());
+        before.request_ciphertext = Some(hex::decode(historical::CMA_REQUEST).unwrap());
         before.request_context_version = None;
         let mut after = before.clone();
         apply_observation(
@@ -2600,12 +2767,14 @@ mod tests {
             "request_ciphertext",
             "request_hash",
             "idempotency_key",
+            "covered_key",
             "creation_ref",
             "agents",
         ] {
             assert!(value.get(field).is_none());
         }
         assert_eq!(value["billing"]["provider"], "cma");
+        assert_eq!(value["cancel_creation_available"], false);
         assert_eq!(value["billing"]["cost_status"], "unknown");
     }
 

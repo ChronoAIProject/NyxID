@@ -84,8 +84,24 @@ pub(crate) struct TokenDelivery {
 
 #[derive(Serialize, Deserialize)]
 struct PendingDelivery {
+    #[serde(default, skip_serializing_if = "DeliveryPurpose::is_mobile_social")]
+    purpose: DeliveryPurpose,
     tokens: TokenDelivery,
     rows: PreparedSessionRows,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DeliveryPurpose {
+    #[default]
+    MobileSocial,
+    Cli,
+}
+
+impl DeliveryPurpose {
+    fn is_mobile_social(&self) -> bool {
+        matches!(self, Self::MobileSocial)
+    }
 }
 
 crate::errors::redacted_debug!(TokenDelivery, PendingDelivery);
@@ -108,9 +124,29 @@ pub(crate) async fn issue_code(
     user_id: &str,
     challenge: &str,
 ) -> AppResult<String> {
+    issue_code_for(
+        db,
+        keys,
+        prepared,
+        user_id,
+        challenge,
+        DeliveryPurpose::MobileSocial,
+    )
+    .await
+}
+
+pub(crate) async fn issue_code_for(
+    db: &Database,
+    keys: &EncryptionKeys,
+    prepared: PreparedSessionTokens,
+    user_id: &str,
+    challenge: &str,
+    purpose: DeliveryPurpose,
+) -> AppResult<String> {
     let code = generate_random_token();
     let code_hash = hash_token(&code);
     let pending = PendingDelivery {
+        purpose,
         tokens: TokenDelivery {
             access_token: Zeroizing::new(prepared.tokens.access_token),
             refresh_token: Zeroizing::new(prepared.tokens.refresh_token),
@@ -155,6 +191,16 @@ pub(crate) async fn redeem(
     code: &str,
     verifier: &str,
 ) -> AppResult<TokenDelivery> {
+    redeem_for(db, keys, code, verifier, DeliveryPurpose::MobileSocial).await
+}
+
+pub(crate) async fn redeem_for(
+    db: &Database,
+    keys: &EncryptionKeys,
+    code: &str,
+    verifier: &str,
+    purpose: DeliveryPurpose,
+) -> AppResult<TokenDelivery> {
     if code.len() != 64
         || !code.bytes().all(|b| b.is_ascii_hexdigit())
         || !(43..=128).contains(&verifier.len())
@@ -177,6 +223,9 @@ pub(crate) async fn redeem(
         .open(keys, &row)
         .await?;
     let pending = PendingDelivery::decode(&payload, &row.user_id)?;
+    if pending.purpose != purpose {
+        return Err(invalid_code());
+    }
     let mut claim_filter = filter;
     claim_filter.insert("_id", row.id);
     claim_filter.insert("user_id", row.user_id);

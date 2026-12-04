@@ -38,6 +38,28 @@ pub(crate) async fn bind_in_session(
         .session(&mut *session)
         .await?
         .ok_or_else(|| AppError::Conflict("Channel event already admitted".into()))?;
+    if let Ok(id) = bound.get_str("custom_binding_id") {
+        use crate::models::nyxbot_event_binding::{COLLECTION_NAME, NyxbotEventBinding};
+        let binding = db
+            .collection::<NyxbotEventBinding>(COLLECTION_NAME)
+            .find_one(doc! {"_id":id,"user_id":owner,"status":"ready","revoked_at":null})
+            .session(&mut *session)
+            .await?
+            .ok_or_else(super::org_channel_service::denied)?;
+        if binding.agent_owner_id != owner
+            && !super::org_agent_service::use_revision_is_live(
+                db,
+                session,
+                owner,
+                &binding.agent_owner_id,
+                &binding.agent_id,
+                binding.member_use,
+            )
+            .await?
+        {
+            return Err(super::org_channel_service::denied());
+        }
+    }
     if let Some(value) = bound.get("meta_grant") {
         let grant: crate::models::channel_meta::GrantRef = bson::from_bson(value.clone())
             .map_err(|_| super::channel_meta_service::grants::incomplete())?;
@@ -438,7 +460,7 @@ pub(crate) async fn enqueue_in_session(
         .and_then(|o| o.org_execution.as_deref())
         .filter(|e| !e.guest)
     {
-        event.org_use_revision = member.org_use_revision;
+        event.member_use = member.member_use;
     }
     let rows = db.collection::<AssistantConversation>(CONVERSATIONS);
     let mut row = rows
@@ -908,11 +930,22 @@ pub(crate) fn admission(
     sender_id: &str,
     addressed: Option<bool>,
 ) -> Admission {
-    let owner = row.owner_sender_ids.iter().any(|id| id == sender_id);
+    chat_admission(row, chat.kind.as_deref(), Some(chat), sender_id, addressed)
+}
+
+pub(super) fn chat_admission(
+    row: &NyxbotChannel,
+    kind: Option<&str>,
+    chat: Option<&NyxbotThread>,
+    sender: &str,
+    addressed: Option<bool>,
+) -> Admission {
+    let owner = row.owner_sender_ids.iter().any(|id| id == sender);
+    let members = chat.and_then(|c| c.members.as_deref());
     // When the platform cannot tell, the owner's messages count as addressed
     // and nobody else's do.
     let addressed = addressed.unwrap_or(owner);
-    if chat.kind.as_deref() == Some("private") {
+    if kind == Some("private") {
         return if owner {
             Admission::Owner
         } else if row.private_chats.as_deref() == Some("everyone") {
@@ -921,20 +954,17 @@ pub(crate) fn admission(
             Admission::Refuse
         };
     }
-    if !(addressed
-        || chat.kind.as_deref() == Some("private")
-        || chat.reply_mode.as_deref() == Some("all"))
-    {
+    if !(addressed || chat.and_then(|c| c.reply_mode.as_deref()) == Some("all")) {
         Admission::Silent
     } else if owner {
         Admission::Owner
-    } else if match chat.members.as_deref() {
+    } else if match members {
         Some("everyone") => true,
         Some(_) => false,
-        None => chat.owner_seen,
+        None => chat.is_some_and(|c| c.owner_seen),
     } {
         Admission::Guest
-    } else if chat.members.is_none() && addressed && chat.kind.as_deref() == Some("group") {
+    } else if members.is_none() && addressed && kind == Some("group") {
         // A broadcast channel's posts come from the channel, never the owner:
         // no promise that cannot come true.
         Admission::Waiting

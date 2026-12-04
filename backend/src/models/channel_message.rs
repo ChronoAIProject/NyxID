@@ -110,6 +110,8 @@ pub struct ChannelMessage {
     /// Positive provider-authenticated evidence for the stored inbound sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_transport_audience: Option<crate::services::channel_guest_access::AnswerAudience>,
+    #[serde(default)]
+    pub guest_transport_shared_room_verified: bool,
     /// Original admission for an external guest relay callback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_relay: Option<crate::services::channel_guest_access::GuestTurn>,
@@ -200,6 +202,9 @@ pub struct ChannelMessage {
     /// it answered at all. A status code only, never the response body.
     #[serde(default)]
     pub callback_http_status: Option<u16>,
+    /// Digest of the original callback, bot identity, addressing and topic evidence for verified Telegram media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram_media_callback: Option<String>,
     /// Parsed HTTP 202 admission from the gateway; legacy callbacks omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback_disposition: Option<CallbackDisposition>,
@@ -242,6 +247,7 @@ mod tests {
             text_completeness: None,
             effective_attachment_filenames: Vec::new(),
             guest_transport_audience: None,
+            guest_transport_shared_room_verified: false,
             guest_relay: None,
             hosted_guest_selector_unavailable: false,
             embedded_attachments: Vec::new(),
@@ -271,6 +277,7 @@ mod tests {
             callback_status: None,
             callback_failure_reason: None,
             callback_http_status: None,
+            telegram_media_callback: None,
             callback_disposition: None,
             reply_to_message_id: None,
             platform_reply_message_id: None,

@@ -56,6 +56,7 @@ pub struct BillingUsageResponse {
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub struct BillingUsageRow {
+    pub conversation_id: Option<String>,
     pub service_slug: Option<String>,
     pub service_id: Option<String>,
     pub model: Option<String>,
@@ -151,22 +152,88 @@ struct TopUpRequest {
     owner_id: Option<String>,
 }
 
-pub fn usage_path(period: Option<BillingUsagePeriodArg>) -> String {
+fn usage_path(period: Option<BillingUsagePeriodArg>) -> String {
     match period {
         Some(period) => format!("/billing/usage?period={}", period.as_query_value()),
         None => "/billing/usage".to_string(),
     }
 }
 
-pub async fn get_usage(
+fn query_path(path: &str, params: &[(&str, Option<&str>)]) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(
+            params
+                .iter()
+                .filter_map(|(key, value)| value.map(|v| (*key, v))),
+        )
+        .finish();
+    if query.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{query}")
+    }
+}
+
+async fn work_export(
     api: &mut ApiClient,
-    period: Option<BillingUsagePeriodArg>,
-) -> Result<serde_json::Value> {
-    api.get(&usage_path(period)).await
+    from: chrono::DateTime<chrono::Utc>,
+    to: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
+    let end = to
+        .or_else(|| from.checked_add_signed(chrono::Duration::days(7)))
+        .ok_or_else(|| anyhow::anyhow!("Invalid export window"))?
+        .to_rfc3339();
+    let start = from.to_rfc3339();
+    let mut cursor: Option<(String, String)> = None;
+    let mut rows = Vec::new();
+    loop {
+        let path = query_path(
+            "/billing/work-export",
+            &[
+                ("from", Some(&start)),
+                ("to", Some(&end)),
+                ("after_id", cursor.as_ref().map(|c| c.1.as_str())),
+                ("after_source", cursor.as_ref().map(|c| c.0.as_str())),
+            ],
+        );
+        #[derive(Deserialize)]
+        struct Page {
+            rows: Vec<serde_json::Value>,
+            has_more: bool,
+        }
+        let page: Page = api.get(&path).await?;
+        if page.has_more {
+            let next = page
+                .rows
+                .last()
+                .and_then(|r| {
+                    Some((
+                        r["source"].as_str()?.to_owned(),
+                        r["id"].as_str()?.to_owned(),
+                    ))
+                })
+                .ok_or_else(|| anyhow::anyhow!("Missing export cursor"))?;
+            if cursor.as_ref().is_some_and(|prior| next <= *prior) {
+                bail!("Invalid export cursor");
+            }
+            cursor = Some(next);
+        }
+        rows.extend(page.rows);
+        if !page.has_more {
+            break;
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&rows)?);
+    Ok(())
 }
 
 pub async fn run(command: BillingCommands) -> Result<()> {
     match command {
+        command @ (BillingCommands::TransferSources { .. }
+        | BillingCommands::Transfer { .. }
+        | BillingCommands::TransferShow { .. }
+        | BillingCommands::Transfers { .. }
+        | BillingCommands::FundingLink { .. }) => super::billing_funding::run(command).await,
         BillingCommands::Executions { command } => super::billing_executions::run(command).await,
         BillingCommands::Wallet {
             provision,
@@ -188,9 +255,42 @@ pub async fn run(command: BillingCommands) -> Result<()> {
             };
             print_wallet(&wallet, auth.output)
         }
-        BillingCommands::Usage { period, auth } => {
+        BillingCommands::WorkExport { from, to, auth } => {
             let mut api = super::billing_support::human_api(&auth).await?;
-            let usage = get_usage(&mut api, period).await?;
+            work_export(&mut api, from, to).await
+        }
+        BillingCommands::Usage {
+            period,
+            from,
+            to,
+            group_by,
+            owner_id,
+            auth,
+        } => {
+            let mut api = super::billing_support::human_api(&auth).await?;
+            let path = if from.is_none() && group_by.is_none() && owner_id.is_none() {
+                usage_path(period)
+            } else {
+                query_path(
+                    "/billing/usage",
+                    &[
+                        ("from", from.as_deref()),
+                        ("to", to.as_deref()),
+                        ("group_by", group_by.as_deref()),
+                        ("owner_id", owner_id.as_deref()),
+                        ("period", period.map(|p| p.as_query_value())),
+                    ],
+                )
+            };
+            let usage: serde_json::Value = api.get(&path).await?;
+            if (from.is_some() && usage["covers_to"].is_null())
+                || (group_by.is_some() && !usage["groups"].is_array())
+                || owner_id
+                    .as_deref()
+                    .is_some_and(|id| Some(id) != usage["owner_id"].as_str())
+            {
+                bail!("Server did not confirm the requested usage query");
+            }
             print_usage(&usage, auth.output)
         }
         BillingCommands::Topup {
@@ -406,8 +506,45 @@ fn print_usage(usage: &serde_json::Value, output: OutputFormat) -> Result<()> {
 }
 
 fn format_usage(usage: &serde_json::Value, output: OutputFormat) -> Result<String> {
+    let mut safe_usage = usage.clone();
+    if let Some(rows) = safe_usage["rows"].as_array_mut() {
+        for row in rows {
+            if row.get("model").is_some() {
+                row["model"] = row["model_label"].clone();
+            }
+        }
+    }
+    let usage = &safe_usage;
     if matches!(output, OutputFormat::Json) {
         return Ok(serde_json::to_string_pretty(usage)?);
+    }
+    if let Some(groups) = usage.get("groups").and_then(|v| v.as_array()) {
+        let mut table = Table::new();
+        table.load_preset(UTF8_FULL_CONDENSED);
+        let columns = [
+            ("Day", "day"),
+            ("Conversation", "conversation_id"),
+            ("Turn", "turn_id"),
+            ("Agent", "agent_id"),
+            ("Trigger", "trigger_id"),
+            ("Model", "model_label"),
+            ("Input", "input_tokens"),
+            ("Cached", "cached_tokens"),
+            ("Output", "output_tokens"),
+            ("Calls", "model_calls"),
+            ("Tools", "tool_calls_by_service"),
+            ("Credits", "credits"),
+            ("Unpriced rows", "unpriced_rows"),
+        ];
+        table.set_header(columns.map(|(title, _)| title));
+        for group in groups {
+            table.add_row(columns.map(|(_, field)| match &group[field] {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Null => "-".into(),
+                value => value.to_string(),
+            }));
+        }
+        return Ok(table.to_string());
     }
     let usage = BillingUsageResponse::deserialize(usage)?;
     let mut lines = vec![
@@ -462,7 +599,16 @@ fn format_usage(usage: &serde_json::Value, output: OutputFormat) -> Result<Strin
     let mut table = Table::new();
     table.load_preset(UTF8_FULL_CONDENSED);
     table.set_header([
-        "Service", "Model", "Agent", "Layer", "Metric", "Quantity", "Events", "Cost", "Status",
+        "Service",
+        "Model",
+        "Conversation",
+        "Agent key",
+        "Layer",
+        "Metric",
+        "Quantity",
+        "Events",
+        "Cost",
+        "Status",
         "Funding",
     ]);
     for row in &usage.rows {
@@ -480,6 +626,7 @@ fn format_usage(usage: &serde_json::Value, output: OutputFormat) -> Result<Strin
                 }
             },
             row.model.as_deref().unwrap_or("-").to_string(),
+            row.conversation_id.as_deref().unwrap_or("-").to_string(),
             row.api_key_name.as_deref().unwrap_or("-").to_string(),
             row.layer.clone(),
             super::billing_units::label(&row.metric, false).to_string(),
@@ -720,6 +867,19 @@ mod tests {
     }
 
     #[test]
+    fn usage_hides_legacy_model_in_table_and_json() {
+        let mut payload = usage_json();
+        payload["rows"][0]["model"] = serde_json::json!("private-identifier");
+        for output in [OutputFormat::Table, OutputFormat::Json] {
+            assert!(
+                !format_usage(&payload, output)
+                    .unwrap()
+                    .contains("private-identifier")
+            );
+        }
+    }
+
+    #[test]
     fn usage_path_targets_billing_usage() {
         assert_eq!(usage_path(None), "/billing/usage");
         assert_eq!(
@@ -758,7 +918,8 @@ mod tests {
         {
             let funding = &mut payload["rows"][0];
             funding["billable"] = serde_json::json!(true);
-            funding["model"] = serde_json::json!("test-model");
+            funding["model"] = serde_json::json!("private-identifier");
+            funding["model_label"] = serde_json::json!("test-model");
             funding["api_key_name"] = serde_json::json!("My agent");
             funding["wallet_credits_micros"] = serde_json::json!(0);
             funding["grant_credits_micros"] = serde_json::json!(2440);
@@ -963,6 +1124,10 @@ mod tests {
             .await;
 
         run(BillingCommands::Usage {
+            from: None,
+            to: None,
+            group_by: None,
+            owner_id: None,
             period: Some(BillingUsagePeriodArg::Last7Days),
             auth: mock_auth(server.uri()),
         })

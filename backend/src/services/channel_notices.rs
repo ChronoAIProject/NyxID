@@ -27,6 +27,7 @@ pub(crate) async fn chat_language(
 }
 
 pub(crate) enum Notice {
+    AttachmentUnsupported,
     GuestModelRoute,
     GuestModelRouteNoTools,
     GuestModelCapacity,
@@ -75,6 +76,11 @@ impl Notice {
 
     pub(crate) fn text(self, language: Option<NoticeLanguage>) -> &'static str {
         let (en, cn, tw) = match self {
+            Self::AttachmentUnsupported => (
+                "I couldn’t process this attachment here. Please resend the relevant details as text.",
+                "我无法在这里处理这个附件。请以文字形式重新发送相关内容。",
+                "我無法在這裡處理這個附件。請以文字形式重新傳送相關內容。",
+            ),
             Self::GuestModelRoute => (
                 "The assistant could not use its model for this question. Please check any actions already taken before trying again.",
                 "助手无法使用模型回答这个问题。请先确认已执行的操作，再试一次。",

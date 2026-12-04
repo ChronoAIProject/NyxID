@@ -15,6 +15,7 @@ import * as voiceSelection from "./voice/voiceSelection";
 import {
   acknowledgementSchema,
   messageSchema,
+  historySchema,
   type AssistantAcknowledgement,
   type AssistantMessage,
 } from "./assistantTypes";
@@ -149,7 +150,7 @@ function setup(
       messages: [] as AssistantMessage[],
       waiting: [],
       acknowledgements: [] as AssistantAcknowledgement[],
-      approvals: [],
+      approvals: [] as ReturnType<typeof historySchema.parse>["approvals"],
     };
   }
   const assistant = {
@@ -198,6 +199,7 @@ function setup(
     stop: async () => {
       events.push(["stop"]);
     },
+    decideApproval: async (id: string, approved: boolean) => { events.push(["decideApproval", id, approved]); },
   };
   const guidance = {
     canSteer: false,
@@ -2424,6 +2426,25 @@ test("the folded Duo's agent picker is the workspace bottom sheet ending before 
   phone.harness.unmount();
 });
 
+test("the ordinary Android agent picker applies the native modal top inset around its title and Close target", () => {
+  const x = setup(A, true, "android");
+  x.chooseAgent();
+  const modal = x.all().find(
+    (n) => n.type === "Modal" && n.props.visible && n.props.presentationStyle === "pageSheet",
+  )!;
+  const [surface] = modal.props.children;
+  assert.equal(surface.type, "SafeAreaView");
+  assert.deepEqual(Array.from(surface.props.edges), ["top"]);
+  const contents = elements(surface);
+  assert.ok(contents.some(
+    (n) => n.props.accessibilityRole === "header" && n.props.children.includes("Choose agent"),
+  ));
+  assert.ok(contents.some(
+    (n) => n.props.accessibilityLabel?.startsWith("Close ") && typeof n.props.onPress === "function",
+  ));
+  x.harness.unmount();
+});
+
 test("Choose agent preserves its hierarchy and dismisses before pushing History or Details into main content", () => {
   for (const [label, route] of [
     ["History", "AssistantHistory"],
@@ -3652,4 +3673,33 @@ test("transcript handlers forward frame boundaries while retaining scroll follow
   view.setFocused(false);
   assert.equal(view.nativePerf.frames.at(-1)?.focused, false);
   view.harness.unmount();
+});
+
+test("the real assistant thread passes the decoded proposal and exact path to its approval control", async () => {
+  const x = setup(A);
+  const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const reviewPath = `/assistant?c=${A}&card=${id}`;
+  const page = historySchema.parse({
+    conversation: { id: A, title: "Review", model: "nyxagent/chat", created_at: "2026-10-28", last_message_at: "2026-10-28", message_count: 0, active_turn: null },
+    messages: [], before_seq: null, approvals: [{
+      id, service_name: "Sheets", summary: "Write cells", expires_at: "2099-01-01", review_path: reviewPath,
+      execution_proposal: { version: 4, state: "pending", supported: true, can_decide: true, review_path: reviewPath },
+    }],
+  });
+  x.assistant.history!.approvals = page.approvals;
+  x.harness.render();
+  const approvalControl = () => elements(expand(x.all().find((node) => node.type === "FlatList")!.props.ListFooterComponent))
+    .find((node) => node.type === "ApprovalCard")!;
+  const card = approvalControl();
+  assert.ok(card);
+  assert.equal(card.props.approval, page.approvals[0]);
+  assert.ok(card.props.approval?.execution_proposal);
+  assert.equal(card.props.approval.execution_proposal.review_path, reviewPath);
+  // Ordinary rows still use the normal chat decision callback.
+  x.assistant.history!.approvals = [{ ...page.approvals[0]!, execution_proposal: undefined }];
+  x.harness.render();
+  const ordinary = approvalControl();
+  await ordinary.props.onDecide(false);
+  assert.deepEqual(x.events.at(-1), ["decideApproval", id, false]);
+  x.harness.unmount();
 });

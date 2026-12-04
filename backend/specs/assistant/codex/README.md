@@ -24,6 +24,6 @@ semantic headers, not Codex's incoming tracing headers.
 All six captured bodies pass the original guest shape allowlist. In contrast,
 the original owner classifier explicitly rejects client_metadata. Do not cite
 an unknown top-level field as a production cause without a recorded diagnostic.
-When NyxAgent's profile mapping or Codex runtime contract changes, recapture and
-review these fixtures and model-routes.json together. Unknown extensions fail
+When the Codex runtime request contract changes, recapture and review these
+fixtures. Unknown extensions fail
 closed and emit bounded, metadata-only diagnostics.

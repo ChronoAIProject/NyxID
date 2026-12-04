@@ -24,6 +24,32 @@ pub fn token_exchange_client() -> &'static reqwest::Client {
     &TOKEN_EXCHANGE_CLIENT
 }
 
+/// Public authorization-code clients bind the code exchange with PKCE and
+/// use no shared client secret. Confidential clients keep their
+/// existing authentication method unless an operator explicitly opts in.
+pub fn is_public_oauth_client(provider: &ProviderConfig) -> bool {
+    provider.provider_type == "oauth2"
+        && super::oauth_client_auth::ClientAuthMethod::parse(&provider.token_endpoint_auth_method)
+            .ok()
+            == Some(super::oauth_client_auth::ClientAuthMethod::PublicNone)
+        && provider.supports_pkce
+        && matches!(provider.credential_mode.as_str(), "admin" | "both")
+        && provider.client_secret_encrypted.is_none()
+}
+
+pub fn validate_client_authentication(
+    provider_type: &str,
+    method: &str,
+    supports_pkce: bool,
+    has_secret: bool,
+) -> AppResult<()> {
+    super::oauth_client_auth::ClientAuthMethod::parse(method)?.validate_configuration(
+        provider_type,
+        supports_pkce,
+        has_secret,
+    )
+}
+
 /// Validate only the opt-in hosted authorization nonce contract. Legacy URLs
 /// and parameter names keep their existing behavior while the flag is off.
 pub fn validate_authorization_nonce_config(
@@ -137,6 +163,22 @@ pub fn token_request(
     params: &[(String, String)],
 ) -> AppResult<reqwest::RequestBuilder> {
     let mut params = Zeroizing::new(params.to_vec());
+    if provider.token_endpoint_auth_method == "none" {
+        validate_client_authentication(
+            &provider.provider_type,
+            &provider.token_endpoint_auth_method,
+            provider.supports_pkce,
+            provider.client_secret_encrypted.is_some(),
+        )?;
+        params.retain_mut(|(name, value)| {
+            if name == "client_secret" {
+                value.zeroize();
+                false
+            } else {
+                true
+            }
+        });
+    }
     apply_token_resource(provider, &mut params);
     if is_stripe_apps(provider) {
         params.retain_mut(|(name, value)| {
@@ -298,8 +340,6 @@ pub async fn refresh_oauth_token(
         token.credential_user_id.as_deref(),
     )
     .await?;
-    let client_id = &resolved.client_id;
-    let client_secret = &resolved.client_secret;
 
     let refresh_token = records::CredentialRecord::token(token)
         .text(
@@ -312,37 +352,30 @@ pub async fn refresh_oauth_token(
         )
         .await?;
 
-    let use_basic_auth = provider.token_endpoint_auth_method == "client_secret_basic";
+    let method =
+        super::oauth_client_auth::ClientAuthMethod::parse(&provider.token_endpoint_auth_method)?;
+    if provider.apex_profile.is_some() {
+        return Err(super::apex_oauth_service::reconnect());
+    }
     let mut params = zeroize::Zeroizing::new(vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("refresh_token".to_string(), refresh_token.to_string()),
     ]);
-    if use_basic_auth {
-        // Credentials go in Authorization header, not body
-    } else {
-        params.push(client_id_form_field(&provider, client_id));
-        if let Some(secret) = client_secret {
-            params.push(("client_secret".to_string(), secret.to_string()));
-        }
-    }
-
-    // This store always refreshed with form encoding before the explicit field
-    // existed, including Lark-like providers. Only an operator opt-in changes it.
+    method.append(&provider, &resolved, &mut params)?;
+    // Legacy refresh preserves its historic form default.
     apply_token_resource(&provider, &mut params);
-    let mut request = encode_oauth_request(
+    let request = encode_oauth_request(
         expect_json_response(token_exchange_client().post(token_url)),
         &provider,
         provider.token_request_encoding.as_deref().unwrap_or("form"),
         &params,
     )?;
-    if use_basic_auth {
-        let (username, password) = token_basic_auth_credentials(
-            &provider,
-            client_id,
-            client_secret.as_ref().map(|secret| secret.as_str()),
-        )?;
-        request = request.basic_auth(username, password);
-    }
+    let request = method.apply(
+        &provider,
+        &resolved,
+        request,
+        super::oauth_client_auth::AuthPurpose::Token,
+    )?;
     let lifecycle_owner = super::erasure_admission::credential_owner(db, &token.user_id).await?;
     let attempt = super::personal_erasure_service::issuance::begin(
         db,
@@ -545,8 +578,59 @@ pub async fn refresh_oauth_token(
 mod tests {
     use super::*;
 
+    #[test]
+    fn public_oauth_requires_explicit_pkce_and_no_secret() {
+        assert!(validate_client_authentication("oauth2", "none", true, false).is_ok());
+        for (kind, pkce, secret) in [
+            ("oauth2", false, false),
+            ("oauth2", true, true),
+            ("device_code", true, false),
+        ] {
+            assert!(validate_client_authentication(kind, "none", pkce, secret).is_err());
+        }
+        assert!(
+            validate_client_authentication("oauth2", "client_secret_basic", false, true).is_ok()
+        );
+    }
+
+    #[test]
+    fn public_oauth_token_requests_omit_secret_and_authentication_header() {
+        let mut provider = test_provider();
+        provider.supports_pkce = true;
+        provider.token_endpoint_auth_method = "none".into();
+        for grant in ["authorization_code", "refresh_token"] {
+            let params = vec![
+                ("grant_type".into(), grant.into()),
+                ("client_id".into(), "public-client".into()),
+                ("code_verifier".into(), "one-time-verifier".into()),
+                ("client_secret".into(), "must-not-be-sent".into()),
+            ];
+            let request = token_request(&provider, "https://example.com/token", &params)
+                .unwrap()
+                .build()
+                .unwrap();
+            assert!(
+                !request
+                    .headers()
+                    .contains_key(reqwest::header::AUTHORIZATION)
+            );
+            let body = std::str::from_utf8(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            let fields: std::collections::HashMap<_, _> =
+                url::form_urlencoded::parse(body.as_bytes())
+                    .into_owned()
+                    .collect();
+            assert_eq!(fields.get("client_id").unwrap(), "public-client");
+            assert!(!fields.contains_key("client_secret"));
+            assert_eq!(fields.get("code_verifier").unwrap(), "one-time-verifier");
+        }
+    }
+
     fn test_provider() -> ProviderConfig {
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "provider-id".to_string(),
             slug: "provider".to_string(),

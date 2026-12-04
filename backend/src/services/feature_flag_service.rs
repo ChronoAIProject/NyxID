@@ -56,6 +56,11 @@ const AI_ASSISTANT_FLAG: FeatureFlagDef = FeatureFlagDef {
 /// the billing surface, even when `BILLING_ENABLED` and Lago are configured.
 /// Off by default so charging can be piloted on a staff-selected org cohort.
 pub const BILLING_FLAG_KEY: &str = "experimental:billing";
+const ORG_CREDIT_FUNDING_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: super::billing::transfers::FLAG,
+    description: "Enable personal-to-organization credit contributions and linked funding.",
+    default_enabled: false,
+};
 
 #[cfg(not(test))]
 const BILLING_FLAG: FeatureFlagDef = FeatureFlagDef {
@@ -102,7 +107,7 @@ pub const REMOTE_MACHINES_FLAG_KEY: &str = "experimental:remote-machines";
 const REMOTE_MACHINES_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: REMOTE_MACHINES_FLAG_KEY,
     description: "Enable hosted Remote Machine creation, resume/rekey and administrative runtime-rate writes for the acting person; existing management and accounting continue when off.",
-    default_enabled: false,
+    default_enabled: true,
 };
 
 pub const CRASH_REPORTS_FLAG_KEY: &str = "diagnostics:crash-reports";
@@ -198,6 +203,13 @@ const NYXBOT_ADAPTERS_FLAG: FeatureFlagDef = FeatureFlagDef {
 const NYXBOT_THREAD_FOLLOW_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: NYXBOT_THREAD_FOLLOW_FLAG_KEY,
     description: "Staged direct-relay channel thread follow. Gateway follow remains unavailable until a compatible gateway is negotiated.",
+    default_enabled: false,
+};
+
+pub const SYSTEM_SKILLS_FLAG_KEY: &str = "assistant:system-skills";
+const SYSTEM_SKILLS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: SYSTEM_SKILLS_FLAG_KEY,
+    description: "Admin-selected public built-in skills with NyxBot defaults/override and per-agent choices. Upgrade all replicas before enabling to avoid repeated session resets.",
     default_enabled: false,
 };
 
@@ -578,6 +590,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_CMA_SANDBOXES_FLAG,
     SKILL_PIN_DISABLE_FLAG,
     SKILL_RUNS_FLAG,
+    SYSTEM_SKILLS_FLAG,
     NYXBOT_THREAD_FOLLOW_FLAG,
     NYXBOT_RELAY_RESPONSE_RECOVERY_FLAG,
     DISCORD_GATEWAY_FLAG,
@@ -611,6 +624,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     VOICE_GROK_PLATFORM_FLAG,
     AI_ASSISTANT_FLAG,
     BILLING_FLAG,
+    ORG_CREDIT_FUNDING_FLAG,
     CMA_SANDBOX_BILLING_FLAG,
     CMA_SANDBOX_RATE_SYNC_FLAG,
     REMOTE_MACHINES_FLAG,
@@ -662,6 +676,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_CMA_SANDBOXES_FLAG,
     SKILL_PIN_DISABLE_FLAG,
     SKILL_RUNS_FLAG,
+    SYSTEM_SKILLS_FLAG,
     NYXBOT_THREAD_FOLLOW_FLAG,
     NYXBOT_RELAY_RESPONSE_RECOVERY_FLAG,
     DISCORD_GATEWAY_FLAG,
@@ -695,6 +710,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     VOICE_GROK_PLATFORM_FLAG,
     AI_ASSISTANT_FLAG,
     BILLING_FLAG_TEST,
+    ORG_CREDIT_FUNDING_FLAG,
     CMA_SANDBOX_BILLING_FLAG,
     CMA_SANDBOX_RATE_SYNC_FLAG,
     REMOTE_MACHINES_FLAG,
@@ -1357,12 +1373,55 @@ pub async fn oauth_refresh_client_auth_enforced(db: &mongodb::Database) -> AppRe
     global_flag_enabled(db, &OAUTH_REFRESH_CLIENT_AUTH_FLAG).await
 }
 
+/// Global feature flags returned on `GET /api/v1/public/config`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicConfigFlags {
+    pub invite_code_required: bool,
+    pub mobile_new_domains: bool,
+}
+
+/// Read global flags surfaced on `GET /api/v1/public/config` in one indexed
+/// query to avoid sequential database round-trips on the unauthenticated path.
+pub async fn public_config_flags(db: &mongodb::Database) -> AppResult<PublicConfigFlags> {
+    #[derive(serde::Deserialize)]
+    struct GlobalFlagProjection {
+        flag_key: String,
+        enabled: bool,
+    }
+
+    let rows: Vec<GlobalFlagProjection> = db
+        .collection::<GlobalFlagProjection>(COLLECTION_NAME)
+        .find(doc! {
+            "org_user_id": bson::Bson::Null,
+            "flag_key": { "$in": [INVITATION_CODE_FLAG.key, MOBILE_NEW_DOMAINS_FLAG.key] },
+            "definition_id": null,
+            "target_kind": FlagTargetKind::Global.as_str(),
+            "target_key": bson::Bson::Null,
+        })
+        .projection(doc! { "_id": 0, "flag_key": 1, "enabled": 1 })
+        .limit(2)
+        .await?
+        .try_collect()
+        .await?;
+    let enabled_for = |flag: &FeatureFlagDef| {
+        rows.iter()
+            .find(|row| row.flag_key == flag.key)
+            .map(|row| row.enabled)
+            .unwrap_or(flag.default_enabled)
+    };
+    Ok(PublicConfigFlags {
+        invite_code_required: enabled_for(&INVITATION_CODE_FLAG),
+        mobile_new_domains: enabled_for(&MOBILE_NEW_DOMAINS_FLAG),
+    })
+}
+
 /// Signup has no user or organization yet, so only the global override applies.
 pub async fn invitation_code_required(db: &mongodb::Database) -> AppResult<bool> {
     global_flag_enabled(db, &INVITATION_CODE_FLAG).await
 }
 
 /// Read by unauthenticated mobile launches, so only the global override applies.
+#[cfg(test)]
 pub async fn mobile_new_domains_enabled(db: &mongodb::Database) -> AppResult<bool> {
     global_flag_enabled(db, &MOBILE_NEW_DOMAINS_FLAG).await
 }
@@ -1585,6 +1644,95 @@ pub async fn flag_enabled_people(
         }
     }
     Ok(Some(people))
+}
+
+/// Share one bounded rollout read across code-declared, default-off flags.
+/// Join active memberships before returning only applicable requested overrides.
+pub(crate) fn personal_flags_enabled<'a>(
+    db: &'a mongodb::Database,
+    person: &'a str,
+    keys: &'a [&'a str],
+) -> futures::future::BoxFuture<'a, AppResult<Vec<String>>> {
+    // Keep the targeted-resolution future behind one shared boundary in
+    // the large native-tool and runtime async state machines.
+    Box::pin(personal_flags_enabled_inner(db, person, keys))
+}
+
+async fn personal_flags_enabled_inner(
+    db: &mongodb::Database,
+    person: &str,
+    keys: &[&str],
+) -> AppResult<Vec<String>> {
+    for key in keys {
+        if find_flag(key).is_none_or(|definition| definition.default_enabled) {
+            return Err(AppError::Internal("Expected default-off code flags".into()));
+        }
+    }
+    #[derive(serde::Deserialize)]
+    struct ScopedOverride {
+        #[serde(flatten)]
+        row: FeatureFlagOverride,
+        membership_role: Option<OrgRole>,
+    }
+    // Exclude unrelated orgs and people before cursor batching. The indexed
+    // membership join stays inside this command, including for flag-off people.
+    // Explicit disables can override a global or organization enable.
+    let rows: Vec<ScopedOverride> = db
+        .collection::<FeatureFlagOverride>(COLLECTION_NAME)
+        .aggregate(vec![
+            doc! {"$match": {
+                "flag_key":{"$in":keys}, "definition_id":null,
+                "$or":[
+                    {"org_user_id":{"$ne":null},"$or":[
+                        {"target_kind":{"$in":["org","role"]}},
+                        {"target_kind":"user","target_key":person},
+                    ]},
+                    {"org_user_id":null,"target_kind":"global","target_key":null},
+                    {"org_user_id":null,"target_kind":"user","target_key":person},
+                ],
+            }},
+            doc! {"$lookup": {
+                "from": crate::models::org_membership::COLLECTION_NAME,
+                "localField":"org_user_id", "foreignField":"org_user_id",
+                "pipeline":[
+                    {"$match":{"member_user_id":person,"revoked_at":null}},
+                    {"$project":{"_id":0,"role":1}},
+                ],
+                "as":"membership",
+            }},
+            doc! {"$set":{
+                "membership_role":{"$arrayElemAt":["$membership.role",0]},
+            }},
+            doc! {"$match":{"$or":[
+                {"org_user_id":null},
+                {"membership_role":{"$exists":true},"$expr":{"$or":[
+                    {"$ne":["$target_kind","role"]},
+                    {"$eq":["$target_key","$membership_role"]},
+                ]}},
+            ]}},
+            doc! {"$unset":"membership"},
+        ])
+        .with_type::<ScopedOverride>()
+        .await?
+        .try_collect()
+        .await?;
+    let memberships: Vec<_> = rows
+        .iter()
+        .filter_map(|row| Some((row.row.org_user_id.clone()?, row.membership_role?)))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let (org_rows, platform): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .map(|row| row.row)
+        .partition(|row| row.org_user_id.is_some());
+    Ok(resolve_personal_definitions(
+        keys.iter().map(|key| (*key, false, None)),
+        &platform,
+        &org_rows,
+        &memberships,
+        person,
+    ))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2647,35 +2795,45 @@ mod tests {
     }
 
     #[test]
-    fn remote_machines_defaults_off_and_personal_overrides_stay_actor_scoped() {
+    fn remote_machines_defaults_on_and_personal_overrides_stay_actor_scoped() {
         let flag = find_flag("experimental:remote-machines")
             .expect("Remote Machines flag is registered in test builds");
-        assert!(!flag.default_enabled);
+        assert!(flag.default_enabled);
         assert!(
-            !resolve_personal_from_overrides(&[], &[], &[], "owner")
+            resolve_personal_from_overrides(&[], &[], &[], "owner")
                 .iter()
                 .any(|key| key == flag.key)
         );
-        let personal = [override_row(
+        let personal_off = [override_row(
             None,
             flag.key,
             FlagTargetKind::User,
             Some("owner"),
-            true,
+            false,
         )];
-        for (actor, expected) in [("owner", true), ("other-owner", false)] {
+        for (actor, expected) in [("owner", false), ("other-owner", true)] {
             assert_eq!(
-                resolve_personal_from_overrides(&personal, &[], &[], actor)
+                resolve_personal_from_overrides(&personal_off, &[], &[], actor)
                     .iter()
                     .any(|key| key == flag.key),
                 expected,
                 "personal flag must resolve for the authenticated actor"
             );
         }
-        let global = override_row(None, flag.key, FlagTargetKind::Global, None, true);
-        let personal_off = override_row(None, flag.key, FlagTargetKind::User, Some("owner"), false);
+        let global_off = override_row(None, flag.key, FlagTargetKind::Global, None, false);
+        let personal_on = override_row(None, flag.key, FlagTargetKind::User, Some("owner"), true);
         assert!(
-            !resolve_personal_from_overrides(&[global, personal_off], &[], &[], "owner")
+            resolve_personal_from_overrides(
+                std::slice::from_ref(&global_off),
+                &[],
+                &[],
+                "other-owner"
+            )
+            .iter()
+            .all(|key| key != flag.key)
+        );
+        assert!(
+            resolve_personal_from_overrides(&[global_off, personal_on], &[], &[], "owner")
                 .iter()
                 .any(|key| key == flag.key),
             "the existing personal override must retain precedence over global rollout"
@@ -2782,6 +2940,118 @@ mod tests {
         .await
         .expect("disable");
         assert!(!mobile_new_domains_enabled(&db).await.expect("disabled"));
+    }
+
+    #[tokio::test]
+    async fn public_config_flags_matches_individual_global_reads_in_single_query() {
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        use std::sync::{Arc, Mutex};
+
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let seen = commands.clone();
+        let Some(db) = crate::test_utils::connect_test_database_with_command_handler(
+            "public_config_flags_batch",
+            EventHandler::callback(move |event| {
+                if let CommandEvent::Started(event) = event {
+                    seen.lock().unwrap().push(event.command);
+                }
+            }),
+        )
+        .await
+        else {
+            eprintln!("skipping public_config_flags test: no local MongoDB available");
+            return;
+        };
+
+        let check_parity = |label: &'static str, expected: PublicConfigFlags| {
+            let db = db.clone();
+            let commands = commands.clone();
+            async move {
+                commands.lock().unwrap().clear();
+                let batched = public_config_flags(&db).await.expect(label);
+                let issued = commands.lock().unwrap().clone();
+                assert_eq!(
+                    issued.len(),
+                    1,
+                    "{label}: expected single MongoDB find command, got: {issued:?}"
+                );
+                assert_eq!(issued[0].get_str("find").unwrap(), COLLECTION_NAME);
+                assert_eq!(batched, expected, "{label}");
+                assert_eq!(
+                    batched.invite_code_required,
+                    invitation_code_required(&db).await.expect("invite parity"),
+                    "{label}: invite parity"
+                );
+                assert_eq!(
+                    batched.mobile_new_domains,
+                    mobile_new_domains_enabled(&db)
+                        .await
+                        .expect("mobile parity"),
+                    "{label}: mobile parity"
+                );
+            }
+        };
+
+        // Defaults: invite_code_required = true, mobile_new_domains = false.
+        check_parity(
+            "defaults",
+            PublicConfigFlags {
+                invite_code_required: true,
+                mobile_new_domains: false,
+            },
+        )
+        .await;
+
+        // Flip only mobile_new_domains on.
+        set_platform_override(
+            &db,
+            MOBILE_NEW_DOMAINS_FLAG_KEY,
+            &FlagTarget::Global,
+            true,
+            "actor",
+        )
+        .await
+        .expect("enable mobile");
+        check_parity(
+            "both enabled",
+            PublicConfigFlags {
+                invite_code_required: true,
+                mobile_new_domains: true,
+            },
+        )
+        .await;
+
+        // Flip invitation_code off while mobile_new_domains remains on.
+        set_platform_override(
+            &db,
+            INVITATION_CODE_FLAG_KEY,
+            &FlagTarget::Global,
+            false,
+            "actor",
+        )
+        .await
+        .expect("disable invite");
+        check_parity(
+            "invite disabled, mobile enabled",
+            PublicConfigFlags {
+                invite_code_required: false,
+                mobile_new_domains: true,
+            },
+        )
+        .await;
+
+        // Clear mobile override back to default (false) while invite stays disabled.
+        clear_platform_override(&db, MOBILE_NEW_DOMAINS_FLAG_KEY, &FlagTarget::Global)
+            .await
+            .expect("clear mobile");
+        check_parity(
+            "both disabled",
+            PublicConfigFlags {
+                invite_code_required: false,
+                mobile_new_domains: false,
+            },
+        )
+        .await;
     }
 
     #[test]
@@ -3622,6 +3892,7 @@ mod tests {
                 "assistant:cma-sandboxes",
                 "assistant:skill-pin-disable",
                 "assistant:skill-runs",
+                "assistant:system-skills",
                 "nyxbot:thread-follow",
                 "nyxbot:relay-response-recovery",
                 "channel:discord-gateway",
@@ -3655,6 +3926,7 @@ mod tests {
                 "assistant:voice-grok-platform",
                 "experimental:ai-assistant",
                 "experimental:billing",
+                "experimental:org-credit-funding",
                 "experimental:cma-sandbox-billing",
                 "experimental:cma-sandbox-rate-sync",
                 "experimental:remote-machines",
@@ -3976,6 +4248,7 @@ mod tests {
             .expect("insert org user");
         db.collection::<OrgMembership>(MEMBERSHIPS)
             .insert_one(OrgMembership {
+                eligibility_revision: 0,
                 id: Uuid::new_v4().to_string(),
                 org_user_id: org_id.clone(),
                 member_user_id: member_id.clone(),
@@ -4283,6 +4556,7 @@ mod tests {
             .expect("insert org user");
         db.collection::<OrgMembership>(MEMBERSHIPS)
             .insert_one(OrgMembership {
+                eligibility_revision: 0,
                 id: Uuid::new_v4().to_string(),
                 org_user_id: org_id.clone(),
                 member_user_id: member_id.clone(),
@@ -4365,5 +4639,229 @@ mod tests {
             let flag = FEATURE_FLAGS.iter().find(|flag| flag.key == key).unwrap();
             assert!(!flag.default_enabled);
         }
+    }
+
+    #[tokio::test]
+    async fn targeted_personal_flags_bound_commands_for_unrelated_org_and_personal_disable() {
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        use std::sync::{Arc, Mutex};
+        let commands = Arc::new(Mutex::new(Vec::<bson::Document>::new()));
+        let recorded = commands.clone();
+        let db = crate::test_utils::connect_test_database_with_command_handler(
+            "feature_flag_targeted_counts",
+            EventHandler::callback(move |event| {
+                if let CommandEvent::Started(event) = event {
+                    recorded.lock().unwrap().push(event.command);
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let person = Uuid::new_v4().to_string();
+        let keys = [AGENT_LEARNING_FLAG_KEY, SYSTEM_SKILLS_FLAG_KEY];
+        let overrides = db.collection::<FeatureFlagOverride>(COLLECTION_NAME);
+        for rows in [
+            vec![],
+            vec![override_row(
+                Some("unrelated-org"),
+                keys[1],
+                FlagTargetKind::Org,
+                None,
+                true,
+            )],
+            (0..1500)
+                .map(|i| {
+                    override_row(
+                        Some(&format!("unrelated-org-{i}")),
+                        keys[1],
+                        FlagTargetKind::Role,
+                        Some("member"),
+                        true,
+                    )
+                })
+                .collect(),
+            vec![
+                override_row(None, keys[1], FlagTargetKind::Global, None, true),
+                override_row(None, keys[1], FlagTargetKind::User, Some(&person), false),
+            ],
+        ] {
+            overrides.delete_many(doc! {}).await.unwrap();
+            if !rows.is_empty() {
+                overrides.insert_many(rows).await.unwrap();
+            }
+            commands.lock().unwrap().clear();
+            assert!(
+                personal_flags_enabled(&db, &person, &keys)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let observed = commands.lock().unwrap().clone();
+            assert_eq!(
+                observed.len(),
+                1,
+                "no membership read or getMore: {observed:?}"
+            );
+            assert_eq!(observed[0].get_str("aggregate"), Ok(COLLECTION_NAME));
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_personal_flags_match_live_personal_precedence() {
+        use crate::models::org_membership::{
+            COLLECTION_NAME as MEMBERSHIPS, MemberScopeSource, OrgMembership,
+        };
+        let db = connect_test_database("feature_flag_shared_personal")
+            .await
+            .unwrap();
+        let person = Uuid::new_v4().to_string();
+        let outsider = Uuid::new_v4().to_string();
+        let org = Uuid::new_v4().to_string();
+        db.collection::<User>(USERS)
+            .insert_one(test_user(&org, UserType::Org))
+            .await
+            .unwrap();
+        db.collection::<OrgMembership>(MEMBERSHIPS)
+            .insert_one(OrgMembership {
+                eligibility_revision: 0,
+                id: Uuid::new_v4().to_string(),
+                org_user_id: org.clone(),
+                member_user_id: person.clone(),
+                role: OrgRole::Member,
+                scope_source: MemberScopeSource::Inherit,
+                allowed_service_ids: None,
+                created_at: Utc::now(),
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+        // A revoked membership must behave exactly like a non-member, even
+        // for role-targeted overrides in an otherwise matching organization.
+        db.collection::<OrgMembership>(MEMBERSHIPS)
+            .insert_one(OrgMembership {
+                eligibility_revision: 0,
+                id: Uuid::new_v4().to_string(),
+                org_user_id: org.clone(),
+                member_user_id: outsider.clone(),
+                role: OrgRole::Admin,
+                scope_source: MemberScopeSource::Inherit,
+                allowed_service_ids: None,
+                created_at: Utc::now(),
+                revoked_at: Some(Utc::now()),
+            })
+            .await
+            .unwrap();
+        let keys = [AGENT_LEARNING_FLAG_KEY, SYSTEM_SKILLS_FLAG_KEY];
+        let overrides = db.collection::<FeatureFlagOverride>(COLLECTION_NAME);
+        for rows in [
+            vec![],
+            vec![
+                override_row(None, keys[0], FlagTargetKind::User, Some(&person), true),
+                override_row(None, keys[1], FlagTargetKind::User, Some(&outsider), true),
+            ],
+            vec![
+                override_row(None, keys[0], FlagTargetKind::Global, None, true),
+                override_row(None, keys[0], FlagTargetKind::User, Some(&person), false),
+            ],
+            vec![
+                override_row(Some(&org), keys[1], FlagTargetKind::Org, None, true),
+                override_row(None, keys[1], FlagTargetKind::User, Some(&person), false),
+            ],
+            vec![
+                override_row(None, keys[1], FlagTargetKind::Global, None, true),
+                override_row(Some(&org), keys[1], FlagTargetKind::Org, None, false),
+            ],
+            vec![override_row(
+                Some(&org),
+                keys[1],
+                FlagTargetKind::Role,
+                Some("admin"),
+                true,
+            )],
+            vec![
+                override_row(
+                    Some(&org),
+                    keys[1],
+                    FlagTargetKind::Role,
+                    Some("member"),
+                    true,
+                ),
+                override_row(
+                    Some(&org),
+                    keys[1],
+                    FlagTargetKind::Role,
+                    Some("admin"),
+                    false,
+                ),
+            ],
+        ] {
+            overrides.delete_many(doc! {}).await.unwrap();
+            if !rows.is_empty() {
+                overrides.insert_many(rows).await.unwrap();
+            }
+            for actor in [&person, &outsider] {
+                let mut shared = personal_flags_enabled(&db, actor, &keys).await.unwrap();
+                let mut full: Vec<_> = resolve_personal_features(&db, actor)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|key| keys.contains(&key.as_str()))
+                    .collect();
+                shared.sort();
+                full.sort();
+                assert_eq!(shared, full);
+            }
+        }
+        // Every absent/on/off combination at each precedence level, with an
+        // unrelated org enable and another person's override always present.
+        for shape in 0_u32..3_u32.pow(5) {
+            let mut rows = vec![
+                override_row(Some("other-org"), keys[1], FlagTargetKind::Org, None, true),
+                override_row(None, keys[1], FlagTargetKind::User, Some(&outsider), true),
+            ];
+            for (level, (scope, kind, target)) in [
+                (None, FlagTargetKind::Global, None),
+                (Some(org.as_str()), FlagTargetKind::Org, None),
+                (Some(org.as_str()), FlagTargetKind::Role, Some("member")),
+                (
+                    Some(org.as_str()),
+                    FlagTargetKind::User,
+                    Some(person.as_str()),
+                ),
+                (None, FlagTargetKind::User, Some(person.as_str())),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let state = (shape / 3_u32.pow(level as u32)) % 3;
+                if state != 0 {
+                    rows.push(override_row(scope, keys[1], kind, target, state == 1));
+                }
+            }
+            overrides.delete_many(doc! {}).await.unwrap();
+            overrides.insert_many(rows).await.unwrap();
+            for actor in [&person, &outsider] {
+                let targeted = personal_flags_enabled(&db, actor, &keys).await.unwrap();
+                let full: Vec<_> = resolve_personal_features(&db, actor)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|key| keys.contains(&key.as_str()))
+                    .collect();
+                assert_eq!(targeted, full, "shape {shape}, actor {actor}");
+            }
+        }
+        assert!(
+            personal_flags_enabled(&db, &person, &["unknown"])
+                .await
+                .is_err()
+        );
+        assert!(
+            personal_flags_enabled(&db, &person, &[INVITATION_CODE_FLAG_KEY])
+                .await
+                .is_err()
+        );
+        db.drop().await.unwrap();
     }
 }

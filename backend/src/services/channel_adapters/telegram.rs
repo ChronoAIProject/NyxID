@@ -341,7 +341,7 @@ fn extract_message(update: &serde_json::Value) -> Option<&serde_json::Value> {
 /// Telegram also sets `message_thread_id` on replies in non-forum supergroups
 /// and inside a forum's General topic, where it is the reply-chain root, so
 /// neither the field alone nor `chat.is_forum` is evidence of a topic.
-pub(super) fn topic_of(native: &serde_json::Value) -> Option<String> {
+pub(crate) fn topic_of(native: &serde_json::Value) -> Option<String> {
     (native.get("is_topic_message").and_then(|v| v.as_bool()) == Some(true))
         .then(|| {
             native

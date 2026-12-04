@@ -5,7 +5,7 @@ use crate::models::org_membership::OrgRole;
 
 const GROUP_PARTITION: &str = "conv_11111111111111111111111111111111";
 
-async fn member(state: &AppState, row: &NyxbotChannel, org_id: &str) -> String {
+pub(super) async fn member(state: &AppState, row: &NyxbotChannel, org_id: &str) -> String {
     let id = Uuid::new_v4().to_string();
     state
         .db
@@ -184,16 +184,18 @@ async fn identity_2187_org_member_queue_keeps_each_binding_and_rejects_launderin
         .await
         .unwrap();
     bind(&state, &b_key).await;
-    let answer = body_text(
-        respond(
-            &state,
-            &a_key,
-            &event("Initial member question", "7", "org-context-seed"),
-            "org-context-seed",
-        )
-        .await,
+    super::super::source_reference_tests::store(
+        &state,
+        &a,
+        "org-context-seed",
+        "100",
+        "chat-1",
+        "7",
     )
     .await;
+    let mut seed = event("Initial member question", "7", "org-context-seed");
+    seed["event_context"]["activity"]["source"]["route_id"] = json!(a.route_id);
+    let answer = body_text(respond(&state, &a_key, &seed, "org-context-seed").await).await;
     assert!(answer.contains("Here is your answer"), "{answer}");
     let home = state
         .db
@@ -204,6 +206,10 @@ async fn identity_2187_org_member_queue_keeps_each_binding_and_rejects_launderin
         .unwrap();
     settle(&state, &home.id).await;
     assert_member(&calls.lock().await[0], &a.channel_bot_id, "private", 1);
+    assert_eq!(
+        super::super::turn_context_tests::contexts(&calls.lock().await[0])[0]["source_message"],
+        json!({"platform_message_id":"100","platform_chat_id":"chat-1"})
+    );
     assert_ne!(
         actor, a.user_id,
         "member execution must differ from transport ownership"
@@ -221,13 +227,11 @@ async fn identity_2187_org_member_queue_keeps_each_binding_and_rejects_launderin
         (&a_key, "org-context-a2"),
         (&b_key, "org-context-b"),
     ] {
-        let response = respond(
-            &state,
-            key,
-            &event("Same queued member question", "7", id),
-            id,
-        )
-        .await;
+        let channel = if key == &a_key { &a } else { &b };
+        super::super::source_reference_tests::store(&state, channel, id, id, "chat-1", "7").await;
+        let mut body = event("Same queued member question", "7", id);
+        body["event_context"]["activity"]["source"]["route_id"] = json!(channel.route_id);
+        let response = respond(&state, key, &body, id).await;
         assert_eq!(
             response.status(),
             StatusCode::OK,
@@ -277,6 +281,17 @@ async fn identity_2187_org_member_queue_keeps_each_binding_and_rejects_launderin
         .await
         .unwrap();
     assert_member(&json!({"input":notes}), &a.channel_bot_id, "private", 2);
+    let contexts = super::super::turn_context_tests::contexts(&json!({"input":notes}));
+    assert_eq!(
+        contexts
+            .iter()
+            .map(|c| c["source_message"].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            json!({"platform_message_id":"org-context-a1","platform_chat_id":"chat-1"}),
+            json!({"platform_message_id":"org-context-a2","platform_chat_id":"chat-1"}),
+        ]
+    );
     let other_org = Uuid::new_v4().to_string();
     state
         .db

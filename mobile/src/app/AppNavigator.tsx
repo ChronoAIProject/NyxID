@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { screenModules } from "./screenModules";
 import { translateApp } from "../i18n/appTranslation";
 import { useAppLanguage } from "../i18n/LanguageProvider";
@@ -254,11 +255,19 @@ function AssistantRoute({ route }: WorkspaceScreenProps<"Assistant">) {
 
 function PluginsRoute({ route }: WorkspaceScreenProps<"Plugins">) {
   useAppLanguage();
+  const queryClient = useQueryClient();
   return (
-    <PluginsScreen
-      initialTab={route.params?.tab}
-      agentId={route.params?.agentId}
-    />
+    <AssistantLinkHost
+      scope={route.key}
+      onConnected={() => {
+        void queryClient.invalidateQueries({ queryKey: ["workspace", "services"] });
+      }}
+    >
+      <PluginsScreen
+        initialTab={route.params?.tab}
+        agentId={route.params?.agentId}
+      />
+    </AssistantLinkHost>
   );
 }
 
@@ -279,6 +288,7 @@ function ServiceSetupRoute({
       key={route.key}
       initialConnectionId={route.params.connectionId}
       initialCatalogSlug={route.params.catalogSlug}
+      preferPlatformKey={route.params.preferPlatformKey}
       onClose={() => navigation.goBack()}
     />
   );

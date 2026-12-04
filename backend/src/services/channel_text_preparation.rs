@@ -16,9 +16,19 @@ pub const MANAGER_LEASE_SECS: i64 = 120;
 
 #[derive(Clone)]
 pub enum Parent {
-    SavedReply { id: String, claim: String },
-    Manager { id: String, claim: String },
-    Scheduled { id: String, claim: String },
+    SavedReply {
+        id: String,
+        claim: String,
+        source: Document,
+    },
+    Manager {
+        id: String,
+        claim: String,
+    },
+    Scheduled {
+        id: String,
+        claim: String,
+    },
 }
 impl Parent {
     fn collection(&self) -> &'static str {
@@ -30,8 +40,14 @@ impl Parent {
     }
     fn filter(&self) -> Document {
         match self {
-            Self::SavedReply { id, claim } => {
-                doc! {"_id":id,"role":"assistant","handoff_delivery_lease":claim,"$expr":{"$gt":["$handoff_delivery_due_at","$$NOW"]}}
+            Self::SavedReply { id, claim, source } => {
+                let mut checks = vec![doc! {"$gt":["$handoff_delivery_due_at","$$NOW"]}];
+                checks.extend(
+                    source.iter().map(
+                        |(field, value)| doc! {"$eq":[format!("${field}"),{"$literal":value}]},
+                    ),
+                );
+                doc! {"_id":id,"role":"assistant","handoff_delivery_lease":claim,"$expr":{"$and":checks}}
             }
             Self::Manager { id, claim } => doc! {"_id":id,"state":"dispatching","claim_id":claim,
             "$expr":{"$and":[{"$gt":["$expires_at","$$NOW"]},
@@ -466,5 +482,53 @@ mod tests {
         boundary(&db, &row, &survivor, 0, &current).await.unwrap();
         assert!(!release(&db, &row, 0, &current).await.unwrap());
         db.drop().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    #[tokio::test]
+    async fn saved_reply_parent_requires_the_rendered_source_at_the_final_effect_barrier() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("saved_reply_parent_source").await;
+        let collection =
+            db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME);
+        let source = doc! {"user_id":"owner","conversation_id":"chat","turn_id":"turn","text":"original","status":"completed","handoff_delivery":{"agent_id":"agent","targets":[]}};
+        let mut row = source.clone();
+        row.extend(doc!{"_id":"reply","role":"assistant","handoff_delivery_lease":"claim","handoff_delivery_due_at":bson::DateTime::from_chrono(chrono::Utc::now()+chrono::Duration::minutes(1))});
+        let parent = Parent::SavedReply {
+            id: "reply".into(),
+            claim: "claim".into(),
+            source,
+        };
+        for change in [false, true] {
+            let mut current = row.clone();
+            if change {
+                current.insert("turn_id", "successor");
+                current.insert("text", "replacement");
+            }
+            collection
+                .replace_one(doc! {"_id":"reply"}, &current)
+                .upsert(true)
+                .await
+                .unwrap();
+            let changed = collection
+                .update_one(parent.filter(), parent.touch())
+                .await
+                .unwrap();
+            assert_eq!(changed.matched_count, u64::from(!change));
+            if change {
+                assert_eq!(
+                    collection
+                        .find_one(doc! {"_id":"reply"})
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    current
+                );
+            }
+        }
+        crate::test_utils::drop_test_database(&db).await;
     }
 }

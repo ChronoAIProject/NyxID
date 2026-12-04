@@ -3,7 +3,8 @@ use crate::services::feature_flag_service as flags;
 
 pub(super) fn local(name: &str, generation: &str, roster: &[&str], required: bool) -> Runtime {
     Runtime {
-        turn_restart_ready_until: Default::default(),
+        retirement_cohort: None,
+        admission_readiness: Default::default(),
         identity: ReplicaIdentity {
             instance_name: name.into(),
             generation_id: generation.into(),
@@ -179,6 +180,7 @@ async fn membership_enablement_preserves_configured_flags_when_readiness_becomes
             .unwrap()
     );
     let membership = OrgMembership {
+        eligibility_revision: 0,
         id: uuid::Uuid::new_v4().to_string(),
         org_user_id: org,
         member_user_id: user.clone(),
@@ -1517,4 +1519,25 @@ async fn stopped_fixture_heartbeat_cannot_restore_an_expired_observation() {
     ready_test_replica(&db).await;
     assert!(report(&db, CAPABILITIES[0]).await.unwrap().serving_ready);
     stop_test_replica(&db).await;
+}
+
+#[test]
+fn owner_continuation_v3_requires_independent_proof_and_handoff_readers() {
+    let now = Utc::now();
+    let a = local("a", "a1", &["a", "b"], false);
+    let b = local("b", "b1", &["a", "b"], false);
+    let capability =
+        crate::services::execution_permission_dispatch::proposals::continuation::READINESS;
+    assert_eq!(capability, "permissions:execution-owner-continuation-v3");
+    let mut replicas = vec![row(&a, now), row(&b, now)];
+    assert!(assess(&replicas, &a, capability, false, now).ready);
+    replicas[1].capabilities.retain(|c| c != capability);
+    replicas[1]
+        .capabilities
+        .push("permissions:execution-owner-continuation-v1".into());
+    assert!(!assess(&replicas, &a, capability, false, now).ready);
+    replicas[1]
+        .capabilities
+        .push("permissions:execution-owner-continuation-v2".into());
+    assert!(!assess(&replicas, &a, capability, false, now).ready);
 }

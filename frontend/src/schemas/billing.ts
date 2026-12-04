@@ -1,3 +1,4 @@
+import { billingSections } from "@/lib/billing-sections";
 import { creditsSchema } from "./credits";
 import { BILLING_METRICS } from "./billing-metrics";
 import { z } from "zod";
@@ -17,6 +18,7 @@ const billingServiceKeySchema = z.string().trim().min(1).max(200);
 
 export const billingSearchSchema = z.object({
   ownerId: z.string().uuid().optional().catch(undefined),
+  section: z.unknown().transform(value => billingSections.normalize(value)).optional(),
   tab: z.enum(["billing", "usage"]).optional().catch(undefined),
   period: z.enum(BILLING_USAGE_PERIODS).optional().catch(undefined),
   /** Legacy single-service filter; `services` wins when both are present. */
@@ -43,6 +45,7 @@ export function normalizeBillingSearch(search: Record<string, unknown>) {
   const parsed = billingSearchSchema.parse(search);
   return {
     tab: parsed.tab ?? "billing",
+    section: parsed.section,
     period: parsed.period ?? "30d",
     services:
       parsed.services ??
@@ -88,6 +91,7 @@ export const billingTopUpStatusSchema = z.enum([
 ]);
 
 export const billingReadOnlyBlockSchema = z.object({
+  org_credit_funding_available: z.boolean().optional(),
   charging_enabled: z.boolean(),
   lago_configured: z.boolean(),
   source: z.literal("usage_meter"),
@@ -164,11 +168,48 @@ export const billingUsageResponseSchema = z.object({
   billing: billingReadOnlyBlockSchema,
 });
 
+// Match the backend's chars().count(): supplementary characters count once.
+const nullableProfileText = (maximum: number) => z.string().trim()
+  .refine(value => Array.from(value).length <= maximum).nullable();
+export const billingAddressSchema = z.object({
+  line1: nullableProfileText(200),
+  line2: nullableProfileText(200),
+  city: nullableProfileText(100),
+  state: nullableProfileText(100),
+  postal_code: nullableProfileText(32),
+  country: z.string().regex(/^[A-Z]{2}$/),
+});
+export const billingProfileUpdateSchema = z.object({
+  customer_type: z.enum(["individual", "company"]),
+  legal_name: nullableProfileText(200),
+  registration_number: nullableProfileText(64),
+  tax_id: nullableProfileText(64),
+  address: billingAddressSchema.nullable(),
+}).strict().superRefine((profile, context) => {
+  if (profile.customer_type === "company" && !profile.legal_name)
+    context.addIssue({ code: "custom", path: ["legal_name"], message: "Enter the company legal name." });
+});
+export const billingProfileSchema = billingProfileUpdateSchema.safeExtend({
+  owner_id: z.string().uuid(),
+  version: z.number().int().nonnegative().safe(),
+  source: z.literal("user_profile"),
+  updated_at: z.string().nullable(),
+  lago_sync_status: z.enum(["not_provisioned", "synced", "pending_retry", "held_tax_guard"]),
+  lago_synced_version: z.number().int().nonnegative().safe(),
+  lago_synced_at: z.string().nullable(),
+}).strip();
+export type BillingProfile = z.infer<typeof billingProfileSchema>;
+export type BillingProfileUpdate = z.infer<typeof billingProfileUpdateSchema>;
+export function billingProfileIsSynced(profile: BillingProfile): boolean {
+  return profile.lago_sync_status === "synced" && profile.lago_synced_version >= profile.version;
+}
+
 export const billingWalletResponseSchema = z.object({
   balance: creditsSchema.optional(),
   reserved: creditsSchema.optional(),
   pending_debits: creditsSchema.optional(),
   pending_expiry: creditsSchema.optional(),
+  pending_transfers: creditsSchema.optional(),
   available: creditsSchema.optional(),
   available_with_overdraft: creditsSchema.optional(),
   overdraft_cap: creditsSchema.optional(),
@@ -192,11 +233,44 @@ export const billingWalletResponseSchema = z.object({
   created_at: z.string().min(1),
   updated_at: z.string().min(1),
   created: z.boolean(),
+  stripe_funded: z.boolean().optional(),
+  stripe_purchase_offer: z
+    .object({
+      unit_amount_minor: z.number().int().positive(),
+      minimum_credits: z.number().int().positive(),
+      maximum_credits: z.number().int().positive(),
+    })
+    .optional(),
 });
 
 export const provisionBillingWalletRequestSchema = z.object({
   owner_id: z.string().min(1).optional(),
 });
+
+/** Personal display only: observing setup never creates a wallet. */
+export const billingWalletReadinessSchema = z.object({
+  status: z.enum(["ready", "provisioning", "failed", "disabled", "not_eligible"]),
+  reason: z.enum([
+    "setup_pending", "accounting_not_ready", "provider_unavailable", "setup_failed",
+    "billing_disabled", "provider_not_configured", "rollout_disabled", "account_ineligible",
+  ]).nullable(),
+  retryable: z.boolean(),
+  retry_after_seconds: z.number().int().nonnegative().safe().nullable(),
+  wallet: billingWalletResponseSchema.nullable(),
+}).refine(value => {
+  if (value.status === "ready")
+    return value.reason === null && !value.retryable && value.retry_after_seconds === null && value.wallet !== null && !value.wallet.created;
+  if (value.wallet !== null) return false;
+  const retry = value.retryable ? value.retry_after_seconds !== null : value.retry_after_seconds === null;
+  if (!retry) return false;
+  if (value.status === "provisioning") return value.retryable && ["setup_pending", "accounting_not_ready"].includes(value.reason ?? "");
+  if (value.status === "failed") return ["provider_unavailable", "setup_failed"].includes(value.reason ?? "");
+  if (value.retryable) return false;
+  return value.status === "disabled"
+    ? ["billing_disabled", "provider_not_configured", "rollout_disabled"].includes(value.reason ?? "")
+    : value.reason === "account_ineligible";
+}, "Invalid wallet readiness observation");
+export type BillingWalletReadiness = z.infer<typeof billingWalletReadinessSchema>;
 
 export const MIN_TOP_UP_CREDITS = 10;
 export const MAX_TOP_UP_CREDITS = 10_000_000;
@@ -244,7 +318,33 @@ export const topUpHistoryEntrySchema = z.object({
   id: z.string().min(1),
   created_at: z.string().min(1),
   amount_credits: z.number().int(),
-  status: z.enum(["paid", "pending", "expired", "failed", "voided"]),
+  status: z.enum([
+    "paid",
+    "pending",
+    "expired",
+    "failed",
+    "voided",
+    "paid_credits_pending",
+    "credits_available",
+    "reversal_review",
+    "payment_reversed",
+  ]),
+  stripe: z
+    .object({
+      currency: z.literal("usd"),
+      subtotal_minor: z.number().int().positive(),
+      total_minor: z.number().int().positive().nullable(),
+      document_available: z.boolean(),
+      refunded_minor: z.number().int().nonnegative().optional(),
+      reversals: z
+        .array(
+          z.object({
+            returned_credits: z.number().int().nonnegative(),
+          }),
+        )
+        .optional(),
+    })
+    .optional(),
   invoice_number: z.string().nullable().optional(),
   lago_invoice_id: z.string().nullable().optional(),
   checkout_url: z.string().nullable().optional(),
@@ -252,6 +352,7 @@ export const topUpHistoryEntrySchema = z.object({
   paid_at: z.string().nullable().optional(),
   credits_expire_at: z.string().nullable().optional(),
   expired_credits: creditsSchema.optional(),
+  transferred_out_credits: creditsSchema.optional(),
   expired_credits_micros: z.number().int().nonnegative().default(0),
   credits_expired_at: z.string().nullable().optional(),
 });
@@ -306,7 +407,33 @@ export const currentBillSchema = z.object({
   rounding: creditsSchema,
   total: creditsSchema,
 });
+// Checked i64 cents on the wire; amounts stay strings through presentation.
+const nonnegativeSgdCentsSchema = z.string().max(19).regex(/^(0|[1-9][0-9]*)$/)
+  .refine(value => value.length <= 19 && /^(0|[1-9][0-9]*)$/.test(value) && BigInt(value) <= 9_223_372_036_854_775_807n);
+const signedSgdCentsSchema = z.string().max(20).regex(/^(0|-?[1-9][0-9]*)$/)
+  .refine(value => {
+    // A refinement may follow a failed grammar check; never parse invalid input.
+    if (value.length > 20 || !/^(0|-?[1-9][0-9]*)$/.test(value)) return false;
+    const amount = BigInt(value);
+    return amount >= -9_223_372_036_854_775_808n && amount <= 9_223_372_036_854_775_807n;
+  });
+export const sgdInvoiceEquivalentSchema = z.object({
+  currency: z.literal("SGD"),
+  fx_rate_id: z.string().min(1),
+  fx_rate: creditsSchema.refine(value => !value.startsWith("-") && /[1-9]/.test(value)),
+  fx_effective_date: z.string(),
+  fx_source: z.string(),
+  rounding_mode: z.literal("half_up_per_line"),
+  subtotal_cents: nonnegativeSgdCentsSchema,
+  tax_cents: nonnegativeSgdCentsSchema,
+  rounding_adjustment_cents: signedSgdCentsSchema,
+  total_cents: nonnegativeSgdCentsSchema,
+  prepaid_credits_applied_cents: nonnegativeSgdCentsSchema,
+  amount_due_cents: nonnegativeSgdCentsSchema,
+});
+export type SgdInvoiceEquivalent = z.infer<typeof sgdInvoiceEquivalentSchema>;
 export const usageInvoiceSchema = z.object({
+  sgd_equivalent: sgdInvoiceEquivalentSchema.nullable().optional(),
   id: z.string(),
   number: z.string(),
   issuing_date: z.string(),

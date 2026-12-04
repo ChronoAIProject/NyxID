@@ -10,6 +10,48 @@ and membership state. An active Admin or Member with proxy rights is eligible
 for a specialist’s maintainer list, user list or both. A Viewer can inspect
 profile metadata. Service scopes still constrain resource grants and execution.
 
+### Specialist limits
+
+Organization-owned specialists use `max_live_subagents` on the organization's
+`assistant_settings` row (`_id` = organization user ID), default 8, range 0–32.
+NyxBot settings → Tasks & specialists → Organization agents lists active Admin
+and Member organizations with specialist caps. The page displays the
+server-provided platform maximum. Editable caps are labelled Maximum live
+specialists, with an Edit action that focuses the numeric field. Admins edit the
+cap; Members
+see it read-only; Viewers are excluded. Lowering the cap keeps existing specialists and refuses creation
+until the live count is below it. Concurrent-turn pools remain keyed on the acting
+person and use that person's `max_concurrent_subagent_turns`. Organization deletion
+removes its settings row. A new row retains every other preference at its default.
+
+`GET /api/v1/assistant/nyxagent/settings/organizations` batches organization and
+settings reads and aggregates live counts. `PUT .../organizations/{org_id}` accepts
+only `{max_live_subagents}` for an organization UUID. Both endpoints require a
+first-party human, the engine and `assistant:org-agents`. Missing or inactive
+organizations, non-members and Viewers receive 404; Members receive 403 on PUT;
+invalid caps receive the personal settings validator's 400. The targeted live
+authority reads, cap write and changed-value audit commit in one transaction.
+`assistant_org_settings_updated` records the person as actor with `org_id`,
+`max_live_subagents` and the exact stored `previous_max_live_subagents` (8 when
+there is no row). Unchanged caps produce no audit.
+
+Creation refusals identify personal or organization ownership and use wording
+that applies to every numeric cap. NyxBot's `limit_reached` result includes
+`limit`, `live`, `scope`, `can_change_limit`, `settings_url` and, for organizations,
+`organization: {id,name}`. It directs the person to reuse or destroy a specialist
+or open settings; Members ask an organization Admin. The canonical deep link is
+`/assistant?panel=nyxbot&panelTab=tasks/organizations`, also returned by
+`nyxid__settings_link` area `organization_agent_limits`. The web panel focuses the
+Organization agents heading when it renders. The group loads independently of
+personal preferences. Creation dialogs show capacity and offer a settings action
+at the cap; Members are told to ask an organization Admin. Organization capacity
+refetches when the section or creation dialog mounts and on window focus. Opening
+creation also refreshes personal capacity; a failed creation refreshes both.
+Refreshed organization caps update pristine settings fields and preserve dirty
+drafts. Dialog and panel behavior follows the
+[grouped form rules](../DESIGN.md#grouped-lists-assistant-forms).
+Workspace search exposes the same destination.
+
 ## Member access and governance
 
 Each organization specialist has two independent lists. Maintainers can change
@@ -38,9 +80,22 @@ person cannot revive work admitted before the removal.
 
 Departure or demotion to Viewer prunes explicit selections transactionally.
 Rejoining or regaining Member status requires a fresh selection on a restricted
-list. Under inheritance, promotion restores role-based eligibility. After a
-Member → Viewer → Member transition, older work tied to the surviving membership
-may become usable again under inheritance.
+list. Under inheritance, promotion restores eligibility for new work. A demotion
+from Admin or Member to Viewer advances the person's membership eligibility
+revision in the same transaction as the role change. Removal, self-leave,
+account disable and personal erasure also advance it. Promotion and saving the
+same role preserve it. A rejoin retains the counter and receives a new join
+timestamp.
+
+Delayed work records the acting member's eligibility revision alongside the
+specialist's use or maintenance revision. Both must still match at execution.
+An allowed new turn obtains a fresh thread key after a change. Earlier keys,
+queued events, confirmations, group assignments and resumptions stay refused.
+A missing revision reads as zero on both memberships and work. This requires
+no backfill. During rollout an older replica can demote a member without
+advancing the counter, and older execution readers ignore the counter. Full
+enforcement starts once all writers and readers are upgraded. Rollback needs
+no data change.
 
 Genuine non-member guests use the specialist’s existing channel guest policy.
 A verified org member excluded from the user list is refused on the member
@@ -175,6 +230,8 @@ active `can_proxy()` organization access. Resolve owner access once per request
 and share only that request's snapshot. Non-participants and ineligible members
 receive not-found-shaped errors. The creator and participating organization
 Admins may manage the name, agents, lead and participant list or delete the group.
+REST and NyxBot deletion require this management authority before loading or
+cancelling member execution threads, async work or machine work.
 Every added person MUST have active Admin/Member access. Leaving or removing a
 participant MUST transactionally delete that person's hidden threads, keys,
 credentials, cards and pending requests with the participant-list update. Refuse

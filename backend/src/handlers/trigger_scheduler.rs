@@ -115,6 +115,9 @@ fn recheck_at(run: &TriggerRun, job: &Document) -> chrono::DateTime<Utc> {
 }
 
 async fn run_job_once(state: &AppState, job: &Document) -> AppResult<()> {
+    if job.get_str("kind").ok() == Some(crate::services::assistant_group_task::JOB_KIND) {
+        return Box::pin(super::assistant_group_task_worker::run(state, job)).await;
+    }
     if job.get_str("kind").ok() == Some("pause_notice") {
         return deliver_pause_notice(state, job).await;
     }
@@ -397,7 +400,7 @@ async fn run_job_once(state: &AppState, job: &Document) -> AppResult<()> {
         return deliver_existing(state, job, &run, &trigger).await;
     };
     let agent = match team::agent(&state.db, &run.user_id, agent_id).await {
-        Ok(agent) if agent.org_use_revision != run.org_use_revision => {
+        Ok(agent) if agent.org_use_revision != run.member_use.org_use_revision => {
             return schedules::finish_claimed(
                 &state.db,
                 job,
@@ -798,7 +801,7 @@ async fn deliver_existing(
                     &claim,
                     "",
                     &admission_run.id,
-                    0,
+                    Default::default(),
                     session,
                 )
                 .await,
@@ -908,13 +911,14 @@ pub(super) async fn settle_result(
         .await
         {
             Ok(agent) => {
+                let acl = crate::services::org_agent_service::access(&state.db, &row.user_id, org)
+                    .await?;
                 agent.user_id == org
-                    && agent.org_use_revision == run.org_use_revision
+                    && agent.member_use(acl.eligibility_revision()) == run.member_use
                     && crate::services::org_agent_service::specialist_rights(
                         &row.user_id,
                         &agent,
-                        &crate::services::org_agent_service::access(&state.db, &row.user_id, org)
-                            .await?,
+                        &acl,
                     )
                     .can_use
             }
@@ -1130,7 +1134,7 @@ async fn settle_notification_result(
                                 run.capacity_wait_ms,
                             )
                         } else {
-                            engine::TurnError::new(code).message
+                            engine::TurnError::new(code).message.to_string()
                         }
                     });
                     // Leave time to persist the receipt before this claim expires,
@@ -1250,7 +1254,7 @@ async fn settle_chat_result(
         if code == "capacity_exceeded" {
             crate::services::assistant_turn_observability::capacity_message(run.capacity_wait_ms)
         } else {
-            engine::TurnError::new(code).message
+            engine::TurnError::new(code).message.to_string()
         }
     });
     let text = failure.as_deref().unwrap_or(text);

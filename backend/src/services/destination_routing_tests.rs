@@ -2,6 +2,8 @@ use super::*;
 use crate::models::{
     downstream_service, service_endpoint, user_api_key, user_endpoint, user_service,
 };
+use crate::services::catalog_credential_record_service as catalog_record;
+use crate::services::credential_record_service as key_record;
 use crate::services::{
     catalog_spec_sync, durable_operation_grant_service, mcp_service, provider_service,
 };
@@ -32,6 +34,21 @@ impl Echo {
     }
 
     pub async fn start_with_denied_workbook(denied_workbook: Option<&'static str>) -> Self {
+        Self::start_with_response(denied_workbook, None).await
+    }
+
+    pub(crate) async fn start_with_sheets_values(values: Value) -> Self {
+        Self::start_with_response(None, Some(Arc::new(Mutex::new(values)))).await
+    }
+
+    pub(crate) async fn start_with_shared_sheets_values(values: Arc<Mutex<Value>>) -> Self {
+        Self::start_with_response(None, Some(values)).await
+    }
+
+    async fn start_with_response(
+        denied_workbook: Option<&'static str>,
+        sheets_values: Option<Arc<Mutex<Value>>>,
+    ) -> Self {
         let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let key = rcgen::generate_simple_self_signed(vec![
             "docs.googleapis.com".into(),
@@ -56,7 +73,14 @@ impl Echo {
         let client_builder: Arc<dyn Fn() -> reqwest::ClientBuilder + Send + Sync> =
             Arc::new(move || {
                 reqwest::Client::builder()
-                    .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
+                    .proxy(reqwest::Proxy::custom({
+                        let proxy_url = proxy_url.clone();
+                        move |url| {
+                            url.host_str()
+                                .filter(|host| host.ends_with("googleapis.com"))
+                                .map(|_| proxy_url.clone())
+                        }
+                    }))
                     .add_root_certificate(cert.clone())
             });
         let client = client_builder().build().unwrap();
@@ -70,6 +94,7 @@ impl Echo {
                 let acceptor = acceptor.clone();
                 let calls = captured.clone();
                 let force_failure = force_failure.clone();
+                let sheets_values = sheets_values.clone();
                 tokio::spawn(async move {
                     let mut connect = Vec::new();
                     while !connect.ends_with(b"\r\n\r\n") {
@@ -130,6 +155,22 @@ impl Echo {
                         json!({"error":{"code":403,"status":"PERMISSION_DENIED","message":"Fixture account has no access to this workbook"}}).to_string()
                     } else if append_failed {
                         json!({"error":{"code":500,"status":"INTERNAL"}}).to_string()
+                    } else if host == "sheets.googleapis.com"
+                        && value["request"].as_str().unwrap().starts_with("GET ")
+                        && let Some(sheets_values) = &sheets_values
+                    {
+                        sheets_values.lock().unwrap().to_string()
+                    } else if host == "sheets.googleapis.com"
+                        && value["request"].as_str().unwrap().starts_with("PUT ")
+                        && let Some(sheets_values) = &sheets_values
+                    {
+                        let mut updated: Value = serde_json::from_slice(&body).unwrap();
+                        let mut cells = sheets_values.lock().unwrap();
+                        if updated.get("range").is_none() {
+                            updated["range"] = cells["range"].clone();
+                        }
+                        *cells = updated;
+                        json!({"updatedCells":2}).to_string()
                     } else {
                         value.to_string()
                     };
@@ -287,12 +328,23 @@ pub(crate) async fn connect(
         .insert_one(&endpoint)
         .await
         .unwrap();
-    let encrypted = test_encryption_keys()
-        .encrypt(b"test-google-token")
-        .await
-        .unwrap();
+    let key_id = uuid::Uuid::new_v4().to_string();
+    let keys = test_encryption_keys();
+    let encrypted = key_record::encrypt(
+        &keys,
+        crate::models::user_api_key::COLLECTION_NAME,
+        &key_id,
+        owner,
+        "access_token_encrypted",
+        b"test-google-token",
+    )
+    .await
+    .unwrap();
+    let mut versions = Default::default();
+    key_record::mark_version(&mut versions, &keys, "access_token_encrypted");
     let key: user_api_key::UserApiKey = bson::from_document(doc! {
-        "_id": uuid::Uuid::new_v4().to_string(), "user_id": owner, "label": "Google", "credential_type": "oauth2", "status": "active", "access_token_encrypted": bson::Binary{ subtype: bson::spec::BinarySubtype::Generic, bytes: encrypted }, "provider_config_id": &catalog.provider_config_id,
+        "secret_context_versions": bson::to_bson(&versions).unwrap(),
+        "_id": key_id, "user_id": owner, "label": "Google", "credential_type": "oauth2", "status": "active", "access_token_encrypted": bson::Binary{ subtype: bson::spec::BinarySubtype::Generic, bytes: encrypted }, "provider_config_id": &catalog.provider_config_id,
         "created_at": bson::DateTime::now(), "updated_at": bson::DateTime::now(),
     }).unwrap();
     db.collection::<user_api_key::UserApiKey>(user_api_key::COLLECTION_NAME)
@@ -1652,11 +1704,15 @@ async fn workspace_platform_keys_are_rejected_before_target_selection_and_catalo
     legacy.requires_user_credential = false;
     legacy.service_category = "internal".into();
     legacy.provider_config_id = None;
-    legacy.credential_encrypted = state
-        .encryption_keys
-        .encrypt(b"platform-token")
-        .await
-        .unwrap();
+    legacy.credential_encrypted = catalog_record::encrypt(
+        &state.encryption_keys,
+        &legacy.id,
+        catalog_record::owner(&legacy).unwrap(),
+        b"platform-token",
+    )
+    .await
+    .unwrap();
+    legacy.secret_context_versions = catalog_record::initial_versions(&state.encryption_keys, true);
     for service in [configured, disabled, legacy] {
         assert!(matches!(
             crate::services::proxy_service::authorize_master_credential_server_chosen(&db, &service).await,
@@ -1665,6 +1721,7 @@ async fn workspace_platform_keys_are_rejected_before_target_selection_and_catalo
         assert!(matches!(effective_catalog_auth(&db, &service).await,
             Err(AppError::ValidationError(message)) if message == "Destination targets do not support platform keys"));
         let mut target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -1726,6 +1783,7 @@ fn user_owned_bearer_target_does_not_become_platform_by_catalog_category() {
     // master material. Catalog category/requirement flags alone do not select a key.
     assert!(service.credential_encrypted.is_empty());
     let mut target = ProxyTarget {
+        apex_binding: None,
         catalog_is_public: false,
         catalog_slug: None,
         execution_request: None,

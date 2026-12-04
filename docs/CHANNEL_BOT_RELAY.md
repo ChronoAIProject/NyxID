@@ -508,6 +508,23 @@ graph TD
     AGENT --> CB[POST agent callback_url]
 ```
 
+An exact Telegram group route can reuse the connected NyxBot's gateway key.
+The gateway accepts callbacks for the route ID registered during connection.
+The exact group route has its own ID, so the gateway can refuse its callback
+after the relay records a match. To use the connected specialist, keep its
+registered default route and manage the group in NyxBot Channels. A group
+assigned to a separate agent uses that agent's callback.
+
+For personal owners and org admins, the conversation create, update, list and
+detail responses include `route_warning: "telegram_group_route_outside_source"`
+on an active exact group route with this mismatch. The check uses the current
+binding and applies to existing routes before the next inbound message. A
+failed binding read returns `route_check_unavailable` on candidate routes.
+`is_active` still controls relay matching. The bot detail page shows the
+warning in Conversation Routes. Its Health card displays the last recorded
+inbound outcome and the recovery advice from `GET /channel-bots/{id}/health`.
+Member and Viewer access follows the existing bot and conversation ACLs.
+
 ### Integration with Agent Isolation (PR #132)
 
 The callback URL lives on the **ApiKey** (the agent), not on individual conversation routes. When a user sets up an agent on NyxID (`nyxid api-key create --platform claude-code --callback-url "https://my-agent.example.com/webhook"`), they register the agent's callback URL as part of the agent configuration. Conversation routes then just say "send to this agent" -- NyxID already knows how to reach it.
@@ -825,6 +842,13 @@ assertion is required; support converges automatically before enabling a test ow
 Acquisition and renewal use serving readiness: recorded active capabilities
 continue through supported roster overlaps; hard readiness loss stops local ingress.
 Interaction-only bots require no change while the ingress flag stays off.
+
+Ordinary Discord normalization binds the message envelope to the authenticated
+channel, including its guild value. DM and group-DM messages require absent or
+null guild values in both records; guild messages require matching values.
+Contradictory records fail normalization. Enrolled guest discovery and execution
+also check the embedded channel against the verified room facts before using
+its private or shared audience evidence.
 
 1. In Developer Portal > Bot > Privileged Gateway Intents, enable **Message
    Content Intent**. Verified apps require Discord approval. NyxID requests
@@ -1647,6 +1671,27 @@ display data bounded to 80 characters before encoding. Conversation kind, follow
 status, verified sender kind/classification and original-message eligibility are
 separate structured fields. This context grants no authority or ACL changes.
 
+An optional `source_message` contains the original native `platform_message_id`
+and `platform_chat_id`, with `platform_thread_id` when a native thread/topic is
+verified. These identifiers are captured at admission from NyxID's own exact
+stored inbound source and verified chat/follow facts, never from model text or
+gateway-supplied locators. Only complete nonempty identifiers through 256 bytes
+without whitespace or control characters are retained. Missing, invalid or
+unavailable reference metadata is omitted without changing admission or required
+source revalidation. Legacy contexts render without the field. Telegram
+supergroup/channel chat IDs in the inclusive Bot API range
+`-1997852516352 ..= -1000000000001` additionally supply
+`link=https://t.me/c/<channel-id>/<positive-message-id>`, where `channel-id` is
+`-chat_id - 1000000000000`, rendered without zero padding; topics keep this same
+link. Private chats, all basic groups, other Telegram ID ranges, Lark/Feishu and
+other platforms supply no link. For ordinary relay and relay-through-gateway
+input, the optional thread/topic comes only from the exact stored message's
+verified native facts; raw reply-chain routing keys do not identify a topic.
+Telegram requires the stored `is_topic_message` evidence, including for chats
+marked as forums. Followed children retain their resolved native thread facts.
+Reference data is for traceability only, grants no authority, and the turn
+guidance forbids constructing or guessing message links.
+
 Provenance is stored on the active turn, separately from the bounded prose note,
 and resolved again from the bound channel/Bot for model preparation.
 Forwarded/quoted reference and guest guidance therefore cannot be truncated by
@@ -1793,7 +1838,9 @@ flowchart TD
     STATUS -->|202| DISPOSITION[Parse bounded admission disposition]
     DISPOSITION --> ASYNC[Mark callback_status = delivered]
     STATUS -->|200 legacy, body ignored| ASYNC
-    ASYNC --> WAIT[Agent calls /channel-relay/reply later]
+    ASYNC -->|Accepted| WAIT[Agent calls /channel-relay/reply later]
+    ASYNC -->|Typed Telegram media refusal| NOTICE[Check competing outcomes and live reply policies]
+    NOTICE -->|Authorized| CLAIM[Claim original message notice and send via Telegram]
     WAIT --> SEND[send_reply via adapter]
     SEND --> LOG_OUT[Store outbound routing metadata]
 
@@ -2465,6 +2512,14 @@ and `channel_connect.expired`. Example:
 }
 ```
 
+For a Discord chat setup requested by NyxBot, enable **Message Content Intent**
+under **Bot → Privileged Gateway Intents** in the Discord Developer Portal.
+Verified applications need Discord approval. The bot-token field shows this
+step before submission. NyxID checks the current application with that token
+before saving a bot for the pending chat setup watch. The same link accepts
+a new submission after the owner enables the intent. Interactions-only setup
+uses the ordinary bot credential check.
+
 Completion means the bot was saved successfully. Some platforms still need
 manual webhook configuration, so receivers must inspect `bot_status` and
 `webhook_registered` before assuming inbound messages are ready. Agent routing
@@ -2925,6 +2980,16 @@ Legacy hand-over timestamps remain unknown; a new inbound is never presented as
 the time of the historical hand-over. NyxBot's `get_channel_bot` health uses the
 same live lease and release-fence checks.
 
+CMA can release its lease after Discord rejects IDENTIFY. Health includes
+`discord_intake.last_connection_failure` with the fixed reason and failure time
+reported by one serving instance for the current binding, remote channel and bot.
+For example, `disallowed_intents` corresponds to Discord close 4014.
+A reported attempt can explain an unconfirmed handover even after lease release.
+Only the current-holder observations described below establish a connection
+outage. Later authenticated inbound or ready evidence suppresses earlier failure
+advice. A Discord Portal change alone does not change the source revision that
+CMA parked after 4014.
+
 Unloaded health facts retain their legacy recommendation: intake advice requires
 `discord::load`. The loader applies the same owner flag precedence as ingress;
 when `channel:discord-gateway` is off, direct bots report `interactions_only`
@@ -3042,9 +3107,16 @@ entry or gateway rejection audit. Only a received status proves gateway refusal.
 
 Owner and admin Health expose optional `answer_delivery` for the latest retained
 turn answer on the selected NyxBot channel. Its `state` is `prepared`,
-`confirmed`, `rejected` or `unconfirmed`, with a closed `reason`. A stream claim
-or a stored answer exposed to the gateway has reason `gateway_does_not_confirm` and
-action `none`: this gateway contract has no primary-answer delivery receipt.
+`confirmed`, `rejected`, `partial` or `unconfirmed`, with a bounded `reason`.
+A Gateway advertising `accepted_answer_delivery_receipts_v1` confirms complete
+platform acceptance (`platform_confirmed`). A definitive refusal distinguishes
+`refused_before_dispatch` from `platform_refused`. A partially accepted multipart
+answer shows `partial / partial_delivery`. An indeterminate effect shows
+`unconfirmed / delivery_unconfirmed`. A terminal receipt includes its settlement
+time. Until receipt lookup succeeds, exposed output remains unconfirmed.
+On older Gateways a streamed answer shows `gateway_does_not_confirm` and action
+`none`. Health selects by original answer time, so a late receipt for a prior
+answer updates only that answer's history.
 A send or pending receipt stays neutral through ten minutes from the event's
 `created_at`. An older wait is `delivery_stalled`. A terminal unknown outcome
 and a refused target need attention immediately. Owners can check the original

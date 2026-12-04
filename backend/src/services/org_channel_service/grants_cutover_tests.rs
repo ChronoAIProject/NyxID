@@ -1222,6 +1222,7 @@ async fn applied_guest_grants_execute_workspace_sheets_read_and_append() {
         let append_resource = "/v4/spreadsheets/event/values/Questions%21A%3AH:append";
         let rules = [
             ApprovalRule {
+                api_key_ids: vec![],
                 mandatory_review: false,
                 methods: vec!["GET".into()],
                 resource_pattern: "*".into(),
@@ -1230,6 +1231,7 @@ async fn applied_guest_grants_execute_workspace_sheets_read_and_append() {
                 mode: ApprovalMode::PerRequest,
             },
             ApprovalRule {
+                api_key_ids: vec![],
                 mandatory_review: false,
                 methods: vec!["POST".into()],
                 resource_pattern: append_resource.into(),
@@ -1502,6 +1504,7 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
     use crate::models::service_approval_config::{
         ApprovalEffect, ApprovalMode, ApprovalRule, ApprovalVerb,
     };
+    use crate::services::credential_record_service as key_record;
     use crate::services::{
         approval_policy::GlobalApprovalMode, approval_service,
         assistant_agent_credential_service as credentials, destination_routing::tests as google,
@@ -1525,20 +1528,26 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
     assert_ne!(workspace_id, sheets_id);
     assert_ne!(workspace.api_key_id, sheets.api_key_id);
     let guest_token = "test-guest-sheets-token";
-    let encrypted = f
-        .org
-        .state
-        .encryption_keys
-        .encrypt(guest_token.as_bytes())
-        .await
-        .unwrap();
+    let keys = &f.org.state.encryption_keys;
+    let key_id = sheets.api_key_id.as_deref().unwrap();
+    let field = "access_token_encrypted";
+    let encrypted = key_record::encrypt(
+        keys,
+        crate::models::user_api_key::COLLECTION_NAME,
+        key_id,
+        &sheets.user_id,
+        field,
+        guest_token.as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut set = doc! {field: bson::Binary {
+        subtype: bson::spec::BinarySubtype::Generic, bytes: encrypted,
+    }};
+    let mut unset = Document::new();
+    key_record::mark_classic_update(&mut set, &mut unset, keys, field);
     db.collection::<Document>(crate::models::user_api_key::COLLECTION_NAME)
-        .update_one(
-            doc! {"_id": sheets.api_key_id.as_deref().unwrap()},
-            doc! {"$set": {"access_token_encrypted": bson::Binary {
-                subtype: bson::spec::BinarySubtype::Generic, bytes: encrypted,
-            }}},
-        )
+        .update_one(doc! {"_id": key_id}, doc! {"$set": set, "$unset": unset})
         .await
         .unwrap();
     team::set_grants(
@@ -1620,6 +1629,7 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
         Some(&ApprovalMode::PerRequest),
         Some(&[
             ApprovalRule {
+                api_key_ids: vec![],
                 mandatory_review: false,
                 methods: vec!["GET".into()],
                 resource_pattern: "*".into(),
@@ -1628,6 +1638,7 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
                 mode: ApprovalMode::PerRequest,
             },
             ApprovalRule {
+                api_key_ids: vec![],
                 mandatory_review: false,
                 methods: vec!["PUT".into()],
                 resource_pattern: owner_resource.into(),
@@ -1745,6 +1756,7 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
             Some(&ApprovalMode::PerRequest),
             Some(&[
                 ApprovalRule {
+                    api_key_ids: vec![],
                     mandatory_review: false,
                     methods: vec!["GET".into()],
                     resource_pattern: "*".into(),
@@ -1753,6 +1765,7 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
                     mode: ApprovalMode::PerRequest,
                 },
                 ApprovalRule {
+                    api_key_ids: vec![],
                     mandatory_review: false,
                     methods: vec!["POST".into()],
                     resource_pattern: append.into(),
@@ -1872,7 +1885,10 @@ async fn workspace_booking_append_checks_the_connection_owners_policy_for_both_g
     use tower::ServiceExt;
 
     let mut f = Fixture::new("guest_booking_append").await;
+    use crate::models::guest_approval_refusal::COLLECTION_NAME as NOTICES;
+    use crate::services::assistant_notification_service as feed;
     let db = f.org.state.db.clone();
+    feed::ensure_indexes(&db).await.unwrap();
     google::seed(&db).await;
     create_usage_index(&db).await;
     f.org.state.billing = Arc::new(billing_service(&db, Arc::new(FakeLago::default()), 1000));
@@ -1911,6 +1927,21 @@ async fn workspace_booking_append_checks_the_connection_owners_policy_for_both_g
         (person, person, &personal_agent.id),
         (&f.org.org, &f.org.admin, &f.agent.id),
     ] {
+        if owner != person {
+            assert_eq!(
+                f.org
+                    .patch_member_role(admin, crate::models::org_membership::OrgRole::Admin)
+                    .await,
+                StatusCode::OK
+            );
+            db.collection::<Document>(crate::models::assistant_settings::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id": admin},
+                    doc! {"$set": {"notifications.push.agent_update": true}},
+                )
+                .await
+                .unwrap();
+        }
         let workspace = google::connect(&db, owner, "api-google-workspace").await;
         let catalog_id = workspace.catalog_service_id.as_deref().unwrap();
         let ids = db
@@ -1933,7 +1964,7 @@ async fn workspace_booking_append_checks_the_connection_owners_policy_for_both_g
                     ..Default::default()
                 })),
                 selections: [(
-                    workspace.id,
+                    workspace.id.clone(),
                     serde_json::from_value(json!({
                         "expected_revision":0,"endpoint_ids":ids
                     }))
@@ -2002,6 +2033,144 @@ async fn workspace_booking_append_checks_the_connection_owners_policy_for_both_g
             crate::services::assistant_acknowledgement_service::guest_refusal()
         );
         assert_eq!(echo.calls.lock().unwrap().len(), before);
+        let notices = db.collection::<Document>(NOTICES);
+        if owner == person {
+            assert_eq!(notices.count_documents(doc! {}).await.unwrap(), 0);
+            let field = format!("guest_approval_refusals.{}.last_signal_at", workspace.id);
+            let reset = db
+                .collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":agent, &field: {"$type":"date"}},
+                    doc! {"$set": {field:bson::DateTime::from_millis(0)}},
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                reset.modified_count, 1,
+                "Grants retains the signal with the feed off"
+            );
+            flags::set_platform_override(
+                &db,
+                feed::FLAG_KEY,
+                &flags::FlagTarget::Global,
+                true,
+                &f.org.admin,
+            )
+            .await
+            .unwrap();
+            feed::reset_flag_cache(&db);
+            assert_eq!(append().await["isError"], true);
+        }
+        assert_eq!(append().await["isError"], true);
+        let saved = db
+            .collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+            .find_one(doc! {"_id": agent})
+            .projection(doc! {"guest_approval_refusals": 1})
+            .await
+            .unwrap()
+            .unwrap();
+        let signal = saved
+            .get_document("guest_approval_refusals")
+            .unwrap()
+            .get_document(&workspace.id)
+            .unwrap();
+        assert_eq!(signal.get_str("method").unwrap(), "POST");
+        assert_eq!(
+            signal.get_str("path_template").unwrap(),
+            "/v4/spreadsheets/{spreadsheetId}/values/{range}:append"
+        );
+        assert_eq!(signal.get_str("reason").unwrap(), "writes_only");
+        let notice = notices
+            .find_one(doc! {"user_id":admin,"source.agent_id":agent})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(notice.get_i64("count").unwrap(), 1);
+        let stored = format!("{signal:?}{notice:?}");
+        for private in [
+            "Book a seat",
+            "reservation",
+            "登记",
+            "INSERT_ROWS",
+            "valueInputOption",
+            "/event/",
+        ] {
+            assert!(!stored.contains(private), "{private}");
+        }
+        let query = feed::ListQuery {
+            include_agent_grants: true,
+            limit: 50,
+            ..Default::default()
+        };
+        let page = Box::pin(feed::list(&f.org.state, admin, &query))
+            .await
+            .unwrap();
+        let item = page
+            .items
+            .iter()
+            .find(|item| item.reason.as_deref() == Some("guest_approval_required"))
+            .unwrap();
+        assert!(item.preview.contains("{spreadsheetId}"));
+        assert!(item.url.contains("details=grants"));
+        assert_eq!(
+            feed::summary(&db, admin, true).await.unwrap().by_kind["agent_update"],
+            1
+        );
+        if owner != person {
+            let recipients = notices
+                .distinct("user_id", doc! {"source.agent_id":agent})
+                .await
+                .unwrap();
+            assert_eq!(recipients.len(), 2);
+            assert!(
+                recipients
+                    .iter()
+                    .any(|id| id.as_str() == Some(&f.org.member))
+            );
+            assert_eq!(
+                notice
+                    .get_document("push")
+                    .unwrap()
+                    .get_str("state")
+                    .unwrap(),
+                "pending"
+            );
+            let membership =
+                db.collection::<Document>(crate::models::org_membership::COLLECTION_NAME);
+            let selector = doc! {"org_user_id":owner, "member_user_id":admin};
+            membership
+                .update_one(selector.clone(), doc! {"$set":{"role":"member"}})
+                .await
+                .unwrap();
+            assert!(
+                Box::pin(feed::list(&f.org.state, admin, &query))
+                    .await
+                    .unwrap()
+                    .items
+                    .is_empty()
+            );
+            assert_eq!(
+                feed::summary(&db, admin, true).await.unwrap().by_kind["agent_update"],
+                0
+            );
+            Box::pin(feed::sweep_with(&f.org.state, |_, _, _, _| async {
+                panic!("demoted admin must not receive a push")
+            }))
+            .await
+            .unwrap();
+            assert!(
+                notices
+                    .find_one(doc! {"user_id":admin,"source.agent_id":agent,
+                    "push.state":"skipped","push.code":"source_unavailable"})
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            membership
+                .update_one(selector, doc! {"$set":{"role":"admin"}})
+                .await
+                .unwrap();
+        }
 
         approval_service::set_service_approval_config(
             &db,
@@ -2011,6 +2180,7 @@ async fn workspace_booking_append_checks_the_connection_owners_policy_for_both_g
             Some(true),
             Some(&ApprovalMode::PerRequest),
             Some(&[ApprovalRule {
+                api_key_ids: vec![],
                 mandatory_review: false,
                 methods: vec!["POST".into()],
                 resource_pattern: resource.into(),

@@ -147,8 +147,15 @@ pub struct AssistantAgent {
     pub skills: Vec<super::catalog_skill_revision::SkillReference>,
     #[serde(default)]
     pub skills_revision: i64,
+    /// Own choices for built-in skills; absent keys inherit.
+    #[serde(default)]
+    pub system_skill_overrides: BTreeMap<String, bool>,
     #[serde(default)]
     pub skill_metadata: BTreeMap<String, AgentSkillMetadata>,
+    #[serde(default)]
+    pub skillsets: Vec<super::ornn_skillset::SkillsetReference>,
+    #[serde(default)]
+    pub skillset_metadata: BTreeMap<String, super::ornn_skillset::SkillsetMetadata>,
     /// Includes revisions for services returned to all operations.
     #[serde(default)]
     pub operation_scope_revisions: BTreeMap<String, i64>,
@@ -168,6 +175,9 @@ pub struct AssistantAgent {
     /// Closed-reason notification timestamps; BSON datetimes, never guest text.
     #[serde(default)]
     pub guest_model_notices: std::collections::BTreeMap<String, bson::DateTime>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guest_approval_refusals:
+        BTreeMap<String, super::guest_approval_refusal::GuestApprovalRefusal>,
     /// Optional per-agent approval policy; absent inherits the owner's mode.
     #[serde(default)]
     pub access_mode_override: Option<super::assistant_settings::AccessMode>,
@@ -213,6 +223,13 @@ pub struct AgentSkillMetadata {
 }
 
 impl AssistantAgent {
+    pub(crate) fn member_use(&self, eligibility_revision: i64) -> super::org_membership::MemberUse {
+        super::org_membership::MemberUse {
+            org_use_revision: self.org_use_revision,
+            eligibility_revision,
+        }
+    }
+
     pub fn is_nyxbot(&self) -> bool {
         self.kind == AgentKind::Nyxbot
     }

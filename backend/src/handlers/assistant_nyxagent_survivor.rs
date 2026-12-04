@@ -118,6 +118,7 @@ pub(crate) async fn cancel(state: &AppState, row: &AssistantConversation) {
                         ),
                     ),
                     Some(SERVER_TURN_POLICY),
+                    None,
                 )
                 .await
             }
@@ -181,7 +182,7 @@ pub(crate) async fn cancel(state: &AppState, row: &AssistantConversation) {
         {
             manager_egress(state)
         } else {
-            http_egress(state.clone(), auth.clone())
+            turn_http_egress(row, state.clone(), auth.clone())
         };
         crate::services::assistant_nyxagent_runtime::cancel_background(
             state,
@@ -189,6 +190,13 @@ pub(crate) async fn cancel(state: &AppState, row: &AssistantConversation) {
             row,
             &credential,
             Some(SERVER_TURN_POLICY),
+            &crate::services::assistant_nyxagent_runtime::InflightWindow {
+                key: admission.window.as_ref()?.key.clone(),
+                response: row
+                    .active_turn
+                    .as_ref()
+                    .and_then(|turn| turn.running_response.as_deref().cloned()),
+            },
         )
         .await;
         Some(())
@@ -204,6 +212,15 @@ pub(crate) async fn cancel(state: &AppState, row: &AssistantConversation) {
             ),
         );
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn take_one_for_test(
+    state: &AppState,
+    offered: &AssistantConversation,
+    worker: &EngineWorkerInstance,
+) -> AppResult<bool> {
+    take_one(state, offered, worker).await
 }
 
 pub(in crate::handlers) async fn take_one(
@@ -225,6 +242,8 @@ pub(in crate::handlers) async fn take_one(
             "credential_invalid",
             "credential_revocation",
         ))
+    } else if let Some(reason) = assistant_turn_restart::retained_recovery_error(offered) {
+        Some(reason)
     } else {
         crate::services::assistant_nyxagent_runtime::expired_handoff(offered).map(|deadline| {
             if admission
@@ -242,31 +261,7 @@ pub(in crate::handlers) async fn take_one(
         let Some(row) = assistant_turn_restart::claim(&state.db, offered, worker).await? else {
             return Ok(false);
         };
-        let text = active
-            .reply
-            .as_ref()
-            .map(|reply| reply.text.clone())
-            .unwrap_or_default();
-        if !admission.credential_ended {
-            cancel(state, &row).await;
-        }
-        let outcome = engine::TurnResult {
-            text: text.clone(),
-            session_id: None,
-            response_id: None,
-            error: Some(reason),
-        };
-        let error = engine::finish_turn_inner(
-            &state.db,
-            &row,
-            &admission.credential_id,
-            &admission.reply_id,
-            &outcome,
-            None,
-            engine::SettlementCondition::Worker,
-        )
-        .await?;
-        crate::handlers::assistant_team::after_turn_boxed(state.clone(), row, text, error).await;
+        settle_review(state, row, reason).await?;
         return Ok(true);
     }
     if admission.actor_id != offered.user_id
@@ -430,6 +425,10 @@ pub(in crate::handlers) async fn take_one(
             };
             (row, permit)
         };
+    if let Some(reason) = assistant_turn_restart::retained_recovery_error(&row) {
+        settle_review(state, row, reason).await?;
+        return Ok(true);
+    }
     credentials::validate_claimed(&state.db, &row, &credential).await?;
     let mut row = row;
     if let Some(crate::models::assistant_conversation::ChatRestartSource::Wake {
@@ -439,18 +438,24 @@ pub(in crate::handlers) async fn take_one(
     {
         row.reply_channel = reply_channel.clone();
     }
-    let cursor = active
-        .reply
+    let cursor = row
+        .active_turn
         .as_ref()
+        .and_then(|turn| {
+            crate::services::assistant_stream_checkpoint::reply_for_snapshot(&row, turn)
+        })
         .map_or(0, |reply| reply.cursor.max(0) as u64);
     let (sender, _) = broadcast::channel(256);
     let events = Events {
+        inflight: None,
         sender,
         cursor,
         reset_notified: false,
         checkpoint: None,
     };
-    state.shutdown.spawn(run_turn(
+    #[cfg(test)]
+    let completed_row = row.clone();
+    let runner = run_turn(
         state.clone(),
         auth,
         row,
@@ -459,8 +464,100 @@ pub(in crate::handlers) async fn take_one(
         Some(SERVER_TURN_POLICY),
         permit,
         events,
-    ));
+    );
+    #[cfg(test)]
+    let runner = {
+        let hook = crate::services::execution_permission_dispatch::proposals::RESUME_BOUNDARY
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| std::sync::Arc::new(|_, _, _| Box::pin(async {})));
+        let failure = crate::services::assistant_turn_restart::FAIL_RECOVERY_READ
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let completion_db = state.db.clone();
+        async move {
+            let completion_hook = hook.clone();
+            crate::services::execution_permission_dispatch::proposals::RESUME_BOUNDARY
+                .scope(
+                    hook,
+                    crate::services::assistant_turn_restart::FAIL_RECOVERY_READ
+                        .scope(failure, runner),
+                )
+                .await;
+            completion_hook(completion_db, completed_row, "after_survivor_runner").await;
+        }
+    };
+    state.shutdown.spawn(runner);
     Ok(true)
+}
+
+async fn settle_review(
+    state: &AppState,
+    row: AssistantConversation,
+    reason: engine::TurnError,
+) -> AppResult<()> {
+    let admission = row
+        .active_turn
+        .as_ref()
+        .and_then(|turn| turn.restart_admission.as_deref())
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let reason = if admission.credential_ended {
+        reason
+    } else {
+        assistant_turn_restart::retained_recovery_error(&row).unwrap_or(reason)
+    };
+    let text = row
+        .active_turn
+        .as_ref()
+        .and_then(|turn| {
+            crate::services::assistant_stream_checkpoint::reply_for_snapshot(&row, turn)
+        })
+        .map(|reply| reply.text.clone())
+        .unwrap_or_default();
+    if !admission.credential_ended
+        && assistant_turn_restart::retained_recovery_error(&row).is_none()
+    {
+        cancel(state, &row).await;
+    }
+    let outcome = engine::TurnResult {
+        text: text.clone(),
+        session_id: None,
+        response_id: None,
+        error: Some(reason),
+    };
+    let error = engine::finish_turn_inner(
+        &state.db,
+        &row,
+        &admission.credential_id,
+        &admission.reply_id,
+        &outcome,
+        None,
+        if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {
+            engine::SettlementCondition::WorkerWindow(
+                admission.window.as_ref().map(|window| window.key.clone()),
+            )
+        } else {
+            engine::SettlementCondition::Worker
+        },
+    )
+    .await?;
+    let text = if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {
+        let Some(saved) = engine::read_owner_completion(
+            &state.db,
+            &row,
+            &admission.reply_id,
+            admission.window.as_ref().map(|window| window.key.as_str()),
+        )
+        .await?
+        else {
+            crate::handlers::assistant_team::recover_completion_handoffs(state).await?;
+            return Ok(());
+        };
+        saved.text
+    } else {
+        text
+    };
+    crate::handlers::assistant_team::after_turn_boxed(state.clone(), row, text, error).await;
+    Ok(())
 }
 
 pub(crate) fn spawn(state: AppState) {

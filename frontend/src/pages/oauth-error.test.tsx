@@ -28,16 +28,16 @@ afterEach(async () => {
 });
 
 describe("OAuthErrorPage", () => {
-  it("maps a known error code to its friendly title and shows the raw code", () => {
+  it("uses fixed public copy for a known error code", () => {
     setSearch("?code=invalid_scope&message=The%20requested%20scope%20is%20invalid");
 
     render(<OAuthErrorPage />);
 
     // ERROR_LABELS["invalid_scope"] === "Invalid Scope" (rendered as CardTitle).
     expect(screen.getByText("Invalid Scope")).toBeInTheDocument();
-    // The provided message renders verbatim.
+    // Query-supplied messages cannot replace public copy.
     expect(
-      screen.getByText("The requested scope is invalid"),
+      screen.getByText("The requested scope is invalid. Contact the application developer."),
     ).toBeInTheDocument();
     // The raw error code is surfaced under the "Error code" label.
     const codeBlock = screen.getByText("Error code").parentElement!;
@@ -50,8 +50,9 @@ describe("OAuthErrorPage", () => {
     render(<OAuthErrorPage />);
 
     expect(screen.getByText("Authorization Error")).toBeInTheDocument();
-    // The unknown code is still shown verbatim.
-    expect(screen.getByText("teapot")).toBeInTheDocument();
+    expect(screen.queryByText("teapot")).not.toBeInTheDocument();
+    expect(screen.queryByText("Short and stout")).not.toBeInTheDocument();
+    expect(screen.getByText("unknown_error")).toBeInTheDocument();
   });
 
   it("uses default code and message when params are absent", () => {
@@ -67,16 +68,17 @@ describe("OAuthErrorPage", () => {
     ).toBeInTheDocument();
   });
 
-  it("localizes a live fallback while preserving provider details and codes", async () => {
+  it("localizes fixed fallback copy while discarding query details", async () => {
     setSearch("?code=custom_code");
     const view = render(<OAuthErrorPage />);
     await act(() => appI18n.changeLanguage("zh-CN").then(() => undefined));
     expect(screen.getByText("授权错误")).toBeInTheDocument();
     expect(screen.getByText("授权时出现意外错误。")).toBeInTheDocument();
-    expect(screen.getByText("custom_code")).toBeInTheDocument();
+    expect(screen.queryByText("custom_code")).not.toBeInTheDocument();
     setSearch("?code=custom_code&message=Provider-specific%20detail");
     view.rerender(<OAuthErrorPage />);
-    expect(screen.getByText("Provider-specific detail")).toBeInTheDocument();
+    expect(screen.queryByText("Provider-specific detail")).not.toBeInTheDocument();
+    expect(screen.getByText("授权时出现意外错误。")).toBeInTheDocument();
   });
 
   it("links a missing required service to the existing connection flow", async () => {
@@ -94,10 +96,10 @@ describe("OAuthErrorPage", () => {
     render(<OAuthErrorPage />);
 
     expect(screen.getByText("Connect a Required Service")).toBeInTheDocument();
-    expect(screen.getByText("Chrono Public LLM")).toBeInTheDocument();
+    expect(screen.queryByText("Chrono Public LLM")).not.toBeInTheDocument();
     expect(screen.getByText("chrono-llm-public")).toBeInTheDocument();
     expect(
-      screen.getByText(/is required by this app but is not connected/),
+      screen.getByText("Connect the required service, then retry authorization."),
     ).toBeInTheDocument();
 
     const connect = screen.getByRole("link", { name: /Connect service/ });
@@ -112,6 +114,22 @@ describe("OAuthErrorPage", () => {
     );
     expect(backSpy).toHaveBeenCalledTimes(1);
     backSpy.mockRestore();
+  });
+
+  it.each(["_internal", "-legacy", "a".repeat(160)])("preserves valid catalog recovery slug %s", (slug) => {
+    setSearch(`?code=required_service_not_connected&service_slug=${slug}`);
+    render(<OAuthErrorPage />);
+    expect(screen.getByRole("link", { name: /Connect service/ })).toHaveAttribute(
+      "href", `/keys?tab=services&slug=${slug}`,
+    );
+  });
+
+  it("rejects unsafe service identifiers and ignores a spoofed display name", () => {
+    setSearch("?code=required_service_not_connected&service_slug=javascript%3Aalert(1)&service_name=ATTACKER&message=INTERNAL_DETAIL");
+    render(<OAuthErrorPage />);
+    expect(screen.queryByRole("link", { name: /Connect service/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/ATTACKER|INTERNAL_DETAIL|javascript:/)).not.toBeInTheDocument();
+    expect(screen.getByText("Connect the required service, then retry authorization.")).toBeInTheDocument();
   });
 
   it("Go Back calls window.history.back()", async () => {

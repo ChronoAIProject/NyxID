@@ -9,12 +9,26 @@ pub const COLLECTION_NAME: &str = "oauth_states";
 pub struct PendingOAuthCallback {
     pub id: String,
     pub encrypted_code: String,
+    /// Unmarked persisted callbacks use the contextual v3 format.
+    #[serde(default = "pending_callback_context_version")]
+    pub context_version: i32,
+    /// Normalized RFC 6749 error; no provider-controlled description is retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_error: Option<String>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub expires_at: DateTime<Utc>,
 }
 
+fn pending_callback_context_version() -> i32 {
+    3
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apex_issuing_app: Option<super::user_api_key::OAuthIssuingApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apex_revision: Option<i64>,
     #[serde(rename = "_id")]
     pub id: String,
     pub user_id: String,
@@ -106,6 +120,8 @@ mod tests {
     #[test]
     fn bson_roundtrip() {
         let state = OAuthState {
+            apex_issuing_app: None,
+            apex_revision: None,
             history_context: crate::services::service_history::context::current(),
             launch_proof_hash: None,
             pending_callback: None,
@@ -149,6 +165,8 @@ mod tests {
     #[test]
     fn bson_roundtrip_device_code_flow() {
         let state = OAuthState {
+            apex_issuing_app: None,
+            apex_revision: None,
             history_context: crate::services::service_history::context::current(),
             launch_proof_hash: None,
             pending_callback: None,
@@ -185,6 +203,8 @@ mod tests {
         let sa_id = uuid::Uuid::new_v4().to_string();
         let redirect = "/admin/service-accounts/some-sa-id".to_string();
         let state = OAuthState {
+            apex_issuing_app: None,
+            apex_revision: None,
             history_context: crate::services::service_history::context::current(),
             launch_proof_hash: None,
             pending_callback: None,

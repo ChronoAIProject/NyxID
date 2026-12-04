@@ -790,6 +790,11 @@ old and new ingress readers. See [Discord intake health](CHANNEL_BOT_RELAY.md#di
 `channel:discord-gateway` controls NyxID's relay WebSocket ingress.
 `nyxbot:gateway-discord` selects **native Discord** only after authenticated
 `/channel-capabilities` discovery and a bot-token `/users/@me` identity check.
+Before creating the native source, NyxID also reads `/applications/@me` with the
+bot token and verifies the application ID and Message Content entitlement. Either
+application flag, `GATEWAY_MESSAGE_CONTENT` (bit 18) or
+`GATEWAY_MESSAGE_CONTENT_LIMITED` (bit 19), qualifies. A definite refusal
+records `discord_message_content_required` through the relay fallback path.
 The source uses intents `37377`, and passes `discord_bot_token` plus the dedicated
 provider `agent_key`. `gateway_bot_mentions` stays off. Upstream group intake is
 broad enough for followed threads; NyxID's local policy decides whether to act.
@@ -983,6 +988,12 @@ a fixed notice only to an existing authorized owner thread. No
 public-manager readback is added. The implementation contract
 is in [NyxBot channel delivery](chat/09-nyxbot-orchestrator.md#channel-turn-delivery-after-the-provider-stream-closes).
 
+A Telegram NyxBot connection registers the bot's default route ID in
+`sources[].route_ids`. The relay signs the selected conversation route ID.
+Reusing the key on a second exact group route does not register that ID with
+the gateway. Owners can see this configuration before sending a group message.
+See [conversation routing](CHANNEL_BOT_RELAY.md#how-conversations-map-to-agents).
+
 ### Reconciling a retained relay source
 
 An existing conversation reader can pass the workflow's `source_event_id` to
@@ -1112,6 +1123,42 @@ coverage gap. Trace metadata contains stage, outcome and timing when recorded.
 It cannot recover tool arguments, tool results or message content. Preserve
 any confirmed send and recorded failed turn, and leave the historical cause
 unresolved when the retained evidence cannot establish it.
+
+### Gateway receipts for the primary answer
+
+Receipt admission first checks the heartbeat's 15-second in-process readiness
+snapshot for `nyxbot:accepted-answer-receipts-v1`. When ready, NyxID checks
+`source_features` from the authenticated `GET /channel-capabilities` response.
+Channels using the same Gateway base URL share the cached discovery result.
+An admission with `accepted_answer_delivery_receipts_v1` retains the original
+Gateway channel, binding, consumer key identity, event, accepted response and
+item. The encrypted recovery payload retains the committed message. On the
+original response and SSE recovery, only the primary assistant
+`response.output_item.done` carries `item.cmaeg_delivery: "primary_v1"`.
+The created frame retains the admitted thread choice. Working acknowledgements,
+tool results, attachments and supplemental posts use their own delivery paths.
+
+When the local sender owns a late primary, it posts `response_id`, `item_id`
+and the committed `message` to
+`POST /v1/reply-targets/{reply_target_ref}/accepted-answer`. The Gateway binds
+the first payload to the original target. An exact 409 `routed_reply_in_progress`
+uses the existing preparation lease and honors `Retry-After`. Reconciliation
+uses the same sealed target and bytes within the original deadline. Replay of a
+locally owned answer stays empty.
+
+Every 15 seconds a separate worker selects up to 32 unexpired events in due-time
+order. The `nyxbot_events_accepted_answer_due_v1` partial index covers events
+with a BSON date in `accepted_answer.due`. The worker claims each event and reads
+`POST /v1/accepted-answer-receipts/lookup` with the current consumer bearer.
+It checks the echoed `channel_id`, `binding_id`, `event_id`, `response_id` and
+`item_id`, validates the dispatch, outcome and reason together, and records a
+terminal result once. Revocation, a conflicting identity or result, an invalid
+request, and expiry end the lookup. Absence (`404 answer_receipt_absent`) and
+transient failures, including `503 answer_receipt_unavailable`, defer the next
+lookup by 15, 30, 60, 120, then 300 seconds within the 24-hour response window.
+A lost response or expired worker lease resumes observation. Lookup has no
+send, admission, or provider-turn effects. Gateways without the advertised
+feature retain the existing delivery behavior.
 
 ### Reply-target receipts and dispatch lookup
 
@@ -1738,14 +1785,18 @@ delivery or sets `gateway_response_id`; dispatch lookup remains
 `stored_response: false`.
 
 For these mapped events, valid exact four-key `cmaeg.*` metadata, a binding and
-the existing `response_recovery_providers: ["nyxbot"]` advertisement enable
+either the existing `response_recovery_providers: ["nyxbot"]` advertisement or a
+negotiated primary receipt enable
 `X-CMA-Response-ID` and a `response.created` first frame with SSE id `0`,
 `sequence_number: 0`, status `queued`, object `response`, empty output, stable
 `conversation.id` and original metadata. The resolved `thread_reply` choice is
 frozen before acceptance and retained on both original and replayed created
 frames. A mapped turn snapshot carries that same marker while running and after
 settlement, including when its completed output is empty. The live stream still
-carries its answer and completion. A replica consumer drops after acceptance; NyxID's existing late sender delivers turn
+carries its answer and completion. With negotiated primary receipts, a mapped
+turn whose live stream owns the committed answer also retains its encrypted
+output for that original command. An alias or locally owned send reads empty
+output. A replica consumer drops after acceptance; NyxID's existing late sender delivers turn
 answers to the original thread target. Requests without this negotiated prefix
 retain legacy prefix bytes; their mapping echoes only bounded original strings
 from the four allowed metadata keys.
@@ -1777,6 +1828,32 @@ Retirement revokes the provider credential. The relay checks the live audience
 before any platform send. Old relay replicas still refuse these notices until
 all admission, read and relay replicas are upgraded.
 
+### Telegram media refused at gateway ingress (#3026)
+
+A delivered HTTP 202 callback can carry an admission refusal before any assistant
+turn exists. For `attachment_unsupported` and `content_unsupported`, NyxID
+checks the authenticated Telegram message for its own media and a human sender.
+The relay selects one callback route per inbound delivery. Redeliveries can
+leave several callback records for one bot, chat and Telegram message ID. A
+notice requires a typed media refusal on the current route and a definitive
+refusal on every competing record. An acceptance suppresses the notice.
+Pending, failed, malformed and unknown results defer it.
+
+The decision to close the original message to further media callbacks shares
+the ingress owner write fence. A replay then resumes the original notice.
+NyxID checks the registered gateway's current channel definition, source
+admission and source reply sink, the original route and key, the active bot,
+and the sender's live chat access within the ordinary reply window. A single
+part in `channel_text_deliveries` claims the original bot/chat/message before
+the Telegram adapter posts. Only a positive Telegram acknowledgement records
+`sent` and its platform message ID. A missing acknowledgement or interrupted
+receipt write leaves the attempt `sending` for reconciliation. A definite rate
+refusal permits replay of that part after its recorded retry time.
+
+Old replicas ignore the additive source metadata and journal key. Automatic
+`channel:telegram-media-refusal-v1` readiness enables notice decisions once
+all observed ingress replicas understand message closure.
+
 ### Channel turn reliability (#2089, #2091, #2095)
 
 Relay-sourced provider responses can opt into the same encrypted, 24-hour durable
@@ -1796,6 +1873,12 @@ use the existing per-image ledger before the final recovery text is persisted,
 so replay does not resend confirmed or uncertain media. Relay recovery preserves
 complete multipart answer text instead of applying the native 32,000-character
 cap; the encrypted replay document remains bounded below MongoDB’s document limit.
+
+Terminal answer publication fences the exact raw BSON source snapshot for the
+event and assistant message in the publication transaction. Typed defaults and
+nested document ordering are not reconstructed for this comparison, so legacy
+rows remain readable while deletion, rebinding and source edits still refuse
+publication.
 
 Supplemental relay-source text takes the local adapter path described above,
 so recovery GETs and replay see the same answer bytes as turns without a notice.
@@ -1879,7 +1962,7 @@ thread path retains its existing stream/late-send routing contract so its
 resolved `thread_reply` choice cannot change after the first durable frame.
 
 Stored-output capability discovery follows the owner flag check; conforming
-metadata-only admissions also use this same bounded in-process cache (64 gateway bases) with one refresh in flight per base. Positive results
+metadata-only admissions also use this same bounded in-process cache (64 Gateway/channel pairs) with one refresh in flight per pair. Positive results
 last five minutes, explicit negatives thirty seconds, and transport/HTTP errors
 only one second. A cache miss is best effort and bounded to two seconds: an
 unavailable capability endpoint leaves the legacy path available within CMA’s
@@ -1968,7 +2051,49 @@ both request names at a UTF-8 boundary before create and full attachment update.
 Telegram relay issuers must be HTTPS origins. The local connect regression checks
 these nested constraints in addition to the management request schema, uses the
 registered gateway client's real introspection path, pairs the owner and executes
-a personal specialist turn for both `telegram-new` and `telegram`.
+a uniquely marked text turn followed by an own top-level Telegram photo for both
+`telegram-new` and `telegram`. Both turns use the selected personal specialist's
+saved home. The real adapter authenticates and parses each update; stored relay
+metadata supplies the file handle, and the photo activity uses CMAEG's
+`image`/`photo` shape with a canonical `telegram` source, `mime_type` and
+`size_bytes`. The fixture models CMA `217d66fa36c0`'s ordinary relay command:
+one user `input_text` contains the callback caption and the complete rendered
+attachment block, including the per-turn fence nonce, declared photo dimensions,
+MIME, byte size and default NyxBot audience's image limitation hint. These
+caption and descriptor assertions are independent of the later JPEG fetch.
+With owner channel media enabled, the local model fixture verifies the complete
+emitted image URL against the configured base and reads the exact JPEG through
+the production private router with the received live thread bearer. Assertions bind both answers to the
+saved owner, specialist, event, turn and reply destination.
+
+The command carries all four recovery identity fields: `cmaeg.channel` hashes
+the saved gateway channel ID; `cmaeg.partition` hashes the serialized
+`conversation_and_sender` partition key; `cmaeg.event` retains the literal source
+UUID; and `cmaeg.actor` retains the actual sender ID. Both hashes use the first
+16 lowercase SHA-256 hex characters. The ordinary relay's `Idempotency-Key` is
+`evt_<UUID>`, distinct from `cmaeg.event`. Each fixture source has its own opaque
+reference longer than the metadata renderer's 512-byte cap, retained only in its
+event context. Authenticated context reads before and after replay retain the
+original source's exact reference without printing it.
+
+With the existing owner recovery opt-in, readiness and gateway advertisement
+enabled locally, each command returns a queued acceptance frame and
+`X-CMA-Response-ID`. The fixture drops that POST observer while the model is
+paused, reads the in-progress snapshot, then resumes numbered events after
+cursor `0` to the single answer and terminal success. Snapshot, encrypted
+stored payload, exact metadata and same-key POST replay agree; a replay after
+the terminal cursor is empty. Authenticated dispatch lookup reports the same
+response as `in_progress` while the model waits, then `finished` with outcome
+`completed`, `stored_response: true` and `provider_delivery: none`. Execution
+completion comes from the exact terminal transcript and response; a
+replay-owned event can retain its admission status. Its replay claim and source
+links remain intact, with no eligible local-send, receipt or response-refresh
+work and no pending assistant turn. Repeated commands start no new turn, add no
+transcript messages and download no further photo bytes.
+
+These local fixtures do not verify CMAEG media admission or Telegram delivery;
+own top-level media additionally requires the gateway's media setting described
+in [Telegram forwarding](TELEGRAM_NEW.md#telegram-forwarding-and-secure-pairing).
 
 HTTP 400 alone does not prove that a channel was never saved. An
 `invalid_request` with trimmed exact detail `nyxbot`, `unknown provider: nyxbot`

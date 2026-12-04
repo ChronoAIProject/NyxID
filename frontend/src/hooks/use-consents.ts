@@ -1,12 +1,23 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api-client";
+import { appAuthorizationSchema } from "@/schemas/machine-grants";
+import { useAuthStore } from "@/stores/auth-store";
 import type { ConsentListResponse, ConsentRevokeResponse } from "@/types/rbac";
 
 export function useMyConsents() {
+  const owner = useAuthStore((state) => state.user?.id);
   return useQuery({
-    queryKey: ["consents", "me"],
+    queryKey: ["consents", "me", owner],
+    enabled: Boolean(owner),
+    refetchInterval: 15_000,
     queryFn: async (): Promise<ConsentListResponse> => {
-      return api.get<ConsentListResponse>("/users/me/consents");
+      const response = await api.get<ConsentListResponse>("/users/me/consents");
+      return {
+        consents: response.consents.map((consent) => ({
+          ...consent,
+          authorization: appAuthorizationSchema.safeParse(consent.authorization).data,
+        })),
+      };
     },
   });
 }

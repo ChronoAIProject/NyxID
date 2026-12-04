@@ -89,6 +89,14 @@ preference. Local CLI wizards use ephemeral loopback ports, so a saved selection
 is not guaranteed to carry across separate runs on different ports; each run
 also detects the browser language and offers the header selector.
 
+## Public website delivery
+
+The public website in `features/website-a` uses its approved English and Simplified
+Chinese page sources, selected by canonical `/` and `/zh` URLs. It keeps its own
+public typography and authored copy, like the existing landing page; Studio's
+copy and typography audits continue to cover docs and shared app controls.
+The public router's loading and recovery controls use the shared common catalog.
+
 ## Adding translations
 
 `frontend/src/i18n/instance.ts` owns the shared instance, preference listeners,
@@ -505,6 +513,8 @@ The mobile interface localizes the exact default “New conversation” title fo
 provisional drafts with zero messages. It preserves titles from sent messages,
 users, providers and legacy or generated rows. Agent
 profile status, approval policy and credit units use the selected app language.
+Saved connector details also localize their tabs and the explanation of what
+happens when a connection is removed.
 Unknown server diagnostics retain the server text. Messages, names, provider voice labels, URLs,
 credentials and protocol values are preserved. Legal content stays in its
 authored language. App language does not change dictation recognition or the

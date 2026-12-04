@@ -142,6 +142,7 @@ export const remoteMachineOperationSchema = z.object({
     "unknown",
   ]),
   retry_count: z.number().int().nonnegative(),
+  create_retry_limit: z.number().int().positive().nullable().optional(),
   delete_retry_attempts: z.number().int().nonnegative().nullable().optional(),
   delete_retry_limit: z.number().int().positive().nullable().optional(),
   delete_retry_stopped: z.boolean().optional(),

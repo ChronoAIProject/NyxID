@@ -582,6 +582,49 @@ describe("AddKeyDialog — catalog template path", () => {
 });
 
 describe("AddKeyDialog — platform one-click path (credential_mode=both)", () => {
+  it("brands the managed-only route and waits for configured platform credentials", async () => {
+    catalog.entries = [
+      {
+        ...OAUTH_ENTRY,
+        credential_mode: "admin",
+        has_platform_oauth_credentials: false,
+      },
+    ];
+    const user = userEvent.setup();
+    render(<AddKeyDialog open onOpenChange={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: /GitHub/i }));
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent("NyxID managed");
+    expect(status).toHaveTextContent("Not configured");
+    expect(status.querySelector("img")).toHaveAttribute(
+      "src",
+      "/nyxid-coloured-icon.svg",
+    );
+    expect(
+      screen.getByRole("button", { name: "Next: Connect" }),
+    ).toBeDisabled();
+    expect(createKeyMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("takes a configured managed-only app directly to OAuth without requesting a personal app", async () => {
+    catalog.entries = [
+      {
+        ...OAUTH_ENTRY,
+        credential_mode: "admin",
+        has_platform_oauth_credentials: true,
+      },
+    ];
+    const user = userEvent.setup();
+    render(<AddKeyDialog open onOpenChange={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: /GitHub/i }));
+    expect(screen.getByRole("status")).toHaveTextContent("NyxID managed");
+    await user.click(screen.getByRole("button", { name: "Next: Connect" }));
+    expect(screen.queryByLabelText(/Client ID/)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Connect with GitHub/ }),
+    ).toBeInTheDocument();
+  });
+
   const PLATFORM_OAUTH_ENTRY = {
     ...OAUTH_ENTRY,
     credential_mode: "both",
@@ -734,6 +777,20 @@ describe("AddKeyDialog — platform one-click path (credential_mode=both)", () =
     const gated = screen.getByRole("button", { name: /Delete repos/i });
     expect(gated).toBeDisabled();
     expect(gated).toHaveTextContent(/own app/i);
+  });
+
+  it("preserves a public PKCE user's own client ID instead of falling back to the managed app", async () => {
+    catalog.entries = [{ ...PLATFORM_OAUTH_ENTRY, token_endpoint_auth_method: "none", supports_pkce: true }];
+    const user = userEvent.setup();
+    render(<AddKeyDialog open onOpenChange={vi.fn()} />);
+    await gotoRouting(user);
+    await user.click(screen.getByRole("radio", { name: /Your own OAuth app/i }));
+    await user.click(screen.getByRole("button", { name: /Next: Enter Credentials/i }));
+    expect(screen.queryByLabelText(/Client Secret/i)).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText(/Client ID/i), "own-public-client");
+    await user.click(screen.getByRole("button", { name: /Continue to Authentication/i }));
+    await user.click(screen.getByRole("button", { name: /Connect with GitHub/i }));
+    await waitFor(() => expect(createKeyMutateAsync).toHaveBeenCalledWith(expect.objectContaining({ oauth_client_id: "own-public-client", oauth_client_secret: "" })));
   });
 
   it("requires the client secret when choosing self-managed on a platform-capable entry", async () => {

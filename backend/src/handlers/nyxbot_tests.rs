@@ -1,4 +1,7 @@
 use super::*;
+use crate::handlers::credential_record_fixtures::{BotSecret, KeySecret, set_catalog_credential};
+use crate::services::nyxbot_event_record as event_record;
+
 use crate::{
     models::{
         assistant_conversation::{AssistantConversation, COLLECTION_NAME as CONVERSATIONS},
@@ -55,6 +58,8 @@ mod guest_model_tests;
 #[path = "nyxbot_guest_runtime_tests.rs"]
 mod guest_runtime_tests;
 
+#[path = "nyxbot_source_reference_tests.rs"]
+mod source_reference_tests;
 #[path = "nyxbot_turn_context_tests.rs"]
 mod turn_context_tests;
 
@@ -75,7 +80,7 @@ static RELAY_COMPLETIONS: std::sync::LazyLock<
     >,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-struct RelayCompletionGuard(RelayCompletionKey);
+pub(super) struct RelayCompletionGuard(RelayCompletionKey);
 
 impl Drop for RelayCompletionGuard {
     fn drop(&mut self) {
@@ -83,7 +88,7 @@ impl Drop for RelayCompletionGuard {
     }
 }
 
-fn watch_relay_callback(
+pub(super) fn watch_relay_callback(
     channel_id: &str,
     message_id: &str,
 ) -> (RelayCompletionGuard, tokio::sync::oneshot::Receiver<()>) {
@@ -328,11 +333,7 @@ async fn setup_with_engine(
     model.service_category = "internal".into();
     model.auth_method = "bearer".into();
     model.requires_user_credential = false;
-    model.credential_encrypted = state
-        .encryption_keys
-        .encrypt(b"fixture-model-key")
-        .await
-        .unwrap();
+    set_catalog_credential(&state.encryption_keys, &mut model, b"fixture-model-key").await;
     model.inference =
         Some(serde_json::from_value(json!({"wire_protocol":"openai_responses"})).unwrap());
     db.collection::<DownstreamService>(SERVICES)
@@ -408,12 +409,68 @@ async fn guest_setup_2092_closed_private_chat_settings_do_not_start_billed_setup
     state.db.drop().await.unwrap();
 }
 
+async fn set_bot_secrets(
+    state: &AppState,
+    row: &NyxbotChannel,
+    fields: bson::Document,
+    secrets: &[(BotSecret, &[u8])],
+) {
+    let update = BotSecret::update(
+        &state.encryption_keys,
+        &row.channel_bot_id,
+        bot_owner(row),
+        fields,
+        secrets,
+    )
+    .await;
+    state
+        .db
+        .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
+        .update_one(doc! {"_id": &row.channel_bot_id}, update)
+        .await
+        .unwrap();
+}
+
+async fn set_image_data(
+    keys: &crate::crypto::aes::EncryptionKeys,
+    row: &mut crate::models::assistant_attachment::AssistantAttachment,
+    bytes: &[u8],
+) {
+    row.data_encrypted = crate::services::assistant_record_service::encrypt_image(keys, row, bytes)
+        .await
+        .unwrap();
+    crate::services::credential_record_service::mark_version(
+        &mut row.secret_context_versions,
+        keys,
+        "data_encrypted",
+    );
+}
+
+async fn set_event_context(
+    keys: &crate::crypto::aes::EncryptionKeys,
+    event: &mut NyxbotEvent,
+    bytes: &[u8],
+) {
+    event.event_context_ciphertext = Some(
+        event_record::seal(
+            keys,
+            &event.id,
+            &event.user_id,
+            &[event_record::CONTEXT, &event.channel_id],
+            bytes,
+        )
+        .await
+        .unwrap(),
+    );
+    event.event_context_version = event_record::version(keys);
+}
+
 /// An active channel as `connect` leaves it, without the gateway round trip.
 async fn channel(state: &AppState, transport: &str) -> (NyxbotChannel, String) {
     let route = key(state, "route").await;
     let agent = key(state, "agent").await;
     let now = Utc::now();
-    let row = NyxbotChannel {
+    let mut row = NyxbotChannel {
         notification_epoch: 0,
         execution_policy_revision: 0,
         org_specialist: None,
@@ -425,6 +482,7 @@ async fn channel(state: &AppState, transport: &str) -> (NyxbotChannel, String) {
         gateway_native_delivery: None,
         gateway_intake: None,
         gateway_discord_connection: None,
+        gateway_discord_attempt: None,
         gateway_bot_mentions: Default::default(),
         gateway_threads: Default::default(),
         follow_capacity_revision: 0,
@@ -448,13 +506,7 @@ async fn channel(state: &AppState, transport: &str) -> (NyxbotChannel, String) {
         route_id: Some(Uuid::new_v4().to_string()),
         agent_api_key_id: Some(agent.id.clone()),
         secret_context_versions: Default::default(),
-        agent_key_ciphertext: Some(
-            state
-                .encryption_keys
-                .encrypt(agent.full_key.as_bytes())
-                .await
-                .unwrap(),
-        ),
+        agent_key_ciphertext: None,
         gateway_channel_id: None,
         gateway_record_id: None,
         gateway_setup_release_id: None,
@@ -495,6 +547,23 @@ async fn channel(state: &AppState, transport: &str) -> (NyxbotChannel, String) {
         created_at: now,
         updated_at: now,
     };
+    use crate::services::{credential_record_service, nyxbot_channel_key as channel_key};
+    row.agent_key_ciphertext = Some(
+        channel_key::seal(
+            &state.encryption_keys,
+            &row.id,
+            &row.user_id,
+            &agent.id,
+            &agent.full_key,
+        )
+        .await
+        .unwrap(),
+    );
+    credential_record_service::mark_version(
+        &mut row.secret_context_versions,
+        &state.encryption_keys,
+        channel_key::FIELD,
+    );
     state
         .db
         .collection::<NyxbotChannel>(CHANNELS)
@@ -1613,7 +1682,7 @@ async fn setup_links_create_bots_that_link_themselves_and_resume_the_chat() {
     );
     // The user finishes the setup page: NyxID links the new bot and resumes
     // the chat that asked.
-    let created = bot_doc("lark", "Support desk");
+    let created = bot_doc("lark", "Support desk 蛋糕");
     let bot_id = created.get_str("_id").unwrap().to_owned();
     state
         .db
@@ -1641,11 +1710,23 @@ async fn setup_links_create_bots_that_link_themselves_and_resume_the_chat() {
         event.contains("Keep unanswered questions pending"),
         "{event}"
     );
-    // Untrusted names reach the model only as sanitized identifiers.
+    // The display label belongs to the transcript. The model receives the bot handle.
     assert!(
-        event.contains("Supportdesk") && event.contains("owner-verification"),
+        event.contains("@helper_bot")
+            && event.contains("owner-verification")
+            && !event.contains("Support desk"),
         "{event}"
     );
+    let transcript = engine::messages(&state.db, OWNER, &home.id, 100, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.role == "event" && row.text == event)
+        .unwrap();
+    let metadata = transcript.turn_metadata.unwrap();
+    let notice = metadata.channel_bot_notices[0].as_ref().unwrap();
+    assert_eq!(notice.bot_label.as_deref(), Some("Support desk 蛋糕"));
+    assert_eq!(notice.bot_username.as_deref(), Some("helper_bot"));
     // The bot exists; now the chat waits for the owner to verify, and
     // stops once they have.
     let waiting_now = titles(waiting(&state, OWNER, &home.id).await.unwrap());
@@ -1806,6 +1887,7 @@ async fn inbound_of(
 
 fn admission(channel_id: &str, event_id: &str) -> NyxbotEvent {
     NyxbotEvent {
+        accepted_answer: None,
         dispatch_identity: None,
         trace_request_id: None,
         media: None,
@@ -1961,6 +2043,7 @@ async fn lost_chat_app_messages_are_reported_to_the_agent_once() {
     // Once a message reaches the agent again, the channel is healthy.
     let arrived = inbound(&state, &route_id, "7", "delivered", None, 0).await;
     let admitted = NyxbotEvent {
+        accepted_answer: None,
         dispatch_identity: None,
         trace_request_id: None,
         media: None,
@@ -3594,6 +3677,7 @@ fn telegram_mentions_and_replies_to_the_bot_are_recognised() {
             gateway_native_delivery: None,
             gateway_intake: None,
             gateway_discord_connection: None,
+            gateway_discord_attempt: None,
             gateway_bot_mentions: Default::default(),
             gateway_threads: Default::default(),
             follow_capacity_revision: 0,
@@ -5893,6 +5977,7 @@ async fn the_telegram_account_that_created_a_bot_through_nyxid_is_its_owner() {
             .is_empty()
     );
     let sender = |id: &'static str| Sender {
+        source_message: None,
         truncated_original_bytes: None,
         guest_facts: Default::default(),
         guest_mode: None,
@@ -8065,21 +8150,19 @@ async fn durable_wake_review_deleted_chat_still_links_bot_and_settles_once() {
 #[path = "nyxbot_mixed_replay_tests.rs"]
 mod mixed_replay_tests;
 
-async fn contextual_event_field(
+async fn seal_thread_reference(
     keys: &crate::crypto::aes::EncryptionKeys,
-    event: &NyxbotEvent,
-    path: &str,
-    legacy: &[u8],
-) -> bson::Binary {
-    let plaintext = keys.decrypt(legacy).await.unwrap();
-    let parts = [path, &event.channel_id];
-    let context =
-        crate::crypto::record_field::RecordContext::new(EVENTS, &event.id, &event.user_id, &parts)
-            .unwrap();
-    bson::Binary {
-        subtype: bson::spec::BinarySubtype::Generic,
-        bytes: keys.encrypt_record(&plaintext, &context).await.unwrap(),
-    }
+    id: &str,
+    owner: &str,
+    channel: &str,
+    bytes: &[u8],
+) -> Vec<u8> {
+    use crate::crypto::record_field::{self, RecordContext};
+    let field = ["event_ref_ciphertext", channel];
+    let context = RecordContext::new(THREADS, id, owner, &field).unwrap();
+    record_field::encrypt_context(keys, &context, bytes)
+        .await
+        .unwrap()
 }
 
 #[path = "nyxbot_gateway_record_tests.rs"]

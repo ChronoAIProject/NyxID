@@ -237,8 +237,8 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "the owner's account and connected services. Use NyxID ",
     "tools; connect new ones with nyx__connect_service and give its link. Never ask for raw ",
     "credentials. Manage keys, channel bots, services, nodes and approvals with nyxid__ tools. ",
-    "For uncovered settings (agent-key creation, security, profile, billing, organizations), ",
-    "give the exact page with nyxid__settings_link. ",
+    "Use nyxid__get_settings; nyxid__update_settings only on owner request. ",
+    "Link wider approvals/uncovered settings with nyxid__settings_link. ",
     "In Full access, act without extra confirmation. On acknowledgement_required retry acknowledgement_id once allowed, never denied. ",
     "Say results/skips plainly; name skill/version/agent. ",
     "When the owner must finish a connect link, channel bot setup or verification outside ",
@@ -291,6 +291,9 @@ const TASK_COMPLETION_PROMPT: &str = concat!(
     "tools when the needed operation or schema is missing. Use a known resource or source ",
     "ID directly. Read relevant skill guidance and only the references needed; reuse it ",
     "while current. Skills describe procedures, not proof that linked facts are current. ",
+    "Before refusing because no direct operation exists, search authorized skills and ",
+    "discover a suitable execution tool or worker unless current evidence already settles ",
+    "availability. Keep capability questions discovery-only; report the missing stage. ",
     "Prefer authoritative content retrieval, follow needed pagination, and stop once the ",
     "evidence supports the answer. Verify changeable facts; report missing, stale or ",
     "conflicting evidence. When a source returns a section index or result_query support, ",
@@ -405,6 +408,59 @@ pub fn identifier(value: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// The channel binding stores up to 60 label characters. Filter before bounding
+/// so invisible prefixes cannot crowd a real name out of the display.
+pub(crate) fn bot_display_label(value: &str) -> Option<String> {
+    static INVISIBLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("Unicode character categories")
+    });
+    let cleaned = INVISIBLE.replace_all(value, "");
+    let label: String = cleaned.trim().chars().take(60).collect();
+    (!label.is_empty()).then_some(label)
+}
+
+pub(crate) fn bot_key_name(prefix: &str, label: &str) -> String {
+    let name = match bot_display_label(label) {
+        Some(label) => format!("{prefix} {label}"),
+        None => prefix.to_owned(),
+    };
+    name[..name.floor_char_boundary(200)].to_owned()
+}
+
+pub(crate) fn channel_bot_notice(
+    kind: &str,
+    platform: &str,
+    label: &str,
+    username: Option<&str>,
+    agent: Option<&str>,
+) -> Box<crate::models::assistant_conversation::ChannelBotNotice> {
+    Box::new(crate::models::assistant_conversation::ChannelBotNotice {
+        kind: kind.into(),
+        platform: identifier(platform),
+        bot_label: bot_display_label(label),
+        bot_username: username.and_then(bot_display_label).and_then(|name| {
+            let handle = name.trim_start_matches('@').trim();
+            (!handle.is_empty()).then(|| handle.to_owned())
+        }),
+        agent: agent.map(identifier),
+    })
+}
+
+/// Only identifier-safe names enter model instructions. Other display names
+/// stay in the notice and the model can still refer to the exact bot by ID.
+pub(crate) fn bot_reference(label: &str, username: Option<&str>, id: &str) -> String {
+    if let Some(name) = username.map(|name| name.trim().trim_start_matches('@'))
+        && !name.is_empty()
+        && name == identifier(name)
+    {
+        return format!("@{name}");
+    }
+    if !label.is_empty() && label == identifier(label) {
+        return label.to_owned();
+    }
+    identifier(id)
 }
 
 /// Bounded plain excerpt; `limit` is in characters.
@@ -1743,6 +1799,11 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             .create_index(IndexModel::builder().keys(fields).build())
             .await?;
     }
+    db.collection::<bson::Document>(MESSAGES).create_index(
+        IndexModel::builder().keys(doc! {"retained_completion.handoff.available_at":1,"_id":1})
+            .options(IndexOptions::builder().name("assistant_completion_handoff_pending".to_owned())
+                .partial_filter_expression(doc! {"retained_completion.handoff.version":1,"retained_completion.handoff.done":false}).build()).build()
+    ).await?;
     // One NyxBot per owner.
     db.collection::<bson::Document>(MESSAGES)
         .create_index(
@@ -2732,6 +2793,8 @@ pub(crate) async fn begin_owner_turn_in_session(
             .ok_or_else(not_found)?
     } else {
         AssistantConversation {
+            gallery_skill: None,
+            gallery_skillset: None,
             meta_grant: None,
             title_language: None,
             automation_v2: false,
@@ -2749,7 +2812,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             automation_thread: false,
             voice_parent_conversation_id: None,
             guest_model_setup: false,
-            org_use_revision: 0,
+            member_use: Default::default(),
             shared_agent_thread: false,
             agent_owner_id: (agent.user_id != user_id).then(|| agent.user_id.clone()),
             id: id.clone(),
@@ -2937,6 +3000,12 @@ pub(crate) async fn begin_owner_turn_in_session(
     .await?;
     row.shared_agent_thread = authority.is_shared();
 
+    use super::assistant_skill_templates as gallery;
+    use crate::models::assistant_conversation::GallerySkillState;
+    let gallery_opening = gallery::queued_opening(&row);
+    if start.origin != TurnOrigin::Event && gallery_opening {
+        return Err(AppError::AssistantTurnActive);
+    }
     if live_turn(&row, now).is_some() {
         return Err(AppError::AssistantTurnActive);
     }
@@ -2958,7 +3027,7 @@ pub(crate) async fn begin_owner_turn_in_session(
         {
             return Err(AppError::Forbidden("Thread sender changed".into()));
         }
-        if let Some(guest) = channel_guest.filter(|_| origin.org_execution.is_none()) {
+        if let Some(guest) = channel_guest {
             Box::pin(super::channel_thread_follow_service::admit_hosted_turn(
                 db, user_id, origin, &id, guest, session,
             ))
@@ -2977,14 +3046,19 @@ pub(crate) async fn begin_owner_turn_in_session(
         }
         let mut filter = doc! {"_id":request,"group_id":&row.group_id,"actor_user_id":user_id,"pending_agent_ids":&row.agent_id};
         if let Some(id) = row.agent_id.as_ref() {
+            let revision = authority.member_use().eligibility_revision;
+            filter.insert(
+                "$expr",
+                doc! {"$eq":[{"$ifNull":["$eligibility_revision",0_i64]},revision]},
+            );
             let field = format!("org_use_revisions.{id}");
-            if authority.org_use_revision() == 0 {
+            if authority.member_use().org_use_revision == 0 {
                 filter.insert(
                     "$or",
                     bson::bson!([{&field:0},{"org_use_revisions":{"$exists":false}}]),
                 );
             } else {
-                filter.insert(field, authority.org_use_revision());
+                filter.insert(field, authority.member_use().org_use_revision);
             }
         }
         let claimed = db
@@ -3007,7 +3081,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             claim,
             &id,
             &turn_id,
-            authority.org_use_revision(),
+            authority.member_use(),
             session,
         )
         .await?;
@@ -3016,7 +3090,17 @@ pub(crate) async fn begin_owner_turn_in_session(
         if start.origin != TurnOrigin::User || start.guest {
             return Err(AppError::Forbidden("Invalid voice turn".into()));
         }
-        Some(super::assistant_voice::claim(db, &row, request_id, &start.text, session).await?)
+        Some(
+            super::assistant_voice::claim(
+                db,
+                &row,
+                authority.member_use().eligibility_revision,
+                request_id,
+                &start.text,
+                session,
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -3044,7 +3128,7 @@ pub(crate) async fn begin_owner_turn_in_session(
     let before = row.pending_events.len();
     if super::org_agent_service::ordinary_member_org(&row).is_some() {
         row.pending_events
-            .retain(|e| e.org_use_revision == authority.org_use_revision());
+            .retain(|e| e.member_use == authority.member_use());
     }
     if row.pending_events.iter().any(|e| {
         e.source_owner_id.is_some()
@@ -3123,6 +3207,43 @@ pub(crate) async fn begin_owner_turn_in_session(
     if row
         .pending_events
         .iter()
+        .any(|event| event.id.starts_with("execution-decision:"))
+    {
+        let before = row.pending_events.len();
+        let pending = std::mem::take(&mut row.pending_events);
+        row.pending_events = super::execution_permission_dispatch::proposals::filter_decisions(
+            db, session, &row, pending,
+        )
+        .await?;
+        if row.pending_events.len() != before {
+            let mut filter = owner_filter(user_id, &id)?;
+            filter.insert("credential_api_key_id", &row.credential_api_key_id);
+            if row.active_turn.is_some() {
+                filter.extend(WorkerFence::capture(&row)?.filter());
+            } else {
+                filter.insert("active_turn", bson::Bson::Null);
+            }
+            if collection
+                .update_one(
+                    filter,
+                    doc! {"$set":{"pending_events":bson::to_bson(&row.pending_events)
+                    .map_err(|_|AppError::Internal("Invalid events".into()))?}},
+                )
+                .session(&mut *session)
+                .await?
+                .matched_count
+                != 1
+            {
+                return Err(AppError::Conflict("Conversation admission changed".into()));
+            }
+            if start.origin == TurnOrigin::Event && row.pending_events.is_empty() {
+                return Ok(OwnerTurnAdmission::Drained);
+            }
+        }
+    }
+    if row
+        .pending_events
+        .iter()
         .any(|event| event.execution_task.is_some())
     {
         let before = row.pending_events.len();
@@ -3153,7 +3274,15 @@ pub(crate) async fn begin_owner_turn_in_session(
         .pending_events
         .iter()
         .any(|event| !event.media_event_ids.is_empty());
-    let events = if let Some(work) = automation_work.as_ref()
+    let events = if gallery_opening {
+        // The explicit start opens exactly one workflow. Ordinary events
+        // stay queued for their own metered autonomous turn.
+        let (opening, remaining) = std::mem::take(&mut row.pending_events)
+            .into_iter()
+            .partition(|event| event.kind == gallery::EVENT);
+        row.pending_events = remaining;
+        opening
+    } else if let Some(work) = automation_work.as_ref()
         && start.trigger.is_some()
     {
         let (selected, rest) = std::mem::take(&mut row.pending_events)
@@ -3251,6 +3380,43 @@ pub(crate) async fn begin_owner_turn_in_session(
         return Ok(OwnerTurnAdmission::Drained);
     }
     let mut events = events;
+    if events.iter().any(|event| event.kind == gallery::EVENT) {
+        let admitted = gallery::admit(db, session, &row, start.origin).await?;
+        let launch_state_field = gallery::launch(&row)
+            .map(|launch| launch.state_field())
+            .unwrap_or("gallery_skill.state");
+        if let Some(launch) = row.gallery_skillset.as_mut() {
+            launch.state = if admitted {
+                GallerySkillState::Admitted
+            } else {
+                GallerySkillState::Unavailable
+            };
+        }
+        if let Some(launch) = row.gallery_skill.as_mut() {
+            launch.state = if admitted {
+                GallerySkillState::Admitted
+            } else {
+                GallerySkillState::Unavailable
+            };
+        }
+        if !admitted {
+            events.retain(|event| event.kind != gallery::EVENT);
+            if events.is_empty() && start.origin == TurnOrigin::Event {
+                collection
+                    .update_one(
+                        owner_filter(user_id, &id)?,
+                        doc! {"$set": {
+                            launch_state_field: "unavailable",
+                            "pending_events": bson::to_bson(&row.pending_events)
+                                .map_err(|_| AppError::Internal("Invalid events".into()))?
+                        }},
+                    )
+                    .session(&mut *session)
+                    .await?;
+                return Ok(OwnerTurnAdmission::Drained);
+            }
+        }
+    }
     super::assistant_wake_service::materialize(db, user_id, &mut events, session).await?;
     let with_nyxbot = start.origin == TurnOrigin::Group
         && !row.shared_agent_thread
@@ -3361,8 +3527,8 @@ pub(crate) async fn begin_owner_turn_in_session(
     // generation at invocation boundaries so an old worker cannot authenticate
     // against a later turn's live authority. Continuations of the same family
     // retain their card/watch binding; ordinary untouched threads keep theirs.
-    let previous_use_revision = row.org_use_revision;
-    if authority.org_use_revision() != previous_use_revision {
+    let previous_use_revision = row.member_use;
+    if authority.member_use() != previous_use_revision {
         if !row.credential_api_key_id.is_empty() {
             super::api_key_mutation_service::update_one(
                 db,
@@ -3372,7 +3538,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             )
             .await?;
         }
-        row.org_use_revision = authority.org_use_revision();
+        row.member_use = authority.member_use();
     }
     // Channel guests rotate per source so a late callback cannot borrow
     // authority from a later message by the same guest in the same room.
@@ -3578,7 +3744,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             seq: row.message_count,
             turn_id: lost.turn_id.clone(),
             role: "assistant".into(),
-            text: checkpoint_reply_text(&lost),
+            text: checkpoint_reply_text(&row, &lost),
             status: "failed".into(),
             error_code: Some("turn_lost".into()),
             upstream_error_code: None,
@@ -3616,7 +3782,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             && super::assistant_delegated_images::text_report_target(&row, &lost_turn).is_some()
         {
             message.delegated_images.text_report_in_settlement = true;
-            if previous_use_revision == row.org_use_revision {
+            if previous_use_revision == row.member_use {
                 message.delegated_images.publication_refusal =
                     Box::pin(super::assistant_delegated_images::publish_in_session(
                         db, session, &row, &message, &lost_turn,
@@ -3690,7 +3856,12 @@ pub(crate) async fn begin_owner_turn_in_session(
             }
             Some(
                 Box::pin(retry_context_in_session(
-                    db, session, user_id, &id, retry_of,
+                    db,
+                    session,
+                    user_id,
+                    &id,
+                    retry_of,
+                    row.member_use.eligibility_revision,
                 ))
                 .await?,
             )
@@ -3816,6 +3987,13 @@ pub(crate) async fn begin_owner_turn_in_session(
         )
     };
     row.active_turn = Some(ActiveTurn {
+        execution_permission_resume: events
+            .iter()
+            .any(|event| event.id.starts_with("execution-decision:")),
+        background_refusal: None,
+        execution_local_retirements: None,
+        execution_local_only: false,
+        group_task_source: None,
         restart_offer: None,
         restart_eligibility: None,
         restart_admission: None,
@@ -3875,6 +4053,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             .as_ref()
             .map(|retry| retry.digests.clone())
             .unwrap_or_default(),
+        retry_match: retry.as_ref().map(|retry| retry.matches.clone()),
         retry_of: start.retry_of.clone(),
         running_response: None,
         channel_event_id: start.channel_event_id.clone(),
@@ -4077,6 +4256,9 @@ pub(crate) async fn begin_owner_turn_in_session(
             .session(&mut *session)
             .await?;
         if let Some(card) = card.as_ref() {
+            if card.eligibility_revision != row.member_use.eligibility_revision {
+                return Err(AppError::Forbidden("Specialist use access changed".into()));
+            }
             row.active_turn.as_mut().expect("turn").execution_task = card.execution_task.clone();
             if let Some(work) = card.automation_work.as_ref() {
                 row.automation_v2 = true;
@@ -4103,8 +4285,19 @@ pub(crate) async fn begin_owner_turn_in_session(
         .as_ref()
         .is_none_or(|t| t.automation_work.is_none())
     {
+        // The server-launched gallery turn follows the user's live
+        // permissions cohort, including when woken on a different replica.
+        let gallery_start = gallery::opening_turn(&row).map(|_| {
+            let mut start = start.clone();
+            start.execution_enrollment = true;
+            start
+        });
         Box::pin(super::execution_permission_dispatch::tasks::admit(
-            db, session, &mut row, start, ids,
+            db,
+            session,
+            &mut row,
+            gallery_start.as_ref().unwrap_or(start),
+            ids,
         ))
         .await?;
     }
@@ -4151,6 +4344,11 @@ pub(crate) async fn begin_owner_turn_in_session(
         _ => {}
     }
     super::assistant_wake_service::group::admit(db, &mut row, session).await?;
+    Box::pin(super::assistant_group_task::proposal::admit_source(
+        db, &mut row, session,
+    ))
+    .await?;
+    Box::pin(super::assistant_group_task::admit(db, &row, session)).await?;
     if row.group_id.is_some() {
         Box::pin(super::assistant_wake_service::publication::bind(
             db, &mut row, session,
@@ -4425,6 +4623,14 @@ pub(crate) async fn begin_owner_turn_in_session(
         media_bound: None,
         turn_metadata: row.active_turn.as_ref().map(|turn| {
             crate::models::assistant_message::TurnMetadata {
+                channel_bot_notices: if turn.origin == TurnOrigin::Event
+                    && turn.events.iter().any(|e| e.channel_bot.is_some())
+                {
+                    turn.events.iter().map(|e| e.channel_bot.clone()).collect()
+                } else {
+                    Vec::new()
+                },
+                eligibility_revision: row.member_use.eligibility_revision,
                 channel_text_completeness: turn
                     .channel_context
                     .iter()
@@ -4525,6 +4731,13 @@ pub(crate) async fn begin_owner_turn_in_session(
                 .await?;
         }
     }
+    super::execution_permission_dispatch::tasks::mark_effect_evidence(
+        db,
+        session,
+        &row,
+        &message_id,
+    )
+    .await?;
     if voice_request.is_some() {
         let source_conversation = voice_request
             .as_ref()
@@ -4678,6 +4891,8 @@ pub(crate) async fn claim_turn(
                     .await?;
                     if start.origin == TurnOrigin::Event
                         && let OwnerTurnAdmission::Started(claim) = &admission
+                        && super::assistant_skill_templates::opening_turn(&claim.conversation)
+                            .is_none()
                         && claim
                             .conversation
                             .active_turn
@@ -4810,7 +5025,7 @@ pub async fn append_events_in_session(
         )
         .await?
     } else {
-        0
+        Default::default()
     };
     for event in events {
         if !super::assistant_invocation_service::fence_in_session(
@@ -4860,13 +5075,13 @@ pub async fn append_events_in_session(
                 .ok_or_else(|| AppError::Conflict("Assistant event queue is full".into()))?;
             row.pending_events.remove(index);
         }
-        if row.org_use_revision != target_revision
+        if row.member_use != target_revision
             && super::org_agent_service::ordinary_member_org(&row).is_some()
         {
             return Err(AppError::Forbidden("Specialist use access changed".into()));
         }
         let mut queued = event.clone();
-        queued.org_use_revision = target_revision;
+        queued.member_use = target_revision;
         row.pending_events.push(queued);
     }
     rows.update_one(
@@ -5016,6 +5231,7 @@ pub(crate) async fn request_stop_row_target(
     let id = existing.id.as_str();
     let now = Utc::now();
     let stale_before = now - chrono::Duration::seconds(ACTIVE_TURN_HEARTBEAT_STALE_SECS);
+    let retained = super::execution_permission_dispatch::proposals::retained_turn(existing);
     let Some(existing_turn) = existing.active_turn.as_ref() else {
         if existing.automation_v2 {
             super::async_service_operation::cancel_unrelated(db, user_id, id, None).await?;
@@ -5027,7 +5243,7 @@ pub(crate) async fn request_stop_row_target(
     // Rows written before heartbeat support retain the old lease boundary: an
     // already-expired legacy fence is reclaimed by the next send instead.
     super::execution_permission_dispatch::tasks::stop(db, existing).await?;
-    if existing_turn.heartbeat_at.is_none() && live_turn(existing, now).is_none() {
+    if !retained && existing_turn.heartbeat_at.is_none() && live_turn(existing, now).is_none() {
         if existing.automation_v2 {
             super::async_service_operation::cancel_unrelated(db, user_id, id, None).await?;
             return Ok(None);
@@ -5036,26 +5252,34 @@ pub(crate) async fn request_stop_row_target(
         return Ok(None);
     }
     let expected_turn_id = existing_turn.turn_id.clone();
+    #[cfg(test)]
+    super::execution_permission_dispatch::proposals::resume_boundary(
+        db,
+        existing,
+        "before_stop_target_update",
+    )
+    .await;
+    let filter = if retained {
+        WorkerFence::matching(
+            existing,
+            doc! {"credential_api_key_id": &existing.credential_api_key_id},
+        )?
+    } else {
+        doc! {"_id":id,"user_id":user_id,"active_turn.turn_id":&expected_turn_id}
+    };
     let row = db
         .collection::<AssistantConversation>(CONVERSATIONS)
-        .find_one_and_update(
-            doc! {
-                "_id": id,
-                "user_id": user_id,
-                "active_turn.turn_id": &expected_turn_id,
-            },
-            doc! {"$set": {"active_turn.stop_requested": true}},
-        )
+        .find_one_and_update(filter, doc! {"$set": {"active_turn.stop_requested": true}})
         .return_document(ReturnDocument::After)
         .await?;
     // Fence new submissions before cancelling existing watches. A reserve
     // racing this update writes the same conversation inside its transaction.
-    if !existing.automation_v2 {
+    if !retained && !existing.automation_v2 {
         super::async_service_operation::cancel(db, user_id, id).await?;
     }
     let Some(row) = row else {
         // A concurrent settlement, delete, or new turn won the exact fence.
-        if existing.automation_v2 {
+        if !retained && existing.automation_v2 {
             super::async_service_operation::cancel_unrelated(db, user_id, id, None).await?;
         }
         return Ok(None);
@@ -5063,7 +5287,7 @@ pub(crate) async fn request_stop_row_target(
     let Some(turn) = row.active_turn.as_ref() else {
         return Ok(None);
     };
-    if existing.automation_v2 {
+    if !retained && existing.automation_v2 {
         super::async_service_operation::cancel_unrelated(
             db,
             user_id,
@@ -5085,6 +5309,13 @@ pub(crate) async fn request_stop_row_target(
             .await?;
         }
     }
+    #[cfg(test)]
+    super::execution_permission_dispatch::proposals::resume_boundary(
+        db,
+        &row,
+        "after_stop_flag_commit",
+    )
+    .await;
     if turn.restart_admission.is_some() {
         force_stop(db, user_id, id, &turn.turn_id).await?;
         return Ok(Some(row));
@@ -5397,6 +5628,7 @@ pub(super) fn install_restart(
         return;
     };
     turn.restart_admission = Some(Box::new(RestartAdmission {
+        retained_recovery_unavailable: false,
         continued_after_restart: false,
         generation: super::security_readiness_service::local_generation().map(str::to_owned),
         version: if chat_source.is_some() {
@@ -5447,9 +5679,9 @@ impl WorkerFence {
             .active_turn
             .as_ref()
             .ok_or(AppError::AssistantTurnRequired)?;
-        let mut filter = doc! {
-            "_id": &row.id, "user_id": &row.user_id, "active_turn.turn_id": &turn.turn_id,
-        };
+        let mut filter =
+            doc! {"_id":&row.id,"user_id":&row.user_id,"active_turn.turn_id":&turn.turn_id};
+        let mut shapes = Vec::new();
         if let Some(attempt) = &turn.execution_attempt {
             let worker = turn
                 .worker_instance
@@ -5458,9 +5690,33 @@ impl WorkerFence {
             filter.insert("active_turn.worker_instance.id", &worker.id);
             filter.insert("active_turn.execution_attempt.epoch", attempt.epoch);
             filter.insert("active_turn.execution_attempt.claim_id", &attempt.claim_id);
+            for (field, kind) in [
+                ("active_turn.worker_instance", "object"),
+                ("active_turn.worker_instance.id", "string"),
+                ("active_turn.execution_attempt", "object"),
+                ("active_turn.execution_attempt.epoch", "long"),
+                ("active_turn.execution_attempt.claim_id", "string"),
+            ] {
+                shapes.push(doc! {"$eq":[{"$type":format!("${field}")},kind]});
+            }
         } else {
             filter.insert("active_turn.execution_attempt", bson::Bson::Null);
+            shapes
+                .push(doc! {"$in":[{"$type":"$active_turn.execution_attempt"},["missing","null"]]});
+            if super::execution_permission_dispatch::proposals::retained_turn(row) {
+                if let Some(worker) = &turn.worker_instance {
+                    filter.insert("active_turn.worker_instance.id", &worker.id);
+                    shapes.push(doc! {"$eq":[{"$type":"$active_turn.worker_instance"},"object"]});
+                    shapes
+                        .push(doc! {"$eq":[{"$type":"$active_turn.worker_instance.id"},"string"]});
+                } else {
+                    shapes.push(
+                        doc! {"$in":[{"$type":"$active_turn.worker_instance"},["missing","null"]]},
+                    );
+                }
+            }
         }
+        filter.insert("$expr", doc! {"$and":shapes});
         Ok(Self(filter))
     }
 
@@ -5472,7 +5728,14 @@ impl WorkerFence {
         row: &AssistantConversation,
         mut conditions: bson::Document,
     ) -> AppResult<bson::Document> {
+        let expression = conditions.remove("$expr");
         conditions.extend(Self::capture(row)?.0);
+        if let Some(expression) = expression {
+            let fence = conditions
+                .remove("$expr")
+                .ok_or(AppError::AssistantTurnRequired)?;
+            conditions.insert("$expr", doc! {"$and":[expression,fence]});
+        }
         Ok(conditions)
     }
 }
@@ -5499,10 +5762,11 @@ pub async fn stop_requested(
         .is_none_or(|turn| turn.turn_id != turn_id || turn.stop_requested))
 }
 
-fn checkpoint_reply_text(turn: &ActiveTurn) -> String {
-    turn.reply.as_ref().map_or_else(String::new, |reply| {
-        super::assistant_citation_markers::sanitize(&reply.text).into_owned()
-    })
+fn checkpoint_reply_text(row: &AssistantConversation, turn: &ActiveTurn) -> String {
+    super::assistant_stream_checkpoint::reply_for_snapshot(row, turn)
+        .map_or_else(String::new, |reply| {
+            super::assistant_citation_markers::sanitize(&reply.text).into_owned()
+        })
 }
 
 #[derive(Clone)]
@@ -5563,8 +5827,15 @@ pub async fn finish_turn_with_instructions(
 
 pub(crate) enum SettlementCondition {
     Worker,
+    WorkerWindow(Option<String>),
     Orphaned(DateTime<Utc>),
 }
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static FAIL_OWNER_COMPLETION_CLAIM_ACK: std::sync::Arc<std::sync::atomic::AtomicBool>; pub(crate) static OWNER_SETTLEMENT_DEADLINE_EXPIRED: std::sync::Arc<std::sync::atomic::AtomicBool>; }
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static FAIL_AFTER_OWNER_SETTLEMENT: std::sync::Arc<std::sync::atomic::AtomicBool>; }
 
 pub(crate) async fn finish_turn_inner(
     db: &Database,
@@ -5576,6 +5847,17 @@ pub(crate) async fn finish_turn_inner(
     condition: SettlementCondition,
 ) -> AppResult<Option<TurnError>> {
     let instruction_binding = instruction_binding.cloned();
+    let completion_key = match &condition {
+        SettlementCondition::WorkerWindow(key) => key.as_deref(),
+        _ => row
+            .active_turn
+            .as_ref()
+            .and_then(|turn| turn.restart_admission.as_ref())
+            .and_then(|source| source.window.as_ref())
+            .map(|window| window.key.as_str()),
+    };
+    let completion_proof =
+        super::execution_permission_dispatch::proposals::completion_identity(row, completion_key)?;
     let turn_id = row
         .active_turn
         .as_ref()
@@ -5609,6 +5891,9 @@ pub(crate) async fn finish_turn_inner(
                     saved_filter.insert("settled_by_attempt.epoch", attempt.epoch);
                     saved_filter.insert("settled_by_attempt.claim_id", &attempt.claim_id);
                 }
+                if let Some(proof) = &completion_proof {
+                    saved_filter.insert("retained_completion.proof", proof);
+                }
                 if let Some(saved) = db
                     .collection::<AssistantMessage>(MESSAGES)
                     .find_one(saved_filter)
@@ -5626,7 +5911,15 @@ pub(crate) async fn finish_turn_inner(
                         error.upstream_code = saved.upstream_error_code.as_deref()
                             .and_then(|code| TurnError::new(code).upstream_code);
                         if let Some(detail) = saved.error_detail.as_ref() {
+                            if completion_proof.is_some() {
+                                error.stage = detail.stage.clone();
+                                error.http_status = detail.http_status;
+                                error.upstream_request_id = detail.upstream_request_id.clone().map(String::into_boxed_str);
+                                error.response_id = detail.response_id.clone().map(String::into_boxed_str);
+                            }
                             error.metadata = Some(Box::new(crate::models::assistant_message::TurnMetadata {
+                                eligibility_revision: saved.turn_metadata.as_ref().map_or(0, |m| m.eligibility_revision),
+                                channel_bot_notices: Vec::new(),
                                 channel_text_completeness: Default::default(),
                                 continued_after_restart: saved.turn_metadata.as_ref().is_some_and(|metadata| metadata.continued_after_restart),
                                 voice_link_publication: None,
@@ -5641,7 +5934,7 @@ artifact_recovery_target: None,
                             }));
                         }
                         if error.code == "capacity_exceeded" {
-                            error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms());
+                            error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms()).into();
                         }
                         error
                     }), None));
@@ -5657,6 +5950,12 @@ artifact_recovery_target: None,
                 if let Some(expected) = row.active_turn.as_ref().and_then(|turn| turn.platform_origin.as_ref()) {
                     active_filter.insert("active_turn.platform_origin", bson::to_bson(expected).map_err(|_|AppError::AssistantTurnRequired)?);
                 }
+                if let SettlementCondition::WorkerWindow(key) = &condition {
+                    match key {
+                        Some(key) => { active_filter.insert("active_turn.restart_admission.window.key", key); }
+                        None => { active_filter.insert("active_turn.restart_admission.window", bson::Bson::Null); }
+                    }
+                }
                 if let SettlementCondition::Orphaned(before) = condition {
                     active_filter.insert(
                         "active_turn.heartbeat_at",
@@ -5666,6 +5965,7 @@ artifact_recovery_target: None,
                         },
                     );
                 }
+                super::execution_permission_dispatch::proposals::fence_retained_settlement(&db,session,&row).await?;
                 let mut current = collection
                     .find_one(active_filter)
                     .session(&mut *session)
@@ -5676,7 +5976,7 @@ artifact_recovery_target: None,
                 let mut use_revoked = false;
                 if let Some(org) = super::org_agent_service::ordinary_member_org(&current) {
                     use_revoked = !Box::pin(super::org_agent_service::settlement_use_is_live(
-                        &db,session,&current.user_id,org,current.agent_id.as_deref().ok_or_else(not_found)?,current.org_use_revision
+                        &db,session,&current.user_id,org,current.agent_id.as_deref().ok_or_else(not_found)?,current.member_use
                     )).await?;
                 }
                 let error = if use_revoked {
@@ -5723,7 +6023,7 @@ artifact_recovery_target: None,
                 if let Some(error) = error.as_mut() {
                     error.metadata = Some(Box::new(turn_metadata.clone()));
                     if error.code == "capacity_exceeded" {
-                        error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms());
+                        error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms()).into();
                     }
                     Box::pin(super::assistant_turn_observability::failed_in_session(
                         &db, session, &current, turn, error, Utc::now(),
@@ -5898,7 +6198,7 @@ artifact_recovery_target: None,
                     turn_id: turn_id.clone(),
                     role: "assistant".into(),
                     text: if use_revoked { String::new() } else if result.text.is_empty() && error.as_ref().is_some_and(|error| matches!(error.code, "cancelled" | "turn_lost")) {
-                        settled_turn.as_ref().map(checkpoint_reply_text).unwrap_or_default()
+                        settled_turn.as_ref().map(|turn| checkpoint_reply_text(&row, turn)).unwrap_or_default()
                     } else {
                         result.text.clone()
                     },
@@ -5913,7 +6213,7 @@ artifact_recovery_target: None,
                     turn_metadata: Some(turn_metadata.clone()),
                     error_detail: error.as_ref().map(|error| crate::models::assistant_message::AssistantErrorDetail {
                         attempts: turn_metadata.attempts, capacity_wait_ms: turn_metadata.capacity_wait_ms,
-                        stage: error.stage.into(),
+                        stage: error.stage.clone(),
                         http_status: error.http_status,
                         upstream_request_id: error.upstream_request_id.as_ref().map(|v| v.to_string()),
                         response_id: error.response_id.as_ref().map(|v| v.to_string()).or_else(|| result.response_id.clone()),
@@ -5979,8 +6279,17 @@ artifact_recovery_target: None,
                 let additional = settled_turn.as_ref()
                     .filter(|_| saved_destinations.is_none())
                     .map_or(&[][..], |turn| turn.also_deliver.as_slice());
-                if attempt.is_some() || !additional.is_empty() || !meta_grants.is_empty() {
+                if attempt.is_some() || !additional.is_empty() || !meta_grants.is_empty() || completion_proof.is_some() {
                     let mut saved = post_turn_reply_document(&message, additional)?;
+                    if let Some(proof) = &completion_proof {
+                        let mut handoff_row=row.clone();
+                        handoff_row.active_turn=settled_turn.clone();
+                        saved.insert("retained_completion", doc! {"proof": proof, "handoff": {"version":1,"done":false,"available_at":bson::DateTime::from_chrono(now),"context":super::assistant_completion_handoff::context(&handoff_row)?}});
+                        if result.error.as_ref().is_some_and(|error| error.disposition == TurnFailureDisposition::PermissionOperational)
+                            && let Some(fact) = settled_turn.as_ref().and_then(|turn| turn.model_refusal.as_ref()).filter(|fact|super::assistant_model_observer::is_policy_failure(&fact.code)) {
+                            saved.insert("model_policy_refusal", bson::to_bson(fact).map_err(|_|AppError::Internal("Model policy fact unavailable".into()))?);
+                        }
+                    }
                     if !meta_grants.is_empty() {
                         saved.insert(
                             "meta_grants",
@@ -6025,6 +6334,16 @@ artifact_recovery_target: None,
         }
         super::assistant_turn_observability::settled(&log_row, turn, error.as_ref(), Utc::now());
     }
+    #[cfg(test)]
+    if settled.is_some()
+        && FAIL_AFTER_OWNER_SETTLEMENT
+            .try_with(|failure| failure.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+    {
+        return Err(AppError::Internal(
+            "Injected ambiguous owner settlement acknowledgement".into(),
+        ));
+    }
     Ok(error)
 }
 
@@ -6045,6 +6364,82 @@ pub(crate) fn unconfirmed_window(
                 .map(|deployment| deployment.destination_hash.clone()),
         }
     })
+}
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static FAIL_OWNER_COMPLETION_READ: std::sync::Arc<std::sync::atomic::AtomicBool>; }
+
+/// Recovery consumers read the exact saved receipt. Hook ownership is the
+/// recoverable pending record, not a second randomized publication claim.
+pub(crate) async fn read_owner_completion(
+    db: &Database,
+    row: &AssistantConversation,
+    message_id: &str,
+    key: Option<&str>,
+) -> AppResult<Option<AssistantMessage>> {
+    let proof = super::execution_permission_dispatch::proposals::completion_identity(row, key)?
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let turn = row
+        .active_turn
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let saved = db
+        .collection::<AssistantMessage>(MESSAGES)
+        .find_one(doc! {
+            "_id":message_id,"user_id":&row.user_id,"conversation_id":&row.id,
+            "turn_id":&turn.turn_id,"retained_completion.proof":proof,
+        })
+        .await?;
+    #[cfg(test)]
+    if saved.is_some()
+        && FAIL_OWNER_COMPLETION_READ
+            .try_with(|flag| flag.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+    {
+        return Err(AppError::Internal(
+            "Injected post-commit completion read failure".into(),
+        ));
+    }
+    Ok(saved)
+}
+
+/// Only the exact completing request can claim normal terminal publication.
+/// Reusing the same claim after an ambiguous DB result is idempotent.
+pub(crate) async fn claim_owner_completion(
+    db: &Database,
+    row: &AssistantConversation,
+    message_id: &str,
+    window_key: Option<&str>,
+    claim: &str,
+) -> AppResult<Option<AssistantMessage>> {
+    let proof =
+        super::execution_permission_dispatch::proposals::completion_identity(row, window_key)?
+            .ok_or(AppError::AssistantTurnRequired)?;
+    let turn = row
+        .active_turn
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let saved=db.collection::<AssistantMessage>(MESSAGES).find_one_and_update(doc! {
+        "_id": message_id, "user_id": &row.user_id, "conversation_id": &row.id,
+        "turn_id": &turn.turn_id, "retained_completion.proof": proof,
+        "$or": [{"retained_completion.handoff_claim": null}, {"retained_completion.handoff_claim": claim}],
+    }, doc! {"$set": {"retained_completion.handoff_claim": claim}})
+        .return_document(mongodb::options::ReturnDocument::After)
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .await?;
+    #[cfg(test)]
+    if saved.is_some()
+        && FAIL_OWNER_COMPLETION_CLAIM_ACK
+            .try_with(|flag| flag.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+    {
+        let _ = OWNER_SETTLEMENT_DEADLINE_EXPIRED
+            .try_with(|flag| flag.store(true, std::sync::atomic::Ordering::SeqCst));
+        return Err(AppError::Internal(
+            "Injected committed completion claim acknowledgement loss".into(),
+        ));
+    }
+    Ok(saved)
 }
 
 /// Force a stopped turn through the same fenced settlement used by its worker.
@@ -6141,10 +6536,28 @@ pub async fn sweep_orphaned_turns(db: &Database) -> AppResult<u64> {
     Ok(sweep_orphaned_turn_rows(db).await?.len() as u64)
 }
 
-/// Reclaim stale turns and return the snapshots that won the fenced
-/// settlement. Callers with the application state can run the normal
-/// post-settlement delivery hooks for those rows.
-pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<AssistantConversation>> {
+/// A completed orphan and the durable result eligible for one normal handoff.
+pub struct OrphanTurnSettlement {
+    pub row: AssistantConversation,
+    pub text: String,
+    pub error: Option<TurnError>,
+}
+
+/// Reclaim stale turns and return the snapshots that won the fenced settlement.
+/// Retained results read their exact durable completion before the shared pending handoff.
+#[cfg(test)]
+pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<OrphanTurnSettlement>> {
+    sweep_orphaned_turn_rows_with(db, |_| async {}).await
+}
+
+pub(crate) async fn sweep_orphaned_turn_rows_with<F, Fut>(
+    db: &Database,
+    mut completed: F,
+) -> AppResult<Vec<OrphanTurnSettlement>>
+where
+    F: FnMut(OrphanTurnSettlement) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let now = Utc::now();
     let stale_before = now - chrono::Duration::seconds(ACTIVE_TURN_HEARTBEAT_STALE_SECS);
     let mut cursor = db
@@ -6170,19 +6583,38 @@ pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<AssistantC
             .as_ref()
             .is_some_and(|turn| turn.restart_admission.is_some() && !turn.stop_requested)
         {
-            super::assistant_turn_restart::offer(
+            #[cfg(test)]
+            super::execution_permission_dispatch::proposals::resume_boundary(
+                db,
+                &row,
+                "before_orphan_offer",
+            )
+            .await;
+            match super::assistant_turn_restart::offer(
                 db,
                 &row,
                 super::assistant_turn_restart::Loss::Stale(stale_before),
             )
-            .await?;
+            .await
+            {
+                Ok(_) | Err(AppError::NotFound(_) | AppError::AssistantTurnRequired) => {}
+                Err(error) => return Err(error),
+            }
             continue;
         }
+        let message_id = row
+            .active_turn
+            .as_ref()
+            .and_then(|turn| turn.restart_admission.as_ref())
+            .map_or_else(
+                || Uuid::new_v4().to_string(),
+                |source| source.reply_id.clone(),
+            );
         let result = finish_turn_inner(
             db,
             &row,
             &row.credential_api_key_id,
-            &Uuid::new_v4().to_string(),
+            &message_id,
             &TurnResult {
                 text: String::new(),
                 session_id: None,
@@ -6194,7 +6626,49 @@ pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<AssistantC
         )
         .await;
         match result {
-            Ok(_) => settled.push(row.clone()),
+            Ok(error) => {
+                let retained = super::execution_permission_dispatch::proposals::retained_turn(&row);
+                if retained {
+                    // The caller needs the committed stopped snapshot for
+                    // cleanup even if reading its canonical receipt later fails.
+                    completed(OrphanTurnSettlement {
+                        row: row.clone(),
+                        text: String::new(),
+                        error: error.clone(),
+                    })
+                    .await;
+                }
+                let text = if retained {
+                    let key = row
+                        .active_turn
+                        .as_ref()
+                        .and_then(|turn| turn.restart_admission.as_ref())
+                        .and_then(|source| source.window.as_ref())
+                        .map(|window| window.key.as_str());
+                    let Some(saved) = read_owner_completion(db, &row, &message_id, key).await?
+                    else {
+                        continue;
+                    };
+                    saved.text
+                } else {
+                    String::new()
+                };
+                let error = if super::execution_permission_dispatch::proposals::retained_turn(&row)
+                {
+                    error
+                } else {
+                    None
+                };
+                if !retained {
+                    completed(OrphanTurnSettlement {
+                        row: row.clone(),
+                        text: text.clone(),
+                        error: error.clone(),
+                    })
+                    .await;
+                }
+                settled.push(OrphanTurnSettlement { row, text, error });
+            }
             Err(AppError::NotFound(_)) => {}
             Err(error) => return Err(error),
         }
@@ -6942,17 +7416,16 @@ pub async fn read_attachment_for_caller(
         AssistantAttachment, COLLECTION_NAME as ATTACHMENTS,
     };
     get(db, user_id, conversation_id).await?;
-    let metadata = Box::pin(super::assistant_upload_retention::available_row(
+    let metadata = Box::pin(super::assistant_upload_retention::available_row_for_caller(
         db,
         doc! {
             "_id":attachment_id,"user_id":user_id,"conversation_id":conversation_id,
         },
+        bound_conversation,
     ))
     .await?;
-    if metadata.get_str("origin").ok() == Some("generated_artifact") {
-        if bound_conversation.is_some_and(|bound| bound != conversation_id) {
-            return Err(not_found());
-        }
+    let origin = metadata.get_str("origin").unwrap_or_default();
+    if origin == "generated_artifact" {
         return super::generated_artifacts::read(db, keys, user_id, conversation_id, attachment_id)
             .await
             .map(AttachmentRead::Generated);
@@ -7046,9 +7519,20 @@ pub async fn activity_started_with_digest(
     label: &str,
     digest: Option<&str>,
 ) -> AppResult<Option<String>> {
-    activity_started_with_identity(db, user_id, conversation_id, turn_id, label, digest, None).await
+    activity_started_with_identity(
+        db,
+        user_id,
+        conversation_id,
+        turn_id,
+        label,
+        digest,
+        None,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn activity_started_with_identity(
     db: &Database,
     user_id: &str,
@@ -7057,6 +7541,7 @@ pub async fn activity_started_with_identity(
     label: &str,
     digest: Option<&str>,
     retry_identity: Option<&str>,
+    business_identity: Option<&str>,
 ) -> AppResult<Option<String>> {
     let id = Uuid::new_v4().to_string();
     let label = if label
@@ -7073,6 +7558,7 @@ pub async fn activity_started_with_identity(
         "label": label,
         "digest": digest,
         "retry_identity": retry_identity,
+        "business_identity": business_identity,
         "status": "running",
         "started_at": bson::DateTime::now(),
         "ended_at": bson::Bson::Null,
@@ -7103,6 +7589,7 @@ const RETRY_NOTE_CHARS: usize = 6000;
 pub struct RetryContext {
     pub(crate) execution_task: Option<crate::models::execution_permission::TaskAdmission>,
     pub digests: Vec<String>,
+    pub matches: crate::models::assistant_conversation::RetryMatch,
     pub attachments: Vec<crate::models::assistant_conversation::TurnAttachment>,
     pub note: String,
     pub text: String,
@@ -7122,6 +7609,8 @@ struct RetryActivityEvidence {
     digest: Option<String>,
     #[serde(default)]
     retry_identity: Option<String>,
+    #[serde(default)]
+    business_identity: Option<String>,
     status: String,
 }
 
@@ -7162,6 +7651,7 @@ impl From<&AssistantMessage> for RetryEvidence {
                     label: a.label.clone(),
                     digest: a.digest.clone(),
                     retry_identity: a.retry_identity.clone(),
+                    business_identity: a.business_identity.clone(),
                     status: a.status.clone(),
                 })
                 .collect(),
@@ -7174,7 +7664,7 @@ fn retry_evidence_projection() -> bson::Document {
         "turn_id": 1, "seq": 1, "role": 1, "status": 1, "error_code": 1,
         "origin": 1, "retry_of": 1, "retry_claimed_by": 1,
         "activity_count": 1, "activities.label": 1,
-        "activities.digest": 1, "activities.retry_identity": 1, "activities.status": 1,
+        "activities.digest": 1, "activities.retry_identity": 1, "activities.business_identity": 1, "activities.status": 1,
     }
 }
 
@@ -7224,6 +7714,7 @@ fn retry_evidence(
         chain.push(ancestor);
     }
     let mut digests = Vec::new();
+    let mut matches = crate::models::assistant_conversation::RetryMatch::default();
     let mut completed_labels = Vec::new();
     let mut completed_keys = std::collections::HashSet::new();
     for turn in &chain {
@@ -7244,13 +7735,50 @@ fn retry_evidence(
                 .as_deref()
                 .filter(|digest| !digest.is_empty())
                 .ok_or("activity_evidence_incomplete")?;
+            let identity = activity.retry_identity.as_deref().filter(|d| !d.is_empty());
             if !digests.iter().any(|seen| seen == digest) {
                 digests.push(digest.to_owned());
             }
-            if let Some(identity) = activity.retry_identity.as_deref().filter(|d| !d.is_empty())
+            if let Some(identity) = identity
                 && !digests.iter().any(|seen| seen == identity)
             {
                 digests.push(identity.to_owned());
+            }
+            // The first v2 release used retry_identity itself. Read both
+            // layouts, but keep legacy hashes out of modern literal matching.
+            let business = activity
+                .business_identity
+                .as_deref()
+                .or_else(|| identity.filter(|value| value.starts_with("v2:")));
+            if let Some(business) = business.filter(|value| value.starts_with("v2:")) {
+                if !digests.iter().any(|seen| seen == business) {
+                    digests.push(business.to_owned());
+                }
+                matches.identities.push(business.to_owned());
+            } else {
+                matches.historical_digests.push(digest.to_owned());
+                if let Some(identity) = identity {
+                    matches.historical_digests.push(identity.to_owned());
+                }
+                // Legacy activities retain hashes, not the decoded request.
+                // Ignored extras and retired handles cannot be reconstructed.
+                if matches!(
+                    activity.label.as_str(),
+                    "tool" | "service_tool" | "nyx__call_tool"
+                ) {
+                    matches.provider_review_required = true;
+                } else if super::assistant_continuation::native_activity_names()
+                    .contains(&activity.label)
+                {
+                    // Historical hashes cannot reveal ignored decorations or
+                    // retired handles. Only the current call's closed read
+                    // classifier can establish a safe ambiguity exception.
+                    matches.historical_native_tools.push(activity.label.clone());
+                } else {
+                    matches
+                        .historical_provider_tools
+                        .push(activity.label.clone());
+                }
             }
             if completed_keys.insert(digest) {
                 completed_labels.push(activity.label.clone());
@@ -7282,6 +7810,7 @@ fn retry_evidence(
             task
         }),
         digests,
+        matches,
         attachments: input.attachments.clone(),
         note: excerpt(&note, RETRY_NOTE_CHARS),
         text: input.text.clone(),
@@ -7463,6 +7992,7 @@ pub async fn retry_context_in_session(
     user_id: &str,
     conversation_id: &str,
     retry_of: &str,
+    eligibility_revision: i64,
 ) -> AppResult<RetryContext> {
     let messages = db.collection::<AssistantMessage>(MESSAGES);
     let failed = db
@@ -7485,6 +8015,14 @@ pub async fn retry_context_in_session(
         })
         .session(&mut *session)
         .await?;
+    if input
+        .as_ref()
+        .and_then(|m| m.turn_metadata.as_ref())
+        .map_or(0, |m| m.eligibility_revision)
+        != eligibility_revision
+    {
+        return Err(AppError::Forbidden("Specialist use access changed".into()));
+    }
     if let Some(input) = input
         .as_mut()
         .filter(|input| input.via.as_deref() == Some("voice"))
@@ -7563,7 +8101,21 @@ pub async fn retry_duplicate(
     turn_id: &str,
     digest: &str,
 ) -> AppResult<bool> {
-    retry_duplicate_any(db, user_id, conversation_id, turn_id, &[digest]).await
+    retry_duplicate_any(db, user_id, conversation_id, turn_id, digest, None, || {
+        RetryDigestCandidates {
+            conclusive: vec![digest.to_owned()],
+            lossy: vec![],
+        }
+    })
+    .await
+}
+
+/// Runtime derivations, never persisted as proof of a completed effect.
+/// Lossy legacy hashes preserve refusal safety without inventing v2 evidence.
+#[derive(Default)]
+pub struct RetryDigestCandidates {
+    pub conclusive: Vec<String>,
+    pub lossy: Vec<String>,
 }
 
 pub async fn retry_duplicate_any(
@@ -7571,23 +8123,81 @@ pub async fn retry_duplicate_any(
     user_id: &str,
     conversation_id: &str,
     turn_id: &str,
-    digests: &[&str],
+    identity: &str,
+    review_tool: Option<&str>,
+    historical: impl FnOnce() -> RetryDigestCandidates,
 ) -> AppResult<bool> {
-    Ok(db
+    let row = db
         .collection::<bson::Document>(CONVERSATIONS)
         .find_one(doc! {
             "_id": conversation_id, "user_id": user_id,
             "active_turn.turn_id": turn_id,
-            "active_turn.retry_digests": {"$in": digests},
         })
-        .projection(doc! {"_id": 1})
-        .await?
-        .is_some())
+        .projection(doc! {"active_turn.retry_digests":1,"active_turn.retry_match":1})
+        .await?;
+    let Some(turn) = row
+        .as_ref()
+        .and_then(|row| row.get_document("active_turn").ok())
+    else {
+        return Ok(false);
+    };
+    let (identities, old, review) = match turn.get("retry_match") {
+        Some(bson::Bson::Document(value)) => {
+            let value: crate::models::assistant_conversation::RetryMatch =
+                bson::from_document(value.clone())
+                    .map_err(|_| AppError::Internal("Invalid retry evidence".into()))?;
+            let review = value.provider_review_required
+                || review_tool.is_some_and(|name| {
+                    value
+                        .historical_provider_tools
+                        .iter()
+                        .chain(&value.historical_native_tools)
+                        .any(|label| {
+                            name == label
+                                || (label.chars().count() == MAX_ACTIVITY_LABEL_CHARS
+                                    && name.starts_with(label))
+                        })
+                });
+            (value.identities, value.historical_digests, review)
+        }
+        None | Some(bson::Bson::Null) => {
+            let old = turn
+                .get_array("retry_digests")
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            let review = !old.is_empty();
+            (vec![], old, review)
+        }
+        _ => return Err(AppError::Internal("Invalid retry evidence".into())),
+    };
+    if identities.iter().any(|value| value == identity) {
+        return Ok(true);
+    }
+    let mut lossy_match = false;
+    if !old.is_empty() {
+        let candidates = historical();
+        if candidates
+            .conclusive
+            .iter()
+            .any(|value| old.contains(value))
+        {
+            return Ok(true);
+        }
+        lossy_match = candidates.lossy.iter().any(|value| old.contains(value));
+    }
+    if lossy_match || (review_tool.is_some() && review) {
+        return Err(AppError::Conflict("Historical completed effects cannot be distinguished from this request. Review completed actions before starting new work; no call was dispatched.".into()));
+    }
+    Ok(false)
 }
 
 /// Record a refused duplicate on the live turn. It is listed as completed:
 /// the action did complete, in the retried turn, and a later retry of this
 /// turn inherits the fence through it.
+#[allow(clippy::too_many_arguments)]
 pub async fn record_retry_duplicate(
     db: &Database,
     user_id: &str,
@@ -7595,6 +8205,8 @@ pub async fn record_retry_duplicate(
     turn_id: &str,
     label: &str,
     digest: &str,
+    retry_identity: Option<&str>,
+    business_identity: Option<&str>,
 ) -> AppResult<()> {
     let now = bson::DateTime::now();
     let label: String = label.chars().take(MAX_ACTIVITY_LABEL_CHARS).collect();
@@ -7602,6 +8214,8 @@ pub async fn record_retry_duplicate(
         "id": Uuid::new_v4().to_string(),
         "label": label,
         "digest": digest,
+        "retry_identity": retry_identity,
+        "business_identity": business_identity,
         "status": "completed",
         // Retain the completed digest for retry ancestry, but make clear this
         // turn did not execute the action again. Additive metadata for readers.
@@ -7631,7 +8245,7 @@ pub async fn activity_finished_for_turn(
     turn_id: &str,
     activity_id: &str,
     ok: bool,
-    failure: Option<crate::models::assistant_conversation::ToolFailure>,
+    failure: Option<crate::models::assistant_conversation::ActivityFailure>,
 ) -> AppResult<()> {
     let recorded = db.collection::<bson::Document>(CONVERSATIONS)
         .find_one_and_update(
@@ -7809,6 +8423,7 @@ pub async fn rename(
 /// Payload inventories shared by ordinary conversation retirement and the
 /// bounded Meta guest eraser. Credentials remain until parent retirement.
 pub(crate) const CONVERSATION_CHILD_COLLECTIONS: &[&str] = &[
+    crate::models::image_publication::COLLECTION_NAME,
     crate::models::async_service_operation::COLLECTION_NAME,
     crate::models::generated_artifact::COLLECTION_NAME,
     crate::models::generated_artifact::DELIVERIES,
@@ -8776,18 +9391,27 @@ pub fn upstream_body(model: &str, text: &str, session: Option<&str>, instruction
 pub struct TurnError {
     #[serde(skip)]
     pub(super) origin: TurnErrorOrigin,
+    #[serde(skip)]
+    pub(super) disposition: TurnFailureDisposition,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "upstream_error_code")]
     pub upstream_code: Option<Box<str>>,
     pub code: &'static str,
-    pub message: String,
+    pub message: Box<str>,
     #[serde(flatten)]
     pub metadata: Option<Box<crate::models::assistant_message::TurnMetadata>>,
-    pub stage: &'static str,
+    pub stage: String,
     pub http_status: Option<u16>,
     pub upstream_request_id: Option<Box<str>>,
     pub response_id: Option<Box<str>>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TurnFailureDisposition {
+    Ordinary,
+    PermissionRefusal,
+    PermissionOperational,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TurnErrorOrigin {
     NyxId,
@@ -8833,11 +9457,16 @@ impl TurnError {
         let mut error = Self::new(code);
         error.origin = TurnErrorOrigin::NyxId;
         error.upstream_code = None;
-        error.stage = stage;
+        error.stage = stage.into();
+        error
+    }
+    pub(crate) fn permission_refusal(stage: &'static str) -> Self {
+        let mut error = Self::internal("cancelled", stage);
+        error.disposition = TurnFailureDisposition::PermissionRefusal;
         error
     }
     pub fn at_stage(mut self, stage: &'static str) -> Self {
-        self.stage = stage;
+        self.stage = stage.into();
         self
     }
     pub fn preserves_session(&self) -> bool {
@@ -8853,6 +9482,10 @@ impl TurnError {
     pub fn new(code: &str) -> Self {
         let upstream_code = diagnostic_code(code).map(Into::into);
         let (code, message) = match code {
+            "gallery_skill_unavailable" => (
+                "gallery_skill_unavailable",
+                "The pinned skill changed before NyxBot could start it.",
+            ),
             "assistant_start_unavailable" => (
                 "assistant_start_unavailable",
                 "The assistant could not start because a dependency is temporarily unavailable. Nothing was done. Please try again shortly.",
@@ -9005,7 +9638,8 @@ impl TurnError {
             metadata: None,
             upstream_code,
             origin: TurnErrorOrigin::NyxAgent,
-            stage: "stream",
+            disposition: TurnFailureDisposition::Ordinary,
+            stage: "stream".into(),
             http_status: None,
             upstream_request_id: None,
             response_id: None,

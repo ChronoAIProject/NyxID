@@ -4780,13 +4780,77 @@ async fn readiness_2092_settings_read_is_human_owner_and_conversation_scoped() {
     };
     let Json(value) = read(test_auth_user(OWNER), None).await.unwrap();
     let value = serde_json::to_value(value).unwrap();
-    assert_eq!(value["status"], "not_ready");
+    assert_eq!(value["status"], "pending");
+    assert!(value["reason"].is_null() && value["fix"].is_null());
+    assert!(
+        crate::services::assistant_guest_model_setup::record(
+            &state.db,
+            OWNER,
+            &agent.id,
+            &agent.model
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
     assert_eq!(value["conversation_overrides"], json!([]));
     assert!(
         read(test_auth_user(OWNER), Some(home.id.clone()))
             .await
             .is_ok()
     );
+    let audience = crate::services::assistant_service_execution::readiness::audience_readiness(
+        &state.db,
+        &state.encryption_keys,
+        OWNER,
+        Some(&agent.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(audience.guest_readiness.status, "pending");
+    assert!(
+        audience
+            .summary()
+            .contains("setup starts automatically on the first visitor message")
+    );
+
+    let setup = state
+        .db
+        .collection::<bson::Document>("assistant_service_execution");
+    setup.insert_one(doc! {
+        "_id": "pending-readiness-test", "kind":"guest_model_setup",
+        "user_id": OWNER, "agent_id": &agent.id, "profile": &agent.model,
+        "expires_at": bson::DateTime::from_chrono(chrono::Utc::now() + chrono::Duration::hours(1)),
+        "status": "setting_up", "until": bson::DateTime::from_chrono(chrono::Utc::now() + chrono::Duration::minutes(1)),
+    }).await.unwrap();
+    for (update, status, reason) in [
+        (doc! {"status":"setting_up"}, "setting_up", None),
+        (
+            doc! {"until": bson::DateTime::from_millis(0)},
+            "not_ready",
+            Some("setup_timeout"),
+        ),
+        (
+            doc! {"status":"failed", "reason":"model_connection_unavailable"},
+            "not_ready",
+            Some("model_connection_unavailable"),
+        ),
+        (
+            doc! {"status":"ready", "route": {}},
+            "not_ready",
+            Some("route_mismatch"),
+        ),
+    ] {
+        setup
+            .update_one(doc! {"_id":"pending-readiness-test"}, doc! {"$set": update})
+            .await
+            .unwrap();
+        let Json(value) = read(test_auth_user(OWNER), None).await.unwrap();
+        let value = serde_json::to_value(value).unwrap();
+        assert_eq!(value["status"], status);
+        assert_eq!(value["reason"].as_str(), reason);
+        assert_eq!(value["fix"].is_string(), reason.is_some());
+    }
     for id in [Uuid::new_v4().to_string(), chat.conversation_id.clone()] {
         assert!(matches!(
             read(test_auth_user(OWNER), Some(id)).await,
@@ -5548,6 +5612,347 @@ async fn durable_wake_recovery_obeys_hourly_budget_and_consecutive_event_guard()
     }).await;
 }
 
+#[tokio::test]
+async fn nyxbot_panel_tools_read_update_audit_and_leave_noops_untouched() {
+    use crate::models::assistant_settings::{AccessMode, COLLECTION_NAME as SETTINGS};
+    let (state, _, server) = setup("nyxbot_panel_tools").await;
+    let (_, chat) = orchestrator(&state).await;
+    let (read, error) = execute_tool(&state, &chat, "nyxid__get_settings", &json!({})).await;
+    assert!(!error, "{read}");
+    assert_eq!(read["access_mode"], "autopilot");
+    assert!(read.get("voice").is_none());
+    assert!(read.get("skip_destructive_confirmation").is_none());
+    assert_eq!(
+        read["notifications"],
+        json!({"push": {
+            "automation_result": false,
+            "automation_problem": false,
+            "needs_decision": false,
+            "agent_update": false,
+            "chat_update": false,
+            "group_mention": false,
+        }})
+    );
+    assert_eq!(read["limits"]["max_live_subagents"]["minimum"], 0);
+    assert_eq!(
+        read["limits"]["max_live_subagents"]["maximum"],
+        json!(crate::models::assistant_settings::MAX_LIVE_SUBAGENTS_LIMIT)
+    );
+    assert_eq!(
+        read["sections"].as_array().unwrap().len(),
+        crate::services::assistant_links::NYXBOT_SETTINGS_SECTIONS.len()
+    );
+    let patch = json!({"max_auto_continuations":3,"max_live_subagents":7,"max_concurrent_subagent_turns":2,"max_group_handoffs":2,"max_group_handoffs_per_hour":8,"timezone":"Asia/Tokyo","schedule_minimum_minutes":30,"trigger_runs_per_hour":4,"trigger_runs_per_day":10,"notifications":{"push":{"chat_update":true,"automation_result":false}}});
+    let (saved, error) = execute_tool(&state, &chat, "nyxid__update_settings", &patch).await;
+    assert!(!error, "{saved}");
+    for key in patch
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|key| key.as_str() != "notifications")
+    {
+        assert_eq!(saved[key], patch[key], "{key}");
+    }
+    assert_eq!(saved["notifications"]["push"]["chat_update"], true);
+    assert_eq!(saved["notifications"]["push"]["automation_result"], false);
+    assert_eq!(
+        saved["notifications"]["push"]["needs_decision"],
+        read["notifications"]["push"]["needs_decision"]
+    );
+    let changed = saved["changed_sections"].as_array().unwrap();
+    assert!(changed.iter().any(|page| {
+        page["section"] == "automations"
+            && page["url"]
+                .as_str()
+                .unwrap()
+                .contains("panelTab=automations")
+    }));
+    let logs = state
+        .db
+        .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME);
+    assert_eq!(
+        logs.count_documents(doc! {"event_type":"assistant_settings_updated"})
+            .await
+            .unwrap(),
+        1
+    );
+    let rows = state.db.collection::<bson::Document>(SETTINGS);
+    let before = rows.find_one(doc! {"_id":OWNER}).await.unwrap().unwrap();
+    let audit_count = logs.count_documents(doc! {}).await.unwrap();
+    let (unchanged, error) = execute_tool(&state, &chat, "nyxid__update_settings", &patch).await;
+    assert!(!error, "{unchanged}");
+    assert_eq!(unchanged["changed_sections"], json!([]));
+    assert_eq!(
+        rows.find_one(doc! {"_id":OWNER}).await.unwrap().unwrap(),
+        before
+    );
+    assert_eq!(logs.count_documents(doc! {}).await.unwrap(), audit_count);
+    // Tightening remains a Change: Auto permits it, then Ask requires a card.
+    settings::update(
+        &state.db,
+        OWNER,
+        settings::Update {
+            access_mode: Some(AccessMode::Nyxmode),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (saved, error) = execute_tool(
+        &state,
+        &chat,
+        "nyxid__update_settings",
+        &json!({"access_mode":"ask_every_time"}),
+    )
+    .await;
+    assert!(!error, "{saved}");
+    assert_eq!(saved["access_mode"], "ask_every_time");
+    assert_eq!(
+        logs.count_documents(doc! {"event_type":"assistant_access_mode_changed"})
+            .await
+            .unwrap(),
+        1
+    );
+    let (needs_card, error) = execute_tool(
+        &state,
+        &chat,
+        "nyxid__update_settings",
+        &json!({"max_auto_continuations":4}),
+    )
+    .await;
+    assert!(error, "{needs_card}");
+    assert_eq!(needs_card["error"], "acknowledgement_required");
+    let (unchanged, error) = execute_tool(
+        &state,
+        &chat,
+        "nyxid__update_settings",
+        &json!({"access_mode":"ask_every_time"}),
+    )
+    .await;
+    assert!(!error, "{unchanged}");
+    assert!(unchanged["changed_sections"].as_array().unwrap().is_empty());
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn nyxbot_panel_refuses_widening_atomically_and_denies_specialists_and_guests() {
+    use crate::models::assistant_settings::{
+        AccessMode, COLLECTION_NAME as SETTINGS, SpecialistAccessRequests,
+    };
+    let (state, _, server) = setup("nyxbot_panel_refusals").await;
+    let (_, chat) = orchestrator(&state).await;
+    // All strict-to-loose pairs refuse even an otherwise valid mixed patch.
+    for (before_mode, requested) in [
+        (AccessMode::Nyxmode, "autopilot"),
+        (AccessMode::AskEveryTime, "autopilot"),
+        (AccessMode::AskEveryTime, "nyxmode"),
+    ] {
+        settings::update(
+            &state.db,
+            OWNER,
+            settings::Update {
+                access_mode: Some(before_mode),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let rows = state.db.collection::<bson::Document>(SETTINGS);
+        let before = rows.find_one(doc! {"_id":OWNER}).await.unwrap();
+        let (refused, error) = execute_tool(
+            &state,
+            &chat,
+            "nyxid__update_settings",
+            &json!({"access_mode":requested,"max_live_subagents":9}),
+        )
+        .await;
+        assert!(error, "{refused}");
+        assert_eq!(refused["error"], "settings_authority_widening");
+        assert!(
+            refused["url"]
+                .as_str()
+                .unwrap()
+                .ends_with("panelTab=permissions")
+        );
+        assert_eq!(rows.find_one(doc! {"_id":OWNER}).await.unwrap(), before);
+    }
+    settings::update(
+        &state.db,
+        OWNER,
+        settings::Update {
+            access_mode: Some(AccessMode::Autopilot),
+            specialist_access_requests: Some(SpecialistAccessRequests::Denied),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (refused, error) = execute_tool(
+        &state,
+        &chat,
+        "nyxid__update_settings",
+        &json!({"specialist_access_requests":"routed_to_nyxbot","timezone":"Europe/London"}),
+    )
+    .await;
+    assert!(error, "{refused}");
+    assert_eq!(refused["error"], "settings_authority_widening");
+    assert!(
+        refused["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("panelTab=permissions")
+    );
+    assert_ne!(
+        settings::get(&state.db, OWNER)
+            .await
+            .unwrap()
+            .timezone
+            .as_deref(),
+        Some("Europe/London")
+    );
+    let logs = state
+        .db
+        .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME);
+    assert_eq!(
+        logs.count_documents(
+            doc! {"event_type":"assistant_team_tool_call", "event_data.outcome":"refused"}
+        )
+        .await
+        .unwrap(),
+        4
+    );
+    settings::update(
+        &state.db,
+        OWNER,
+        settings::Update {
+            specialist_access_requests: Some(SpecialistAccessRequests::RoutedToNyxbot),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let rows = state.db.collection::<bson::Document>(SETTINGS);
+    let before = rows.find_one(doc! {"_id":OWNER}).await.unwrap();
+    let (refused, error) = execute_tool(
+        &state,
+        &chat,
+        "nyxid__update_settings",
+        &json!({"specialist_access_requests":"routed_to_nyxbot", "timezone":"UTC"}),
+    )
+    .await;
+    assert!(error, "{refused}");
+    assert_eq!(refused["error"], "settings_authority_widening");
+    assert!(
+        refused["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("panelTab=permissions")
+    );
+    assert_eq!(rows.find_one(doc! {"_id":OWNER}).await.unwrap(), before);
+    let (same, error) = execute_tool(
+        &state,
+        &chat,
+        "nyxid__update_settings",
+        &json!({"timezone":"UTC"}),
+    )
+    .await;
+    assert!(!error, "{same}");
+    assert_eq!(same["specialist_access_requests"], "routed_to_nyxbot");
+    assert_eq!(same["changed_sections"][0]["section"], "automations");
+    let (denied, error) = execute_tool(
+        &state,
+        &chat,
+        "nyxid__update_settings",
+        &json!({"specialist_access_requests":"denied"}),
+    )
+    .await;
+    assert!(!error, "{denied}");
+    assert_eq!(denied["specialist_access_requests"], "denied");
+    spawn(
+        &state,
+        &chat,
+        json!({"name":"panel-reader","description":"Read assigned work"}),
+    )
+    .await;
+    let home = specialist_home(&state, "panel-reader").await;
+    let specialist = chat_for(&state, &home).await;
+    let mut guest = chat.clone();
+    guest.guest = true;
+    for caller in [&specialist, &guest] {
+        for (tool, args) in [
+            ("get_settings", json!({})),
+            ("update_settings", json!({"max_auto_continuations":1})),
+            (
+                "settings_link",
+                json!({"area":"nyxbot_settings","section":"permissions"}),
+            ),
+        ] {
+            let (value, error) =
+                execute_tool(&state, caller, &format!("nyxid__{tool}"), &args).await;
+            assert!(error, "{tool}: {value}");
+            assert_ne!(value["error"], "settings_authority_widening");
+        }
+    }
+    let (link, error) = execute_tool(
+        &state,
+        &chat,
+        "nyxid__settings_link",
+        &json!({"area":"nyxbot_settings","section":"tasks"}),
+    )
+    .await;
+    assert!(!error, "{link}");
+    assert!(link["url"].as_str().unwrap().ends_with("panelTab=tasks"));
+    for (area, section, key) in [
+        ("account_settings", "display/colors", "panelTab"),
+        ("account_settings", "notifications", "panelTab"),
+        ("security", "security", "panelTab"),
+        ("billing", "billing/benefits", "panelSection"),
+        ("usage", "usage/explorer", "panelSection"),
+        ("agent_details", "overview", "details"),
+    ] {
+        let (link, error) = execute_tool(
+            &state,
+            &chat,
+            "nyxid__settings_link",
+            &json!({"area":area, "section":section}),
+        )
+        .await;
+        assert!(!error, "{link}");
+        let url = url::Url::parse(link["url"].as_str().unwrap()).unwrap();
+        assert!(
+            url.query_pairs()
+                .any(|(name, value)| name == key && value == section),
+            "{url}"
+        );
+    }
+    // Disabled admission must win over the authority preflight, including no-ops.
+    use crate::services::feature_flag_service as flags;
+    flags::set_platform_override(
+        &state.db,
+        flags::NYXAGENT_ENGINE_FLAG_KEY,
+        &flags::FlagTarget::User(OWNER.into()),
+        false,
+        OWNER,
+    )
+    .await
+    .unwrap();
+    let rows = state.db.collection::<bson::Document>(SETTINGS);
+    let before = rows.find_one(doc! {"_id": OWNER}).await.unwrap();
+    for args in [
+        json!({"specialist_access_requests": "routed_to_nyxbot"}),
+        json!({"specialist_access_requests": "denied"}),
+    ] {
+        let (value, error) = execute_tool(&state, &chat, "nyxid__update_settings", &args).await;
+        assert!(error, "{value}");
+        assert_ne!(value["error"], "settings_authority_widening");
+        assert!(value["changed_sections"].is_null());
+    }
+    assert_eq!(rows.find_one(doc! {"_id": OWNER}).await.unwrap(), before);
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
 fn avatar_json(eyes: &str) -> Value {
     json!({"template":"face-v1","choices":{"eyes":eyes,"palette":"core-ocean"}})
 }
@@ -5811,4 +6216,493 @@ async fn avatar_only_edits_keep_the_guest_model_setup_backoff() {
     assert_eq!(row.get_i64("model_failures").unwrap(), 0);
     server.abort();
     state.db.drop().await.unwrap();
+}
+
+async fn enable_gallery(state: &AppState, enabled: bool) {
+    use crate::services::feature_flag_service::{self, FlagTarget};
+
+    feature_flag_service::set_platform_override(
+        &state.db,
+        feature_flag_service::NYXAGENT_ENGINE_FLAG_KEY,
+        &FlagTarget::Global,
+        enabled,
+        "test",
+    )
+    .await
+    .unwrap();
+}
+
+async fn queue_gallery(state: &AppState) -> AssistantConversation {
+    use crate::{
+        models::catalog_skill_revision::SkillReference,
+        services::{agent_skill_service, assistant_skill_templates as gallery, audit_service},
+    };
+
+    let slug = "research-paper-writing-rigor";
+    let template = gallery::fixture_seed_template(&state.db, slug).await;
+    let id = gallery::conversation_id(OWNER, slug, &Uuid::new_v4().simple().to_string()).unwrap();
+    gallery::prepare(
+        &state.db,
+        &state.encryption_keys,
+        &audit_service::AuditActor::from_auth_user(&test_auth_user(OWNER)),
+        &id,
+        slug,
+        &template,
+        agent_skill_service::Preview {
+            reference: SkillReference {
+                source: "ornn".into(),
+                skill_id: template.skill_id.clone(),
+                name: slug.into(),
+                version: template.version.clone(),
+                sha256: template.sha256.clone(),
+                dependencies: Vec::new(),
+                disabled: false,
+            },
+            description: "Research writing".into(),
+            size_bytes: 1,
+            skill_md: None,
+            author: None,
+        },
+    )
+    .await
+    .unwrap();
+    engine::get(&state.db, OWNER, &id).await.unwrap()
+}
+
+#[tokio::test]
+async fn gallery_opens_at_autonomous_quota_and_returns_to_ordinary_chat() {
+    use crate::services::{
+        assistant_skill_templates as gallery, coordination_service::RateWindowStore,
+    };
+
+    let (state, calls, server) = setup("gallery_quota").await;
+    enable_gallery(&state, true).await;
+    let row = queue_gallery(&state).await;
+    let owner_message = engine::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: None,
+        conversation_id: Some(row.id.clone()),
+        text: "A real owner message".into(),
+        model: None,
+        access_mode: None,
+    };
+    assert!(matches!(
+        engine::begin_turn(&state.db, OWNER, &owner_message, &state.encryption_keys).await,
+        Err(AppError::AssistantTurnActive)
+    ));
+    for _ in 0..team::EVENT_TURNS_PER_HOUR {
+        assert!(
+            RateWindowStore::admit(
+                &state.db,
+                "assistant_event_turns",
+                OWNER,
+                team::EVENT_TURNS_PER_HOUR,
+                Duration::from_secs(3600),
+            )
+            .await
+            .unwrap()
+            .allowed
+        );
+    }
+    let used = event_budget_used(&state).await;
+    let ordinary_event = team::event("message", "Background event".into(), None);
+    engine::push_events(&state.db, OWNER, &row.id, vec![ordinary_event.clone()])
+        .await
+        .unwrap();
+    wake(&state, OWNER, &row.id).await;
+
+    let settled = idle_row(&state, &row.id).await;
+    assert_eq!(event_budget_used(&state).await, used);
+    assert_eq!(settled.pending_events.len(), 1);
+    assert_eq!(settled.pending_events[0].id, ordinary_event.id);
+    assert_eq!(
+        settled.gallery_skill.as_ref().unwrap().state,
+        crate::models::assistant_conversation::GallerySkillState::Admitted
+    );
+    let messages = transcript(&state, &row.id).await;
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().all(|message| message.role != "user"));
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.role == "event" && message.text.contains(gallery::NOTICE))
+    );
+    assert_eq!(calls.lock().await.len(), 1);
+    assert!(
+        calls.lock().await[0]
+            .body
+            .to_string()
+            .contains("The owner started a gallery workflow")
+    );
+
+    user_turn(&state, Some(&row.id), None, "A real owner message").await;
+    assert_eq!(calls.lock().await.len(), 2);
+    assert!(
+        !calls.lock().await[1]
+            .body
+            .to_string()
+            .contains("The owner started a gallery workflow")
+    );
+    assert!(
+        transcript(&state, &row.id)
+            .await
+            .iter()
+            .any(|message| { message.role == "user" && message.text == "A real owner message" })
+    );
+    server.abort();
+    crate::test_utils::drop_test_database(&state.db).await;
+}
+
+#[tokio::test]
+async fn gallery_pin_changes_are_fenced_before_and_after_claim() {
+    use crate::{
+        models::assistant_conversation::GallerySkillState,
+        services::assistant_skill_templates as gallery,
+    };
+
+    let (state, calls, server) = setup("gallery_pin_fences").await;
+    enable_gallery(&state, true).await;
+    let agents = state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME);
+    for mutation in [
+        doc! {"$set": {"skills.0.version": "99.0"}},
+        doc! {"$set": {"skills.0.disabled": true}},
+        doc! {"$set": {"skills": []}},
+    ] {
+        let row = queue_gallery(&state).await;
+        agents
+            .update_one(doc! {"_id": &row.agent_id}, mutation)
+            .await
+            .unwrap();
+        wake(&state, OWNER, &row.id).await;
+        let drained = idle_row(&state, &row.id).await;
+        assert!(drained.pending_events.is_empty());
+        assert_eq!(
+            drained.gallery_skill.unwrap().state,
+            GallerySkillState::Unavailable
+        );
+        assert!(transcript(&state, &row.id).await.is_empty());
+        assert!(calls.lock().await.is_empty());
+        agents
+            .update_one(doc! {"_id": &row.agent_id}, doc! {"$set": {"skills": []}})
+            .await
+            .unwrap();
+    }
+
+    let row = queue_gallery(&state).await;
+    let pause = crate::test_utils::install_admission_pause(&state.db);
+    let waking = {
+        let state = state.clone();
+        let id = row.id.clone();
+        tokio::spawn(async move { wake(&state, OWNER, &id).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), pause.entered.notified())
+        .await
+        .unwrap();
+    let claimed = engine::get(&state.db, OWNER, &row.id).await.unwrap();
+    let turn = claimed.active_turn.as_ref().unwrap();
+    let pin = &claimed.gallery_skill.as_ref().unwrap().reference;
+    agents
+        .update_one(
+            doc! {"_id": &row.agent_id},
+            doc! {"$set": {"skills.0.sha256": "different"}},
+        )
+        .await
+        .unwrap();
+    let agent = team::agent_for_conversation(&state.db, &claimed)
+        .await
+        .unwrap();
+    assert!(matches!(
+        gallery::verify_opening_pin(&state.db, &row.id, &turn.turn_id, &agent, &pin.skill_id).await,
+        Err(AppError::SkillRead(_))
+    ));
+    pause.resume.notify_one();
+    waking.await.unwrap();
+    let settled = idle_row(&state, &row.id).await;
+    assert!(settled.pending_events.is_empty());
+    assert!(calls.lock().await.is_empty());
+    assert!(
+        transcript(&state, &row.id)
+            .await
+            .iter()
+            .any(|message| message.error_code.as_deref() == Some("gallery_skill_unavailable"))
+    );
+    server.abort();
+    crate::test_utils::drop_test_database(&state.db).await;
+}
+
+#[tokio::test]
+async fn gallery_cancel_and_claim_have_one_winner() {
+    use crate::{
+        models::assistant_conversation::GallerySkillState,
+        services::assistant_skill_templates as gallery,
+    };
+
+    let (state, _, server) = setup("gallery_cancel_race").await;
+    for _ in 0..3 {
+        let row = queue_gallery(&state).await;
+        let (admission, cancellation) = tokio::join!(
+            engine::begin_turn(
+                &state.db,
+                OWNER,
+                event_turn(&row.id),
+                &state.encryption_keys
+            ),
+            gallery::cancel_queued(&state.db, &row),
+        );
+        let cancelled = cancellation.unwrap();
+        assert_eq!(admission.is_ok(), !cancelled);
+        let row = engine::get(&state.db, OWNER, &row.id).await.unwrap();
+        assert!(row.pending_events.is_empty());
+        assert_eq!(row.active_turn.is_none(), cancelled);
+        assert_eq!(
+            row.gallery_skill.unwrap().state,
+            if cancelled {
+                GallerySkillState::Cancelled
+            } else {
+                GallerySkillState::Admitted
+            },
+        );
+    }
+    server.abort();
+    crate::test_utils::drop_test_database(&state.db).await;
+}
+
+#[tokio::test]
+async fn gallery_route_requires_first_party_human_flag_and_bounded_input() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt as _;
+
+    let (state, _, server) = setup("gallery_route_guards").await;
+    enable_gallery(&state, false).await;
+    let token = crate::crypto::jwt::generate_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &Uuid::parse_str(OWNER).unwrap(),
+        "",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let (_, private) = crate::routes::build_router();
+    let app = private.with_state(state.clone());
+    let request = |slug: &str, token: Option<&str>, body: Value| {
+        let mut request = Request::post(format!(
+            "/api/v1/assistant/nyxagent/skill-templates/{slug}/start"
+        ))
+        .header("content-type", "application/json");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        app.clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+    };
+    let slug = "research-paper-writing-rigor";
+    let valid = json!({"setup_id": "a".repeat(32)});
+    assert_eq!(
+        request(slug, None, valid.clone()).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(slug, Some(&token), valid.clone())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    enable_gallery(&state, true).await;
+    assert_eq!(
+        request("not-curated", Some(&token), valid.clone())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(slug, Some(&token), json!({"setup_id":"bad"}))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        request(
+            slug,
+            Some(&token),
+            json!({"setup_id":"a".repeat(32),"text":"extra"})
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let mut delegated = test_auth_user(OWNER);
+    delegated.oauth_client_id = Some(Uuid::new_v4().to_string());
+    assert!(matches!(
+        super::super::agent_skills::start_template(
+            State(state.clone()), delegated, Path(slug.into()),
+            Json(serde_json::from_value(valid).unwrap()),
+        ).await,
+        Err(error) if error.is_forbidden()
+    ));
+    assert_eq!(
+        state
+            .db
+            .collection::<AssistantConversation>(CONVERSATIONS)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    server.abort();
+    crate::test_utils::drop_test_database(&state.db).await;
+}
+
+#[tokio::test]
+async fn gallery_opening_pin_drift_never_falls_back_to_builtin_skill() {
+    use crate::{
+        errors::skill_read::SkillReadReason,
+        models::{
+            assistant_agent::COLLECTION_NAME as AGENTS,
+            assistant_system_skills::{AssistantSystemSkills, SystemSkill},
+        },
+        services::{assistant_system_skills_service as system, feature_flag_service as flags},
+    };
+    let (state, calls, server) = setup("gallery_builtin_pin_drift").await;
+    let queued = queue_gallery(&state).await;
+    let row = engine::begin_turn(
+        &state.db,
+        OWNER,
+        event_turn(&queued.id),
+        &state.encryption_keys,
+    )
+    .await
+    .unwrap();
+    let chat = chat_for(&state, &row).await;
+    let launch = row.gallery_skill.as_ref().unwrap();
+    let mut builtin = launch.reference.clone();
+    builtin.version = "99.0".into();
+    builtin.sha256 = "b".repeat(64);
+    state
+        .db
+        .collection(crate::models::assistant_system_skills::COLLECTION_NAME)
+        .insert_one(AssistantSystemSkills {
+            id: crate::models::assistant_system_skills::DOCUMENT_ID.into(),
+            revision: 1,
+            skills: vec![SystemSkill {
+                reference: builtin.clone(),
+                description: "Built-in guidance".into(),
+                size_bytes: 1,
+            }],
+            updated_by: OWNER.into(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    flags::set_platform_override(
+        &state.db,
+        flags::SYSTEM_SKILLS_FLAG_KEY,
+        &flags::FlagTarget::Global,
+        true,
+        OWNER,
+    )
+    .await
+    .unwrap();
+    assert!(system::enabled(&state.db, OWNER).await.unwrap());
+    let agents = state.db.collection::<bson::Document>(AGENTS);
+    for pins in [
+        vec![],
+        vec![builtin],
+        vec![crate::models::catalog_skill_revision::SkillReference {
+            name: "renamed-pin".into(),
+            version: "99.0".into(),
+            ..launch.reference.clone()
+        }],
+    ] {
+        agents
+            .update_one(
+                doc! {"_id": &row.agent_id},
+                doc! {"$set": {"skills": bson::to_bson(&pins).unwrap()}},
+            )
+            .await
+            .unwrap();
+        let agent = team::agent_for_conversation(&state.db, &row).await.unwrap();
+        let context = system::for_person(&state.db, OWNER, false)
+            .await
+            .unwrap()
+            .unwrap();
+        for selector in [&launch.slug, &launch.reference.skill_id] {
+            // With the pin removed the built-in is otherwise a valid fallback.
+            if pins.is_empty() {
+                assert_eq!(
+                    system::resolve(&agent, Some(&context), selector)
+                        .unwrap()
+                        .version,
+                    "99.0"
+                );
+            }
+            assert!(matches!(
+                super::super::agent_skills::dispatch(
+                    &state,
+                    &chat,
+                    "skill_read",
+                    &json!({"skill": selector})
+                )
+                .await,
+                Err(AppError::SkillRead(SkillReadReason::PinnedVersionMismatch))
+            ));
+        }
+    }
+    assert!(calls.lock().await.is_empty());
+    server.abort();
+    crate::test_utils::drop_test_database(&state.db).await;
+}
+
+#[tokio::test]
+async fn gallery_thread_is_never_adopted_as_the_regular_home() {
+    let (state, _, server) = setup("gallery_home_not_adopted").await;
+    let gallery = queue_gallery(&state).await;
+    let agent = team::ensure_nyxbot(&state.db, OWNER).await.unwrap();
+    assert!(agent.home_conversation_id.is_none());
+    let home = team::home_thread_for(&state.db, &state.encryption_keys, OWNER, &agent)
+        .await
+        .unwrap();
+    assert_ne!(home.id, gallery.id);
+    assert!(home.gallery_skill.is_none());
+    assert!(home.pending_events.is_empty());
+    let agents = state
+        .db
+        .collection::<crate::models::assistant_agent::AssistantAgent>(
+            crate::models::assistant_agent::COLLECTION_NAME,
+        );
+    // A stale pointer must also pass the regular-home filter on every lookup.
+    agents
+        .update_one(
+            doc! {"_id": &agent.id},
+            doc! {"$set": {"home_conversation_id": &gallery.id}},
+        )
+        .await
+        .unwrap();
+    let agent = team::ensure_nyxbot(&state.db, OWNER).await.unwrap();
+    let again = team::home_thread_for(&state.db, &state.encryption_keys, OWNER, &agent)
+        .await
+        .unwrap();
+    assert_eq!(again.id, home.id);
+    assert_eq!(
+        team::ensure_nyxbot(&state.db, OWNER)
+            .await
+            .unwrap()
+            .home_conversation_id
+            .as_deref(),
+        Some(home.id.as_str())
+    );
+    server.abort();
+    crate::test_utils::drop_test_database(&state.db).await;
 }

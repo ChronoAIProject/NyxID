@@ -396,6 +396,7 @@ async fn get_active_telegram_widget_provider(
 }
 
 fn ensure_oauth_provider_configured(provider: &ProviderConfig) -> AppResult<()> {
+    super::apex_oauth_service::validate_method(provider)?;
     // URLs are always required regardless of credential mode
     if provider.authorization_url.is_none() || provider.token_url.is_none() {
         return Err(AppError::BadRequest(
@@ -407,7 +408,7 @@ fn ensure_oauth_provider_configured(provider: &ProviderConfig) -> AppResult<()> 
     // For "admin" (default), admin-level credentials are also required
     if provider.credential_mode != "user"
         && provider.credential_mode != "both"
-        && (provider.client_id_encrypted.is_none() || provider.client_secret_encrypted.is_none())
+        && !user_credentials_service::provider_has_admin_oauth_credentials(provider)
     {
         return Err(AppError::BadRequest(
             OAUTH_PROVIDER_NOT_CONFIGURED_MESSAGE.to_string(),
@@ -985,9 +986,16 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
         connection_id,
     )
     .await?;
-    let default_scopes = google_product
-        .map(|product| product.default_scopes())
-        .or_else(|| provider.default_scopes.clone());
+    let apex_resource =
+        super::apex_oauth_service::connection_resource(db, &provider, connection_id).await?;
+    let default_scopes = apex_resource
+        .as_ref()
+        .map(|r| r.default_scopes.clone())
+        .or_else(|| {
+            google_product
+                .map(|product| product.default_scopes())
+                .or_else(|| provider.default_scopes.clone())
+        });
     let scope_param = provider
         .supports_oauth_scopes
         .then(|| resolve_scope_param(default_scopes.as_ref(), additional_scopes, scope_override))
@@ -1048,6 +1056,12 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
         .await?;
     }
 
+    let mut apex_issuing_app =
+        super::apex_oauth_service::issuing_app(&provider, &resolved.client_id)?;
+    super::apex_oauth_service::validate_scopes(apex_resource.as_ref(), scope_param.as_deref())?;
+    if let (Some(app), Some(resource)) = (&mut apex_issuing_app, &apex_resource) {
+        app.catalog_service_id = Some(resource.catalog_service_id.clone());
+    }
     let client_id = resolved.client_id;
 
     if flow_kind == Some(OAuthFlowKind::ChatConnect) && connection_id.is_none() {
@@ -1085,6 +1099,8 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
 
     let launch_proof = Zeroizing::new(crate::crypto::token::generate_random_token());
     let mut oauth_state = OAuthState {
+        apex_issuing_app,
+        apex_revision: provider.client_assertion.as_ref().map(|c| c.revision),
         launch_proof_hash: Some(crate::crypto::token::hash_token(&launch_proof)),
         pending_callback: None,
         history_context: crate::services::service_history::context::current(),
@@ -1322,7 +1338,10 @@ pub(crate) async fn request_device_code_with_audit(
         .await?
         .ok_or_else(|| AppError::NotFound("Provider not found or inactive".to_string()))?;
 
-    if provider.provider_type != "device_code" {
+    if provider.provider_type != "device_code"
+        || provider.token_endpoint_auth_method == "private_key_jwt"
+        || provider.apex_profile.is_some()
+    {
         return Err(AppError::BadRequest(
             "This provider does not use the device code flow".to_string(),
         ));
@@ -1468,6 +1487,8 @@ pub(crate) async fn request_device_code_with_audit(
     let expires_at = now + Duration::seconds(expires_in);
 
     let mut oauth_state = OAuthState {
+        apex_issuing_app: None,
+        apex_revision: None,
         launch_proof_hash: None,
         pending_callback: None,
         history_context: crate::services::service_history::context::current(),
@@ -1659,6 +1680,11 @@ pub(crate) async fn poll_device_code_with_audit(
         .await?
         .ok_or_else(|| AppError::NotFound("Provider not found".to_string()))?;
 
+    if provider.token_endpoint_auth_method == "private_key_jwt" || provider.apex_profile.is_some() {
+        return Err(AppError::BadRequest(
+            "Signed APEX clients do not support device-code grants".into(),
+        ));
+    }
     let device_token_url = provider.device_token_url.as_ref().ok_or_else(|| {
         AppError::Internal("Device code provider missing device_token_url".to_string())
     })?;
@@ -2410,6 +2436,14 @@ pub(crate) async fn complete_claimed_oauth_callback(
         .await?
     };
 
+    let apex_resource = super::apex_oauth_service::connection_resource(
+        db,
+        &provider,
+        oauth_state.connection_id.as_deref(),
+    )
+    .await?;
+    super::apex_oauth_service::fence_completion(db, &provider, oauth_state, &resolved.client_id)
+        .await?;
     // Use the generic callback URL (must match what was sent in initiate)
     let callback_url = format!(
         "{}/api/v1/providers/callback",
@@ -2417,26 +2451,13 @@ pub(crate) async fn complete_claimed_oauth_callback(
     );
 
     // Exchange code for tokens
-    let use_basic_auth = provider.token_endpoint_auth_method == "client_secret_basic";
-    let mut params = zeroize::Zeroizing::new(vec![
+    let params = zeroize::Zeroizing::new(vec![
         ("grant_type".to_string(), "authorization_code".to_string()),
         ("code".to_string(), code.to_string()),
         ("redirect_uri".to_string(), callback_url),
     ]);
 
-    if use_basic_auth {
-        // client_id still needed in body for some providers even with Basic Auth
-        // but credentials go in the Authorization header
-    } else {
-        params.push(oauth_flow::client_id_form_field(
-            &provider,
-            &resolved.client_id,
-        ));
-        if let Some(ref secret) = resolved.client_secret {
-            params.push(("client_secret".to_string(), secret.to_string()));
-        }
-    }
-
+    let mut trailing = zeroize::Zeroizing::new(Vec::new());
     if let Some(encrypted_verifier) = oauth_state.code_verifier.as_deref() {
         let verifier = super::oauth_state_record_service::decrypt(
             encryption_keys,
@@ -2445,22 +2466,13 @@ pub(crate) async fn complete_claimed_oauth_callback(
             encrypted_verifier,
         )
         .await?;
-        params.push(("code_verifier".to_string(), verifier.to_string()));
+        trailing.push(("code_verifier".to_string(), verifier.to_string()));
     }
 
     // SEC-H2: Use no-redirect client for token exchange
-    let mut request = oauth_flow::token_request(&provider, token_url, &params)?;
-    if use_basic_auth {
-        let (username, password) = oauth_flow::token_basic_auth_credentials(
-            &provider,
-            &resolved.client_id,
-            resolved
-                .client_secret
-                .as_ref()
-                .map(|secret| secret.as_str()),
-        )?;
-        request = request.basic_auth(username, password);
-    }
+    let request = super::oauth_client_auth::token_request_with_trailing_params(
+        &provider, &resolved, token_url, &params, &trailing,
+    )?;
     let attempt = super::personal_erasure_service::issuance::begin(
         db,
         &lifecycle_owner,
@@ -2550,9 +2562,13 @@ pub(crate) async fn complete_claimed_oauth_callback(
         };
 
         let refresh_token = token_payload["refresh_token"].as_str();
-        let expires_in = oauth_flow::token_expires_in(&provider, token_payload);
+        let expires_in = oauth_flow::token_expires_in(&provider, token_payload).or_else(||provider.apex_profile.as_ref().and_then(|p|p.token_lifetime_secs));
+        if provider.apex_profile.is_some() && expires_in.is_none_or(|s|s<=0 || s>86400) { return Err(super::apex_oauth_service::reconnect()); }
         let scope = token_payload["scope"].as_str();
 
+        super::apex_oauth_service::validate_scopes(apex_resource.as_ref(),scope)?;
+        super::apex_oauth_service::fence_completion(db,&provider,oauth_state,&resolved.client_id).await?;
+        let issuing_app = oauth_state.apex_issuing_app.clone();
         let token_expires_at = expires_in.map(|secs| now + Duration::seconds(secs));
 
         // Branch on connection_id (set by `initiate_oauth_connect` when the
@@ -2569,7 +2585,7 @@ pub(crate) async fn complete_claimed_oauth_callback(
                 let nonce = oauth_state.attempt_nonce.as_deref().ok_or_else(|| {
                     AppError::BadRequest("Invalid chat OAuth attempt".to_string())
                 })?;
-                let wrote = super::personal_erasure_service::issuance::installing(&attempt, crate::services::user_api_key_service::write_chat_oauth_tokens_to_key(
+                let wrote = super::personal_erasure_service::issuance::installing(&attempt, crate::services::user_api_key_service::write_chat_oauth_tokens_to_key_with_issuing_app(
                     db,
                     encryption_keys,
                     conn_id,
@@ -2579,6 +2595,7 @@ pub(crate) async fn complete_claimed_oauth_callback(
                     scope,
                     token_expires_at,
                     Some(resolved.app_source),
+                issuing_app.as_ref(),
                 ))
                 .await?;
                 if !wrote {
@@ -2587,7 +2604,7 @@ pub(crate) async fn complete_claimed_oauth_callback(
                     ));
                 }
             } else {
-                super::personal_erasure_service::issuance::installing(&attempt, crate::services::user_api_key_service::write_oauth_tokens_to_key(
+                super::personal_erasure_service::issuance::installing(&attempt, crate::services::user_api_key_service::write_oauth_tokens_to_key_with_issuing_app(
                 db,
                 encryption_keys,
                 conn_id,
@@ -2596,6 +2613,7 @@ pub(crate) async fn complete_claimed_oauth_callback(
                 scope,
                 token_expires_at,
                 Some(resolved.app_source),
+                issuing_app.as_ref(),
             ))
             .await
             .inspect_err(|e| {
@@ -3042,6 +3060,22 @@ async fn refresh_user_api_key_under_lease(
         .await?
         .ok_or_else(|| AppError::Internal("Provider config not found for refresh".to_string()))?;
 
+    if let Some(profile) = &provider.apex_profile {
+        if !provider.is_active {
+            return Err(super::apex_oauth_service::reconnect());
+        }
+        super::apex_oauth_service::validate_token(db, Some(encryption_keys), &provider, api_key)
+            .await?;
+        super::apex_oauth_service::connection_resource(
+            db,
+            &provider,
+            api_key.connection_id.as_deref(),
+        )
+        .await?;
+        if !profile.refresh_supported || api_key.refresh_token_encrypted.is_none() {
+            return Err(super::apex_oauth_service::reconnect());
+        }
+    }
     let token_url = provider.token_url.as_ref().ok_or_else(|| {
         AppError::Internal("OAuth provider missing token_url for refresh".to_string())
     })?;
@@ -3052,37 +3086,21 @@ async fn refresh_user_api_key_under_lease(
         api_key,
     )
     .await?;
-    let client_id = &credentials.client_id;
-    let client_secret = &credentials.client_secret;
     let enc_refresh = api_key
         .refresh_token_encrypted
         .as_deref()
         .ok_or_else(|| AppError::Internal("UserApiKey missing refresh token".into()))?;
-    let refresh_token = super::credential_record_service::CredentialRecord::key(api_key)
-        .text(encryption_keys, "refresh_token_encrypted", enc_refresh)
-        .await?;
+    let refresh_token =
+        super::credential_record_service::CredentialRecord::key_with_apex_admission(api_key)
+            .text(encryption_keys, "refresh_token_encrypted", enc_refresh)
+            .await?;
 
-    let use_basic_auth = provider.token_endpoint_auth_method == "client_secret_basic";
-    let mut params = zeroize::Zeroizing::new(vec![
+    let params = zeroize::Zeroizing::new(vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("refresh_token".to_string(), refresh_token.to_string()),
     ]);
-    if !use_basic_auth {
-        params.push(oauth_flow::client_id_form_field(&provider, client_id));
-        if let Some(secret) = client_secret {
-            params.push(("client_secret".to_string(), secret.to_string()));
-        }
-    }
-
-    let mut request = oauth_flow::token_request(&provider, token_url, &params)?;
-    if use_basic_auth {
-        let (username, password) = oauth_flow::token_basic_auth_credentials(
-            &provider,
-            client_id,
-            client_secret.as_deref().map(String::as_str),
-        )?;
-        request = request.basic_auth(username, password);
-    }
+    let request =
+        super::oauth_client_auth::token_request(&provider, &credentials, token_url, &params)?;
 
     let lifecycle_owner = super::erasure_admission::credential_owner(db, &api_key.user_id).await?;
     let attempt = super::personal_erasure_service::issuance::begin(
@@ -3239,8 +3257,32 @@ async fn refresh_user_api_key_under_lease(
         AppError::Internal("Missing access_token in refresh response".to_string())
     })?;
     let new_refresh_token = payload["refresh_token"].as_str();
-    let expires_in = oauth_flow::token_expires_in(&provider, payload);
+    let expires_in = oauth_flow::token_expires_in(&provider, payload).or_else(|| {
+        provider
+            .apex_profile
+            .as_ref()
+            .and_then(|p| p.token_lifetime_secs)
+    });
     let new_scope = payload["scope"].as_str();
+    let apex_resource = super::apex_oauth_service::connection_resource(
+        db,
+        &provider,
+        api_key.connection_id.as_deref(),
+    )
+    .await?;
+    super::apex_oauth_service::validate_scopes(apex_resource.as_ref(), new_scope)?;
+    if provider.apex_profile.is_some() {
+        if expires_in.is_none_or(|s| s <= 0 || s > 86400) {
+            return Err(super::apex_oauth_service::reconnect());
+        }
+        let live = super::provider_service::get_provider(db, &provider.id).await?;
+        if !live.is_active
+            || super::apex_oauth_service::revision(&live)
+                != super::apex_oauth_service::revision(&provider)
+        {
+            return Err(super::apex_oauth_service::reconnect());
+        }
+    }
     let now = Utc::now();
 
     use super::credential_record_service as records;
@@ -3275,6 +3317,26 @@ async fn refresh_user_api_key_under_lease(
             "observed_at": bson::DateTime::from_chrono(now),
         },
     };
+    if let Some(app) = api_key
+        .oauth_app_observation
+        .as_ref()
+        .and_then(|o| o.issuing_app.as_ref())
+    {
+        let mut app = app.clone();
+        app.configuration_revision = provider
+            .client_assertion
+            .as_ref()
+            .ok_or_else(super::apex_oauth_service::reconnect)?
+            .revision;
+        set_doc
+            .get_document_mut("oauth_app_observation")
+            .map_err(|_| AppError::Internal("Missing OAuth observation".into()))?
+            .insert(
+                "issuing_app",
+                bson::to_bson(&app)
+                    .map_err(|_| AppError::Internal("Invalid issuing app".into()))?,
+            );
+    }
     if let Some(exp) = expires_in {
         let new_expires = now + Duration::seconds(exp);
         set_doc.insert("expires_at", bson::DateTime::from_chrono(new_expires));
@@ -3626,6 +3688,9 @@ async fn materialize_active_provider_token(
     token: UserProviderToken,
     notifier: Option<&ConnectionExpiryNotifier>,
 ) -> AppResult<DecryptedProviderToken> {
+    if super::apex_oauth_service::provider_is_managed(db, provider_id).await? {
+        return Err(super::apex_oauth_service::reconnect());
+    }
     // Update last_used_at
     let now = Utc::now();
     db.collection::<UserProviderToken>(COLLECTION_NAME)
@@ -3896,6 +3961,7 @@ mod tests {
     use crate::models::oauth_state::{COLLECTION_NAME as OAUTH_STATES, OAuthState};
     use crate::models::provider_config::ProviderConfig;
     use crate::models::user_provider_token::UserProviderToken;
+    use crate::services::credential_record_service::fixtures;
     use crate::services::oauth_flow;
     use chrono::Utc;
     use mongodb::bson::{self, Bson};
@@ -3915,6 +3981,8 @@ mod tests {
         let provider_id = uuid::Uuid::new_v4().to_string();
         db.collection::<OAuthState>(OAUTH_STATES)
             .insert_one(OAuthState {
+                apex_issuing_app: None,
+                apex_revision: None,
                 launch_proof_hash: None,
                 pending_callback: None,
                 id: state_id.clone(),
@@ -3983,6 +4051,10 @@ mod tests {
 
     fn make_provider(provider_type: &str) -> ProviderConfig {
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "provider-1".to_string(),
             slug: "telegram".to_string(),
@@ -4622,8 +4694,11 @@ mod tests {
             .unwrap();
         let server = MockServer::start().await;
         provider.token_url = Some(format!("{}/v1/oauth/token", server.uri()));
-        provider.client_id_encrypted = Some(enc.encrypt(b"client-id").await.unwrap());
-        provider.client_secret_encrypted = Some(enc.encrypt(b"client-secret").await.unwrap());
+        provider.client_id_encrypted =
+            Some(fixtures::provider(&provider.id, "client_id_encrypted", b"client-id").await);
+        provider.client_secret_encrypted = Some(
+            fixtures::provider(&provider.id, "client_secret_encrypted", b"client-secret").await,
+        );
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .replace_one(doc! { "_id": &provider.id }, &provider)
             .await
@@ -4636,7 +4711,7 @@ mod tests {
         for (index, fixture) in fixtures.iter().enumerate() {
             for multi_connection in [false, true] {
                 server.reset().await;
-                let key = insert_pending_user_api_key(&db, &enc, &provider.id, None, None).await;
+                let key = insert_pending_user_api_key(&db, &provider.id, None, None).await;
                 db.collection::<UserApiKey>(USER_API_KEYS).update_one(doc! { "_id": &key.id }, doc! {
                     "$set": { "refresh_token_encrypted": bson::Bson::Null, "token_scopes": bson::Bson::Null, "expires_at": bson::Bson::Null }
                 }).await.unwrap();
@@ -4819,8 +4894,11 @@ mod tests {
                 .await
                 .unwrap();
             provider.token_url = Some(format!("{}/token", server.uri()));
-            provider.client_id_encrypted = Some(enc.encrypt(b"client-id").await.unwrap());
-            provider.client_secret_encrypted = Some(enc.encrypt(b"client-secret").await.unwrap());
+            provider.client_id_encrypted =
+                Some(fixtures::provider(&provider.id, "client_id_encrypted", b"client-id").await);
+            provider.client_secret_encrypted = Some(
+                fixtures::provider(&provider.id, "client_secret_encrypted", b"client-secret").await,
+            );
             db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
                 .replace_one(doc! { "_id": &provider.id }, &provider)
                 .await
@@ -4830,7 +4908,6 @@ mod tests {
                 server.reset().await;
                 let key = insert_pending_user_api_key(
                     &db,
-                    &enc,
                     &provider.id,
                     byo.then_some("byo-client"),
                     byo.then_some("byo-secret"),
@@ -5058,9 +5135,10 @@ mod tests {
             let mut provider = make_test_provider(
                 &Uuid::new_v4().to_string(),
                 &format!("{}/token", server.uri()),
-                Some(enc.encrypt(b"client-id").await.unwrap()),
-                Some(enc.encrypt(b"client-secret").await.unwrap()),
-            );
+                Some(b"client-id"),
+                Some(b"client-secret"),
+            )
+            .await;
             provider.slug = slug.into();
             provider.authorization_nonce_required = true;
             if slug == "stripe" {
@@ -5095,7 +5173,7 @@ mod tests {
                 .expect(2)
                 .mount(&server)
                 .await;
-            let key = insert_pending_user_api_key(&db, &enc, &provider.id, None, None).await;
+            let key = insert_pending_user_api_key(&db, &provider.id, None, None).await;
             db.collection::<UserApiKey>(USER_API_KEYS)
                 .update_one(
                     doc! { "_id": &key.id },
@@ -5140,7 +5218,6 @@ mod tests {
             assert_eq!(refreshed.credential_epoch, key.credential_epoch);
 
             let mut legacy = make_oauth_token(
-                &enc,
                 &Uuid::new_v4().to_string(),
                 &provider.id,
                 "old-access",
@@ -5148,8 +5225,15 @@ mod tests {
                 None,
             )
             .await;
-            legacy.refresh_token_encrypted =
-                Some(enc.encrypt(b"stored-refresh-token").await.unwrap());
+            legacy.refresh_token_encrypted = Some(
+                fixtures::token(
+                    &legacy.id,
+                    &legacy.user_id,
+                    "refresh_token_encrypted",
+                    b"stored-refresh-token",
+                )
+                .await,
+            );
             insert_test_token(&db, &legacy).await;
             assert_eq!(
                 oauth_flow::refresh_oauth_token(&db, &enc, &legacy)
@@ -5246,7 +5330,8 @@ mod tests {
                     "https://example.com/token",
                     None,
                     None,
-                );
+                )
+                .await;
                 provider.slug = if source == "named-lark" {
                     "lark"
                 } else {
@@ -5273,8 +5358,11 @@ mod tests {
                 format!("{}/token", server.uri())
             });
             provider.credential_mode = "admin".into();
-            provider.client_id_encrypted = Some(enc.encrypt(b"client-id").await.unwrap());
-            provider.client_secret_encrypted = Some(enc.encrypt(b"client-secret").await.unwrap());
+            provider.client_id_encrypted =
+                Some(fixtures::provider(&provider.id, "client_id_encrypted", b"client-id").await);
+            provider.client_secret_encrypted = Some(
+                fixtures::provider(&provider.id, "client_secret_encrypted", b"client-secret").await,
+            );
             let mut document = bson::to_document(&provider).unwrap();
             document.remove("token_request_encoding");
             db.collection::<bson::Document>(PROVIDER_CONFIGS)
@@ -5305,7 +5393,6 @@ mod tests {
                     .mount(&server)
                     .await;
                 let mut token = make_oauth_token(
-                    &enc,
                     &Uuid::new_v4().to_string(),
                     &provider.id,
                     "old-access",
@@ -5313,7 +5400,15 @@ mod tests {
                     None,
                 )
                 .await;
-                token.refresh_token_encrypted = Some(enc.encrypt(b"stored-refresh").await.unwrap());
+                token.refresh_token_encrypted = Some(
+                    fixtures::token(
+                        &token.id,
+                        &token.user_id,
+                        "refresh_token_encrypted",
+                        b"stored-refresh",
+                    )
+                    .await,
+                );
                 insert_test_token(&db, &token).await;
                 assert_eq!(
                     oauth_flow::refresh_oauth_token(&db, &enc, &token)
@@ -5385,7 +5480,7 @@ mod tests {
                 .ends_with("/api/v1/catalog-specs/notion/openapi.json")
         );
         let provider_id = catalog.provider_config_id.as_deref().unwrap();
-        let key = insert_pending_user_api_key(&db, &enc, provider_id, None, None).await;
+        let key = insert_pending_user_api_key(&db, provider_id, None, None).await;
         let endpoint = crate::test_utils::test_user_endpoint(
             &Uuid::new_v4().to_string(),
             &key.user_id,
@@ -5564,9 +5659,10 @@ mod tests {
         let mut provider = make_test_provider(
             &Uuid::new_v4().to_string(),
             "https://example.com/token",
-            Some(enc.encrypt(b"client-id").await.unwrap()),
-            Some(enc.encrypt(b"client-secret").await.unwrap()),
-        );
+            Some(b"client-id"),
+            Some(b"client-secret"),
+        )
+        .await;
         provider.authorization_nonce_required = true;
         provider.authorization_url = Some("https://example.com/authorize?audience=api".into());
         provider.default_scopes = Some(vec!["hubstaff:read".into()]);
@@ -5580,7 +5676,7 @@ mod tests {
             .insert_one(&provider)
             .await
             .unwrap();
-        let key = insert_pending_user_api_key(&db, &enc, &provider.id, None, None).await;
+        let key = insert_pending_user_api_key(&db, &provider.id, None, None).await;
         let link = Uuid::new_v4().to_string();
         let mut nonces = std::collections::HashSet::new();
         for chat in [false, true, true] {
@@ -5674,9 +5770,10 @@ mod tests {
                 let mut provider = make_test_provider(
                     &Uuid::new_v4().to_string(),
                     "https://example.com/token",
-                    Some(enc.encrypt(b"client-id").await.unwrap()),
-                    Some(enc.encrypt(b"client-secret").await.unwrap()),
-                );
+                    Some(b"client-id"),
+                    Some(b"client-secret"),
+                )
+                .await;
                 provider.slug = slug.into();
                 provider.supports_pkce = slug != "stripe";
                 provider.supports_oauth_scopes = slug != "stripe";
@@ -5803,9 +5900,10 @@ mod tests {
             let mut provider = make_test_provider(
                 &Uuid::new_v4().to_string(),
                 "https://example.com/token",
-                Some(enc.encrypt(b"client-id").await.unwrap()),
-                Some(enc.encrypt(b"client-secret").await.unwrap()),
-            );
+                Some(b"client-id"),
+                Some(b"client-secret"),
+            )
+            .await;
             provider.authorization_url = Some(endpoint.into());
             provider.client_id_param_name = Some("nonce".into());
             db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
@@ -5852,9 +5950,10 @@ mod tests {
             let mut provider = make_test_provider(
                 &Uuid::new_v4().to_string(),
                 "https://example.com/token",
-                Some(enc.encrypt(b"client-id").await.unwrap()),
-                Some(enc.encrypt(b"client-secret").await.unwrap()),
-            );
+                Some(b"client-id"),
+                Some(b"client-secret"),
+            )
+            .await;
             provider.authorization_nonce_required = true;
             provider.authorization_url = Some(endpoint.into());
             provider.client_id_param_name = param.map(str::to_string);
@@ -5862,7 +5961,7 @@ mod tests {
                 .insert_one(&provider)
                 .await
                 .unwrap();
-            let key = insert_pending_user_api_key(&db, &enc, &provider.id, None, None).await;
+            let key = insert_pending_user_api_key(&db, &provider.id, None, None).await;
             let before = db
                 .collection::<bson::Document>(USER_API_KEYS)
                 .find_one(doc! { "_id": &key.id })
@@ -5918,9 +6017,10 @@ mod tests {
             let mut provider = make_test_provider(
                 &Uuid::new_v4().to_string(),
                 &format!("{}/token", server.uri()),
-                Some(enc.encrypt(b"client-id").await.unwrap()),
-                Some(enc.encrypt(b"client-secret").await.unwrap()),
-            );
+                Some(b"client-id"),
+                Some(b"client-secret"),
+            )
+            .await;
             provider.authorization_nonce_required = !legacy;
             db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
                 .insert_one(&provider)
@@ -6027,13 +6127,25 @@ mod tests {
         }
     }
 
-    fn make_test_provider(
+    async fn make_test_provider(
         id: &str,
         token_url: &str,
-        client_id_encrypted: Option<Vec<u8>>,
-        client_secret_encrypted: Option<Vec<u8>>,
+        client_id: Option<&[u8]>,
+        client_secret: Option<&[u8]>,
     ) -> ProviderConfig {
+        let client_id_encrypted = match client_id {
+            Some(value) => Some(fixtures::provider(id, "client_id_encrypted", value).await),
+            None => None,
+        };
+        let client_secret_encrypted = match client_secret {
+            Some(value) => Some(fixtures::provider(id, "client_secret_encrypted", value).await),
+            None => None,
+        };
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: id.to_string(),
             slug: "test-provider".to_string(),
@@ -6076,24 +6188,44 @@ mod tests {
 
     async fn insert_pending_user_api_key(
         db: &mongodb::Database,
-        encryption_keys: &crate::crypto::aes::EncryptionKeys,
         provider_config_id: &str,
         user_oauth_client_id: Option<&str>,
         user_oauth_client_secret: Option<&str>,
     ) -> UserApiKey {
         let connection_id = Uuid::new_v4().to_string();
         let key_id = Uuid::new_v4().to_string();
-        let refresh_enc = encryption_keys
-            .encrypt(b"stored-refresh-token")
-            .await
-            .unwrap();
-        let access_enc = encryption_keys.encrypt(b"stale-access").await.unwrap();
+        let owner = Uuid::new_v4().to_string();
+        let refresh_enc = fixtures::key(
+            &key_id,
+            &owner,
+            "refresh_token_encrypted",
+            b"stored-refresh-token",
+        )
+        .await;
+        let access_enc =
+            fixtures::key(&key_id, &owner, "access_token_encrypted", b"stale-access").await;
         let user_client_id_enc = match user_oauth_client_id {
-            Some(cid) => Some(encryption_keys.encrypt(cid.as_bytes()).await.unwrap()),
+            Some(cid) => Some(
+                fixtures::key(
+                    &key_id,
+                    &owner,
+                    "user_oauth_client_id_encrypted",
+                    cid.as_bytes(),
+                )
+                .await,
+            ),
             None => None,
         };
         let user_client_secret_enc = match user_oauth_client_secret {
-            Some(s) => Some(encryption_keys.encrypt(s.as_bytes()).await.unwrap()),
+            Some(s) => Some(
+                fixtures::key(
+                    &key_id,
+                    &owner,
+                    "user_oauth_client_secret_encrypted",
+                    s.as_bytes(),
+                )
+                .await,
+            ),
             None => None,
         };
         let now = Utc::now();
@@ -6102,7 +6234,7 @@ mod tests {
             oauth_app_observation: None,
             credential_source: None,
             id: key_id,
-            user_id: Uuid::new_v4().to_string(),
+            user_id: owner,
             label: "test-key".to_string(),
             credential_type: "oauth2".to_string(),
             credential_encrypted: None,
@@ -6160,18 +6292,13 @@ mod tests {
             }))
             .await;
         let provider_id = Uuid::new_v4().to_string();
-        let client_id = encryption_keys.encrypt(b"client-id").await.unwrap();
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
-            .insert_one(make_test_provider(
-                &provider_id,
-                &token_url,
-                Some(client_id),
-                None,
-            ))
+            .insert_one(
+                make_test_provider(&provider_id, &token_url, Some(b"client-id"), None).await,
+            )
             .await
             .unwrap();
-        let key =
-            insert_pending_user_api_key(&db, &encryption_keys, &provider_id, None, None).await;
+        let key = insert_pending_user_api_key(&db, &provider_id, None, None).await;
         let first_runtime = refresh_runtime("pod-a");
         let contender_observed = Arc::new(Notify::new());
         let second_runtime =
@@ -6243,26 +6370,27 @@ mod tests {
         )
         .await;
         let provider_id = Uuid::new_v4().to_string();
-        let client_id = encryption_keys.encrypt(b"client-id").await.unwrap();
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
-            .insert_one(make_test_provider(
-                &provider_id,
-                &token_url,
-                Some(client_id),
-                None,
-            ))
+            .insert_one(
+                make_test_provider(&provider_id, &token_url, Some(b"client-id"), None).await,
+            )
             .await
             .unwrap();
-        let stale =
-            insert_pending_user_api_key(&db, &encryption_keys, &provider_id, None, None).await;
-        let replacement_access = encryption_keys
-            .encrypt(b"replacement-access")
-            .await
-            .unwrap();
-        let replacement_refresh = encryption_keys
-            .encrypt(b"replacement-refresh")
-            .await
-            .unwrap();
+        let stale = insert_pending_user_api_key(&db, &provider_id, None, None).await;
+        let replacement_access = fixtures::key(
+            &stale.id,
+            &stale.user_id,
+            "access_token_encrypted",
+            b"replacement-access",
+        )
+        .await;
+        let replacement_refresh = fixtures::key(
+            &stale.id,
+            &stale.user_id,
+            "refresh_token_encrypted",
+            b"replacement-refresh",
+        )
+        .await;
         db.collection::<UserApiKey>(USER_API_KEYS)
             .update_one(
                 doc! { "_id": &stale.id },
@@ -6337,8 +6465,8 @@ mod tests {
         let revocation_server =
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let provider_id = Uuid::new_v4().to_string();
-        let client = keys.encrypt(b"client-id").await.unwrap();
-        let mut provider = make_test_provider(&provider_id, &token_url, Some(client), None);
+        let mut provider =
+            make_test_provider(&provider_id, &token_url, Some(b"client-id"), None).await;
         provider.revocation = Some(
             serde_json::from_value(serde_json::json!({
                 "style":"rfc7009", "url":&revocation_url, "auth":"none",
@@ -6350,7 +6478,7 @@ mod tests {
             .insert_one(provider)
             .await
             .unwrap();
-        let stale = insert_pending_user_api_key(&db, &keys, &provider_id, None, None).await;
+        let stale = insert_pending_user_api_key(&db, &provider_id, None, None).await;
         let refresh = super::refresh_user_api_key_under_lease(&db, &keys, &stale, None);
         let replace = async {
             entered.notified().await;
@@ -6538,18 +6666,13 @@ mod tests {
         )
         .await;
         let provider_id = Uuid::new_v4().to_string();
-        let client_id = encryption_keys.encrypt(b"client-id").await.unwrap();
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
-            .insert_one(make_test_provider(
-                &provider_id,
-                &token_url,
-                Some(client_id),
-                None,
-            ))
+            .insert_one(
+                make_test_provider(&provider_id, &token_url, Some(b"client-id"), None).await,
+            )
             .await
             .unwrap();
-        let stale =
-            insert_pending_user_api_key(&db, &encryption_keys, &provider_id, None, None).await;
+        let stale = insert_pending_user_api_key(&db, &provider_id, None, None).await;
         db.collection::<UserApiKey>(USER_API_KEYS)
             .update_one(
                 doc! { "_id": &stale.id },
@@ -6593,17 +6716,13 @@ mod tests {
         // legacy provider-level BYO credential row -> resolve_oauth_credentials
         // must prefer the BYO client, and initiation must pin it onto the key.
         let provider_id = Uuid::new_v4().to_string();
-        let plat_cid = encryption_keys
-            .encrypt(b"platform-client-id")
-            .await
-            .unwrap();
-        let plat_sec = encryption_keys.encrypt(b"platform-secret").await.unwrap();
         let mut provider = make_test_provider(
             &provider_id,
             "https://example.com/token",
-            Some(plat_cid),
-            Some(plat_sec),
-        );
+            Some(b"platform-client-id"),
+            Some(b"platform-secret"),
+        )
+        .await;
         provider.credential_mode = "both".to_string();
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
@@ -6611,24 +6730,33 @@ mod tests {
             .unwrap();
 
         // The connection placeholder carries NO embedded creds yet.
-        let key =
-            insert_pending_user_api_key(&db, &encryption_keys, &provider_id, None, None).await;
+        let key = insert_pending_user_api_key(&db, &provider_id, None, None).await;
         let user_id = key.user_id.clone();
         let connection_id = key.connection_id.clone().unwrap();
 
         // Legacy user-level BYO credential for (user, provider).
-        let byo_cid = encryption_keys
-            .encrypt(b"user-byo-client-id")
-            .await
-            .unwrap();
-        let byo_sec = encryption_keys.encrypt(b"user-byo-secret").await.unwrap();
+        let creds_id = Uuid::new_v4().to_string();
+        let byo_cid = fixtures::user_client(
+            &creds_id,
+            &user_id,
+            "client_id_encrypted",
+            b"user-byo-client-id",
+        )
+        .await;
+        let byo_sec = fixtures::user_client(
+            &creds_id,
+            &user_id,
+            "client_secret_encrypted",
+            b"user-byo-secret",
+        )
+        .await;
         db.collection::<crate::models::user_provider_credentials::UserProviderCredentials>(
             crate::models::user_provider_credentials::COLLECTION_NAME,
         )
         .insert_one(
             &crate::models::user_provider_credentials::UserProviderCredentials {
                 secret_context_versions: Default::default(),
-                id: Uuid::new_v4().to_string(),
+                id: creds_id,
                 user_id: user_id.clone(),
                 provider_config_id: provider_id.clone(),
                 client_id_encrypted: Some(byo_cid),
@@ -6705,17 +6833,13 @@ mod tests {
         let encryption_keys = test_encryption_keys();
 
         let provider_id = Uuid::new_v4().to_string();
-        let plat_cid = encryption_keys
-            .encrypt(b"platform-client-id")
-            .await
-            .unwrap();
-        let plat_sec = encryption_keys.encrypt(b"platform-secret").await.unwrap();
         let mut provider = make_test_provider(
             &provider_id,
             "https://example.com/token",
-            Some(plat_cid),
-            Some(plat_sec),
-        );
+            Some(b"platform-client-id"),
+            Some(b"platform-secret"),
+        )
+        .await;
         provider.credential_mode = "both".to_string();
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
@@ -6723,8 +6847,7 @@ mod tests {
             .unwrap();
 
         // Managed connection: no embedded BYO, pinned source = "platform".
-        let key =
-            insert_pending_user_api_key(&db, &encryption_keys, &provider_id, None, None).await;
+        let key = insert_pending_user_api_key(&db, &provider_id, None, None).await;
         db.collection::<UserApiKey>(USER_API_KEYS)
             .update_one(
                 doc! { "_id": &key.id },
@@ -6736,18 +6859,28 @@ mod tests {
 
         // The user ALSO has a legacy provider-level BYO row — "both" precedence
         // would pick this if the pin were not honored.
-        let byo_cid = encryption_keys
-            .encrypt(b"legacy-byo-client-id")
-            .await
-            .unwrap();
-        let byo_sec = encryption_keys.encrypt(b"legacy-byo-secret").await.unwrap();
+        let creds_id = Uuid::new_v4().to_string();
+        let byo_cid = fixtures::user_client(
+            &creds_id,
+            &key.user_id,
+            "client_id_encrypted",
+            b"legacy-byo-client-id",
+        )
+        .await;
+        let byo_sec = fixtures::user_client(
+            &creds_id,
+            &key.user_id,
+            "client_secret_encrypted",
+            b"legacy-byo-secret",
+        )
+        .await;
         db.collection::<crate::models::user_provider_credentials::UserProviderCredentials>(
             crate::models::user_provider_credentials::COLLECTION_NAME,
         )
         .insert_one(
             &crate::models::user_provider_credentials::UserProviderCredentials {
                 secret_context_versions: Default::default(),
-                id: Uuid::new_v4().to_string(),
+                id: creds_id,
                 user_id: key.user_id.clone(),
                 provider_config_id: provider_id.clone(),
                 client_id_encrypted: Some(byo_cid),
@@ -6819,17 +6952,13 @@ mod tests {
         // Provider now has a platform app (ops provisioned it after the user
         // connected with their own).
         let provider_id = Uuid::new_v4().to_string();
-        let plat_cid = encryption_keys
-            .encrypt(b"platform-client-id")
-            .await
-            .unwrap();
-        let plat_sec = encryption_keys.encrypt(b"platform-secret").await.unwrap();
         let mut provider = make_test_provider(
             &provider_id,
             "https://example.com/token",
-            Some(plat_cid),
-            Some(plat_sec),
-        );
+            Some(b"platform-client-id"),
+            Some(b"platform-secret"),
+        )
+        .await;
         provider.credential_mode = "both".to_string();
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
@@ -6839,7 +6968,6 @@ mod tests {
         // Existing BYO connection: embedded own-app creds + source pinned "byo".
         let key = insert_pending_user_api_key(
             &db,
-            &encryption_keys,
             &provider_id,
             Some("my-own-client-id"),
             Some("my-own-secret"),
@@ -6899,9 +7027,10 @@ mod tests {
         let mut provider = make_test_provider(
             &Uuid::new_v4().to_string(),
             "https://oauth2.googleapis.com/token",
-            Some(enc.encrypt(b"shared-client").await.unwrap()),
-            Some(enc.encrypt(b"shared-secret").await.unwrap()),
-        );
+            Some(b"shared-client"),
+            Some(b"shared-secret"),
+        )
+        .await;
         provider.slug = "google".into();
         provider.default_scopes = Some(vec!["openid".into(), "email".into(), "profile".into()]);
         provider.extra_auth_params = Some(HashMap::from([
@@ -6922,7 +7051,7 @@ mod tests {
             "api-google-slides",
         ] {
             let product = GoogleProduct::from_slug(slug).unwrap();
-            let key = insert_pending_user_api_key(&db, &enc, &provider.id, None, None).await;
+            let key = insert_pending_user_api_key(&db, &provider.id, None, None).await;
             let conn = key.connection_id.as_deref();
             let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
             catalog.id = Uuid::new_v4().to_string();
@@ -7107,9 +7236,10 @@ mod tests {
         let mut provider = make_test_provider(
             &Uuid::new_v4().to_string(),
             &format!("{}/token", server.uri()),
-            Some(enc.encrypt(b"shared-client").await.unwrap()),
-            Some(enc.encrypt(b"shared-secret").await.unwrap()),
-        );
+            Some(b"shared-client"),
+            Some(b"shared-secret"),
+        )
+        .await;
         provider.slug = "google".into();
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
@@ -7117,7 +7247,7 @@ mod tests {
             .unwrap();
 
         for slug in ["api-google-workspace", "api-google-gmail"] {
-            let key = insert_pending_user_api_key(&db, &enc, &provider.id, None, None).await;
+            let key = insert_pending_user_api_key(&db, &provider.id, None, None).await;
             let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
             catalog.id = Uuid::new_v4().to_string();
             catalog.slug = slug.into();
@@ -7236,15 +7366,16 @@ mod tests {
         let mut provider = make_test_provider(
             &Uuid::new_v4().to_string(),
             &token_url,
-            Some(enc.encrypt(b"shared-google-client").await.unwrap()),
-            Some(enc.encrypt(b"old-secret").await.unwrap()),
-        );
+            Some(b"shared-google-client"),
+            Some(b"old-secret"),
+        )
+        .await;
         provider.slug = "google".into();
         let providers = db.collection::<ProviderConfig>(PROVIDER_CONFIGS);
         providers.insert_one(&provider).await.unwrap();
         let mut keys = Vec::new();
         for _ in 0..2 {
-            keys.push(insert_pending_user_api_key(&db, &enc, &provider.id, None, None).await);
+            keys.push(insert_pending_user_api_key(&db, &provider.id, None, None).await);
         }
         providers
             .update_one(
@@ -7252,7 +7383,7 @@ mod tests {
                 doc! { "$set": {
                     "client_secret_encrypted": bson::Binary {
                         subtype: bson::spec::BinarySubtype::Generic,
-                        bytes: enc.encrypt(b"rotated-secret").await.unwrap(),
+                        bytes: fixtures::provider(&provider.id, "client_secret_encrypted", b"rotated-secret").await,
                     },
                 }},
             )
@@ -7298,14 +7429,13 @@ mod tests {
         // GitHub-slug provider, platform creds present, no BYO -> the platform
         // scope allowlist applies. `delete_repo` is off the list.
         let provider_id = Uuid::new_v4().to_string();
-        let plat_cid = encryption_keys.encrypt(b"gh-client-id").await.unwrap();
-        let plat_sec = encryption_keys.encrypt(b"gh-secret").await.unwrap();
         let mut provider = make_test_provider(
             &provider_id,
             "https://github.com/login/oauth/access_token",
-            Some(plat_cid),
-            Some(plat_sec),
-        );
+            Some(b"gh-client-id"),
+            Some(b"gh-secret"),
+        )
+        .await;
         provider.slug = "github".to_string();
         provider.default_scopes = Some(vec!["read:user".into(), "user:email".into()]);
         provider.credential_mode = "both".to_string();
@@ -7314,8 +7444,7 @@ mod tests {
             .insert_one(&provider)
             .await
             .unwrap();
-        let key =
-            insert_pending_user_api_key(&db, &encryption_keys, &provider_id, None, None).await;
+        let key = insert_pending_user_api_key(&db, &provider_id, None, None).await;
         let connection_id = key.connection_id.clone().unwrap();
 
         // A non-allowlisted scope is rejected before any redirect is built.
@@ -7408,15 +7537,14 @@ mod tests {
         // Provider-owned creds (codex/OpenAI scenario): provider has
         // client_id_encrypted, the UserApiKey does NOT carry BYO creds.
         let provider_id = Uuid::new_v4().to_string();
-        let admin_cid_enc = encryption_keys.encrypt(b"admin-client-id").await.unwrap();
-        let provider = make_test_provider(&provider_id, &token_url, Some(admin_cid_enc), None);
+        let provider =
+            make_test_provider(&provider_id, &token_url, Some(b"admin-client-id"), None).await;
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
             .await
             .unwrap();
 
-        let key =
-            insert_pending_user_api_key(&db, &encryption_keys, &provider_id, None, None).await;
+        let key = insert_pending_user_api_key(&db, &provider_id, None, None).await;
 
         let refreshed = super::refresh_user_api_key_in_place(&db, &encryption_keys, &key, None)
             .await
@@ -7473,7 +7601,7 @@ mod tests {
         // Lark scenario: provider has NO admin client_id; the UserApiKey
         // carries the user-provided OAuth client_id/secret.
         let provider_id = Uuid::new_v4().to_string();
-        let provider = make_test_provider(&provider_id, &token_url, None, None);
+        let provider = make_test_provider(&provider_id, &token_url, None, None).await;
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
             .await
@@ -7481,7 +7609,6 @@ mod tests {
 
         let key = insert_pending_user_api_key(
             &db,
-            &encryption_keys,
             &provider_id,
             Some("byo-client-id"),
             Some("byo-client-secret"),
@@ -7532,15 +7659,14 @@ mod tests {
         .await;
 
         let provider_id = Uuid::new_v4().to_string();
-        let admin_cid_enc = encryption_keys.encrypt(b"admin-client-id").await.unwrap();
-        let provider = make_test_provider(&provider_id, &token_url, Some(admin_cid_enc), None);
+        let provider =
+            make_test_provider(&provider_id, &token_url, Some(b"admin-client-id"), None).await;
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
             .await
             .unwrap();
 
-        let key =
-            insert_pending_user_api_key(&db, &encryption_keys, &provider_id, None, None).await;
+        let key = insert_pending_user_api_key(&db, &provider_id, None, None).await;
 
         let err = super::refresh_user_api_key_in_place(&db, &encryption_keys, &key, None)
             .await
@@ -7590,18 +7716,13 @@ mod tests {
         ] {
             let (token_url, _server) = spawn_token_server(body, status).await;
             let provider_id = Uuid::new_v4().to_string();
-            let provider = make_test_provider(
-                &provider_id,
-                &token_url,
-                Some(encryption_keys.encrypt(b"fixture-client").await.unwrap()),
-                None,
-            );
+            let provider =
+                make_test_provider(&provider_id, &token_url, Some(b"fixture-client"), None).await;
             db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
                 .insert_one(provider)
                 .await
                 .unwrap();
-            let key =
-                insert_pending_user_api_key(&db, &encryption_keys, &provider_id, None, None).await;
+            let key = insert_pending_user_api_key(&db, &provider_id, None, None).await;
             let capture = tempfile::NamedTempFile::new().unwrap();
             let writer = capture.reopen().unwrap();
             let subscriber = tracing_subscriber::fmt()
@@ -7664,15 +7785,14 @@ mod tests {
         .await;
 
         let provider_id = Uuid::new_v4().to_string();
-        let admin_cid_enc = encryption_keys.encrypt(b"admin-client-id").await.unwrap();
-        let provider = make_test_provider(&provider_id, &token_url, Some(admin_cid_enc), None);
+        let provider =
+            make_test_provider(&provider_id, &token_url, Some(b"admin-client-id"), None).await;
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
             .await
             .unwrap();
 
-        let key =
-            insert_pending_user_api_key(&db, &encryption_keys, &provider_id, None, None).await;
+        let key = insert_pending_user_api_key(&db, &provider_id, None, None).await;
 
         let err = super::refresh_user_api_key_in_place(&db, &encryption_keys, &key, None)
             .await
@@ -7718,27 +7838,22 @@ mod tests {
         .await;
 
         let provider_id = Uuid::new_v4().to_string();
-        let admin_cid_enc = encryption_keys.encrypt(b"lark-client-id").await.unwrap();
-        let admin_sec_enc = encryption_keys
-            .encrypt(b"lark-client-secret")
-            .await
-            .unwrap();
         // slug = "lark" triggers `uses_json_oauth_token_exchange`, exercising
         // the JSON-body code path that legacy `refresh_oauth_token` lacks.
         let mut provider = make_test_provider(
             &provider_id,
             &token_url,
-            Some(admin_cid_enc),
-            Some(admin_sec_enc),
-        );
+            Some(b"lark-client-id"),
+            Some(b"lark-client-secret"),
+        )
+        .await;
         provider.slug = "lark".to_string();
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
             .await
             .unwrap();
 
-        let key =
-            insert_pending_user_api_key(&db, &encryption_keys, &provider_id, None, None).await;
+        let key = insert_pending_user_api_key(&db, &provider_id, None, None).await;
 
         let err = super::refresh_user_api_key_in_place(&db, &encryption_keys, &key, None)
             .await
@@ -7788,15 +7903,14 @@ mod tests {
         .await;
 
         let provider_id = Uuid::new_v4().to_string();
-        let admin_cid_enc = encryption_keys.encrypt(b"admin-client-id").await.unwrap();
-        let provider = make_test_provider(&provider_id, &token_url, Some(admin_cid_enc), None);
+        let provider =
+            make_test_provider(&provider_id, &token_url, Some(b"admin-client-id"), None).await;
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
             .await
             .unwrap();
 
-        let key =
-            insert_pending_user_api_key(&db, &encryption_keys, &provider_id, None, None).await;
+        let key = insert_pending_user_api_key(&db, &provider_id, None, None).await;
         let original_rt_encrypted = key.refresh_token_encrypted.clone().unwrap();
 
         let refreshed = super::refresh_user_api_key_in_place(&db, &encryption_keys, &key, None)
@@ -7818,11 +7932,19 @@ mod tests {
 
         // Refresh token preserved (provider didn't issue a new one).
         let restored_rt = refreshed.refresh_token_encrypted.clone().unwrap();
-        let stored_plain = encryption_keys
-            .decrypt(&original_rt_encrypted)
+        let stored_plain = crate::services::credential_record_service::CredentialRecord::key(&key)
+            .decrypt(
+                &encryption_keys,
+                "refresh_token_encrypted",
+                &original_rt_encrypted,
+            )
             .await
             .unwrap();
-        let restored_plain = encryption_keys.decrypt(&restored_rt).await.unwrap();
+        let restored_plain =
+            crate::services::credential_record_service::CredentialRecord::key(&refreshed)
+                .decrypt(&encryption_keys, "refresh_token_encrypted", &restored_rt)
+                .await
+                .unwrap();
         assert_eq!(
             stored_plain, restored_plain,
             "refresh_token must be preserved when provider omits it from the response"
@@ -7837,29 +7959,33 @@ mod tests {
         };
         let encryption_keys = test_encryption_keys();
         let provider_id = Uuid::new_v4().to_string();
-        let admin_cid_enc = encryption_keys.encrypt(b"admin-client-id").await.unwrap();
         let provider = make_test_provider(
             &provider_id,
             "http://127.0.0.1:0/token",
-            Some(admin_cid_enc),
+            Some(b"admin-client-id"),
             None,
-        );
+        )
+        .await;
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
             .await
             .unwrap();
 
         let now = Utc::now();
+        let key_id = Uuid::new_v4().to_string();
+        let owner = Uuid::new_v4().to_string();
         let key = UserApiKey {
             secret_context_versions: Default::default(),
             oauth_app_observation: None,
             credential_source: None,
-            id: Uuid::new_v4().to_string(),
-            user_id: Uuid::new_v4().to_string(),
+            id: key_id.clone(),
+            user_id: owner.clone(),
             label: "no-refresh-token".to_string(),
             credential_type: "oauth2".to_string(),
             credential_encrypted: None,
-            access_token_encrypted: Some(encryption_keys.encrypt(b"a").await.unwrap()),
+            access_token_encrypted: Some(
+                fixtures::key(&key_id, &owner, "access_token_encrypted", b"a").await,
+            ),
             refresh_token_encrypted: None, // ← missing on purpose
             token_scopes: None,
             expires_at: None,
@@ -7976,17 +8102,18 @@ mod tests {
 
     /// Helper: build an api_key-type token with encrypted key, ready for DB insert.
     async fn make_api_key_token(
-        enc: &crate::crypto::aes::EncryptionKeys,
         user_id: &str,
         provider_id: &str,
         api_key_value: &str,
         status: &str,
     ) -> UserProviderToken {
         let now = Utc::now();
-        let encrypted = enc.encrypt(api_key_value.as_bytes()).await.unwrap();
+        let id = Uuid::new_v4().to_string();
+        let encrypted =
+            fixtures::token(&id, user_id, "api_key_encrypted", api_key_value.as_bytes()).await;
         UserProviderToken {
             secret_context_versions: Default::default(),
-            id: Uuid::new_v4().to_string(),
+            id,
             user_id: user_id.to_string(),
             provider_config_id: provider_id.to_string(),
             connection_id: None,
@@ -8012,7 +8139,6 @@ mod tests {
 
     /// Helper: build an oauth2-type token with encrypted access token.
     async fn make_oauth_token(
-        enc: &crate::crypto::aes::EncryptionKeys,
         user_id: &str,
         provider_id: &str,
         access_token: &str,
@@ -8020,10 +8146,17 @@ mod tests {
         expires_at: Option<chrono::DateTime<Utc>>,
     ) -> UserProviderToken {
         let now = Utc::now();
-        let access_enc = enc.encrypt(access_token.as_bytes()).await.unwrap();
+        let id = Uuid::new_v4().to_string();
+        let access_enc = fixtures::token(
+            &id,
+            user_id,
+            "access_token_encrypted",
+            access_token.as_bytes(),
+        )
+        .await;
         UserProviderToken {
             secret_context_versions: Default::default(),
-            id: Uuid::new_v4().to_string(),
+            id,
             user_id: user_id.to_string(),
             provider_config_id: provider_id.to_string(),
             connection_id: None,
@@ -8063,20 +8196,20 @@ mod tests {
             }))
             .await;
         let provider_id = Uuid::new_v4().to_string();
-        let client_id = encryption_keys.encrypt(b"client-id").await.unwrap();
-        let client_secret = encryption_keys.encrypt(b"client-secret").await.unwrap();
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
-            .insert_one(make_test_provider(
-                &provider_id,
-                &token_url,
-                Some(client_id),
-                Some(client_secret),
-            ))
+            .insert_one(
+                make_test_provider(
+                    &provider_id,
+                    &token_url,
+                    Some(b"client-id"),
+                    Some(b"client-secret"),
+                )
+                .await,
+            )
             .await
             .unwrap();
         let user_id = Uuid::new_v4().to_string();
         let mut token = make_oauth_token(
-            &encryption_keys,
             &user_id,
             &provider_id,
             "stale-legacy-access",
@@ -8085,10 +8218,13 @@ mod tests {
         )
         .await;
         token.refresh_token_encrypted = Some(
-            encryption_keys
-                .encrypt(b"legacy-refresh-token")
-                .await
-                .unwrap(),
+            fixtures::token(
+                &token.id,
+                &token.user_id,
+                "refresh_token_encrypted",
+                b"legacy-refresh-token",
+            )
+            .await,
         );
         insert_test_token(&db, &token).await;
         let first_runtime = refresh_runtime("pod-a");
@@ -8151,20 +8287,20 @@ mod tests {
         )
         .await;
         let provider_id = Uuid::new_v4().to_string();
-        let client_id = encryption_keys.encrypt(b"client-id").await.unwrap();
-        let client_secret = encryption_keys.encrypt(b"client-secret").await.unwrap();
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
-            .insert_one(make_test_provider(
-                &provider_id,
-                &token_url,
-                Some(client_id),
-                Some(client_secret),
-            ))
+            .insert_one(
+                make_test_provider(
+                    &provider_id,
+                    &token_url,
+                    Some(b"client-id"),
+                    Some(b"client-secret"),
+                )
+                .await,
+            )
             .await
             .unwrap();
         let user_id = Uuid::new_v4().to_string();
         let mut stale = make_oauth_token(
-            &encryption_keys,
             &user_id,
             &provider_id,
             "stale-access",
@@ -8172,17 +8308,30 @@ mod tests {
             Some(Utc::now() - Duration::minutes(1)),
         )
         .await;
-        stale.refresh_token_encrypted =
-            Some(encryption_keys.encrypt(b"stale-refresh").await.unwrap());
+        stale.refresh_token_encrypted = Some(
+            fixtures::token(
+                &stale.id,
+                &stale.user_id,
+                "refresh_token_encrypted",
+                b"stale-refresh",
+            )
+            .await,
+        );
         insert_test_token(&db, &stale).await;
-        let replacement_access = encryption_keys
-            .encrypt(b"replacement-access")
-            .await
-            .unwrap();
-        let replacement_refresh = encryption_keys
-            .encrypt(b"replacement-refresh")
-            .await
-            .unwrap();
+        let replacement_access = fixtures::token(
+            &stale.id,
+            &stale.user_id,
+            "access_token_encrypted",
+            b"replacement-access",
+        )
+        .await;
+        let replacement_refresh = fixtures::token(
+            &stale.id,
+            &stale.user_id,
+            "refresh_token_encrypted",
+            b"replacement-refresh",
+        )
+        .await;
         db.collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
             .update_one(
                 doc! { "_id": &stale.id },
@@ -8242,8 +8391,7 @@ mod tests {
         let user_id = Uuid::new_v4().to_string();
         let provider_id = Uuid::new_v4().to_string();
 
-        let token =
-            make_api_key_token(&enc, &user_id, &provider_id, "sk-secret-123", "active").await;
+        let token = make_api_key_token(&user_id, &provider_id, "sk-secret-123", "active").await;
         insert_test_token(&db, &token).await;
 
         let result = super::get_active_token(&db, &enc, &user_id, &provider_id, None)
@@ -8273,7 +8421,6 @@ mod tests {
         // Token that expires far in the future (no refresh needed)
         let far_future = Utc::now() + Duration::hours(24);
         let token = make_oauth_token(
-            &enc,
             &user_id,
             &provider_id,
             "access-token-xyz",
@@ -8305,7 +8452,7 @@ mod tests {
         let user_id = Uuid::new_v4().to_string();
         let provider_id = Uuid::new_v4().to_string();
 
-        let token = make_api_key_token(&enc, &user_id, &provider_id, "key-abc", "active").await;
+        let token = make_api_key_token(&user_id, &provider_id, "key-abc", "active").await;
         let token_id = token.id.clone();
         assert!(token.last_used_at.is_none());
         insert_test_token(&db, &token).await;
@@ -8338,8 +8485,7 @@ mod tests {
         let user_id = Uuid::new_v4().to_string();
         let provider_id = Uuid::new_v4().to_string();
 
-        let token =
-            make_api_key_token(&enc, &user_id, &provider_id, "key-expired", "expired").await;
+        let token = make_api_key_token(&user_id, &provider_id, "key-expired", "expired").await;
         insert_test_token(&db, &token).await;
 
         let result = super::get_active_token(&db, &enc, &user_id, &provider_id, None)
@@ -8361,8 +8507,7 @@ mod tests {
         let user_id = Uuid::new_v4().to_string();
         let provider_id = Uuid::new_v4().to_string();
 
-        let token =
-            make_api_key_token(&enc, &user_id, &provider_id, "key-revoked", "revoked").await;
+        let token = make_api_key_token(&user_id, &provider_id, "key-revoked", "revoked").await;
         insert_test_token(&db, &token).await;
 
         let result = super::get_active_token(&db, &enc, &user_id, &provider_id, None).await;
@@ -8448,7 +8593,6 @@ mod tests {
             eprintln!("skipping: no MongoDB");
             return;
         };
-        let enc = test_encryption_keys();
         let user_id = Uuid::new_v4().to_string();
         let provider_id = Uuid::new_v4().to_string();
 
@@ -8463,7 +8607,7 @@ mod tests {
             .unwrap();
 
         // Insert an active token
-        let token = make_api_key_token(&enc, &user_id, &provider_id, "key-123", "active").await;
+        let token = make_api_key_token(&user_id, &provider_id, "key-123", "active").await;
         insert_test_token(&db, &token).await;
 
         let result = super::list_user_tokens(&db, &user_id).await.unwrap();
@@ -8481,17 +8625,15 @@ mod tests {
             eprintln!("skipping: no MongoDB");
             return;
         };
-        let enc = test_encryption_keys();
         let user_id = Uuid::new_v4().to_string();
         let provider_id = Uuid::new_v4().to_string();
 
-        let active_token =
-            make_api_key_token(&enc, &user_id, &provider_id, "active-key", "active").await;
+        let active_token = make_api_key_token(&user_id, &provider_id, "active-key", "active").await;
         insert_test_token(&db, &active_token).await;
 
         let provider_id_2 = Uuid::new_v4().to_string();
         let revoked_token =
-            make_api_key_token(&enc, &user_id, &provider_id_2, "revoked-key", "revoked").await;
+            make_api_key_token(&user_id, &provider_id_2, "revoked-key", "revoked").await;
         insert_test_token(&db, &revoked_token).await;
 
         let result = super::list_user_tokens(&db, &user_id).await.unwrap();
@@ -8505,12 +8647,11 @@ mod tests {
             eprintln!("skipping: no MongoDB");
             return;
         };
-        let enc = test_encryption_keys();
         let user_id = Uuid::new_v4().to_string();
         let provider_id = Uuid::new_v4().to_string();
 
         // Insert token but NO provider config
-        let token = make_api_key_token(&enc, &user_id, &provider_id, "orphan-key", "active").await;
+        let token = make_api_key_token(&user_id, &provider_id, "orphan-key", "active").await;
         insert_test_token(&db, &token).await;
 
         let result = super::list_user_tokens(&db, &user_id).await.unwrap();
@@ -8526,7 +8667,6 @@ mod tests {
             eprintln!("skipping: no MongoDB");
             return;
         };
-        let enc = test_encryption_keys();
         let user_id = Uuid::new_v4().to_string();
 
         // Create two providers
@@ -8551,8 +8691,8 @@ mod tests {
             .await
             .unwrap();
 
-        let t1 = make_api_key_token(&enc, &user_id, &pid1, "k1", "active").await;
-        let t2 = make_api_key_token(&enc, &user_id, &pid2, "k2", "active").await;
+        let t1 = make_api_key_token(&user_id, &pid1, "k1", "active").await;
+        let t2 = make_api_key_token(&user_id, &pid2, "k2", "active").await;
         insert_test_token(&db, &t1).await;
         insert_test_token(&db, &t2).await;
 
@@ -8571,12 +8711,10 @@ mod tests {
             eprintln!("skipping: no MongoDB");
             return;
         };
-        let enc = test_encryption_keys();
         let user_id = Uuid::new_v4().to_string();
         let provider_id = Uuid::new_v4().to_string();
 
-        let token =
-            make_api_key_token(&enc, &user_id, &provider_id, "key-to-revoke", "active").await;
+        let token = make_api_key_token(&user_id, &provider_id, "key-to-revoke", "active").await;
         let token_id = token.id.clone();
         insert_test_token(&db, &token).await;
 
@@ -8608,10 +8746,9 @@ mod tests {
             eprintln!("skipping: no MongoDB");
             return;
         };
-        let enc = test_encryption_keys();
         let user_id = Uuid::new_v4().to_string();
         let provider_id = Uuid::new_v4().to_string();
-        let token = make_api_key_token(&enc, &user_id, &provider_id, "key", "active").await;
+        let token = make_api_key_token(&user_id, &provider_id, "key", "active").await;
         let token_id = token.id.clone();
         insert_test_token(&db, &token).await;
 
@@ -8635,17 +8772,16 @@ mod tests {
             eprintln!("skipping: no MongoDB");
             return;
         };
-        let enc = test_encryption_keys();
         let user_id = Uuid::new_v4().to_string();
         let provider_id = Uuid::new_v4().to_string();
-        let observed = make_api_key_token(&enc, &user_id, &provider_id, "old", "active").await;
+        let observed = make_api_key_token(&user_id, &provider_id, "old", "active").await;
         let observed_id = observed.id.clone();
         insert_test_token(&db, &observed).await;
         db.collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
             .delete_one(doc! { "_id": &observed_id })
             .await
             .unwrap();
-        let replacement = make_api_key_token(&enc, &user_id, &provider_id, "fresh", "active").await;
+        let replacement = make_api_key_token(&user_id, &provider_id, "fresh", "active").await;
         let replacement_id = replacement.id.clone();
         insert_test_token(&db, &replacement).await;
 
@@ -8890,10 +9026,8 @@ mod tests {
     /// Insert a UserApiKey with arbitrary `expires_at`, `connection_id`,
     /// and `credential_type` so the sweep query can be exercised against
     /// matching and non-matching rows.
-    #[allow(clippy::too_many_arguments)]
     async fn insert_oauth_key_with(
         db: &mongodb::Database,
-        encryption_keys: &crate::crypto::aes::EncryptionKeys,
         provider_config_id: &str,
         credential_type: &str,
         status: &str,
@@ -8902,8 +9036,18 @@ mod tests {
         with_refresh_token: bool,
     ) -> UserApiKey {
         let now = Utc::now();
+        let key_id = Uuid::new_v4().to_string();
+        let owner = Uuid::new_v4().to_string();
         let refresh_enc = if with_refresh_token {
-            Some(encryption_keys.encrypt(b"stored-refresh").await.unwrap())
+            Some(
+                fixtures::key(
+                    &key_id,
+                    &owner,
+                    "refresh_token_encrypted",
+                    b"stored-refresh",
+                )
+                .await,
+            )
         } else {
             None
         };
@@ -8911,12 +9055,14 @@ mod tests {
             secret_context_versions: Default::default(),
             oauth_app_observation: None,
             credential_source: None,
-            id: Uuid::new_v4().to_string(),
-            user_id: Uuid::new_v4().to_string(),
+            id: key_id.clone(),
+            user_id: owner.clone(),
             label: "sweep-key".to_string(),
             credential_type: credential_type.to_string(),
             credential_encrypted: None,
-            access_token_encrypted: Some(encryption_keys.encrypt(b"stale").await.unwrap()),
+            access_token_encrypted: Some(
+                fixtures::key(&key_id, &owner, "access_token_encrypted", b"stale").await,
+            ),
             refresh_token_encrypted: refresh_enc,
             token_scopes: None,
             expires_at,
@@ -8959,8 +9105,8 @@ mod tests {
         .await;
 
         let provider_id = Uuid::new_v4().to_string();
-        let admin_cid_enc = encryption_keys.encrypt(b"admin-client-id").await.unwrap();
-        let provider = make_test_provider(&provider_id, &token_url, Some(admin_cid_enc), None);
+        let provider =
+            make_test_provider(&provider_id, &token_url, Some(b"admin-client-id"), None).await;
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
             .await
@@ -8970,7 +9116,6 @@ mod tests {
         // Matches: expires in 5 min, well inside a 15-min window.
         let expiring = insert_oauth_key_with(
             &db,
-            &encryption_keys,
             &provider_id,
             "oauth2",
             "active",
@@ -8982,7 +9127,6 @@ mod tests {
         // Skipped: expires in 2 hours, outside the window.
         let far_future = insert_oauth_key_with(
             &db,
-            &encryption_keys,
             &provider_id,
             "oauth2",
             "active",
@@ -8994,7 +9138,6 @@ mod tests {
         // Skipped: legacy row with no connection_id (lazy path handles it).
         let legacy = insert_oauth_key_with(
             &db,
-            &encryption_keys,
             &provider_id,
             "oauth2",
             "active",
@@ -9006,7 +9149,6 @@ mod tests {
         // Skipped: non-oauth2 credential.
         let api_key_row = insert_oauth_key_with(
             &db,
-            &encryption_keys,
             &provider_id,
             "api_key",
             "active",
@@ -9081,8 +9223,8 @@ mod tests {
         .await;
 
         let provider_id = Uuid::new_v4().to_string();
-        let admin_cid_enc = encryption_keys.encrypt(b"admin-client-id").await.unwrap();
-        let provider = make_test_provider(&provider_id, &token_url, Some(admin_cid_enc), None);
+        let provider =
+            make_test_provider(&provider_id, &token_url, Some(b"admin-client-id"), None).await;
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
             .await
@@ -9091,7 +9233,6 @@ mod tests {
         let now = Utc::now();
         let key_a = insert_oauth_key_with(
             &db,
-            &encryption_keys,
             &provider_id,
             "oauth2",
             "active",
@@ -9102,7 +9243,6 @@ mod tests {
         .await;
         let key_b = insert_oauth_key_with(
             &db,
-            &encryption_keys,
             &provider_id,
             "oauth2",
             "active",

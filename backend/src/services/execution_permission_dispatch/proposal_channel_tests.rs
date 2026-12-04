@@ -5,10 +5,15 @@ use crate::models::{
     nyxbot_channel::{ChannelTurnDelivery, NyxbotEvent},
 };
 use crate::services::{
-    execution_permission_channel as channel,
+    channel_bot_record, channel_credential_continuity, credential_record_service,
+    execution_permission_channel as channel, nyxbot_channel_key as channel_key,
+    nyxbot_event_record as event_record,
     security_readiness_service::refresh_test_replica_heartbeat,
 };
 use serde_json::Value;
+
+#[path = "proposal_owner_continuation_tests.rs"]
+mod owner_continuation_tests;
 
 pub(super) async fn channel_turn(
     name: &str,
@@ -19,6 +24,14 @@ pub(super) async fn channel_turn(
 async fn channel_turn_transport(
     name: &str,
     transport: &str,
+) -> (Fixture, AssistantConversation, String) {
+    channel_turn_transport_with_expiry(name, transport, None).await
+}
+
+async fn channel_turn_transport_with_expiry(
+    name: &str,
+    transport: &str,
+    lifetime: Option<chrono::Duration>,
 ) -> (Fixture, AssistantConversation, String) {
     let whatsapp = transport == "native-whatsapp";
     let native = transport == "native" || whatsapp;
@@ -45,22 +58,39 @@ async fn channel_turn_transport(
     let route = Uuid::new_v4().to_string();
     let thread = Uuid::new_v4().to_string();
     let event = Uuid::new_v4().to_string();
+    let partition = if transport == "direct" {
+        crate::handlers::nyxbot::chats::direct_partition("200", "7", Some("77"))
+    } else {
+        "original-chat".into()
+    };
     let now = bson::DateTime::now();
     let db = &f.state.db;
-    db.collection::<Document>("channel_bots").insert_one(doc!{"_id":&bot,"user_id":&f.owner,"platform":platform,"platform_bot_id":if whatsapp {"333"} else {"100"},"label":"Owner bot","platform_bot_username":"owner_bot","webhook_registered":true,"webhook_secret_hash":"hash","bot_token_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:vec![1]},"is_active":true,"status":"active","created_at":now,"updated_at":now}).await.unwrap();
+    let keys = &f.state.encryption_keys;
+    let mut token_versions = Default::default();
+    let token = if native {
+        vec![1]
+    } else {
+        let field = channel_credential_continuity::TOKEN;
+        credential_record_service::mark_version(&mut token_versions, keys, field);
+        channel_bot_record::encrypt(keys, &bot, &f.owner, field, "test-token")
+            .await
+            .unwrap()
+    };
+    db.collection::<Document>("channel_bots").insert_one(doc!{"_id":&bot,"user_id":&f.owner,"platform":platform,"platform_bot_id":if whatsapp {"333"} else {"100"},"label":"Owner bot","platform_bot_username":"owner_bot","webhook_registered":true,"webhook_secret_hash":"hash","secret_context_versions":bson::to_bson(&token_versions).unwrap(),"bot_token_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:token},"is_active":true,"status":"active","created_at":now,"updated_at":now}).await.unwrap();
     db.collection::<Document>("channel_conversations").insert_one(doc!{"_id":&route,"user_id":&f.owner,"channel_bot_id":&bot,"platform":platform,"platform_conversation_id":if whatsapp {"7"} else {"200"},"platform_conversation_type":"private","agent_api_key_id":&f.key,"is_active":true,"created_at":now,"updated_at":now}).await.unwrap();
     let mut c = doc! {"_id":&id,"user_id":&f.owner,"channel_bot_id":&bot,"platform":platform,"bot_label":"Owner bot","status":"active","transport":transport,"route_api_key_id":&f.key,"route_id":&route,"owner_sender_ids":["7"],"agent_id":&previous.agent_id,"created_at":now,"updated_at":now};
     c.insert("agent_api_key_id", &f.key);
+    let agent_key = channel_key::seal(keys, &id, &f.owner, &f.key, &f.raw)
+        .await
+        .unwrap();
+    let mut versions = Default::default();
+    credential_record_service::mark_version(&mut versions, keys, channel_key::FIELD);
+    c.insert("secret_context_versions", bson::to_bson(&versions).unwrap());
     c.insert(
-        "agent_key_ciphertext",
+        channel_key::FIELD,
         bson::Binary {
             subtype: bson::spec::BinarySubtype::Generic,
-            bytes: f
-                .state
-                .encryption_keys
-                .encrypt(f.raw.as_bytes())
-                .await
-                .unwrap(),
+            bytes: agent_key,
         },
     );
     c.insert("binding_id", "bound");
@@ -81,13 +111,13 @@ async fn channel_turn_transport(
         .insert_one(c)
         .await
         .unwrap();
-    db.collection::<Document>("nyxbot_threads").insert_one(doc!{"_id":&thread,"user_id":&f.owner,"channel_id":&id,"partition":"original-chat","conversation_id":&previous.id,"kind":"private","owner_chat":true,"created_at":now,"updated_at":now}).await.unwrap();
+    db.collection::<Document>("nyxbot_threads").insert_one(doc!{"_id":&thread,"user_id":&f.owner,"channel_id":&id,"partition":&partition,"conversation_id":&previous.id,"kind":"private","owner_chat":true,"created_at":now,"updated_at":now}).await.unwrap();
     let origin = ChannelOrigin {
         org_execution: None,
         native_event_id: native.then(|| event.clone()),
         thread: None,
         nyxbot_channel_id: id.clone(),
-        partition: "original-chat".into(),
+        partition: partition.clone(),
         platform: platform.into(),
     };
     let delivery = ChannelTurnDelivery {
@@ -112,19 +142,30 @@ async fn channel_turn_transport(
         target_ciphertext: None,
         target_expires_at: None,
     };
-    db.collection::<Document>("nyxbot_events").insert_one(doc!{"_id":&event,"channel_id":&id,"user_id":&f.owner,"partition":"original-chat","event_id":"original-provider-event","delivery":bson::to_bson(&delivery).unwrap(),"status":"running","created_at":now,"expires_at":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::hours(24))}).await.unwrap();
+    db.collection::<Document>("nyxbot_events").insert_one(doc!{"_id":&event,"channel_id":&id,"user_id":&f.owner,"partition":&partition,"event_id":"original-provider-event","delivery":bson::to_bson(&delivery).unwrap(),"status":"running","created_at":now,"expires_at":bson::DateTime::from_chrono(Utc::now()+lifetime.unwrap_or(chrono::Duration::hours(24)))}).await.unwrap();
     if sealed {
-        let target = f
-            .state
-            .encryption_keys
-            .encrypt(b"original-target")
+        let target = event_record::seal(
+            keys,
+            &event,
+            &f.owner,
+            &[event_record::TARGET, &id],
+            b"original-target",
+        )
+        .await
+        .unwrap();
+        let update = event_record::set_material(
+            doc! {
+                "created_at":bson::DateTime::from_chrono(Utc::now()-chrono::Duration::hours(1)),
+                "delivery.target_ciphertext":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:target},
+                "delivery.target_expires_at":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::hours(22))
+            },
+            "delivery.target_context_version",
+            event_record::version(keys),
+        );
+        db.collection::<Document>("nyxbot_events")
+            .update_one(doc! {"_id":&event}, update)
             .await
             .unwrap();
-        db.collection::<Document>("nyxbot_events").update_one(doc!{"_id":&event},doc!{"$set":{
-            "created_at":bson::DateTime::from_chrono(Utc::now()-chrono::Duration::hours(1)),
-            "delivery.target_ciphertext":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:target},
-            "delivery.target_expires_at":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::hours(22))
-        }}).await.unwrap();
     }
     let context = if whatsapp {
         // Exercise multipart receipt recovery with explicitly seeded retained
@@ -139,24 +180,28 @@ async fn channel_turn_transport(
     } else {
         json!({"event_ref":"original-relay-ref"})
     };
-    let cipher = f
-        .state
-        .encryption_keys
-        .encrypt(&serde_json::to_vec(&context).unwrap())
+    let cipher = event_record::seal(
+        keys,
+        &event,
+        &f.owner,
+        &[event_record::CONTEXT, &id],
+        &serde_json::to_vec(&context).unwrap(),
+    )
+    .await
+    .unwrap();
+    let update = event_record::set_material(
+        doc! {event_record::CONTEXT:bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:cipher}},
+        "event_context_version",
+        event_record::version(keys),
+    );
+    db.collection::<Document>("nyxbot_events")
+        .update_one(doc! {"_id":&event}, update)
         .await
         .unwrap();
-    db.collection::<Document>("nyxbot_events").update_one(doc!{"_id":&event},doc!{"$set":{"event_context_ciphertext":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:cipher}}}).await.unwrap();
     if native {
         native_response(&f, &id, &event, "original-response", &previous.id).await;
     }
     if !native {
-        let token = f
-            .state
-            .encryption_keys
-            .encrypt(b"test-token")
-            .await
-            .unwrap();
-        db.collection::<Document>("channel_bots").update_one(doc!{"_id":&bot},doc!{"$set":{"bot_token_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:token}}}).await.unwrap();
         db.collection::<Document>("channel_messages").insert_one(doc!{"_id":"original-provider-event","conversation_id":&route,"channel_bot_id":&bot,"user_id":&f.owner,"direction":"inbound","platform":"telegram","platform_conversation_id":"200","platform_message_id":"500","sender_platform_id":"7","agent_api_key_id":&f.key,"content_type":"text","thread_id":"77","created_at":now}).await.unwrap();
     }
     if !native {
@@ -551,6 +596,29 @@ async fn another_channel_turn(
         .await
         .unwrap()
         .unwrap();
+    // Contextual records must be opened under their old identity before a new
+    // synthetic event is created; ciphertext never moves between event IDs.
+    let context = match event.event_context_ciphertext.as_deref() {
+        Some(bytes) => Some(
+            event_record::event_context(&f.state.encryption_keys, &event, bytes)
+                .await
+                .unwrap(),
+        ),
+        None => None,
+    };
+    let target = match event.delivery.as_ref().and_then(|delivery| {
+        delivery
+            .target_ciphertext
+            .as_deref()
+            .map(|bytes| (delivery, bytes))
+    }) {
+        Some((delivery, bytes)) => Some(
+            event_record::delivery_target(&f.state.encryption_keys, &event, delivery, bytes)
+                .await
+                .unwrap(),
+        ),
+        None => None,
+    };
     event.id = Uuid::new_v4().to_string();
     event.event_id = Uuid::new_v4().to_string();
     event.turn_id = None;
@@ -558,7 +626,35 @@ async fn another_channel_turn(
     event.status = "running".into();
     event.created_at = Utc::now();
     let id = event.id.clone();
+    if let Some(context) = context {
+        event.event_context_ciphertext = Some(
+            event_record::seal(
+                &f.state.encryption_keys,
+                &id,
+                &event.user_id,
+                &[event_record::CONTEXT, &event.channel_id],
+                &context,
+            )
+            .await
+            .unwrap(),
+        );
+        event.event_context_version = event_record::version(&f.state.encryption_keys);
+    }
     let delivery = event.delivery.as_mut().unwrap();
+    if let Some(target) = target {
+        delivery.target_ciphertext = Some(
+            event_record::seal(
+                &f.state.encryption_keys,
+                &id,
+                &event.user_id,
+                &[event_record::TARGET, &event.channel_id],
+                &target,
+            )
+            .await
+            .unwrap(),
+        );
+        delivery.target_context_version = event_record::version(&f.state.encryption_keys);
+    }
     delivery.execution_source_bound = false;
     if delivery.origin.native_event_id.is_some() {
         delivery.origin.native_event_id = Some(id.clone());
@@ -1598,7 +1694,10 @@ async fn migration_channel_gateway_sealed_target_outlives_event_window_without_r
     f.state
         .db
         .collection::<Document>("nyxbot_events")
-        .update_many(doc! {}, doc! {"$unset":{"event_context_ciphertext":""}})
+        .update_many(
+            doc! {},
+            doc! {"$unset":{"event_context_ciphertext":"","event_context_version":""}},
+        )
         .await
         .unwrap();
     crate::handlers::nyxbot::execution_delivery::process(&f.state, &d.id)
@@ -1780,9 +1879,14 @@ async fn migration_channel_sheets_range_inputs_review_readback_and_exact_origina
         assert_eq!(scope.operations.len(), 1);
         assert_eq!(
             scope.operations[0].rule.path_template,
-            "/v4/spreadsheets/book/values/Sheet1!A1:B2"
+            "/{segment0}/{segment1}/{segment2}/{segment3}/{segment4}"
         );
-        assert!(scope.operations[0].inputs.is_some());
+        assert_eq!(
+            scope.operations[0].inputs.as_ref().unwrap().path["segment4"],
+            nyxid_permissions::ValueRule::Exact {
+                value: json!("Sheet1!A1:B2")
+            }
+        );
         assert!(f.server.received_requests().await.unwrap().is_empty());
         approve(&f, &write, "persistent").await;
         finish(&f, &row, "Review in NyxID").await;

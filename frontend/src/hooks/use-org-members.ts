@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api-client";
 import type {
   AddMemberRequest,
+  InviteResponse,
   MemberListResponse,
   MemberResponse,
   UpdateMemberRequest,
@@ -34,8 +35,8 @@ export function useAddMember() {
     mutationFn: async ({
       orgId,
       body,
-    }: AddMemberParams): Promise<MemberResponse> => {
-      return api.post<MemberResponse>(`/orgs/${orgId}/members`, body);
+    }: AddMemberParams): Promise<InviteResponse> => {
+      return api.post<InviteResponse>(`/orgs/${orgId}/members`, body);
     },
     onSuccess: (_data, variables) => {
       void queryClient.invalidateQueries({

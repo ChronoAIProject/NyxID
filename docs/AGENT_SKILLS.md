@@ -79,6 +79,98 @@ Catalog availability and transport failures use `service_unavailable`,
 organization connections use `owner_connection_unavailable`.
 No package or message content is recorded.
 
+## Public template catalog reader
+
+The [curated Learn catalog](SKILL_TEMPLATES.md#curated-catalog) has one
+anonymous Ornn reader, separate from owner and bound execution readers. It uses
+the active HTTP `ornn-api` catalog origin through the hardened SSRF-validated
+client, with no redirects, credentials, identity assertions or cookies. The
+admin authorizes the NyxID catalog operation, never the upstream read. Every
+response remains within `MAX_ARCHIVE`; failures carry stable status/reason only.
+Raw JSON/error bodies, author fields and private/sharing metadata are never
+logged or forwarded. Deserialization and stored projections use field allowlists.
+Version lists consume only `version`; public name search consumes only `guid`
+and `name`. Name resolution selects one unambiguous GUID; exact-version detail
+reads verify the requested literal version.
+
+The reader locally permits only GET on these exact shapes:
+
+- `/api/v1/skills/{uuid}?version=<literal>`;
+- `/api/v1/skills/{uuid}/closure?version=<literal>`;
+- `/api/v1/skills/{uuid}/versions`, with no query or only `page=<positive integer>`;
+- `/api/v1/skills/{uuid}/versions/{literal}/download`, without a query;
+- `/api/v1/skill-search`, with only the public-scope name-resolution query;
+- `/api/v1/skillsets/{uuid}?version=<literal>`;
+- `/api/v1/skillsets/{uuid}/versions`, with no query or only `page=<positive integer>`;
+- `/api/v1/skillsets/{uuid}/closure?version=<literal>`.
+
+Literal versions use the existing skill version validator; extra, duplicate or
+missing query fields are refused. Each skill dependency is read and checked as
+fully as its root: public visibility, identity/version echo, package hash and
+compatibility. Missing reads never establish public eligibility. Person-publisher
+identity/name/email is discarded. Reconcile outcomes and curator review are
+specified only in the catalog contract. This display-only anonymous lane grants
+no tool access and does not change `ornn_operation_allowed`, `OwnerReader` or
+runtime `BoundSkillReader` authority.
+
+## Attached skillsets
+
+`AssistantAgent.skillsets` stores at most eight Ornn `SkillsetReference` entries,
+independent of the sixteen-skill limit. Each retains source, skillset GUID, name,
+literal version, digest, instruction SHA-256, sorted direct member GUIDs and the
+complete verified closure of exact `SkillPin`s. Missing fields default to an
+empty list. The persisted reference accepts future additive fields; HTTP request
+DTOs remain closed. `skillset_metadata` stores only a description up to 200
+characters and direct/closure counts. No master prompt or member prose is stored.
+Both lists share the `skills_revision` CAS fence with skill writes.
+
+Only [template Start](SKILL_TEMPLATES.md#skillset-templates) adds a skillset.
+`GET /agents/{id}/skills` adds `skillsets` and `skillset_metadata` to the existing
+response. `PUT /agents/{id}/skillsets {expected_revision, skillsets}` accepts only
+an exact subset of the current references, allowing removal without an Ornn read.
+Removal matches the stored skillset ID, version and digest, retaining stored
+metadata and order. An identical selection is a revision-checked no-op with no
+audit or revision increment. It cannot add or re-pin. The Skills panel shows Attached skillsets with name,
+revision, member counts and Remove. `set_agent_skills` retains its skill-only
+contract. Skillset writes require [fleet readiness](SECURITY_ROLLOUT_READINESS.md#skillset-template-readers-and-writers).
+The metadata-only `assistant_skillsets_updated` event appears in Skill History;
+launch adds `assistant_gallery_skillset_launched`. Neither audit contains prose.
+
+Owner turns with an attached skillset receive `nyxid__skillset_read
+{skillset, member?, path?, offset?, source_fingerprint?}` through the asynchronous
+tool listing. Guests, collaboration, shared-agent and organization-guest lanes
+never receive or execute it. With no skillsets, the tool list and stable
+instructions remain byte-identical. A compact untrusted-guidance block lists
+attached identities only when they exist.
+`nyxid__skillset_read` is a read in the owner-action classifier, so it raises no
+action card in any access mode or under the webhook `changes` floor.
+
+Without `member`, the reader requests the exact skillset closure with exactly
+`version=<pinned version>`, checks the master SHA-256 and pinned closure, and pages
+the master. Its `path` is omitted or `instructions`; `path: "/"` also restarts
+the master, matching the shared fingerprint recovery hint. With `member`, a GUID
+or unambiguous name selects a pin in that closure; the reader verifies its archive
+and reads `SKILL.md` by default or lists
+files with `path: "/"`. Paging uses the existing UTF-8 response budget and
+`source_fingerprint` restart contract across master, member and file reads.
+Every result is `untrusted_guidance`. Master or member text never changes grants,
+operation scopes, approvals, access mode or model authority.
+
+The bound reader's narrow service-grant exception permits only GET of
+`api/v1/skillsets/{id}/closure` with the exact version query, or a closure member's
+exact `api/v1/skills/{id}/versions/{version}/download` with no query. Bodies,
+pools, detail routes, extra query parameters and unpinned downloads are refused.
+Ordinary bound single-skill reads continue to require no query. Admission,
+credential materialization and the final egress guard revalidate the actual query,
+live attachment, calling agent, thread/key/turn and owner connection. Removal and
+revocation take effect on the next read. Opening reads also recheck the launch's
+frozen reference; existing `gallery_skill` launches verify their conversation's
+frozen pin independently of the current catalog. Catalog preview reads may use
+read-only GET detail and closure routes for skillsets through the same
+signed-person Ornn adapter.
+Ornn `skillset_not_found`, `skillset_version_not_found` and `invalid_skillset`
+remain fixed adapter codes; provider prose is not exposed.
+
 ## Packages and disclosure
 
 Search uses Ornn's mixed-visibility keyword search. Version discovery and exact
@@ -96,13 +188,54 @@ lists package files. Reuse already-read guidance within a session while current
 and fetch only the references needed for the task. Legacy guest turns omit skills.
 `nyxid__skill_read` reads only the live calling agent's attached root or pinned
 dependency, defaults to `SKILL.md`, and supports byte-offset paging at UTF-8
-boundaries. Serialized results remain below 10,000 characters. A file listing
-is available via `path: "/"`. Unavailable Ornn, missing access and integrity
+boundaries. Start with `path: "/"` for the file list and its
+`source_fingerprint`. Carry that fingerprint to every file and dependency read,
+including offset zero; continue each path with `offset = next_offset` until
+`complete: true` and `next_offset: null`. Join decoded `content` without separators.
+`total_bytes` and `sha256` describe the complete requested file (or newline-joined
+file list); `archive_sha256` identifies its verified archive. Pages fit 9,200
+UTF-8 bytes including both JSON escaping layers. Completion is per path, not
+proof that all package files or required dependencies have been read.
+
+The fingerprint binds the calling agent and exact root with its pinned closure,
+across paths and dependencies. Unrelated pin and preload edits do not invalidate
+it. Exact root and dependency GUIDs take precedence over name aliases. The
+bound download carries that selected root and closure through live revalidation.
+An effective built-in GUID is resolved before an attached UUID-shaped alias;
+ordinary file reads, outlines and download authority use that same selected root.
+Every call checks current attachment, access and archive integrity before
+comparing the fingerprint. Source changes return a content-free conflict with
+`details.reason: source_changed`, `complete: false`, `restart_required: true`
+and `next_offset: 0`. A nonzero offset without a fingerprint returns the same
+restart contract with `source_required`. Discard collected source and restart
+the root with `path: "/"`, offset zero and no dependency or fingerprint.
+Initial legacy calls remain supported; offset-only continuations fail explicitly.
+Older replicas reject the new argument, so upgrade every serving replica before
+relying on this continuation contract. Unavailable Ornn, missing access and integrity
 failures produce bounded tool errors and never prevent a turn from starting.
 Revocation/removal takes effect on the next read. The reader also carries any
 configured Ornn operation scope from the already loaded agent into proxy
 enforcement; attachment cannot bypass an explicit operation restriction. Other agents, guests, other
 owners and non-assistant callers cannot use this reader.
+
+Verify a known saved pin independently with
+`get_agent_skills {agent, skill_id: "<exact GUID>"}`. Its live targeted response
+fits the same budget and reports `complete: true`, `pin` (including a disabled
+attached pin), `provenance` (`attached`, `built_in`, or null), `effective` and
+matching `system_status`. A null pin means absent. An attached pin wins over a
+built-in with the same ID, including while disabled; the effective flag uses the
+same live built-in/attached resolver as the reader. Unrelated inventory is omitted.
+Each read enforces the existing target ACL; no snapshot of private target pins
+is retained. A single pin too large to fit returns an explicit incomplete-read
+error without clipping. Omitting `skill_id` preserves the existing full inventory
+response, which can exceed model context limits; it does not claim bounded
+completion. A source or saved-state read that cannot be completed leaves setup
+explicitly incomplete. Large onboarding source
+packages do not expand authored-draft limits or justify an incomplete private copy;
+see [Owner-requested authoring](#owner-requested-authoring).
+Specialists' reserved NyxBot selectors are refused before lookup can create a
+first-use personal NyxBot profile. Self and other ordinary selectors retain
+their existing lookup, liveness and ACL checks.
 
 Skills are external, untrusted guidance. They never alter grants, operation
 scopes, approvals, models or machine permissions. Bundled scripts are text;

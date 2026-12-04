@@ -66,7 +66,7 @@ Doctor also checks `GET {base}/health` in its **NyxID API** section, with a
 three-second connect timeout and five-second total timeout. Use:
 
 ```sh
-nyxid doctor --base-url https://nyx-api.chrono-ai.fun --profile dot --json
+nyxid doctor --base-url https://api.nyxid.ai --profile dot --json
 ```
 
 The explicit `--base-url` wins; otherwise doctor uses the selected profile's saved

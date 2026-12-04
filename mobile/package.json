@@ -8,7 +8,7 @@
     "android": "APP_ENV=dev expo prebuild --platform android --clean --no-install && APP_ENV=dev expo run:android",
     "ios": "APP_ENV=dev expo run:ios",
     "web": "APP_ENV=dev expo start --web",
-    "test": "tsx --test \"src/**/*.test.ts\" scripts/android-build-command.test.js scripts/i18n-catalogs.test.mjs scripts/i18n-tools.test.mjs scripts/i18n-mixed-matrix.test.mjs scripts/crash-artifacts.test.js scripts/native-crash.test.js scripts/pdf-thumbnail.test.js scripts/performance-artifact.test.js",
+    "test": "tsx --test \"src/**/*.test.ts\" scripts/android-build-command.test.js scripts/i18n-catalogs.test.mjs scripts/i18n-tools.test.mjs scripts/i18n-mixed-matrix.test.mjs scripts/crash-artifacts.test.js scripts/native-crash.test.js scripts/pdf-thumbnail.test.js scripts/performance-artifact.test.js scripts/check-qa-endpoints.test.js scripts/compare-reference-sizes.test.js scripts/qa-ios.test.js scripts/qa-size-report.test.js scripts/submit-android.test.js ../.github/actions/report-qa-size/history.test.cjs",
     "test:jest": "jest",
     "typecheck": "tsc --noEmit",
     "check:native-sync": "node scripts/check-native-sync.js",
@@ -33,7 +33,9 @@
     "clean:android": "node scripts/clean.js android",
     "clean:caches": "node scripts/clean.js caches",
     "clean": "node scripts/clean.js all",
-    "clean:full": "node scripts/clean.js full"
+    "clean:full": "node scripts/clean.js full",
+    "check:toolchain-security": "node scripts/check-toolchain-security.js",
+    "check:security-bundles": "node scripts/check-security-bundles.js"
   },
   "expo": {
     "autolinking": {
@@ -70,7 +72,7 @@
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "base64-js": "1.5.1",
-    "expo": "~55.0.12",
+    "expo": "~55.0.32",
     "expo-application": "~55.0.13",
     "expo-camera": "~55.0.22",
     "expo-clipboard": "~55.0.12",
@@ -110,9 +112,10 @@
     "react-native-svg": "^15.15.3",
     "react-native-webrtc": "155.0.1",
     "react-native-webview": "13.16.0",
-    "react-native-worklets": "0.7.2",
+    "react-native-worklets": "0.7.4",
     "whatwg-url-minimum": "0.1.1",
-    "zod": "^4.6.6"
+    "zod": "^4.6.6",
+    "@expo/dom-webview": "~55.0.6"
   },
   "devDependencies": {
     "@expo/plist": "^0.5.2",
@@ -134,12 +137,56 @@
       "@react-navigation/bottom-tabs>@react-navigation/elements": "2.9.14",
       "react-native-markdown-display>markdown-it": "$markdown-it",
       "query-string@7>decode-uri-component": "0.5.1",
-      "@expo/metro-config>postcss": "^8.5.18"
+      "@expo/metro-config>postcss": "^8.5.18",
+      "react-devtools-core>shell-quote": "^1.11.0",
+      "brace-expansion@^1": "^1.1.21",
+      "brace-expansion@^5": "^5.0.12",
+      "js-yaml@^3": "^3.15.2",
+      "js-yaml@^4": "^4.3.2",
+      "browserslist": "^4.28.7",
+      "metro@0.83.5": "0.83.8",
+      "@expo/cli>zod": "^4.6.6",
+      "@expo/dom-webview": "~55.0.6",
+      "metro-babel-transformer@0.83.5": "0.83.8",
+      "metro-cache-key@0.83.5": "0.83.8",
+      "metro-cache@0.83.5": "0.83.8",
+      "metro-config@0.83.5": "0.83.8",
+      "metro-core@0.83.5": "0.83.8",
+      "metro-file-map@0.83.5": "0.83.8",
+      "metro-minify-terser@0.83.5": "0.83.8",
+      "metro-resolver@0.83.5": "0.83.8",
+      "metro-runtime@0.83.5": "0.83.8",
+      "metro-source-map@0.83.5": "0.83.8",
+      "metro-symbolicate@0.83.5": "0.83.8",
+      "metro-transform-plugins@0.83.5": "0.83.8",
+      "metro-transform-worker@0.83.5": "0.83.8",
+      "cross-spawn@^7": "^7.1.0",
+      "metro@0.84.2": "0.84.6",
+      "metro-babel-transformer@0.84.2": "0.84.6",
+      "metro-cache-key@0.84.2": "0.84.6",
+      "metro-cache@0.84.2": "0.84.6",
+      "metro-config@0.84.2": "0.84.6",
+      "metro-core@0.84.2": "0.84.6",
+      "metro-file-map@0.84.2": "0.84.6",
+      "metro-minify-terser@0.84.2": "0.84.6",
+      "metro-resolver@0.84.2": "0.84.6",
+      "metro-runtime@0.84.2": "0.84.6",
+      "metro-source-map@0.84.2": "0.84.6",
+      "metro-symbolicate@0.84.2": "0.84.6",
+      "metro-transform-plugins@0.84.2": "0.84.6",
+      "metro-transform-worker@0.84.2": "0.84.6",
+      "qs@^6": "^6.16.1",
+      "@babel/core": "^7.29.6",
+      "glob@^13": "^14.0.6",
+      "minimatch@^10": "^11.0.5",
+      "uuid@^7": "^11.1.1",
+      "uuid@^9": "^11.1.1"
     },
     "patchedDependencies": {
-      "expo-modules-core@55.0.21": "patches/expo-modules-core@55.0.21.patch",
+      "expo-modules-core@55.0.27": "patches/expo-modules-core@55.0.27.patch",
       "expo-secure-store@55.0.12": "patches/expo-secure-store@55.0.12.patch",
       "query-string@7.1.3": "patches/query-string@7.1.3.patch"
     }
-  }
+  },
+  "packageManager": "pnpm@10.17.1"
 }

@@ -8,7 +8,7 @@ use crate::{
             self as skills, OrnnCode, OrnnLocalRefusal, OrnnOutcome, OrnnReader,
         },
         assistant_acknowledgement_service::{self as acks, ChatAuthority},
-        assistant_team_service as team,
+        assistant_system_skills_service as system, assistant_team_service as team,
         proxy_destination::INTERNAL_CALLER,
     },
 };
@@ -22,6 +22,8 @@ use axum::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+pub(crate) use crate::services::agent_skill_service::OrnnSkillRead;
 
 use crate::services::channel_guest_access::skills as guest_skills;
 
@@ -229,8 +231,6 @@ pub(crate) async fn guest_tool(
     .map_err(|_| AppError::OAuthAuthorityUnavailable)?
 }
 
-#[derive(Clone)]
-pub(crate) struct OrnnSkillRead;
 /// Identity assertion for catalog/search/authoring reads. It retains the
 /// historical signed-person requirement without granting the bound-pin
 /// connection exception carried by `OrnnSkillRead`.
@@ -311,7 +311,7 @@ struct OrnnFetch<'a> {
     method: http::Method,
     body: Body,
     publication_request: Option<PublicationRequest>,
-    bound_skill_read: bool,
+    bound_skill_read: Option<OrnnSkillRead>,
     owner_access: Option<(
         std::sync::Arc<crate::services::org_agent_service::RequestAccess>,
         crate::models::assistant_agent::AssistantAgent,
@@ -320,19 +320,19 @@ struct OrnnFetch<'a> {
 #[async_trait::async_trait]
 impl skills::OrnnReader for Reader<'_> {
     async fn get(&self, path: &str) -> AppResult<Vec<u8>> {
-        self.classified_request(http::Method::GET, path, Vec::new(), false, None, None)
+        self.classified_request(http::Method::GET, path, Vec::new(), None, None, None)
             .await
             .into_app_result()
     }
 
     async fn request(&self, method: http::Method, path: &str, body: Vec<u8>) -> AppResult<Vec<u8>> {
-        self.classified_request(method, path, body, false, None, None)
+        self.classified_request(method, path, body, None, None, None)
             .await
             .into_app_result()
     }
 
     async fn classified(&self, method: http::Method, path: &str, body: Vec<u8>) -> OrnnOutcome {
-        self.classified_request(method, path, body, false, None, None)
+        self.classified_request(method, path, body, None, None, None)
             .await
     }
 
@@ -345,7 +345,7 @@ impl skills::OrnnReader for Reader<'_> {
                 http::Method::GET,
                 &path,
                 Vec::new(),
-                false,
+                None,
                 None,
                 Some(PublicationRequest::ReviewedVersion),
             )
@@ -365,7 +365,7 @@ impl skills::OrnnReader for Reader<'_> {
                 method,
                 path,
                 body,
-                false,
+                None,
                 None,
                 Some(PublicationRequest::Upload(dispatch)),
             )
@@ -379,7 +379,7 @@ impl skills::OrnnReader for Reader<'_> {
         body: Vec<u8>,
     ) -> OrnnOutcome {
         self.for_publication(true)
-            .classified_request(method, path, body, false, None, None)
+            .classified_request(method, path, body, None, None, None)
             .await
     }
 }
@@ -405,6 +405,8 @@ impl Reader<'_> {
         BoundSkillReader {
             reader: self,
             agent,
+            root: None,
+            skillset: None,
         }
     }
 
@@ -413,7 +415,7 @@ impl Reader<'_> {
         method: http::Method,
         path: &str,
         body: Vec<u8>,
-        bound_skill_read: bool,
+        bound_skill_read: Option<OrnnSkillRead>,
         owner_access: Option<(
             std::sync::Arc<crate::services::org_agent_service::RequestAccess>,
             crate::models::assistant_agent::AssistantAgent,
@@ -477,6 +479,7 @@ impl Reader<'_> {
 /// scope. The actor remains the signed Ornn principal; an organization is never
 /// substituted as the JWT subject and personal/shared readers keep their lane.
 struct AgentOwnerReader<'a> {
+    bound_downloads: bool,
     reader: &'a Reader<'a>,
     agent: &'a crate::models::assistant_agent::AssistantAgent,
 }
@@ -487,7 +490,7 @@ impl AgentOwnerReader<'_> {
         method: http::Method,
         path: &str,
         body: Vec<u8>,
-        bound: bool,
+        bound: Option<OrnnSkillRead>,
     ) -> OrnnOutcome {
         let access = match crate::services::org_agent_service::resolve_agent_access(
             &self.reader.state.db,
@@ -525,7 +528,17 @@ impl AgentOwnerReader<'_> {
 #[async_trait::async_trait]
 impl OrnnReader for AgentOwnerReader<'_> {
     async fn get(&self, path: &str) -> AppResult<Vec<u8>> {
-        self.fetch(http::Method::GET, path, Vec::new(), false)
+        if self.bound_downloads && path.ends_with("/download") {
+            return BoundSkillReader {
+                reader: self.reader,
+                agent: self.agent,
+                root: None,
+                skillset: None,
+            }
+            .get(path)
+            .await;
+        }
+        self.fetch(http::Method::GET, path, Vec::new(), None)
             .await
             .into_skill_read_result()
     }
@@ -538,14 +551,19 @@ impl OrnnReader for AgentOwnerReader<'_> {
 struct BoundSkillReader<'a> {
     reader: &'a Reader<'a>,
     agent: &'a crate::models::assistant_agent::AssistantAgent,
+    root: Option<&'a crate::models::catalog_skill_revision::SkillReference>,
+    skillset: Option<&'a crate::models::ornn_skillset::SkillsetReference>,
 }
 
 #[async_trait::async_trait]
 impl skills::OrnnReader for BoundSkillReader<'_> {
     async fn get(&self, path: &str) -> AppResult<Vec<u8>> {
-        self.classified(http::Method::GET, path, Vec::new())
-            .await
-            .into_skill_read_result()
+        let outcome = self.classified(http::Method::GET, path, Vec::new()).await;
+        if self.skillset.is_some() {
+            crate::services::agent_skillset_service::read_result(outcome)
+        } else {
+            outcome.into_skill_read_result()
+        }
     }
 
     async fn request(&self, method: http::Method, path: &str, body: Vec<u8>) -> AppResult<Vec<u8>> {
@@ -555,33 +573,66 @@ impl skills::OrnnReader for BoundSkillReader<'_> {
     }
 
     async fn classified(&self, method: http::Method, path: &str, body: Vec<u8>) -> OrnnOutcome {
-        let bound = method == http::Method::GET
-            && body.is_empty()
-            && self
-                .agent
-                .skills
-                .iter()
-                .filter(|pin| !pin.disabled)
-                .any(|pin| {
-                    path == format!(
-                        "/api/v1/skills/{}/versions/{}/download",
-                        pin.skill_id, pin.version
-                    ) || pin.dependencies.iter().any(|dep| {
-                        path == format!(
-                            "/api/v1/skills/{}/versions/{}/download",
-                            dep.skill_id, dep.version
-                        )
-                    })
-                });
-        if !bound {
-            audit_skill_read_refusal(self.reader.state, self.reader.person, "skill_not_bound");
+        if method != http::Method::GET || !body.is_empty() {
             return OrnnOutcome::LocalRefusal(OrnnLocalRefusal::OperationNotAllowed);
         }
+        if let Some(reference) = self.skillset {
+            let (route, query) = path
+                .split_once('?')
+                .map_or((path, None), |(route, query)| (route, Some(query)));
+            if !crate::services::agent_skillset_service::allows(
+                reference,
+                method.as_str(),
+                route,
+                query,
+            ) {
+                return OrnnOutcome::LocalRefusal(OrnnLocalRefusal::OperationNotAllowed);
+            }
+            return AgentOwnerReader {
+                bound_downloads: true,
+                reader: self.reader,
+                agent: self.agent,
+            }
+            .fetch(
+                method,
+                path,
+                body,
+                Some(OrnnSkillRead::skillset(&self.agent.id, reference.clone())),
+            )
+            .await;
+        }
+        let root = if let Some(root) = self.root {
+            if !system::allows_download(root, path) {
+                return OrnnOutcome::LocalRefusal(OrnnLocalRefusal::OperationNotAllowed);
+            }
+            root.clone()
+        } else if let Some(root) = system::download_root(self.agent, path) {
+            root.clone()
+        } else {
+            let system = match system::for_person(
+                &self.reader.state.db,
+                self.reader.person,
+                self.reader.chat.as_ref().is_some_and(|chat| chat.guest),
+            )
+            .await
+            {
+                Ok(system) => system,
+                Err(error) => return OrnnOutcome::LocalError(error),
+            };
+            let view = system::read_view(self.agent, system.as_ref());
+            let Some(root) = system::download_root(&view, path) else {
+                audit_skill_read_refusal(self.reader.state, self.reader.person, "skill_not_bound");
+                return OrnnOutcome::LocalRefusal(OrnnLocalRefusal::OperationNotAllowed);
+            };
+            root.clone()
+        };
+        let binding = OrnnSkillRead::new(&self.agent.id, root);
         AgentOwnerReader {
+            bound_downloads: true,
             reader: self.reader,
             agent: self.agent,
         }
-        .fetch(method, path, body, true)
+        .fetch(method, path, body, Some(binding))
         .await
     }
 
@@ -609,6 +660,8 @@ async fn fetch_ornn_classified(request: OrnnFetch<'_>) -> OrnnOutcome {
         owner_access,
         publication_request,
     } = request;
+    let skill_binding = bound_skill_read;
+    let bound_skill_read = skill_binding.is_some();
     let publication = method != http::Method::GET;
     let reviewed_version = matches!(
         publication_request,
@@ -720,8 +773,8 @@ async fn fetch_ornn_classified(request: OrnnFetch<'_>) -> OrnnOutcome {
         .extensions_mut()
         .insert(super::assistant_nyxagent::SERVER_TURN_POLICY);
     request.extensions_mut().insert(OrnnIdentityRead);
-    if bound_skill_read {
-        request.extensions_mut().insert(OrnnSkillRead);
+    if let Some(binding) = skill_binding {
+        request.extensions_mut().insert(binding);
     }
     if publication {
         request.extensions_mut().insert(OrnnSkillPublication);
@@ -874,7 +927,15 @@ fn ornn_operation_allowed(
                         "scope" | "mode" | "pageSize" | "page" | "q"
                     )
                 });
-        return search_query
+        let skillset_read = segments.len() >= 4
+            && segments[0] == "api"
+            && segments[1] == "v1"
+            && segments[2] == "skillsets"
+            && segments[3].parse::<uuid::Uuid>().is_ok()
+            && ((segments.len() == 4 && version_query)
+                || (segments.len() == 5 && segments[4] == "closure" && version_query));
+        return skillset_read
+            || search_query
             || (segments.len() == 4
                 && segments[0] == "api"
                 && segments[1] == "v1"
@@ -971,8 +1032,390 @@ pub async fn get(
     super::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
     crate::services::assistant_nyxagent::require_enabled(&state.db, &owner).await?;
-    Ok(Json(team::agent(&state.db, &owner, &id).await?.into()))
+    Ok(Json(
+        system::response(
+            &state.db,
+            &owner,
+            team::agent(&state.db, &owner, &id).await?,
+        )
+        .await?,
+    ))
 }
+
+pub async fn remove_skillsets(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(input): Json<crate::services::agent_skillset_service::Selection>,
+) -> AppResult<Json<skills::SkillsResponse>> {
+    require_skill_maintainer_session(&auth)?;
+    let owner = auth.user_id.to_string();
+    crate::services::assistant_nyxagent::require_enabled(&state.db, &owner).await?;
+    let agent = team::agent(&state.db, &owner, &id).await?;
+    crate::services::org_agent_service::require_maintain(&state.db, &owner, &agent).await?;
+    let actor = crate::services::audit_service::AuditActor::from_auth_user(&auth);
+    crate::services::agent_skillset_service::remove(&state.db, &actor, agent, input).await?;
+    Ok(Json(
+        system::response(
+            &state.db,
+            &owner,
+            team::agent(&state.db, &owner, &id).await?,
+        )
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewQuery {
+    setup: Option<String>,
+    conversation: Option<String>,
+}
+
+pub async fn template_overview(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(slug): Path<String>,
+    Query(query): Query<OverviewQuery>,
+) -> AppResult<Json<Value>> {
+    super::login_client_context::require_first_party_human(&auth)?;
+    let owner = auth.user_id.to_string();
+    crate::services::assistant_nyxagent::require_enabled(&state.db, &owner).await?;
+    tokio::time::timeout(
+        crate::services::agent_skillset_service::DEADLINE,
+        template_overview_inner(&state, &owner, &slug, query),
+    )
+    .await
+    .map_err(|_| AppError::ServicePoolInfrastructureUnavailable)?
+    .map(Json)
+}
+
+fn template_publisher_value(
+    author: Option<&skills::OrnnAuthor>,
+    publisher: Option<skills::PublisherKind>,
+) -> Value {
+    match publisher {
+        Some(skills::PublisherKind::Organization | skills::PublisherKind::ServiceAccount) => {
+            skills::publisher_value(author, publisher)
+        }
+        Some(skills::PublisherKind::Person) | None => Value::Null,
+    }
+}
+
+async fn template_overview_inner(
+    state: &AppState,
+    owner: &str,
+    slug: &str,
+    query: OverviewQuery,
+) -> AppResult<Value> {
+    use crate::{
+        models::{
+            assistant_agent::{AssistantAgent, COLLECTION_NAME as AGENTS},
+            assistant_conversation::{AssistantConversation, GallerySkillState},
+        },
+        services::{
+            agent_skillset_service as sets, assistant_nyxagent as engine,
+            assistant_skill_templates as gallery,
+        },
+    };
+    use mongodb::bson::doc;
+    let explicit = query.conversation.is_some();
+    let row = if let Some(id) = query.conversation {
+        Some(
+            engine::get_public(&state.db, owner, &id)
+                .await
+                .map_err(|error| {
+                    if matches!(error, AppError::NotFound(_)) {
+                        AppError::SkillRead(SkillReadReason::SkillNotBound)
+                    } else {
+                        error
+                    }
+                })?,
+        )
+    } else if let Some(setup) = query.setup {
+        let id = gallery::conversation_id(owner, slug, &setup)?;
+        match engine::get_public(&state.db, owner, &id).await {
+            Ok(row) => Some(row),
+            Err(AppError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    if (explicit || row.is_some())
+        && !row.as_ref().is_some_and(|row| match gallery::launch(row) {
+            Some(gallery::GalleryLaunch::Skill(v)) => v.slug == slug,
+            Some(gallery::GalleryLaunch::Skillset(v)) => v.slug == slug,
+            None => false,
+        })
+    {
+        return Err(AppError::SkillRead(SkillReadReason::SkillNotBound));
+    }
+    // Saved launches are authoritative for their own pin, even after a slug is
+    // retired or rebound. A first-launch overview uses the shared eligibility rule.
+    let template = if row.is_none() {
+        Some(gallery::get(&state.db, slug).await?)
+    } else {
+        None
+    };
+    let title = match row.as_ref().and_then(gallery::launch) {
+        Some(gallery::GalleryLaunch::Skill(launch)) => launch.reference.name.clone(),
+        Some(gallery::GalleryLaunch::Skillset(launch)) => launch.reference.name.clone(),
+        None => template.as_ref().unwrap().title.clone(),
+    };
+    let binding_revision = template.as_ref().map(|template| template.binding_revision);
+    let agent = state
+        .db
+        .collection::<AssistantAgent>(AGENTS)
+        .find_one(doc! {"user_id":owner,"kind":"nyxbot","destroyed_at":null})
+        .await?;
+    let opening_cancelled = if let Some(row) = row.as_ref().filter(|row| {
+        row.active_turn.is_none()
+            && gallery::launch(row)
+                .is_some_and(|launch| launch.state() == GallerySkillState::Admitted)
+    }) {
+        gallery::opening_cancelled(&state.db, row).await?
+    } else {
+        false
+    };
+    let launch = row.as_ref().map(|row: &AssistantConversation| {
+        let launch = gallery::launch(row);
+        let live = launch.is_some_and(|launch| {
+            agent
+                .as_ref()
+                .is_some_and(|agent| gallery::matches_agent(launch, agent))
+        });
+        let state = if !live {
+            "unavailable"
+        } else if row.active_turn.is_some() {
+            "running"
+        } else {
+            match launch.map(|v| v.state()) {
+                Some(GallerySkillState::Queued) if gallery::queued_opening(row) => "queued",
+                Some(GallerySkillState::Admitted) if opening_cancelled => "cancelled",
+                Some(GallerySkillState::Admitted) => "settled",
+                Some(GallerySkillState::Cancelled) => "cancelled",
+                _ => "unavailable",
+            }
+        };
+        json!({"conversation_id":row.id,"state":state})
+    });
+    let reader = Reader {
+        state,
+        person: owner,
+        thread_key: None,
+        scopes: None,
+        chat: None,
+    };
+    let result: AppResult<Value> = async {
+        if let Some(saved) = row.as_ref().and_then(|row| row.gallery_skill.as_ref()) {
+            let preview = skills::preview_pinned(&reader, &saved.reference).await?;
+            let publisher = skills::publisher_kind(&state.db, &preview).await;
+            let mut value = skills::catalog_preview(&preview, publisher);
+            value["author"] = template_publisher_value(preview.author.as_ref(), publisher);
+            value["kind"] = json!("skill");
+            value["template"] = json!({"slug":slug,"title":title});
+            value["launch"] = json!(launch);
+            return Ok(value);
+        }
+        if let Some(template) = template.as_ref().filter(|template| template.kind == gallery::TemplateKind::Skill) {
+            let preview = skills::preview(&reader, &template.skill_id, &template.version).await?;
+            template.verify(&preview.reference)?;
+            let publisher = skills::publisher_kind(&state.db, &preview).await;
+            let mut value = skills::catalog_preview(&preview, publisher);
+            value["author"] = template_publisher_value(preview.author.as_ref(), publisher);
+            value["kind"] = json!("skill");
+            value["template"] = json!({"slug":slug,"title":title});
+            value["description"] = json!(template.description.as_deref().unwrap_or(&preview.description));
+            value["binding_revision"] = json!(binding_revision);
+            value["launch"] = json!(launch);
+            return Ok(value);
+        }
+        let frozen = row.as_ref().and_then(|row| row.gallery_skillset.as_ref()).map(|launch| &launch.reference);
+        let (id, version, digest, sha) = if let Some(pin) = frozen {
+            (&pin.skillset_id, &pin.version, &pin.digest, &pin.instructions_sha256)
+        } else {
+            let template = template.as_ref().ok_or_else(sets::mismatch)?;
+            (template.skillset_id.as_ref().ok_or_else(sets::mismatch)?, &template.version,
+                template.digest.as_ref().ok_or_else(sets::mismatch)?,
+                template.instructions_sha256.as_ref().ok_or_else(sets::mismatch)?)
+        };
+        let preview = sets::preview(&reader, id, version, Some((digest, sha)), false).await?;
+        let publisher = skills::publisher_kind_for_author(&state.db, preview.author.as_ref()).await;
+        let attachment = if let Some(agent) = agent.as_ref() {
+            match agent.skillsets.iter().find(|pin| pin.skillset_id == preview.reference.skillset_id) {
+                Some(pin) if sets::same_identity(pin, &preview.reference) => "attached",
+                Some(_) => "different_pin",
+                None if agent.skillsets.len() >= sets::MAX_AGENT_SKILLSETS => "capacity_full",
+                None => "not_attached",
+            }
+        } else { "not_attached" };
+        let description = template.as_ref().and_then(|template| template.description.as_deref()).unwrap_or(&preview.description);
+        Ok(json!({"kind":"skillset","template":{"slug":slug,"title":title},"binding_revision":binding_revision,"reference":preview.reference,"description":description,"author":template_publisher_value(preview.author.as_ref(),publisher),"outline":preview.outline,"details":preview.details,"instructions":preview.instructions,"members":preview.members,"transitive_count":preview.reference.closure.len()-preview.reference.direct_member_ids.len(),"attachment":{"state":attachment,"agent_id":agent.map(|agent|agent.id)},"launch":launch}))
+    }.await;
+    if result.is_err() {
+        // Owner-specific authority does not change shared proof or visibility.
+        let _ =
+            crate::services::skill_template_catalog_service::bring_forward(&state.db, slug).await;
+    }
+    result
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GalleryStart {
+    setup_id: String,
+    observed_binding_revision: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct GalleryStarted {
+    id: String,
+}
+
+pub async fn start_template(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(slug): Path<String>,
+    Json(body): Json<GalleryStart>,
+) -> AppResult<Json<GalleryStarted>> {
+    use crate::services::{assistant_nyxagent as engine, assistant_skill_templates as gallery};
+
+    super::login_client_context::require_first_party_human(&auth)?;
+    let owner = auth.user_id.to_string();
+    engine::require_enabled(&state.db, &owner).await?;
+    let id = gallery::conversation_id(&owner, &slug, &body.setup_id)?;
+    match engine::get(&state.db, &owner, &id).await {
+        Ok(row) => {
+            let matches = match gallery::launch(&row) {
+                Some(gallery::GalleryLaunch::Skill(launch)) => launch.slug == slug,
+                Some(gallery::GalleryLaunch::Skillset(launch)) => launch.slug == slug,
+                None => false,
+            };
+            if !matches {
+                return Err(AppError::SkillRead(SkillReadReason::SkillNotBound));
+            }
+            // Replay is deliberately read-only, including cancelled openings.
+            return Ok(Json(GalleryStarted { id }));
+        }
+        Err(AppError::NotFound(_)) => {}
+        Err(error) => return Err(error),
+    }
+    let template = gallery::get(&state.db, &slug).await?;
+    if body.observed_binding_revision != Some(template.binding_revision) {
+        return Err(crate::services::skill_template_catalog_service::changed());
+    }
+    crate::services::security_readiness_service::require_serving(
+        &state.db,
+        crate::services::skill_template_catalog_service::READINESS,
+    )
+    .await?;
+    let reader = Reader {
+        state: &state,
+        person: &owner,
+        thread_key: None,
+        scopes: None,
+        chat: None,
+    };
+    let actor = crate::services::audit_service::AuditActor::from_auth_user(&auth);
+    let prepared = tokio::time::timeout(crate::services::agent_skillset_service::DEADLINE, async {
+        if template.kind == gallery::TemplateKind::Skillset {
+            use crate::services::agent_skillset_service as sets;
+            crate::services::security_readiness_service::require_serving(
+                &state.db,
+                sets::READINESS,
+            )
+            .await?;
+            let preview = match sets::preview(
+                &reader,
+                template.skillset_id.as_deref().ok_or_else(sets::mismatch)?,
+                &template.version,
+                Some((
+                    template.digest.as_deref().ok_or_else(sets::mismatch)?,
+                    template
+                        .instructions_sha256
+                        .as_deref()
+                        .ok_or_else(sets::mismatch)?,
+                )),
+                true,
+            )
+            .await
+            {
+                Ok(preview) => preview,
+                Err(error) => {
+                    let _ = crate::services::skill_template_catalog_service::bring_forward(
+                        &state.db, &slug,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
+            gallery::prepare_skillset(
+                &state.db,
+                &state.encryption_keys,
+                &actor,
+                &id,
+                &slug,
+                &template,
+                preview,
+            )
+            .await
+        } else {
+            let preview =
+                match skills::preview(&reader, &template.skill_id, &template.version).await {
+                    Ok(preview) => preview,
+                    Err(error) => {
+                        let _ = crate::services::skill_template_catalog_service::bring_forward(
+                            &state.db, &slug,
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                };
+            if let Err(error) = template.verify(&preview.reference) {
+                let _ = crate::services::skill_template_catalog_service::bring_forward(
+                    &state.db, &slug,
+                )
+                .await;
+                return Err(error);
+            }
+            gallery::prepare(
+                &state.db,
+                &state.encryption_keys,
+                &actor,
+                &id,
+                &slug,
+                &template,
+                preview,
+            )
+            .await
+        }
+    })
+    .await
+    .unwrap_or(Err(AppError::ServicePoolInfrastructureUnavailable));
+    let created = match prepared {
+        Ok(created) => created,
+        Err(error) => {
+            // A concurrent identical Start may have committed while this request
+            // was verifying. Return it without waking a second opening.
+            if engine::get(&state.db, &owner, &id).await.is_ok() {
+                false
+            } else {
+                return Err(error);
+            }
+        }
+    };
+    if !created {
+        return Ok(Json(GalleryStarted { id }));
+    }
+    let launch_id = id.clone();
+    let background = state.clone();
+    state.shutdown.spawn(async move {
+        super::assistant_team::wake(&background, &owner, &launch_id).await;
+    });
+    Ok(Json(GalleryStarted { id }))
+}
+
 pub async fn set(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -1132,35 +1575,6 @@ pub struct SkillTestResponse {
 
 const TEST_EXCERPT_CHARS: usize = 2_000;
 
-fn same_pinned_content(
-    current: &crate::models::catalog_skill_revision::SkillReference,
-    pinned: &crate::models::catalog_skill_revision::SkillReference,
-) -> bool {
-    fn dependencies(
-        pin: &crate::models::catalog_skill_revision::SkillReference,
-    ) -> Vec<(&str, &str, &str, &str)> {
-        let mut identities: Vec<_> = pin
-            .dependencies
-            .iter()
-            .map(|dep| {
-                (
-                    dep.source.as_str(),
-                    dep.skill_id.as_str(),
-                    dep.version.as_str(),
-                    dep.sha256.as_str(),
-                )
-            })
-            .collect();
-        identities.sort_unstable();
-        identities
-    }
-    current.source == pinned.source
-        && current.skill_id == pinned.skill_id
-        && current.version == pinned.version
-        && current.sha256 == pinned.sha256
-        && dependencies(current) == dependencies(pinned)
-}
-
 /// Test an attached skill: verify the exact pinned version in Ornn, then read
 /// its SKILL.md through the same reader the agent's `nyxid__skill_read` uses.
 pub async fn preview_attached(
@@ -1172,10 +1586,16 @@ pub async fn preview_attached(
     let owner = auth.user_id.to_string();
     crate::services::assistant_nyxagent::require_enabled(&state.db, &owner).await?;
     let agent = team::agent(&state.db, &owner, &id).await?;
+    let system = if agent.skills.iter().any(|pin| pin.skill_id == skill_id) {
+        None
+    } else {
+        system::for_person(&state.db, &owner, false).await?
+    };
     let pin = agent
         .skills
         .iter()
         .find(|s| s.skill_id == skill_id)
+        .or_else(|| system::resolve(&agent, system.as_ref(), &skill_id))
         .cloned()
         .ok_or_else(|| AppError::NotFound("Attached skill not found".into()))?;
     let reader = Reader {
@@ -1185,30 +1605,26 @@ pub async fn preview_attached(
         scopes: None,
         chat: None,
     };
-    let preview = skills::preview(
+    let preview = skills::preview_pinned(
         &AgentOwnerReader {
+            bound_downloads: !pin.disabled,
             reader: &reader,
             agent: &agent,
         },
-        &pin.skill_id,
-        &pin.version,
+        &pin,
     )
     .await?;
-    // Ornn's detail response uses the current display names even for an old
-    // version. Compare package identities, not names or dependency ordering.
-    if !same_pinned_content(&preview.reference, &pin) {
-        return Err(AppError::SkillRead(SkillReadReason::PinnedVersionMismatch));
-    }
     let (readable, excerpt) = if pin.disabled {
         (false, String::new())
     } else {
         let page = skills::read(
             &reader.bound_skill(&agent),
-            &agent,
+            &system::read_view(&agent, system.as_ref()),
             &pin.skill_id,
             None,
             "SKILL.md",
             0,
+            None,
         )
         .await?;
         let text: String = page["content"]
@@ -1322,6 +1738,7 @@ async fn read_attached(
             args["dependency"].as_str(),
             args["path"].as_str().unwrap_or("SKILL.md"),
             offset,
+            args["source_fingerprint"].as_str(),
         )
         .await
     }
@@ -1456,11 +1873,22 @@ pub(crate) async fn dispatch(
                 json!(preview)
             }
         }
-        "skill_read" => {
+        "skillset_read" => {
+            use crate::services::agent_skillset_service as sets;
+            if !sets::owner_lane(chat) {
+                return Err(AppError::SkillRead(SkillReadReason::SkillNotBound));
+            }
             let agent = team::agent(db, &chat.user_id, &chat.agent_id).await?;
-            crate::services::org_agent_service::require_use(db, &chat.user_id, &agent).await?;
-            if agent.destroyed_at.is_some() {
-                return Err(AppError::Forbidden("Agent is destroyed".into()));
+            let reference = sets::resolve(&agent, arg(args, "skillset"))
+                .ok_or(AppError::SkillRead(SkillReadReason::SkillNotBound))?;
+            if let Some(turn) = chat.turn_id.as_deref() {
+                crate::services::assistant_skill_templates::verify_opening_skillset(
+                    db,
+                    &chat.conversation_id,
+                    turn,
+                    &agent,
+                )
+                .await?;
             }
             let reader = Reader {
                 state,
@@ -1469,15 +1897,64 @@ pub(crate) async fn dispatch(
                 scopes: Some(&agent.operation_scopes),
                 chat: Some(std::sync::Arc::new(chat.clone())),
             };
-            let bound = agent.skills.iter().any(|pin| {
-                !pin.disabled
-                    && (pin.skill_id == arg(args, "skill") || pin.name == arg(args, "skill"))
-                    && args["dependency"].as_str().is_none_or(|dependency| {
-                        pin.dependencies.iter().any(|candidate| {
-                            candidate.skill_id == dependency || candidate.name == dependency
-                        })
-                    })
-            });
+            sets::read(
+                &BoundSkillReader {
+                    reader: &reader,
+                    agent: &agent,
+                    root: None,
+                    skillset: Some(reference),
+                },
+                &agent,
+                reference,
+                args["member"].as_str(),
+                args["path"].as_str(),
+                args["offset"].as_u64().unwrap_or(0) as usize,
+                args["source_fingerprint"].as_str(),
+            )
+            .await?
+        }
+        "skill_read" => {
+            let agent = team::agent(db, &chat.user_id, &chat.agent_id).await?;
+            crate::services::org_agent_service::require_use(db, &chat.user_id, &agent).await?;
+            if agent.destroyed_at.is_some() {
+                return Err(AppError::Forbidden("Agent is destroyed".into()));
+            }
+            if agent.is_nyxbot()
+                && let Some(turn_id) = chat.turn_id.as_deref()
+            {
+                let skill = arg(args, "skill");
+                Box::pin(
+                    crate::services::assistant_skill_templates::verify_opening_pin(
+                        db,
+                        &chat.conversation_id,
+                        turn_id,
+                        &agent,
+                        skill,
+                    ),
+                )
+                .await?;
+            }
+            let reader = Reader {
+                state,
+                person: &chat.user_id,
+                thread_key: Some(&chat.api_key_id),
+                scopes: Some(&agent.operation_scopes),
+                chat: Some(std::sync::Arc::new(chat.clone())),
+            };
+            // A UUID-shaped alias must not hide an exact built-in GUID. Exact
+            // attachments and non-GUID attached aliases can skip this read.
+            let selector = arg(args, "skill");
+            let exact_attachment = agent.skills.iter().any(|pin| pin.skill_id == selector);
+            let system = if exact_attachment
+                || (uuid::Uuid::parse_str(selector).is_err()
+                    && system::resolve(&agent, None, selector).is_some())
+            {
+                None
+            } else {
+                system::for_person(db, &chat.user_id, chat.guest).await?
+            };
+            let view = system::read_view(&agent, system.as_ref());
+            let root = system::resolve(&agent, system.as_ref(), arg(args, "skill"));
             let outline = match args["section"].as_str() {
                 None => false,
                 Some("outline") => {
@@ -1491,21 +1968,31 @@ pub(crate) async fn dispatch(
                     return Err(AppError::ValidationError("section must be outline".into()));
                 }
             };
-            if !bound {
-                audit_skill_read_refusal(state, &chat.user_id, "skill_not_bound");
-                Box::pin(read_attached(&reader, &agent, args, outline)).await
-            } else {
+            if let Some(root) = root {
                 Box::pin(read_attached(
-                    &reader.bound_skill(&agent),
-                    &agent,
+                    &BoundSkillReader {
+                        reader: &reader,
+                        agent: &agent,
+                        root: Some(root),
+                        skillset: None,
+                    },
+                    &view,
                     args,
                     outline,
                 ))
                 .await
+            } else {
+                audit_skill_read_refusal(state, &chat.user_id, "skill_not_bound");
+                Box::pin(read_attached(&reader, &view, args, outline)).await
             }?
         }
         _ => {
             let target = args["agent"].as_str().unwrap_or("nyxbot");
+            // Reject creation-capable reserved selectors before lookup. Every
+            // ordinary selector still uses the established target ACL/liveness.
+            if !chat.is_orchestrator() && matches!(target.trim(), "" | "nyxbot" | "NyxBot") {
+                return Err(AppError::Forbidden("Specialists may read or request only their own skills; skills are managed for them".into()));
+            }
             let agent = if uuid::Uuid::parse_str(target).is_ok() {
                 team::agent(db, &chat.user_id, target).await?
             } else {
@@ -1516,7 +2003,54 @@ pub(crate) async fn dispatch(
                 return Err(AppError::Forbidden("Specialists may read or request only their own skills; skills are managed for them".into()));
             }
             if name == "get_agent_skills" {
-                return Ok((json!(skills::SkillsResponse::from(agent)), false));
+                if let Some(id) = args["skill_id"].as_str() {
+                    let id = uuid::Uuid::parse_str(id)
+                        .map_err(|_| {
+                            AppError::ValidationError("skill_id must be an exact GUID".into())
+                        })?
+                        .to_string();
+                    let context = system::for_person(db, &chat.user_id, false).await?;
+                    let attached = agent.skills.iter().find(|pin| pin.skill_id == id);
+                    let builtin = context.as_ref().and_then(|context| {
+                        context
+                            .system
+                            .skills
+                            .iter()
+                            .find(|entry| entry.reference.skill_id == id)
+                    });
+                    let pin = attached.or_else(|| builtin.map(|entry| &entry.reference));
+                    let provenance = if attached.is_some() {
+                        Some("attached")
+                    } else if builtin.is_some() {
+                        Some("built_in")
+                    } else {
+                        None
+                    };
+                    let status = context.as_ref().and_then(|context| {
+                        system::statuses(&agent, context)
+                            .into_iter()
+                            .find(|status| status.skill_id == id)
+                    });
+                    let effective = agent.destroyed_at.is_none()
+                        && match attached {
+                            Some(pin) => !pin.disabled,
+                            None => status.as_ref().is_some_and(|status| status.effective),
+                        };
+                    let value = json!({
+                        "agent_id": agent.id, "revision": agent.skills_revision,
+                        "skill_id": id, "complete": true, "pin": pin,
+                        "provenance": provenance, "system_status": status,
+                        "effective": effective,
+                    });
+                    if skills::wire_len(&value) > skills::PAGE_BUDGET {
+                        return Err(AppError::ValidationError("This pin cannot fit the targeted readback budget; saved-state verification is incomplete.".into()));
+                    }
+                    return Ok((value, false));
+                }
+                return Ok((
+                    json!(system::response(db, &chat.user_id, agent).await?),
+                    false,
+                ));
             }
             if name == "set_agent_skills" && target != agent.id {
                 return Err(AppError::ValidationError(
@@ -1538,6 +2072,12 @@ pub(crate) async fn dispatch(
                 return Err(AppError::ValidationError(
                     "Request a skill or a pinned selection, not both".into(),
                 ));
+            }
+            if name == "request_agent_skills"
+                && let Some(system) = system::for_person(db, &chat.user_id, chat.guest).await?
+                && let Some(result) = system::already_available(&agent, &system, args)
+            {
+                return Ok((result, false));
             }
             if name == "request_agent_skills" && !chat.involved() {
                 return missing_skill(db, chat, &agent, args).await;
@@ -1796,6 +2336,7 @@ mod tests {
     ) -> ChatAuthority {
         ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,
@@ -1923,13 +2464,22 @@ mod tests {
             .unwrap();
         assert!(skills::search(&reader, "private", 1).await.is_err());
         assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
-        let encrypted = f
-            .state
-            .encryption_keys
-            .encrypt(b"test-only-ornn-fixture")
-            .await
-            .unwrap();
-        collection.update_one(doc!{"_id":&service.id},doc!{"$set":{"identity_propagation_mode":"jwt","auth_method":"bearer","service_category":"internal","credential_encrypted":mongodb::bson::Binary{subtype:mongodb::bson::spec::BinarySubtype::Generic,bytes:encrypted}}}).await.unwrap();
+        crate::handlers::credential_record_fixtures::set_catalog_credential(
+            &f.state.encryption_keys,
+            &mut service,
+            b"test-only-ornn-fixture",
+        )
+        .await;
+        collection.update_one(doc! {"_id": &service.id}, doc! {"$set": {
+            "identity_propagation_mode": "jwt",
+            "auth_method": "bearer",
+            "service_category": "internal",
+            "credential_encrypted": mongodb::bson::Binary {
+                subtype: mongodb::bson::spec::BinarySubtype::Generic,
+                bytes: service.credential_encrypted,
+            },
+            "secret_context_versions": bson::to_bson(&service.secret_context_versions).unwrap(),
+        }}).await.unwrap();
         assert!(skills::search(&reader, "private", 1).await.is_err());
         assert!(matches!(
             reader
@@ -2085,6 +2635,8 @@ mod tests {
             )
             .insert_one(
                 crate::models::service_approval_config::ServiceApprovalConfig {
+                    disabled: false,
+                    grant_expiry_days: None,
                     approvers: Default::default(),
                     id: uuid::Uuid::new_v4().to_string(),
                     user_id: f.owner.clone(),
@@ -2225,3 +2777,7 @@ mod org_owner_tests;
 #[cfg(test)]
 #[path = "agent_skills/channel_guest_tests.rs"]
 mod channel_guest_tests;
+
+#[cfg(test)]
+#[path = "agent_skillsets_tests.rs"]
+mod skillset_tests;

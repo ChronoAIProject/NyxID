@@ -116,7 +116,7 @@ async fn mcp(router: &axum::Router, key: &str, method: &str, params: Value) -> V
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn channel_guest_skill_exact_file_preload_and_live_revocation() {
+async fn skill_read_source_channel_guest_exact_file_preload_and_live_revocation() {
     let f = orchestrator_fixture("channel_guest_skill").await;
     let state = &f.state;
     let db = &state.db;
@@ -125,6 +125,15 @@ async fn channel_guest_skill_exact_file_preload_and_live_revocation() {
     let binding_id = id();
     let event_id = id();
     activate_guests(db, &f.owner).await;
+    crate::services::feature_flag_service::set_platform_override(
+        db,
+        crate::services::feature_flag_service::SYSTEM_SKILLS_FLAG_KEY,
+        &crate::services::feature_flag_service::FlagTarget::User(f.owner.clone()),
+        true,
+        &f.owner,
+    )
+    .await
+    .unwrap();
     db.collection::<Document>("channel_bots").insert_one(doc! {
         "_id": &bot_id, "user_id": &f.owner, "platform":"telegram", "label":"Help bot",
         "platform_bot_id":"123", "platform_bot_username":"helper",
@@ -147,7 +156,10 @@ async fn channel_guest_skill_exact_file_preload_and_live_revocation() {
         })
         .await
         .unwrap();
-    let root_contents = archive("public pinned guide", "root supporting file");
+    let input = crate::services::agent_skill_service::source_fixture::files()
+        .remove(0)
+        .1;
+    let root_contents = archive("public pinned guide", std::str::from_utf8(&input).unwrap());
     let dependency_contents = archive("dependency instructions", "dependency supporting file");
     let root = SkillReference {
         source: "ornn".into(),
@@ -165,6 +177,27 @@ async fn channel_guest_skill_exact_file_preload_and_live_revocation() {
         }],
     };
     let agents = db.collection::<Document>("assistant_agents");
+    let mut built_in = root.clone();
+    built_in.skill_id = id();
+    built_in.name = "owner-built-in".into();
+    db.collection::<crate::models::assistant_system_skills::AssistantSystemSkills>(
+        crate::models::assistant_system_skills::COLLECTION_NAME,
+    )
+    .insert_one(
+        crate::models::assistant_system_skills::AssistantSystemSkills {
+            id: crate::models::assistant_system_skills::DOCUMENT_ID.into(),
+            revision: 1,
+            skills: vec![crate::models::assistant_system_skills::SystemSkill {
+                reference: built_in.clone(),
+                description: "Owner-only built-in guidance".into(),
+                size_bytes: 100,
+            }],
+            updated_by: f.owner.clone(),
+            updated_at: chrono::Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
     agents
         .update_one(
             doc! {"_id":agent_id},
@@ -217,6 +250,7 @@ async fn channel_guest_skill_exact_file_preload_and_live_revocation() {
             source_event_id: &event_id,
             sender_id: Some("verified-sender"),
             audience: AnswerAudience::Private,
+            shared_room_verified: false,
             meta_grant_id: None,
         },
     )
@@ -258,6 +292,8 @@ async fn channel_guest_skill_exact_file_preload_and_live_revocation() {
     claim_source_event(db, &event_id, &channel, &origin, "verified-sender").await;
     start.channel = Some(origin);
     start.channel_context = Some(ChannelTurnContext {
+        source_message: None,
+        source_attachment_ids: Vec::new(),
         channel_guest: Some(*guest_turn),
         meta_grant: None,
         text_completeness: None,
@@ -281,6 +317,17 @@ async fn channel_guest_skill_exact_file_preload_and_live_revocation() {
         .unwrap()
         .unwrap();
     let agent = team::agent_for_conversation(db, &row).await.unwrap();
+    let owner_system = system::for_person(db, &f.owner, false)
+        .await
+        .unwrap()
+        .expect("owner rollout is enabled");
+    assert_eq!(system::effective(&agent, &owner_system).len(), 1);
+    assert!(
+        system::for_person(db, &f.owner, true)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let credential = crate::services::assistant_agent_credential_service::load_for_conversation(
         db,
         &state.encryption_keys,
@@ -308,6 +355,15 @@ async fn channel_guest_skill_exact_file_preload_and_live_revocation() {
             .iter()
             .any(|tool| tool["name"] == "nyxid__set_agent_skills")
     );
+    let denied = mcp(
+        &router,
+        credential.raw_key.as_str(),
+        "tools/call",
+        json!({"name":GUEST_TOOL_NAME,"arguments":{"skill":built_in.skill_id}}),
+    )
+    .await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(upstream.received_requests().await.unwrap().is_empty());
     let package =
         json!({"skill":&root.skill_id,"dependency":dependency_id,"path":"references/help.md"});
     let read = mcp(
@@ -401,6 +457,68 @@ async fn channel_guest_skill_exact_file_preload_and_live_revocation() {
     );
     assert_eq!(upstream.received_requests().await.unwrap().len(), 4);
 
+    // Ordinary guest MCP calls carry one root source from listing to a paged
+    // supporting file, through the same audience/approval/capability path.
+    let listing = guest_tool(state, &chat, &json!({"skill":root.skill_id,"path":"/"}))
+        .await
+        .unwrap();
+    let fingerprint = &listing["source_fingerprint"];
+    let mut offset = 0;
+    let mut actual = Vec::new();
+    loop {
+        let args = json!({"skill":root.skill_id,"path":"references/help.md","offset":offset,"source_fingerprint":fingerprint});
+        let params = if offset == 0 {
+            json!({"name":GUEST_TOOL_NAME,"arguments":args})
+        } else {
+            json!({"name":"nyx__call_tool","arguments":{"tool_name":GUEST_TOOL_NAME,"arguments_json":args.to_string()}})
+        };
+        let rpc = mcp(&router, credential.raw_key.as_str(), "tools/call", params).await;
+        assert_eq!(rpc["result"]["isError"], false, "{rpc}");
+        assert!(rpc["result"].to_string().len() <= 9200);
+        let page: Value =
+            serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(page["source_fingerprint"], *fingerprint);
+        actual.extend_from_slice(page["content"].as_str().unwrap().as_bytes());
+        if page["complete"] == true {
+            break;
+        }
+        offset = page["next_offset"].as_u64().unwrap() as usize;
+    }
+    assert_eq!(actual, input);
+    assert_eq!(
+        hex::encode(Sha256::digest(&actual)),
+        crate::services::agent_skill_service::source_fixture::expected()["SKILL.md"]["sha256"]
+    );
+    let dependency = guest_tool(state, &chat, &json!({"skill":root.skill_id,"dependency":dependency_id,"path":"references/help.md","source_fingerprint":fingerprint})).await.unwrap();
+    assert_eq!(dependency["source_fingerprint"], *fingerprint);
+    assert_eq!(dependency["archive_sha256"], root.dependencies[0].sha256);
+    agents
+        .update_one(
+            doc! {"_id":agent_id},
+            doc! {"$set":{"skills.0.name":"renamed-root"}},
+        )
+        .await
+        .unwrap();
+    let error = guest_tool(
+        state,
+        &chat,
+        &json!({"skill":root.skill_id,"path":"/","source_fingerprint":fingerprint}),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        AppError::SkillRead(SkillReadReason::SourceChanged)
+    ));
+    agents
+        .update_one(
+            doc! {"_id":agent_id},
+            doc! {"$set":{"skills.0.name":"root"}},
+        )
+        .await
+        .unwrap();
+    let source_read_count = upstream.received_requests().await.unwrap().len();
+
     let latest = upstream.received_requests().await.unwrap();
     let last = latest.last().unwrap();
     let token = last.headers[guest_skills::CAPABILITY_HEADER]
@@ -425,7 +543,10 @@ async fn channel_guest_skill_exact_file_preload_and_live_revocation() {
             .unwrap()
             .contains("public pinned guide")
     );
-    assert_eq!(upstream.received_requests().await.unwrap().len(), 4);
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        source_read_count
+    );
 
     crate::services::approval_service::delete_service_approval_config(
         db,
@@ -449,7 +570,10 @@ async fn channel_guest_skill_exact_file_preload_and_live_revocation() {
     assert!(guest_tool(state, &chat, &package).await.is_err());
     assert!(guest_tool_definition(state, &chat).await.is_some());
     assert!(guest_skills::lookup(state, token).await.is_err());
-    assert_eq!(upstream.received_requests().await.unwrap().len(), 4);
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        source_read_count
+    );
 
     agents
         .update_one(
@@ -467,7 +591,10 @@ async fn channel_guest_skill_exact_file_preload_and_live_revocation() {
             .unwrap()
             .contains("public pinned guide")
     );
-    assert_eq!(upstream.received_requests().await.unwrap().len(), 4);
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        source_read_count
+    );
     db.drop().await.unwrap();
 }
 
@@ -737,6 +864,7 @@ async fn channel_guest_skill_org_capability_uses_live_payer_and_maintainer() {
             source_event_id: &event_id,
             sender_id: Some("channel-visitor"),
             audience: AnswerAudience::Private,
+            shared_room_verified: false,
             meta_grant_id: None,
         },
     )
@@ -766,6 +894,8 @@ async fn channel_guest_skill_org_capability_uses_live_payer_and_maintainer() {
             .unwrap(),
     );
     start.channel_context = Some(ChannelTurnContext {
+        source_message: None,
+        source_attachment_ids: Vec::new(),
         channel_guest: Some(*turn),
         meta_grant: None,
         text_completeness: None,

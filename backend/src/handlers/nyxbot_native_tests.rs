@@ -3,7 +3,7 @@ use super::*;
 #[path = "nyxbot_native_side_message_tests.rs"]
 mod side_message_tests;
 
-fn enable_thread_follow<'a>(state: &'a AppState) -> futures::future::BoxFuture<'a, ()> {
+pub(super) fn enable_thread_follow<'a>(state: &'a AppState) -> futures::future::BoxFuture<'a, ()> {
     Box::pin(async move {
         let collection = state
             .db
@@ -64,13 +64,13 @@ async fn native_channel_impl(state: &AppState) -> (NyxbotChannel, String) {
         )
         .await
         .unwrap();
-    let token = state
-        .encryption_keys
-        .encrypt(b"test-discord-token")
-        .await
-        .unwrap();
-    state.db.collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME).update_one(doc! {"_id":&row.channel_bot_id},
-        doc! {"$set":{"platform":"discord","platform_bot_id":"100","bot_token_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:token}}}).await.unwrap();
+    set_bot_secrets(
+        state,
+        &row,
+        doc! {"platform":"discord","platform_bot_id":"100"},
+        &[(BotSecret::Token, b"test-discord-token")],
+    )
+    .await;
     // Retained thread evidence must resolve the real route, including its
     // callback. Production native enrollment installs this refusing receiver.
     state.db.collection::<bson::Document>(crate::models::api_key::COLLECTION_NAME).update_one(
@@ -104,6 +104,274 @@ fn frames(wire: &str) -> Vec<Value> {
         .filter_map(|l| l.strip_prefix("data: "))
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
+}
+
+#[tokio::test]
+async fn accepted_answer_discovery_shares_gateway_probe_after_local_readiness() {
+    use crate::services::{durable_wake_tests, security_readiness_service as readiness};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    let (mut state, _, _model) = Box::pin(setup("answer_receipt_readiness")).await;
+    let (first, _) = native_channel(&state).await;
+    let gateway = MockServer::start().await;
+    side_message_tests::register_gateway(&state, gateway.uri()).await;
+    relay_responses::clear_capabilities(&gateway.uri());
+    Mock::given(path("/channel-capabilities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "source_features": ["accepted_answer_delivery_receipts_v1"]
+        })))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+
+    readiness::ready_test_replica(&state.db).await;
+    let legacy = readiness::overlapping_test_replica(&state.db).await;
+    readiness::remove_test_replica_capability(&state.db, &legacy, recovery::primary::READINESS)
+        .await;
+    readiness::observe_test_admission_readiness(&state.db).await;
+    let (monitored, counts) = durable_wake_tests::monitored(&state.db).await;
+    state.db = monitored;
+    let request = native_event(&first, "500", "test");
+    assert!(
+        relay_responses::accepted_answer(
+            &state,
+            &first,
+            &request,
+            "r",
+            "discord:100:500",
+            Utc::now()
+        )
+        .await
+        .is_none()
+    );
+    assert!(durable_wake_tests::take(&counts).is_empty());
+    assert!(gateway.received_requests().await.unwrap().is_empty());
+
+    state
+        .db
+        .collection::<bson::Document>(crate::models::security_replica::COLLECTION_NAME)
+        .delete_one(doc! {"_id": legacy.id})
+        .await
+        .unwrap();
+    readiness::observe_test_admission_readiness(&state.db).await;
+    durable_wake_tests::take(&counts);
+    let mut second = first.clone();
+    second.id = Uuid::new_v4().to_string();
+    second.gateway_channel_id = Some("cmaeg1.ch.second".into());
+    second.binding_id = Some("second-binding".into());
+    for channel in [first, second] {
+        let request = native_event(&channel, "500", "test");
+        let accepted = relay_responses::accepted_answer(
+            &state,
+            &channel,
+            &request,
+            "r",
+            "discord:100:500",
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(Some(accepted.answer.channel_id), channel.gateway_channel_id);
+        assert_eq!(Some(accepted.answer.binding_id), channel.binding_id);
+    }
+    let commands = durable_wake_tests::take(&counts);
+    assert!(
+        commands
+            .keys()
+            .all(|key| key == &format!("find:{SERVICES}")),
+        "{commands:?}"
+    );
+    gateway.verify().await;
+}
+
+#[tokio::test]
+async fn accepted_answer_native_receipts_reconcile_without_another_delivery() {
+    use crate::services::accepted_answer_receipt::reconcile;
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let (state, calls, _model) = Box::pin(setup("native_primary_receipts")).await;
+    let (row, key) = native_channel(&state).await;
+    crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+    crate::services::security_readiness_service::observe_test_admission_readiness(&state.db).await;
+    let gateway = MockServer::start().await;
+    let mut service = crate::models::downstream_service::test_helpers::dummy_service();
+    service.id = Uuid::new_v4().to_string();
+    service.slug = GATEWAY_SLUG.into();
+    service.base_url = gateway.uri();
+    state
+        .db
+        .collection::<DownstreamService>(SERVICES)
+        .insert_one(service)
+        .await
+        .unwrap();
+    relay_responses::clear_capabilities(&gateway.uri());
+    Mock::given(path("/channel-capabilities"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"source_features":["accepted_answer_delivery_receipts_v1"]})),
+        )
+        .mount(&gateway)
+        .await;
+    let events = state.db.collection::<bson::Document>(EVENTS);
+    let bot = channel_bot_service::get_bot(&state.db, &row.channel_bot_id)
+        .await
+        .unwrap();
+    for (index, (dispatch, outcome, reason, expected_state)) in [
+        ("attempted", "confirmed", "platform_confirmed", "confirmed"),
+        (
+            "not_dispatched",
+            "rejected",
+            "refused_before_dispatch",
+            "rejected",
+        ),
+        ("attempted", "rejected", "platform_refused", "rejected"),
+        ("attempted", "unknown", "partial_delivery", "partial"),
+        (
+            "indeterminate",
+            "unknown",
+            "delivery_unconfirmed",
+            "unconfirmed",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let native_id = (500 + index).to_string();
+        let request = native_event(&row, &native_id, "test");
+        let response = Box::pin(respond(&state, &key, &request, &native_id)).await;
+        let live = frames(&body_text(response).await);
+        let id = live[0]["response"]["id"].as_str().unwrap();
+        let item = live
+            .iter()
+            .find(|f| f["item"]["cmaeg_delivery"] == "primary_v1")
+            .unwrap();
+        let stored = recovery::load(&state.db, &row, id).await.unwrap().unwrap();
+        let tuple = json!({"channel_id":row.gateway_channel_id,"binding_id":row.binding_id,
+            "event_id":request["metadata"]["cmaeg.event"],"response_id":id,"item_id":item["item"]["id"]});
+        let lookup = || {
+            Mock::given(method("POST"))
+                .and(path("/accepted-answer-receipts/lookup"))
+                .and(header("authorization", format!("Bearer {key}")))
+                .and(body_json(&tuple))
+        };
+        if index == 0 {
+            lookup()
+                .respond_with(
+                    ResponseTemplate::new(404)
+                        .set_body_json(json!({"detail":"answer_receipt_absent"})),
+                )
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&gateway)
+                .await;
+            reconcile(&state, &stored.event_key).await.unwrap();
+            let health = Box::pin(crate::handlers::channel_bots::health_loaded(
+                &state, &bot, true, true,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(health).unwrap()["answer_delivery"]["state"],
+                "unconfirmed"
+            );
+            let retry = events
+                .find_one(doc! {"_id":&stored.event_key})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                retry
+                    .get_document("accepted_answer")
+                    .unwrap()
+                    .get_datetime("due")
+                    .unwrap()
+                    .to_chrono()
+                    > Utc::now()
+            );
+            events
+                .update_one(
+                    doc! {"_id":&stored.event_key},
+                    doc! {"$set":{"accepted_answer.due":bson::DateTime::from_millis(0)}},
+                )
+                .await
+                .unwrap();
+        }
+        let body = json!({"answer":tuple,"result":{"delivery_id":"private-delivery","settled_at":Utc::now().timestamp(),
+            "dispatch":dispatch,"outcome":outcome,"reason":reason}});
+        lookup()
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&gateway)
+            .await;
+        reconcile(&state, &stored.event_key).await.unwrap();
+        let health = Box::pin(crate::handlers::channel_bots::health_loaded(
+            &state, &bot, true, true,
+        ))
+        .await
+        .unwrap();
+        let health = serde_json::to_value(health).unwrap();
+        assert_eq!(health["answer_delivery"]["reason"], reason);
+        assert_eq!(health["answer_delivery"]["state"], expected_state);
+        let again = Box::pin(respond(&state, &key, &request, &native_id)).await;
+        assert_eq!(frames(&body_text(again).await), live);
+        reconcile(&state, &stored.event_key).await.unwrap();
+    }
+    let request = native_event(&row, "900", "observe authority");
+    let response = Box::pin(respond(&state, &key, &request, "900")).await;
+    let live = frames(&body_text(response).await);
+    let id = live[0]["response"]["id"].as_str().unwrap();
+    let stored = recovery::load(&state.db, &row, id).await.unwrap().unwrap();
+    let tuple = json!({"channel_id":row.gateway_channel_id,"binding_id":row.binding_id,
+        "event_id":request["metadata"]["cmaeg.event"],"response_id":id,"item_id":format!("msg_{id}")});
+    Mock::given(method("POST")).and(path("/accepted-answer-receipts/lookup")).and(body_json(&tuple))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"answer":tuple,"result":{
+            "dispatch":"attempted","outcome":"confirmed","reason":"platform_confirmed","settled_at":1,"delivery_id":"one"}})))
+        .expect(2).mount(&gateway).await;
+    crate::services::durable_wake_tests::drop_after(
+        "accepted_answer_observed",
+        reconcile(&state, &stored.event_key),
+    )
+    .await;
+    // Let the abandoned worker's lease expire. A replacement reads the same
+    // receipt, then loses binding authority before it can publish.
+    events
+        .update_one(
+            doc! {"_id":&stored.event_key},
+            doc! {"$set":{"accepted_answer.due":bson::DateTime::from_millis(0)}},
+        )
+        .await
+        .unwrap();
+    crate::services::durable_wake_tests::resume_after(
+        "accepted_answer_observed",
+        reconcile(&state, &stored.event_key),
+        async {
+            state
+                .db
+                .collection::<bson::Document>(CHANNELS)
+                .update_one(doc! {"_id":&row.id}, doc! {"$set":{"binding_id":"changed"}})
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    let raw = events
+        .find_one(doc! {"_id":&stored.event_key})
+        .await
+        .unwrap()
+        .unwrap();
+    let a = raw.get_document("accepted_answer").unwrap();
+    assert!(!a.contains_key("result"));
+    assert!(!a.contains_key("due"));
+    assert_eq!(calls.lock().await.len(), 6);
+    assert!(
+        gateway
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method.as_str() == "GET"
+                || r.url.path() == "/accepted-answer-receipts/lookup")
+    );
 }
 
 #[tokio::test]
@@ -770,6 +1038,42 @@ async fn native_discord_authenticated_reply_evidence_is_bound_and_fail_closed() 
         .await
         .unwrap();
     assert!(result.addressed);
+    assert!(result.guest_shared_room_verified);
+    assert!(result.guest_sender_verified);
+    for thread in [json!("202"), Value::Null] {
+        let mut wrong = a.clone();
+        wrong["conversation"]["thread_id"] = thread;
+        let result = native_discord::evidence(&state, &row, &wrong, "none")
+            .await
+            .unwrap();
+        assert!(
+            !result.addressed
+                && !result.guest_sender_verified
+                && !result.guest_shared_room_verified
+        );
+    }
+    let mut private = a.clone();
+    private["conversation"] = json!({"kind":"private","id":"201","thread_id":null});
+    let result = native_discord::evidence(&state, &row, &private, "none")
+        .await
+        .unwrap();
+    assert!(!result.guest_shared_room_verified);
+    assert!(
+        !native_discord::private_guest_facts(&state, &row, &private)
+            .await
+            .unwrap()
+            .shared_room_verified
+    );
+    // Missing REST evidence can retain the existing addressing fallback, but
+    // contributes neither a verified sender nor write-eligible room evidence.
+    let mut missing = a.clone();
+    missing["conversation"] = json!({"kind":"group","id":"999","thread_id":null});
+    missing["kind"]["mentions_bot"] = json!(true);
+    let result = native_discord::evidence(&state, &row, &missing, "none")
+        .await
+        .unwrap();
+    assert!(result.addressed);
+    assert!(!result.guest_sender_verified && !result.guest_shared_room_verified);
     let mut forged = a.clone();
     forged["actor"]["id"] = json!("8");
     forged["kind"]["mentions_bot"] = json!(true);
@@ -792,6 +1096,70 @@ async fn native_discord_authenticated_reply_evidence_is_bound_and_fail_closed() 
 #[tokio::test]
 async fn native_discord_follow_reuses_members_expiry_stop_and_other_mentions() {
     Box::pin(native_discord_follow_reuses_members_expiry_stop_and_other_mentions_impl()).await;
+}
+
+#[tokio::test]
+async fn native_discord_private_and_ambiguous_room_evidence_keeps_read_only_scope() {
+    use crate::services::channel_guest_access::AnswerAudience;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let (state, _, upstream) = setup("native_discord_guest_room").await;
+    let (row, _) = native_channel(&state).await;
+    let http = MockServer::start().await;
+    crate::services::nyxbot_gateway_source::TEST_DISCORD_BASES
+        .lock()
+        .unwrap()
+        .insert(row.channel_bot_id.clone(), http.uri());
+    let _guard = NativeDiscordFixtureGuard(row.channel_bot_id.clone());
+    let request = native_event(&row, "800", "Hello");
+    let activity = &request["event_context"]["activity"];
+    for (channel, message_guild, private, shared) in [
+        (json!({"id":"200","type":1}), Value::Null, true, false),
+        (json!({"id":"200","type":3}), Value::Null, false, true),
+        (json!({"id":"200"}), Value::Null, false, false),
+        (
+            json!({"id":"200","type":3,"guild_id":"invalid"}),
+            Value::Null,
+            false,
+            false,
+        ),
+        (
+            json!({"id":"200","type":1,"guild_id":"300"}),
+            Value::Null,
+            false,
+            false,
+        ),
+        (json!({"id":"200","type":1}), json!("300"), false, false),
+    ] {
+        http.reset().await;
+        Mock::given(path("/channels/200/messages/800"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"id":"800","channel_id":"200","type":0,"guild_id":message_guild,
+                "author":{"id":"7","bot":false},"content":"Hello","mentions":[{"id":"100"}],
+                "mention_roles":[],"mention_everyone":false,"attachments":[]}),
+            ))
+            .mount(&http)
+            .await;
+        Mock::given(path("/channels/200"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(channel.clone()))
+            .mount(&http)
+            .await;
+        let facts = native_discord::private_guest_facts(&state, &row, activity)
+            .await
+            .unwrap();
+        assert_eq!(facts.sender_id, private.then_some("7"), "{channel}");
+        assert!(!facts.shared_room_verified);
+        if private {
+            assert_eq!(facts.audience, AnswerAudience::Private);
+        }
+        let mut group = activity.clone();
+        group["conversation"]["kind"] = json!("group");
+        let evidence = native_discord::evidence(&state, &row, &group, "none")
+            .await
+            .unwrap();
+        assert_eq!(evidence.guest_shared_room_verified, shared, "{channel}");
+    }
+    upstream.abort();
+    state.db.drop().await.unwrap();
 }
 
 async fn native_discord_follow_reuses_members_expiry_stop_and_other_mentions_impl() {
@@ -921,6 +1289,19 @@ pub(super) async fn native_flag(state: &AppState, enabled: bool) {
     }).await.unwrap();
 }
 
+pub(super) async fn discord_application(http: &wiremock::MockServer, flags: u64) {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+    Mock::given(method("GET"))
+        .and(path("/applications/@me"))
+        .and(header("authorization", "Bot test-discord-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100", "flags": flags})))
+        .mount(http)
+        .await;
+}
+
 #[tokio::test]
 async fn activated_native_gateway_select_serves_overlap_and_rejects_unsupported() {
     use crate::services::{
@@ -942,7 +1323,7 @@ async fn activated_native_gateway_select_serves_overlap_and_rejects_unsupported(
     let _guard = NativeDiscordFixtureGuard(row.channel_bot_id.clone());
     Mock::given(path("/users/@me"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100","bot":true})))
-        .expect(1)
+        .expect(2)
         .mount(&http)
         .await;
     let bot = channel_bot_service::get_bot(&state.db, &row.channel_bot_id)
@@ -950,6 +1331,16 @@ async fn activated_native_gateway_select_serves_overlap_and_rejects_unsupported(
         .unwrap();
     readiness::ready_test_replica(&state.db).await;
     let sibling = readiness::overlapping_test_replica(&state.db).await;
+    {
+        let _disabled = Mock::given(path("/applications/@me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100","flags":0})))
+            .mount_as_scoped(&http)
+            .await;
+        assert!(
+            matches!(source::select(&state, &row, &bot).await, Err(AppError::ValidationError(ref code)) if code == source::MESSAGE_CONTENT_REQUIRED)
+        );
+    }
+    discord_application(&http, 1 << 18).await;
     assert!(matches!(
         source::select(&state, &row, &bot).await.unwrap(),
         Some(GatewaySource::Discord { .. })
@@ -959,7 +1350,7 @@ async fn activated_native_gateway_select_serves_overlap_and_rejects_unsupported(
         source::select(&state, &row, &bot).await,
         Err(AppError::SecurityReadinessUnavailable)
     ));
-    assert_eq!(http.received_requests().await.unwrap().len(), 1);
+    assert_eq!(http.received_requests().await.unwrap().len(), 4);
     gateway.abort();
     upstream.abort();
 }
@@ -985,6 +1376,7 @@ async fn native_enrollment_both_paths_gate_preparation_and_preserve_source_on_re
             .unwrap()
             .insert(row.channel_bot_id.clone(), http.uri());
         let _guard = NativeDiscordFixtureGuard(row.channel_bot_id.clone());
+        discord_application(&http, 1 << 19).await;
         Mock::given(path("/users/@me"))
             .and(header("authorization", "Bot test-discord-token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100","bot":true})))
@@ -1379,12 +1771,22 @@ async fn native_media_is_explicit_and_async_updates_keep_original_event() {
         )
         .mount(&http)
         .await;
-    let newer = state
-        .encryption_keys
-        .encrypt(b"newer-reference-must-not-be-used")
-        .await
-        .unwrap();
-    state.db.collection::<NyxbotThread>(THREADS).update_many(doc! {"channel_id":&row.id},doc! {"$set":{"event_ref_ciphertext":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:newer}}}).await.unwrap();
+    let threads = state.db.collection::<NyxbotThread>(THREADS);
+    let mut selected = threads.find(doc! {"channel_id":&row.id}).await.unwrap();
+    while let Some(thread) = selected.try_next().await.unwrap() {
+        let newer = seal_thread_reference(
+            &state.encryption_keys,
+            &thread.id,
+            &thread.user_id,
+            &thread.channel_id,
+            b"newer-reference-must-not-be-used",
+        )
+        .await;
+        threads.update_one(doc! {"_id": &thread.id}, doc! {"$set":{
+            "event_ref_ciphertext":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:newer},
+            "event_ref_context_version": event_record::version(&state.encryption_keys).map(i32::from),
+        }}).await.unwrap();
+    }
     let mut invalid = deletion(&row, "704", "7");
     invalid["metadata"]["cmaeg.event"] = json!("mismatch");
     assert_eq!(

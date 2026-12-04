@@ -120,27 +120,19 @@ pub(super) async fn native_discord_identity(
         matchers::{header, path},
     };
     crate::services::security_readiness_service::ready_test_replica(&state.db).await;
-    let token = state
-        .encryption_keys
-        .encrypt(b"test-discord-token")
-        .await
-        .unwrap();
-    state
-        .db
-        .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
-        .update_one(
-            doc! {"_id":&row.channel_bot_id},
-            doc! {"$set":{"platform_bot_id":"100","bot_token_encrypted":bson::Binary {
-                subtype:bson::spec::BinarySubtype::Generic,bytes:token,
-            }}},
-        )
-        .await
-        .unwrap();
+    set_bot_secrets(
+        state,
+        row,
+        doc! {"platform_bot_id":"100"},
+        &[(BotSecret::Token, b"test-discord-token")],
+    )
+    .await;
     let http = MockServer::start().await;
     crate::services::nyxbot_gateway_source::TEST_DISCORD_BASES
         .lock()
         .unwrap()
         .insert(row.channel_bot_id.clone(), http.uri());
+    native_tests::discord_application(&http, 1 << 19).await;
     Mock::given(path("/users/@me"))
         .and(header("authorization", "Bot test-discord-token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100","bot":true})))
@@ -1275,7 +1267,10 @@ async fn unread_activity_survives_transport_move(back_to_relay: bool, fallback: 
         assert!(!listed.items[0].read);
         assert_eq!(listed.items[0].preview, "The deployment completed");
         assert_eq!(
-            feed::summary(&state.db, OWNER).await.unwrap().unread_count,
+            feed::summary(&state.db, OWNER, false)
+                .await
+                .unwrap()
+                .unread_count,
             1
         );
     }

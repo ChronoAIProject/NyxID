@@ -47,11 +47,11 @@ cluster acceptance remain deferred; this is not whole-MVP release acceptance.
 
 ## Personal Remote Machine rollout admission (2026-10-15)
 
-The sole rollout key is `experimental:remote-machines`, default **false** in production and tests. Resolve it through the existing Feature Flag framework for the authenticated personal actor (`auth.user_id`), preserving existing override precedence. It grants no role, ownership, billing entitlement, or execution authority.
+The sole rollout key is `experimental:remote-machines`, default **true** for personal actors. Resolve it through the existing Feature Flag framework for the authenticated personal actor (`auth.user_id`), preserving existing override precedence (personal, organization/role, global, then default). Deployments that do not configure the Remote Machine runtime set a global **false** override so setup opens directly on self-hosted options. It grants no role, ownership, billing entitlement, or execution authority.
 
 | Operation | Flag requirement | Existing authority and safety |
 |---|---|---|
-| Hosted setup fourth choice/list create entry; direct hosted form | Current authenticated person's flag ON; absent/loading/OFF fail closed | Keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
+| Managed by NyxID first/default option in Add a machine and direct hosted form | Current authenticated person's flag ON; absent/loading/OFF fail closed | Keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
 | `POST /api/v1/remote-machine-quotes`, `POST /api/v1/remote-machines` | Personal actor ON before quote/funding/resource effects, including retries | First-party human, personal-owner and existing profile/consent/idempotency checks remain |
 | User Resume or Rekey, dedicated and generic action routes | Personal actor ON before platform, replay, funding or outbox effects | Rekey can restore a paused runtime, so it shares this admission gate; re-enabling preserves exact replay |
 | Runtime-rate stage/resync/retire writes | Personal actor ON after first-party human and platform-admin checks | Ordinary users, operators, external/delegated callers and API keys gain no write permission |
@@ -63,11 +63,11 @@ Flag denial uses the existing `forbidden` error (HTTP 403, numeric code 1002), w
 
 Admission is checked narrowly at HTTP boundaries using one service helper. Do not gate the whole Remote Machine router, shared owner eligibility, or background services. Open create/resume dialogs must close or become ineligible when the flag, authenticated actor or auth readiness changes; quote/create/resume/rekey dispatch checks current eligibility and the actor against the captured intent owner. There is no hosted rekey button today; the existing rekey mutation hook enforces this gate.
 
-Local acceptance requires real mounted API tests with signed authentication, persisted flags and a new disposable transaction-capable MongoDB 8 replica set. Positive fixtures explicitly opt in; no registry test-default-on and no generic 4xx substitute for exact denial/profile validation. Cover absent/OFF/ON ordinary/admin users, personal isolation, rate-write role/auth boundaries, zero effects/provider calls on denial, successful free/paid admission, and OFF-after-establishment ongoing safety. Frontend component/hook and browser tests use disclosed HTTP doubles and do not establish backend enforcement. Local validation coverage and pending environment acceptance are summarized in [本地验证与环境验收](#本地验证与环境验收).
+Local acceptance requires real mounted API tests with signed authentication, persisted flags and a new disposable transaction-capable MongoDB 8 replica set. Cover default-ON personal/admin admission, explicit global/personal OFF before effects, personal isolation under global OFF, rate-write role/auth boundaries, zero effects/provider calls on denial, successful free/paid admission, and OFF-after-establishment ongoing safety. Frontend component/hook and browser tests use disclosed HTTP doubles and do not establish backend enforcement. Local validation coverage and pending environment acceptance are summarized in [本地验证与环境验收](#本地验证与环境验收).
 
 状态：2026-10-15 规格与费率绑定实现及定向本地验证完成（0e 为当前优先合同；独立评审与真实集群验收待完成）。此前可选 StorageClass 与 hosted 镜像整理已完成本轮本地验证（0d 为本轮优先合同，保留 0c 单一当前实现）；本文及当前 read/deployment 合同先于源码修订。当前源码 arm64 镜像及验收结果见 [HOSTED_STORAGE_VERIFICATION_20261015](REMOTE_NYX_MACHINE_HOSTED_STORAGE_VERIFICATION_20261015.md)；此前证据保留各自阶段范围，真实集群验收待完成。
 
-**MVP 目标：用户在现有 `/assistant/machines/new` 的第四项 NyxID hosted 配置个人 Machine 名称、Commands/Files/Browser/Computer 能力及可选 specialist，确认固定规格和费用后创建完整 Machine 镜像的 Kubernetes 托管机器。NyxBot/specialist 复用已有浏览器、桌面和授权路径；OAuth / Agent Key 外部工具仍限定原八项 shell/files 工具。完成免费权益、账户余额付费、余额不足暂停和资源清理旅程。** 首版限定个人账号、一种固定规格和八个基础工具，以 NyxBot、Codex、Claude Code 验证三条实际使用路径；产品名称不构成权限类型。
+**MVP 目标：用户在现有 `/assistant/machines/new` 的首项默认选项 Managed by NyxID 配置个人 Machine 名称、Commands/Files/Browser/Computer 能力及可选 specialist，确认固定规格和费用后创建完整 Machine 镜像的 Kubernetes 托管机器。NyxBot/specialist 复用已有浏览器、桌面和授权路径；OAuth / Agent Key 外部工具仍限定原八项 shell/files 工具。完成免费权益、账户余额付费、余额不足暂停和资源清理旅程。** 首版限定个人账号、一种固定规格和八个基础工具，以 NyxBot、Codex、Claude Code 验证三条实际使用路径；产品名称不构成权限类型。
 
 本文件是 Remote Nyx Machine 的独立 MVP 实施合同。MVP 使用 **NyxID 内薄管理层直接对接 Kubernetes Agent Sandbox API**，不保留 CMA 适配层；独立终端/桌面产品、快照等属于后续范围。现有 Machine 执行链路没有依赖 CMA Sandbox。较早的完整设计与阶段性交接笔记仅在本地保留，不作为当前实施前置文档。
 
@@ -131,7 +131,7 @@ npm --prefix frontend test -- --run remote-machine use-machines machines.test.ts
 
 owner 已确认开发阶段 v1 从未部署。本次仅收敛新增 Remote Machine 规格和政策，不保留历史规格、模板、报价、展示或迁移兼容。当前内部标识唯一为：profile `remote-machine`、产品政策 `remote-machine-mvp`、单机数据政策 `remote-machine-data`、账号删除政策 `machine-data-provider-revocation-v2`。字段名称不变；既有 API、签名、AAD、deadline、Billing 费率/账本协议版本不变。
 
-固定 **2 vCPU、2 GiB RAM、20 GiB `/workspace`**；临时容量未声明。Commands/Files 默认启用，Browser/Computer 可选，Computer 依赖 Browser。个人/免费/付费、费用、保留、暂停保盘不收费和手动恢复政策不变。原生生命周期与平台延期边界不变；镜像入口按 0d 整理为原始普通 Machine 与包含 Heca/CMA 的完整 hosted 目标。
+固定 **2 vCPU、2 GiB RAM、20 GiB `/workspace`**；临时容量未声明。网页新建默认仅启用 Browser。API 请求省略 capabilities 时默认启用 Commands/Files。启用 Computer 需要同时启用 Browser。个人/免费/付费、费用、保留、暂停保盘不收费和手动恢复政策不变。原生生命周期与平台延期边界不变；镜像入口按 0d 整理为原始普通 Machine 与包含 Heca/CMA 的完整 hosted 目标。
 
 | 当前验收 | 必须保持的合同 | 新鲜本地证据 |
 |---|---|---|
@@ -162,8 +162,8 @@ owner 最初追加要求是在现有完整 Machine 镜像之上增加可选 Dock
 
 | 验收 | 要求与实现合同 | 当前源码验证计划 |
 |---|---|---|
-| H1 统一入口 | `/assistant/machines/new` 保留 This computer、Remote VM、Docker 的原行为，第四项 NyxID hosted。列表快捷入口导航至该页并选中 hosted；只维护一个 hosted 创建表单，不展示安装命令。 | 实际页面 DOM 测试覆盖四项、列表导航与 hosted 创建按钮；旧三项安装命令回归。 |
-| H2 创建配置 | Personal 当前登录人；name 默认 `my-remote-machine`，沿用现有 1–64 小写字母/数字/连字符校验。`capabilities` 为 shell/files/browser/computer 数组，默认 shell/files，至少一项；computer 必须同时启用 browser，取消 browser 同时取消 computer。`specialist_id` 可空，默认无分配。 | handler/service 校验、名称投影、免费/付费报价切换与失败/重试配置保留；非法能力组合、组织 owner、无权 specialist 拒绝。 |
+| H1 统一入口 | `/assistant/machines/new` 首项默认展示 Managed by NyxID，并保留 This computer、Remote VM、Docker 的原行为。列表中的唯一入口 Add a machine 导航至该页，用户在这里选择运行位置；只维护一个 hosted 创建表单，不展示安装命令。 | 实际页面 DOM 测试覆盖四项、列表导航与 hosted 创建按钮；旧三项安装命令回归。 |
+| H2 创建配置 | Personal 当前登录人；name 默认 `my-remote-machine`，沿用现有 1–64 小写字母/数字/连字符校验。`capabilities` 为 shell/files/browser/computer 数组，网页新建默认仅 browser；旧版 API 省略该字段时沿用 shell/files。至少一项；computer 必须同时启用 browser，取消 browser 同时取消 computer。`specialist_id` 可空，默认无分配。 | handler/service 校验、名称投影、免费/付费报价切换与失败/重试配置保留；非法能力组合、组织 owner、无权 specialist 拒绝。 |
 | H3 持久化及授权 | 规范化 name/capabilities/specialist_id 纳入 durable request digest。显示名独立于 UUID 和确定性 Sandbox/PVC 技术名。ManagedMachine 保存选择，Node.name 保存显示名，sealed bootstrap 携带同一能力；WSS 上报与 live admission 核对能力上限。specialist 通过现有 assignment 服务写入，失败/权限待配置明确返回，重试不得创建另一台机器。 | Mongo 创建/重放/配置冲突、Node/ManagedMachine 一致性、bootstrap 配置、实际 assignment 与 feature-flag 默认权限、拒绝与撤销测试。启用能力不自动给任何客户端授权。 |
 | H4 完整镜像 | 最终目标为 `cli/Dockerfile.machine-hosted`，复用其 Chromium/桌面/cua 安装和共享启动逻辑；保留 nyxid CLI/Node、gh、Chromium，supervisor/command/browser 身份分离。managed 模式受 bootstrap/WSS/代次/期限管理，无 CMA 控制面、额外 Agent Server 或自动升级。machine-node-only 仅有限 shell/files 构建辅助目标。 | 当前源码真实 Docker build、image identity/输入 manifest、四组件 executable/version、managed 启动；真实 Chromium/桌面/cua 功能及进程结束检查。不得以旧镜像或 mock/version-only 代替功能。 |
 | H5 固定资源与保留 | 2 vCPU、2 GiB RAM、20 GiB `/workspace`；临时容量未声明。仅 workspace 持久，HOME/tmp、浏览器配置/下载默认临时；浏览器写 workspace 必须遵循现有安全路径，不共享受保护 Node 身份。浏览器/桌面/cua 跟随整机停止/删除/期限退出。 | Docker 实际 CPU/内存限制，适用的临时挂载限制及准确说明；若本地不能强制 20 GiB PVC，明确未验证，不以普通目录冒充限额盘。记录 OOM/start failure/资源竞争，不改规格/价格/组件。 |
@@ -638,7 +638,7 @@ P2 内部按依赖推进：先定义 `ExternalPrincipalRef`、grant/索引和授
 | U3 到期与条件 | [expiry 清理与 Retain/Delete](https://github.com/kubernetes-sigs/agent-sandbox/blob/86ad94178a85aa26788077a55894cdc234c5ea6a/controllers/sandbox_controller.go#L1791-L1888) |
 | U4 卷归属与 GC 前提 | [PVC 创建/ownerReference](https://github.com/kubernetes-sigs/agent-sandbox/blob/86ad94178a85aa26788077a55894cdc234c5ea6a/controllers/sandbox_controller.go#L1714-L1789) |
 | U5 隔离责任 | [README RuntimeClass 说明](https://github.com/kubernetes-sigs/agent-sandbox/blob/86ad94178a85aa26788077a55894cdc234c5ea6a/README.md#L20) |
-| N1 Machine 现有合同 | [工具](MACHINE_NODES.md#L158)、[进程/重连/roots](MACHINE_NODES.md#L235)、[逐 job gateway](MACHINE_NODES.md#L415) |
+| N1 Machine 现有合同 | [工具](MACHINE_NODES.md#d4-tools)、[进程/重连/roots](MACHINE_NODES.md#d6-on-the-machine-node-agent)、[逐 job gateway](MACHINE_NODES.md#d14-connected-services-from-the-machine-git-sdks-scripts-clis) |
 | N2 远程客户端配置 | [Claude Code](../frontend/src/pages/settings.helpers.tsx#L92)、[Codex](../frontend/src/pages/settings.helpers.tsx#L115) |
 | N3 认证与当前 gate | [MCP 认证上下文](../backend/src/handlers/mcp_transport.rs#L431)、[owner-turn gate](../backend/src/handlers/mcp_transport.rs#L2993) |
 | N4 签名 authority | [版本/短租约/当前 chat 结构](../machine/src/authority.rs#L6) |
@@ -667,7 +667,7 @@ P2 内部按依赖推进：先定义 `ExternalPrincipalRef`、grant/索引和授
 
 | 编号 | 功能 | 需要增加的功能说明 | 最小验收结果 |
 |---|---|---|---|
-| A1 | 统一 hosted 创建与准入预检 | 按 H1–H3 在既有第四入口展示并保留名称/能力/specialist，免费付费复用单一表单；网页创建流程应先展示账号资格、免费名额状态、固定规格、工作盘额度、报价有效期、账户可用资金与无每实例上限说明、暂停存储政策和删除政策；付费实例在提交前检查钱包、计费 provider、价格同步和 exact 迁移状态。创建按钮只能产生一个幂等 operation，不能在预检失败时静默创建或把付费实例当成免费实例。 | 并发点击、刷新和网络重试最多产生一个 Machine；用户能看到失败原因、是否可重试以及需要补充的付款或授权动作。 |
+| A1 | 统一 hosted 创建与准入预检 | 按 H1–H3 在准入开启时作为首项默认入口（Managed by NyxID）展示并保留名称/能力/specialist，免费付费复用单一表单；网页创建流程应先展示账号资格、免费名额状态、固定规格、工作盘额度、报价有效期、账户可用资金与无每实例上限说明、暂停存储政策和删除政策；付费实例在提交前检查钱包、计费 provider、价格同步和 exact 迁移状态。创建按钮只能产生一个幂等 operation，不能在预检失败时静默创建或把付费实例当成免费实例。 | 并发点击、刷新和网络重试最多产生一个 Machine；用户能看到失败原因、是否可重试以及需要补充的付款或授权动作。 |
 | A2 | Machine 详情与健康状态 | 详情页增加资源状态、Node 注册/WSS 状态、Sandbox/Pod/PVC 观测、当前 `runtime_generation`、最近心跳、工作盘用量、当前 operation、计费状态和调用者授权状态。三类状态必须分开显示，不能用一个 `ready` 覆盖授权失效、账务待结算或物理停机未知。 | Pod 已 Ready 但 Node 未注册、Node 在线但授权已撤销、停止证据未知、磁盘接近上限等状态均显示为可理解的不同状态，并提供安全的下一步操作。 |
 | A3 | 复用认证页面与配置指引 | 按第 4.4 节复用 OAuth consent、Agent Key、Login credentials 和 NyxBot Agent assignment 页面；Machine 页面回指真实授权来源，区分撤销 Machine 权限、consent、父 Key 与单次登录。Codex/Claude Code 只提供不同配置示例，不新增三套注册或连接状态机。最近使用/连接测试为可选诊断信息。 | 三条实际路径完成认证、重连和授权恢复；共享同一主体时显示共同 grant；独立主体撤权互不影响，child 可单独退出。无需用测试按钮或“在线”指示证明授权。 |
 | A4 | Machine 授权管理矩阵 | 按 Agent 或 user+OAuth Client / user+父 Key 显示 Machine、shell/files、canonical roots、services、有效期、确认策略和 revision；支持缩权、撤销和明确重授权。复用 policy/capability 类型，补齐授权限制。资源管理、执行、job 元数据/输出与取消分别检查。 | 可查明真实主体有权使用哪些机器、目录和服务；授权变化的影响范围可预览；仅撤销 Machine grant 不注销其他服务登录。 |

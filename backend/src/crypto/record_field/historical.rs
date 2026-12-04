@@ -4,7 +4,7 @@ use crate::errors::AppResult;
 use std::borrow::Cow;
 use zeroize::Zeroizing;
 
-pub(crate) struct HistoricalAad<'a>(Cow<'a, [u8]>);
+pub(crate) struct HistoricalAad<'a>(pub(super) Cow<'a, [u8]>);
 
 pub(crate) enum ProposalDomain {
     Assistant,
@@ -41,6 +41,22 @@ impl<'a> HistoricalAad<'a> {
             id,
             owner,
             "capability_encrypted",
+        ] {
+            aad.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            aad.extend_from_slice(part.as_bytes());
+        }
+        Self(aad.into())
+    }
+
+    pub(crate) fn connector_callback(id: &str, owner: &str, provider: &str, pending: &str) -> Self {
+        let mut aad = b"nyxid:connector-callback:v1\0".to_vec();
+        for part in [
+            "oauth_states",
+            id,
+            owner,
+            "pending_callback",
+            provider,
+            pending,
         ] {
             aad.extend_from_slice(&(part.len() as u32).to_be_bytes());
             aad.extend_from_slice(part.as_bytes());

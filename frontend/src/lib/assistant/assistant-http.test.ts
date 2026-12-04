@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { capture, identify, initTelemetry, reset as resetTelemetry } from "@/lib/telemetry";
 import { useConsentStore } from "@/stores/consent-store";
 import {
@@ -61,6 +61,29 @@ describe("assistantHttp", () => {
       message: "NyxBot is temporarily unavailable. Try again shortly.",
       traceId,
       correlation: { traceId },
+    });
+  });
+
+  it.each([false, true])("preserves capability diagnostics only when requested (%s)", async preserveErrorMessage => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      error: "internal_error", error_code: 500, message: "Fixture capability save unavailable.",
+    }), { status: 500 })));
+    await expect(assistantHttp("/assistant/nyxagent/agents/agent/machines/node", { method: "PUT", preserveErrorMessage })).rejects.toMatchObject({
+      status: 500,
+      message: preserveErrorMessage ? "Fixture capability save unavailable." : "Something went wrong while handling your request. Try again shortly.",
+    });
+  });
+
+  it.each([
+    [503, "security_readiness_unavailable", "private readiness detail", "This setting is unavailable until an administrator completes the security rollout. Your current permissions were not changed."],
+    [429, "rate_limited", "private rate detail", "Too many requests. Wait a moment, then try again."],
+    [401, "unauthorized", "request failed with status 401", "Your session or assistant connection needs to be renewed. Refresh the page and try again."],
+  ])("keeps shared recovery copy for HTTP %s with preserved capability errors", async (status, error, message, expected) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      error, error_code: -1, message,
+    }), { status })));
+    await expect(assistantHttp("/assistant/nyxagent/agents", { preserveErrorMessage: true })).rejects.toMatchObject({
+      status, message: expected,
     });
   });
 
@@ -543,5 +566,45 @@ describe("assistant transport authority", () => {
     await rejected;
     expect(setUser).not.toHaveBeenCalled();
     expect(useAuthStore.getState().user?.id).toBe("owner-two");
+  });
+});
+
+describe("development mock bootstrap", () => {
+  let previousUrl: string;
+  beforeEach(() => {
+    previousUrl = window.location.href;
+    window.history.replaceState(null, "", "/admin/assistant/system-skills?mock=1");
+    sessionStorage.clear();
+    globalThis.__nyxidAssistantHttpMock = undefined;
+    globalThis.__nyxidAssistantHttpFixtureWorld = undefined;
+    useAssistantWireLogStore.setState({ featureEnabled: false, captureEnabled: false });
+  });
+  afterEach(() => {
+    window.history.replaceState(null, "", previousUrl);
+    globalThis.__nyxidAssistantHttpMock = undefined;
+    globalThis.__nyxidAssistantHttpFixtureWorld = undefined;
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    sessionStorage.clear();
+  });
+
+  it("boots the existing fixture for admin search before an assistant page mounts", async () => {
+    vi.stubEnv("DEV", true);
+    const network = vi.fn();
+    vi.stubGlobal("fetch", network);
+    expect(await assistantJson("/assistant/nyxagent/skills/catalog?q=nyxbot"))
+      .toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ name: "nyxbot" })]) });
+    expect(await assistantJson("/assistant/nyxagent/settings"))
+      .toMatchObject({ system_skills_for_specialists: "default" });
+    expect(network).not.toHaveBeenCalled();
+  });
+
+  it("does not install development fixtures with DEV disabled", async () => {
+    vi.stubEnv("DEV", false);
+    const network = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", network);
+    await assistantHttp("/assistant/nyxagent/skills/catalog?q=nyxbot");
+    expect(network).toHaveBeenCalledOnce();
+    expect(globalThis.__nyxidAssistantHttpMock).toBeUndefined();
   });
 });

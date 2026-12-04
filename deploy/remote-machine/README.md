@@ -277,6 +277,8 @@ funded runtime/credential leases provide the MVP’s existing deadline behavior.
 Paid admission and renewal still require atomically reserved exact funds and
 accepted rates. Funds exhaustion pauses; top-up requires a manual resume.
 
+The [pending create recovery contract](../../docs/REMOTE_NYX_MACHINE_FINAL_READ_CONTRACTS.md#pending-create-recovery) specifies the provisioning deadline, observation budget, refusal reasons and owner actions.
+
 ## Fault and deletion boundaries
 
 Native observations do not establish an independent physical stop bound during
@@ -540,7 +542,11 @@ dispatch: even after Kubernetes resources are released, `creation_result_unknown
 continues to block final deletion and slot release until the original creation
 responsibilities are terminal. Do not rewrite database state to infer success.
 
+Pause exposes only the fixed owner-safe blockers and static guidance defined in [Pending create recovery](../../docs/REMOTE_NYX_MACHINE_FINAL_READ_CONTRACTS.md#pending-create-recovery). Failed due attempts emit one redacted structured warning; shared operation reservations enforce the documented capped backoff across replicas. Inspect the classified blocker before retrying or changing infrastructure access.
+
 ## Pause / Resume Node health prerequisites
+
+A never-scheduled, never-admitted generation can confirm Pause after current Sandbox suspension and complete Pod absence, with explicit generation-scoped evidence. A validated pre-Sandbox refusal requires terminal request journals and a live absence read; unknown requests stay pending and stop effects never create resources. The exact stop and fresh-storage Resume gates are defined in [Pending create recovery](../../docs/REMOTE_NYX_MACHINE_FINAL_READ_CONTRACTS.md#pending-create-recovery). Missing generation exemptions keep historical rows fail closed. Pending successor Pods retain the predecessor Node binding until their own Node is verified. Pause keeps Server-Side Apply with the existing field manager and `force=false` so subsequent Resume retains SSA ownership.
 
 Ordinary native observation uses GET of the bound Node and GET of its same-name
 `coordination.k8s.io/v1` Lease in `kube-node-lease`. Ready, the original Node UID,
@@ -561,7 +567,7 @@ already accepted identical request preserves its original operation. This change
 does not clear previously quarantined machines. Do not unset `native_uncertainty`
 or replace their PVC to make Resume proceed.
 
-Verify the actual backend principal with its configured credential, then perform
+The admin platform projection probes `node_read`, `node_lease_read` and `pv_read` through SelfSubjectAccessReview with the required cluster or `kube-node-lease` scope. Verify the actual backend principal with its configured credential, then perform
 real Node and same-name Lease GETs. The existing `healthcheck.sh` covers token-file
 mode; metadata credentials require the equivalent checks for their actual Google
 principal. Distinguish forbidden, unauthenticated and unreachable results.

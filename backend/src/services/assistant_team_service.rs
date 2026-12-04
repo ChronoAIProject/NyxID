@@ -30,7 +30,7 @@ use crate::{
         },
         assistant_conversation::{
             AccessMode, AgentEvent, AgentRole, AssistantConversation,
-            COLLECTION_NAME as CONVERSATIONS,
+            COLLECTION_NAME as CONVERSATIONS, GallerySkillLaunch,
         },
         assistant_message::{AssistantMessage, COLLECTION_NAME as MESSAGES},
     },
@@ -157,7 +157,7 @@ pub(crate) fn specialist_settled_event(
             .unwrap_or(&source.user_id)
             .to_owned(),
     );
-    report.source_org_use_revision = source.org_use_revision;
+    report.set_source_member_use(source.member_use);
     report.id.clone_from(&turn.turn_id);
     report.created_at = created_at;
     report.execution_task.clone_from(&turn.execution_task);
@@ -169,7 +169,9 @@ pub fn event(kind: &str, text: String, agent_id: Option<&str>) -> AgentEvent {
     AgentEvent {
         source_owner_id: None,
         source_org_use_revision: 0,
-        org_use_revision: 0,
+        source_eligibility_revision: 0,
+        member_use: Default::default(),
+        channel_bot: None,
         channel_message: None,
         wake: None,
         automation_work: None,
@@ -270,6 +272,9 @@ fn nyxbot_profile(owner: &str, model: String) -> AssistantAgent {
         channel_checking_notice: false,
         skills: Vec::new(),
         skills_revision: 0,
+        system_skill_overrides: Default::default(),
+        skillsets: Vec::new(),
+        skillset_metadata: Default::default(),
         skill_metadata: BTreeMap::new(),
         machine_access: Some(Box::default()),
         machine_node_ids: Vec::new(),
@@ -290,6 +295,7 @@ fn nyxbot_profile(owner: &str, model: String) -> AssistantAgent {
         model,
         owner_model_route: None,
         guest_model_notices: Default::default(),
+        guest_approval_refusals: Default::default(),
         access_mode_override: None,
         home_conversation_id: None,
         memory: Vec::new(),
@@ -820,6 +826,72 @@ pub(crate) async fn create_thread_for_with_access(
         snapshot,
         learning_epoch,
         None,
+        None,
+    ))
+    .await
+}
+
+struct GalleryThread<'a> {
+    id: &'a str,
+    launch: Option<GallerySkillLaunch>,
+    skillset: Option<crate::models::assistant_conversation::GallerySkillsetLaunch>,
+}
+
+/// Create a private template thread and its single durable opening event.
+pub(crate) async fn create_gallery_thread(
+    db: &Database,
+    keys: &EncryptionKeys,
+    agent: &AssistantAgent,
+    id: &str,
+    title: &str,
+    launch: GallerySkillLaunch,
+    session: &mut ClientSession,
+) -> AppResult<AssistantConversation> {
+    Box::pin(create_thread_with_kind(
+        db,
+        keys,
+        &agent.user_id,
+        agent,
+        title,
+        false,
+        session,
+        None,
+        None,
+        None,
+        Some(GalleryThread {
+            id,
+            launch: Some(launch),
+            skillset: None,
+        }),
+    ))
+    .await
+}
+
+pub(crate) async fn create_gallery_skillset_thread(
+    db: &Database,
+    keys: &EncryptionKeys,
+    agent: &AssistantAgent,
+    id: &str,
+    title: &str,
+    launch: crate::models::assistant_conversation::GallerySkillsetLaunch,
+    session: &mut ClientSession,
+) -> AppResult<AssistantConversation> {
+    Box::pin(create_thread_with_kind(
+        db,
+        keys,
+        &agent.user_id,
+        agent,
+        title,
+        false,
+        session,
+        None,
+        None,
+        None,
+        Some(GalleryThread {
+            id,
+            launch: None,
+            skillset: Some(launch),
+        }),
     ))
     .await
 }
@@ -833,7 +905,7 @@ pub(crate) async fn create_automation_thread(
     session: &mut ClientSession,
 ) -> AppResult<AssistantConversation> {
     create_thread_with_kind(
-        db, keys, actor, agent, title, true, session, None, None, None,
+        db, keys, actor, agent, title, true, session, None, None, None, None,
     )
     .await
 }
@@ -857,6 +929,7 @@ pub(crate) async fn create_collaboration_thread(
         None,
         None,
         Some(binding),
+        None,
     ))
     .await
 }
@@ -904,10 +977,15 @@ async fn create_thread_with_kind(
     snapshot: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
     learning_epoch: Option<i64>,
     collaboration: Option<crate::models::assistant_group_collaboration::ExecutionBinding>,
+    gallery: Option<GalleryThread<'_>>,
 ) -> AppResult<AssistantConversation> {
     super::erasure_admission::fence_in_session(db, actor, session).await?;
     let now = Utc::now();
     let mut row = AssistantConversation {
+        gallery_skill: gallery.as_ref().and_then(|gallery| gallery.launch.clone()),
+        gallery_skillset: gallery
+            .as_ref()
+            .and_then(|gallery| gallery.skillset.clone()),
         meta_grant: None,
         title_language: None,
         automation_v2: false,
@@ -922,10 +1000,13 @@ async fn create_thread_with_kind(
         machine_previews: false,
         platform_cleanup_pending: false,
         platform_cleanup_id: None,
-        id: format!("nyxa-{}", Uuid::new_v4().simple()),
+        id: gallery.as_ref().map_or_else(
+            || format!("nyxa-{}", Uuid::new_v4().simple()),
+            |gallery| gallery.id.to_owned(),
+        ),
         user_id: actor.to_owned(),
         title: super::assistant_title_service::provisional(title),
-        title_source: if automation_thread {
+        title_source: if automation_thread || gallery.is_some() {
             crate::models::assistant_conversation::TitleSource::User
         } else {
             crate::models::assistant_conversation::TitleSource::Provisional
@@ -951,12 +1032,19 @@ async fn create_thread_with_kind(
         automation_thread,
         voice_parent_conversation_id: None,
         guest_model_setup: false,
-        org_use_revision: 0,
+        member_use: Default::default(),
         shared_agent_thread: false,
         agent_owner_id: (actor != agent.user_id).then(|| agent.user_id.clone()),
         learning_epoch,
         report_to: None,
-        pending_events: Vec::new(),
+        pending_events: gallery
+            .as_ref()
+            .map(|_| {
+                use super::assistant_skill_templates as templates;
+                event(templates::EVENT, templates::NOTICE.into(), None).bound_to(None)
+            })
+            .into_iter()
+            .collect(),
         event_streak: 0,
         channel: None,
         group_id: None,
@@ -980,7 +1068,7 @@ async fn create_thread_with_kind(
     ))
     .await?;
     row.shared_agent_thread = authority.is_shared();
-    row.org_use_revision = authority.org_use_revision();
+    row.member_use = authority.member_use();
 
     let credential = credentials::load_or_provision_in_session(
         db,
@@ -998,11 +1086,12 @@ async fn create_thread_with_kind(
     collection
         .update_one(
             doc! {"_id": &row.id},
-            doc! {"$set": {"credential_api_key_id": &row.credential_api_key_id, "shared_agent_thread": row.shared_agent_thread, "org_use_revision":row.org_use_revision}},
+            doc! {"$set": {"credential_api_key_id": &row.credential_api_key_id, "shared_agent_thread": row.shared_agent_thread, "org_use_revision":row.member_use.org_use_revision,"eligibility_revision":row.member_use.eligibility_revision}},
         )
         .session(&mut *session)
         .await?;
     if row.collaboration.is_none()
+        && gallery.is_none()
         && !automation_thread
         && row.platform_thread.is_none()
         && actor == agent.user_id
@@ -1044,6 +1133,8 @@ pub async fn home_thread_for(
     own.insert("channel", bson::Bson::Null);
     own.insert("platform_thread", bson::Bson::Null);
     own.insert("automation_thread", doc! {"$ne": true});
+    own.insert("gallery_skill", bson::Bson::Null);
+    own.insert("gallery_skillset", bson::Bson::Null);
     let conversations = db.collection::<AssistantConversation>(CONVERSATIONS);
     if let Some(id) = agent.home_conversation_id.as_deref() {
         let mut pinned = own.clone();
@@ -1109,23 +1200,40 @@ pub async fn home_thread_for(
     // creations for this member. Repeat the lookup on each transaction retry.
     super::transaction_service::run_db_only(
         db,
-        &(db, keys, actor, agent, &own),
-        |tx, &(db, keys, actor, agent, own)| {
-            Box::pin(async move {
-                if let Some(row) = db
-                    .collection::<AssistantConversation>(CONVERSATIONS)
-                    .find_one(own.clone())
-                    .sort(doc! {"created_at":1,"_id":1})
-                    .session(&mut *tx)
-                    .await?
-                {
-                    return Ok(row);
-                }
-                create_thread_for(db, keys, actor, agent, &agent.name, tx).await
-            })
+        &(db, keys, actor, agent),
+        |tx, &(db, keys, actor, agent)| {
+            Box::pin(member_home_in_session(db, keys, actor, agent, tx))
         },
     )
     .await
+}
+
+pub(crate) async fn member_home_in_session(
+    db: &Database,
+    keys: &EncryptionKeys,
+    actor: &str,
+    agent: &AssistantAgent,
+    tx: &mut ClientSession,
+) -> AppResult<AssistantConversation> {
+    let mut own = thread_filter_for(actor, agent);
+    own.extend(doc! {"channel":null,"platform_thread":null,"automation_thread":{"$ne":true},"gallery_skill":null,"gallery_skillset":null});
+    let rows = db.collection::<AssistantConversation>(CONVERSATIONS);
+    if let Some(id) = &agent.home_conversation_id {
+        let mut pinned = own.clone();
+        pinned.insert("_id", id);
+        if let Some(row) = rows.find_one(pinned).session(&mut *tx).await? {
+            return Ok(row);
+        }
+    }
+    if let Some(row) = rows
+        .find_one(own)
+        .sort(doc! {"created_at":1,"_id":1})
+        .session(&mut *tx)
+        .await?
+    {
+        return Ok(row);
+    }
+    create_thread_for(db, keys, actor, agent, &agent.name, tx).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1371,10 +1479,15 @@ impl std::fmt::Debug for CreateRequest {
     }
 }
 
+/// The capacity predicate shared by transactional creation and settings counts.
+pub fn live_specialists_filter(owner: &str) -> bson::Document {
+    doc! {"user_id":owner,"kind":"specialist","destroyed_at":bson::Bson::Null}
+}
+
 /// Typed refusal the tools render for the model.
 #[derive(Debug)]
 pub enum TeamRefusal {
-    LimitReached { limit: i32 },
+    LimitReached { limit: i32, live: u64 },
     NameTaken,
 }
 
@@ -1550,6 +1663,9 @@ async fn create_specialist_inner(
         channel_checking_notice: false,
         skills: Vec::new(),
         skills_revision: 0,
+        system_skill_overrides: Default::default(),
+        skillsets: Vec::new(),
+        skillset_metadata: Default::default(),
         skill_metadata: BTreeMap::new(),
         machine_access: Some(Box::new(crate::models::machine_access::Policy {
             assignments: Box::pin(super::machine_access_service::new_assignments(
@@ -1586,6 +1702,7 @@ async fn create_specialist_inner(
         model,
         owner_model_route: None,
         guest_model_notices: Default::default(),
+        guest_approval_refusals: Default::default(),
         access_mode_override: None,
         home_conversation_id: None,
         memory: Vec::new(),
@@ -1650,12 +1767,11 @@ async fn create_specialist_inner(
                         .session(&mut *session).await?;
                 }
                 let live = collection
-                    .count_documents(doc! {"user_id": &agent.user_id, "kind": "specialist",
-                    "destroyed_at": bson::Bson::Null})
+                    .count_documents(live_specialists_filter(&agent.user_id))
                     .session(&mut *session)
                     .await?;
                 if live >= limit.max(0) as u64 {
-                    return Ok(Err(TeamRefusal::LimitReached { limit }));
+                    return Ok(Err(TeamRefusal::LimitReached { limit, live }));
                 }
                 if collection
                     .find_one(doc! {"user_id": &agent.user_id, "kind": "specialist",
@@ -1678,6 +1794,7 @@ async fn create_specialist_inner(
                     &agent.name,
                     false,
                     session,
+                    None,
                     None,
                     None,
                     None,
@@ -2386,6 +2503,7 @@ pub async fn apply_grants_in_session(
         }
     }
     for id in &removed {
+        agent.guest_approval_refusals.remove(id);
         agent.guest_operation_scopes.remove(id);
         // Retain the revision tombstone to reject stale requests after regrant.
         if let Some(revision) = agent.guest_operation_scope_revisions.get_mut(id) {
@@ -2400,6 +2518,12 @@ pub async fn apply_grants_in_session(
     };
     let mut set = doc! {"grants": encode(bson::to_bson(&agent.grants))?,
     "guest_access": encode(bson::to_bson(&agent.guest_access))?, "updated_at": bson::DateTime::now()};
+    if !removed.is_empty() {
+        set.insert(
+            "guest_approval_refusals",
+            encode(bson::to_bson(&agent.guest_approval_refusals))?,
+        );
+    }
     set.insert(
         "guest_operation_scopes",
         encode(bson::to_bson(&agent.guest_operation_scopes))?,
@@ -2563,10 +2687,12 @@ pub async fn destroy(db: &Database, owner: &str, agent_id: &str) -> AppResult<As
                 db.collection::<bson::Document>(crate::models::channel_adapter::BINDINGS).update_many(doc!{"agent_id":&agent.id,"enabled":true},doc!{"$set":{"enabled":false},"$inc":{"revision":1}}).session(&mut *session).await?;
                 super::assistant_agent_learning::destroyed_in_session(db, &agent.id, session)
                     .await?;
-                db.collection::<bson::Document>(crate::models::assistant_notification::COLLECTION_NAME)
+                for collection in [crate::models::assistant_notification::COLLECTION_NAME, crate::models::guest_approval_refusal::COLLECTION_NAME] {
+                db.collection::<bson::Document>(collection)
                     .delete_many(doc! {"source.agent_id": &agent.id})
                     .session(&mut *session)
                     .await?;
+                }
                 Box::pin(super::machine_access_service::destroyed_in_session(
                     db, &mut agent, session,
                 ))
@@ -2706,9 +2832,14 @@ pub async fn purge(db: &Database, owner: &str, agent_id: &str) -> AppResult<()> 
     }
     // Clean derived authoring claims before the parent so a failed cleanup
     // remains retryable through the existing destroyed-agent purge endpoint.
-    db.collection::<bson::Document>(crate::models::assistant_notification::COLLECTION_NAME)
-        .delete_many(doc! {"source.agent_id": &agent.id})
-        .await?;
+    for collection in [
+        crate::models::assistant_notification::COLLECTION_NAME,
+        crate::models::guest_approval_refusal::COLLECTION_NAME,
+    ] {
+        db.collection::<bson::Document>(collection)
+            .delete_many(doc! {"source.agent_id": &agent.id})
+            .await?;
+    }
     db.collection::<bson::Document>(
         crate::models::assistant_agent_learning::AUTHORED_CLAIMS_COLLECTION_NAME,
     )

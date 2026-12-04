@@ -917,7 +917,7 @@ pub async fn transfer_node_owner_with_expected_state_version(
                 let pending_credential_result = db
                     .collection::<NodePendingCredential>(NODE_PENDING_CREDENTIALS)
                     .update_many(
-                        doc! { "node_id": &node_id, "is_active": true },
+                        doc! { "$or": [{"node_id": &node_id}, {"fan_out_nodes.node_id": &node_id}], "is_active": true },
                         doc! { "$set": { "is_active": false } },
                     )
                     .session(&mut *session)
@@ -1082,7 +1082,9 @@ pub async fn delete_node_with_expected_state_version(
                 .session(&mut *session)
                 .await?;
             db.collection::<NodePendingCredential>(NODE_PENDING_CREDENTIALS)
-                .delete_many(doc! { "node_id": &node_id })
+                .delete_many(
+                    doc! { "$or": [{"node_id": &node_id}, {"fan_out_nodes.node_id": &node_id}] },
+                )
                 .session(&mut *session)
                 .await?;
             crate::services::service_history::collection::<UserService>(&db, USER_SERVICES)
@@ -1516,12 +1518,20 @@ fn decode_node_signing_secret(
 }
 
 fn validate_node_signing_secret(bytes: &[u8], node: &Node) -> AppResult<Zeroizing<Vec<u8>>> {
-    let decoded = decode_node_signing_secret(bytes, &node.id)?;
+    validate_signing_secret_hash(bytes, &node.id, &node.signing_secret_hash)
+}
+
+pub(super) fn validate_signing_secret_hash(
+    bytes: &[u8],
+    id: &str,
+    hash: &str,
+) -> AppResult<Zeroizing<Vec<u8>>> {
+    let decoded = decode_node_signing_secret(bytes, id)?;
     let encoded = std::str::from_utf8(bytes)
         .map_err(|_| AppError::Internal("Invalid node signing secret encoding".into()))?;
     // The legacy hash authenticates the EXACT hex text, not the decoded bytes.
     // Storage-only migration preserves that historical contract.
-    if hash_token(encoded) != node.signing_secret_hash {
+    if hash_token(encoded) != hash {
         return Err(AppError::Internal(
             "Node signing secret hash mismatch".into(),
         ));
@@ -2720,6 +2730,7 @@ mod tests {
         let access = OwnerAccess::AsOrgAdmin {
             org_user_id: "org-1".to_string(),
             membership_id: "m-1".to_string(),
+            eligibility_revision: 0,
             allowed_service_ids: None,
         };
         assert!(node_access_can_read(&access));
@@ -2730,6 +2741,7 @@ mod tests {
         let access = OwnerAccess::AsOrgMember {
             org_user_id: "org-1".to_string(),
             membership_id: "m-1".to_string(),
+            eligibility_revision: 0,
             role: OrgRole::Member,
             allowed_service_ids: None,
         };
@@ -2741,6 +2753,7 @@ mod tests {
         let access = OwnerAccess::AsOrgMember {
             org_user_id: "org-1".to_string(),
             membership_id: "m-1".to_string(),
+            eligibility_revision: 0,
             role: OrgRole::Viewer,
             allowed_service_ids: None,
         };

@@ -634,6 +634,7 @@ fn org_guest_billing_advice_yields_to_real_faults_for_gateway_and_relay() {
                         state: "stopped".into(),
                         code: Some(discord::RELAY_STOPPED),
                         block_reason: None,
+                        last_connection_failure: None,
                         handed_over_at: None,
                         last_inbound_at: None,
                     })
@@ -872,8 +873,38 @@ async fn discord_2945_connection_observations_are_monotonic_and_notify_each_tran
                 .unwrap()
         };
         let ready = report(0, true);
+        let mut blocked = report(-1, false);
+        let attempt = &mut blocked["native_discord_activation"]["connection"];
+        attempt["lease"] = json!("released");
+        attempt["outcome"] = json!("blocked");
+        attempt["last_failure_code"] = json!("disallowed_intents");
+        attempt["last_failure_at"] = attempt["observed_at"].clone();
+        for (field, value) in [
+            ("last_failure_code", json!("untrusted upstream text")),
+            ("stale", json!(true)),
+            ("last_failure_at", json!("invalid")),
+        ] {
+            let mut invalid = blocked.clone();
+            invalid["native_discord_activation"]["connection"][field] = value;
+            record_connection(&db, &row, &invalid).await.unwrap();
+            assert!(intake().await.last_connection_failure.is_none());
+        }
+        record_connection(&db, &row, &blocked).await.unwrap();
+        let health = intake().await;
+        assert_eq!(health.code, Some(discord::NATIVE_UNCONFIRMED));
+        assert_eq!(
+            health.last_connection_failure.as_ref().unwrap().code,
+            "disallowed_intents"
+        );
+        assert!(
+            discord::advice(&health)
+                .unwrap()
+                .text
+                .contains("Message Content Intent")
+        );
         record_connection(&db, &row, &ready).await.unwrap();
-        assert_eq!(intake().await.code, Some(discord::NATIVE_UNCONFIRMED));
+        record_connection(&db, &row, &blocked).await.unwrap();
+        assert!(intake().await.last_connection_failure.is_none());
         let mut future_retry = report(1, false);
         future_retry["native_discord_activation"]["connection"]["retry_at"] =
             json!((Utc::now() + chrono::Duration::minutes(5)).to_rfc3339());

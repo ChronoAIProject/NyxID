@@ -579,6 +579,8 @@ pub fn exact_operation_view(services: &[McpToolService]) -> ExactOperationView {
                 .iter()
                 .filter(|endpoint| {
                     !super::lark_attachment_tool::is_attachment_operation(endpoint)
+                        && !super::lark_base_attachment_read::candidate(endpoint)
+                        && !super::image_publication::candidate(endpoint)
                         && !super::lark_im_tool::image_candidate(endpoint)
                 })
                 .filter_map(|endpoint| {
@@ -1844,11 +1846,61 @@ async fn load_user_tools_with_grants(
             (generic_proxy_endpoints(endpoint_label), true, false)
         };
         let mut published = published;
-        // Even an unusable override that falls back to template rows must not
-        // advertise attachment authority through an instance-mounted spec.
+        // A failed mount can fall back to stored catalog rows. Preserve a
+        // catalog image publisher there so the merge below can rebind its row.
         if user_spec_url.is_some() {
             for endpoint in &mut published.endpoints {
-                endpoint.attachment_input = super::lark_attachment_tool::untrusted(endpoint);
+                if !super::image_publication::candidate(endpoint) {
+                    endpoint.attachment_input = super::lark_attachment_tool::untrusted(endpoint);
+                }
+            }
+        }
+        if let Some(catalog_id) = us.catalog_service_id.as_deref() {
+            let rows: Vec<_> = eps_by_svc
+                .get(catalog_id)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|row| row.name == super::image_publication::OPERATION)
+                .collect();
+            super::image_publication::append_catalog_operation(
+                &mut published.endpoints,
+                &rows,
+                catalog_policy,
+            );
+            let added: Vec<_> = rows
+                .into_iter()
+                .filter(|row| {
+                    published.endpoints.iter().any(|endpoint| {
+                        endpoint.endpoint_id == row.id
+                            && super::image_publication::candidate(endpoint)
+                    })
+                })
+                .collect();
+            let metadata = service_endpoint_durable_metadata(
+                &added,
+                catalog_policy.map(|catalog| catalog.slug.as_str()),
+            );
+            published.durable_metadata.extend(metadata);
+            let reader_rows: Vec<_> = eps_by_svc
+                .get(catalog_id)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|row| row.name == super::lark_base_attachment_read::OPERATION)
+                .collect();
+            if let Some(row) = super::lark_base_attachment_read::append_catalog_operation(
+                &mut published.endpoints,
+                &reader_rows,
+                catalog_policy,
+                user_spec_url,
+            ) {
+                published
+                    .durable_metadata
+                    .extend(service_endpoint_durable_metadata(
+                        &[row],
+                        catalog_policy.map(|catalog| catalog.slug.as_str()),
+                    ));
             }
         }
         if let Some(catalog) = catalog_policy {
@@ -1997,6 +2049,7 @@ fn stored_service_endpoints_to_mcp(
 ) -> Vec<McpToolEndpoint> {
     let mut endpoints = service_endpoints_to_mcp(eps);
     super::lark_attachment_tool::stored_projections(catalog, &mut endpoints);
+    super::image_publication::mark_catalog_operations(catalog, &mut endpoints);
     endpoints
 }
 
@@ -2107,13 +2160,21 @@ async fn fetch_and_parse_user_spec(
     owner_id: &str,
 ) -> AppResult<ParsedMcpEndpoints> {
     let spec = api_docs_service::fetch_spec_json_scoped(spec_url, owner_id).await?;
-    let parsed = openapi_parser::parse_openapi_spec_for_url(&spec, spec_url)?;
+    let mut parsed = openapi_parser::parse_openapi_spec_for_url(&spec, spec_url)?;
+    let hosted = api_docs_service::hosted_catalog_spec_for_url(spec_url)?
+        .filter(|hosted| hosted.as_ref() == spec.as_ref());
+    if hosted.is_some() {
+        // The hosted image publisher is implemented by NyxID. Only its
+        // published catalog row can supply the operation during discovery.
+        parsed.retain(|ep| {
+            !(ep.name == super::image_publication::OPERATION
+                && ep.path == super::image_publication::PATH)
+        });
+    }
     let mut endpoints = parsed_endpoints_to_mcp(parsed);
     // Async contracts come only from the exact compiled overlay; a different
     // document at a lookalike hosted URL never supplies NyxID extensions.
-    if let Some(hosted) = super::api_docs_service::hosted_catalog_spec_for_url(spec_url)?
-        .filter(|hosted| hosted.as_ref() == spec.as_ref())
-    {
+    if let Some(hosted) = hosted {
         for endpoint in &mut endpoints.endpoints {
             if let Some(value) = hosted["paths"][&endpoint.path]
                 [endpoint.method.to_ascii_lowercase()]
@@ -2873,8 +2934,8 @@ pub fn generate_tool_definitions(
     // -- Meta-tools (always present) --
     tools.push(McpToolDefinition {
         name: "nyx__search_tools".to_string(),
-        description: "Search connected tools by keyword. Use this when you have many \
-            tools and need to find a specific one. At equal relevance, saved connection order \
+        description: "Search connected tools by keyword. Search for the requested action or output \
+            before telling the user a capability is unavailable. At equal relevance, saved connection order \
             refills only the existing slots of the same catalog service; unrelated services keep \
             their slots. This order is advisory: choose the appropriate tool for the task. For a Lark/Feishu /wiki/ document link, search wiki_get_node; resolve its node token, then read the supported object on the same connection. Never ask the owner to extract a hidden docx ID. If no connection exists, discover services and use nyx__connect_service for a hosted link; specialists require an explicit grant."
             .to_string(),
@@ -3133,8 +3194,10 @@ pub fn generate_tool_definitions(
 /// as potentially destructive. Unknown names return `None`.
 pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde_json::Value> {
     let (read_only, destructive, open_world) = match name {
+        "nyxid__skillset_read" => (true, false, true),
         "nyxid__set_agent_operations" => (false, false, false),
-        "nyxid__get_agent_operations"
+        "nyxid__get_settings"
+        | "nyxid__get_agent_operations"
         | "nyxid__task_status"
         | "nyxid__list_notifications"
         | "nyxid__list_schedules"
@@ -3189,6 +3252,8 @@ pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde
 /// Unknown names return `None`.
 pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
     let fixed = match name {
+        "nyxid__get_settings" => "Read NyxBot settings",
+        "nyxid__skillset_read" => "Read an attached skillset",
         "nyxid__get_agent_operations" => "List specialist operations by effect",
         "nyxid__set_agent_operations" => "Set specialist operation scope",
         "nyxid__task_status" => "Read task execution status",
@@ -3293,6 +3358,8 @@ pub async fn load_public_tools(db: &mongodb::Database) -> AppResult<Vec<McpToolS
             })
             .filter(|endpoint| {
                 !super::lark_attachment_tool::is_attachment_operation(endpoint)
+                    && !super::lark_base_attachment_read::candidate(endpoint)
+                    && !super::image_publication::candidate(endpoint)
                     && !super::lark_im_tool::image_candidate(endpoint)
             })
             .collect();
@@ -3434,6 +3501,11 @@ pub(crate) fn build_input_schema(endpoint: &McpToolEndpoint) -> serde_json::Valu
                     .and_then(|v| v.as_str())
                     .unwrap_or("string");
                 schema.insert("type".into(), serde_json::Value::String(typ.into()));
+                if typ == "array"
+                    && let Some(items) = param_schema.get("items")
+                {
+                    schema.insert("items".into(), items.clone());
+                }
 
                 if let Some(desc) = param_schema.get("description").and_then(|v| v.as_str()) {
                     schema.insert("description".into(), serde_json::Value::String(desc.into()));
@@ -3515,6 +3587,11 @@ pub(crate) fn build_input_schema(endpoint: &McpToolEndpoint) -> serde_json::Valu
             .insert("required".into(), serde_json::Value::Array(required));
     }
 
+    if super::image_publication::candidate(endpoint) {
+        schema["properties"]["author"] = serde_json::json!({"type": "string", "description": "Personal profile or organization author identifier for this connection."});
+        schema["properties"]["company"]["description"] =
+            serde_json::json!("Legacy alias for author.");
+    }
     if super::lark_im_tool::kind(endpoint).is_some()
         && let Some(body) = &endpoint.request_body_schema
     {
@@ -3840,6 +3917,80 @@ type ProxyArgs = (
     Option<bytes::Bytes>,
 );
 
+fn append_query_parameter(
+    query: &mut Vec<String>,
+    name: &str,
+    parameter: &serde_json::Value,
+    value: &serde_json::Value,
+) -> AppResult<()> {
+    use serde_json::Value;
+    let key = urlencoding::encode(name);
+    let encode = |item: &Value| match item {
+        Value::String(s) => urlencoding::encode(s).into_owned(),
+        other => urlencoding::encode(&other.to_string()).into_owned(),
+    };
+    let schema_type = parameter["schema"]["type"].as_str();
+    if schema_type != Some("array") {
+        if schema_type == Some("boolean")
+            && !(value.is_boolean() || matches!(value.as_str(), Some("true" | "false")))
+        {
+            return Err(AppError::BadRequest(format!(
+                "Invalid query parameter `{name}`: expected true or false"
+            )));
+        }
+        if schema_type == Some("string") && (value.is_object() || value.is_array()) {
+            return Err(AppError::BadRequest(format!(
+                "Invalid query parameter `{name}`: expected a string"
+            )));
+        }
+        query.push(format!("{key}={}", encode(value)));
+        return Ok(());
+    }
+
+    // Older clients can still pass the single range advertised by the original overlay.
+    let items = value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(value));
+    let item_type = parameter["schema"]["items"]["type"].as_str();
+    for item in items {
+        let valid = match item_type {
+            Some("string") => item.is_string(),
+            Some("boolean") => item.is_boolean(),
+            Some("integer") => item.is_i64() || item.is_u64(),
+            Some("number") => item.is_number(),
+            _ => item.is_string() || item.is_boolean() || item.is_number(),
+        };
+        if !valid {
+            return Err(AppError::BadRequest(format!(
+                "Invalid query parameter `{name}`: expected {} items",
+                item_type.unwrap_or("scalar")
+            )));
+        }
+    }
+    let style = parameter["style"].as_str().unwrap_or("form");
+    let explode = parameter["explode"].as_bool().unwrap_or(style == "form");
+    let delimiter = match (style, explode) {
+        ("form", true) => {
+            query.extend(items.iter().map(|item| format!("{key}={}", encode(item))));
+            return Ok(());
+        }
+        ("form", false) => ",",
+        ("spaceDelimited", false) => "%20",
+        ("pipeDelimited", false) => "%7C",
+        _ => {
+            return Err(AppError::BadRequest(format!(
+                "Unsupported array style for query parameter `{name}`"
+            )));
+        }
+    };
+    query.push(format!(
+        "{key}={}",
+        items.iter().map(encode).collect::<Vec<_>>().join(delimiter)
+    ));
+    Ok(())
+}
+
 /// Build the HTTP method, path, query string, and body for a proxy request
 /// from the endpoint definition and the MCP tool call arguments.
 pub fn build_proxy_args(
@@ -3847,14 +3998,14 @@ pub fn build_proxy_args(
     args: &serde_json::Value,
 ) -> AppResult<ProxyArgs> {
     let mut path = endpoint.path.trim_start_matches('/').to_string();
-    let mut query_params: Vec<(String, String)> = Vec::new();
+    let mut query_params = Vec::new();
     let mut header_params: Vec<(String, String)> = Vec::new();
     let mut cookie_params: Vec<(String, String)> = Vec::new();
     let mut body_fields: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
 
     // Classify parameters
     let mut path_params = HashMap::new();
-    let mut query_param_names = HashSet::new();
+    let mut query_parameters = HashMap::new();
     let mut header_param_names = HashSet::new();
     let mut header_param_lookup: HashMap<String, String> = HashMap::new();
     let mut cookie_param_names = HashSet::new();
@@ -3901,7 +4052,7 @@ pub fn build_proxy_args(
                     }
                 }
                 "query" => {
-                    query_param_names.insert(name.to_string());
+                    query_parameters.insert(name, param);
                     if is_required {
                         required_query_params.insert(name.to_string());
                     }
@@ -3936,27 +4087,30 @@ pub fn build_proxy_args(
 
     if let Some(args_obj) = args.as_object() {
         for (key, value) in args_obj {
-            let str_value = match value {
+            let str_value = || match value {
                 serde_json::Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
             let normalized_header_key = normalize_header_name(key);
 
             if let Some(parameter) = path_params.get(key.as_str()) {
-                let encoded = super::operation_path::encode_parameter(parameter, &str_value)?;
+                let encoded = super::operation_path::encode_parameter(parameter, &str_value())?;
                 path = path.replace(&format!("{{{key}}}"), &encoded);
                 provided_path_params.insert(key.clone());
-            } else if query_param_names.contains(key.as_str()) {
-                query_params.push((key.clone(), str_value));
-                provided_query_params.insert(key.clone());
+            } else if let Some(parameter) = query_parameters.get(key.as_str()) {
+                let before = query_params.len();
+                append_query_parameter(&mut query_params, key, parameter, value)?;
+                if before != query_params.len() {
+                    provided_query_params.insert(key.clone());
+                }
             } else if header_param_names.contains(key.as_str()) {
-                header_params.push((key.clone(), str_value));
+                header_params.push((key.clone(), str_value()));
                 provided_header_params.insert(key.clone());
             } else if let Some(header_name) = header_param_lookup.get(&normalized_header_key) {
-                header_params.push((header_name.clone(), str_value));
+                header_params.push((header_name.clone(), str_value()));
                 provided_header_params.insert(header_name.clone());
             } else if cookie_param_names.contains(key.as_str()) {
-                cookie_params.push((key.clone(), str_value));
+                cookie_params.push((key.clone(), str_value()));
                 provided_cookie_params.insert(key.clone());
             } else if blocked_header_param_names.contains(&normalized_header_key) {
                 return Err(AppError::BadRequest(format!(
@@ -3968,15 +4122,7 @@ pub fn build_proxy_args(
         }
     }
 
-    let query = if query_params.is_empty() {
-        None
-    } else {
-        let qs: Vec<String> = query_params
-            .iter()
-            .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
-            .collect();
-        Some(qs.join("&"))
-    };
+    let query = (!query_params.is_empty()).then(|| query_params.join("&"));
 
     if let Some(error) = missing_required_parameter_error(
         endpoint,
@@ -4063,6 +4209,8 @@ pub struct PreparedProxyCall {
         Option<Box<super::channel_guest_access::guest_tools::SheetsApproval>>,
     lark_message: Option<super::lark_im_tool::MessageMode>,
     managed_base: Option<super::lark_base_writes::Prepared>,
+    base_attachment_read: Option<super::lark_base_attachment_read::Arguments>,
+    image_publication: Option<super::image_publication::Prepared>,
     attachment_binding: Option<super::lark_attachment_tool::Binding>,
     resource_source: Option<crate::models::assistant_resource::ResourceSource>,
     automatic_receipt: Option<AutomaticReceipt>,
@@ -4100,7 +4248,10 @@ impl PreparedProxyCall {
         service: &McpToolService,
         endpoint: &McpToolEndpoint,
     ) -> AppResult<()> {
-        if auth.execution_permission.is_none() || self.managed_base.is_some() {
+        if auth.execution_permission.is_none()
+            || self.managed_base.is_some()
+            || self.image_publication.is_some()
+        {
             return Ok(());
         }
         // Only retain calls whose exact prepared bytes can use the ordinary
@@ -4198,6 +4349,7 @@ impl PreparedProxyCall {
             &mut resolved.target,
             self.method.as_str(),
             &self.path,
+            None,
             self.query.as_deref(),
             self.body.as_deref().unwrap_or_default(),
             &headers,
@@ -4304,6 +4456,9 @@ impl PreparedProxyCall {
         endpoint: &McpToolEndpoint,
         args: &serde_json::Value,
     ) -> Option<serde_json::Value> {
+        if let Some(publication) = &self.image_publication {
+            return Some(publication.binding());
+        }
         let binding = self.attachment_binding.as_ref()?;
         use sha2::Digest;
         let body_sha256 = hex::encode(sha2::Sha256::digest(
@@ -4329,9 +4484,11 @@ impl PreparedProxyCall {
     }
 
     pub(crate) fn attachment_policy_floor(&self) -> bool {
-        self.attachment_binding
-            .as_ref()
-            .is_some_and(super::lark_attachment_tool::Binding::is_raw)
+        self.image_publication.as_ref().is_some_and(|p| p.upload())
+            || self
+                .attachment_binding
+                .as_ref()
+                .is_some_and(super::lark_attachment_tool::Binding::is_raw)
     }
 
     pub(crate) fn attachment_summary(
@@ -4339,6 +4496,9 @@ impl PreparedProxyCall {
         endpoint: &McpToolEndpoint,
         args: &serde_json::Value,
     ) -> Option<String> {
+        if let Some(publication) = &self.image_publication {
+            return Some(publication.summary());
+        }
         let display = self.attachment_binding.as_ref()?.display()?;
         let parameters = args
             .as_object()
@@ -4430,11 +4590,7 @@ impl PreparedProxyCall {
         {
             return Ok(false);
         }
-        let path = if self.is_generic_proxy_endpoint {
-            super::proxy_authorization::CanonicalPath::from_mcp_literal(&self.path)?
-        } else {
-            super::proxy_authorization::CanonicalPath::from_mcp_built(&self.path)?
-        };
+        let path = self.operation_scope_path()?;
         let endpoint_id = (!self.is_generic_proxy_endpoint
             && producer_operation_generation(service, endpoint).is_some())
         .then_some(endpoint.endpoint_id.as_str());
@@ -4461,6 +4617,14 @@ impl PreparedProxyCall {
     }
 
     pub(crate) fn effects(&self) -> OperationEffects {
+        if let Some(publication) = &self.image_publication {
+            let reads = publication.read_only();
+            return OperationEffects {
+                reads,
+                uses: !reads,
+                destructive: false,
+            };
+        }
         let metadata = self.approval_metadata;
         let method_override = (metadata.append_only || metadata.generic_spec_key.is_some())
             && self.carries_method_override();
@@ -4487,6 +4651,16 @@ impl PreparedProxyCall {
 
     pub(crate) fn query(&self) -> Option<&str> {
         self.query.as_deref()
+    }
+
+    pub(crate) fn operation_scope_path(
+        &self,
+    ) -> AppResult<super::proxy_authorization::CanonicalPath> {
+        if self.is_generic_proxy_endpoint {
+            self.canonical_path()
+        } else {
+            super::proxy_authorization::CanonicalPath::from_typed_endpoint(&self.path)
+        }
     }
 
     pub(crate) fn canonical_path(&self) -> AppResult<super::proxy_authorization::CanonicalPath> {
@@ -4660,6 +4834,8 @@ pub(crate) fn http_carries_method_override(
     PreparedProxyCall {
         lark_message: None,
         managed_base: None,
+        base_attachment_read: None,
+        image_publication: None,
         attachment_binding: None,
         resource_source: None,
         service_approval: None,
@@ -4701,6 +4877,12 @@ pub fn prepare_proxy_tool_call(
     endpoint: &McpToolEndpoint,
     args: &serde_json::Value,
 ) -> AppResult<PreparedProxyCall> {
+    if super::lark_base_attachment_read::candidate(endpoint) {
+        return Err(super::lark_base_attachment_read::forbidden());
+    }
+    if super::image_publication::candidate(endpoint) {
+        return Err(super::image_publication::refused("live_chat_required"));
+    }
     if super::lark_attachment_tool::is_attachment_operation(endpoint)
         || matches!(
             endpoint.attachment_input,
@@ -4794,6 +4976,8 @@ fn prepare_proxy_tool_call_inner(
     Ok(PreparedProxyCall {
         lark_message,
         managed_base: None,
+        base_attachment_read: None,
+        image_publication: None,
         attachment_binding: None,
         resource_source: None,
         service_approval: None,
@@ -4836,6 +5020,43 @@ pub fn prepare_chat_proxy_tool_call<'a>(
     args: &'a serde_json::Value,
 ) -> futures::future::BoxFuture<'a, AppResult<PreparedProxyCall>> {
     Box::pin(async move {
+        if super::lark_base_attachment_read::candidate(endpoint) {
+            let read = super::lark_base_attachment_read::Arguments::parse(
+                args.clone(),
+                chat,
+                scopes,
+                service,
+                endpoint,
+            )?;
+            let mut prepared = prepare_proxy_tool_call_inner(service, endpoint, args)?;
+            prepared.authorize_agent_operations(scopes, service, endpoint)?;
+            prepared.base_attachment_read = Some(read);
+            return Ok(prepared);
+        }
+        if super::image_publication::candidate(endpoint) {
+            // Normalize the chat alias to the original published wire contract.
+            // Existing draft, approval, and operation-generation fences stay valid.
+            let mut args = args.clone();
+            if let Some(obj) = args.as_object_mut()
+                && let Some(author) = obj.remove("author")
+            {
+                if !author.is_string()
+                    || obj.get("company").is_some_and(|company| company != &author)
+                {
+                    return Err(super::image_publication::refused("author"));
+                }
+                obj.insert("company".into(), author);
+            }
+            let mut prepared = prepare_proxy_tool_call_inner(service, endpoint, &args)?;
+            prepared.authorize_agent_operations(scopes, service, endpoint)?;
+            let input = serde_json::from_slice(prepared.body.as_deref().unwrap_or_default())
+                .map_err(|_| super::image_publication::refused("arguments"))?;
+            prepared.image_publication = Some(
+                super::image_publication::prepare(db, keys, chat, service, endpoint, &input)
+                    .await?,
+            );
+            return Ok(prepared);
+        }
         if let Some(validated) =
             super::raw_attachment_tool::uses_handle(db, chat, service, endpoint, args).await?
         {
@@ -5434,6 +5655,7 @@ struct ResolvedToolTarget {
     has_server_credential: bool,
     billing_context_builder: McpBillingRouteContextBuilder,
     catalog_service_slug: Option<String>,
+    reader_principal: Option<super::lark_base_attachment_read::Principal>,
 }
 
 fn resolve_tool_target(
@@ -5644,12 +5866,27 @@ fn resolve_tool_target(
                     billing_context_builder.credential_class_override =
                         Some(CredentialClass::AgentOverrideUserOwned);
                 }
+                let reader_principal = if prepared.base_attachment_read.is_some() {
+                    if resolution.master_credential || agent_override {
+                        return Err(super::lark_base_attachment_read::forbidden());
+                    }
+                    Some(super::lark_base_attachment_read::Principal {
+                        id: resolution
+                            .api_key_id
+                            .take()
+                            .ok_or_else(super::lark_base_attachment_read::forbidden)?,
+                        epoch: resolution.credential_epoch,
+                    })
+                } else {
+                    None
+                };
                 (
                     resolution.target,
                     nr,
                     has_cred_for_fallback,
                     billing_context_builder,
                     resolution.catalog_service_slug,
+                    reader_principal,
                 )
             }
             McpToolSource::Platform {
@@ -5729,6 +5966,7 @@ fn resolve_tool_target(
                     has_cred,
                     McpBillingRouteContextBuilder::for_platform_service(billing_principal_user_id),
                     catalog_service_slug,
+                    None,
                 )
             }
         };
@@ -5739,6 +5977,7 @@ fn resolve_tool_target(
             has_server_credential,
             billing_context_builder,
             catalog_service_slug,
+            reader_principal,
         ) = resolved;
         prepared.resolve_destination(&mut target)?;
         target.execution_request = exec_ctx
@@ -5754,6 +5993,7 @@ fn resolve_tool_target(
             has_server_credential,
             billing_context_builder,
             catalog_service_slug,
+            reader_principal,
         })
     })
 }
@@ -5815,7 +6055,7 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
     billing_principal_user_id: &'a str,
     service: &'a McpToolService,
     endpoint: &'a McpToolEndpoint,
-    prepared: PreparedProxyCall,
+    mut prepared: PreparedProxyCall,
     jwt_keys: &'a crate::crypto::jwt::JwtKeys,
     config: &'a crate::config::AppConfig,
     connection_expiry_notifier:
@@ -5825,7 +6065,8 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
     exec_ctx: &'a McpExecContext<'a>,
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
 ) -> futures::future::BoxFuture<'a, AppResult<McpToolExecutionOutcome>> {
-    Box::pin(async move {
+    let is_reader = super::lark_base_attachment_read::candidate(endpoint);
+    let execution = Box::pin(async move {
         super::org_agent_service::authorize_service_with_access(
             db,
             user_id,
@@ -5843,6 +6084,7 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
             has_server_credential,
             billing_context_builder,
             catalog_service_slug,
+            reader_principal,
         } = resolve_tool_target(ToolResolutionContext {
             db,
             encryption_keys,
@@ -5856,6 +6098,9 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
             exec_ctx,
         })
         .await?;
+        if let Some(reader) = prepared.base_attachment_read.as_mut() {
+            reader.principal = reader_principal;
+        }
 
         match Box::pin(execute_tool_resolved(
             http_client,
@@ -5899,7 +6144,16 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
             }
             outcome => Ok(outcome),
         }
-    })
+    });
+    if is_reader {
+        Box::pin(async move {
+            tokio::time::timeout(super::lark_base_attachment_read::DEADLINE, execution)
+                .await
+                .map_err(|_| super::lark_base_attachment_read::timeout())?
+        })
+    } else {
+        execution
+    }
 }
 
 /// Outcome of an MCP provider dispatch. Exact approvals need to distinguish a
@@ -5928,11 +6182,13 @@ impl std::fmt::Debug for ToolMedia {
 /// downstream status and provenance stay independent of body validity.
 #[derive(Debug)]
 pub struct ToolResponse {
+    pub(crate) provider_detail: Option<String>,
     pub resources: Option<Box<super::resource_adapter::ResourceRead>>,
     pub concurrency: Option<super::service_concurrency_service::Lease>,
     pub status: u16,
     pub text: String,
     pub media: Option<ToolMedia>,
+    html_error_page: bool,
     origin: ToolResponseOrigin,
     body_error: Option<ToolResponseBodyError>,
 }
@@ -5952,11 +6208,13 @@ enum ToolResponseOrigin {
 impl ToolResponse {
     pub(crate) fn execution_receipt(status: u16, text: String) -> Self {
         Self {
+            provider_detail: None,
             resources: None,
             concurrency: None,
             status,
             text,
             media: None,
+            html_error_page: false,
             origin: ToolResponseOrigin::Downstream,
             body_error: None,
         }
@@ -5966,11 +6224,13 @@ impl ToolResponse {
     /// Provider bodies are always downstream content, even if they resemble it.
     fn policy_refusal(refusal: impl std::fmt::Display) -> Self {
         Self {
+            provider_detail: None,
             resources: None,
             concurrency: None,
             status: 409,
             text: refusal.to_string(),
             media: None,
+            html_error_page: false,
             origin: ToolResponseOrigin::AssistantPolicy,
             body_error: None,
         }
@@ -5987,6 +6247,47 @@ impl ToolResponse {
     pub(crate) fn is_policy_refusal(&self) -> bool {
         matches!(self.origin, ToolResponseOrigin::AssistantPolicy)
     }
+
+    fn has_html_error_page(&self) -> bool {
+        let body = self
+            .text
+            .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{feff}');
+        self.html_error_page
+            || ["<!doctype html", "<html"].iter().any(|tag| {
+                body.get(..tag.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(tag))
+                    && body
+                        .as_bytes()
+                        .get(tag.len())
+                        .is_some_and(|c| c.is_ascii_whitespace() || *c == b'>')
+            })
+    }
+
+    pub(crate) fn service_error_text(&self) -> String {
+        const MAX_DETAIL_BYTES: usize = 2048;
+        if self.has_html_error_page() {
+            let status = http::StatusCode::from_u16(self.status)
+                .map_or_else(|_| self.status.to_string(), |s| s.to_string());
+            return format!(
+                "The upstream service returned HTTP {status}. HTML error page omitted."
+            );
+        }
+        if self.text.len() > MAX_DETAIL_BYTES {
+            let end = self.text.floor_char_boundary(MAX_DETAIL_BYTES - "…".len());
+            return format!("Error ({}): {}…", self.status, &self.text[..end]);
+        }
+        format!("Error ({}): {}", self.status, self.text)
+    }
+}
+
+fn html_error_page(status: u16, content_type: Option<&str>) -> bool {
+    !(200..300).contains(&status)
+        && content_type.is_some_and(|mime| {
+            matches!(
+                super::content_type::normalize_content_type(mime).as_str(),
+                "text/html" | "application/xhtml+xml"
+            )
+        })
 }
 
 /// Only raster formats browsers render without script (never SVG).
@@ -6032,11 +6333,13 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 
 pub(crate) fn tool_response(status: u16, content_type: Option<&str>, body: &[u8]) -> ToolResponse {
     ToolResponse {
+        provider_detail: None,
         resources: None,
         concurrency: None,
         status,
         text: String::from_utf8_lossy(body).to_string(),
         media: tool_media(status, content_type, body),
+        html_error_page: html_error_page(status, content_type),
         origin: ToolResponseOrigin::Downstream,
         body_error: None,
     }
@@ -6071,11 +6374,13 @@ fn owned_tool_response(
         }
     };
     ToolResponse {
+        provider_detail: None,
         resources: None,
         concurrency: None,
         status,
         text,
         media: None,
+        html_error_page: html_error_page(status, content_type),
         origin: ToolResponseOrigin::Downstream,
         body_error,
     }
@@ -6330,6 +6635,11 @@ pub fn execute_tool_resolved<'a>(
         } else {
             proxy_service::Redirects::SameOrigin
         };
+        let sheets = catalog_service_slug == Some("api-google-sheets")
+            || (matches!(
+                catalog_service_slug,
+                Some("api-google-drive" | "api-google-workspace")
+            ) && target.target_id.as_deref() == Some("sheets"));
         let managed = super::telnyx_platform_service::contract(&target.service).is_some();
         // A connected human decision can outlive a service's capacity budget.
         // Acquire its slot only once the owner has decided.
@@ -6377,6 +6687,19 @@ pub fn execute_tool_resolved<'a>(
             return execution.await;
         }
         let mut outcome = hold_tool_capacity(lease, execution).await?;
+        if sheets
+            && let McpToolExecutionOutcome::Response(response) = &mut outcome
+            && response.status == 400
+            && !response.is_policy_refusal()
+        {
+            if response.has_html_error_page() {
+                response.html_error_page = true;
+                response.text.clear();
+            } else {
+                (response.text, response.provider_detail) =
+                    super::google_workspace::sheets_bad_request(&response.text);
+            }
+        }
         if let (Some(kind), McpToolExecutionOutcome::Response(response)) = (im_kind, &mut outcome)
             && matches!(response.origin, ToolResponseOrigin::Downstream)
         {
@@ -6541,6 +6864,18 @@ async fn execute_tool_resolved_inner(
     } else {
         exec_ctx.response_body_limit
     };
+    if super::lark_base_attachment_read::candidate(endpoint)
+        && (prepared.base_attachment_read.is_none()
+            || !exec_ctx.attachment_owner_key
+            || exec_ctx.assistant_chat.is_none()
+            || node_route.is_some()
+            || attested_delegated_credentials.is_some()
+            || prepared.async_submission.is_some()
+            || prepared.async_continuation.is_some()
+            || target.execution_permission.is_some())
+    {
+        return Err(super::lark_base_attachment_read::forbidden());
+    }
     if super::lark_im_tool::kind(endpoint) == Some(super::lark_im_tool::Kind::Image)
         && (prepared.async_submission.is_some() || prepared.async_continuation.is_some())
     {
@@ -6577,6 +6912,17 @@ async fn execute_tool_resolved_inner(
             ));
         }
         super::lark_attachment_tool::validate_binding(db, service, endpoint, binding).await?;
+    }
+    if let Some(publication) = &prepared.image_publication
+        && (exec_ctx.api_key_id != Some(publication.chat.api_key_id.as_str())
+            || publication.chat.user_id != user_id
+            || node_route.is_some()
+            || prepared.async_submission.is_some()
+            || prepared.async_continuation.is_some())
+    {
+        return Err(super::image_publication::refused(
+            "live_hosted_chat_required",
+        ));
     }
     if let Some(base) = &prepared.managed_base {
         use super::lark_attachment_tool::eligibility::Reason;
@@ -6746,6 +7092,13 @@ async fn execute_tool_resolved_inner(
                 .remove("acknowledgement_id");
             operation["attachment_upload"] = attachment;
         }
+        if let Some(publication) = &prepared.image_publication {
+            operation["image_publication"] = publication.binding();
+            if let Some(review) = publication.review() {
+                operation["image_publication_review"] = serde_json::to_value(review)
+                    .map_err(|_| AppError::Internal("Invalid publication review".into()))?;
+            }
+        }
         if endpoint.async_operation.is_some() {
             operation["async_contract"] = serde_json::json!(
                 super::assistant_service_execution::async_contract_binding(service, endpoint)?
@@ -6908,6 +7261,8 @@ async fn execute_tool_resolved_inner(
             channel_guest_approval: _,
             lark_message: _,
             managed_base,
+            base_attachment_read,
+            image_publication,
             attachment_binding,
             resource_source: _,
             automatic_receipt,
@@ -7198,10 +7553,11 @@ async fn execute_tool_resolved_inner(
             )
             .await?;
         let billing_ctx = billing_ctx.with_assistant_payer(assistant_chat.as_ref());
-        let billing_ctx = billing_ctx.with_assistant_provenance(
+        let mut billing_ctx = billing_ctx.with_assistant_provenance(
             assistant_chat.is_some(), false,
             super::llm_usage_service::model_execution(super::llm_usage_service::inference_service(&target.service), method.as_str(), &path, false),
         ).with_request_body(body.as_deref());
+        if let Some(body) = body.as_deref() { billing_ctx.capture_requested_model(body); }
         let attribution = exec_ctx.attribution.clone().unwrap_or_else(|| {
             super::service_insights_activity::RequestAttribution {
                 actor: super::audit_service::AuditActor {
@@ -7295,24 +7651,125 @@ async fn execute_tool_resolved_inner(
                     admission.receipt(db, chat, assistant_auto).await;
                 }
             }
-            return Ok(McpToolExecutionOutcome::Response(ToolResponse {
-                resources: None,
-                concurrency: None,
-                status: managed.status,
-                text: String::from_utf8(managed.body.to_vec())
+            return Ok(McpToolExecutionOutcome::Response(ToolResponse::execution_receipt(
+                managed.status,
+                String::from_utf8(managed.body.to_vec())
                     .map_err(|_| AppError::Internal("Invalid managed response encoding".into()))?,
-                media: None,
-                origin: ToolResponseOrigin::Downstream,
-                body_error: None,
-            }));
+            )));
         }
         let metered = box_mcp_forwarding(|| billing.open(&billing_ctx))
             .await
-            .inspect_err(|error| request_audit.admission_error(error))?;
+            .inspect_err(|error| request_audit.admission_error(error))?.with_hold_lease(db);
         let request_len = body.as_ref().map(|body| body.len() as i64).unwrap_or(0);
         let node_file_chat = super::assistant_tool_files::eligible(assistant_chat.as_ref())
             .filter(|_| exec_ctx.attachment_owner_key && node_route.is_some());
 
+        if let Some(read) = base_attachment_read.as_ref() {
+            use super::lark_base_attachment_read as reader;
+            return box_mcp_forwarding(|| async move {
+                let admission = assistant_admission.as_ref().ok_or_else(reader::forbidden)?;
+                let chat = assistant_chat.as_ref().ok_or_else(reader::forbidden)?;
+                if !delegated.is_empty() || caller_bearer.is_some() || has_server_owned_headers {
+                    return Err(reader::forbidden());
+                }
+                let guard = reader::Guard {
+                    db, keys: encryption_keys, admission, target: &target, chat, service,
+                    endpoint, path: &path, query: query.as_deref(),
+                };
+                billing.mark_forwarded(&metered).await?;
+                destination_audit.dispatch();
+                let result = reader::execute(read, &guard, &reader::Transport {
+                    tokens: token_exchange_cache, cache: cloud_response_cache, permit: billing_egress_permit,
+                }).await;
+                let status = result.as_ref().err().map_or(200, |error| error.status_code().as_u16());
+                let usage = mcp_platform_usage_for_path(&[], request_len, &target.service, &path, status);
+                billing.settle(&metered, usage, None, None).await?;
+                destination_audit.complete(status);
+                request_audit.response(status).await;
+                let value = result?;
+                if let Some(receipt) = &automatic_receipt {
+                    receipt.record(db, chat).await;
+                } else {
+                    admission.receipt(db, chat, assistant_auto).await;
+                }
+                Ok(McpToolExecutionOutcome::Response(ToolResponse::execution_receipt(status, value.to_string())))
+            }).await;
+        }
+
+        if let Some(publication) = image_publication.as_ref() {
+            return box_mcp_forwarding(|| async move {
+                let admission = assistant_admission.as_ref()
+                    .ok_or_else(|| super::image_publication::refused("admission_required"))?;
+                let guard = super::image_publication::Guard {
+                    db, keys: encryption_keys, admission, target: &target,
+                    service, endpoint, prepared: publication, row: None,
+                };
+                let evidence = super::image_publication::transport::Evidence::new(billing, &metered);
+                let transport = super::image_publication::transport::Transport {
+                    target: &target, tokens: token_exchange_cache,
+                    cache: cloud_response_cache, permit: billing_egress_permit,
+                    evidence: &evidence,
+                };
+                let result = super::image_publication::execute(&guard, transport).await;
+                let provider_effect = evidence.has_effect();
+                if provider_effect {
+                    destination_audit.dispatch();
+                } else {
+                    destination_audit.dismiss();
+                    billing.reject_before_send(
+                        &metered, "image_publication_not_dispatched", false,
+                    ).await?;
+                }
+                let value = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let status = error.status_code().as_u16();
+                        if provider_effect {
+                            let usage = mcp_platform_usage_for_path(
+                                &[], request_len, &target.service, &path, status,
+                            );
+                            billing.settle(&metered, usage, None, None).await?;
+                            destination_audit.complete(status);
+                            request_audit.response(status).await;
+                        } else {
+                            request_audit.not_dispatched(status);
+                        }
+                        return Err(error);
+                    }
+                };
+                let status = super::image_publication::result_status(
+                    &publication.action, &value, provider_effect, evidence.status(),
+                );
+                request_audit.connector_outcome(
+                    value["state"].as_str().unwrap_or("unavailable"),
+                    value["stage"].as_str().unwrap_or("unavailable"),
+                    value["verification"].as_str().unwrap_or("unavailable"),
+                    provider_effect, evidence.status(),
+                );
+                let text = serde_json::to_vec(&value)
+                    .map_err(|_| AppError::Internal("Invalid publication result".into()))?;
+                if provider_effect {
+                    let usage = mcp_platform_usage_for_path(
+                        &text, request_len, &target.service, &path, status.audit,
+                    );
+                    billing.settle(&metered, usage, None, None).await?;
+                    destination_audit.complete(status.audit);
+                    request_audit.response(status.audit).await;
+                } else {
+                    request_audit.not_dispatched(status.tool);
+                }
+                if let Some(chat) = assistant_chat.as_ref() {
+                    if let Some(receipt) = &automatic_receipt {
+                        receipt.record(db, chat).await;
+                    } else {
+                        admission.receipt(db, chat, assistant_auto).await;
+                    }
+                }
+                Ok(McpToolExecutionOutcome::Response(tool_response(
+                    status.tool, Some("application/json"), &text,
+                )))
+            }).await;
+        }
         if let Some(base)=managed_base.as_ref() {
             return box_mcp_forwarding(|| async move {
             let admission=assistant_admission.as_ref().ok_or_else(|| super::lark_attachment_tool::eligibility::Reason::NotLive.error())?;
@@ -7482,6 +7939,12 @@ async fn execute_tool_resolved_inner(
                         billing_egress_permit,
                     )
                     .await;
+                if matches!(&node_result, Err(failure) if matches!(failure.error, AppError::NodeCredentialDestinationMismatch)) {
+                    destination_audit.denied();
+                    if let Some(permit) = &target.execution_permission { permit.node_not_sent().await?; }
+                    billing.reject_before_send(&metered, "node_credential_destination_mismatch", false).await?;
+                    return Err(AppError::NodeCredentialDestinationMismatch);
+                }
                 if let Err(failure) = &node_result
                     && !failure.dispatched && !matches!(failure.error, AppError::NodeCredentialMissing(_)) {
                     if let Some(permit) = target.execution_permission.as_ref().filter(|permit| permit.single_dispatch()) {
@@ -7800,8 +8263,25 @@ async fn execute_tool_resolved_inner(
             .and_then(|value| value.to_str().ok()).unwrap_or_default().to_owned();
         let disposition = response.headers().get(reqwest::header::CONTENT_DISPOSITION)
             .and_then(|value| value.to_str().ok()).map(str::to_owned);
+        let cma_mp4 = super::assistant_tool_files::eligible(assistant_chat.as_ref())
+            .filter(|chat| exec_ctx.attachment_owner_key && super::generated_artifacts::eligible(chat))
+            .filter(|_| !is_generic_proxy_endpoint && response_body_limit.is_none())
+            .and_then(|chat| {
+                let name = super::assistant_tool_files::cma_mp4_name(
+                    target.catalog_slug.as_deref(), &method, &path, query.as_deref(),
+                )?;
+                Some((chat, name))
+            });
+        let (cma_mp4, cma_eligibility_failed) = match cma_mp4 {
+            Some((chat, name)) => match super::assistant_cma_tools::chat_eligible(db, chat).await {
+                Ok(true) => (Some(name), false),
+                Ok(false) => (None, false),
+                Err(_) => (None, true),
+            },
+            None => (None, false),
+        };
         let file_chat = super::assistant_tool_files::eligible(assistant_chat.as_ref())
-            .filter(|_| exec_ctx.attachment_owner_key && super::assistant_tool_files::candidate(status,&response_mime));
+            .filter(|_| !cma_eligibility_failed && exec_ctx.attachment_owner_key && super::assistant_tool_files::candidate(status,&response_mime));
         let mut file_reservation = if file_chat.is_some()
             && !response.content_length().is_some_and(|size| size > super::attachment_extraction::MAX_BYTES as u64) {
             super::assistant_tool_files::reserve().await
@@ -7819,7 +8299,21 @@ async fn execute_tool_resolved_inner(
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.split(';').next().is_some_and(|mime|
                 mime.trim().eq_ignore_ascii_case("text/event-stream")));
-        let read = if let Some(agent) = cma_receipt_agent.filter(|_| (200..300).contains(&status) && is_sse) {
+        let cma_download_failed = if cma_eligibility_failed {
+            Some((503, "cma_delivery_authority_unavailable"))
+        } else { cma_mp4.as_ref().and_then(|_| {
+            if !(200..300).contains(&status) { Some((status, "cma_file_download_failed")) }
+            else if status != 200 || super::content_type::normalize_content_type(&response_mime) != "application/octet-stream" {
+                Some((502, "cma_file_response_invalid"))
+            } else if response.content_length().is_some_and(|size| size > super::attachment_extraction::MAX_BYTES as u64) {
+                Some((413, "file_exceeds_20_mib"))
+            } else if file_reservation.is_none() { Some((503, "attachment_busy")) }
+            else { None }
+        }) };
+        let read = if let Some((receipt_status, reason)) = cma_download_failed {
+            let usage = mcp_artifact_usage(&[], 0, request_len, &target.service, &path, status);
+            Ok((ToolResponse::execution_receipt(receipt_status, super::assistant_tool_files::omitted(reason)), Some(usage)))
+        } else if let Some(agent) = cma_receipt_agent.filter(|_| (200..300).contains(&status) && is_sse) {
             match super::cma_operation::submission::read_receipt(
                 response.bytes_stream(), &agent, exec_ctx.response_body_limit.unwrap_or(64 * 1024),
             ).await {
@@ -7842,6 +8336,10 @@ async fn execute_tool_resolved_inner(
             let result: Result<_, reqwest::Error> = async {
                 while let Some(chunk) = response.chunk().await? {
                     received = received.saturating_add(chunk.len());
+                    if cma_mp4.is_some() && received > super::attachment_extraction::MAX_BYTES {
+                        file_reservation = None;
+                        break;
+                    }
                     let take = response_body_limit.map_or(chunk.len(), |limit| {
                         chunk.len().min(limit.saturating_add(1).saturating_sub(bytes.len()))
                     });
@@ -7853,6 +8351,15 @@ async fn execute_tool_resolved_inner(
                         file_reservation = None;
                         break;
                     }
+                }
+                if let Some(name) = cma_mp4 {
+                    let (receipt_status, text) = if let Some(reservation) = file_reservation.take() {
+                        super::assistant_tool_files::retain_cma_mp4(db, encryption_keys, chat, &name, bytes, reservation).await
+                    } else {
+                        (413, super::assistant_tool_files::omitted("file_exceeds_20_mib"))
+                    };
+                    let usage = mcp_artifact_usage(&[], received, request_len, &target.service, &path, status);
+                    return Ok((ToolResponse::execution_receipt(receipt_status, text), Some(usage)));
                 }
                 if file_reservation.is_some() {
                     let legacy_text = if std::str::from_utf8(&bytes).is_ok()
@@ -7920,11 +8427,8 @@ async fn execute_tool_resolved_inner(
                 }),
                 None => response.text().await.map(|text| (text, None)),
             }.map(|(text, media)| (ToolResponse {
-                resources: None,
-                concurrency: None,
-                status, text, media,
-                origin: ToolResponseOrigin::Downstream,
-                body_error: None,
+                media,
+                ..ToolResponse::execution_receipt(status, text)
             }, None))
         };
         let (mut response, raw_usage) = match read {
@@ -7942,6 +8446,7 @@ async fn execute_tool_resolved_inner(
                 ));
             }
         };
+        response.html_error_page = html_error_page(status, Some(&response_mime));
         box_mcp_forwarding(|| billing.settle(
                 &metered,
                 raw_usage.unwrap_or_else(|| mcp_platform_usage_for_path(
@@ -9479,6 +9984,46 @@ mod tests {
             request_body_required: endpoint.request_body_required,
             response: endpoint.response,
             ..make_endpoint(name, "Google editor")
+        }
+    }
+
+    #[test]
+    fn sheets_ranges_schema_and_query_array_styles() {
+        let mut endpoint = google_editor_endpoint("api-google-sheets", "sheets_get_spreadsheet");
+        let ranges = &build_input_schema(&endpoint)["properties"]["ranges"];
+        assert_eq!(ranges["type"], "array");
+        assert_eq!(ranges["items"]["type"], "string");
+        let arguments = serde_json::json!({"spreadsheetId":"example", "ranges":["A,B","C&D"]});
+        for (style, explode, expected) in [
+            (None, None, "ranges=A%2CB&ranges=C%26D"),
+            (Some("form"), Some(false), "ranges=A%2CB,C%26D"),
+            (Some("spaceDelimited"), None, "ranges=A%2CB%20C%26D"),
+            (Some("pipeDelimited"), None, "ranges=A%2CB%7CC%26D"),
+        ] {
+            let parameter = endpoint
+                .parameters
+                .as_mut()
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|p| p["name"] == "ranges")
+                .unwrap();
+            parameter["style"] = serde_json::json!(style);
+            parameter["explode"] = serde_json::json!(explode);
+            let (_, _, query, _, _) = build_proxy_args(&endpoint, &arguments).unwrap();
+            assert_eq!(query.as_deref(), Some(expected));
+        }
+        for bad in [
+            serde_json::json!(false),
+            serde_json::json!([42]),
+            serde_json::json!([{"private":"data"}]),
+        ] {
+            let args = serde_json::json!({"spreadsheetId":"example","ranges":bad});
+            let err = build_proxy_args(&endpoint, &args).unwrap_err();
+            assert!(
+                matches!(err, AppError::BadRequest(message) if message.contains("ranges") && !message.contains("private"))
+            );
         }
     }
 
@@ -11095,6 +11640,7 @@ mod tests {
     ) -> crate::services::assistant_acknowledgement_service::ChatAuthority {
         crate::services::assistant_acknowledgement_service::ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,
@@ -11184,6 +11730,7 @@ mod tests {
             crate::services::org_service::OwnerAccess::AsOrgMember {
                 org_user_id: "org".into(),
                 membership_id: "membership".into(),
+                eligibility_revision: 0,
                 role: crate::models::org_membership::OrgRole::Member,
                 allowed_service_ids: None,
             },
@@ -11962,6 +12509,9 @@ mod tests {
 
     #[test]
     fn tool_annotations_cover_every_meta_tool_with_boolean_hints() {
+        let skillset = tool_annotations("nyxid__skillset_read", &[]).unwrap();
+        assert_eq!(skillset["readOnlyHint"], true);
+        assert_eq!(skillset["destructiveHint"], false);
         for tool in generate_tool_definitions(&[], None) {
             let annotations = tool_annotations(&tool.name, &[])
                 .unwrap_or_else(|| panic!("{} has no annotations", tool.name));
@@ -13390,9 +13940,13 @@ mod tests {
             "https://wrong.example".into(),
         )]));
         provider.token_url = Some(format!("{}/token", token_server.uri()));
-        provider.client_id_encrypted = Some(encryption.encrypt(b"fixture-client").await.unwrap());
-        provider.client_secret_encrypted =
-            Some(encryption.encrypt(b"fixture-secret").await.unwrap());
+        crate::services::credential_test_fixtures::provider_client(
+            &encryption,
+            &mut provider,
+            "fixture-client",
+            Some("fixture-secret"),
+        )
+        .await;
         db.collection::<ProviderConfig>(PROVIDERS)
             .replace_one(doc! {"_id": &provider.id}, &provider)
             .await
@@ -16076,6 +16630,7 @@ mod tests {
         let service = crate::models::downstream_service::test_helpers::dummy_service();
         proxy_service::UserServiceResolution {
             target: proxy_service::ProxyTarget {
+                apex_binding: None,
                 catalog_is_public: false,
                 catalog_slug: None,
                 execution_request: None,

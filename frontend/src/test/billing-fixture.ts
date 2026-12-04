@@ -65,6 +65,11 @@ export function billingWallet(
     ...overrides,
   };
 }
+export function billingReadiness(wallet: BillingWalletResponse | null = billingWallet()) {
+  return wallet
+    ? { status: "ready" as const, reason: null, retryable: false, retry_after_seconds: null, wallet: { ...wallet, created: false } }
+    : { status: "provisioning" as const, reason: "setup_pending" as const, retryable: true, retry_after_seconds: 5, wallet: null };
+}
 export function billingGrant(
   overrides: Partial<CreditGrant> = {},
 ): CreditGrant {

@@ -39,7 +39,7 @@ Save the printed `nyx_...` value — it is shown once. To limit the blast radius
 OpenRouter speaks the OpenAI Chat Completions API, so any OpenAI-compatible tool works. Set the standard SDK environment variables to NyxID's OpenRouter proxy:
 
 ```bash
-export OPENAI_BASE_URL="https://nyx-api.chrono-ai.fun/api/v1/llm/openrouter/v1"
+export OPENAI_BASE_URL="https://api.nyxid.ai/api/v1/llm/openrouter/v1"
 export OPENAI_API_KEY="nyx_..."   # the openrouter-agent key
 ```
 

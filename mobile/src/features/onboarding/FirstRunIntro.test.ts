@@ -78,7 +78,7 @@ function setup(entryPoint: "first_run" | "home" = "first_run") {
       useWindowDimensions: () => ({ fontScale }),
     },
     "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" },
-    "@expo/vector-icons": { Feather: "Icon" },
+    "@expo/vector-icons/Feather": "Icon",
     "@tanstack/react-query": {
       useMutation: (options: any) => {
         mutationOptions = options;

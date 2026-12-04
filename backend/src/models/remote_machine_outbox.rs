@@ -120,6 +120,8 @@ pub struct MachineSubmissionDispatch {
     pub cancelled_before_dispatch: bool,
     pub result_sandbox_uid: Option<String>,
     pub result_resource_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_code: Option<String>,
 }
 
 impl std::fmt::Debug for MachineSubmissionDispatch {
@@ -141,5 +143,30 @@ impl std::fmt::Debug for MachineSubmission {
             .field("completed_at", &self.completed_at)
             .field("cancelled_before_dispatch", &self.cancelled_before_dispatch)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod pause_recovery_tests {
+    use super::*;
+    use mongodb::bson;
+    #[test]
+    fn unrefused_dispatch_keeps_legacy_bson_shape() {
+        let now = Utc::now();
+        let dispatch = MachineSubmissionDispatch {
+            id: "dispatch".into(),
+            started_at: now,
+            completed_at: None,
+            cancelled_before_dispatch: false,
+            result_sandbox_uid: None,
+            result_resource_version: None,
+            refused_code: None,
+        };
+        let document = bson::to_document(&dispatch).unwrap();
+        assert_eq!(document.len(), 6);
+        assert!(!document.contains_key("refused_code"));
+        let legacy: MachineSubmissionDispatch = bson::from_document(document.clone()).unwrap();
+        assert!(legacy.refused_code.is_none());
+        assert_eq!(bson::to_document(&legacy).unwrap(), document);
     }
 }

@@ -1066,23 +1066,22 @@ pub(crate) async fn create_key_with_service_id(
             source_key_id: copy_from.expect("copy_present"),
         }
     } else if raw_present {
-        // Pair gate: both halves must be supplied. We let
-        // `resolve_oauth_client_credentials_input` enforce non-empty
-        // values; here we just reject the half-pair case so the user
-        // gets a clearer message than the downstream "must be non-empty".
-        let (Some(id), Some(secret)) = (raw_id, raw_secret) else {
+        // A secret without an ID is invalid. The service validates the
+        // optional secret against the actual catalog provider before writes:
+        // explicit public PKCE forbids it; confidential clients require it.
+        let Some(id) = raw_id else {
             return Err(AppError::BadRequest(
                 "oauth_client_id and oauth_client_secret must be supplied together".to_string(),
             ));
         };
-        if id.is_empty() || secret.is_empty() {
+        if id.is_empty() {
             return Err(AppError::BadRequest(
                 "oauth_client_id and oauth_client_secret must be supplied together".to_string(),
             ));
         }
         unified_key_service::OauthClientCredentialsInput::Raw {
             client_id: id,
-            client_secret: secret,
+            client_secret: raw_secret.unwrap_or(""),
         }
     } else {
         unified_key_service::OauthClientCredentialsInput::None
@@ -1330,6 +1329,15 @@ pub async fn list_keys_with_tool_bindings(
     auth_user: AuthUser,
     include_tool_bindings: bool,
 ) -> AppResult<Json<KeyListResponse>> {
+    list_key_inventory(state, auth_user, include_tool_bindings, true).await
+}
+
+pub(super) async fn list_key_inventory(
+    state: AppState,
+    auth_user: AuthUser,
+    include_tool_bindings: bool,
+    allow_auto_provision: bool,
+) -> AppResult<Json<KeyListResponse>> {
     auth_user
         .ensure_live_assistant_turn(&state.db, "keys.list")
         .await?;
@@ -1341,7 +1349,7 @@ pub async fn list_keys_with_tool_bindings(
         &user_id_str,
     )
     .await?;
-    if auth_user.auth_method != AuthMethod::ApiKey {
+    if allow_auto_provision && auth_user.auth_method != AuthMethod::ApiKey {
         unified_key_service::auto_provision_with_grants(
             &state.db,
             &user_id_str,
@@ -1694,19 +1702,19 @@ pub async fn update_key(
                 source_key_id: copy_from.expect("copy_present"),
             }
         } else if raw_present {
-            let (Some(id), Some(secret)) = (raw_id, raw_secret) else {
+            let Some(id) = raw_id else {
                 return Err(AppError::BadRequest(
                     "oauth_client_id and oauth_client_secret must be supplied together".to_string(),
                 ));
             };
-            if id.is_empty() || secret.is_empty() {
+            if id.is_empty() {
                 return Err(AppError::BadRequest(
                     "oauth_client_id and oauth_client_secret must be supplied together".to_string(),
                 ));
             }
             unified_key_service::OauthClientCredentialsInput::Raw {
                 client_id: id,
-                client_secret: secret,
+                client_secret: raw_secret.unwrap_or(""),
             }
         } else {
             unified_key_service::OauthClientCredentialsInput::None
@@ -2054,19 +2062,19 @@ pub async fn update_key(
                 source_key_id: copy_from.expect("copy_present"),
             }
         } else if raw_present {
-            let (Some(id), Some(secret)) = (raw_id, raw_secret) else {
+            let Some(id) = raw_id else {
                 return Err(AppError::BadRequest(
                     "oauth_client_id and oauth_client_secret must be supplied together".to_string(),
                 ));
             };
-            if id.is_empty() || secret.is_empty() {
+            if id.is_empty() {
                 return Err(AppError::BadRequest(
                     "oauth_client_id and oauth_client_secret must be supplied together".to_string(),
                 ));
             }
             unified_key_service::OauthClientCredentialsInput::Raw {
                 client_id: id,
-                client_secret: secret,
+                client_secret: raw_secret.unwrap_or(""),
             }
         } else {
             unified_key_service::OauthClientCredentialsInput::None

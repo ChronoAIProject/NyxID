@@ -1,3 +1,4 @@
+import { assistantAgentSchema, type AssistantAgent } from "@/schemas/assistant-nyxagent";
 import { ASSISTANT_SHELL_ROUTES, withAccountPanelSearch, validateSettingsSearch } from "@/lib/assistant/account-panel-search";
 import { useCreditsDenialStore } from "@/stores/credits-denial-store";
 import type { ComponentProps, ReactNode } from "react";
@@ -16,12 +17,17 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { router as appRouter } from "@/router";
+import { appI18n } from "@/i18n/instance";
+import { translateUi } from "@/i18n/use-ui-translation";
+import zhCN from "@/i18n/locales/app/zh-CN";
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
 import {
+  billingBenefitPreview,
   billingCatalog,
+  billingReadiness,
   billingUsage,
   billingWallet,
 } from "@/test/billing-fixture";
@@ -36,6 +42,7 @@ const state = vi.hoisted(() => ({
   mockUser: {} as User,
   logout: vi.fn(),
   walletPending: false,
+  agents: [] as AssistantAgent[],
 }));
 const person: User = {
   id: "person",
@@ -64,12 +71,32 @@ const query = (data: unknown) => ({
   isError: false,
   refetch: vi.fn(),
 });
+vi.mock("@/hooks/use-nyxbot-agents", async importOriginal => ({
+  ...await importOriginal<typeof import("@/hooks/use-nyxbot-agents")>(),
+  useNyxBotAgents: () => query({ agents: state.agents }),
+  useNyxBotChannels: () => query([]),
+}));
 vi.mock("@/hooks/use-billing", () => ({
   BILLING_INVOICES_PAGE_SIZE: 10,
   useCurrentBill: () => query(undefined),
   useBillingInvoices: () => query({ invoices: [], total: 0 }),
-  useBillingWallet: () => ({ ...query(state.walletPending ? undefined : billingWallet()), isLoading: state.walletPending }),
+  useBillingWallet: () => {
+    const wallet = billingWallet({ owner_id: person.id });
+    return {
+      ...query(state.walletPending ? undefined : wallet),
+      readiness: state.walletPending ? undefined : billingReadiness(wallet),
+      automaticRefreshPaused: false,
+      isLoading: state.walletPending,
+    };
+  },
   useBillingUsage: () => query(billingUsage()),
+  useBillingProfile: () => query({
+    owner_id: "person", version: 0, customer_type: "individual", legal_name: null,
+    registration_number: null, tax_id: null, address: null, source: "user_profile",
+    updated_at: null, lago_sync_status: "not_provisioned", lago_synced_version: 0, lago_synced_at: null,
+  }),
+  useUpdateBillingProfile: () => ({ mutateAsync: vi.fn() }),
+  useSyncBillingProfile: () => ({ mutateAsync: vi.fn() }),
   useTopUpHistory: () => query({ topups: [], total: 0 }),
   useProvisionBillingWallet: () => ({ mutateAsync: vi.fn() }),
   useTopUpBilling: () => ({ mutateAsync: vi.fn() }),
@@ -147,6 +174,9 @@ vi.mock("@/components/assistant/assistant-engine-sidebar", async () => {
     ),
   };
 });
+vi.mock("@/pages/assistant-learn", () => ({
+  AssistantLearnPage: () => <h2>Learn workspace content</h2>,
+}));
 vi.mock("@/pages/automations", () => ({
   AutomationsPage: () => <h2>Automation workspace content</h2>,
 }));
@@ -179,23 +209,34 @@ const originalAuth = useAuthStore.getState();
 beforeEach(() => {
   state.mock = false;
   state.walletPending = false;
+  state.agents = [];
   useCreditsDenialStore.getState().reset();
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost").pathname;
-    const fixtures: Record<string, unknown> = { "/api/v1/public/config": { mcp_url: "https://nyxid.test/mcp" }, "/api/v1/sessions": [], "/api/v1/orgs": { orgs: [] } };
+    const fixtures: Record<string, unknown> = {
+      "/api/v1/public/config": { mcp_url: "https://nyxid.test/mcp" },
+      "/api/v1/sessions": [],
+      "/api/v1/orgs": { orgs: [] },
+      "/api/v1/billing/benefits": {
+        ...billingBenefitPreview([]),
+        grants: [],
+        total_grants: 0,
+      },
+    };
     if (!(path in fixtures)) throw new Error(`Unexpected request: ${path}`);
     return new Response(JSON.stringify(fixtures[path]));
   }));
   state.mockUser = person;
   state.logout.mockReset();
+  useAuthStore.getState().setUser(person);
   useAuthStore.setState({
-    isAuthenticated: true,
     isLoading: false,
-    user: person,
   });
 });
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  await appI18n.changeLanguage("en");
+  useAuthStore.getState().setUser(null);
   useAuthStore.setState(originalAuth);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -216,6 +257,10 @@ async function open(path: string) {
       <RouterProvider router={router} />
     </QueryClientProvider>,
   );
+  onTestFinished(async () => {
+    await client.cancelQueries();
+    client.clear();
+  });
   await act(() => router.load());
   await act(() => vi.dynamicImportSettled());
   return router;
@@ -233,10 +278,12 @@ it.each(["/dashboard", "/dashboard?explicit=1"])(
     useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: false });
     const assign = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
     const returnTo = `${window.location.origin}${path}`;
-    await open(path);
+    const signedOut = await open(path);
 
     const loginPath = `/login?return_to=${encodeURIComponent(returnTo)}`;
-    expect(assign).toHaveBeenCalledWith(loginPath);
+    expect(signedOut.state.location.pathname).toBe("/login");
+    expect(signedOut.state.location.search).toEqual({ return_to: returnTo });
+    expect(assign).not.toHaveBeenCalled();
     cleanup();
 
     const previousUrl = window.location.href;
@@ -271,6 +318,7 @@ it("shows the preview placeholders in the Calvin server capability cohort", asyn
 
 for (const nyxagent of [true, false]) {
   it.each([
+    ["learn", "Learn", "Learn"],
     ["automations", "Automation", "Automations"],
     ["machines", "Machine", "Machines"],
     ["machines/new", "Setup", "Machines"],
@@ -291,6 +339,7 @@ for (const nyxagent of [true, false]) {
       );
       const expected = [
         "Home",
+        "Learn",
         "Automations",
         "Machines",
         "Plugins",
@@ -326,6 +375,17 @@ for (const nyxagent of [true, false]) {
   );
 }
 
+it("reaches Learn by keyboard from the signed-in workspace with skill runs off", async () => {
+  const router = await open("/assistant");
+  const sidebar = within(screen.getByTestId("sidebar-nyxagent"));
+  sidebar.getByRole("link", { name: "Home" }).focus();
+  await userEvent.tab();
+  expect(sidebar.getByRole("link", { name: "Learn" })).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(await screen.findByRole("heading", { name: "Learn workspace content" })).toBeVisible();
+  expect(router.state.location.pathname).toBe("/assistant/learn");
+});
+
 it("redirects the shipped automation URL preserving validated setup and agent", async () => {
   const setup = "11111111-1111-4111-8111-111111111111";
   const router = await open(
@@ -352,6 +412,7 @@ it("keeps desktop standalone and all assistant workspace routes under the shared
   ).not.toBeInTheDocument();
   const routes = appRouter.routesByPath;
   for (const path of [
+    "/assistant/learn",
     "/assistant/automations",
     "/assistant/machines",
     "/assistant/machines/new",
@@ -374,13 +435,22 @@ for (const nyxagent of [true, false]) {
     setEngine(nyxagent);
     const router = await open(`/assistant/plugins?panel=${panel}&panelTab=${panelTab}`);
     const dialog = await screen.findByRole("dialog", { name: title });
-    expect(within(dialog).getByRole("tab", { name: tab })).toHaveAttribute("data-state", "active");
+    if (panel === "settings") expect(within(dialog).getByRole("heading", { name: tab })).toBeVisible();
+    else expect(within(dialog).getByRole("tab", { name: tab })).toHaveAttribute("data-state", "active");
     expect(screen.getByRole("heading", { name: "Plugins workspace content", hidden: true })).toBeInTheDocument();
     expect(screen.getByTestId(`sidebar-${nyxagent ? "nyxagent" : "actor"}`)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Account menu", hidden: true })).toHaveClass("bg-overlay-strong");
     expect(router.state.location.pathname).toBe("/assistant/plugins");
   });
 }
+
+it.each(["display", "display/layout", "display/colors"])("keeps the Account Settings dialog name while the %s peer view is titled Display", async section => {
+  await open(`/assistant/plugins?panel=settings&panelTab=${section}`);
+  const dialog = await screen.findByRole("dialog", { name: "Account Settings" });
+  expect(within(dialog).getByRole("heading", { name: "Display" })).toBeVisible();
+  const segment = section === "display" ? "Appearance" : section === "display/layout" ? "Layout" : "Colors";
+  expect(within(dialog).getByRole("tab", { name: segment })).toHaveAttribute("data-state", "active");
+});
 
 it.each([false, undefined])("strips unavailable billing capability %s with replace", async (billing_available) => {
   useAuthStore.setState({ user: { ...person, capabilities: { billing_available } } });
@@ -395,9 +465,11 @@ it.each(["settings", "billing", "nyxbot"])("preserves a signed-out %s panel for 
   const assign = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
   const path = `/assistant?panel=${panel}&panelTab=security`;
   const router = await open(path);
-  expect(assign).toHaveBeenCalledWith(`/login?return_to=${encodeURIComponent(`${window.location.origin}${path}`)}`);
-  expect(router.state.location.searchStr).toBe(path.slice(path.indexOf("?")));
-  expect(screen.getByRole("button", { name: "Open chats" })).toBeInTheDocument();
+  expect(router.state.location.pathname).toBe("/login");
+  expect(router.state.location.search).toEqual({ return_to: `${window.location.origin}${path}` });
+  expect(assign).not.toHaveBeenCalled();
+  expect(screen.getByRole("heading", { name: "Login route content" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Open chats" })).not.toBeInTheDocument();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
@@ -473,18 +545,19 @@ it.each(["/assistant?panel=settings&panelTab=display", "/assistant?panel=billing
   await waitFor(() => expect(screen.queryByRole("button", { name: "Close chats", hidden: true })).not.toBeInTheDocument());
 });
 
-it.each([true, false])("shows the same account actions with NyxAgent enabled or disabled (%s)", async (nyxagent) => {
+it.each([true, false])("gates NyxBot account actions on NyxAgent availability (%s)", async (nyxagent) => {
   setEngine(nyxagent);
   await open("/assistant/plugins");
   await userEvent.click(screen.getByRole("button", { name: "Account menu" }));
   expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
-    "Settings", "Billing", "Usage", "Open Studio", "Log out",
+    "Settings", ...(nyxagent ? ["NyxBot settings", "Upper limits"] : []), "Billing", "Usage", "Open Studio", "Log out",
   ]);
   expect(screen.getByRole("menuitem", { name: "Open Studio" })).toHaveAttribute("href", "/dashboard");
 });
 
 it("can log out from the Settings profile", async () => {
   await open("/assistant?panel=settings");
+  await userEvent.click(await screen.findByRole("button", { name: /^Profile/ }));
   await userEvent.click(await screen.findByRole("button", { name: "Log out" }));
   expect(state.logout).toHaveBeenCalledOnce();
 });
@@ -497,9 +570,9 @@ it("hides Billing and Usage when unavailable", async () => {
   expect(screen.queryByRole("menuitem", { name: "Usage" })).not.toBeInTheDocument();
 });
 
-it.each(["unknown", "%5B%22security%22%5D"])("uses the Settings Profile fallback for panelTab=%s", async (tab) => {
+it.each(["unknown", "%5B%22security%22%5D"])("uses the Settings root fallback for panelTab=%s", async (tab) => {
   await open(`/assistant?panel=settings&panelTab=${tab}`);
-  expect(await screen.findByRole("tab", { name: "Profile" })).toHaveAttribute("data-state", "active");
+  expect(await screen.findByRole("button", { name: /^Profile/ })).toBeVisible();
 });
 
 it("restores focus to the account menu after closing", async () => {
@@ -575,19 +648,41 @@ it.each([
   await userEvent.click(screen.getByRole("menuitem", { name: "Settings" }));
   const dialog = await screen.findByRole("dialog", { name: "Account Settings" });
   expect(router.state.location.search).toMatchObject(initial);
-  await userEvent.click(within(dialog).getByRole("tab", { name: "Security" }));
+  await userEvent.click(within(dialog).getByRole("button", { name: /^Security/ }));
   await waitFor(() => expect(router.state.location.search).toMatchObject({ ...initial, panel: "settings", panelTab: "security" }));
   expect(router.history.length).toBe(2);
   await act(() => router.history.back());
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   expect(router.state.location.search).toEqual(initial);
   await act(() => router.history.forward());
-  await screen.findByRole("dialog", { name: "Account Settings" });
+  const reopened = await screen.findByRole("dialog", { name: "Account Settings" });
+  expect(within(reopened).getByRole("heading", { name: "Security" })).toBeVisible();
   await userEvent.keyboard("{Escape}");
   await waitFor(() => expect(router.state.location.search).toEqual(initial));
   expect(router.history.length).toBe(3);
   await act(() => router.history.back());
-  expect(await screen.findByRole("dialog", { name: "Account Settings" })).toBeVisible();
+  const back = await screen.findByRole("dialog", { name: "Account Settings" });
+  expect(back).toBeVisible();
+  expect(within(back).getByRole("heading", { name: "Security" })).toBeVisible();
+});
+
+it("pushes Billing opening and tabs while section navigation keeps Back-to-close", async () => {
+  const router = await open("/assistant?c=chat");
+  await userEvent.click(screen.getByRole("button", { name: "Account menu" }));
+  await userEvent.click(screen.getByRole("menuitem", { name: "Billing" }));
+  const panel = await screen.findByRole("dialog", { name: "Billing & Usage" });
+  expect(router.history.length).toBe(2);
+  await userEvent.click(within(panel).getByRole("button", { name: "Benefits & allowances" }));
+  expect(router.history.length).toBe(2);
+  await act(() => router.history.back());
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(router.state.location.search).toEqual({ c: "chat" });
+  await act(() => router.history.forward());
+  expect(await screen.findByRole("dialog", { name: "Benefits & allowances" })).toBeVisible();
+  await userEvent.click(screen.getByRole("tab", { name: "Usage" }));
+  expect(router.history.length).toBe(3);
+  await act(() => router.history.back());
+  expect(await screen.findByRole("dialog", { name: "Benefits & allowances" })).toBeVisible();
 });
 
 it("consumes pending top-up before close so Back cannot replay after wallet resolution", async () => {
@@ -610,7 +705,7 @@ it.each(["panel-first", "credits-first", "refresh"])("keeps credits visually and
   const credits = await screen.findByRole("dialog", { name: "Not enough credits to continue" });
   if (order === "credits-first") await act(() => router.navigate({ to: "/assistant/plugins", search: { panel: "nyxbot" } }));
   if (order === "refresh") { act(() => useAuthStore.setState({ isLoading: true })); act(() => useAuthStore.setState({ isLoading: false })); }
-  expect(credits).toHaveStyle({ zIndex: "120" });
+  expect(credits).toHaveStyle({ zIndex: "130" });
   await userEvent.keyboard("{Tab}");
   expect(credits.contains(document.activeElement)).toBe(true);
   await userEvent.keyboard("{Escape}");
@@ -649,7 +744,85 @@ it.each(["settings", "billing", "nyxbot"])("preserves signed-out %s deep links i
   const assign = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
   const path = `/assistant?panel=${panel}`;
   const router = await open(path);
-  expect(assign).toHaveBeenCalledWith(`/login?return_to=${encodeURIComponent(`${window.location.origin}${path}`)}`);
-  expect(router.state.location.search).toMatchObject({ panel });
+  expect(router.state.location.pathname).toBe("/login");
+  expect(router.state.location.search).toEqual({ return_to: `${window.location.origin}${path}` });
+  expect(assign).not.toHaveBeenCalled();
+  expect(screen.getByRole("heading", { name: "Login route content" })).toBeVisible();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
+
+it.each(ASSISTANT_SHELL_ROUTES)("retains nested NyxBot addressing over %s", async (route) => {
+  const path = route.replace("$machineId", "machine-1");
+  const router = await open(`${path}?panel=nyxbot&panelTab=tasks`);
+  expect(await screen.findByRole("dialog", { name: "Tasks & specialists" })).toBeVisible();
+  expect(router.state.location.search).toMatchObject({ panel: "nyxbot", panelTab: "tasks" });
+  await userEvent.click(screen.getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(router.state.location.search.panel).toBeUndefined());
+  expect(router.state.location.pathname).toBe(path);
+});
+
+it("searches NyxBot section keywords and opens the exact nested page", async () => {
+  const router = await open("/assistant/plugins");
+  await userEvent.click(screen.getAllByRole("button", { name: "Search" })[0]!);
+  const search = await screen.findByRole("combobox");
+  await userEvent.type(search, "timezone");
+  await userEvent.click(await screen.findByRole("option", { name: /Automations NyxBot settings/ }));
+  await waitFor(() => expect(router.state.location.search).toEqual({ panel: "nyxbot", panelTab: "automations" }));
+  expect(router.state.location.pathname).toBe("/assistant/plugins");
+});
+
+it("excludes disabled adapter settings from assistant search", async () => {
+  await open("/assistant/plugins");
+  await userEvent.click(screen.getAllByRole("button", { name: "Search" })[0]!);
+  await userEvent.type(await screen.findByRole("combobox"), "Adapter bindings");
+  expect(screen.queryByRole("option", { name: /Adapter bindings/ })).not.toBeInTheDocument();
+});
+
+it("excludes unavailable push settings from assistant search", async () => {
+  await open("/assistant/plugins");
+  await userEvent.click(screen.getAllByRole("button", { name: "Search" })[0]!);
+  await userEvent.type(await screen.findByRole("combobox"), "push");
+  expect(screen.queryByRole("option", { name: /Notifications.*NyxBot settings/ })).not.toBeInTheDocument();
+});
+
+// Completeness lives in settings-search.test.ts. Keep the router contract fixed:
+// one selection per fresh workspace, regardless of how many settings are added.
+const SEARCH_JOURNEY_TIMEOUT = 15_000;
+const scout = () => assistantAgentSchema.parse({ id: "scout", name: "Scout", kind: "specialist", status: "idle", created_at: "2026-01-01T00:00:00Z", last_active_at: "2026-01-01T00:00:00Z" });
+async function searchWorkspace(language = "en") {
+  appI18n.addResourceBundle("zh-CN", "app", zhCN, true, true);
+  await appI18n.changeLanguage(language);
+  state.agents = [scout()];
+  const router = await open("/assistant/plugins");
+  await screen.findByRole("heading", { name: "Plugins workspace content" });
+  const user = userEvent.setup({ delay: null });
+  await user.click(screen.getAllByRole("button", { name: translateUi("Search") })[0]!);
+  const dialog = await screen.findByRole("dialog", { name: translateUi("Search") });
+  const input = await within(dialog).findByRole("combobox");
+  return { router, user, dialog, input };
+}
+it.each([
+  { surface: "NyxBot consolidated Tasks", label: "Specialists working at once", title: "Tasks & specialists", hint: "NyxBot settings", address: { panel: "nyxbot", panelTab: "tasks" } },
+  { surface: "Account nested Display view", label: "Maximum composer height", title: "Layout", hint: "Account Settings", address: { panel: "settings", panelTab: "display/layout" } },
+  { surface: "Billing bill", label: "Past usage invoices", title: "This period's bill", hint: "Billing & Usage", address: { panel: "billing", panelTab: "billing", panelSection: "billing/bill" } },
+])("opens $surface from its rendered search label", async ({ label, title, hint, address }) => {
+  const { router, user, dialog, input } = await searchWorkspace();
+  await user.type(input, label);
+  await user.click(await within(dialog).findByRole("option", { name: `${title} ${hint}` }));
+  await waitFor(() => expect(router.state.location.search).toEqual(address));
+  expect(screen.queryByRole("dialog", { name: "Search" })).not.toBeInTheDocument();
+}, SEARCH_JOURNEY_TIMEOUT);
+
+it("opens the exact NyxBot section from a rendered setting label in zh-CN", async () => {
+  const { router, user, dialog, input } = await searchWorkspace("zh-CN");
+  await user.type(input, translateUi("Automatic task continuations"));
+  await user.click(await within(dialog).findByRole("option", { name: `${translateUi("Tasks & specialists")} ${translateUi("NyxBot settings")}` }));
+  await waitFor(() => expect(router.state.location.search).toEqual({ panel: "nyxbot", panelTab: "tasks" }));
+  expect(screen.queryByRole("dialog", { name: translateUi("Search") })).not.toBeInTheDocument();
+}, SEARCH_JOURNEY_TIMEOUT);
+
+it("omits a disabled push setting from workspace search", async () => {
+  const { user, dialog, input } = await searchWorkspace();
+  await user.type(input, "Automation results");
+  expect(within(dialog).queryByRole("option", { name: "Notifications NyxBot settings" })).not.toBeInTheDocument();
+}, SEARCH_JOURNEY_TIMEOUT);

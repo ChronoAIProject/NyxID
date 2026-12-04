@@ -20,6 +20,7 @@ async fn session_credentials(state: &crate::AppState, owner: &str) -> (String, S
             mfa_method: None,
             mfa_assured: Some(true),
             mfa_exemption: None,
+            federation: None,
             ip_address: None,
             user_agent: None,
             expires_at: Utc::now() + Duration::hours(1),
@@ -186,6 +187,16 @@ async fn billing_wallet_view_genuinely_minted_credential_matrix_and_human_contro
                 assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}: {identity}");
             }
             let (status, body) = read_headers(&app, VIEW, &[("authorization", &header)]).await;
+            assert_eq!(
+                read_headers(
+                    &app,
+                    super::readiness::READINESS,
+                    &[("authorization", &header)]
+                )
+                .await
+                .0,
+                status
+            );
             let expected = if scheme == "DPoP" && method == "AccessToken" {
                 StatusCode::UNAUTHORIZED
             } else {
@@ -203,6 +214,12 @@ async fn billing_wallet_view_genuinely_minted_credential_matrix_and_human_contro
             .map(|(key, value)| (*key, value.as_str()))
             .collect();
         let (status, body) = read_headers(&app, VIEW, &borrowed).await;
+        assert_eq!(
+            read_headers(&app, super::readiness::READINESS, &borrowed)
+                .await
+                .0,
+            status
+        );
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_balances(&body);
     }
@@ -234,6 +251,12 @@ async fn billing_wallet_view_rejects_non_person_bearer_and_cookie_subjects() {
             .map(|(key, value)| (*key, value.as_str()))
             .collect();
         let (status, body) = read_headers(&app, VIEW, &borrowed).await;
+        assert_eq!(
+            read_headers(&app, super::readiness::READINESS, &borrowed)
+                .await
+                .0,
+            status
+        );
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     }
     assert_eq!(financial_state(&db).await, before);
@@ -281,6 +304,12 @@ async fn billing_wallet_view_live_service_delegation_authenticates_allowed_route
             "{scheme} on delegated read route: {body}"
         );
         let (status, body) = read_headers(&app, VIEW, &headers).await;
+        assert_eq!(
+            read_headers(&app, super::readiness::READINESS, &headers)
+                .await
+                .0,
+            status
+        );
         assert_eq!(status, StatusCode::FORBIDDEN, "{scheme}: {body}");
     }
     lago.assert_unused();
