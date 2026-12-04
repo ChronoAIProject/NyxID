@@ -26,6 +26,7 @@ export function parseRedirectUris(input: string): ParseRedirectUrisResult {
 
     if (
       parsed.protocol === "javascript:" ||
+      parsed.protocol === "vbscript:" ||
       parsed.protocol === "data:" ||
       parsed.protocol === "file:"
     ) {
