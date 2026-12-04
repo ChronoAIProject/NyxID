@@ -212,7 +212,7 @@ describe("controlled Add credits focus return", () => {
   it("preserves the registered summary fallback for an initial controlled open without an invoker", async () => {
     render(<DetailCheckout initiallyOpen />);
     await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Add credits", exact: true })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add credits" })).toHaveFocus());
   });
 });
 

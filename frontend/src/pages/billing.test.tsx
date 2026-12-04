@@ -321,7 +321,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
   });
   it("returns Cancel, Escape and Close to the visible detail Add credits invoker", async () => {
     await renderPage("/billing?tab=billing&section=billing/topup", false);
-    const invoker = await screen.findByRole("button", { name: "Add credits", exact: true });
+    const invoker = await screen.findByRole("button", { name: "Add credits" });
     const registeredTrigger = document.querySelector('button[aria-haspopup="dialog"]');
     expect(registeredTrigger).not.toBe(invoker);
     expect(registeredTrigger).not.toBeVisible();
@@ -329,7 +329,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
       await user.click(invoker);
       const modal = within(await screen.findByRole("dialog", { name: "Add credits" }));
       if (close === "Escape") await user.keyboard("{Escape}");
-      else await user.click(modal.getByRole("button", { name: close, exact: true }));
+      else await user.click(modal.getByRole("button", { name: close }));
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add credits" })).not.toBeInTheDocument());
       await waitFor(() => expect(invoker).toHaveFocus());
     }
