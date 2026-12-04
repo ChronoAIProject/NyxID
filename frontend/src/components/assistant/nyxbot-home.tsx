@@ -313,16 +313,7 @@ function MemoryPreview({
   );
 }
 
-/* The ink card (mockup `.ink-card`): near-black with light text by day, a
-   deep violet-black box with a hairline by night. */
-const INK_CARD =
-  "rounded-[14px] border border-transparent bg-[#1D2026] text-[#F5F6F8] shadow-lift sm:col-span-2 dark:border-line dark:bg-[#15131F] dark:text-foreground";
-// The mockup keeps a solid pale violet circle behind the mark on the dark card.
-const INK_AVATAR = "rounded-full bg-[#F1EDFE] dark:bg-transparent";
-const INK_MUTED = "text-[#F5F6F8]/70 dark:text-muted-foreground";
-const INK_STATUS = "text-[#F5F6F8]/82 dark:text-muted-foreground";
-const INK_BUTTON =
-  "border-white/25 bg-transparent text-[#F5F6F8] shadow-none hover:bg-white/8 dark:border-white/25 dark:bg-transparent dark:text-foreground";
+const NYXBOT_AVATAR = "rounded-full bg-[#F1EDFE] dark:bg-transparent";
 
 function RosterCard({
   agent,
@@ -336,14 +327,14 @@ function RosterCard({
   useUiTranslation();
   const nyxbot = agent.kind === "nyxbot";
   const pending = agent.pending_requests.length;
-  // NyxBot gets the mockup's dark "ink" card across both columns.
-  const muted = nyxbot ? INK_MUTED : "text-muted-foreground";
+  // NyxBot spans both columns and uses the shared light surface by day.
+  const muted = "text-muted-foreground";
   return (
-    <li className={cn(nyxbot ? INK_CARD : ASSISTANT_BOX, "flex min-h-[158px] flex-col gap-2.5 p-4")}>
+    <li className={cn(ASSISTANT_BOX, "flex min-h-[158px] flex-col gap-2.5 p-4", nyxbot && "sm:col-span-2 dark:border-line dark:bg-[#15131F]")}>
       <div className="flex items-center gap-3">
-        <AgentAvatar agent={agent} size="card" mood={mood} className={nyxbot ? INK_AVATAR : undefined} />
+        <AgentAvatar agent={agent} size="card" mood={mood} className={nyxbot ? NYXBOT_AVATAR : undefined} />
         <div className="min-w-0 flex-1">
-          <p className={cn("truncate type-card-title", !nyxbot && "text-foreground")}>{agentTitle(agent)}</p>
+          <p className="truncate type-card-title text-foreground">{agentTitle(agent)}</p>
           {/* The mockup's second line: NyxBot's role, or a specialist's @handle. */}
           <p className={cn("truncate type-secondary", muted)}>
             {nyxbot ? translateUi("Your personal agent") : `@${agent.name}`}
@@ -357,7 +348,7 @@ function RosterCard({
             : translateUi("No role described yet."))}
       </p>
       <div className="mt-auto flex items-center justify-between gap-3">
-        <p className={cn("flex min-w-0 items-center gap-1.5 type-secondary", nyxbot ? INK_STATUS : "text-muted-foreground")}>
+        <p className="flex min-w-0 items-center gap-1.5 type-secondary text-muted-foreground">
           <AgentStatusDot status={agent.status} />
           {nyxbot && pending ? (
             <span className="truncate">
@@ -378,7 +369,6 @@ function RosterCard({
         </p>
         <AssistantButton
           variant="quiet"
-          className={nyxbot ? INK_BUTTON : undefined}
           aria-label={translateUi("Chat with {{value1}}", { value1: agentTitle(agent) })}
           disabled={agent.can_use === false}
           onClick={() => onChat(agent)}

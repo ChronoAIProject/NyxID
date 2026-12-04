@@ -11,13 +11,17 @@ import type { Conversation } from "@/types/assistant";
 import { usePinnedConversationIds } from "@/hooks/use-conversation-pins";
 import { pinnedConversationsFirst } from "@/stores/assistant-pins-store";
 
-export function ThreadChannelSummary({ threads }: { readonly threads: readonly Conversation[] }) {
+export function ThreadChannelSummary({ threads, reserveSpace = false }: {
+  readonly threads: readonly Conversation[];
+  readonly reserveSpace?: boolean;
+}) {
   useUiTranslation();
   const channels = conversationChannelCounts(threads);
-  if (!channels.length) return null;
+  if (!channels.length && !reserveSpace) return null;
   return (
-    <div aria-label={translateUi("Thread channels")} className="mt-3 flex flex-wrap items-center gap-2 type-secondary text-text-tertiary">
-      <span className="shrink-0">{translateUi("Channels")}:</span>
+    <div aria-label={channels.length ? translateUi("Thread channels") : undefined} aria-hidden={!channels.length || undefined}
+      className="assistant-thread-channels mt-3 flex min-w-0 items-center gap-2 overflow-x-auto whitespace-nowrap type-secondary text-text-tertiary [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      {channels.length ? <span className="shrink-0">{translateUi("Channels")}:</span> : null}
       {channels.map(({ platform, name, count }) => {
         const label = translateUi("{{channel}} ({{count}})", { channel: name, count });
         return (
@@ -123,7 +127,7 @@ export function AssistantThreadList({
             </button> : null}
           </div>
         </div>
-        <ThreadChannelSummary threads={availableThreads} />
+        <ThreadChannelSummary threads={availableThreads} reserveSpace />
         <div className="mt-3 flex items-center justify-between gap-2">
           <span className="type-secondary text-muted-foreground">{translateUi("Threads")}</span>
           {canChat ? (

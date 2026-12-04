@@ -450,11 +450,11 @@ html.assistant-display.theme-dark {
   --shadow-tint: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 6px 16px -10px rgba(151, 117, 250, 0.35);
   --shadow-quiet: inset 0 1px 0 rgba(255, 255, 255, 0.07);
   /* The night sky behind the sidebar and the slab (see .assistant-sky). */
-  --sky-light: rgba(169, 141, 255, 0.1);
-  --sky-violet: rgba(151, 117, 250, 0.3);
-  --sky-lilac: rgba(96, 165, 250, 0.14);
-  --sky-swirl-a: rgba(169, 141, 255, 0.16);
-  --sky-swirl-b: rgba(101, 65, 216, 0.2);
+  --sky-light: rgba(169, 141, 255, 0.08);
+  --sky-violet: rgba(151, 117, 250, 0.24);
+  --sky-lilac: rgba(96, 165, 250, 0.11);
+  --sky-swirl-a: rgba(169, 141, 255, 0.13);
+  --sky-swirl-b: rgba(101, 65, 216, 0.16);
   --sky-floor: #0A0910;
 }
 

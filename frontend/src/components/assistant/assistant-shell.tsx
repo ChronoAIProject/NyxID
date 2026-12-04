@@ -188,7 +188,7 @@ function AssistantShellLayout({
             {sidebarHidden ? (
               // Hidden sidebar: a slim rail with home, the sidebar toggle and
               // search, then the sidebar itself drawn as icons and avatars.
-              <aside data-tour="sidebar" className="hidden w-max shrink-0 flex-col items-center bg-sidebar px-2 shadow-[inset_-1px_0_0_var(--color-line)] backdrop-blur-[30px] backdrop-saturate-[1.6] md:flex">
+              <aside data-tour="sidebar" className="hidden w-max shrink-0 flex-col items-center bg-sidebar px-2 backdrop-blur-[30px] backdrop-saturate-[1.6] md:flex">
                 <div className="flex shrink-0 flex-col items-center gap-1 pt-2.5 pb-1">
                   <Link
                     to="/assistant"
@@ -214,7 +214,7 @@ function AssistantShellLayout({
             ) : (
               <aside
                 data-tour="sidebar"
-                className="relative hidden shrink-0 flex-col bg-sidebar shadow-[inset_-1px_0_0_var(--color-line)] backdrop-blur-[30px] backdrop-saturate-[1.6] md:flex"
+                className="relative hidden shrink-0 flex-col bg-sidebar backdrop-blur-[30px] backdrop-saturate-[1.6] md:flex"
                 style={{ width: sidebarWidth }}
               >
                 <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 pt-4 pr-4 pb-2.5 pl-5">

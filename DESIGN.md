@@ -118,7 +118,7 @@ they reach the assistant and its portals while Studio keeps the values above. Th
   (`0 0 0 1px rgba(20,30,50,.03), 0 1px 3px rgba(20,30,50,.06), 0 10px 28px -10px rgba(20,30,50,.16)`).
   Night: violet-tinted glass (`rgba(220,205,255,.075)`, 18px backdrop blur) with no edge and no shadow.
 - **Sky.** One fixed layer (`.assistant-sky`) sits behind the sidebar and the content slab so the night
-  glow runs on without a seam: radial violet and blue glows, a darker floor and a blurred conic swirl
+  glow runs on without a seam: subdued radial violet and blue glows, a darker floor and a blurred conic swirl
   that holds still. By day every glow is transparent and the plain page shows.
 - **Fonts.** `html.assistant-display` sets `--font-sans` to the system font and `--font-display` to Host
   Grotesk (see [Assistant type](#assistant-type)).
@@ -1034,7 +1034,9 @@ Triggered by the search button or `/` key. Searches all sidebar destinations plu
   slab side by side, flush.
 - **Threads column.** From 960px an agent's threads, or a crew's panel, show in a 300px column between
   the sidebar and the slab, with the same border and 18px left corners; the slab squares its left
-  corners beside it. Below 960px an agent's threads fold into the sidebar under its row.
+  corners beside it and owns the single shared divider. Agent headers reserve one channel-summary row
+  even when there are no channels, keeping the actions and search aligned when switching agents.
+  Channel summaries scroll horizontally when needed. Below 960px an agent's threads fold into the sidebar under its row.
 - **Chat column.** 758px by default, resizable from 520 to 1600px with grips at the column edges. The
   chat header, messages and composer share one column edge. Side gutters are 16px, 24px from 640px and
   40px from 768px. Reply paragraphs, lists, quotes and headings stop at `35em` (about 73 characters a
@@ -1050,7 +1052,8 @@ Triggered by the search button or `/` key. Searches all sidebar destinations plu
 
 ### Assistant sidebar
 - **Surface.** Translucent `bg-sidebar` (the page colour at 74% by day, `rgba(11,10,18,.55)` at night) with a
-  30px backdrop blur and an inset `line` hairline on its right edge.
+  30px backdrop blur. The adjacent slab owns the outline, leaving its rounded corners clear; the sidebar
+  resize handle highlights only on hover, focus or dragging.
 - **Width.** 240px by default (`ASSISTANT_SIDEBAR_DEFAULT`), drag 180 to 360px; double-clicking the
   handle resets it to 240px.
 - **Header.** The 22px NyxID icon and the "NyxID" wordmark link to Home. The header icons
@@ -1359,8 +1362,8 @@ retains the page header. Reduced motion disables the short fade/slide.
 - **Suggestions.** A row of chips under the composer, scrolling sideways when they do not fit. Hide folds
   the chips away and leaves "Suggestions hidden." with Undo in the same place; on a later visit it reads
   "Suggestions are hidden." with Show suggestions.
-- **Your agents.** NyxBot's card spans both columns as a dark card (`#1D2026` with light text by day,
-  `#15131F` with a hairline by night) and says how many requests are waiting. Every agent card shows a
+- **Your agents.** NyxBot's card spans both columns, using the shared white box and theme text by day,
+  `#15131F` with a hairline by night, and says how many requests are waiting. Every agent card shows a
   40px face, a specialist's @handle under the name (NyxBot's card says "Your personal agent"), and the status at the bottom left on the Chat button's line.
   Cards group by owner. A dashed "Create new agent" card ends the personal group and opens the New agent
   window.

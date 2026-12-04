@@ -39,6 +39,8 @@
   margin-top: 10px;
   margin-bottom: 8px;
   border: 1px solid var(--color-line);
+  /* The chat slab owns the shared divider. */
+  border-right: 0;
   border-radius: 18px 0 0 18px;
   overflow: hidden;
   background: var(--color-slab);
@@ -55,6 +57,12 @@
 
 .assistant-thread-panel {
   background: transparent;
+}
+
+.assistant-thread-channels {
+  /* Keep the search and actions aligned for agents with and without channels,
+     including custom text and spacing sizes. */
+  min-height: max(calc(var(--spacing) * 6), calc(1lh + var(--spacing)));
 }
 
 .assistant-thread-new {
