@@ -427,6 +427,11 @@ prices with `nyxid admin billing service show <slug>` and
 
 ## JWT
 
+Access, relay and service-account lifetimes accept integer seconds from 1 to
+86,400. Stateful refresh accepts positive, representable integer seconds. Empty
+variables use defaults and numeric values are trimmed; invalid values fail startup.
+See [Token lifecycle security](SECURITY.md#credential-lifetime-configuration-and-explicit-client-logout).
+
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `JWT_PRIVATE_KEY_PATH` | `keys/private.pem` | Path to RSA private key PEM file |

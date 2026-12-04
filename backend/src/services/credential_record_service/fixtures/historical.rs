@@ -1,6 +1,8 @@
 //! Unmarked v2 ciphertext from the 4f828cc49 server tests, using
 //! `test_encryption_keys()`. Keep the source bytes independent of the writer
 //! being exercised by migration, exact-copy and first-marker tests.
+//! The additive APEX field vectors use the same unmarked v2 format, generated
+//! independently with Node's AES-256-GCM after validating the frozen vectors.
 
 pub(crate) fn empty() -> Vec<u8> {
     hex::decode("0202003c0ccd52892abc850344c0fb2419596ff950f9ffad9f12320dc2a1874ad6d63a581224eb122797bfe782589299a84919dd2b203d37d0a73be094a6b28afa316224a8753a1373b50fb931a1c0e33bfd0043a0d6c1c71c5ed9af").unwrap()
@@ -28,6 +30,12 @@ pub(crate) fn credential_field(field: &str) -> Vec<u8> {
         }
         "client_secret_encrypted" => {
             "0202003cde52675b6facd7eb0f07b71353ba6122334e7292da56ea1028c4e53e126f7bc2e4dc834756f15a3e1c2eb9e7df0b370a84550d094f8629f05f6fb517928a876b3925fb830ff5263fafa1e7444a2c596a6ea0bc8c89e8931c375b2d63aae8e88c082672abd88694eaa8dadda37c1ad6ddf597dd7f9f674c1ecf3b99d9c98d341076cf76ad"
+        }
+        "client_signing_key_encrypted" => {
+            "0202003c5e98e62c9d0a7176b4b909ea08cc2958bf4bf158d809fea882fe5f9352150608f206cedbb63d28408b47cb49d161d7d1f12cd69ef9deb2a8515bdb3199fb84cc2823f87b33a26d002a75cad876c1110de795dcae078c5688a5089c5ec35e4f200b35389301cb5ad341e529eb151dd19ded888e6e84b980f92fc128c496a3e0b00a0f15ca89a76adfbc"
+        }
+        "apex_api_key_encrypted" => {
+            "0202003c0fda245db9f61ff80880192e7e435d65299b016a06fea553d1c4a75ee2796aa3d712692c3bbcb740a87a4bc9ec884f951bb1dcb6bd59c721915caefa60082b9f12def179f2f0d558687a50b9fe7007d9febbfe17f01544a5a54b3f6347a2ea0b0399d2997a2ad305a15117379010b86999829eb91d3cdbf03e9003374c0aeb227a5cb1"
         }
         "credential_encrypted" => {
             "0202003c0b9aee5b28451f31140dddc87b45d3ff95efb818154d7a47bfeb86a7b444d1b506fa4f70c91b3d93737096f64a09733809538a7734fe20fd9fa290fe11a98b59ff52a67fe4195be140900ffc8ff8f85f015735ca6b7d04deac3cccd517a0d215caab056ea090849997988b102070cff8a05c167aa9cc7923840ac77f598eddb95d"

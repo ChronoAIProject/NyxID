@@ -784,7 +784,7 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "server_run",
         "services::skill_template_catalog_service::spawn_worker",
         1,
-        "Catalog reconcile helper enters the shutdown Runtime; its tracked worker stops admitting passes on drain and fences writes with the live lease.",
+        "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
     ),
     (
         "main.rs",
@@ -1018,13 +1018,6 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Trace helper preserves context then enters shutdown Runtime (completion lane for cleanup); physical implementation independently inventoried.",
     ),
     (
-        "services/skill_template_catalog_service/reconcile.rs",
-        "spawn_worker",
-        "method::spawn_worker",
-        1,
-        "The receiver is a clone of shutdown::process(); interval intake is guarded by Runtime::tick and the leased sweep stops at entry boundaries during drain.",
-    ),
-    (
         "services/shutdown.rs",
         "spawn_joined_kind",
         "method::spawn",
@@ -1044,6 +1037,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "tokio::spawn",
         1,
         "Startup signal observer owns only receivers: joined at the bind checkpoint and aborted on early return/failed startup; no database work or durable claims.",
+    ),
+    (
+        "services/skill_template_catalog_service/reconcile.rs",
+        "spawn_worker",
+        "method::spawn_worker",
+        1,
+        "runtime is shutdown::process(); each tick retains Work through leased reconciliation and stops taking work during drain.",
     ),
     (
         "services/voice/grok_runtime.rs",

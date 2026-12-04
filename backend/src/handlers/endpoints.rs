@@ -229,34 +229,22 @@ fn endpoint_to_response(e: crate::models::service_endpoint::ServiceEndpoint) -> 
 
 /// GET /api/v1/services/{service_id}/endpoints
 ///
-/// List all active endpoints for a service. Any authenticated user.
+/// List the active endpoints of a service the caller may read (catalog read
+/// policy); row writers also see inactive endpoints.
 pub async fn list_endpoints(
     State(state): State<AppState>,
     auth_user: AuthUser,
     Path(service_id): Path<String>,
 ) -> AppResult<Json<EndpointListResponse>> {
-    // Verify service exists
     let service = fetch_service(&state, &service_id).await?;
     crate::services::platform_key_service::require_ordinary_use(&service)?;
-    require_http_service(&service)?;
-
     let may_write =
-        if let Err(error) = super::login_client_context::require_first_party_human(&auth_user) {
-            Err(error)
-        } else if service.offering_kind == crate::models::downstream_service::OfferingKind::Tool {
-            super::catalog_authority::require_tool_writer(&state, &auth_user, Some(&service))
-                .await
-                .map(|_| true)
-        } else {
-            super::catalog_authority::require_catalog_row_writer(&state, &auth_user, &service)
-                .await
-                .map(|authority| authority.is_some())
-        };
-    let may_write = match may_write {
-        Ok(allowed) => allowed,
-        Err(error) if super::services_helpers::is_capability_denial(&error) => false,
-        Err(error) => return Err(error),
-    };
+        super::services_helpers::may_write_catalog_row(&state, &auth_user, &service).await?;
+    if !may_write {
+        super::services_helpers::require_catalog_read_policy(&state, &auth_user, &service).await?;
+    }
+    // Type errors only after authorization, so unreadable rows stay 404.
+    require_http_service(&service)?;
     let endpoints = if may_write {
         service_endpoint_service::list_all_endpoints(&state.db, &service_id).await?
     } else {

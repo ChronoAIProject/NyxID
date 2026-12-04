@@ -1,3 +1,5 @@
+import { revokeCapturedSession } from "../auth/sessionLogout";
+import type { StoredAuthSession } from "../auth/sessionCoordinator";
 import { localizedError } from "../../i18n/localizedError";
 import { assistantConnection } from "./connectionState";
 import { createSessionRefresh, isRefreshRefusal } from "../auth/sessionRefresh";
@@ -34,6 +36,11 @@ import {
   TelegramLinkInfo,
   UpdateNotificationSettingsInput,
 } from "./types";
+
+/** Captured credentials bypass the account's active authenticated transport. */
+export function revokeSessionAfterLogout(session: StoredAuthSession): Promise<boolean> {
+  return revokeCapturedSession(session, buildApiUrl("").replace(/\/$/, ""));
+}
 
 const ACTIVITY_PAGE_SIZE = 20;
 const REFRESH_CONFLICT_RETRY_COUNT = 1;

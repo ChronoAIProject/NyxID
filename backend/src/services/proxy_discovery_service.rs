@@ -234,20 +234,30 @@ pub async fn list_proxy_discovery(
     };
     filter.extend(legacy_http_service_type_filter());
 
-    let total = db
-        .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
-        .count_documents(filter.clone())
-        .await?;
-
-    let services: Vec<DownstreamService> = db
+    // Apply the same live policy as catalog detail before counting or paging.
+    // Public rows need no authority reads. Shared/private rows retain their
+    // existing owner, organization, connection and platform access semantics.
+    let candidates: Vec<DownstreamService> = db
         .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
         .find(filter)
         .sort(doc! { "name": 1 })
-        .skip(offset)
-        .limit(per_page as i64)
         .await?
         .try_collect()
         .await?;
+    let mut visible = Vec::new();
+    for service in candidates {
+        match super::catalog_service::enforce_catalog_read_access(db, user_id, &service).await {
+            Ok(()) => visible.push(service),
+            Err(crate::errors::AppError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let total = visible.len() as u64;
+    let services: Vec<_> = visible
+        .into_iter()
+        .skip(offset as usize)
+        .take(per_page as usize)
+        .collect();
 
     let service_ids: Vec<&str> = services.iter().map(|s| s.id.as_str()).collect();
     let connections: Vec<UserServiceConnection> = if service_ids.is_empty() {

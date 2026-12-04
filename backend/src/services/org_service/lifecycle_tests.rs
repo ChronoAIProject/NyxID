@@ -314,9 +314,30 @@ async fn org_lifecycle_request_command_counts() {
         let expected = match action {
             Action::Create => 24,
             Action::Profile => 15,
-            Action::Set | Action::Clear => 5,
+            Action::Set | Action::Clear => 8,
         };
         assert_eq!(commands.len(), expected, "{action:?}");
+        if matches!(action, Action::Set | Action::Clear) {
+            let observed: Vec<_> = commands
+                .iter()
+                .map(|(name, collection)| (name.as_str(), collection.as_str()))
+                .collect();
+            let expected = [
+                // Advisory admin preflight.
+                ("find", "users"),
+                ("find", "org_memberships"),
+                // Delegation bound inside the write transaction: actor and org
+                // fences, then the actor's live admin membership (Override here,
+                // so no inherited role-scope read).
+                ("update", "users"),
+                ("update", "users"),
+                ("find", "org_memberships"),
+                action.source_command(),
+                ("insert", INTENTS),
+                ("commitTransaction", ""),
+            ];
+            assert_eq!(observed, expected, "{action:?}");
+        }
         f.state.db.drop().await.unwrap();
     }
 }

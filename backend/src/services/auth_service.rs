@@ -21,14 +21,18 @@ fn validate_new_password(password: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// Replace an existing human credential, retaining completed sessions and
-/// cancelling pending first factors.
+/// Replace an existing human credential and, in the same transaction, end
+/// every other completed session with its refresh tokens and cancel pending
+/// first factors (CASA 2.2.2). The identified current session stays signed in;
+/// without one, all sessions end as on password reset. Returns the number of
+/// completed sessions revoked.
 pub async fn change_password(
     db: &mongodb::Database,
     user_id: &str,
+    current_session_id: Option<&str>,
     current_password: Zeroizing<String>,
     new_password: Zeroizing<String>,
-) -> AppResult<()> {
+) -> AppResult<u64> {
     if current_password.is_empty() || current_password.len() > MAX_PASSWORD_LENGTH {
         return Err(AppError::ValidationError(
             "Current password must be between 1 and 128 UTF-8 bytes".into(),
@@ -59,20 +63,21 @@ pub async fn change_password(
     })
     .await
     .map_err(|_| AppError::Internal("Password hashing task failed".into()))??;
-    replace_verified_password(db, user_id, &old_hash, &new_hash).await
+    replace_verified_password(db, user_id, current_session_id, &old_hash, &new_hash).await
 }
 
 async fn replace_verified_password(
     db: &mongodb::Database,
     user_id: &str,
+    current_session_id: Option<&str>,
     old_hash: &str,
     new_hash: &str,
-) -> AppResult<()> {
-    let context = (db, user_id, old_hash, new_hash);
+) -> AppResult<u64> {
+    let context = (db, user_id, current_session_id, old_hash, new_hash);
     super::transaction_service::run_db_only(
         db,
         &context,
-        |transaction, &(db, user_id, old_hash, new_hash)| {
+        |transaction, &(db, user_id, current_session_id, old_hash, new_hash)| {
             Box::pin(async move {
                 let result = db
                     .collection::<User>(USERS)
@@ -95,9 +100,28 @@ async fn replace_verified_password(
                     ));
                 }
                 // Password proof creation/completion also fences this user document.
-                // Completed sessions retain their authority; old first factors do not.
-                super::session_authority::revoke_pending(db, user_id, transaction).await?;
-                Ok(())
+                // Old first factors and every other completed session end here;
+                // revoke_all also cancels pending first factors.
+                match current_session_id {
+                    Some(current) => {
+                        super::session_authority::revoke_pending(db, user_id, transaction).await?;
+                        super::session_authority::revoke_other_sessions_in_transaction(
+                            db,
+                            user_id,
+                            Some(current),
+                            transaction,
+                        )
+                        .await
+                    }
+                    None => {
+                        super::session_authority::revoke_all_in_transaction(
+                            db,
+                            user_id,
+                            transaction,
+                        )
+                        .await
+                    }
+                }
             })
         },
     )
@@ -267,10 +291,61 @@ pub async fn register_user(
     })
 }
 
+/// Failed password verifications admitted per normalized account email in each
+/// fixed one-hour window, shared across replicas. Two adjacent fixed windows can
+/// both fill, so 50 keeps any rolling hour at or below 100 failures (CASA 1.1.1).
+pub(crate) const PASSWORD_FAILURE_BUDGET: u64 = 50;
+const PASSWORD_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+const PASSWORD_FAILURE_NAMESPACE: &str = "password_login_account";
+
 /// Authenticate a user with email and password.
+///
+/// Every password login, login-approval and MFA re-authentication attempt
+/// reserves a slot in the account's shared failure budget before the account
+/// is read, so unknown and known emails are throttled alike. A successful
+/// verification returns its slot; failures keep it. An exhausted budget returns
+/// `RateLimitedWithRetry` until the window resets.
 ///
 /// Returns the user model on success, or an authentication error.
 pub async fn authenticate_user(
+    db: &mongodb::Database,
+    email: &str,
+    password_raw: &str,
+) -> AppResult<User> {
+    use super::coordination_service::RateWindowStore;
+    let account = email.to_lowercase();
+    let admission = RateWindowStore::admit(
+        db,
+        PASSWORD_FAILURE_NAMESPACE,
+        &account,
+        PASSWORD_FAILURE_BUDGET,
+        PASSWORD_FAILURE_WINDOW,
+    )
+    .await?;
+    if !admission.allowed {
+        let retry_after = admission
+            .reset_at
+            .signed_duration_since(Utc::now())
+            .num_seconds()
+            .max(1) as u64;
+        return Err(AppError::RateLimitedWithRetry { retry_after });
+    }
+    let user = verify_password_login(db, email, password_raw).await?;
+    if let Err(error) = RateWindowStore::refund(
+        db,
+        PASSWORD_FAILURE_NAMESPACE,
+        &account,
+        admission.reset_at,
+        PASSWORD_FAILURE_WINDOW,
+    )
+    .await
+    {
+        tracing::warn!(error = %error, "Password failure budget refund failed");
+    }
+    Ok(user)
+}
+
+async fn verify_password_login(
     db: &mongodb::Database,
     email: &str,
     password_raw: &str,
@@ -848,6 +923,145 @@ mod tests {
             .await
             .expect_err("wrong password");
         assert!(matches!(err, AppError::AuthenticationFailed(_)));
+    }
+
+    /// Over-length passwords fail before Argon2 yet still spend the budget,
+    /// keeping these regressions fast.
+    fn rejected_password() -> String {
+        "x".repeat(MAX_PASSWORD_LENGTH + 1)
+    }
+
+    /// Runtime test credential; never a fixed password.
+    fn test_password() -> String {
+        crate::crypto::token::generate_random_token()
+    }
+
+    #[tokio::test]
+    async fn authenticate_user_enforces_shared_account_failure_budget() {
+        let db = crate::test_utils::connect_test_database("auth_pw_budget")
+            .await
+            .expect("CASA 1.1.1 regression requires MongoDB");
+        crate::services::role_service::seed_system_roles(&db)
+            .await
+            .unwrap();
+        let target_password = test_password();
+        let bystander_password = test_password();
+        register_user(
+            &db,
+            "target@example.com",
+            &target_password,
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("register target");
+        register_user(
+            &db,
+            "bystander@example.com",
+            &bystander_password,
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("register bystander");
+
+        // Case variants share one normalized account budget.
+        for attempt in 0..PASSWORD_FAILURE_BUDGET {
+            let email = if attempt % 2 == 0 {
+                "Target@Example.com"
+            } else {
+                "target@example.com"
+            };
+            let err = authenticate_user(&db, email, &rejected_password())
+                .await
+                .expect_err("failed attempt");
+            assert!(
+                matches!(err, AppError::AuthenticationFailed(_)),
+                "{attempt}: {err:?}"
+            );
+        }
+        // Once exhausted, even the correct password is throttled with retry guidance.
+        let err = authenticate_user(&db, "target@example.com", &target_password)
+            .await
+            .expect_err("budget exhausted");
+        let AppError::RateLimitedWithRetry { retry_after } = err else {
+            panic!("expected RateLimitedWithRetry, got {err:?}");
+        };
+        assert!((1..=3600).contains(&retry_after), "{retry_after}");
+        // Other accounts are unaffected.
+        authenticate_user(&db, "bystander@example.com", &bystander_password)
+            .await
+            .expect("bystander login");
+
+        // Unknown emails get the same budget and response, so throttling does
+        // not reveal whether an account exists.
+        let unknown_password = test_password();
+        for _ in 0..PASSWORD_FAILURE_BUDGET {
+            let err = authenticate_user(&db, "nobody@example.com", &unknown_password)
+                .await
+                .expect_err("unknown account");
+            assert!(matches!(err, AppError::AuthenticationFailed(_)));
+        }
+        assert!(matches!(
+            authenticate_user(&db, "nobody@example.com", &unknown_password).await,
+            Err(AppError::RateLimitedWithRetry { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn authenticate_user_success_returns_its_budget_slot() {
+        let db = crate::test_utils::connect_test_database("auth_pw_budget_refund")
+            .await
+            .expect("CASA 1.1.1 regression requires MongoDB");
+        crate::services::role_service::seed_system_roles(&db)
+            .await
+            .unwrap();
+        let password = test_password();
+        register_user(&db, "refund@example.com", &password, None, None, true)
+            .await
+            .expect("register");
+        for _ in 0..PASSWORD_FAILURE_BUDGET - 1 {
+            assert!(
+                authenticate_user(&db, "refund@example.com", &rejected_password())
+                    .await
+                    .is_err()
+            );
+        }
+        authenticate_user(&db, "refund@example.com", &password)
+            .await
+            .expect("success within budget");
+        // The success refunded its slot, so exactly one failure remains.
+        assert!(matches!(
+            authenticate_user(&db, "refund@example.com", &rejected_password()).await,
+            Err(AppError::AuthenticationFailed(_))
+        ));
+        assert!(matches!(
+            authenticate_user(&db, "refund@example.com", &rejected_password()).await,
+            Err(AppError::RateLimitedWithRetry { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn authenticate_user_failure_budget_is_atomic_under_concurrency() {
+        let db = crate::test_utils::connect_test_database("auth_pw_budget_race")
+            .await
+            .expect("CASA 1.1.1 regression requires MongoDB");
+        let password = rejected_password();
+        let attempts = (0..PASSWORD_FAILURE_BUDGET + 10)
+            .map(|_| authenticate_user(&db, "race@example.com", &password));
+        let results = futures::future::join_all(attempts).await;
+        let failed = results
+            .iter()
+            .filter(|r| matches!(r, Err(AppError::AuthenticationFailed(_))))
+            .count();
+        let throttled = results
+            .iter()
+            .filter(|r| matches!(r, Err(AppError::RateLimitedWithRetry { .. })))
+            .count();
+        assert_eq!(failed as u64, PASSWORD_FAILURE_BUDGET);
+        assert_eq!(throttled, 10);
     }
 
     #[tokio::test]

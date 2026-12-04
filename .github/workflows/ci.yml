@@ -991,6 +991,13 @@ jobs:
           cache-dependency-path: mobile/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:native-sync
+      - run: pnpm check:toolchain-security
+      - run: pnpm check:security-bundles
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: mobile-casa-bundle-modules
+          path: mobile/dist/casa-bundle-modules.json
       - run: pnpm test
       - run: pnpm test:jest --runInBand
       - run: pnpm typecheck
@@ -1002,6 +1009,37 @@ jobs:
         run: |
           swift --version
           swift test
+
+  mobile-ios-dependencies:
+    permissions:
+      contents: read
+    name: Mobile iOS dependency compatibility
+    needs: changes
+    if: >-
+      inputs.force-all || needs.changes.outputs.ci == 'true' ||
+      needs.changes.outputs.mobile == 'true'
+    runs-on: macos-15
+    env:
+      APP_ENV: dev
+      DEV_API_BASE_URL: https://staging-api.nyxid.ai/api/v1
+      DEV_FRONTEND_URL: https://staging.nyxid.ai
+      DEV_IOS_BUNDLE_ID: dev.nyxid.nativecheck
+      DEV_ANDROID_PACKAGE: dev.nyxid.nativecheck
+      DEV_IOS_BUILD_NUMBER: '1'
+      DEV_ANDROID_VERSION_CODE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.17.1
+          package_json_file: mobile/package.json
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+      - run: pnpm --dir mobile install --frozen-lockfile
+      - name: Validate committed native dependency resolution
+        run: pod install --deployment
+        working-directory: mobile/ios
 
   # ---------------------------------------------------------------------------
   # CLI wizard bundle: source-closure freshness check.

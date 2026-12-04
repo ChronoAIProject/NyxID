@@ -186,3 +186,25 @@ Deep link target:
 - [x] Session refresh-retry wrapper on mobile.
 - [ ] Push receipt endpoint and client mapping (deferred).
 - [ ] Mobile audit timeline endpoint/UI (deferred).
+
+## Explicit sign-out and captured session authority
+
+Sign-out commits the secure local tombstone before network cleanup. Push
+unbinding uses the captured old account credentials before bounded server
+revocation. The server logout request uses that captured access token. On HTTP
+401, it exchanges the captured refresh token and logs out with the resulting
+access token, without writing the rotated pair to device storage. A refresh
+401 confirms that the presented refresh authority is unavailable. Timeouts,
+network failures and other errors leave server revocation unconfirmed while
+local sign-out remains complete. Account replacement cannot change the
+credentials used by this cleanup.
+
+## Dependency validation for the CASA candidate
+
+The candidate adopts the Expo SDK55 patch toolchain and compatible Metro0.83.8
+resolution. Expo CLI uses a scoped Zod4 override, checked against its plugin
+configuration and MCP command schemas. The optional Expo development MCP server
+requires a Zod4-compatible consumer when enabled. CI exports production-mode
+iOS and Android JavaScript and records their source modules. CocoaPods resolution
+and generated iOS lockfile review are required alongside that JavaScript proof.
+These checks do not establish signed-client delivery or device execution.
