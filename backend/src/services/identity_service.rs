@@ -8,7 +8,8 @@ use crate::crypto::jwt::JwtKeys;
 use crate::errors::{AppError, AppResult};
 use crate::models::downstream_service::DownstreamService;
 use crate::models::service_account::ServiceAccount;
-use crate::models::user::User;
+use crate::models::user::{User, UserType};
+use crate::mw::auth::AuthMethod;
 
 /// Sign the delegation token with the downstream's canonical catalog identity.
 ///
@@ -43,6 +44,7 @@ pub fn generate_proxy_delegation_token(
 /// built for either principal type without assuming a `users` document exists.
 pub struct Principal {
     pub id: String,
+    user_type: Option<UserType>,
     pub email: Option<String>,
     pub display_name: Option<String>,
     pub role_ids: Vec<String>,
@@ -53,6 +55,7 @@ impl From<&User> for Principal {
     fn from(u: &User) -> Self {
         Self {
             id: u.id.clone(),
+            user_type: Some(u.user_type),
             email: Some(u.email.clone()),
             display_name: u.display_name.clone(),
             role_ids: u.role_ids.clone(),
@@ -65,12 +68,132 @@ impl From<&ServiceAccount> for Principal {
     fn from(sa: &ServiceAccount) -> Self {
         Self {
             id: sa.id.clone(),
+            user_type: None,
             email: None, // service accounts have no email
             display_name: Some(sa.name.clone()),
             role_ids: sa.role_ids.clone(),
             group_ids: Vec::new(), // no group membership for service accounts
         }
     }
+}
+
+/// Attribution from authentication, before resolving a potentially shared connection.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CredentialSource {
+    AgentKey {
+        key_id: Uuid,
+        owner_id: Option<Uuid>,
+    },
+    Session,
+    Oauth,
+    ServiceAccount,
+}
+
+impl CredentialSource {
+    pub(crate) fn authenticated(
+        method: &AuthMethod,
+        actor: &str,
+        parent_key: Option<&str>,
+    ) -> Option<Self> {
+        match (method, parent_key) {
+            (AuthMethod::ApiKey, Some(key)) => Some(Self::AgentKey {
+                key_id: Uuid::parse_str(key).ok()?,
+                owner_id: Some(Uuid::parse_str(actor).ok()?),
+            }),
+            (AuthMethod::Relay, Some(key)) => Some(Self::AgentKey {
+                key_id: Uuid::parse_str(key).ok()?,
+                owner_id: None,
+            }),
+            (AuthMethod::Session, None) => Some(Self::Session),
+            (AuthMethod::AccessToken, None) => Some(Self::Oauth),
+            (AuthMethod::ServiceAccount, None) => Some(Self::ServiceAccount),
+            // An unattributed delegation may itself have originated from an Agent Key.
+            _ => None,
+        }
+    }
+
+    async fn claim(
+        self,
+        principal: &Principal,
+        db: &mongodb::Database,
+    ) -> AppResult<Option<CredentialClaim>> {
+        Ok(Some(match self {
+            Self::AgentKey { key_id, owner_id } => {
+                // Relay subjects can identify a different actor. Resolve ownership
+                // against the authenticated parent key in that case.
+                let owner_id = match owner_id {
+                    Some(id) => id,
+                    None => {
+                        #[derive(Deserialize)]
+                        struct KeyOwner {
+                            user_id: String,
+                        }
+                        let row = db
+                            .collection::<KeyOwner>(crate::models::api_key::COLLECTION_NAME)
+                            .find_one(
+                                mongodb::bson::doc! {"_id": key_id.to_string(), "is_active": true},
+                            )
+                            .projection(mongodb::bson::doc! {"user_id": 1})
+                            .await?;
+                        let Some(owner) = row.and_then(|k| Uuid::parse_str(&k.user_id).ok()) else {
+                            return Ok(None);
+                        };
+                        owner
+                    }
+                };
+                let owner = owner_id.to_string();
+                let owner_type = if owner == principal.id {
+                    principal.user_type
+                } else {
+                    // A shared connection may resolve an execution subject other than the key owner.
+                    #[derive(Deserialize)]
+                    struct Owner {
+                        #[serde(default)]
+                        user_type: UserType,
+                    }
+                    db.collection::<Owner>(crate::models::user::COLLECTION_NAME)
+                        .find_one(mongodb::bson::doc! {"_id": &owner, "is_active": true})
+                        .projection(mongodb::bson::doc! {"user_type": 1})
+                        .await?
+                        .map(|row| row.user_type)
+                };
+                let Some(owner_type) = owner_type else {
+                    return Ok(None);
+                };
+                CredentialClaim::AgentKey {
+                    key_id,
+                    owner_id,
+                    owner_type: match owner_type {
+                        UserType::Person => KeyOwnerType::Personal,
+                        UserType::Org => KeyOwnerType::Organization,
+                    },
+                }
+            }
+            Self::Session => CredentialClaim::Session,
+            Self::Oauth => CredentialClaim::Oauth,
+            Self::ServiceAccount => CredentialClaim::ServiceAccount,
+        }))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyOwnerType {
+    Personal,
+    Organization,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CredentialClaim {
+    AgentKey {
+        key_id: Uuid,
+        owner_id: Uuid,
+        owner_type: KeyOwnerType,
+    },
+    Session,
+    Oauth,
+    ServiceAccount,
 }
 
 /// Short-lived identity assertion JWT claims.
@@ -87,6 +210,8 @@ pub struct IdentityAssertionClaims {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub nyx_service_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nyx_credential: Option<CredentialClaim>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roles: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,11 +315,12 @@ pub fn build_identity_headers(
 /// Resolves the user's RBAC data (roles, groups, permissions) from the
 /// database and includes them in the assertion. This allows downstream
 /// services to make authorization decisions without calling back to NyxID.
-pub async fn generate_identity_assertion(
+pub(crate) async fn generate_identity_assertion(
     jwt_keys: &JwtKeys,
     config: &AppConfig,
     principal: &Principal,
     service: &DownstreamService,
+    credential: Option<CredentialSource>,
     db: &mongodb::Database,
 ) -> AppResult<String> {
     let now = Utc::now().timestamp();
@@ -228,6 +354,10 @@ pub async fn generate_identity_assertion(
             None
         },
         nyx_service_id: service.id.clone(),
+        nyx_credential: match credential {
+            Some(source) => source.claim(principal, db).await?,
+            None => None,
+        },
         roles: Some(rbac.role_slugs),
         groups: Some(rbac.group_slugs),
         permissions: Some(rbac.permissions),
@@ -300,6 +430,74 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             last_authenticated_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_claim_uses_the_actual_owner_for_a_shared_connection_and_relay() {
+        let db = crate::test_utils::connect_test_database("identity_key_owner")
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let key_id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        db.collection::<mongodb::bson::Document>(crate::models::api_key::COLLECTION_NAME)
+            .insert_one(mongodb::bson::doc! {"_id": key_id.to_string(), "user_id": id.to_string(), "is_active": true})
+            .await.unwrap();
+        db.collection::<User>(crate::models::user::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_user(&id.to_string(), UserType::Org))
+            .await
+            .unwrap();
+        let principal = Principal::from(&crate::test_utils::test_user(
+            &other.to_string(),
+            UserType::Person,
+        ));
+        for (method, actor) in [(AuthMethod::ApiKey, id), (AuthMethod::Relay, other)] {
+            let source = CredentialSource::authenticated(
+                &method,
+                &actor.to_string(),
+                Some(&key_id.to_string()),
+            )
+            .unwrap();
+            let claim = source.claim(&principal, &db).await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(claim).unwrap(),
+                serde_json::json!({
+                    "kind":"agent_key", "owner_type":"organization", "owner_id": id, "key_id": key_id
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_claim_requires_verified_source_evidence() {
+        let actor = Uuid::new_v4().to_string();
+        let key = Uuid::new_v4().to_string();
+        for method in [AuthMethod::ApiKey, AuthMethod::Relay, AuthMethod::Delegated] {
+            assert!(CredentialSource::authenticated(&method, &actor, None).is_none());
+        }
+        assert!(
+            CredentialSource::authenticated(&AuthMethod::ApiKey, &actor, Some("invalid")).is_none()
+        );
+        assert!(
+            CredentialSource::authenticated(&AuthMethod::AccessToken, &actor, Some(&key)).is_none()
+        );
+        let db = mongodb::Client::with_uri_str("mongodb://127.0.0.1:1")
+            .await
+            .unwrap()
+            .database("unused");
+        let principal = Principal::from(&make_user());
+        for (method, expected) in [
+            (AuthMethod::Session, "session"),
+            (AuthMethod::AccessToken, "oauth"),
+            (AuthMethod::ServiceAccount, "service_account"),
+        ] {
+            let source = CredentialSource::authenticated(&method, &actor, None).unwrap();
+            let claim = source.claim(&principal, &db).await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(claim).unwrap(),
+                serde_json::json!({"kind":expected})
+            );
         }
     }
 

@@ -1939,6 +1939,7 @@ async fn lost_creation_fixture(path: &str) -> (AsyncFixture, wiremock::MockServe
             &a.f.state.config,
             &identity_service::Principal::from(&user),
             &service,
+            None,
             db,
         )
         .await

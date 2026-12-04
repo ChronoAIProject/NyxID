@@ -213,6 +213,7 @@ async fn rest_and_mcp_common_get_dispatch_accepts_connection_identity_difference
         &f.config,
         &crate::services::identity_service::Principal::from(&owner),
         &f.target.service,
+        None,
         &f.db,
     )
     .await

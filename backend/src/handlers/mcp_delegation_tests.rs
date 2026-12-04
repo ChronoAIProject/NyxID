@@ -268,6 +268,61 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn rest_and_mcp_sign_the_same_parent_for_a_key_and_its_child() {
+    use crate::models::api_key_credential::COLLECTION_NAME as CREDENTIALS;
+
+    let f = Box::pin(Fixture::new()).await;
+    let db = &f.state.db;
+    let audience = "urn:test:key-attribution";
+    db.collection::<UserService>(crate::models::user_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &f.service},
+            doc! {"$set": {
+                "identity_propagation_mode":"jwt", "identity_jwt_audience": audience
+            }},
+        )
+        .await
+        .unwrap();
+    let child = crate::services::api_key_credential_service::generate_secret();
+    let child_id = uuid::Uuid::new_v4().to_string();
+    db.collection::<bson::Document>(CREDENTIALS)
+        .insert_one(doc! {
+            "_id": &child_id, "api_key_id": &f.key_id, "user_id": &f.owner,
+            "secret_hash": crate::crypto::token::hash_token(&child),
+            "secret_prefix": crate::crypto::token::agent_key_display_prefix(&child).unwrap(),
+            "login_request_id": uuid::Uuid::new_v4().to_string(), "label": "test child",
+            "is_active": true, "created_at": bson::DateTime::now(),
+        })
+        .await
+        .unwrap();
+    let mut child_headers = HeaderMap::new();
+    child_headers.insert("x-api-key", child.parse().unwrap());
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_audience(&[audience]);
+    validation.set_issuer(&[&f.state.config.jwt_issuer]);
+    for headers in [f.key_headers(), child_headers] {
+        for mcp in [false, true] {
+            Box::pin(f.call(mcp, false, &headers)).await;
+            let captured = f.headers.lock().unwrap().pop().unwrap();
+            let jwt = captured["x-nyxid-identity-token"].to_str().unwrap();
+            let key = f.state.jwt_keys.decoding_key(jwt).unwrap();
+            let claims = jsonwebtoken::decode::<Value>(jwt, key, &validation)
+                .unwrap()
+                .claims;
+            assert_eq!(claims["sub"], f.owner);
+            assert_eq!(claims["nyx_service_id"], f.catalog);
+            assert_eq!(
+                claims["nyx_credential"],
+                json!({
+                    "kind": "agent_key", "key_id": f.key_id,
+                    "owner_type": "personal", "owner_id": f.owner,
+                })
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn mcp_delegation_restricted_agent_matches_rest_and_flag_off_omits_header() {
     let f = Box::pin(Fixture::new()).await;
     let claims = Box::pin(f.assert_pair(&f.key_headers())).await;

@@ -1626,6 +1626,25 @@ When `identity_propagation_mode` is `jwt` or `both`, NyxID generates a short-liv
 | `email`          | string  | User email (if `identity_include_email`)       |
 | `name`           | string  | Display name (if `identity_include_name`)      |
 | `nyx_service_id` | string  | Target service ID                              |
+| `nyx_credential` | object, optional | Credential attribution from the authenticated call |
+
+For a verified Agent Key on the REST and MCP proxy paths, `nyx_credential` has
+`kind: "agent_key"`, `key_id` (parent key UUID), `owner_id` (key owner UUID),
+and `owner_type` (`personal` or `organization`). Login child credentials and
+relays bound to the same live parent identify that parent. A rotated successor
+has its own ID. A service can apply an additional local restriction to this
+owner and key within the assertion's issuer and service. Use `sub` for the
+subject's existing resource ACL. The connection's owner can be a different
+principal.
+
+Verified session, ordinary access token, and service-account callers carry
+`{ "kind": "session" }`, `{ "kind": "oauth" }`, and
+`{ "kind": "service_account" }`, respectively. Delegated calls and internal
+service calls without verified source evidence omit the field. Old issuers
+also omit it. When a protected operation requires credential attribution,
+treat a missing, malformed or unrecognized value as unknown and deny that
+operation. Deploy emitting replicas before requiring attribution. Existing
+NyxID service, operation, approval and resource checks still apply.
 
 Downstream services verify the JWT using NyxID's JWKS endpoint (`/.well-known/jwks.json`).
 

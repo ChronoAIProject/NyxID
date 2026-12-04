@@ -9,6 +9,7 @@ async fn setup_approval(
     operation_name: &str,
 ) -> (ExactServiceApprovalCaller, ExactServiceApprovalResult) {
     let caller = ExactServiceApprovalCaller {
+        credential_source: None,
         key_version: 0,
         delegation_restrictions: Default::default(),
         org_agent_access: None,

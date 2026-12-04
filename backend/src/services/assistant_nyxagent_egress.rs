@@ -388,6 +388,7 @@ impl NyxAgentEgress for Egress {
                 &state.config,
                 &principal,
                 &target.service,
+                identity_service::CredentialSource::authenticated(&crate::mw::auth::AuthMethod::ApiKey, &key.user_id, Some(&key.id)),
                 &state.db,
             )
             .await

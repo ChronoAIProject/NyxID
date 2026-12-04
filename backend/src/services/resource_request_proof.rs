@@ -201,6 +201,7 @@ impl ReadProofIssuer<'_> {
                 email: None,
                 name: None,
                 nyx_service_id: self.authority.catalog_id.clone(),
+                nyx_credential: None,
                 roles: None,
                 groups: None,
                 permissions: None,

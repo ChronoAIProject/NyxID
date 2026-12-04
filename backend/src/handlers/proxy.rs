@@ -6041,6 +6041,11 @@ async fn execute_resolved_proxy_inner<'a>(
                     &state.config,
                     principal,
                     &target.service,
+                    identity_service::CredentialSource::authenticated(
+                        &auth_user.auth_method,
+                        &user_id_str,
+                        auth_user.api_key_id.as_deref(),
+                    ),
                     &state.db,
                 )
                 .await

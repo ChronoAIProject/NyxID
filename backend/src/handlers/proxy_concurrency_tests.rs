@@ -107,7 +107,8 @@ async fn service_concurrency_rest_slug_uuid_mcp_and_stream_share_catalog_capacit
     )
     .unwrap();
     let ctx = mcp_service::McpExecContext {
- strict_response_utf8: false,
+        credential_source: None,
+        strict_response_utf8: false,
         execution_permission: None,
 
         attachment_owner_key: false,

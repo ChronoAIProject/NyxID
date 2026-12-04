@@ -4517,6 +4517,11 @@ fn mcp_exec_context<'a>(auth: &'a McpAuthContext) -> mcp_service::McpExecContext
     );
     restrictions.oauth_lineage = auth.oauth_lineage.clone();
     mcp_service::McpExecContext {
+        credential_source: crate::services::identity_service::CredentialSource::authenticated(
+            &auth.auth_method,
+            &auth.user_id,
+            auth.api_key_id.as_deref(),
+        ),
         strict_response_utf8: false,
         execution_permission: auth.execution_permission.as_ref(),
         attachment_owner_key: auth.attachment_chat().is_some(),

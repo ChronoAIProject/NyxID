@@ -34,6 +34,7 @@ pub(super) async fn call(
         crate::services::assistant_acknowledgement_service::for_key(&state.db, &f.subject, key_id)
             .await?;
     let context = mcp_service::McpExecContext {
+        credential_source: None,
         strict_response_utf8: false,
         execution_permission: None,
 

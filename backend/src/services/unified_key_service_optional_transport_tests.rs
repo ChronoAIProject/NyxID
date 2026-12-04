@@ -221,6 +221,7 @@ async fn mcp_echo(f: &Fixture) -> serde_json::Value {
         &f.state.token_exchange_cache,
         &f.state.cloud_response_cache,
         &McpExecContext {
+            credential_source: None,
             strict_response_utf8: false,
             execution_permission: None,
 

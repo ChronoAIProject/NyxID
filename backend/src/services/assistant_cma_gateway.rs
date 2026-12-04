@@ -786,6 +786,7 @@ impl CatalogCmaGateway {
                 &self.config,
                 &principal,
                 service,
+                None,
                 &self.db,
             )
             .await
@@ -1060,6 +1061,7 @@ impl CatalogCmaGateway {
                 &self.config,
                 &principal,
                 &service,
+                None,
                 &self.db,
             )
             .await

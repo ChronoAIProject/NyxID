@@ -704,6 +704,7 @@ async fn platform_key_http_llm_gateway_and_mcp_use_server_credential_and_live_ac
     )
     .unwrap();
     let ctx = mcp_service::McpExecContext {
+        credential_source: None,
         strict_response_utf8: false,
         execution_permission: None,
 

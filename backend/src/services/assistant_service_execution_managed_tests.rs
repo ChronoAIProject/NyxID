@@ -264,6 +264,7 @@ async fn call(f: &Fixture, id: &str, mcp: bool) -> crate::errors::AppResult<u16>
         .unwrap();
     let prepared = mcp_service::prepare_proxy_tool_call(service, endpoint, &request())?;
     let context = mcp_service::McpExecContext {
+        credential_source: None,
         strict_response_utf8: false,
         execution_permission: None,
 
