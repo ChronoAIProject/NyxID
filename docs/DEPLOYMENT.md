@@ -107,6 +107,16 @@ workflow for the backend and frontend. To promote the commit running on both, pr
 `scripts/cut-release.sh --dry-run`, then run `scripts/cut-release.sh` to open
 the snapshot PR. The snapshot stays fixed while work continues on `dev`.
 
+Staging image builds run alongside CI. Deployment waits for the current successful
+`ci.yml` push run on the identical `dev` SHA, and rechecks it inside the deployment
+slot immediately before rollout. Missing, failed or superseded CI attempts do not
+authorize deployment. CMS-backed public blog builds and source configuration are
+specified in [Website CMS](WEBSITE_CMS.md).
+
+Staging 镜像构建与 CI 并行。部署等待相同 `dev` SHA 的当前 `ci.yml` push run
+成功，并在部署串行槽位内、更新服务前再次核验；缺失、失败或被新 attempt
+替代的检查不能授权部署。博客来源配置与构建见 [Website CMS](WEBSITE_CMS.md)。
+
 **Main Merge Guard** accepts three sources from this repository for a PR into
 `main`. Each PR needs one approval, full **CI Pipeline**, a passing guard and
 **Create a merge commit**.

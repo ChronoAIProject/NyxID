@@ -8,8 +8,8 @@ name: Publish Dev Images
 # `latest`), never builds the node or machine images, and never writes the
 # `buildcache-*` references that main builds restore from.
 #
-# There is no CI gate here: ci.yml already runs on pushes and pull requests to
-# `dev`, and a staging image may be published while those checks still run.
+# Images build in parallel with the existing ci.yml push run. Staging deploys
+# only after that same SHA's current push/dev CI run and attempt succeed.
 
 on:
   push:
@@ -29,8 +29,26 @@ jobs:
       group: publish-dev-images-build
     uses: ./.github/workflows/build-dev-images.yml
 
-  deploy-staging:
+  ci-gate:
     needs: build
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 95
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Wait for this commit's push CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/wait_dev_ci.py --timeout-seconds 5400
+
+  deploy-staging:
+    needs: [build, ci-gate]
     if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-24.04
     permissions:
@@ -51,6 +69,11 @@ jobs:
           fetch-depth: 0
           sparse-checkout: .github/scripts
           persist-credentials: false
+      # CI can be rerun while this job waits for the serialized deploy slot.
+      - name: Recheck current CI attempt before rollout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/wait_dev_ci.py --check-once --timeout-seconds 120
       - name: Roll out backend and frontend
         id: rollout
         env:

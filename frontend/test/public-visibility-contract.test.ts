@@ -61,6 +61,7 @@ it("rejects configuration or content revision drift", () => {
     pages: [],
     configRevision: "",
     contentRevision: "",
+    cmsBlog: { websiteId: "website", revision: "a".repeat(64), articleCount: 0 },
   };
   release.configRevision = hash(JSON.stringify(release.configuration));
   release.contentRevision = hash(
@@ -68,6 +69,7 @@ it("rejects configuration or content revision drift", () => {
       pages: release.pages,
       visibility: release.visibility,
       configRevision: release.configRevision,
+      cmsBlogRevision: release.cmsBlog.revision,
     }),
   );
   expect(() => verifyReleaseConfiguration(release)).not.toThrow();
@@ -80,4 +82,6 @@ it("rejects configuration or content revision drift", () => {
   expect(() => verifyReleaseConfiguration({ ...release, pages: [{}] })).toThrow(
     /revision/,
   );
+  expect(() => verifyReleaseConfiguration({ ...release, cmsBlog: { ...release.cmsBlog, revision: "b".repeat(64) } })).toThrow(/revision/);
+  expect(() => verifyReleaseConfiguration({ ...release, cmsBlog: undefined })).toThrow(/CMS/);
 });
