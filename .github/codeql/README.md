@@ -23,14 +23,19 @@ exclude disabled inline test items while preserving the production file. The
 same setting applies to PR and branch analyses. Other cfg flags and features
 retain the extractor's defaults, including its all-features analysis.
 
-The Rust job installs Linux dependencies through
-`install-linux-build-deps.sh`, uses the same pinned Rust toolchain as `ci.yml`,
-and validates production targets with
-`cargo check --workspace --lib --bins --locked`. This command does not build
-test harnesses or integration tests. It validates the build; Rust CodeQL
-extracts independently during Analyze, so Cargo target flags alone do not
-control the database's scope. Autobuild remains enabled for the other matrix
-languages, where buildless extraction requires no extra build steps.
+Issue #3252's non-test scope is enforced by the extractor's cfg override and
+the proven file exclusions. An external
+`cargo check --workspace --lib --bins --locked` cannot control that scope:
+the extractor performs its own discovery, chooses its supported toolchain,
+and uses a separate scratch Cargo target directory. Adding an uncached
+workspace check duplicates compilation and consumes runner memory, disk and
+time without changing the CodeQL database. Cached production compilation
+remains in `ci.yml`'s `rust-clippy-dev` and `rust-clippy` gates.
+
+All four matrix languages (`actions`, `javascript-typescript`, `python`, and
+`rust`) use `build-mode: none` and extract during Analyze. The workflow needs
+no external Cargo check, Rust system-dependency or toolchain setup, or
+Autobuild step. The Autobuild action is a no-op with `build-mode: none`.
 
 References:
 

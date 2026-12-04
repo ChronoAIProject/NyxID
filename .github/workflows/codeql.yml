@@ -83,15 +83,6 @@ jobs:
           python3 .github/scripts/codeql_rust_scope.py config \
             --event "$CODEQL_EVENT" --output target/codeql-rust.yml
 
-      - name: Install Rust system dependencies
-        if: matrix.language == 'rust'
-        timeout-minutes: 5
-        run: bash .github/scripts/install-linux-build-deps.sh
-
-      - name: Install Rust toolchain
-        if: matrix.language == 'rust'
-        uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
-
       - name: Initialize CodeQL
         uses: github/codeql-action/init@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
         with:
@@ -101,20 +92,11 @@ jobs:
           build-mode: none
           config-file: ${{ matrix.language == 'rust' && './target/codeql-rust.yml' || './.github/codeql/codeql-config.yml' }}
 
-      - name: Autobuild
-        if: matrix.language != 'rust'
-        uses: github/codeql-action/autobuild@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
-
-      - name: Check Rust production targets
-        if: matrix.language == 'rust'
-        # This validates production targets; Rust CodeQL does not trace Cargo.
-        run: cargo check --workspace --lib --bins --locked
-
       - name: Analyze
         uses: github/codeql-action/analyze@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
         env:
-          # rust-analyzer enables cfg(test) by default, independently of the
-          # Cargo check above. Disable it where buildless extraction runs.
+          # rust-analyzer enables cfg(test) by default. Disable it where
+          # buildless extraction runs, independently of external Cargo builds.
           CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES: '-test'
 
       - name: Upload analysis scope

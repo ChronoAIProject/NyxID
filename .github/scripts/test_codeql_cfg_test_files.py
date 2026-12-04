@@ -1,6 +1,4 @@
 import tempfile
-import json
-import shlex
 import unittest
 import sys
 import os
@@ -8,7 +6,6 @@ import subprocess
 from pathlib import Path
 
 from codeql_cfg_test_files import analyze_tree, exclusion_list
-from workflow_test_helpers import load_workflow_with_action_tags
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from rust_fixture import requires_rust, rust_command, rust_environment
@@ -294,39 +291,6 @@ class CfgTestFileTests(unittest.TestCase):
 
 
 class RustSyntaxTests(unittest.TestCase):
-    @requires_rust()
-    def test_workflow_cargo_command_checks_workspace_libs_and_bins_without_tests(self):
-        repo = Path(__file__).resolve().parents[2]
-        workflow = load_workflow_with_action_tags(repo / ".github/workflows/codeql.yml")
-        steps = workflow["jobs"]["codeql"]["steps"]
-        command = shlex.split(next(step["run"] for step in steps
-                                  if step.get("name") == "Check Rust production targets"))
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "Cargo.toml").write_text('[workspace]\nmembers=["library", "app"]\nresolver="3"\n')
-            for name in ("library", "app"):
-                member = root / name
-                (member / "src/bin").mkdir(parents=True)
-                (member / "Cargo.toml").write_text(f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n')
-                (member / "src/lib.rs").write_text('#[cfg(test)] compile_error!("unit tests enabled"); pub fn shipped() {}')
-                for file in ("src/main.rs", "src/bin/worker.rs"):
-                    (member / file).write_text('#[cfg(test)] compile_error!("binary tests enabled"); fn main() {}')
-                (member / "tests").mkdir()
-                (member / "tests/integration.rs").write_text('compile_error!("integration tests enabled");')
-            env = rust_environment()
-            subprocess.run(rust_command("cargo", "generate-lockfile", "--offline"),
-                           cwd=root, env=env, check=True, capture_output=True, text=True, timeout=60)
-            result = subprocess.run(rust_command(*command, "--message-format=json"),
-                                    cwd=root, env=env, capture_output=True, text=True, timeout=60)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            artifacts = [item for line in result.stdout.splitlines()
-                         if (item := json.loads(line)).get("reason") == "compiler-artifact"]
-            targets = {(item["target"]["name"], tuple(item["target"]["kind"])) for item in artifacts}
-            self.assertEqual(targets, {("library", ("lib",)), ("library", ("bin",)),
-                                       ("app", ("lib",)), ("app", ("bin",)), ("worker", ("bin",))})
-            self.assertEqual(len(artifacts), 6)
-            self.assertTrue(all(not item["profile"]["test"] for item in artifacts))
-
     @requires_rust()
     def test_production_reference_fixtures_compile(self):
         for source, files in PRODUCTION_REFERENCES:

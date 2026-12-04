@@ -2,7 +2,6 @@ import copy
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -131,30 +130,23 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.workflow["on"]["push"]["branches"], ["main", "dev"])
         self.assertEqual(self.workflow["on"]["pull_request"]["branches"], ["main", "dev", "rollup-*"])
 
-    def test_rust_uses_buildless_extraction_with_test_cfg_disabled(self):
+    def test_matrix_uses_buildless_extraction_with_test_cfg_disabled(self):
         steps = self.workflow["jobs"]["codeql"]["steps"]
         init = next(step for step in steps if step.get(USES_WITH_TAG) == "github/codeql-action/init@v3")
         self.assertEqual(init["with"]["build-mode"], "none")
-        # Rust extraction runs in Analyze, independently of any preceding Cargo command.
+        self.assertNotIn("if", init)
+        # Rust extraction runs in Analyze with its own Cargo configuration.
         analyze = next(step for step in steps if step.get(USES_WITH_TAG) == "github/codeql-action/analyze@v3")
         self.assertEqual(analyze["env"]["CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES"], "-test")
-        autobuild = next(step for step in steps if step.get(USES_WITH_TAG) == "github/codeql-action/autobuild@v3")
-        self.assertEqual(autobuild["if"], "matrix.language != 'rust'")
+        self.assertNotIn("continue-on-error", analyze)
 
-    def test_rust_checks_only_production_targets_after_linux_dependencies_and_pinned_toolchain(self):
+    def test_buildless_analysis_has_no_redundant_build_or_setup_steps(self):
         steps = self.workflow["jobs"]["codeql"]["steps"]
-        deps = next(step for step in steps if step.get("run") == "bash .github/scripts/install-linux-build-deps.sh")
-        toolchain = next(step for step in steps if step.get("uses", "").startswith("dtolnay/rust-toolchain@"))
-        ci_steps = load_workflow_with_action_tags(REPO / ".github/workflows/ci.yml")["jobs"]["rust-clippy-dev"]["steps"]
-        ci_toolchain = next(step for step in ci_steps if step.get("uses", "").startswith("dtolnay/rust-toolchain@"))
-        self.assertEqual(toolchain["uses"], ci_toolchain["uses"])
-        check = next(step for step in steps if step.get("name") == "Check Rust production targets")
-        self.assertEqual(shlex.split(check["run"]), ["cargo", "check", "--workspace", "--lib", "--bins", "--locked"])
-        for step in (deps, toolchain, check):
-            self.assertEqual(step["if"], "matrix.language == 'rust'")
-            self.assertNotIn("continue-on-error", step)
-        self.assertLess(steps.index(deps), steps.index(check))
-        self.assertLess(steps.index(toolchain), steps.index(check))
+        self.assertFalse(any(step.get("uses", "").startswith(
+            ("github/codeql-action/autobuild@", "dtolnay/rust-toolchain@")) for step in steps))
+        commands = "\n".join(step.get("run", "") for step in steps)
+        self.assertNotRegex(commands, r"\bcargo\s+(check|build|test|clippy)\b")
+        self.assertNotIn("install-linux-build-deps.sh", commands)
 
     def test_workflow_uses_uncapped_git_detection_and_fails_open(self):
         events = self.workflow["on"]
