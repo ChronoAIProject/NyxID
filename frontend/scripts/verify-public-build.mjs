@@ -11,8 +11,11 @@ import { createHash } from "node:crypto";
 import { verifyMarkdownContract } from "./public-markdown-contract.mjs";
 import { semanticMarkdown } from "./public-content.mjs";
 import { Window } from "happy-dom";
+import { verifyFontBuild } from "./font-contract.mjs";
 const root = path.resolve(import.meta.dirname, ".."),
   dist = path.join(root, "dist");
+const fontProof = await verifyFontBuild(root, dist);
+console.log("Local font proof:", JSON.stringify(fontProof));
 const release = JSON.parse(
   await fs.readFile(path.join(dist, "public-release.json"), "utf8"),
 );

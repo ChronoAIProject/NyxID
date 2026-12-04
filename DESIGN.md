@@ -84,7 +84,7 @@ Light mode uses exactly two neutral tones (zinc grey page, white cards) with no 
 - **UI/Labels:** Mona Sans 500 — button labels and form labels; navigation uses 400 at rest and 500 when active.
 - **Data/Tables:** JetBrains Mono 400 — timestamps, log entries, API paths, code snippets. Supports tabular-nums.
 - **Logo:** Playfair Display 400 — NyxID wordmark only (used on landing/legal pages; the logged-in app shows only the icon). Letterspace: 1px. Color: `#c4b5fd`.
-- **Loading:** Google Fonts CDN
+- **Loading:** Bundled same-origin WOFF2 for Mona Sans (400/500/600/700), Host Grotesk (300–800), JetBrains Mono (400/500), and Noto Sans SC (400/500/700), with `font-display: swap` and the complete source Unicode-range subsets. `frontend/public/fonts/manifest.json` records the Google Fonts CSS responses, asset hashes, and OFL-1.1 licenses; `frontend/src/fonts.css` supplies the shared app/public/legal faces.
 
 ### Scale (in-app)
 

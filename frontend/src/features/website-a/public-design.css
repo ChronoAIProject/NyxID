@@ -1,4 +1,4 @@
-@import url("https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@300..800&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;700&display=swap");
+@import "../../fonts.css";
 
 /* The public site's material and typography, shared by home, detail and reading surfaces. */
 .nyx-public {

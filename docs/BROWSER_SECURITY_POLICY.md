@@ -64,7 +64,7 @@ expiration of the HttpOnly session. Failed revocation is reported as an error.
 | Resource / owner | Policy and execution behavior |
 |---|---|
 | Vite SPA chunks, prerendered legal theme | Self scripts; legal theme is a hashed external asset. Script inline handlers and eval are forbidden. Zod's interpreter is initialized through an exact Vite alias before any schema executes, including split chunks and standalone/wizard builds. |
-| Styles / fonts | Self styles and existing React/Radix inline styles; Google Fonts CSS and `fonts.gstatic.com` font bytes. Font loading uses an ordinary stylesheet without inline `onload`. Style `unsafe-inline` does not admit scripts. |
+| Styles / fonts | Self styles and existing React/Radix inline styles; bundled same-origin WOFF2 fonts with pinned source and license provenance (see DESIGN.md, Typography). App/public/legal font loading requires no external font request or inline `onload`. Style `unsafe-inline` does not admit scripts. |
 | Images and previews | Self and HTTPS images plus data/blob previews; self/blob media. No executable blob worker/script source. |
 | Landing hero | Exact UnicornStudio 2.1.4 CDN path, SHA-384 SRI, anonymous CORS; scene data from `assets.unicorn.studio` or the precise Google storage path. |
 | Managed WhatsApp signup | Facebook SDK at `connect.facebook.net`, Facebook frame origins and graph connection. Existing origin-checked SDK messaging and backend exchange remain. |
