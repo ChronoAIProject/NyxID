@@ -881,11 +881,24 @@ derived from the change. Private native WhatsApp notifications use the same
 completion under live callback custody.
 
 CMA routes a dispatch with a valid acceptance prefix to response GET and SSE
-replay. A 400 validation_error before acceptance can instead leave a FIFO head
-in `unknown` without a response ID. The routed CMA adapter at `01e30c8e`
-disables exact-body re-POST. Existing heads in that state require CMA-side
-resolution. During rollout, an old NyxID replica can still refuse a new
+replay. NyxID refuses an unrecognized native dispatch before admission with
+HTTP 400, `application/json`, no `X-CMA-Response-ID`, and
+`{"error":"validation_error","error_code":1008,"message":"…"}`. CMA at or
+after `d05f1671` settles exactly this refusal as `provider_validation_refused`
+and dispatches the partition's next event; the body is valid JSON of at most
+64 KiB, `error_code` is a number, `message` is a string, and neither `code` nor
+`error.code` selects CMA's preceding `invalid_json` branch. Earlier CMA builds
+and other NyxID refusal shapes leave the head `unknown` without a response ID,
+requiring CMA-side resolution. The routed CMA adapter at `01e30c8e` disables
+exact-body re-POST. During rollout, an old NyxID replica can still refuse a new
 notification. See [CMA's dispatcher](https://github.com/ChronoAIProject/cma/blob/01e30c8e9eb9ad2805ea6ba3d03a9a7070499d00/api/crates/cmaeg/src/turns/routed/dispatcher.rs).
+The refusal persists `gateway_native_delivery = "intake_validation_refused"`
+on channel status. For active, ready native Discord/WhatsApp channels without
+a higher-precedence bot failure, setup release or pending key rotation, Bot
+Health maps it on read to `recommended_action: "contact_admin"` with guidance
+to the `nyxbot_provider_refused` audit and gateway Activity. Subsequent
+`response_ready`, `response_failed`, `reply_*`, `cma_receipt_*`, `intake_refused`
+or `intake_unavailable` transitions overwrite this delivery value.
 
 Status exposes `gateway_native_phase`, `gateway_native_activation` and
 `gateway_native_delivery`. A rejected native setup also exposes the optional
