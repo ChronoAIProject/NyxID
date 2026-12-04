@@ -2107,6 +2107,14 @@ async fn handle_node_connection(
     }
 }
 
+/// Keep the zeroizing frame allocation alive through the WebSocket owner.
+fn guarded_node_text(text: zeroize::Zeroizing<String>) -> Message {
+    let text = bytes::Bytes::from_owner(text)
+        .try_into()
+        .expect("node text frame is valid UTF-8");
+    Message::Text(text)
+}
+
 /// Established writes are bounded by the configured heartbeat/operation
 /// policies, not the short handshake deadline. The out-of-band close signal
 /// interrupts even a blocked write; delivery of the terminal Close is bounded.
@@ -2136,7 +2144,7 @@ async fn run_node_writer<S>(
             }
         };
         match msg {
-            NodeOutboundMessage::Text(mut text) => {
+            NodeOutboundMessage::Text(text) => {
                 // Large proxy requests may legitimately take longer than
                 // the handshake timeout. Heartbeat/operation policies own
                 // their deadlines; lifecycle cancellation interrupts even
@@ -2147,7 +2155,7 @@ async fn run_node_writer<S>(
                         if result.is_err() { break; }
                         continue;
                     },
-                    result = ws_sink.send(Message::Text(std::mem::take(&mut *text).into())) => {
+                    result = ws_sink.send(guarded_node_text(text)) => {
                         if result.is_err() {
                             tracing::debug!(node_id = %node_id, "WebSocket send failed, closing writer");
                             break;
@@ -2360,6 +2368,18 @@ mod tests {
         connect_test_database(prefix)
             .await
             .expect("local MongoDB required for node WS behavior tests")
+    }
+
+    #[test]
+    fn guarded_node_frame_preserves_wire_bytes_and_allocation() {
+        let expected = r#"{"type":"credential_update","credential":"nyx1955-dummy-node-frame-雪"}"#;
+        let text = zeroize::Zeroizing::new(expected.to_owned());
+        let address = text.as_ptr();
+        let axum::extract::ws::Message::Text(frame) = super::guarded_node_text(text) else {
+            panic!("expected text frame");
+        };
+        assert_eq!(frame.as_bytes(), expected.as_bytes());
+        assert_eq!(frame.as_ptr(), address);
     }
 
     struct BlockedNodeSink;
