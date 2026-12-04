@@ -225,7 +225,10 @@ it("withholds unapproved articles and newsletter promises", async () => {
   const { container } = await openPage("/blog");
   expect(container.querySelector(".featpost")).toBeNull();
   expect(container.querySelector("#blogF")).toBeNull();
-  expect(container.querySelector("#blogGrid")).toHaveTextContent(/review/);
+  expect(container.querySelector(".public-blog-card")).toBeNull();
+  expect(screen.getByText(
+    "Articles are awaiting editorial review. Approved articles will be published here.",
+  )).toBeVisible();
   expect(container.querySelector(".nl-form")).toBeNull();
 });
 
