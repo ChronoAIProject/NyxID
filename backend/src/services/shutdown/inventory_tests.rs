@@ -782,6 +782,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "main.rs",
         "server_run",
+        "services::skill_template_catalog_service::spawn_worker",
+        1,
+        "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
+    ),
+    (
+        "main.rs",
+        "server_run",
         "services::telemetry_erasure_service::spawn_worker",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
@@ -1030,6 +1037,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "tokio::spawn",
         1,
         "Startup signal observer owns only receivers: joined at the bind checkpoint and aborted on early return/failed startup; no database work or durable claims.",
+    ),
+    (
+        "services/skill_template_catalog_service/reconcile.rs",
+        "spawn_worker",
+        "method::spawn_worker",
+        1,
+        "runtime is shutdown::process(); each tick retains Work through leased reconciliation and stops taking work during drain.",
     ),
     (
         "services/voice/grok_runtime.rs",

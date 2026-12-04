@@ -332,7 +332,7 @@ pub async fn verify_totp_setup(
     }
     if matching_totp_counter(&totp, code, Utc::now().timestamp()) != Some(counter) {
         session.abort_transaction().await?;
-        return Err(AppError::AuthenticationFailed("TOTP code expired".into()));
+        return Err(AppError::AuthenticationFailed("Invalid MFA code".into()));
     }
     super::session_authority::revoke_other_sessions_in_transaction(
         db,
@@ -760,7 +760,7 @@ impl LoginCompletion {
             && (matching_totp_counter(totp, code, Utc::now().timestamp()) != Some(*counter))
         {
             self.transaction.abort_transaction().await?;
-            return Err(AppError::AuthenticationFailed("TOTP code expired".into()));
+            return Err(AppError::AuthenticationFailed("Invalid MFA code".into()));
         }
         commit_mfa(&mut self.transaction).await?;
         Ok(self.factor)

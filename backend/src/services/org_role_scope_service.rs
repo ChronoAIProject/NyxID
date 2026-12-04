@@ -81,8 +81,18 @@ pub async fn set_scope(
 ) -> AppResult<OrgRoleScope> {
     let mut actor = super::org_service::audit::fixture_actor();
     actor.user_id = actor_id.to_owned();
-    set_scope_as(db, org_user_id, role, allowed_service_ids, &actor).await
+    audit::set(
+        db,
+        org_user_id,
+        role,
+        allowed_service_ids,
+        &actor,
+        audit::Delegation::Unchecked,
+    )
+    .await
 }
+/// Set a role scope as `actor`, an active org admin. The write is bounded by
+/// the actor's own live effective scope inside the audited transaction.
 pub async fn set_scope_as(
     db: &mongodb::Database,
     org_user_id: &str,
@@ -90,7 +100,15 @@ pub async fn set_scope_as(
     allowed_service_ids: Option<Vec<String>>,
     actor: &super::audit_service::AuditActor,
 ) -> AppResult<OrgRoleScope> {
-    audit::set(db, org_user_id, role, allowed_service_ids, actor).await
+    audit::set(
+        db,
+        org_user_id,
+        role,
+        allowed_service_ids,
+        actor,
+        audit::Delegation::Bounded,
+    )
+    .await
 }
 #[cfg(test)]
 pub async fn clear_scope(
@@ -98,21 +116,24 @@ pub async fn clear_scope(
     org_user_id: &str,
     role: OrgRole,
 ) -> AppResult<()> {
-    clear_scope_as(
+    audit::clear(
         db,
         org_user_id,
         role,
         &super::org_service::audit::fixture_actor(),
+        audit::Delegation::Unchecked,
     )
     .await
 }
+/// Clear a role scope (restoring the unrestricted default) as `actor`, which
+/// must be an unrestricted active org admin; checked inside the transaction.
 pub async fn clear_scope_as(
     db: &mongodb::Database,
     org_user_id: &str,
     role: OrgRole,
     actor: &super::audit_service::AuditActor,
 ) -> AppResult<()> {
-    audit::clear(db, org_user_id, role, actor).await
+    audit::clear(db, org_user_id, role, actor, audit::Delegation::Bounded).await
 }
 
 /// Resolve the service scope a membership should enforce right now.

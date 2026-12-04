@@ -22,8 +22,8 @@ async fn password_change_only_one_concurrent_verified_old_hash_can_win() {
     let first_hash = password::hash_password(&generate_random_token()).unwrap();
     let second_hash = password::hash_password(&generate_random_token()).unwrap();
     let (first, second) = tokio::join!(
-        replace_verified_password(&db, &user.id, old_hash, &first_hash),
-        replace_verified_password(&db, &user.id, old_hash, &second_hash),
+        replace_verified_password(&db, &user.id, None, old_hash, &first_hash),
+        replace_verified_password(&db, &user.id, None, old_hash, &second_hash),
     );
     assert_ne!(first.is_ok(), second.is_ok());
     let winning_hash = if first.is_ok() {
@@ -58,6 +58,7 @@ async fn password_change_and_reset_final_updates_fence_each_other() {
     change_password(
         &db,
         &user.id,
+        None,
         Zeroizing::new(current_password),
         Zeroizing::new(new_password.clone()),
     )
@@ -89,6 +90,7 @@ async fn password_change_and_reset_final_updates_fence_each_other() {
         replace_verified_password(
             &db,
             &user.id,
+            None,
             stored.password_hash.as_deref().unwrap(),
             &stale_change_hash
         )
@@ -127,6 +129,7 @@ async fn password_change_final_cas_rejects_inactive_org_and_deleting_accounts() 
             replace_verified_password(
                 &db,
                 &user.id,
+                None,
                 user.password_hash.as_deref().unwrap(),
                 &replacement_hash
             )

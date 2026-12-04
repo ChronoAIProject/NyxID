@@ -194,6 +194,74 @@ pub async fn fetch_service(state: &AppState, service_id: &str) -> AppResult<Down
         .ok_or_else(|| AppError::NotFound("Service not found".to_string()))
 }
 
+/// Whether the caller may manage this catalog row: the tool writer for tool
+/// offerings, the catalog row writer otherwise. Capability denials are `false`.
+pub(crate) async fn may_write_catalog_row(
+    state: &AppState,
+    auth_user: &AuthUser,
+    service: &DownstreamService,
+) -> AppResult<bool> {
+    let decision =
+        if let Err(error) = super::login_client_context::require_first_party_human(auth_user) {
+            Err(error)
+        } else if service.offering_kind == crate::models::downstream_service::OfferingKind::Tool {
+            super::catalog_authority::require_tool_writer(state, auth_user, Some(service))
+                .await
+                .map(|_| true)
+        } else {
+            super::catalog_authority::require_catalog_row_writer(state, auth_user, service)
+                .await
+                .map(|authority| authority.is_some())
+        };
+    match decision {
+        Ok(allowed) => Ok(allowed),
+        Err(error) if is_capability_denial(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The catalog read policy alone, for callers that already know the caller is
+/// not a row writer. Denial has the same `NotFound` shape as a missing service.
+pub(crate) async fn require_catalog_read_policy(
+    state: &AppState,
+    auth_user: &AuthUser,
+    service: &DownstreamService,
+) -> AppResult<()> {
+    crate::services::catalog_service::enforce_catalog_read_access(
+        &state.db,
+        &auth_user.user_id.to_string(),
+        service,
+    )
+    .await
+    .map_err(hide_catalog_denial)
+}
+
+/// Reads of a catalog row's sub-resources follow the catalog read policy and
+/// writers keep access to rows they manage (CASA 3.1.4). Model-only rows stay
+/// on their dedicated surface before any writer exception.
+pub(crate) async fn require_catalog_row_read(
+    state: &AppState,
+    auth_user: &AuthUser,
+    service: &DownstreamService,
+) -> AppResult<()> {
+    crate::services::platform_key_service::require_ordinary_use(service)?;
+    match require_catalog_read_policy(state, auth_user, service).await {
+        Err(AppError::NotFound(_)) if may_write_catalog_row(state, auth_user, service).await? => {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// A read denial looks exactly like a missing service, so private rows are
+/// not enumerable by ID.
+fn hide_catalog_denial(error: AppError) -> AppError {
+    match error {
+        AppError::NotFound(_) => AppError::NotFound("Service not found".to_string()),
+        other => other,
+    }
+}
+
 #[derive(Debug)]
 pub enum ResolvedService {
     Catalog(Box<DownstreamService>),
@@ -219,6 +287,14 @@ pub async fn resolve_service_or_user_service(
     {
         crate::services::retired_service_service::require_available(&service)?;
         crate::services::platform_key_service::require_ordinary_use(&service)?;
+        // Docs and specs of private catalog rows follow the catalog read policy.
+        crate::services::catalog_service::enforce_catalog_read_access(
+            &state.db,
+            caller_user_id,
+            &service,
+        )
+        .await
+        .map_err(hide_catalog_denial)?;
         return Ok(ResolvedService::Catalog(Box::new(service)));
     }
 
@@ -987,3 +1063,7 @@ mod tests {
         assert!(response.x_channel_billing.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "catalog_private_read_tests.rs"]
+mod catalog_private_read_tests;

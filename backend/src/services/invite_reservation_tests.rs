@@ -77,7 +77,7 @@ async fn signup_storage_command_counts() {
         .unwrap();
     let code = create_invite_code(&db, "admin", 2, None).await.unwrap();
     commands.lock().unwrap().clear();
-    crate::services::auth_service::register_user(
+    let direct_user = crate::services::auth_service::register_user(
         &db,
         "direct@example.test",
         &crate::crypto::token::generate_random_token(),
@@ -89,8 +89,9 @@ async fn signup_storage_command_counts() {
     .unwrap();
     let direct = std::mem::take(&mut *commands.lock().unwrap());
     println!("INVITE_COMMANDS password_direct: {direct:?}");
-    // Both signup paths read live targets and the two schedule timings.
-    assert_eq!(direct.len(), 6);
+    // Both paths commit the personal-wallet obligation with the user, then
+    // read live targets and the two schedule timings outside the transaction.
+    assert_eq!(direct.len(), 11);
     let reservation = reserve_invite_code(&db, &code.code, "invited@example.test")
         .await
         .unwrap();
@@ -107,7 +108,14 @@ async fn signup_storage_command_counts() {
     assert!(user.actually_created);
     let invited = std::mem::take(&mut *commands.lock().unwrap());
     println!("INVITE_COMMANDS password_invited: {invited:?}");
-    assert_eq!(invited.len(), 9);
+    assert_eq!(invited.len(), 13);
+    assert_eq!(
+        db.collection::<Document>(crate::models::billing_wallet_setup::COLLECTION_NAME)
+            .count_documents(doc! {"owner_id":{"$in":[direct_user.user_id,user.user_id]}})
+            .await
+            .unwrap(),
+        2
+    );
     db.drop().await.unwrap();
 }
 

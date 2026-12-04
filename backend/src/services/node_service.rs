@@ -917,7 +917,7 @@ pub async fn transfer_node_owner_with_expected_state_version(
                 let pending_credential_result = db
                     .collection::<NodePendingCredential>(NODE_PENDING_CREDENTIALS)
                     .update_many(
-                        doc! { "node_id": &node_id, "is_active": true },
+                        doc! { "$or": [{"node_id": &node_id}, {"fan_out_nodes.node_id": &node_id}], "is_active": true },
                         doc! { "$set": { "is_active": false } },
                     )
                     .session(&mut *session)
@@ -1082,7 +1082,9 @@ pub async fn delete_node_with_expected_state_version(
                 .session(&mut *session)
                 .await?;
             db.collection::<NodePendingCredential>(NODE_PENDING_CREDENTIALS)
-                .delete_many(doc! { "node_id": &node_id })
+                .delete_many(
+                    doc! { "$or": [{"node_id": &node_id}, {"fan_out_nodes.node_id": &node_id}] },
+                )
                 .session(&mut *session)
                 .await?;
             crate::services::service_history::collection::<UserService>(&db, USER_SERVICES)

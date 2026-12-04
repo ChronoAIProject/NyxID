@@ -9,17 +9,16 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
 import { AlertCircle } from "lucide-react";
 import { NyxidIcon } from "@/components/brand/nyxid-icon";
-import { buildCliAuthReturnPath, cliCallbackUrl, type CliAuthSearch } from "./cli-auth.helpers";
+import { buildCliAuthReturnPath, cliCallbackUrl, validCliAuthDelivery, type CliAuthSearch } from "./cli-auth.helpers";
 
-interface TokenResponse {
-  readonly access_token: string;
-  readonly refresh_token: string;
+interface CodeResponse {
+  readonly code: string;
 }
 
 export function CliAuthPage() {
   useUiTranslation();
   const navigate = useNavigate();
-  const { port, state, client_ua } = useSearch({
+  const { port, state, client_ua, code_challenge } = useSearch({
     strict: false,
   }) as CliAuthSearch;
   const { user, isAuthenticated, isLoading } = useAuthStore();
@@ -28,7 +27,7 @@ export function CliAuthPage() {
     `${user?.id ?? ""}:${port}:${state}`,
     () => setError("Verification cancelled. Run nyxid login again."),
   );
-  const callback = cliCallbackUrl(port)?.href;
+  const callback = validCliAuthDelivery({ state, code_challenge }) ? cliCallbackUrl(port)?.href : undefined;
   const [sending, setSending] = useState(false);
   const callbackSent = useRef(false);
 
@@ -39,19 +38,19 @@ export function CliAuthPage() {
     // Use window.location.assign (not TanStack navigate) so that
     // return_to lands in the real URL search params where the login
     // page reads it via window.location.search.
-    const returnPath = buildCliAuthReturnPath({ port, state, client_ua });
+    const returnPath = buildCliAuthReturnPath({ port, state, client_ua, code_challenge });
     const returnTo = `${window.location.origin}${returnPath}`;
     window.location.assign(`/login?return_to=${encodeURIComponent(returnTo)}`);
-  }, [isAuthenticated, isLoading, callback, port, state, client_ua]);
+  }, [isAuthenticated, isLoading, callback, port, state, client_ua, code_challenge]);
 
   async function send() {
     if (!callback || !isAuthenticated) return;
     try {
-      await sendTokenToCliCallback(new URL(callback), state, client_ua);
+      await sendTokenToCliCallback(new URL(callback), state!, code_challenge!, client_ua);
     } catch (failure) {
       if (handleStepUp(failure, send)) return;
       setError(
-        `Failed to send token to CLI. ${failure instanceof Error ? failure.message : "Please try again."}`,
+        translateUi("Failed to send token to CLI. Please try again."),
       );
     }
   }
@@ -118,19 +117,23 @@ export function CliAuthPage() {
 
 async function sendTokenToCliCallback(
   callbackUrl: URL,
-  state?: string,
+  state: string,
+  codeChallenge: string,
   clientUa?: string,
 ) {
-  // Request a fresh access token for the CLI (uses cookie session).
+  // Request a single-use code bound to the CLI-held verifier (cookie session).
   // Pass through the CLI's user-agent so the session is identifiable.
-  const response = await api.post<TokenResponse>("/auth/cli-token", {
+  const response = await api.post<CodeResponse>("/auth/cli-token", {
     client_ua: clientUa,
+    code_challenge: codeChallenge,
+    code_challenge_method: "S256",
   });
-  callbackUrl.searchParams.set("access_token", response.access_token);
-  callbackUrl.searchParams.set("refresh_token", response.refresh_token);
-  if (state) {
-    callbackUrl.searchParams.set("state", state);
+  // An older backend returning bearer tokens must fail closed here.
+  if (typeof response.code !== "string" || !/^[a-f0-9]{64}$/.test(response.code)) {
+    throw new Error("Invalid CLI sign-in code");
   }
+  callbackUrl.searchParams.set("code", response.code);
+  callbackUrl.searchParams.set("state", state);
 
   window.location.assign(callbackUrl.toString());
 }
