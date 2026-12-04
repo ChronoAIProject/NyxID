@@ -172,7 +172,7 @@ impl McpBillingRouteContextBuilder {
 /// node allow-list enforcement. OAuth and session callers pass `api_key_id:
 /// None` and `allow_all_nodes: true`, preserving their existing behavior.
 pub struct McpExecContext<'a> {
-    pub(crate) credential_source: Option<identity_service::CredentialSource>,
+    pub(crate) credential_source: Option<super::identity_service::CredentialSource>,
     pub(crate) execution_permission:
         Option<&'a std::sync::Arc<super::execution_permission_dispatch::RequestContext>>,
     /// Verified direct API-key authentication, required for generic chat file
