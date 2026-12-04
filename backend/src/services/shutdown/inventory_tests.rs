@@ -782,6 +782,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "main.rs",
         "server_run",
+        "services::skill_template_catalog_service::spawn_worker",
+        1,
+        "Catalog reconcile helper enters the shutdown Runtime; its tracked worker stops admitting passes on drain and fences writes with the live lease.",
+    ),
+    (
+        "main.rs",
+        "server_run",
         "services::telemetry_erasure_service::spawn_worker",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
@@ -1009,6 +1016,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "crate::turn_trace::spawn_cleanup",
         2,
         "Trace helper preserves context then enters shutdown Runtime (completion lane for cleanup); physical implementation independently inventoried.",
+    ),
+    (
+        "services/skill_template_catalog_service/reconcile.rs",
+        "spawn_worker",
+        "method::spawn_worker",
+        1,
+        "The receiver is a clone of shutdown::process(); interval intake is guarded by Runtime::tick and the leased sweep stops at entry boundaries during drain.",
     ),
     (
         "services/shutdown.rs",
