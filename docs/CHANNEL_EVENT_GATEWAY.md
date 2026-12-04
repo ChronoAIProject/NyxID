@@ -811,6 +811,15 @@ full PUT omits routing and uses the routing response version; full PUT preserves
 saved routing. Native WhatsApp uses the same split. Relay definitions keep their
 existing requests and do not call the routing endpoint.
 
+Successful full `PUT /v1/channels/{id}` responses carry an opaque, positive
+committed version strictly greater than `expected_version`. Mutation custody
+can advance the record through several writes, so the committed version need
+not be `expected_version + 1`. NyxID requires the intended native source and
+saved policy acknowledgement before retaining that exact returned version;
+missing, non-positive or non-advancing versions do not acknowledge the write.
+`PUT /v1/channels/{id}/routing` retains its single-write contract: a successful
+acknowledgement carries exactly `expected_version + 1`.
+
 Setup and direct-to-native handoff require the final intended source **and**
 saved routing acknowledgement before committing `ready`. Each acknowledged
 setup version is retained in the provisional release; the final response version
