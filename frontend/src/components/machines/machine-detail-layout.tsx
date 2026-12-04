@@ -2,9 +2,9 @@ import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { PageHeader } from "@/components/shared/page-header";
-import { Button } from "@/components/ui/button";
+import { AssistantButton as Button } from "@/components/assistant/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { AssistantTabs as Tabs, AssistantTabPanel as TabsContent, AssistantTabList as TabsList, AssistantTab as TabsTrigger } from "@/components/assistant/ui/tab-switcher";
 import { useUiTranslation, translateUi } from "@/i18n/use-ui-translation";
 import { useGroupedDraftGuard } from "@/lib/grouped-drafts";
 import type { MachineDetailSection } from "@/lib/machine-search";
@@ -67,7 +67,7 @@ export function MachineDetailLayout({
         <PageHeader className="pr-8" title={name} description={hosting} actions={
           <>
             {onClose && !inSheet && (
-              <Button variant="ghost" onClick={async () => {
+              <Button variant="text" onClick={async () => {
                 if (!guard || await guard.confirmDiscard()) onClose();
               }}>{translateUi("Back to machines")}</Button>
             )}
@@ -90,7 +90,7 @@ export function MachineDetailLayout({
         if (!guard || await guard.confirmDiscard()) onTabChange(value);
       }} className="min-w-0">
         <div className="relative min-w-0">
-        <TabsList ref={tabList} className="w-full justify-start pr-5" aria-label={translateUi("Machine detail sections")}>
+        <TabsList ref={tabList} className="flex w-full justify-start overflow-x-auto pr-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label={translateUi("Machine detail sections")}>
           {sections.map(([key, label]) => panels[key] && (
             <TabsTrigger key={key} value={key}>{label}</TabsTrigger>
           ))}

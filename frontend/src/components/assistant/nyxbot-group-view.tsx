@@ -19,10 +19,12 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ReactNode,
   type UIEvent,
 } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ListChecks, Settings2 } from "lucide-react";
+import { ListChecks, PanelRightOpen, X } from "lucide-react";
+import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { AssistantShell } from "@/components/assistant/assistant-shell";
 import { AssistantLinkModalHost } from "@/components/assistant/assistant-link-modals";
@@ -35,6 +37,9 @@ import { HeaderBar, HeaderItem, ThreadPanels } from "@/components/assistant/nyxb
 import { JumpToLatestButton } from "@/components/assistant/jump-to-latest-button";
 import { JUMP_TO_LATEST_DISTANCE, glideToEnd, prefersReducedMotion } from "@/lib/assistant/jump-to-latest";
 import { ChatHeaderCompactContext } from "./chat-header-context";
+import { AssistantThreadsContext } from "./assistant-threads-context";
+import { CrewPanel, LeadTag } from "./nyxbot-crew-panel";
+import { AssistantButton } from "./ui/button";
 import { MessageCopyAction } from "./message-copy-action";
 import { MessageTime } from "@/components/assistant/message-time";
 import { AgentDetailsSheet } from "@/components/assistant/nyxbot-agent-details";
@@ -88,6 +93,12 @@ import { useAuthStore } from "@/stores/auth-store";
 
 export const GROUP_COMPOSER_PLACEHOLDER =
   "Message the group — @mention an agent";
+/** The crew composer's hint (DESIGN.md "Crew page"): "Message Shop crew. Type @ to ask one agent". */
+export function groupComposerPlaceholder(name: string | undefined): string {
+  return name
+    ? translateUi("Message {{name}}. Type @ to ask one agent", { name })
+    : translateUi(GROUP_COMPOSER_PLACEHOLDER);
+}
 export const COLLABORATION_COMPOSER_PLACEHOLDER =
   "Message the group — @mention a person or agent";
 
@@ -138,6 +149,7 @@ export function GroupMessageRow({
   names,
   members = [],
   participants = [],
+  leadAgentId,
   onOpenAgent,
 }: {
   readonly groupId: string;
@@ -145,6 +157,8 @@ export function GroupMessageRow({
   readonly names: readonly string[];
   readonly members?: readonly AssistantGroupMember[];
   readonly participants?: readonly MentionPerson[];
+  /** The crew's lead; its replies carry a "Lead" tag. */
+  readonly leadAgentId?: string | null;
   readonly onOpenAgent: (agentId: string) => void;
 }) {
   useUiTranslation();
@@ -182,7 +196,7 @@ export function GroupMessageRow({
   if (message.role === "user") {
     return (
       <div className="group/message ml-[30px] flex flex-col items-end gap-1">
-        <UserMessageBubble className="max-w-[90%] text-16 [overflow-wrap:anywhere] sm:max-w-[78%]">
+        <UserMessageBubble className="max-w-[90%] px-[15px] py-2.5 text-16 [overflow-wrap:anywhere] sm:max-w-[78%]">
           {message.author ? <p className="mb-1 type-secondary-emphasis">{message.author.display_name}</p> : null}
           {message.recipient_agent_ids?.length ? (
             <p className="mb-1 text-13">
@@ -222,25 +236,26 @@ export function GroupMessageRow({
   return (
     <article
       aria-label={translateUi("Message from {{value1}}", { value1: title })}
-      className="grid grid-cols-[30px_minmax(0,1fr)] items-start"
+      className="grid grid-cols-[30px_minmax(0,1fr)] items-start gap-2.5"
     >
+      {/* The reply face (DESIGN.md "Crew page"): several
+          agents answer here, so each reply starts with who wrote it. */}
       <button
         type="button"
         tabIndex={-1}
         aria-hidden="true"
+        data-reply-avatar=""
         onClick={() => onOpenAgent(agent.id)}
         className="mt-0.5 flex w-6 justify-center rounded-full"
       >
         <AgentAvatar agent={agent} size="md" />
       </button>
       <div className="min-w-0">
-        <div className="mb-0.5 flex flex-wrap items-baseline gap-x-2">
-          <span className="type-row-title text-foreground">{title}</span>
+        <div className="mb-1 mt-[3px] flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+          <span className="type-secondary-strong text-foreground">{title}</span>
+          {leadAgentId && agent.id === leadAgentId ? <LeadTag /> : null}
           {handle ? (
-            <span className="text-13 text-text-tertiary">{handle}</span>
-          ) : null}
-          {agent.kind === "nyxbot" ? (
-            <span className="text-12 text-text-tertiary">{translateUi("Personal agent")}</span>
+            <span className="type-secondary text-faint">{handle}</span>
           ) : null}
           <MessageTime value={message.created_at} />
           {message.requester_user_id ? <span className="text-13 text-text-tertiary">{translateUi("For ")}{participants.find((p) => p.id === message.requester_user_id)?.display_name ?? translateUi("participant")}{message.execution_mode === "guest" ? translateUi(" · Guest reply (owner pays)") : ""}</span> : null}
@@ -384,7 +399,9 @@ function GroupTranscript({
         onScroll={handleScroll}
         data-chat-transcript=""
         data-scroll-fade=""
-        className="assistant-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 sm:px-6"
+        data-composer-mask={bottomInset > 0 ? "" : undefined}
+        className="assistant-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 sm:px-6 md:px-10"
+        style={{ "--composer-fade": `${bottomInset}px` } as React.CSSProperties}
       >
         <div
           className="mx-auto flex min-h-full w-full max-w-[var(--chat-content-width,758px)] flex-col gap-4 pt-4"
@@ -410,6 +427,7 @@ function GroupTranscript({
               names={names}
               members={group.members}
               participants={group.participants}
+              leadAgentId={group.lead_agent_id}
               onOpenAgent={onOpenAgent}
             />
           ))}
@@ -417,7 +435,7 @@ function GroupTranscript({
             <div
               role="status"
               aria-label={translateUi("Agents working")}
-              className="grid grid-cols-[30px_minmax(0,1fr)] items-center"
+              className="grid grid-cols-[30px_minmax(0,1fr)] items-center gap-2.5"
             >
               <span className="flex w-6 justify-center">
                 {/* The agent producing the reply: decorative; the label below carries the state. */}
@@ -439,10 +457,13 @@ function GroupTranscript({
 function MemberButton({
   member,
   size,
+  stacked = false,
   onOpen,
 }: {
   readonly member: AssistantGroupMember;
   readonly size: "sm" | "md";
+  /** Overlaps the previous face, as in the heading's avatar stack. */
+  readonly stacked?: boolean;
   readonly onOpen: () => void;
 }) {
   useUiTranslation();
@@ -455,7 +476,8 @@ function MemberButton({
           onClick={onOpen}
           aria-label={translateUi("{{value1}}{{value2}} — agent details", { value1: agentTitle(member), value2: member.destroyed ? translateUi(" (destroyed)") : member.unavailable ? translateUi(" (unavailable)") : member.shared ? translateUi(" (shared agent)") : "" })}
           className={cn(
-            "relative rounded-full transition-opacity hover:opacity-80",
+            "assistant-ui relative rounded-full transition-[opacity,transform,translate,scale] duration-150 ease-out-strong hover:opacity-80 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep",
+            stacked && "ring-2 ring-background [&:not(:first-child)]:-ml-1.5 md:ring-slab",
             (member.destroyed || member.unavailable) && "opacity-50",
           )}
         >
@@ -477,6 +499,20 @@ function MemberButton({
   );
 }
 
+/** "NyxBot, researcher and writer" */
+function memberNames(members: readonly AssistantGroupMember[]): string {
+  const names = members.map((member) => agentTitle(member));
+  if (names.length < 2) return names.join("");
+  return translateUi("{{names}} and {{last}}", { names: names.slice(0, -1).join(", "), last: names.at(-1)! });
+}
+
+/**
+ * The crew chat's heading, "Title first" like a one-agent chat (DESIGN.md
+ * "Crew page"): the crew's name as the heading, and one quiet line
+ * under it with the members' faces and names. A crew has one conversation and
+ * no thread title, so the crew's name is the title and the line names the
+ * agents instead of repeating it. The faces open each agent's details.
+ */
 function GroupHeader({
   group,
   onOpenAgent,
@@ -494,58 +530,96 @@ function GroupHeader({
   );
   const working = group?.working_agent_ids.length ?? 0;
   const compact = useContext(ChatHeaderCompactContext);
+  const faces = (
+    <HeaderItem
+      aria-label={translateUi("Members")}
+      role="group"
+      className={cn("flex shrink-0 items-center", compact && "gap-0.5")}
+    >
+      <TooltipProvider delayDuration={200}>
+        {group?.members.map((member) => (
+          <MemberButton
+            key={member.id}
+            member={member}
+            size="sm"
+            stacked={!compact}
+            onOpen={() => onOpenAgent(member.id)}
+          />
+        ))}
+      </TooltipProvider>
+    </HeaderItem>
+  );
   return (
     <ThreadPanels>
       <div className="space-y-1.5">
         <HeaderBar>
-          <HeaderItem className="flex h-7 min-w-0 items-center">
-            <h2 className={cn("truncate text-foreground", compact ? "type-secondary-strong" : "type-card-title")}>
-              {group?.name ?? translateUi("Loading group…")}
-            </h2>
-          </HeaderItem>
-          <HeaderItem
-            aria-label={translateUi("Members")}
-            role="group"
-            className={cn("flex shrink-0 items-center", compact ? "gap-0.5" : "gap-1")}
-          >
-            <TooltipProvider delayDuration={200}>
-              {group?.members.map((member) => (
-                <MemberButton
-                  key={member.id}
-                  member={member}
-                  size={compact ? "sm" : "md"}
-                  onOpen={() => onOpenAgent(member.id)}
-                />
-              ))}
-            </TooltipProvider>
-          </HeaderItem>
-          {working && !compact ? (
-            <HeaderItem className="flex shrink-0 items-center gap-1.5 text-13 text-muted-foreground">
-              <span
-                aria-hidden="true"
-                className="h-1.5 w-1.5 animate-pulse rounded-full bg-success"
-              />
-              {working}{translateUi(" working")}</HeaderItem>
+          {compact ? (
+            <>
+              <HeaderItem className="flex h-7 min-w-0 items-center">
+                <h2 className="truncate type-secondary-strong text-foreground">
+                  {group?.name ?? translateUi("Loading group…")}
+                </h2>
+              </HeaderItem>
+              {faces}
+            </>
+          ) : (
+            <HeaderItem className="min-w-0 flex-1 basis-64">
+              <h2 title={group?.name} className="truncate type-assistant-chat-title text-foreground">
+                {group?.name ?? translateUi("Loading group…")}
+              </h2>
+              {group ? (
+                <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 type-secondary text-faint">
+                  {faces}
+                  <span className="min-w-0 truncate">
+                    {translateUi("with")} <span className="text-muted-foreground">{memberNames(group.members)}</span>
+                  </span>
+                  {working ? (
+                    <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
+                      <span
+                        aria-hidden="true"
+                        className="h-1.5 w-1.5 animate-pulse rounded-full bg-success"
+                      />
+                      {working}{translateUi(" working")}</span>
+                  ) : null}
+                </div>
+              ) : null}
+            </HeaderItem>
+          )}
+          {compact && group ? <div aria-hidden="true" className="min-w-0 flex-1 basis-0" /> : null}
+          {group ? (
+            <HeaderItem className={cn("flex items-center", !compact && "min-h-8")}>
+              {compact ? (
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  aria-label={translateUi("Details")}
+                  title={translateUi("Who is in this crew and what they can use")}
+                  onClick={onOpenSettings}
+                >
+                  <PanelRightOpen aria-hidden="true" />
+                </Button>
+              ) : (
+                <AssistantButton
+                  variant="text"
+                  className="-mr-[9px]"
+                  title={translateUi("Who is in this crew and what they can use")}
+                  onClick={onOpenSettings}
+                >
+                  <PanelRightOpen aria-hidden="true" />
+                  <span>{translateUi("Details")}</span>
+                </AssistantButton>
+              )}
+            </HeaderItem>
           ) : null}
           {group ? <HeaderItem className="ml-auto flex">
             {onOpenTasks && <Button size={compact ? "icon" : "sm"} variant="ghost" aria-label={translateUi("Group tasks")} title={translateUi("Group tasks")} onClick={onOpenTasks}>
               <ListChecks aria-hidden="true" />
               <span className={compact ? "sr-only" : undefined}>{translateUi("Group tasks")}</span>
             </Button>}
-            <Button
-              size={compact ? "icon" : "sm"}
-              variant="ghost"
-              aria-label={translateUi("Group settings")}
-              title={translateUi("Group settings")}
-              onClick={onOpenSettings}
-            >
-              <Settings2 aria-hidden="true" />
-              <span className={compact ? "sr-only" : undefined}>{translateUi("Settings")}</span>
-            </Button>
           </HeaderItem> : null}
         </HeaderBar>
         {compact ? null : (
-          <p className="text-13 text-text-tertiary">
+          <p className="type-secondary text-faint">
             {group?.collaboration ? translateUi("Everyone in the group sees your messages. Select agents for a reply, or remove all recipients to chat with people only.") : group ? translateUi("{{value1}}; selected recipients stay active until changed. @mention someone to change them.", { value1: lead ? translateUi("Messages go to {{agent}}", { agent: agentTitle(lead) }) : translateUi("Messages go to the first agent") }) : translateUi("Loading members…")}
           </p>
         )}
@@ -660,84 +734,110 @@ export function GroupPendingActions({
 }
 
 /**
- * Who the next message goes to: removable pills plus a picker of the other
- * live members. Announced as a group so screen readers hear the set.
+ * Who the next message goes to, as small removable chips inside the
+ * composer's row. Announced as a group so screen readers hear the set; an
+ * empty set renders nothing visible.
  */
-export function GroupRecipientPills({
+export function GroupRecipientChips({
   members,
   recipientIds,
   onRemove,
+}: {
+  readonly members: readonly AssistantGroupMember[];
+  readonly recipientIds: readonly string[];
+  readonly onRemove: (id: string) => void;
+}) {
+  useUiTranslation();
+  const live = members.filter((member) => !member.destroyed && !member.unavailable);
+  return (
+    <div
+      role="group"
+      aria-label={translateUi("Message recipients")}
+      className="flex min-w-0 flex-wrap items-center gap-1"
+    >
+      {recipientIds.flatMap((id) => {
+        const member = live.find((row) => row.id === id);
+        return member
+          ? [
+              <button
+                key={id}
+                type="button"
+                aria-label={translateUi("Remove recipient {{value1}}", { value1: agentTitle(member) })}
+                title={translateUi("Remove recipient {{value1}}", { value1: agentTitle(member) })}
+                onClick={() => onRemove(id)}
+                className="assistant-ui inline-flex h-6 min-w-0 max-w-[12rem] items-center gap-1 rounded-full bg-lilac-soft pl-2 pr-1.5 type-badge text-violet-deep transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-tint active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-violet-deep"
+              >
+                <span className="truncate">
+                  {agentTitle(member)}{member.shared ? translateUi(" · Shared agent{{value1}}", { value1: member.owner_name ? ` · ${member.owner_name}` : "" }) : ""}
+                </span>
+                <X aria-hidden="true" className="size-3 shrink-0" />
+              </button>,
+            ]
+          : [];
+      })}
+    </div>
+  );
+}
+
+/**
+ * The composer's @ button: picks another live member to ask. In a
+ * collaboration group it also explains members that cannot reply.
+ */
+export function GroupRecipientPicker({
+  members,
+  recipientIds,
   onAdd,
   group,
 }: {
   readonly group?: AssistantGroup;
   readonly members: readonly AssistantGroupMember[];
   readonly recipientIds: readonly string[];
-  readonly onRemove: (id: string) => void;
   readonly onAdd: (id: string) => void;
 }) {
   useUiTranslation();
   const live = members.filter((member) => !member.destroyed && !member.unavailable);
   const others = live.filter((member) => !recipientIds.includes(member.id));
+  const blocked = group?.collaboration ? members.filter((m) => m.unavailable || m.destroyed) : [];
+  if (!others.length && !blocked.length) return null;
   return (
-    <div
-      role="group"
-      aria-label={translateUi("Message recipients")}
-      className="mb-2 flex flex-wrap items-center gap-1.5"
-    >
-      <span className="text-13 text-muted-foreground">{translateUi("To")}</span>
-      {recipientIds.flatMap((id) => {
-        const member = live.find((row) => row.id === id);
-        return member
-          ? [
-              <Button
-                key={id}
-                type="button"
-                size="sm"
-                variant="secondary"
-                className="rounded-full"
-                aria-label={translateUi("Remove recipient {{value1}}", { value1: agentTitle(member) })}
-                onClick={() => onRemove(id)}
-              >
-                {agentTitle(member)}{member.shared ? translateUi(" · Shared agent{{value1}}", { value1: member.owner_name ? ` · ${member.owner_name}` : "" }) : ""} ×
-              </Button>,
-            ]
-          : [];
-      })}
-      {recipientIds.length ? null : (
-        <span role="status" className="text-13 text-muted-foreground">
-          {group?.collaboration ? translateUi("Everyone in the group · no agent reply") : translateUi("Choose at least one recipient.")}
-        </span>
-      )}
-      {others.length || (group?.collaboration && members.some((m) => m.unavailable || m.destroyed)) ? (
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="rounded-full"
-              aria-label={translateUi("Add recipient")}
-            >{translateUi("+ Add")}</Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start">
-            {others.map((member) => (
-              <DropdownMenuItem key={member.id} onSelect={() => onAdd(member.id)}>
-                {agentTitle(member)}{member.shared ? translateUi(" · Shared agent") : ""}
-              </DropdownMenuItem>
-            ))}
-            {group?.collaboration ? members.filter((m) => m.unavailable || m.destroyed).map((member) => (
-              <div key={member.id} className="max-w-sm space-y-2 p-2 text-14">
-                <p className="font-medium">{agentTitle(member)}{member.owner_name ? ` · ${member.owner_name}` : ""}</p>
-                <p className="text-muted-foreground">{groupAgentUnavailableReason(member)}</p>
-                <GroupAgentAccessRequest group={group} member={member} />
-              </div>
-            )) : null}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      ) : null}
-    </div>
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        {/* The same 30 px square as the row's plus (the crew composer). */}
+        <button
+          type="button"
+          aria-label={translateUi("Add recipient")}
+          title={translateUi("Ask one agent")}
+          className="assistant-ui grid size-[30px] shrink-0 cursor-pointer place-items-center rounded-lg text-16 text-muted-foreground transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-violet-deep"
+        >
+          <span aria-hidden="true">@</span>
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent side="top" align="end" collisionPadding={12}>
+        {others.map((member) => (
+          <DropdownMenuItem key={member.id} onSelect={() => onAdd(member.id)}>
+            {agentTitle(member)}{member.shared ? translateUi(" · Shared agent") : ""}
+          </DropdownMenuItem>
+        ))}
+        {blocked.map((member) => (
+          <div key={member.id} className="max-w-sm space-y-2 p-2 text-14">
+            <p className="font-medium">{agentTitle(member)}{member.owner_name ? ` · ${member.owner_name}` : ""}</p>
+            <p className="text-muted-foreground">{groupAgentUnavailableReason(member)}</p>
+            {group ? <GroupAgentAccessRequest group={group} member={member} /> : null}
+          </div>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
+}
+
+/**
+ * Wide screens show the crew's panel in the shell's threads column; narrow
+ * screens have no column, and the heading's faces keep the members in reach.
+ * Rendered inside the shell, which provides the column.
+ */
+function CrewColumn({ children }: { readonly children: ReactNode }) {
+  const column = useContext(AssistantThreadsContext);
+  return column ? createPortal(children, column) : null;
 }
 
 export function NyxAgentGroupPage({
@@ -768,6 +868,8 @@ export function NyxAgentGroupPage({
   const [draftText, setDraftText] = useState("");
   const [recipientSelection, setRecipientSelection] =
     useState<RecipientSelection>(NO_RECIPIENT_EDITS);
+  // Set when a send is refused for having no recipient; the hint shows then.
+  const [recipientRefused, setRecipientRefused] = useState(false);
   // Server names are authoritative; the inventory only fills older payloads.
   const namedGroup =
     transcript.data && !transcript.error
@@ -794,6 +896,15 @@ export function NyxAgentGroupPage({
     draftPeople.hasPeople ? [] : (group?.default_recipient_ids ?? []),
     group?.members ?? [],
   );
+  // Shown only when it matters: a refused send, or a collaboration group
+  // whose message will reach people but no agent.
+  const recipientHint = recipients.ids.length
+    ? null
+    : group?.collaboration
+      ? translateUi("Everyone in the group · no agent reply")
+      : recipientRefused
+        ? translateUi("Choose at least one recipient.")
+        : null;
   const onComposerContentChange = (content: string) => {
     setDraftText(content);
     if (!group) return;
@@ -813,7 +924,7 @@ export function NyxAgentGroupPage({
     return () => observer.disconnect();
   }, []);
 
-  function goTo(search: { c?: string } = {}) {
+  function goTo(search: { c?: string; agent?: string } = {}) {
     void navigateWithBuildUpdate(() =>
       navigate({
       to: "/assistant" as never,
@@ -850,7 +961,19 @@ export function NyxAgentGroupPage({
         />
       }
     >
-      <div className="relative flex h-full min-h-0 flex-col bg-background">
+      <div className="relative flex h-full min-h-0 flex-col">
+        {group ? <CrewColumn>
+          <CrewPanel
+            group={group}
+            agents={agents.data?.agents ?? []}
+            onOpenMember={(member) => {
+              if (member.destroyed || member.unavailable) setDetailsAgentId(member.id);
+              else goTo({ agent: member.id });
+            }}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onClose={() => goTo()}
+          />
+        </CrewColumn> : null}
         <AssistantErrorNotice message={transcript.error ? translateUi("Could not open this group. {{value1}}", { value1: transcript.error.message }) : requestError?.owner === user?.id ? requestError?.message : undefined} />
         {group || !transcript.error ? (
           <GroupHeader
@@ -968,11 +1091,12 @@ export function NyxAgentGroupPage({
             }
             ownerUserId={user?.id ?? null}
             draftKey={`group:${groupId}`}
-            placeholder={group?.collaboration ? COLLABORATION_COMPOSER_PLACEHOLDER : GROUP_COMPOSER_PLACEHOLDER}
+            placeholder={group?.collaboration ? COLLABORATION_COMPOSER_PLACEHOLDER : groupComposerPlaceholder(group?.name)}
             mentions={mentions}
             onSend={async (text, uploads) => {
               setRequestError(undefined);
               if (!group?.collaboration && recipients.edited && !recipients.ids.length) {
+                setRecipientRefused(true);
                 const error = new Error("Choose at least one recipient.");
                 toast.error(translateErrorMessage(error.message));
                 throw error;
@@ -1002,6 +1126,7 @@ export function NyxAgentGroupPage({
                       : {}),
                 });
                 setRecipientSelection(NO_RECIPIENT_EDITS);
+                setRecipientRefused(false);
                 setDraftText("");
               } catch (error) {
                 reportError(error, "The message was not delivered.");
@@ -1011,19 +1136,30 @@ export function NyxAgentGroupPage({
             onContentChange={onComposerContentChange}
             recipients={
               group ? (
-                <GroupRecipientPills
-                  group={group}
+                <GroupRecipientChips
                   members={group.members}
                   recipientIds={recipients.ids}
                   onRemove={(id) =>
                     setRecipientSelection((current) => withRemoved(current, id))
                   }
+                />
+              ) : undefined
+            }
+            recipientPicker={
+              group ? (
+                <GroupRecipientPicker
+                  group={group}
+                  members={group.members}
+                  recipientIds={recipients.ids}
                   onAdd={(id) =>
                     setRecipientSelection((current) => withAdded(current, id))
                   }
                 />
               ) : undefined
             }
+            controls={recipientHint ? (
+              <p role="status" className="mb-1.5 type-secondary text-muted-foreground">{recipientHint}</p>
+            ) : undefined}
             onStop={async () => undefined}
           />
         </div>
