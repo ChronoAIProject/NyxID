@@ -330,6 +330,8 @@ jobs:
           python-version: "3.12"
       - name: Install PyYAML
         run: pip install pyyaml==6.0.2
+      - name: Verify staging CI admission behavior
+        run: python3 -m unittest discover -s .github/scripts -p 'test_wait_dev_ci.py'
       - name: Check reusable workflow permissions against their callers
         run: python3 scripts/check-reusable-workflow-permissions.py
 
@@ -906,6 +908,9 @@ jobs:
       - if: matrix.lane == 'lint-and-build'
         run: npm run lint && npm run build
       - if: matrix.lane == 'lint-and-build'
+        name: Verify CMS publication sync boundaries
+        run: npm run test:cms-blog-sync
+      - if: matrix.lane == 'lint-and-build'
         name: Check avatar catalogue and authenticated export validation
         run: |
           node ../shared/agent-avatars/generate-face-kit.mjs --check
@@ -954,6 +959,8 @@ jobs:
           python3 scripts/test-nginx-policy.py
           python3 scripts/test-nginx-readiness.py
       - run: npm run build
+      - name: Verify CMS publication sync boundaries
+        run: npm run test:cms-blog-sync
       - name: Install Chromium for the production avatar worker check
         run: npx --no-install playwright install --with-deps chromium
       - name: Test authenticated Rive export validation

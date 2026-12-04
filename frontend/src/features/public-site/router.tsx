@@ -26,6 +26,8 @@ import { parsePublicPath, publishedRoute } from "./publication";
 import { docTabForSlug, docTabLabel } from "../docs/manifest";
 import { docPaths } from "./routes";
 import { applyMetadata, type PublicMetadata } from "./metadata";
+import { blogCatalog, blogMediaPath, type BlogCatalog } from "./blog-catalog";
+import { blogCopy } from "./blog-copy";
 export interface PublicPayload {
   Page: ComponentType;
   meta: PublicMetadata;
@@ -34,9 +36,35 @@ export type ReadDoc = (slug: string) => Promise<string>;
 export async function loadPublicPage(
   pathname: string,
   readDoc: ReadDoc,
+  catalog: BlogCatalog = blogCatalog,
 ): Promise<PublicPayload> {
   const { route, locale } = parsePublicPath(pathname),
     page = publishedRoute(route);
+  if (route === "/blog" || route.startsWith("/blog/")) {
+    const article = catalog.find(route, locale);
+    if (route === "/blog" || article) {
+      const { PublicBlogIndex, PublicBlogArticle } = await import("./blog-pages");
+      const alternates = article ? catalog.alternates(article) : [
+        { locale: "en" as const, path: "/blog" }, { locale: "zh" as const, path: "/zh/blog" },
+      ];
+      return {
+        Page: article
+          ? () => <PublicBlogArticle article={article} websiteId={catalog.snapshot.websiteId} />
+          : () => <PublicBlogIndex articles={catalog.list(locale)} locale={locale} websiteId={catalog.snapshot.websiteId} />,
+        meta: {
+          path: pathname, route, locale, kind: article ? "article" : "blog-index",
+          title: article?.title ?? blogCopy[locale].title,
+          description: article?.description ?? blogCopy[locale].description,
+          translated: alternates.length > 1, alternates,
+          indexable: article ? true : catalog.list(locale).length > 0,
+          ...(article ? { article: {
+            publishedAt: article.publishedAt, updatedAt: article.updatedAt, author: article.author.name,
+            ...(article.heroImage ? { image: blogMediaPath(article.heroImage.url, catalog.snapshot.websiteId) } : {}),
+          } } : {}),
+        },
+      };
+    }
+  }
   if (docPaths.has(pathname)) {
     const slug = pathname.slice(6),
       markdown = slug ? await readDoc(slug) : undefined;
@@ -67,10 +95,11 @@ export async function loadPublicPage(
       ? await import("../website-a/generated/zh")
       : await import("../website-a/generated/en");
   // Both home locales share the "light night" design and its interactions.
-  const lightNightHome = route === "/" && Boolean(page);
+  const available = Boolean(page?.locales.includes(locale)) && !route.startsWith("/blog/");
+  const lightNightHome = route === "/" && available;
   const Page = lightNightHome
     ? (await import("../website-a/nyx-home/nyx-home-page")).default
-    : await module.loadPage(page ? route : "/404");
+    : await module.loadPage(available ? route : "/404");
   return {
     Page,
     meta: {
@@ -79,7 +108,7 @@ export async function loadPublicPage(
       locale,
       title: lightNightHome
         ? locale === "zh" ? "能办事的 AI 助手" : "The AI assistant that gets it done"
-        : (module.titles[route] ?? "Page not found"),
+        : (available ? module.titles[route] : module.titles["/404"]) ?? "Page not found",
       description: lightNightHome
         ? locale === "zh"
           ? "NyxBot 是 NyxID 的 AI 助手。在 Telegram、X 或 NyxID 应用里提出请求，按你设定的规则订桌、回复客户、发送晨间简报。"
@@ -94,8 +123,8 @@ export async function loadPublicPage(
               ? "使用自己的账号或凭据，连接应用、AI 提供商与语音服务。"
               : "Connect apps, AI providers and voice services with your own accounts or credentials."
             : (module.descriptions[route] ?? "This page is unavailable."),
-      translated: Boolean(page),
-      indexable: Boolean(page?.indexable),
+      translated: available && (page?.locales.length ?? 0) > 1,
+      indexable: available && Boolean(page?.indexable),
     },
   };
 }
@@ -131,12 +160,13 @@ function PublicLayout() {
     const payload = matches[matches.length - 1]?.loaderData as PublicPayload | undefined;
     return payload?.meta.path;
   } });
+  const alternates = useMatches({ select: matches => (matches[matches.length - 1]?.loaderData as PublicPayload | undefined)?.meta.alternates });
   return (
     <PublicSearchContext.Provider value={true}>
       {docPaths.has(renderedPath ?? location.pathname) ? (
         <Outlet />
       ) : (
-        <WebsitePage renderedPath={renderedPath}>
+        <WebsitePage renderedPath={renderedPath} alternates={alternates}>
           <Outlet />
         </WebsitePage>
       )}
@@ -190,12 +220,13 @@ export function publicRouter(
       throw new Error(`Documentation unavailable (${response.status})`);
     return response.text();
   },
+  catalog: BlogCatalog = blogCatalog,
 ) {
   const root = createRootRoute({ component: PublicLayout });
   const content = createRoute({
     getParentRoute: () => root,
     path: "$",
-    loader: ({ location }) => loadPublicPage(location.pathname, readDoc),
+    loader: ({ location }) => loadPublicPage(location.pathname, readDoc, catalog),
     staleTime: Infinity,
     component: Content,
     pendingComponent: PublicPending,

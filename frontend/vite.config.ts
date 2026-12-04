@@ -14,6 +14,7 @@ import { machineSeccomp } from "./scripts/machine-seccomp"
 import { buildVersion } from "./scripts/build-version"
 import { appEntryHint } from "./scripts/app-entry-hint"
 import { buildLegalMarkdown, buildRobots, getPublicOrigin } from "./scripts/public-origin.mjs"
+import { cmsBlogMedia, cmsBlogSnapshot } from "./scripts/cms-blog-vite"
 
 const backendUrl = process.env.BACKEND_URL || "http://localhost:3001"
 
@@ -263,6 +264,7 @@ const APP_VERSION = JSON.parse(fs.readFileSync(path.resolve(__dirname, "package.
 
 export default defineConfig({
   plugins: [
+    cmsBlogMedia(__dirname),
     appEntryHint(__dirname),
     ...(process.env.NYXID_TEMPLATE_PREVIEW === "1" ? [templateSignInPreview()] : []),
     ...(process.env.NYXID_MULTILINGUAL_PREVIEW === "1" ? [multilingualPreview()] : []),
@@ -280,6 +282,7 @@ export default defineConfig({
   },
   resolve: {
     alias: [
+      { find: "@cms-blog-snapshot", replacement: cmsBlogSnapshot(__dirname) },
       { find: /^zod$/, replacement: path.resolve(__dirname, "./src/lib/zod-csp.ts") },
       { find: "@", replacement: path.resolve(__dirname, "./src") },
     ],

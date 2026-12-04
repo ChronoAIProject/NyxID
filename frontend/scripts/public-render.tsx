@@ -1,6 +1,8 @@
 import { renderToString } from "react-dom/server";
 import { RouterProvider } from "@tanstack/react-router";
 import { publicRouter } from "../src/features/public-site/router";
+import { blogCatalog, type BlogCatalog } from "../src/features/public-site/blog-catalog";
+export const blogSnapshot = blogCatalog.snapshot;
 export {
   publishedPages,
   publicationPath,
@@ -16,8 +18,9 @@ export {
 export async function renderPage(
   path: string,
   readDoc: (slug: string) => Promise<string>,
+  catalog: BlogCatalog = blogCatalog,
 ) {
-  const router = publicRouter(path, readDoc);
+  const router = publicRouter(path, readDoc, catalog);
   await router.load();
   const match = router.state.matches.find((match) => match.loaderData);
   if (!match || match.status !== "success")

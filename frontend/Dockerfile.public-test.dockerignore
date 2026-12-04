@@ -1,10 +1,11 @@
 *
+!Dockerfile.public-test
 !dist/
 !dist/**
 !nginx.conf.template
-!Dockerfile.public-test
-
 !nginx-default.conf
 !scripts/
+scripts/*
 !scripts/render-nginx.py
+!scripts/frontend-readiness.py
 !scripts/nginx-policy-entrypoint.sh

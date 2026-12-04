@@ -13,6 +13,7 @@ import {
   metadataHead,
   markdownPath,
   PUBLIC_ORIGIN,
+  blogSnapshot,
 } from "../.public-render/public-render.js";
 import { semanticMarkdown } from "./public-content.mjs";
 import { writeRouting } from "./public-routing.mjs";
@@ -34,7 +35,9 @@ function stylesheetHead(meta) {
   // Follow only static imports: session code and optional animation chunks are
   // still deferred. These are the same hashed styles Vite loads for hydration.
   collect("src/features/public-site/bootstrap.tsx");
-  if (meta.route === "/") {
+  if (meta.kind === "article" || meta.kind === "blog-index") {
+    collect("src/features/public-site/blog-pages.tsx");
+  } else if (meta.route === "/") {
     collect("src/features/website-a/nyx-home/nyx-home-page.tsx");
   } else if (!meta.path.startsWith("/docs")) {
     // Generated page modules use PascalCase route names in each locale folder.
@@ -203,11 +206,13 @@ await fs.writeFile(
     {
       schemaVersion: 1,
       sourceCommit: process.env.SOURCE_COMMIT || null,
+      cmsBlog: { websiteId: blogSnapshot.websiteId, revision: blogSnapshot.revision, articleCount: blogSnapshot.articles.length },
       contentRevision: hash(
         JSON.stringify({
           pages: results,
           visibility: websiteVisibility,
           configRevision: hash(websiteConfiguration),
+          cmsBlogRevision: blogSnapshot.revision,
         }),
       ),
       visibility: websiteVisibility,

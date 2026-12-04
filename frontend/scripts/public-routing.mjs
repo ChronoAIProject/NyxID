@@ -100,14 +100,12 @@ map "$uri:$arg_lang" $nyxid_public_redirect {
  default "";
 ${pages
   .filter((p) => p.translated)
-  .flatMap((p) => [p.path, ...(p.path === "/" ? [] : [p.path + "/"])])
-  .flatMap((uri) => {
-    const route = uri.replace(/^\/zh(?=\/|$)/, "").replace(/\/$/, "") || "/";
-    return [
-      ` "${uri}:en" "${route}";`,
-      ` "${uri}:zh" "/zh${route === "/" ? "" : route}";`,
-    ];
-  })
+  .flatMap((page) => [page.path, ...(page.path === "/" ? [] : [page.path + "/"])].flatMap((uri) => {
+    const canonical = uri.replace(/\/$/, "") || "/";
+    const route = canonical.replace(/^\/zh(?=\/|$)/, "") || "/";
+    const alternates = page?.alternates ?? [{ locale: "en", path: route }, { locale: "zh", path: `/zh${route === "/" ? "" : route}` }];
+    return alternates.map((alternate) => ` "${uri}:${alternate.locale}" "${alternate.path}";`);
+  }))
   .join("\n")}
 }
 `;

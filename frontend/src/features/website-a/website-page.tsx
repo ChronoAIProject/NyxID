@@ -12,6 +12,8 @@ import {
 } from "../public-site/publication";
 import { WebsiteContext } from "./website-context";
 import type { WebsiteState } from "./website-context";
+import type { PublicAlternate } from "../public-site/blog-types";
+import { blogCatalog } from "../public-site/blog-catalog";
 import {
   authHref,
   siteHref,
@@ -25,13 +27,16 @@ const English = lazy(() => import("./generated/en"));
 const Chinese = lazy(() => import("./generated/zh"));
 // Both homepage locales use the "light night" design, with its own menu and footer.
 const NyxHomePage = lazy(() => import("./nyx-home/nyx-home-page"));
+const BlogContent = lazy(() => import("../public-site/blog-pages").then((module) => ({ default: module.PublicBlogRoute })));
 
 function Website({
   children,
   renderedPath,
+  alternates,
 }: {
   children?: ReactNode;
   renderedPath?: string;
+  alternates?: readonly PublicAlternate[];
 }) {
   const publicRef = useRef<HTMLDivElement>(null);
   usePublicThemeElement(publicRef);
@@ -44,6 +49,8 @@ function Website({
     window.dispatchEvent(new Event("nyxid:public-url-context"));
   }, [location.pathname, location.searchStr, location.hash]);
   const { locale: language, route } = parsePublicPath(location.pathname);
+  const article = blogCatalog.find(route, language);
+  const pageAlternates = alternates ?? (article ? blogCatalog.alternates(article) : undefined);
   // Keep the current page's frame while the next route's loader is pending.
   // Navigation links still follow the requested URL and its locale.
   const rendered = parsePublicPath(renderedPath ?? location.pathname);
@@ -77,7 +84,7 @@ function Website({
       params.delete("lang");
       const query = params.toString();
       return (
-        publicationPath(route, next) +
+        (pageAlternates?.find((p) => p.locale === next)?.path ?? (pageAlternates ? publicationPath("/blog", next) : publicationPath(route, next))) +
         (query ? `?${query}` : "") +
         urlContext.hash
       );
@@ -85,7 +92,7 @@ function Website({
     authHref: (kind) => authHref(kind, urlContext.search),
     siteHref: (path) => {
       const url = new URL(path, "https://nyx.chrono-ai.fun");
-      const localized = publishedRoute(url.pathname)
+      const localized = publishedRoute(url.pathname)?.locales.includes(language)
         ? publicationPath(url.pathname, language)
         : url.pathname;
       const params = new URLSearchParams(urlContext.search);
@@ -130,7 +137,7 @@ function Website({
         <a href="#website-main" className="website-skip">
           {language === "zh" ? "跳到正文" : "Skip to content"}
         </a>
-        <PublicHeader language={language} route={route} siteHref={state.siteHref} authHref={state.authHref} localeHref={state.localeHref} />
+        <PublicHeader language={language} route={route} siteHref={state.siteHref} authHref={state.authHref} localeHref={state.localeHref} availableLocales={pageAlternates?.map((p) => p.locale)} />
         <main id="website-main" tabIndex={-1}>
           <Suspense
             fallback={
@@ -139,10 +146,10 @@ function Website({
               </div>
             }
           >
-            {children ?? <Content />}
+            {children ?? (route === "/blog" || article ? <BlogContent route={route} locale={language} /> : <Content />)}
           </Suspense>
         </main>
-        <PublicFooter language={language} siteHref={state.siteHref} localeHref={state.localeHref} />
+        <PublicFooter language={language} siteHref={state.siteHref} localeHref={state.localeHref} availableLocales={pageAlternates?.map((p) => p.locale)} />
       </div>
     </WebsiteContext.Provider>
   );
@@ -151,9 +158,11 @@ function Website({
 export function WebsitePage({
   children,
   renderedPath,
+  alternates,
 }: {
   children?: ReactNode;
   renderedPath?: string;
+  alternates?: readonly PublicAlternate[];
 }) {
-  return <Website renderedPath={renderedPath}>{children}</Website>;
+  return <Website renderedPath={renderedPath} alternates={alternates}>{children}</Website>;
 }

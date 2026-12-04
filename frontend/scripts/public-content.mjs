@@ -96,8 +96,12 @@ export function semanticMarkdown(html, meta, revision, origin) {
           : "-";
       return `\n${marker} ${inner.trim().replace(/\n\n/g, "\n  ")}`;
     }
-    if (tag === "pre")
-      return `\n\n\`\`\`\n${node.textContent.trim()}\n\`\`\`\n\n`;
+    if (tag === "pre") {
+      const value = node.textContent.replace(/\n$/, "");
+      const fence = "`".repeat(Math.max(2, ...(value.match(/`+/g) ?? []).map((run) => run.length)) + 1);
+      const language = node.querySelector("code")?.className.match(/(?:^|\s)language-([\w+-]+)/)?.[1] ?? "";
+      return `\n\n${fence}${language}\n${value}\n${fence}\n\n`;
+    }
     if (tag === "br") return " ";
     return [
       "p",

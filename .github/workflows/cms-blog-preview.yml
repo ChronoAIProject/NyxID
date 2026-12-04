@@ -1,0 +1,62 @@
+name: CMS Blog Preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Exact approved CMS website export SHA-256
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cms-blog-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      CMS_BLOG_BASE_URL: ${{ vars.CMS_BLOG_BASE_URL }}
+      CMS_BLOG_WEBSITE_ID: ${{ vars.CMS_BLOG_WEBSITE_ID }}
+      CMS_BLOG_EXPECTED_REVISION: ${{ inputs.revision }}
+      NYXID_PUBLIC_ORIGIN: http://127.0.0.1:4198
+      PUBLIC_SITE_ORIGIN: http://127.0.0.1:4198
+      PUBLIC_TEST_ORIGIN: http://127.0.0.1:4198
+      CMS_BLOG_SNAPSHOT_FILE: .cms-blog/current/cms-blog.json
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run test:cms-blog-sync
+      - name: Build the exact approved public export
+        run: npm run build:cms-blog
+      - name: Verify public pages and images through nginx
+        run: |
+          docker build -f Dockerfile.public-test -t cms-blog-preview .
+          docker run -d --name cms-blog-preview -p 127.0.0.1:4198:8080 \
+            -e NYXID_PUBLIC_ORIGIN -e BACKEND_URL=http://127.0.0.1:9 cms-blog-preview
+          trap 'docker rm -f cms-blog-preview' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:4198/blog >/dev/null; then break; fi
+            sleep 1
+          done
+          node scripts/verify-cms-blog-http.mjs
+          node scripts/cms-blog-sync.mjs --check-current
+      - name: Save the verified preview (no deployment)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cms-blog-preview-${{ github.run_id }}
+          path: frontend/dist/
+          retention-days: 7
+          if-no-files-found: error

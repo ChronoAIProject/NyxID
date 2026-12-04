@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { verifyMarkdownContract } from "./public-markdown-contract.mjs";
 import { semanticMarkdown } from "./public-content.mjs";
+import { blogImagePaths } from "./public-blog-contract.mjs";
 import { Window } from "happy-dom";
 const root = path.resolve(import.meta.dirname, ".."),
   dist = path.join(root, "dist");
@@ -23,6 +24,16 @@ const inventory = JSON.parse(
 const published = JSON.parse(
   await fs.readFile(path.join(root, "content/published.json"), "utf8"),
 );
+const cmsBlog = JSON.parse(await fs.readFile(
+  process.env.CMS_BLOG_SNAPSHOT_FILE || path.join(root, "content/cms-blog.json"), "utf8",
+));
+assert.equal(release.cmsBlog?.revision, cmsBlog.revision, "CMS publication snapshot mismatch");
+assert.equal(release.cmsBlog?.websiteId, cmsBlog.websiteId);
+assert.equal(release.cmsBlog?.articleCount, cmsBlog.articles.length);
+const cmsPath = (article) => `${article.locale === "zh" ? "/zh" : ""}/blog/${article.slug}`;
+function alternatesFor(page) {
+  return page.alternates ?? (page.translated ? [{ locale: "en", path: page.route }, { locale: "zh", path: `/zh${page.route === "/" ? "" : page.route}` }] : []);
+}
 assert.deepEqual(
   published,
   inventory.pages
@@ -43,6 +54,7 @@ const expected = new Set([
       locale === "zh" ? `/zh${p.route === "/" ? "" : p.route}` : p.route,
     ),
   ),
+  ...cmsBlog.articles.map(cmsPath),
   "/docs",
   ...JSON.parse(
     await fs.readFile(path.join(dist, "docs/search-index.json"), "utf8"),
@@ -99,14 +111,16 @@ for (const page of release.pages) {
     assert.ok(
       (doc.querySelector("main")?.textContent?.trim().length ?? 0) > 40,
     );
-    if (page.translated) {
+    const alternates = alternatesFor(page);
+    if (alternates.length) {
       assert.equal(doc.querySelectorAll("#nav .public-language").length, 1,
         `${page.path}: static header must include the language selector`);
-      for (const [locale, lang] of [["en", "en"], ["zh", "zh-CN"]]) {
+      for (const { locale, path: target } of alternates) {
+        const lang = locale === "zh" ? "zh-CN" : "en";
         const href = doc.querySelector(`#nav .public-language a[lang="${lang}"]`)?.getAttribute("href");
-        const target = locale === "zh" ? `/zh${page.route === "/" ? "" : page.route}` : page.route;
         assert.equal(href, target, `${page.path}: static language link must preserve the route`);
       }
+      assert.equal(doc.querySelectorAll("#nav .public-language a[lang]").length, alternates.length);
     }
     if (page.route === "/") {
       const home = doc.querySelector(".nyx-home");
@@ -149,7 +163,7 @@ for (const page of release.pages) {
     );
     assert.equal(
       doc.querySelectorAll("link[hreflang]").length,
-      page.translated ? 3 : 0,
+      alternates.length ? alternates.length + 1 : 0,
     );
     for (const link of doc.querySelectorAll("link[hreflang]"))
       assert.ok(paths.has(new URL(link.href).pathname), "Missing alternate");
@@ -164,29 +178,23 @@ for (const page of release.pages) {
       [
         'meta[property="og:image"]',
         "content",
-        `${PUBLIC_ORIGIN}/nyxid-coloured-logo.svg`,
+        page.article?.image ? new URL(page.article.image, PUBLIC_ORIGIN).href : `${PUBLIC_ORIGIN}/nyxid-coloured-logo.svg`,
       ],
-      ['meta[name="twitter:card"]', "content", "summary"],
+      ['meta[name="twitter:card"]', "content", page.article?.image ? "summary_large_image" : "summary"],
       ['meta[name="twitter:title"]', "content", `${page.title} · NyxID`],
     ]) {
       assert.equal(doc.querySelectorAll(selector).length, 1);
       assert.equal(doc.querySelector(selector).getAttribute(attribute), value);
     }
-    if (page.translated) {
-      for (const [locale, lang] of [
-        ["en", "en"],
-        ["zh", "zh-Hans"],
-      ]) {
-        const target =
-          locale === "zh"
-            ? `/zh${page.route === "/" ? "" : page.route}`
-            : page.route;
+    if (alternates.length) {
+      for (const { locale, path: target } of alternates) {
+        const lang = locale === "zh" ? "zh-Hans" : "en";
         assert.equal(
           doc.querySelector(`link[hreflang="${lang}"]`).href,
           `${PUBLIC_ORIGIN}${target}`,
         );
         assert.ok(
-          release.pages.find((p) => p.path === target)?.translated,
+          alternatesFor(release.pages.find((p) => p.path === target) ?? {}).some((p) => p.path === page.path),
           "Alternate must link back",
         );
       }
@@ -293,7 +301,18 @@ for (const page of release.pages) {
     const schema = JSON.parse(
       doc.querySelector('script[type="application/ld+json"]').textContent,
     );
-    assert.equal(schema["@type"], "WebPage");
+    assert.equal(schema["@type"], page.kind === "article" ? "BlogPosting" : "WebPage");
+    if (page.kind === "article") {
+      const article = cmsBlog.articles.find((a) => cmsPath(a) === page.path);
+      assert.ok(article, "Article has no approved CMS source");
+      assert.equal(schema.headline, article.title);
+      assert.equal(schema.datePublished, article.publishedAt);
+      assert.equal(schema.dateModified, article.updatedAt);
+      assert.equal(schema.author.name, article.author.name);
+    }
+    if (page.kind === "article" || page.kind === "blog-index") {
+      for (const imagePath of blogImagePaths(doc)) await fs.access(path.join(dist, imagePath));
+    }
     assert.equal(schema.url, `${PUBLIC_ORIGIN}${page.path}`);
     assert.ok(md.includes(page.title));
     assert.ok(md.includes(`canonical: ${PUBLIC_ORIGIN}${page.path}`));
