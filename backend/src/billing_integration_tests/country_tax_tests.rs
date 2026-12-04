@@ -875,6 +875,38 @@ async fn country_routes_use_actual_public_and_admin_router_paths() {
         "Invoice Details stays accessible during country refusal"
     );
     assert_eq!(f.state().await.status, Status::MissingBillingCountry);
+    // Exercise the actual router's read-only admin failure path and existing
+    // AppError response serialization, including its public Display prefix.
+    f.save(Some("SG")).await;
+    f.run().await;
+    f.hold(Status::TaxConfigConflict).await;
+    f.db.collection::<bson::Document>(BILLING_WALLET)
+        .update_one(
+            doc! {"owner_id":&f.owner},
+            doc! {"$set":{"lago_subscription_id":null}},
+        )
+        .await
+        .unwrap();
+    let refused = client
+        .post(format!(
+            "http://{address}/api/v1/admin/billing/country-tax/{}/reverify",
+            f.owner
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"reason":"Verify actual public provider-error contract"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::PAYMENT_REQUIRED);
+    let error: Value = refused.json().await.unwrap();
+    assert_eq!(error["error"], "billing_provider_unavailable");
+    assert_eq!(error["error_code"], 11302);
+    assert_eq!(
+        error["message"],
+        "Billing provider unavailable: Billing country tax readiness requires verification"
+    );
+    assert_eq!(f.state().await.status, Status::TaxConfigConflict);
+    f.claim_released().await;
     server.abort();
     f.db.drop().await.unwrap();
 }

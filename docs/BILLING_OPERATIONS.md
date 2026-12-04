@@ -1063,8 +1063,10 @@ provider work. Status is one of `pending_checkout_capture`, `pending_evaluation`
 `policy_misconfigured`, `eu_auto_tax_guard_held`, or `provider_retry_pending`.
 Disabled status/reason are null. Enabled owners without an evaluation read as
 `pending_evaluation` / `not_evaluated`. Profile sync status remains separate.
-The country refusal uses HTTP 402, `billing_provider_unavailable`, 11302, message
-`Billing country tax readiness requires verification`. Clients show a neutral
+The country refusal uses HTTP 402, `billing_provider_unavailable`, 11302, public
+HTTP message `Billing provider unavailable: Billing country tax readiness requires verification`.
+Its internal reason is `Billing country tax readiness requires verification`;
+the existing AppError Display adds the public prefix. Clients show a neutral
 verification/Retry state; Add credits cannot resolve this refusal.
 
 A first-party human platform administrator can request
