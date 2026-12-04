@@ -833,7 +833,7 @@ async fn push_gateway_groups(
     let mut operation = "channel_update";
     let response = match response {
         Ok(response) if response.status == 200 && update.get("routing").is_some() => {
-            if let Some(version) = crate::services::nyxbot_gateway_policy::next_version(
+            if let Some(version) = crate::services::nyxbot_gateway_policy::committed_version(
                 &response.body,
                 expected_version,
             ) {
