@@ -10,11 +10,28 @@ const PAGE: i64 = 32;
 
 /// Bump only when the local inventory gains coverage. `INVENTORY_VERSION` is
 /// the durable domain shape and intentionally remains unchanged for old jobs.
-pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 5;
+pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 9;
 
 pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     use crate::models as m;
     let mut rows: Vec<(&'static str, Document)> = vec![
+        (m::billing_profile::COLLECTION_NAME, doc! {"owner_id":owner}),
+        (
+            m::billing_wallet_setup::COLLECTION_NAME,
+            doc! {"owner_id":owner},
+        ),
+        (
+            crate::services::browser_sso_rp::ENROLLMENTS,
+            doc! {"user_id": owner},
+        ),
+        (
+            crate::services::browser_sso_provider::CODES,
+            doc! {"user_id": owner},
+        ),
+        (
+            crate::services::browser_sso_provider::GRANTS,
+            doc! {"user_id": owner},
+        ),
         (
             m::client_error_report::COLLECTION_NAME,
             doc! {"user_id":owner},
@@ -139,6 +156,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"approved_user_id":owner},
         ),
         (
+            m::ownership_transfer::PENDING_COLLECTION_NAME,
+            doc! {"$or":[{"actor_user_id":owner},{"previous_owner_user_id":owner},{"new_owner_user_id":owner}]},
+        ),
+        (
             m::oracle_session::COLLECTION_NAME,
             doc! {"owner_user_id":owner},
         ),
@@ -150,7 +171,7 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         // its org is retained, as are redeemed attribution/audit records.
         (
             m::org_invite::COLLECTION_NAME,
-            doc! {"created_by":owner,"redeemed_at":bson::Bson::Null},
+            doc! {"$or":[{"created_by":owner},{"targeted.issuer_id":owner},{"targeted.recipient.user_id":owner}],"redeemed_at":bson::Bson::Null},
         ),
         (
             m::assistant_group::REQUESTS_COLLECTION_NAME,
@@ -226,6 +247,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner},
         ),
         (
+            m::guest_approval_refusal::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
+        (
             m::assistant_notification::COLLECTION_NAME,
             doc! {"user_id":owner},
         ),
@@ -248,6 +273,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         (
             m::assistant_tool_result::COLLECTION_NAME,
             doc! {"$or":[{"user_id":owner},{"actor_id":owner}]},
+        ),
+        (
+            m::zoho_lark_transfer::COLLECTION_NAME,
+            doc! {"user_id":owner},
         ),
         (m::lark_base_write::COLLECTION_NAME, doc! {"user_id":owner}),
         (
@@ -409,6 +438,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner},
         ),
         (
+            m::assistant_group_task::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
+        (
             m::assistant_group_collaboration::READ_STATES,
             doc! {"user_id":owner},
         ),
@@ -503,6 +536,9 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     ));
     rows
 }
+
+// Transfer receipts require repair independently of additions to the base inventory.
+pub(crate) const EFFECTIVE_LOCAL_INVENTORY_REVISION: u32 = LOCAL_INVENTORY_REVISION + 1;
 
 /// Return the owner field paths used by the inventory filters. This is kept
 /// next to the filters so registry drift cannot silently change the orphan
@@ -1499,6 +1535,19 @@ pub(super) async fn source(db: &Database, job: &PersonalErasureJob) -> AppResult
                 return Ok(false);
             }
         }
+        super::super::billing::transfers::guard_owner_departure_in_session(db,&mut tx,&job.user_id).await?;
+        let transfers=db.collection::<Document>(crate::models::billing_credit_transfer::COLLECTION_NAME);
+        let filter=doc! {"note":{"$ne":null},"$or":[{"actor_user_id":&job.user_id},{"source_owner_id":&job.user_id}]};
+        let mut cursor=transfers.find(filter.clone()).projection(doc! {"_id":1}).limit(PAGE).session(&mut tx).await?;
+        let rows:Vec<Document>=cursor.stream(&mut tx).try_collect().await?;
+        if !rows.is_empty() {
+            let ids=rows.into_iter().filter_map(|mut row|row.remove("_id")).collect::<Vec<_>>();
+            let mut filter=filter;
+            filter.insert("_id",doc! {"$in":ids});
+            transfers.update_many(filter,doc! {"$set":{"note":null}}).session(&mut tx).await?;
+            return Ok(false);
+        }
+
         db.collection::<Document>(USERS).delete_one(doc! {"_id":&job.user_id,"is_active":false,"platform_personal_deleting":true,"platform_personal_retirement_pending":{"$ne":true}}).session(&mut tx).await?;
         Ok(db.collection::<Document>(USERS).find_one(doc! {"_id":&job.user_id}).session(&mut tx).await?.is_none())
     }.await;

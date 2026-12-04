@@ -1332,7 +1332,7 @@ async fn new_route_key(
     key_service::create_api_key(
         &state.db,
         key_owner,
-        &format!("NyxBot channel route {}", identifier(label)),
+        &engine::bot_key_name("NyxBot channel route", label),
         "read proxy",
         crate::services::api_key_validation::NewKeyExpiry::NeverExpires(
             crate::services::api_key_validation::NonExpiringReason::ManagedNyxbot,
@@ -1856,7 +1856,7 @@ async fn connect_tool_inner(
             "Another NyxID bot, {} ({}), is registered for the same app, and the app delivers \
             events to only one of them. Either {point}, or link the agent to that bot instead \
             and delete the duplicate.",
-            identifier(&twin.label),
+            engine::bot_reference(&twin.label, Some(&twin.platform_bot_username), &twin.id),
             twin.id,
         ));
     }
@@ -2158,9 +2158,12 @@ async fn settle_and_wake(
     kind: &str,
     text: String,
     error: Option<&'static str>,
+    notice: Option<Box<crate::models::assistant_conversation::ChannelBotNotice>>,
 ) -> AppResult<()> {
+    let mut event = crate::services::nyxbot_watch_service::watch_event(watch, kind, text);
+    event.channel_bot = notice;
     if watch.invocation_id.is_some() {
-        if crate::services::machine_service::settle_watch(&state.db, watch, kind, text, error)
+        if crate::services::machine_service::settle_watch_event(&state.db, watch, event, error)
             .await?
         {
             Box::pin(super::assistant_team::wake(
@@ -2199,9 +2202,7 @@ async fn settle_and_wake(
             state,
             &watch.user_id,
             &watch.conversation_id,
-            vec![crate::services::nyxbot_watch_service::watch_event(
-                watch, kind, text,
-            )],
+            vec![event],
         ))
         .await;
     }
@@ -2411,6 +2412,7 @@ async fn channel_bot_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<(
                     "channel_bot_setup_finished",
                     text.into(),
                     Some(code),
+                    None,
                 )
                 .await?;
             }
@@ -2465,6 +2467,18 @@ async fn channel_bot_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<(
     } else {
         String::new()
     };
+    let reference = engine::bot_reference(&bot.label, Some(&bot.platform_bot_username), &bot.id);
+    let notice = engine::channel_bot_notice(
+        if outcome.is_ok() {
+            "channel_bot_linked"
+        } else {
+            "channel_bot_link_failed"
+        },
+        &bot.platform,
+        &bot.label,
+        Some(&bot.platform_bot_username),
+        outcome.as_ref().ok().map(|(agent, _)| agent.name.as_str()),
+    );
     let mut text = match &outcome {
         // Created in Telegram through NyxID: the account that created it is
         // already the owner's, so nothing is left to verify.
@@ -2474,7 +2488,7 @@ async fn channel_bot_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<(
             send a message) to check the first reply. A reply has not been verified yet. Only if they chat from a different account, \
             give them this verification step: {}",
             identifier(&bot.platform),
-            identifier(&bot.label),
+            reference,
             identifier(&agent.name),
             value["link"]
         ),
@@ -2482,7 +2496,7 @@ async fn channel_bot_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<(
             "The {} channel bot {} the user just created is now linked to {}. Give the user \
             its owner-verification step: {}",
             identifier(&bot.platform),
-            identifier(&bot.label),
+            reference,
             identifier(&agent.name),
             value["link"]
         ),
@@ -2490,7 +2504,7 @@ async fn channel_bot_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<(
             "The {} channel bot {} was created but could not be linked ({}). {} Try \
             nyxid__connect_channel_bot with bot_id {}.",
             identifier(&bot.platform),
-            identifier(&bot.label),
+            reference,
             error_code(error),
             gateway_error_guidance(error_code(error)),
             bot.id
@@ -2509,6 +2523,7 @@ async fn channel_bot_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<(
         "channel_bot_linked",
         format!("{}\n{context}", text.chars().take(1200).collect::<String>()),
         outcome.as_ref().err().map(error_code),
+        Some(notice),
     )
     .await?;
     Ok(())
@@ -2548,7 +2563,7 @@ async fn connect_link_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<
     let Some(watch) = claim(state, watch, doc! {}).await? else {
         return Ok(());
     };
-    settle_and_wake(state, &watch, "connection_finished", text, None).await?;
+    settle_and_wake(state, &watch, "connection_finished", text, None, None).await?;
     Ok(())
 }
 
@@ -3095,6 +3110,7 @@ impl std::fmt::Display for InboundReply {
 
 #[derive(Clone)]
 struct Sender<'a> {
+    source_message: Option<crate::models::assistant_conversation::ChannelSourceMessage>,
     truncated_original_bytes: Option<usize>,
     guest_facts: crate::services::channel_guest_access::transport::TransportFacts<'a>,
     guest_mode: Option<crate::services::channel_guest_access::HostedAdmission>,
@@ -3386,22 +3402,28 @@ async fn owner_linked(state: &AppState, row: &NyxbotChannel, method: &str) -> In
             "The user verified their {} account on channel bot {}; it now reaches {} there. \
             No confirmation is needed.",
             identifier(&row.platform),
-            identifier(&row.bot_label),
+            engine::bot_reference(
+                &row.bot_label,
+                row.bot_username.as_deref(),
+                &row.channel_bot_id
+            ),
             identifier(&agent_name)
         );
+        let mut event = crate::services::assistant_team_service::bound_event(
+            "channel_owner_verified",
+            text,
+            None,
+            None,
+        );
+        event.channel_bot = Some(engine::channel_bot_notice(
+            "channel_owner_verified",
+            &row.platform,
+            &row.bot_label,
+            row.bot_username.as_deref(),
+            Some(&agent_name),
+        ));
         crate::services::shutdown::process().spawn(async move {
-            super::assistant_team::notify(
-                &state,
-                &owner,
-                &source,
-                vec![crate::services::assistant_team_service::bound_event(
-                    "channel_owner_verified",
-                    text,
-                    None,
-                    None,
-                )],
-            )
-            .await;
+            super::assistant_team::notify(&state, &owner, &source, vec![event]).await;
         });
     }
     Inbound::Reply(
@@ -3928,7 +3950,9 @@ async fn start_chat_turn(
         original_bytes,
         sender.truncated_original_bytes.is_some(),
     );
-    let source_context = crate::models::assistant_conversation::ChannelTurnContext {
+    let mut source_context = crate::models::assistant_conversation::ChannelTurnContext {
+        source_message: sender.source_message.clone(),
+        source_attachment_ids: Vec::new(),
         meta_grant,
         text_completeness: Some(completeness),
         channel_guest: channel_guest.clone(),
@@ -4058,6 +4082,12 @@ async fn start_chat_turn(
         note.push(' ');
         note.push_str(&telegram_input.note);
     }
+    source_context.source_attachment_ids = telegram_input
+        .uploads
+        .iter()
+        .take(10)
+        .map(|upload| upload.id().to_owned())
+        .collect();
     let start = TurnStart {
         title_language: None,
         automation_work: None,
@@ -4195,6 +4225,8 @@ async fn start_chat_turn(
                 sender.truncated_original_bytes.is_some(),
             );
             let mut source_context = source_context;
+            // Earlier-prepared uploads were dropped with the failed turn start.
+            source_context.source_attachment_ids.clear();
             source_context.text_completeness = Some(completeness);
             let mut event = queued_channel_message(&body, original_bytes);
             event.question_key = question_key;
@@ -4415,7 +4447,7 @@ async fn final_reply(
                                 error.code,
                             ) && let Some(message) = event["error"]["message"].as_str()
                             {
-                                error.message = message.to_owned();
+                                error.message = message.into();
                             }
                             if error.code == "capacity_exceeded" {
                                 error.metadata = Some(Box::new(
@@ -5595,6 +5627,7 @@ async fn custom_responses(
     };
     let now = Utc::now();
     let event = NyxbotEvent {
+        accepted_answer: None,
         dispatch_identity: Some(dispatch_identity::admission(&binding.id, idempotency)),
         trace_request_id: crate::turn_trace::ingress_request_id(),
         source_media_declared: None,
@@ -5688,6 +5721,7 @@ async fn custom_responses(
         return provider_refusal::error(error);
     }
     let sender = Sender {
+        source_message: None,
         truncated_original_bytes: None,
         guest_facts: Default::default(),
         guest_mode: None,
@@ -6069,6 +6103,12 @@ async fn responses_with_producers_impl(
         ChronoDuration::hours(EVENT_RETENTION_HOURS)
     };
     let admitted = NyxbotEvent {
+        accepted_answer: if activity["source"]["type"] == "nyxid_relay" {
+            relay_responses::accepted_answer(&state, &row, &request, &response_id, &event_id, now)
+                .await
+        } else {
+            None
+        },
         dispatch_identity: Some(dispatch_identity::admission(&row.id, idempotency)),
         trace_request_id: crate::turn_trace::ingress_request_id(),
         media,
@@ -6271,7 +6311,9 @@ async fn responses_with_producers_impl(
         {
             Ok(Some(mapping)) => {
                 mapped = true;
-                if relay_responses::accepts_prefix(&state, &row, &request, prepared.discovery).await
+                if admitted.accepted_answer.is_some()
+                    || relay_responses::accepts_prefix(&state, &row, &request, prepared.discovery)
+                        .await
                 {
                     Some(
                         crate::services::nyxbot_response_recovery::Payload::new(
@@ -6293,7 +6335,8 @@ async fn responses_with_producers_impl(
             }
         }
     } else if retry_prefix.is_some()
-        && relay_responses::accepts_prefix(&state, &row, &request, None).await
+        && (admitted.accepted_answer.is_some()
+            || relay_responses::accepts_prefix(&state, &row, &request, None).await)
     {
         retry_prefix
     } else {
@@ -6393,6 +6436,7 @@ async fn dispatch_relay_response(
         activity,
         context["event_ref"].as_str(),
         &Sender {
+            source_message: None,
             truncated_original_bytes: None,
             guest_facts: Default::default(),
             guest_mode: None,
@@ -6887,6 +6931,25 @@ async fn gateway_inbound_inner(
         )
     };
     let mut sender = sender.clone();
+    sender.source_message = if activity["source"]["type"] == "nyxid_relay"
+        && activity["source"]["route_id"].as_str() == row.route_id.as_deref()
+        && activity["source"]["platform"]
+            .as_str()
+            .is_some_and(|platform| {
+                canonical_platform(platform) == canonical_platform(&row.platform)
+            }) {
+        crate::services::channel_turn_context::relay_source_message(
+            &state.db,
+            row,
+            activity["event_id"].as_str().unwrap_or_default(),
+            conversation["id"].as_str().unwrap_or_default(),
+            sender.id,
+            thread_id,
+        )
+        .await
+    } else {
+        None
+    };
     if native_evidence
         .as_ref()
         .is_some_and(|evidence| evidence.guest_sender_verified)
@@ -7524,6 +7587,21 @@ pub async fn relay_callback(
         }
     };
     let source_unavailable = sender.hosted_guest_selector_unavailable;
+    let source_message = if payload["activity"]["reply_supported"] != false {
+        crate::services::channel_turn_context::relay_source_message(
+            &state.db,
+            &row,
+            &claims.message_id,
+            payload["conversation"]["platform_id"]
+                .as_str()
+                .unwrap_or_default(),
+            &sender.sender_platform_id,
+            payload["thread_id"].as_str(),
+        )
+        .await
+    } else {
+        None
+    };
     let mut sender_id = sender.sender_platform_id;
     let mut display = sender.sender_display_name;
     // Dedup redeliveries of the same inbound message.
@@ -7620,6 +7698,7 @@ pub async fn relay_callback(
         ChronoDuration::hours(EVENT_RETENTION_HOURS)
     };
     let admitted = NyxbotEvent {
+        accepted_answer: None,
         dispatch_identity: None,
         trace_request_id: crate::turn_trace::ingress_request_id(),
         media,
@@ -7918,6 +7997,7 @@ pub async fn relay_callback(
                 }
             };
             let sender = Sender {
+                source_message,
                 truncated_original_bytes,
                 guest_facts: Default::default(),
                 guest_mode: None,
@@ -8046,6 +8126,14 @@ pub use chats::{list_channel_chats, update_channel_chat};
 #[cfg(test)]
 #[path = "nyxbot_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn watch_relay_callback_for_test(
+    channel_id: &str,
+    message_id: &str,
+) -> (impl Send, tokio::sync::oneshot::Receiver<()>) {
+    tests::watch_relay_callback(channel_id, message_id)
+}
 
 #[path = "nyxbot_images.rs"]
 pub(crate) mod images;
@@ -8358,6 +8446,7 @@ async fn trigger_created_watch(state: &AppState, watch: &NyxbotWatch) -> AppResu
                  Automations page; never ask to see it. Explain how to configure their event source.",
                 trigger.id,
             ),
+            None,
             None,
         )
         .await?;

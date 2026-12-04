@@ -40,6 +40,8 @@ crate::errors::redacted_debug!(RevocationMaterial);
 fn strip_provider_secrets(provider: &mut ProviderConfig) {
     provider.client_id_encrypted = None;
     provider.client_secret_encrypted = None;
+    provider.client_signing_key_encrypted = None;
+    provider.apex_api_key_encrypted = None;
     provider.secret_context_versions.clear();
 }
 
@@ -136,6 +138,7 @@ impl RevocationMaterial {
     fn skip_reason(&self) -> Option<&'static str> {
         let provider = self.provider.as_ref()?;
         let credentials = self.client_id.as_ref().map(|id| ResolvedOAuthCredentials {
+            signing_key: None,
             app_source: if self.byo {
                 super::super::oauth_app_source::OAuthAppSource::Byo
             } else {
@@ -231,6 +234,7 @@ impl RevocationMaterial {
     ) -> Option<oauth_revocation::RevocationOutcome> {
         let provider = self.provider.as_ref()?;
         let creds = self.client_id.as_ref().map(|id| ResolvedOAuthCredentials {
+            signing_key: None,
             app_source: if self.byo {
                 super::super::oauth_app_source::OAuthAppSource::Byo
             } else {
@@ -1472,6 +1476,7 @@ mod reconciliation_tests {
         let material = RevocationMaterial::new(
             provider,
             Some(ResolvedOAuthCredentials {
+                signing_key: None,
                 app_source: super::super::super::oauth_app_source::OAuthAppSource::Platform,
                 client_id: "original-app".to_owned().into(),
                 client_secret: Some("old-secret".to_owned().into()),
@@ -2315,6 +2320,7 @@ mod scheduling_tests {
             let material = RevocationMaterial::new(
                 provider.clone(),
                 Some(ResolvedOAuthCredentials {
+                    signing_key: None,
                     app_source: crate::services::oauth_app_source::OAuthAppSource::Byo,
                     client_id: "captured-original-app".to_owned().into(),
                     client_secret: None,
@@ -2573,6 +2579,7 @@ mod scheduling_tests {
         token: &str,
     ) -> String {
         let credentials = ResolvedOAuthCredentials {
+            signing_key: None,
             app_source: super::super::super::oauth_app_source::OAuthAppSource::Platform,
             client_id: "test-app".to_owned().into(),
             client_secret: None,
@@ -2941,7 +2948,9 @@ mod scheduling_tests {
         );
         for _ in 0..240 {
             db.collection::<Document>(JOBS)
-                .update_many(doc! {}, doc! {"$set":{"retry_at":bson::DateTime::now()}})
+                // The worker claims against MongoDB's clock. Host timestamps
+                // can remain ahead of $$NOW on a local replica and starve it.
+                .update_many(doc! {}, vec![doc! {"$set":{"retry_at":"$$NOW"}}])
                 .await
                 .unwrap();
             super::super::process_one(&state).await.unwrap();
@@ -3044,6 +3053,7 @@ mod scheduling_tests {
                 let material = RevocationMaterial::new(
                     provider,
                     Some(ResolvedOAuthCredentials {
+                        signing_key: None,
                         app_source: super::super::super::oauth_app_source::OAuthAppSource::Platform,
                         client_id: "app".to_string().into(),
                         client_secret: Some("secret".to_string().into()),

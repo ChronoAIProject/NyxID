@@ -603,16 +603,12 @@ async fn revoke_token_rows_in_session(
     Ok(update.await?.modified_count)
 }
 
-/// Authenticate via client credentials: validate client_id + client_secret,
-/// issue a JWT, and persist a token record.
-pub async fn authenticate_client_credentials(
+/// Validate service-account client authority without issuing a token.
+pub async fn authenticate_client(
     db: &Database,
-    config: &AppConfig,
-    jwt_keys: &JwtKeys,
     client_id: &str,
     client_secret: &str,
-    requested_scope: Option<&str>,
-) -> AppResult<ClientCredentialsResponse> {
+) -> AppResult<ServiceAccount> {
     let secret_hash = hash_token(client_secret);
 
     let sa = db
@@ -632,6 +628,21 @@ pub async fn authenticate_client_credentials(
             "Invalid client credentials".to_string(),
         ));
     }
+
+    Ok(sa)
+}
+
+/// Authenticate via client credentials: validate client_id + client_secret,
+/// issue a JWT, and persist a token record.
+pub async fn authenticate_client_credentials(
+    db: &Database,
+    config: &AppConfig,
+    jwt_keys: &JwtKeys,
+    client_id: &str,
+    client_secret: &str,
+    requested_scope: Option<&str>,
+) -> AppResult<ClientCredentialsResponse> {
+    let sa = authenticate_client(db, client_id, client_secret).await?;
 
     #[cfg(test)]
     if let Ok((validated, resume)) = ISSUANCE_BARRIER.try_with(Clone::clone) {

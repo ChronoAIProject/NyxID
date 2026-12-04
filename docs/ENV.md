@@ -62,7 +62,7 @@ See [KMS_MIGRATION_GUIDE.md](KMS_MIGRATION_GUIDE.md) and [KMS_OPERATIONS_GUIDE.m
 | `INVOCATION_DIAGNOSTICS_ENABLED` | `false` | Startup-only opt-in for automatic failure diagnostic handles; requires `CHRONO_PROBE_URL`. Only ordinary unconstrained access-token callers and downstream 5xx/eligible transport failures qualify. Off performs no diagnostic database write or response decoration. Redemption still checks the live `services:monitoring` flag. |
 | `BASE_URL_ALIASES` | *(empty)* | Comma-separated HTTPS API origins accepted during migration; no paths, credentials, query or fragment. Adds JWT issuer/audience verification overlap and equivalent resource, DPoP, webhook and hosted-asset origins. Minted URLs use `BASE_URL`. |
 | `FRONTEND_URL` | `http://localhost:3000` | Frontend origin for CORS |
-| `FRONTEND_URL_ALIASES` | *(empty)* | Comma-separated HTTPS frontend origins additionally trusted by CORS, CSRF, social `return_to`, login approvals and voice. Does not add JWT issuers/audiences. |
+| `FRONTEND_URL_ALIASES` | *(empty)* | Comma-separated HTTPS frontend origins additionally trusted by CORS and non-isolated browser flows. Isolated browser sessions, CSRF, approvals and voice trust only `FRONTEND_URL`; isolated social `return_to` accepts that origin and accepted API origins. Does not add JWT issuers/audiences. |
 | `COOKIE_DOMAIN` | *(unset)* | Domain for first-party auth cookies; unset means host-only cookies. |
 | `COOKIE_DOMAIN_ALIASES` | *(empty)* | Comma-separated DNS cookie domains (optional leading dot). On first-party auth responses, the longest matching configured alias replaces `COOKIE_DOMAIN`. Uses Host, or a single `X-Forwarded-Host` only from a peer in `TRUSTED_PROXY_IPS`. Never derives a cookie domain from an arbitrary host. |
 | `ENVIRONMENT` | `development` | `development`, `staging`, `production` |
@@ -72,6 +72,22 @@ entries. HTTPS origins may have one trailing slash, which is removed. Cookie
 domains must be DNS names, without ports, paths, wildcards or attributes. An empty
 list preserves existing behavior. Configure only domains you control; see
 [Domain migration](DOMAIN_MIGRATION.md) for rollout and retirement ordering.
+
+### Browser SSO and cookie cutover
+
+| Variable | Default | Description |
+|---|---|---|
+| `BROWSER_COOKIE_ISOLATION` | `false` | Opt in to host-only browser cookies on a fresh database. Serving startup persists the cutover; its durable marker keeps isolation active after this flag is removed. Requires HTTPS. |
+| `BROWSER_LEGACY_COOKIE_DOMAINS` | *(unset)* | Historical cookie domains on the browser host for expiration headers only. |
+| `SSO_RESTRICTED_CLIENT_ID` | *(unset)* | Activate an operator-provisioned restricted browser client on the issuer. |
+| `SSO_UPSTREAM_ISSUER` | *(unset)* | Exact HTTPS issuer for a relying-party deployment. |
+| `SSO_UPSTREAM_BROWSER_ORIGIN` | *(unset)* | Upstream HTTPS browser origin for top-level authorization. |
+| `SSO_CLIENT_ID` | *(unset)* | Relying-party client ID from the issuer operator. |
+| `SSO_CLIENT_SECRET` | *(unset)* | Server-only relying-party secret. |
+| `SSO_STATUS_MAX_AGE_SECS` | `300` | Maximum positive grant-status age, from 1 to 300 seconds. |
+| `SSO_UPSTREAM_CA_FILE` | *(unset)* | Additional trusted CA PEM bundle for the relying party. |
+
+See [Browser SSO operations](BROWSER_SSO_OPERATIONS.md) for client setup, enrollment, browser-host routing, cutover, and rollback.
 
 ### Frontend nginx policy
 
@@ -83,6 +99,15 @@ list preserves existing behavior. Configure only domains you control; see
 
 See [Production browser policy](BROWSER_SECURITY_POLICY.md) for response-specific
 CSP, supported resources, split credential routing and the production harness.
+
+### Public template catalog origins
+
+The frontend build accepts `VITE_WEBSITE_TEMPLATE_APP_ORIGIN` and
+`VITE_WEBSITE_TEMPLATE_API_ORIGIN` as Docker build arguments or Vite environment
+values. They configure the public landing's app and API destinations together;
+both unset hides that section. See [catalog listing and launch](SKILL_TEMPLATES.md#listing-and-launch-fence)
+for origin validation, anonymous fetch bounds, CORS and cache behavior. Add the
+public site's exact origin to the backend's existing `CORS_ALLOWED_ORIGINS`.
 
 ## Request-bound resource reads
 
@@ -178,6 +203,7 @@ listener through a public Service, ingress, or load balancer.
 | `INSTANCE_NAME` | `POD_NAME`, `HOSTNAME`, or `nyxid-backend` | Process label; any value is supported, including shared names or generated Deployment pod names. Generation IDs separately fence ownership and leases. No readiness naming convention is required. |
 | `SECURITY_ROLLOUT_REPLICAS` | *(empty)* | Optional comma-separated diagnostic roster, still parsed/published for old binaries. Absent, missing, duplicate or differing names never refuse this binary. A matching roster with drained=true makes first recording immediate; otherwise support settles for 90 seconds. No configuration is required. See [security readiness](SECURITY_ROLLOUT_READINESS.md). |
 | `SECURITY_ROLLOUT_DRAINED` | `false` | Optional legacy diagnostic assertion, still published for old binaries. False/absent is advisory here and does not block serving, flag enables, publication or automatic activation. True plus a clean roster enables immediate recording. This does not change independent data-migration drain requirements. |
+| `METRICS_BIND_ADDR` | *(unset, disabled)* | IP socket address for the separate, unauthenticated worker metrics listener. Use `127.0.0.1:9091` for local inspection or a collector-reachable pod interface protected by NetworkPolicy. Invalid values (including empty) and bind failures log an error and leave metrics offline. See [per-pod scraping](DEPLOYMENT.md#private-worker-metrics). |
 | `INTERNAL_BIND_ADDR` | `127.0.0.1:3002` | Bind address for the private authenticated listener. Multi-replica deployments must bind it to a peer-reachable interface, such as `0.0.0.0:3002` inside a pod network. |
 | `INTERNAL_ADVERTISE_URL` | `POD_IP`, detected local IP, `HOSTNAME`, then `127.0.0.1` | Peer-reachable base URL stored in ownership records. NyxID detects a local routable IP when `POD_IP` is unset and `INTERNAL_BIND_ADDR` is non-loopback. Every generated URL uses the port from `INTERNAL_BIND_ADDR`. Set this variable to override detection with an internal pod IP or private DNS URL. Never set the public ingress URL. |
 | `INTERNAL_DISPATCH_HMAC_KEY` | legacy derivation from `ENCRYPTION_KEY`, then JWT PEM | Optional 32-byte hex override (64 hex characters) used during legacy HMAC preparation. A configured `HMAC_KEYSET_PATH` is authoritative after adoption. All replicas must retain the same final domain key; changing an override against a durable pin fails startup. |
@@ -268,7 +294,12 @@ NyxID writes a durable `usage_meter` ledger, can push finalized rows into Lago, 
 | `LAGO_API_URL` | *(empty)* | Lago API URL for the P2 sink. May include or omit `/api/v1`. |
 | `LAGO_API_KEY` | *(empty)* | Lago API bearer key for NyxID-to-Lago calls; redacted from config debug output. |
 | `LAGO_PLAN_CODE` | `starter` | Lago plan code used by owner wallet provisioning/backfill when creating the owner's subscription. |
-| `LAGO_PAYMENT_PROVIDER_CODE` | *(empty)* | Code of the Lago Stripe payment provider connection. When set, newly created Lago customers are linked to it (`sync_with_provider: true`) so `POST /api/v1/billing/topup` can generate checkout URLs. Unset leaves customers unlinked and top-ups fail with `no_linked_payment_provider`; existing customers must be linked manually in the Lago dashboard. |
+| `LAGO_PAYMENT_PROVIDER_CODE` | *(empty)* | Links newly provisioned customers to a payment provider for Lago-managed checkout. Leave unset when provisioning a Stripe purchase wallet. Legacy checkout requires a linked provider. |
+| `BILLING_STRIPE_PURCHASES` | *(empty)* | Untaxed prepayment settings as JSON: `mode`, `account_id`, `portal_configuration_id`, `offer_version`, `unit_amount_minor`, `maximum_subtotal_minor`. Unknown keys (including purchase-tax settings) are invalid. Enrollment is per wallet. See [Stripe-owned credit purchases](BILLING_OPERATIONS.md#stripe-owned-credit-purchases). |
+| `BILLING_STRIPE_PURCHASE_KEY` | *(empty)* | Stripe API credential for the configured account and mode. |
+| `BILLING_STRIPE_PURCHASE_WEBHOOK_SECRET` | *(empty)* | Endpoint signing secret for `/api/v1/webhooks/stripe-billing`. |
+| `BILLING_STRIPE_PURCHASE_PREVIOUS_WEBHOOK_SECRET` | *(empty)* | Retiring signing secret during a Stripe webhook secret rotation. |
+| `BILLING_LAGO_EXTERNAL_PURCHASE_SECRET` | *(empty)* | Shared secret for the Lago external purchase extension in addition to Lago API authentication. |
 | `LAGO_WEBHOOK_SECRET` | *(empty)* | Lago webhook verification secret for `POST /api/v1/webhooks/lago`; redacted from config debug output. Required to accept Lago-originated wallet/subscription updates. |
 | `BILLING_RECONCILE_INTERVAL_SECS` | `300` | Reconcile sweep interval. Set `0` to disable event push/reconcile sweeps. |
 | `BILLING_RATE_CACHE_TTL_SECS` | `900` | Maximum age of read-only price and per-owner tax profiles used for reservation sizing. A missing or older rate rejects a billable request before forwarding. The reconcile sweep mirrors the Lago plan's standard charges into the cache each cycle (and once at startup), so the default works when the sweep is enabled; raise it only when `BILLING_RECONCILE_INTERVAL_SECS=0`. |
@@ -374,7 +405,7 @@ X channel billing also uses these controls. With `BILLING_ENABLED=true`, configu
 
 Configure Lago to send webhooks to `<BASE_URL>/api/v1/webhooks/lago` with the same shared secret as `LAGO_WEBHOOK_SECRET`. NyxID verifies `X-Lago-Signature` over the raw request body before processing and uses `X-Lago-Unique-Key` only as metadata. Wallet events refresh the local wallet balance from Lago and clear accounted `pending_lago_debits`; subscription or entitlement events invalidate the local billing decision marker. The reconcile sweep remains enabled for missed or delayed webhooks unless `BILLING_RECONCILE_INTERVAL_SECS=0`.
 
-`POST /api/v1/billing/wallet` provisions the owner in Lago and creates a local `billing_wallet` cache idempotently. `POST /api/v1/billing/topup` creates a Lago wallet transaction, then uses Lago's documented `POST /api/v1/wallet_transactions/{lago_id}/payment_url` endpoint to obtain the provider-hosted Stripe checkout URL. Personal owners may manage their own wallet; only org admins may provision or top up an org wallet. Org members may continue consuming authorized org resources, which charge the org wallet, but cannot mutate it. NyxID never directly increments local credits; local balance changes only after Lago webhook/reconcile confirms the wallet balance.
+`POST /api/v1/billing/wallet` provisions the owner in Lago and creates a local `billing_wallet` cache idempotently. For a Stripe-enrolled wallet, `POST /api/v1/billing/topup` opens Stripe Checkout for the quoted credit quantity. After Stripe confirms the payment, NyxID settles that quantity in Lago and verifies the balance. Legacy wallets obtain their hosted checkout through Lago's `POST /api/v1/wallet_transactions/{lago_id}/payment_url`. Personal owners manage their own wallets. Organization wallet management requires org admin access.
 
 Before enabling paid top-ups for users, run a deployed sandbox verification:
 
@@ -393,6 +424,11 @@ prices with `nyxid admin billing service show <slug>` and
 [native billing reference](../skills/nyxid/references/billing.md).
 
 ## JWT
+
+Access, relay and service-account lifetimes accept integer seconds from 1 to
+86,400. Stateful refresh accepts positive, representable integer seconds. Empty
+variables use defaults and numeric values are trimmed; invalid values fail startup.
+See [Token lifecycle security](SECURITY.md#credential-lifetime-configuration-and-explicit-client-logout).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -779,6 +815,12 @@ and worker payloads at 16 MiB. Ordinary API JSON extractors retain the app-wide 
 All manual forwarding limits return the structured `request_body_too_large` error (HTTP
 413, code 11700) and state the effective byte limit.
 
+## Archive draft compatibility
+
+| Variable | Default | Description |
+|---|---|---|
+| `ZOHO_LARK_TRANSFER_PRERELEASE_DRAINED` | `false` | Acknowledge that older unreleased archive draft writers have stopped before proving matching historical transfer rows. Empty ledgers and resources with no matching legacy rows need no acknowledgement. This does not resolve ambiguous history or authorize another upload. See [Archive one Zoho Mail attachment in Lark Drive](API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive). |
+
 ## SSH Tunneling (Optional)
 
 | Variable | Default | Description |
@@ -906,7 +948,7 @@ credential is inherited or copied to the command environment. See
 
 `ALLOW_LEGACY_RECORD_READS`
 controls legacy decoding in converted contextual-encryption field adapters.
-Converted Node, MFA, saved-login and provider credential adapters consume it. Set `false` only after
+Converted Node, MFA, saved-login, provider credential and connector continuation adapters consume it. Set `false` only after
 an authenticated migration/readiness pass and coordinated old-reader/writer
 drain. A mutable database version marker cannot re-enable legacy decoding when
 this trusted setting is false. This switch does not retire unconverted fields,
@@ -945,6 +987,12 @@ turn legacy reads off. Old backups and historical KMS key versions retain their
 own decryption requirements; the currently configured KMS resource can still
 serve historical versions. See [the explicit migration API procedure](SECURITY.md#encrypted-record-migration). Verify the retained rows after every serving replica upgrades.
 
+
+### CMA covered creation evidence
+
+`CMA_CREATION_OUTCOME_EPOCH` is unset by default. When set to the current 32-digit lowercase hexadecimal CMA coverage epoch, NyxID commits the slot and its separate covered upstream idempotency key in the same transaction before first dispatch of a new slot-allocating CMA request. The key and exact wire fingerprint remain immutable across retries and across later flag changes. Existing legacy creation identities retain their original recovery behavior.
+
+Activate this writer only after every eligible NyxID and CMA reader/writer supports the covered identity, CMA's creation-outcome lookup and terminal settlement are enabled, and its coverage epoch and deployment fingerprint match the catalog execution target. Wait until the configured first covered UTC day. Disable the environment setting to stop new covered writes while retaining recovery of existing covered requests. The reservation recovery worker and owner cancellation use the original saved identity and never release unknown outcomes from operation status or inventory absence.
 
 ### CMA Sandbox prepaid admission
 
@@ -1045,3 +1093,40 @@ private maps are retained only when upload is configured or
 `sourceMappingURL`. The frontend image publication workflow passes optional
 GitHub secret `CRASH_ARTIFACTS_SENTRY` as BuildKit `crash_artifacts_sentry`.
 Missing/empty secrets perform no upload or uploader dependency installation.
+### Organization credit funding
+
+`experimental:org-credit-funding` defaults off. Enable it only after the
+`billing:org-credit-funding-v1` capability is serving across the full fleet.
+Grant and schedule authoring requires the same readiness before persisting
+`allow_org_transfer=true`. Existing grants and schedules remain opt-out.
+
+`LAGO_WALLET_TRANSFER_CAPABILITY=disabled|v1` defaults to disabled. The v1
+setting requires the pinned provider extension, including atomic purchased
+transfer and explicit purchase-lot expiry support. Wallet transfer submission
+returns code 13600 (`credit_transfer_unsupported`) on the default provider.
+Keep the upgraded readers, workers and provider available until outstanding
+operations settle and retained transfer purchase lots can continue to expire.
+
+Linked funding allows multiple pending member offers but only one active or paused sponsor per organization and one live offer per donor/organization pair. Each party may pause independently.
+
+### Invoice SGD presentation
+
+- `BILLING_FX_MAX_AGE_DAYS` (default `90`): technical maximum age in days of an
+  eligible USD/SGD rate relative to the invoice UTC issuing date. Invalid values
+  fail startup configuration parsing. Automatic
+  snapshots wait until issuing date + one day + the constant three-day
+  `FX_SNAPSHOT_GRACE_DAYS`; rates created at or after that cutoff are excluded.
+- `BILLING_SG_GST_TAX_CODES` (default `sg_gst_9`): comma-separated applied invoice
+  tax codes eligible for SGD presentation when their tax amount is positive.
+  This does not assign taxes or infer exemptions from a customer's tax ID.
+- `BILLING_SG_ENTITY_CODES` (default empty): optional comma-separated Lago
+  `billing_entity_code` allowlist. Empty skips entity-code narrowing.
+- `LAGO_FILE_ORIGIN_ALLOWLIST` (default empty): additional trusted PDF origins
+  as absolute HTTP(S) URLs. Exact scheme/host/port comparison also allows the
+  `LAGO_API_URL` origin. Explicitly list the storage origin for Lago ActiveStorage
+  redirects to S3/GCS; no storage origin is discovered automatically. At most
+  three manual redirects validate each exact origin (including scheme) before
+  contact, sharing one 15-second deadline. Requests send no credentials/cookies;
+  URLs, Locations and query strings are never logged.
+
+See [the governing FX and PDF policy](BILLING_OPERATIONS.md#sgd-equivalent-summary-and-exchange-rates).

@@ -257,6 +257,7 @@ class GateReuseTests(unittest.TestCase):
             ".github/workflows/ci.yml": True,
             ".github/actions/ci-rust-cache/action.yml": True,
             ".github/scripts/ci_gate_reuse.py": True,
+            ".github/scripts/ubuntu-apt-acquire.sh": True,
             ".github/CODEOWNERS": True,
             "Cargo.toml": True,
             "Cargo.lock": True,

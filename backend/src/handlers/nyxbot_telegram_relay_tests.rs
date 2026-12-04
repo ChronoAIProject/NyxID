@@ -152,11 +152,11 @@ async fn quoted_files_stay_out_of_gateway_payload_but_reach_the_owner_turn() {
         .insert(row.channel_bot_id.clone(), telegram.uri());
     let _origin = TelegramOrigin(row.channel_bot_id.clone());
     for (id, bytes, count) in [
-        ("own-file", "Complete sending message file.", 1),
+        ("own-file", "Complete sending message file.", 2),
         (
             "quoted-file",
             "Complete quoted file.\nLast line survives.",
-            2,
+            3,
         ),
     ] {
         Mock::given(method("GET"))
@@ -277,6 +277,27 @@ async fn quoted_files_stay_out_of_gateway_payload_but_reach_the_owner_turn() {
         assert!(body_text(response).await.contains("Here is your answer"));
         let captured = calls.lock().await;
         assert_eq!(captured.len(), if own { 2 } else { 1 });
+        let contexts = super::turn_context_tests::contexts(captured.last().unwrap());
+        assert_eq!(
+            contexts[0]["source_message"],
+            json!({
+                "platform_message_id":message_id.to_string(),"platform_chat_id":"7"
+            })
+        );
+        let listing = captured.last().unwrap()["input"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("Message attachments ("))
+            .unwrap()
+            .split_once("): ")
+            .unwrap()
+            .1;
+        let listed: Vec<Value> = serde_json::from_str(listing).unwrap();
+        assert_eq!(listed.len(), usize::from(own) + 1);
+        for item in listed {
+            assert_eq!(item["source_event_id"], contexts[0]["source_event_id"]);
+        }
         let model_input = captured.last().unwrap().to_string();
         assert!(model_input.contains("quoted.txt"));
         assert!(model_input.contains("Destination: Telegram."));
@@ -297,7 +318,8 @@ async fn quoted_files_stay_out_of_gateway_payload_but_reach_the_owner_turn() {
         let latest = uploads
             .iter()
             .max_by_key(|upload| upload.created_at)
-            .unwrap();
+            .unwrap()
+            .clone();
         assert!(model_input.contains(&latest.id));
         let messages = engine::messages(&state.db, OWNER, &latest.conversation_id, 50, None)
             .await
@@ -319,6 +341,63 @@ async fn quoted_files_stay_out_of_gateway_payload_but_reach_the_owner_turn() {
             .await
             .unwrap();
             assert_eq!(bytes, b"Complete quoted file.\nLast line survives.");
+        }
+        if own {
+            settle(&state, &latest.conversation_id).await;
+            let request: engine::TurnRequest = serde_json::from_value(json!({
+                "conversation_id":latest.conversation_id,"text":"Ongoing owner work"
+            }))
+            .unwrap();
+            let blocked = engine::begin_turn(&state.db, OWNER, &request, &state.encryption_keys)
+                .await
+                .unwrap();
+            let queued_id = Uuid::new_v4().to_string();
+            let mut queued_source = source.clone();
+            queued_source.id = queued_id.clone();
+            queued_source.platform_message_id = Some("103".into());
+            state
+                .db
+                .collection::<crate::models::channel_message::ChannelMessage>(
+                    crate::models::channel_message::COLLECTION_NAME,
+                )
+                .insert_one(queued_source)
+                .await
+                .unwrap();
+            let mut queued_body =
+                event("Process this file after the current work", "7", &queued_id);
+            queued_body["event_context"]["activity"]
+                .as_object_mut()
+                .unwrap()
+                .remove("telegram_input");
+            queued_body["event_context"]["activity"]["source"]["route_id"] = json!(row.route_id);
+            queued_body["event_context"]["activity"]["conversation"]["id"] = json!("7");
+            assert_eq!(
+                respond(&state, &agent_key, &queued_body, &queued_id)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            let queued = engine::get(&state.db, OWNER, &latest.conversation_id)
+                .await
+                .unwrap();
+            assert_eq!(queued.pending_events.len(), 1);
+            let context = &queued.pending_events[0].channel_contexts[0];
+            assert!(context.source_attachment_ids.is_empty());
+            assert!(
+                !bson::to_document(context)
+                    .unwrap()
+                    .contains_key("source_attachment_ids")
+            );
+            assert_eq!(
+                serde_json::to_value(context.source_message.as_ref().unwrap()).unwrap(),
+                json!({
+                    "platform_message_id":"103","platform_chat_id":"7"
+                })
+            );
+            assert_eq!(
+                queued.active_turn.as_ref().unwrap().turn_id,
+                blocked.active_turn.as_ref().unwrap().turn_id
+            );
         }
     }
     model.abort();
@@ -424,20 +503,53 @@ async fn exact_group_route(same_key: bool, org: bool) {
     } else {
         &other_key.id
     };
-    let exact = channel_routing_service::create_conversation(
-        &state.db,
-        &bot.user_id,
-        Some(&bot.id),
-        &bot.platform,
-        "-100200",
-        "group",
-        None,
-        selected_key,
-        false,
-        false,
+    use crate::handlers::channel_conversations as conversations;
+    use crate::test_utils::test_auth_user;
+    let (_, Json(exact)) = Box::pin(conversations::create_conversation(
+        State(state.clone()),
+        test_auth_user(OWNER),
+        Default::default(),
+        Json(
+            serde_json::from_value(json!({
+                "channel_bot_id": bot.id, "platform_conversation_id": "-100200",
+                "platform_conversation_type": "group", "agent_api_key_id": selected_key,
+                "target_org_id": row.bot_owner_id,
+            }))
+            .unwrap(),
+        ),
+    ))
+    .await
+    .unwrap();
+    let warning = if same_key {
+        json!("telegram_group_route_outside_source")
+    } else {
+        Value::Null
+    };
+    assert_eq!(
+        serde_json::to_value(&exact).unwrap()["route_warning"],
+        warning
+    );
+    let list = conversations::list_conversations(
+        State(state.clone()),
+        test_auth_user(OWNER),
+        axum::extract::Query(conversations::ListConversationsQuery {
+            bot_id: Some(bot.id.clone()),
+            org_id: row.bot_owner_id.clone(),
+        }),
     )
     .await
     .unwrap();
+    for item in &list.conversations {
+        let expected = if item.id == exact.id {
+            &warning
+        } else {
+            &Value::Null
+        };
+        assert_eq!(
+            &serde_json::to_value(item).unwrap()["route_warning"],
+            expected
+        );
+    }
     let bots = state
         .db
         .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME);
@@ -541,6 +653,66 @@ async fn exact_group_route(same_key: bool, org: bool) {
             .contains("Conversation Routes")
     );
     assert!(health.recommended_action_text.contains(&exact.id));
+    if same_key {
+        let Json(updated) = Box::pin(conversations::update_conversation(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            Path(exact.id.clone()),
+            Json(serde_json::from_value(json!({"agent_api_key_id": other_key.id})).unwrap()),
+        ))
+        .await
+        .unwrap();
+        assert!(
+            serde_json::to_value(&updated)
+                .unwrap()
+                .get("route_warning")
+                .is_none()
+        );
+        let Json(updated) = Box::pin(conversations::update_conversation(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            Path(exact.id.clone()),
+            Json(
+                serde_json::from_value(json!({"agent_api_key_id": row.route_api_key_id})).unwrap(),
+            ),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&updated).unwrap()["route_warning"],
+            warning
+        );
+    }
+    if same_key && org {
+        use crate::models::org_membership::{COLLECTION_NAME, OrgRole};
+        for role in [OrgRole::Member, OrgRole::Viewer] {
+            let actor = Uuid::new_v4().to_string();
+            state
+                .db
+                .collection(COLLECTION_NAME)
+                .insert_one(crate::test_utils::test_membership(
+                    &bot.user_id,
+                    &actor,
+                    role,
+                    None,
+                ))
+                .await
+                .unwrap();
+            let Json(item) = conversations::get_conversation(
+                State(state.clone()),
+                test_auth_user(&actor),
+                Path(exact.id.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(
+                serde_json::to_value(item)
+                    .unwrap()
+                    .get("route_warning")
+                    .is_none()
+            );
+        }
+    }
     model.abort();
     state.db.drop().await.unwrap();
 }
@@ -1039,3 +1211,6 @@ async fn telegram_group_redelivery_preserves_native_event_and_bot_diagnostics() 
     model.abort();
     db.drop().await.unwrap();
 }
+
+#[path = "nyxbot_telegram_media_refusal_tests.rs"]
+mod media_refusal;

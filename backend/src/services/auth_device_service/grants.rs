@@ -271,7 +271,8 @@ pub(super) async fn expire(
         .await?;
     if let Some(row) = claimed {
         if let Some(id) = row.approved_session_id.as_deref() {
-            token_service::revoke_session(db, id, None).await?;
+            token_service::revoke_session(db, id, token_service::RevocationReason::Security, None)
+                .await?;
         }
         if let Some(grant) = row.agent_key_grant {
             credentials::revoke(

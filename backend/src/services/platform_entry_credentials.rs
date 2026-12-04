@@ -106,6 +106,15 @@ impl EntryCredentialSnapshot {
             .await?
             .ok_or_else(changed)?;
         let provider_id = provider.get_str("_id").map_err(|_| changed())?;
+        if provider.contains_key("apex_profile")
+            || connection
+                .oauth_app_observation
+                .as_ref()
+                .and_then(|o| o.issuing_app.as_ref())
+                .is_some()
+        {
+            return Err(changed());
+        }
         if connection.credential_type != "oauth2"
             || connection.status != "active"
             || connection.provider_config_id.as_deref() != Some(provider_id)

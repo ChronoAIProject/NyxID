@@ -44,10 +44,28 @@ pub enum TurnOrigin {
     Trigger,
 }
 
+/// Display-only identity for a channel setup notice. Kept out of model input.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChannelBotNotice {
+    pub kind: String,
+    pub platform: String,
+    pub bot_label: Option<String>,
+    pub bot_username: Option<String>,
+    pub agent: Option<String>,
+}
+
+impl std::fmt::Debug for ChannelBotNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChannelBotNotice([REDACTED])")
+    }
+}
+
 /// A server-authored wake-up item waiting for the agent's next event turn.
 /// `text` is NyxID-authored and bounded; it never carries secrets.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AgentEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_bot: Option<Box<ChannelBotNotice>>,
     /// Producer's authority for a delegated result. A personal producer records the actor as owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_owner_id: Option<String>,
@@ -118,6 +136,12 @@ pub struct AgentEvent {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChannelTurnContext {
+    /// Native identifiers captured from the exact verified inbound source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_message: Option<ChannelSourceMessage>,
+    /// Exact earlier-bound channel uploads; private input metadata, never rendered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_attachment_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_guest: Option<super::channel_guest_access::GuestTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +165,22 @@ pub struct ChannelTurnContext {
     pub sender_kind: super::channel_thread::ThreadSenderKind,
     pub guest: bool,
     pub original_message: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChannelSourceMessage {
+    #[serde(default)]
+    pub platform_message_id: String,
+    #[serde(default)]
+    pub platform_chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_thread_id: Option<String>,
+}
+
+impl std::fmt::Debug for ChannelSourceMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChannelSourceMessage([REDACTED])")
+    }
 }
 
 impl std::fmt::Debug for AgentEvent {
@@ -301,7 +341,7 @@ pub struct TurnActivity {
     /// `running`, `completed`, or `error`.
     pub status: String,
     #[serde(default)]
-    pub failure: Option<ToolFailure>,
+    pub failure: Option<ActivityFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_recovery: Option<MemoryRecovery>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
@@ -344,6 +384,23 @@ pub struct ActivityExecution {
     pub turn_id: String,
     pub activity_id: String,
     pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActivityFailure {
+    #[serde(flatten)]
+    pub classification: ToolFailure,
+    /// Fixed provider diagnostic text, with all request and response values removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_detail: Option<String>,
+}
+
+impl std::ops::Deref for ActivityFailure {
+    type Target = ToolFailure;
+
+    fn deref(&self) -> &ToolFailure {
+        &self.classification
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -449,6 +506,12 @@ pub struct EngineWorkerInstance {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StreamReply {
+    /// Actual producing request; absence is the retained foreground expectation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_key: Option<String>,
+    /// Exact retained permission identity; absent on ordinary/historical streams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_authority: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream: Option<SubscriberCheckpoint>,
     pub message_id: String,
@@ -479,7 +542,27 @@ pub struct OutputPartLength {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackgroundRefusal {
+    pub window_key: String,
+    pub status: u16,
+    pub code: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActiveTurn {
+    /// Server-authored scope survives event drift and an authorized foreground downgrade.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub execution_permission_resume: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_refusal: Option<BackgroundRefusal>,
+    /// Durable provisional unsent IDs, retained across a later batch expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_local_retirements: Option<Vec<String>>,
+    /// Only an observed, fenced whole-batch expiry makes delivery exclusive.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub execution_local_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_task_source: Option<super::assistant_group_task::ProposalSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_guest: Option<super::channel_guest_access::GuestTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -683,6 +766,9 @@ pub struct ExecutionAttempt {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestartAdmission {
+    /// A fenced local terminal disposition; retained material cannot be replayed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_recovery_unavailable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continued_after_restart: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -737,6 +823,8 @@ pub struct ThreadSecretFence {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReattachWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_authority: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub channel_capacity_retry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -880,8 +968,35 @@ pub enum TitleSource {
     User,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GallerySkillState {
+    Queued,
+    Admitted,
+    Cancelled,
+    Unavailable,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GallerySkillLaunch {
+    pub slug: String,
+    pub reference: super::catalog_skill_revision::SkillReference,
+    pub state: GallerySkillState,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GallerySkillsetLaunch {
+    pub slug: String,
+    pub reference: super::ornn_skillset::SkillsetReference,
+    pub state: GallerySkillState,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AssistantConversation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gallery_skill: Option<GallerySkillLaunch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gallery_skillset: Option<GallerySkillsetLaunch>,
     /// A visitor session belongs to one provider consent. Owner homes use
     /// per-turn provenance and never acquire this whole-conversation parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1023,6 +1138,9 @@ pub struct AssistantConversation {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct InstructionBinding {
+    /// Initial instructions plus accepted text inputs in this live session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_input_chars: Option<u32>,
     pub session_id: String,
     pub fingerprint: String,
     /// None when adopting a legacy session whose initial context had no marker.

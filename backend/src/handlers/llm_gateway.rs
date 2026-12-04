@@ -744,6 +744,7 @@ async fn llm_proxy_request_inner(
             &mut target,
             &request_method_str,
             &dispatch_path,
+            None,
             query.as_deref(),
             &dispatch_body,
             &permission_headers,
@@ -860,7 +861,7 @@ async fn llm_proxy_request_inner(
                 .await
                 .inspect_err(|error| request_audit.admission_error(error))?
         };
-    let billing_ctx = billing_ctx
+    let mut billing_ctx = billing_ctx
         .with_assistant_payer(auth_user.assistant_chat.as_deref())
         .with_assistant_provenance(
             auth_user.assistant_turn_fence.is_some(),
@@ -873,12 +874,26 @@ async fn llm_proxy_request_inner(
             ),
         )
         .with_operation(priced_operation.as_deref())
-        .with_request_body(Some(&body_bytes));
+        .with_llm_request_bound(
+            &request_method_str,
+            &operation_path,
+            Some(&body_bytes),
+            None,
+            state.config.llm_max_body_size,
+        );
+    billing_ctx.capture_requested_model(&body_bytes);
+    let concurrency = crate::services::service_concurrency_service::acquire(
+        &state.db,
+        &target.service,
+        &auth_user.user_id.to_string(),
+    )
+    .await?;
     let metered = state
         .billing
         .open(&billing_ctx)
         .await
-        .inspect_err(|error| request_audit.admission_error(error))?;
+        .inspect_err(|error| request_audit.admission_error(error))?
+        .with_hold_lease(&state.db);
 
     // Preserve selected credentials and Codex bearer synthesis. The shared
     // helper admits optional legacy tokens only for automatic no-auth routes.
@@ -928,12 +943,6 @@ async fn llm_proxy_request_inner(
 
     // OpenAI Codex: use the specialized HTTP SSE transport with Responses API
     // translation and Codex-specific headers.
-    let concurrency = crate::services::service_concurrency_service::acquire(
-        &state.db,
-        &target.service,
-        &auth_user.user_id.to_string(),
-    )
-    .await?;
     let egress_guard = assistant_decision
         .admission
         .as_ref()
@@ -1744,6 +1753,7 @@ async fn gateway_provider_request(
             &mut target,
             "POST",
             &final_path,
+            None,
             query.as_deref(),
             final_body_bytes.as_deref().unwrap_or_default(),
             &permission_headers,
@@ -1860,7 +1870,7 @@ async fn gateway_provider_request(
                 .await
                 .inspect_err(|error| request_audit.admission_error(error))?
         };
-    let billing_ctx = billing_ctx
+    let mut billing_ctx = billing_ctx
         .with_assistant_payer(auth_user.assistant_chat.as_deref())
         .with_assistant_provenance(
             auth_user.assistant_turn_fence.is_some(),
@@ -1873,12 +1883,26 @@ async fn gateway_provider_request(
             ),
         )
         .with_operation(priced_operation.as_deref())
-        .with_request_body(Some(&body_bytes));
+        .with_llm_request_bound(
+            "POST",
+            &requested_path,
+            Some(&body_bytes),
+            None,
+            state.config.llm_max_body_size,
+        );
+    billing_ctx.capture_requested_model(&body_bytes);
+    let concurrency = crate::services::service_concurrency_service::acquire(
+        &state.db,
+        &target.service,
+        &auth_user.user_id.to_string(),
+    )
+    .await?;
     let metered = state
         .billing
         .open(&billing_ctx)
         .await
-        .inspect_err(|error| request_audit.admission_error(error))?;
+        .inspect_err(|error| request_audit.admission_error(error))?
+        .with_hold_lease(&state.db);
 
     // Match the provider route: selected credentials stay on their existing
     // path; automatic no-auth routes can add optional legacy provider tokens.
@@ -1968,12 +1992,6 @@ async fn gateway_provider_request(
 
     // OpenAI Codex: use the specialized HTTP SSE transport and preserve query
     // parameters on the translated request.
-    let concurrency = crate::services::service_concurrency_service::acquire(
-        &state.db,
-        &target.service,
-        &auth_user.user_id.to_string(),
-    )
-    .await?;
     let egress_guard = assistant_decision
         .admission
         .as_ref()
@@ -2979,17 +2997,20 @@ pub(super) async fn preflight_llm_deny_before_resolution(
     // before approvals, billing and dispatch. Checking here would use the
     // catalog-only identity and intersect sibling connections' scopes.
     let operation = operation_descriptor::build_llm_descriptor(method_str, path, body);
-    let denied = approval_service::evaluate_deny_only(
+    // Every admitted effect below passes the full approval evaluator. This
+    // preflight may reject Deny, but must let an explicit Ask reach that gate.
+    let policy = approval_service::resolve_org_aware_approval(
         &state.db,
         &approval_owner_user_id,
         &hint.service_owner_id,
         &hint.service_id,
         &operation,
         hint.is_auto_connected,
+        auth_user.api_key_id.as_deref(),
     )
     .await?;
 
-    if denied {
+    if policy.effect == crate::models::service_approval_config::ApprovalEffect::Deny {
         crate::services::assistant_model_observer::denied_before_resolution(
             state,
             auth_user,
@@ -3078,6 +3099,7 @@ pub(super) async fn check_llm_approval_descriptor(
         auth_user.auth_method == crate::mw::auth::AuthMethod::Session,
         is_auto_connected,
         auth_user.assistant_chat.as_deref(),
+        auth_user.api_key_id.as_deref(),
     )
     .await?;
 
@@ -3087,10 +3109,24 @@ pub(super) async fn check_llm_approval_descriptor(
         service_id,
         approval_outcome,
     );
-    crate::services::agent_operation_scope_service::check_guest_approval(
+    if let Err(error) = crate::services::agent_operation_scope_service::check_guest_approval(
         operation_guest,
         &approval_outcome,
-    )?;
+    ) {
+        if !matches!(approval_outcome, approval_service::ApprovalOutcome::Denied) {
+            Box::pin(crate::services::guest_approval_refusal_service::record(
+                &state.db,
+                auth_user.assistant_chat.as_deref(),
+                connection_id,
+                service_id,
+                service_name,
+                &operation,
+                &approval_outcome,
+            ))
+            .await;
+        }
+        return Err(error);
+    }
     let pending = match approval_outcome {
         approval_service::ApprovalOutcome::Allowed { .. } => return Ok(automatic),
         approval_service::ApprovalOutcome::Denied => {
@@ -3119,6 +3155,8 @@ pub(super) async fn check_llm_approval_descriptor(
         &operation,
         pending.resolution.grant_scope.clone(),
     );
+    request_operation.fresh_decision = pending.resolution.fresh_decision;
+    request_operation.caller_api_key_id = auth_user.api_key_id.clone();
     request_operation.org_policy = pending.resolution.policy_stamp();
     request_operation.assistant_group = crate::services::org_group_service::approval_binding(
         &state.db,
@@ -3160,6 +3198,17 @@ pub(super) async fn check_llm_approval_descriptor(
                 &state.config.frontend_url,
             )
         })?;
+    approval_service::recheck_after_decision(
+        &state.db,
+        &approval_owner_user_id,
+        owner_for_resolution,
+        service_id,
+        &operation,
+        is_auto_connected,
+        auth_user.api_key_id.as_deref(),
+        &approval_request.approval_mode,
+    )
+    .await?;
     if let Some(chat) = auth_user.assistant_chat.as_deref() {
         crate::services::assistant_invocation_service::revalidate_after_approval(&state.db, chat)
             .await?;
@@ -3621,6 +3670,7 @@ mod tests {
         let mut service = crate::models::downstream_service::test_helpers::dummy_service();
         service.requires_user_credential = true;
         let target = crate::services::proxy_service::ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,

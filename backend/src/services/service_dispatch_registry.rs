@@ -31,6 +31,7 @@ enum AdmissionState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Policy {
     Cma,
+    Apex,
 }
 
 #[derive(PartialEq, Eq)]
@@ -61,6 +62,9 @@ impl Binding {
 }
 
 fn policy_for(target: &ProxyTarget) -> Option<Policy> {
+    if target.apex_binding.is_some() {
+        return Some(Policy::Apex);
+    }
     match target.catalog_slug.as_deref() {
         Some("cma") => Some(Policy::Cma),
         _ => None,
@@ -93,10 +97,17 @@ pub(crate) async fn admit(
             state: AdmissionState::Unprotected,
         });
     };
-    let canonical = super::proxy_authorization::CanonicalPath::from_mcp_built(path)?;
     let headers = prepare_headers()?;
     let binding = Binding::current(target, caller)?;
     let guard: Box<dyn ServiceDispatchGuard> = match policy {
+        Policy::Apex => Box::new(super::apex_oauth_service::ApexDispatchGuard::new(
+            db,
+            target,
+            method,
+            query,
+            body,
+            unsupported_transport,
+        )?),
         Policy::Cma => Box::new(
             super::assistant_cma_admission::admit(
                 db,
@@ -107,7 +118,7 @@ pub(crate) async fn admit(
                 personal,
                 target,
                 method,
-                &canonical.as_policy_path(),
+                path,
                 query,
                 body,
                 &headers,
@@ -277,6 +288,7 @@ mod tests {
         service.base_url = base_url.clone();
         service.slug = "connection-alias".into();
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: Some("cma".into()),
             execution_request: None,

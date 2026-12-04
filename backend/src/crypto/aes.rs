@@ -316,7 +316,7 @@ impl EncryptionKeys {
     /// after use.
     ///
     /// Output: `0x02 || kek_id(1) || wrapped_dek_len(2 BE) || wrapped_dek(N) || data_nonce(12) || data_ciphertext || data_tag(16)`
-    pub async fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, AppError> {
+    pub(super) async fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, AppError> {
         // Generate random 32-byte DEK
         let mut dek = Zeroizing::new([0u8; 32]);
         rand::thread_rng().fill_bytes(dek.as_mut());
@@ -362,7 +362,7 @@ impl EncryptionKeys {
     /// Used by the OAuth broker to bind each `refresh_token_encrypted` blob
     /// to its owning `binding_hash`, preventing ciphertext-substitution
     /// attacks from a database-write adversary.
-    pub async fn encrypt_with_aad(
+    pub(super) async fn encrypt_with_aad(
         &self,
         plaintext: &[u8],
         aad: &[u8],
@@ -418,14 +418,14 @@ impl EncryptionKeys {
     /// 3. Try v0 (raw `nonce || ciphertext || tag`) with current key
     /// 4. Try v0 with previous key
     /// 5. Return error if all fail
-    pub async fn decrypt(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    pub(super) async fn decrypt(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, AppError> {
         self.decrypt_with_aad(ciphertext, &[]).await
     }
 
     /// Like `decrypt` but verifies the ciphertext was produced with the same
     /// `aad`. Returns an error if AAD doesn't match (indistinguishable from
     /// any other tag failure to the caller -- by design).
-    pub async fn decrypt_with_aad(
+    pub(super) async fn decrypt_with_aad(
         &self,
         ciphertext: &[u8],
         aad: &[u8],
@@ -606,14 +606,18 @@ impl EncryptionKeys {
     /// Authenticates the data before returning, including when already wrapped
     /// with the current KEK. For an AAD-bound legacy field use
     /// `rewrap_with_aad` with its original binding.
-    pub async fn rewrap(&self, ciphertext: &[u8]) -> Result<Vec<u8>, AppError> {
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "Exercised by the unbound v2 codec tests")
+    )]
+    async fn rewrap(&self, ciphertext: &[u8]) -> Result<Vec<u8>, AppError> {
         self.rewrap_with_aad(ciphertext, &[]).await
     }
 
     /// Rewrap a legacy v2 envelope after authenticating its original AAD.
     /// This method does not change the field's binding contract or convert it
     /// to a contextual envelope; readiness requires successful authentication.
-    pub async fn rewrap_with_aad(
+    pub(super) async fn rewrap_with_aad(
         &self,
         ciphertext: &[u8],
         aad: &[u8],
@@ -773,7 +777,7 @@ fn decrypt_raw_with_aad(
 ///
 /// Returns: `nonce || ciphertext || tag` (all concatenated).
 #[cfg(test)]
-pub fn encrypt(plaintext: &[u8], key: &[u8]) -> Result<Vec<u8>, AppError> {
+fn encrypt(plaintext: &[u8], key: &[u8]) -> Result<Vec<u8>, AppError> {
     if key.len() != 32 {
         return Err(AppError::Internal(
             "AES key must be exactly 32 bytes".to_string(),
@@ -803,7 +807,7 @@ pub fn encrypt(plaintext: &[u8], key: &[u8]) -> Result<Vec<u8>, AppError> {
 ///
 /// Expects the input to be `nonce (12 bytes) || ciphertext || tag`.
 #[cfg(test)]
-pub fn decrypt(ciphertext: &[u8], key: &[u8]) -> Result<Zeroizing<Vec<u8>>, AppError> {
+fn decrypt(ciphertext: &[u8], key: &[u8]) -> Result<Zeroizing<Vec<u8>>, AppError> {
     if key.len() != 32 {
         return Err(AppError::Internal(
             "AES key must be exactly 32 bytes".to_string(),
@@ -903,6 +907,7 @@ mod tests {
             contextual_record_writes: cfg!(test),
             rate_limit_per_second: 10,
             rate_limit_burst: 30,
+            cma_creation_outcome_epoch: None,
             platform_service_rate_limit_per_second: 2,
             platform_service_rate_limit_burst: 10,
             trusted_proxy_ips: vec![],
@@ -921,6 +926,7 @@ mod tests {
             telemetry_host: None,
             share_analytics: false,
             cookie_domain: None,
+            browser_sso: Default::default(),
             telegram_bot_token: None,
             telegram_webhook_secret: None,
             telegram_webhook_url: None,
@@ -978,6 +984,7 @@ mod tests {
             node_max_ws_connections: 100,
             node_max_stream_duration_secs: 300,
             node_hmac_signing_enabled: true,
+            zoho_lark_transfer_prerelease_drained: false,
             proxy_max_body_size: 100 * 1024 * 1024,
             llm_max_body_size: 10 * 1024 * 1024,
             proxy_stream_idle_timeout_secs: 60,
@@ -1013,11 +1020,17 @@ mod tests {
             cloud_response_cache_max_entries: 256,
             billing_enabled: false,
             billing_allocations_enabled: false,
+            billing_stripe_purchases: None,
             lago_api_url: None,
+            lago_wallet_transfer_v1: false,
             lago_api_key: None,
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,
             lago_webhook_secret: None,
+            billing_fx_max_age_days: 90,
+            billing_sg_gst_tax_codes: vec!["sg_gst_9".into()],
+            billing_sg_entity_codes: vec![],
+            lago_file_origin_allowlist: vec![],
             billing_reconcile_interval_secs: 300,
             billing_rate_cache_ttl_secs: 900,
             billing_reservation_abandon_secs: 600,

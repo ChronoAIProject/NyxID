@@ -68,6 +68,7 @@ impl ProxyBody {
 
 /// Result of resolving a proxy target.
 pub struct ProxyTarget {
+    pub(crate) apex_binding: Option<super::apex_oauth_service::ApexBinding>,
     /// Server-resolved catalog identity; absent only for custom endpoints.
     /// A missing catalog row or failed lookup must fail resolution.
     pub catalog_slug: Option<String>,
@@ -597,6 +598,15 @@ pub(crate) fn build_effective_outbound_headers(
     // caller, catalog default, delegated credential or node route may supply it.
     outbound_headers
         .retain(|(name, _)| !name.eq_ignore_ascii_case(super::resource_request_proof::HEADER));
+    if let Some(binding) = &target.apex_binding {
+        outbound_headers.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case(super::apex_oauth_service::API_KEY_HEADER)
+        });
+        outbound_headers.push((
+            super::apex_oauth_service::API_KEY_HEADER.into(),
+            binding.api_key.to_string(),
+        ));
+    }
     outbound_headers
 }
 
@@ -1375,6 +1385,9 @@ pub(crate) fn prepare_node_request(
     extra_outbound_headers: &[(String, String)],
 ) -> AppResult<PreparedNodeRequest> {
     target.require_credential_materialized()?;
+    if target.apex_binding.is_some() {
+        return Err(super::apex_oauth_service::reconnect());
+    }
     super::lark_attachment_tool::refuse_reserved_path(path)?;
     let mut node_delegated = delegated.to_vec();
     extend_with_path_credential(&mut node_delegated, target);
@@ -1478,6 +1491,7 @@ pub async fn resolve_admin_proxy_target(
 
     if service.auth_method == "none" {
         return Ok(ProxyTarget {
+            apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,
@@ -1508,6 +1522,7 @@ pub async fn resolve_admin_proxy_target(
     let credential = decrypt_master_credential_string(encryption_keys, &authorized).await?;
 
     Ok(ProxyTarget {
+        apex_binding: None,
         catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
         catalog_slug: Some(service.slug.clone()),
         execution_request: None,
@@ -1604,6 +1619,7 @@ pub async fn resolve_curation_proxy_target(
     };
     Ok((
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,
@@ -1724,6 +1740,7 @@ pub async fn resolve_proxy_target(
         let catalog_default_headers = CatalogHeaders::load(Some(encryption_keys), &service).await?;
         let ws_frame_injections = service.ws_frame_injections.clone();
         return Ok(ProxyTarget {
+            apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,
@@ -1779,6 +1796,7 @@ pub async fn resolve_proxy_target(
     let catalog_default_headers = CatalogHeaders::load(Some(encryption_keys), &service).await?;
     let ws_frame_injections = service.ws_frame_injections.clone();
     Ok(ProxyTarget {
+        apex_binding: None,
         catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
         catalog_slug: Some(service.slug.clone()),
         execution_request: None,
@@ -1812,6 +1830,7 @@ pub(crate) async fn resolve_catalog_platform_target(
     if super::platform_key_service::no_auth_platform_service(&service) {
         super::platform_key_service::require(db, &service, owner_id).await?;
         return Ok(ProxyTarget {
+            apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,
@@ -1842,6 +1861,7 @@ pub(crate) async fn resolve_catalog_platform_target(
     service.auth_key_name = auth_key_name.clone();
     service.requires_user_credential = false;
     Ok(ProxyTarget {
+        apex_binding: None,
         catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
         catalog_slug: Some(service.slug.clone()),
         execution_request: None,
@@ -1949,6 +1969,7 @@ pub async fn resolve_proxy_target_lenient(
         let ws_frame_injections = service.ws_frame_injections.clone();
         return Ok((
             ProxyTarget {
+                apex_binding: None,
                 catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(
                     &service,
                 ),
@@ -2028,6 +2049,7 @@ pub async fn resolve_proxy_target_lenient(
     let ws_frame_injections = service.ws_frame_injections.clone();
     Ok((
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,
@@ -2124,6 +2146,7 @@ async fn lookup_service_pool_member(
 
 #[derive(Clone, Copy)]
 pub struct ProxyExecutionContext<'a> {
+    pool: bool,
     assistant_chat: Option<&'a super::assistant_acknowledgement_service::ChatAuthority>,
     shared_access: Option<&'a super::shared_agent_service::RequestAccess>,
     pub connection_expiry_notifier: Option<&'a ConnectionExpiryNotifier>,
@@ -2131,6 +2154,10 @@ pub struct ProxyExecutionContext<'a> {
 }
 
 impl<'a> ProxyExecutionContext<'a> {
+    pub(crate) fn with_pool(mut self) -> Self {
+        self.pool = true;
+        self
+    }
     pub fn with_assistant_chat(
         mut self,
         chat: Option<&'a super::assistant_acknowledgement_service::ChatAuthority>,
@@ -2150,6 +2177,7 @@ impl<'a> ProxyExecutionContext<'a> {
         platform_user_rate_limit: crate::mw::rate_limit::PlatformUserRateLimitPolicy,
     ) -> Self {
         Self {
+            pool: false,
             connection_expiry_notifier,
             platform_user_rate_limit,
             shared_access: None,
@@ -2160,6 +2188,7 @@ impl<'a> ProxyExecutionContext<'a> {
 
 #[derive(Clone, Copy)]
 struct ProxyCredentialResolution<'a> {
+    pool: bool,
     assistant_chat: Option<&'a super::assistant_acknowledgement_service::ChatAuthority>,
     shared_access: Option<&'a super::shared_agent_service::RequestAccess>,
     connection_expiry_notifier: Option<&'a ConnectionExpiryNotifier>,
@@ -2171,6 +2200,7 @@ struct ProxyCredentialResolution<'a> {
 impl<'a> ProxyCredentialResolution<'a> {
     fn materialize(context: ProxyExecutionContext<'a>) -> Self {
         Self {
+            pool: context.pool,
             shared_access: context.shared_access,
             assistant_chat: context.assistant_chat,
             connection_expiry_notifier: context.connection_expiry_notifier,
@@ -2182,6 +2212,7 @@ impl<'a> ProxyCredentialResolution<'a> {
 
     fn read_only_snapshot() -> Self {
         Self {
+            pool: false,
             shared_access: None,
             assistant_chat: None,
             connection_expiry_notifier: None,
@@ -2818,28 +2849,6 @@ async fn resolve_proxy_target_by_user_service_id_with_mode(
             None => return Ok(None),
         };
 
-        // Verify the selected UserService matches the route's identity.
-        // The slug handler passes expected_slug; the catalog-id handler
-        // passes expected_catalog_service_id. Both must match if provided.
-        if let Some(slug) = expected_slug
-            && svc.slug != slug
-        {
-            return Err(AppError::BadRequest(format!(
-                "_nyxid_via UserService '{user_service_id}' has slug '{}', \
-             but the route requested '{slug}'",
-                svc.slug
-            )));
-        }
-        if let Some(catalog_id) = expected_catalog_service_id {
-            let svc_catalog = svc.catalog_service_id.as_deref().unwrap_or("");
-            if svc_catalog != catalog_id {
-                return Err(AppError::BadRequest(format!(
-                    "_nyxid_via UserService '{user_service_id}' belongs to catalog \
-                 service '{svc_catalog}', but the route requested '{catalog_id}'"
-                )));
-            }
-        }
-
         // Access gate: resolve the actor's relationship to the service owner.
         let shared = credential_resolution.shared_access;
         if shared.is_some_and(|a| a.actor() != actor_user_id || !a.allows_resolution(&svc)) {
@@ -2867,9 +2876,36 @@ async fn resolve_proxy_target_by_user_service_id_with_mode(
                 crate::services::org_service::OwnerAccess::Forbidden => false,
             };
         if !allowed {
+            if shared.is_none()
+                && matches!(access, crate::services::org_service::OwnerAccess::Forbidden)
+            {
+                return Ok(None);
+            }
             return Err(AppError::OrgRoleInsufficient(
-                "you do not have proxy access to this service".to_string(),
+                "you do not have proxy access to this service".into(),
             ));
+        }
+
+        // Verify the selected UserService matches the route's identity.
+        // The slug handler passes expected_slug; the catalog-id handler
+        // passes expected_catalog_service_id. Both must match if provided.
+        if let Some(slug) = expected_slug
+            && svc.slug != slug
+        {
+            return Err(AppError::BadRequest(format!(
+                "_nyxid_via UserService '{user_service_id}' has slug '{}', \
+             but the route requested '{slug}'",
+                svc.slug
+            )));
+        }
+        if let Some(catalog_id) = expected_catalog_service_id {
+            let svc_catalog = svc.catalog_service_id.as_deref().unwrap_or("");
+            if svc_catalog != catalog_id {
+                return Err(AppError::BadRequest(format!(
+                    "_nyxid_via UserService '{user_service_id}' belongs to catalog \
+                 service '{svc_catalog}', but the route requested '{catalog_id}'"
+                )));
+            }
         }
 
         // Build the org_routing context if the service is org-owned.
@@ -3114,6 +3150,31 @@ pub async fn find_approval_resolution_hint_by_user_service_id(
         None => return Ok(None),
     };
 
+    let allowed = if let Some(shared) = shared_access {
+        shared.actor() == actor_user_id && shared.allows_resolution(&svc)
+    } else {
+        let access =
+            crate::services::org_service::resolve_owner_access(db, actor_user_id, &svc.user_id)
+                .await?;
+        match &access {
+            crate::services::org_service::OwnerAccess::Direct => true,
+            crate::services::org_service::OwnerAccess::AsOrgAdmin { .. } => {
+                access.allows_resource(&svc.id)
+            }
+            crate::services::org_service::OwnerAccess::AsOrgMember { role, .. } => {
+                role.can_proxy()
+                    && admin_only_allows_role(&svc, *role)
+                    && access.allows_resource(&svc.id)
+            }
+            crate::services::org_service::OwnerAccess::Forbidden => return Ok(None),
+        }
+    };
+    if !allowed {
+        return Err(AppError::OrgRoleInsufficient(
+            "you do not have proxy access to this service".into(),
+        ));
+    }
+
     if let Some(slug) = expected_slug
         && svc.slug != slug
     {
@@ -3131,31 +3192,6 @@ pub async fn find_approval_resolution_hint_by_user_service_id(
                  service '{svc_catalog}', but the route requested '{catalog_id}'"
             )));
         }
-    }
-
-    let allowed = if let Some(shared) = shared_access {
-        shared.actor() == actor_user_id && shared.allows_resolution(&svc)
-    } else {
-        let access =
-            crate::services::org_service::resolve_owner_access(db, actor_user_id, &svc.user_id)
-                .await?;
-        match &access {
-            crate::services::org_service::OwnerAccess::Direct => true,
-            crate::services::org_service::OwnerAccess::AsOrgAdmin { .. } => {
-                access.allows_resource(&svc.id)
-            }
-            crate::services::org_service::OwnerAccess::AsOrgMember { role, .. } => {
-                role.can_proxy()
-                    && admin_only_allows_role(&svc, *role)
-                    && access.allows_resource(&svc.id)
-            }
-            crate::services::org_service::OwnerAccess::Forbidden => false,
-        }
-    };
-    if !allowed {
-        return Err(AppError::OrgRoleInsufficient(
-            "you do not have proxy access to this service".to_string(),
-        ));
     }
 
     Ok(Some(approval_hint_from_user_service(&svc)))
@@ -3427,6 +3463,15 @@ async fn finish_resolution(
     };
     let user_service_default_headers: Vec<DefaultRequestHeader> = Vec::new();
 
+    let apex_catalog = if user_service.catalog_service_id.is_some() { Some(box_resolution_future(|| load_catalog_service_for_user_service(db,&user_service)).await?) } else { None };
+    if let Some(catalog)=&apex_catalog
+        && let Some(provider_id)=&catalog.provider_config_id
+        && let Some(provider)=db.collection::<crate::models::provider_config::ProviderConfig>(crate::models::provider_config::COLLECTION_NAME).find_one(doc!{"_id":provider_id}).await?
+        && provider.apex_profile.is_some() {
+            if pool_selection.is_some() || credential_resolution.pool { return Err(super::apex_oauth_service::pool_refused()); }
+            super::apex_oauth_service::validate_catalog(&provider,catalog)?;
+            if user_service.node_id.is_some() || user_service.credential_binding.as_deref()==Some("platform") { return Err(super::apex_oauth_service::reconnect()); }
+    }
     if uses_catalog_platform_target(&user_service,
         catalog_proxy_authorization.platform_key_configured,
         catalog_proxy_authorization.no_auth_platform_service)
@@ -3511,6 +3556,7 @@ async fn finish_resolution(
         };
         return Ok(UserServiceResolution {
             target: ProxyTarget {
+            apex_binding: None,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
             execution_request: None,
@@ -3560,6 +3606,7 @@ async fn finish_resolution(
 
         return Ok(UserServiceResolution {
             target: ProxyTarget {
+            apex_binding: None,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
             execution_request: None,
@@ -3616,6 +3663,17 @@ async fn finish_resolution(
             AppError::Internal("Data integrity error: API key not found".to_string())
         })?;
 
+    if pool_selection.is_some() || credential_resolution.pool {
+        box_resolution_future(|| super::apex_oauth_service::refuse_pool_service_with_rows(db, &user_service, apex_catalog.as_ref(), Some(&api_key))).await?;
+    }
+    let apex_binding = if let Some(catalog)=&apex_catalog {
+        box_resolution_future(|| super::apex_oauth_service::resource_binding(db, if materialize_credentials {encryption_keys} else {None}, &api_key,&user_service,catalog,&endpoint.url)).await?
+    } else {
+        if api_key.oauth_app_observation.as_ref().and_then(|o|o.issuing_app.as_ref()).is_some() {return Err(super::apex_oauth_service::reconnect());}
+        if let Some(provider_id)=&api_key.provider_config_id
+            && super::apex_oauth_service::provider_is_managed(db,provider_id).await? {return Err(super::apex_oauth_service::reconnect());}
+        None
+    };
     box_resolution_future(|| super::ifttt_oauth_service::validate_credential_route(
         db, api_key.provider_config_id.as_deref(), &user_service.auth_method,
         &endpoint.url, user_service.node_id.as_deref(),
@@ -3670,6 +3728,7 @@ async fn finish_resolution(
 
         return Ok(UserServiceResolution {
             target: ProxyTarget {
+            apex_binding: None,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
             execution_request: None,
@@ -3711,7 +3770,7 @@ async fn finish_resolution(
     }
 
     let credential = if materialize_credentials {
-        let credential = resolve_user_api_key_credential(&api_key, encryption_keys.ok_or_else(||AppError::Internal("Credential materialization requires encryption keys".into()))?).await?;
+        let credential = resolve_user_api_key_credential_admitted(&api_key, encryption_keys.ok_or_else(||AppError::Internal("Credential materialization requires encryption keys".into()))?, apex_binding.is_some()).await?;
         let credential =
             credential.ok_or_else(|| missing_user_api_key_credential_error(&api_key))?;
 
@@ -3742,6 +3801,7 @@ async fn finish_resolution(
 
     Ok(UserServiceResolution {
         target: ProxyTarget {
+            apex_binding,
             catalog_is_public: catalog_proxy_authorization.catalog_is_public,
             catalog_slug: catalog_service_slug.clone(),
             execution_request: None,
@@ -4110,6 +4170,15 @@ pub async fn resolve_agent_credential_override_identity(
         None,
     )
     .await?;
+    if target.apex_binding.is_some()
+        || api_key
+            .oauth_app_observation
+            .as_ref()
+            .and_then(|o| o.issuing_app.as_ref())
+            .is_some()
+    {
+        return Err(super::apex_oauth_service::reconnect());
+    }
     let api_key = maybe_refresh_provider_backed_api_key(
         db,
         encryption_keys,
@@ -4182,6 +4251,34 @@ async fn maybe_refresh_provider_backed_api_key(
         };
     }
 
+    if api_key.credential_type == "oauth2"
+        && let Some(id) = &api_key.provider_config_id
+        && let Some(provider) = db
+            .collection::<ProviderConfig>(PROVIDER_CONFIGS)
+            .find_one(doc! {"_id":id})
+            .await?
+        && let Some(profile) = &provider.apex_profile
+    {
+        super::apex_oauth_service::validate_token(db, Some(encryption_keys), &provider, &api_key)
+            .await?;
+        if !profile.refresh_supported || api_key.refresh_token_encrypted.is_none() {
+            return Ok(api_key);
+        }
+        let needs_refresh = api_key.access_token_encrypted.is_none()
+            || api_key
+                .expires_at
+                .is_none_or(|exp| exp <= chrono::Utc::now() + chrono::Duration::minutes(5));
+        if needs_refresh {
+            return user_token_service::refresh_user_api_key_in_place(
+                db,
+                encryption_keys,
+                &api_key,
+                connection_expiry_notifier,
+            )
+            .await;
+        }
+        return Ok(api_key);
+    }
     let needs_refresh = api_key.credential_type == "oauth2"
         && (api_key.access_token_encrypted.is_none()
             || api_key
@@ -4271,6 +4368,14 @@ async fn resolve_user_api_key_credential(
     api_key: &UserApiKey,
     encryption_keys: &EncryptionKeys,
 ) -> AppResult<Option<Zeroizing<String>>> {
+    resolve_user_api_key_credential_admitted(api_key, encryption_keys, false).await
+}
+
+async fn resolve_user_api_key_credential_admitted(
+    api_key: &UserApiKey,
+    encryption_keys: &EncryptionKeys,
+    apex_admitted: bool,
+) -> AppResult<Option<Zeroizing<String>>> {
     let encrypted = match api_key.credential_type.as_str() {
         // Both inject a minted/refreshed access token (kept in
         // `access_token_encrypted`), not the durable seed credential.
@@ -4291,9 +4396,13 @@ async fn resolve_user_api_key_credential(
     } else {
         "credential_encrypted"
     };
-    let credential = super::credential_record_service::CredentialRecord::key(api_key)
-        .text(encryption_keys, field, encrypted)
-        .await?;
+    let credential = (if apex_admitted {
+        super::credential_record_service::CredentialRecord::key_with_apex_admission(api_key)
+    } else {
+        super::credential_record_service::CredentialRecord::key(api_key)
+    })
+    .text(encryption_keys, field, encrypted)
+    .await?;
 
     if credential.is_empty() {
         Ok(None)
@@ -4845,7 +4954,12 @@ async fn return_or_follow_same_origin(
     let mut response = loop {
         let replay = request.try_clone();
         let method = request.method().clone();
-        let response = client.execute(request).await.map_err(|error| {
+        let response = {
+            super::assistant_nyxagent_runtime::upstream_dispatched();
+            client.execute(request)
+        }
+        .await
+        .map_err(|error| {
             if !followed.is_empty()
                 && let Some(failure) = super::proxy_destination::http::connection_failure(&error)
             {
@@ -4912,6 +5026,18 @@ async fn return_or_follow_same_origin(
     Ok(response)
 }
 
+async fn begin_fixed_transfer_dispatch(
+    guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
+) -> Result<(), ForwardRequestError> {
+    if let Some(guard) = guard {
+        guard
+            .begin_zoho_lark_dispatch()
+            .await
+            .map_err(ForwardRequestError::PreDispatchRejected)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_request_with_egress_guard_inner(
     redirects: Redirects,
@@ -4934,6 +5060,12 @@ async fn forward_request_with_egress_guard_inner(
     dispatch_caller: Option<&super::service_dispatch_registry::DispatchCaller<'_>>,
     catalog_route: Option<&super::lark_attachment_tool::routing::BotRoute>,
 ) -> Result<reqwest::Response, ForwardRequestError> {
+    let fixed_upload = egress_guard.is_some_and(|guard| guard.is_zoho_lark_upload());
+    let redirects = if fixed_upload {
+        Redirects::Return
+    } else {
+        redirects
+    };
     let mut operation = crate::turn_trace::Operation::start(
         crate::turn_trace::TurnContext::current(),
         crate::turn_trace::Stage::ProxyHeaders,
@@ -5012,7 +5144,9 @@ async fn forward_request_with_egress_guard_inner(
         ForwardRequestError::PreDispatchRejected(failure.into())
     })?;
     let clients = target.http_clients(&url, method.as_str(), path, false).map_err(ForwardRequestError::PreDispatchRejected)?;
-    let client = if super::credential_verification::checking() {
+    let client = if fixed_upload || dispatch_guard.is_some_and(|guard| guard.requires_single_attempt()) {
+        clients.single_attempt()?
+    } else if super::credential_verification::checking() {
         clients.verification()?
     } else {
         clients.ordinary()?
@@ -5393,7 +5527,8 @@ async fn forward_request_with_egress_guard_inner(
         guard.authorize_guest_request(&request)
             .await
             .map_err(ForwardRequestError::PreDispatchRejected)?;
-        client.execute(request).await?
+        begin_fixed_transfer_dispatch(egress_guard).await?;
+        { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await?
     } else if let Some(guard) = dispatch_guard {
         let mut request = request.build()?;
         if let Some(proof) = resource_proof {
@@ -5403,7 +5538,7 @@ async fn forward_request_with_egress_guard_inner(
                 .map_err(ForwardRequestError::PreDispatchRejected)?;
         }
         guard
-            .before_send(&request)
+            .prepare_request(&mut request)
             .await
             .map_err(ForwardRequestError::PreDispatchRejected)?;
         if let Some(permit) = &target.execution_permission {
@@ -5415,7 +5550,8 @@ async fn forward_request_with_egress_guard_inner(
         if let Some(context) = &target.execution_request {
             context.native_dispatched();
         }
-        let result = client.execute(request).await;
+        begin_fixed_transfer_dispatch(egress_guard).await?;
+        let result = { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await;
         if let Some(permit) = &target.execution_permission {
             permit
                 .complete(result.is_ok())
@@ -5442,7 +5578,8 @@ async fn forward_request_with_egress_guard_inner(
         if let Some(context) = &target.execution_request {
             context.native_dispatched();
         }
-        let result = client.execute(request).await;
+        begin_fixed_transfer_dispatch(egress_guard).await?;
+        let result = { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await;
         if let Some(permit) = &target.execution_permission {
             permit
                 .complete(result.is_ok())
@@ -5462,7 +5599,8 @@ async fn forward_request_with_egress_guard_inner(
             if let Some(context) = &target.execution_request {
                 context.native_dispatched();
             }
-            client.execute(request).await.map_err(ForwardRequestError::from)
+            begin_fixed_transfer_dispatch(egress_guard).await?;
+            { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await.map_err(ForwardRequestError::from)
         } else {
             let request = request.build()?;
             if let Some(context) = &target.execution_request {
@@ -5474,7 +5612,10 @@ async fn forward_request_with_egress_guard_inner(
                 && !super::telegram_new_api::original_bot_api_request(request.url())
             {
                 return_or_follow_same_origin(target, client, request, path, egress_guard).await
-            } else { client.execute(request).await.map_err(ForwardRequestError::from) }
+            } else {
+                begin_fixed_transfer_dispatch(egress_guard).await?;
+                { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await.map_err(ForwardRequestError::from)
+            }
         };
         if let Some(permit) = &target.execution_permission {
             permit
@@ -5653,6 +5794,64 @@ mod tests {
         },
     };
     use tokio::{net::TcpListener, sync::mpsc};
+
+    #[tokio::test]
+    async fn foreign_explicit_selector_cannot_reveal_slug_or_catalog_mismatch() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("selector_foreign_diagnostic")
+                .await;
+        let owner = uuid::Uuid::new_v4().to_string();
+        let stranger = uuid::Uuid::new_v4().to_string();
+        db.collection::<User>(USERS)
+            .insert_many([
+                test_user(&owner, UserType::Person),
+                test_user(&stranger, UserType::Person),
+            ])
+            .await
+            .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        db.collection::<crate::models::user_service::UserService>(USER_SERVICES)
+            .insert_one(test_user_service(
+                &id,
+                &owner,
+                "PRIVATE_SLUG",
+                "endpoint",
+                Some("PRIVATE_CATALOG"),
+                None,
+            ))
+            .await
+            .unwrap();
+        for selected in [&id, &uuid::Uuid::new_v4().to_string()] {
+            assert!(
+                resolve_proxy_target_by_user_service_id(
+                    &db,
+                    &test_encryption_keys(),
+                    &stranger,
+                    selected,
+                    Some("wrong-slug"),
+                    None,
+                    test_execution_context()
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            assert!(
+                find_approval_resolution_hint_by_user_service_id(
+                    &db,
+                    &stranger,
+                    selected,
+                    Some("wrong-slug"),
+                    Some("WRONG_CATALOG"),
+                    None
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+        db.drop().await.unwrap();
+    }
 
     #[tokio::test]
     async fn linked_catalog_frame_rules_fail_closed_before_transport_on_missing_or_unreadable_config()
@@ -8184,6 +8383,7 @@ mod tests {
     fn make_proxy_target(base_url: String) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -9904,6 +10104,7 @@ mod tests {
     fn make_lark_proxy_target(base_url: String) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -10318,6 +10519,7 @@ mod tests {
     fn make_body_auth_target(base_url: String) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -10570,6 +10772,7 @@ mod tests {
     ) -> ProxyTarget {
         let now = Utc::now();
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11020,6 +11223,7 @@ mod tests {
     #[test]
     fn credential_header_name_bearer_returns_authorization() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11046,6 +11250,7 @@ mod tests {
     #[test]
     fn credential_header_name_header_with_custom_name() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11072,6 +11277,7 @@ mod tests {
     #[test]
     fn credential_header_name_header_with_empty_key() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11095,6 +11301,7 @@ mod tests {
     #[test]
     fn credential_header_name_none_method() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11118,6 +11325,7 @@ mod tests {
     #[test]
     fn credential_header_name_query_method() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11141,6 +11349,7 @@ mod tests {
     #[test]
     fn credential_header_name_aws_sigv4() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11198,6 +11407,7 @@ mod tests {
     #[test]
     fn extend_with_path_credential_skips_non_path() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11223,6 +11433,7 @@ mod tests {
     #[test]
     fn extend_with_path_credential_appends_for_path() {
         let target = ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,
@@ -11451,6 +11662,7 @@ mod tests {
         let mut ds = test_minimal_downstream();
         ds.token_exchange_config = None;
         ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,

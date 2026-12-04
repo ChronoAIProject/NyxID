@@ -9,15 +9,48 @@ reviewable as collections change.
 
 Personal erasure prunes the erased person from each organization specialist’s user and maintainer lists. Each affected capability revision advances once. Organization specialists remain with the organization.
 
+
+Organization credit funding retains `billing_credit_transfers`,
+`billing_funding_links`, and `billing_transferred_purchase_lots` as
+`FinancialBilling` evidence. These rows preserve immutable transfer receipts,
+two-sided consent, exact accounting, and purchased-lot provenance. They are
+excluded from personal-account export as `RetainedRecord`, matching top-up
+sessions; protocol-private provider inputs, receipts, recovery leases, and
+counterparty financial state must not enter the export. The financial history
+APIs apply caller-specific redaction independently. Source erasure scrubs free-text
+transfer `note` values in bounded pages while retaining the receipt amount.
+Non-terminal transfers block owner departure; lifecycle transactions revoke
+future linked contributions. Startup indexes cover each registered owner field:
+transfer actor/source/destination, funding donor/organization, and purchased-lot
+owner/source.
+
+`billing_wallet_setups` contains only recoverable personal setup coordination,
+uses the owner erasure admission fence and local inventory cleanup, and is excluded
+from account exports as transient coordination. Its provider dispatch receipts
+remain in the existing provisioner; financial evidence keeps its retention policy.
+
+`billing_profiles` holds canonical editable buyer legal name, company registration,
+tax ID and billing address. Local personal erasure deletes the owner-keyed row;
+organization deletion removes the organization's row. Its unique `owner_id`
+index bounds cleanup and export. Already-issued Lago financial documents and
+provider customer copies retain their existing financial-record obligations;
+local deletion does not claim vendor financial erasure. The local profile's
+export is `billing.profile`, with explicit buyer-field allowlists.
+
+`billing_fx_rates` is non-personal operator rate data. `billing_invoice_fx_snapshots`
+retains financial invoice identity and numeric USD/SGD facts, including explicit
+correction history, as `FinancialBilling`; no buyer or seller details are stored.
+Its `owner_id` index supports bounded export in `billing.invoice_fx_snapshots`.
+
 ## Owner-index rollout
 
 These startup additions never drop, rename, or rebuild an existing index. They
-reuse any existing index whose first key is the erasure owner predicate and
-add only the audited gaps below. The names are stable, so a rolling deploy
+reuse any existing non-partial index whose first key is the erasure owner
+predicate and add only the audited gaps below. The names are stable, so a rolling deploy
 can run old and new replicas against the same database. These indexes support
 bounded owner scans for account erasure and the pre-job orphan sweep; they do
-not change retention or ownership decisions. The manifest adds 17 indexes, comprising
-14 stream indexes, the group-message author index used for attribution
+not change retention or ownership decisions. The manifest includes 21 owner-index gaps, including the three Browser SSO owner indexes listed below,
+the stream indexes, the group-message author index used for attribution
 redaction, and the two specialist access-list indexes. The reply delivery index on `{user_id:1, inbound_message_id:1}` already covers owner erasure.
 
 Each row below is a real missing prefix on a collection that grows with
@@ -58,6 +91,9 @@ that collection has no such field. An already deployed extra index is left
 untouched.
 
 ```javascript
+db.browser_sso_codes.createIndex({"user_id": 1}, {name: "personal_erasure_owner_browser_sso_codes_user_id"});
+db.browser_sso_enrollments.createIndex({"user_id": 1}, {name: "personal_erasure_owner_browser_sso_enrollments_user_id"});
+db.browser_sso_grants.createIndex({"user_id": 1}, {name: "personal_erasure_owner_browser_sso_grants_user_id"});
 db.assistant_agents.createIndex({"org_maintainer_user_ids": 1}, {name: "personal_erasure_owner_assistant_agents_org_maintainer_user_ids"});
 db.assistant_agents.createIndex({"org_user_ids": 1}, {name: "personal_erasure_owner_assistant_agents_org_user_ids"});
 db.assistant_group_mention_notifications.createIndex({"user_id": 1}, {name: "personal_erasure_owner_assistant_group_mention_notifications_user_id"});
@@ -234,10 +270,17 @@ per-effect reconciliation disclosure.
 ### Upgrade compatibility and repair cadence
 
 An in-flight job whose `local_inventory` checkpoint was completed by an older
-binary re-runs that domain when `local_inventory_revision` is below 5, before
-continuing to source cleanup. This binary stamps the current revision when its
-local-inventory checkpoint completes; its newly completed jobs need no repair
-scan.
+binary re-runs that domain when `local_inventory_revision` is below the
+effective current revision, before continuing to source cleanup. This binary
+stamps the effective revision when its local-inventory checkpoint completes;
+its newly completed jobs need no repair scan.
+
+The base local inventory revision is 9 and includes personal group tasks,
+Browser SSO stores, crash reports and `billing_wallet_setups`. The effective
+revision is 10. It adds one to the base revision for personal
+`zoho_lark_transfers` receipts. Completed jobs below revision 10 receive combined
+local inventory repair under their surviving admission barrier; removal of a
+receipt leaves the external Drive file with its owner.
 
 Each worker scans for old completed jobs immediately on process start. Finding
 a candidate keeps the one-second scan cadence; finding none pauses only this
@@ -378,6 +421,13 @@ or authority for blanket deletion.
 | Billing / grants / effects | Settle outstanding operations and preserve immutable financial/effect records. Apply existing grant/wallet/account lifecycle to personally owned balances. | Billing ledger, audit chain, retained settlement/checkpoint/operation and transfer evidence remain under their existing retention rules. Personal erasure does not scrub, TTL-delete or re-sign them. |
 | Telemetry | Central consent/account fence, durable dispatch settlement and current provider-generation drain precede vendor deletion/no-data attestation. Fan out historical destinations and keep unresolved configuration actionable. | Capture acceptance does not prove provider processing is drained. Completion requires supported authenticated deletion/status evidence or a current-generation operator attestation with the same transport/drain fences. |
 
+Pending ownership transfers expire after 24 hours. Local erasure matches the initiating user and either owner. Account export excludes this transient offer. Completed transfers retain their separate attribution receipt.
+
+Personal group tasks are owned by `user_id`. Group deletion removes the tasks
+and pending scheduler work in the group deletion transaction. Local-inventory
+revision 6 includes `assistant_group_tasks`; the group list index starts with
+`user_id` and covers account cleanup and export.
+
 ## Shared-attribution audit and redaction
 
 The persisted model and writer audit found the following human identity
@@ -460,10 +510,12 @@ backend/src/models/assistant_attachment.rs: COLLECTION_NAME=assistant_attachment
 backend/src/models/assistant_checkpoint.rs: COLLECTION_NAME=assistant_checkpoints | user_id
 backend/src/models/assistant_conversation.rs: COLLECTION_NAME=assistant_conversations | agent_owner_id, user_id
 backend/src/models/assistant_group.rs: COLLECTION_NAME=assistant_groups, MESSAGES_COLLECTION_NAME=assistant_group_messages, REQUESTS_COLLECTION_NAME=assistant_group_requests | actor_user_id, author_user_id, created_by, created_by_user_id, user_id
+backend/src/models/assistant_group_task.rs: COLLECTION_NAME=assistant_group_tasks | user_id
 backend/src/models/assistant_invocation.rs: COLLECTION_NAME=assistant_invocations, TURNS=assistant_invocation_turns | user_id
 backend/src/models/assistant_message.rs: COLLECTION_NAME=assistant_messages | user_id
 backend/src/models/assistant_message_feedback.rs: COLLECTION_NAME=assistant_message_feedback | user_id
 backend/src/models/assistant_settings.rs: COLLECTION_NAME=assistant_settings | user_id
+backend/src/models/skill_template_catalog.rs: COLLECTION_NAME=assistant_skill_template_catalog | created_by, reviewed_by, updated_by (retained shared platform curator attribution; person publisher identity/name excluded)
 backend/src/models/assistant_system_skills.rs: COLLECTION_NAME=assistant_system_skills | updated_by (retained platform administrator attribution)
 backend/src/models/assistant_skill_draft_attempt.rs: COLLECTION_NAME=assistant_skill_draft_attempts | user_id
 backend/src/models/assistant_voice.rs: REQUESTS=assistant_voice_requests | user_id
@@ -474,8 +526,14 @@ backend/src/models/auth_device_code.rs: COLLECTION_NAME=auth_device_codes, V2_CO
 backend/src/models/authorization_code.rs: COLLECTION_NAME=authorization_codes | external_user_id, user_id
 backend/src/models/billing_lago_carry.rs: COLLECTION_NAME=billing_lago_carry | owner_id
 backend/src/models/billing_ledger.rs: COLLECTION_NAME=billing_ledger | owner_id
+backend/src/models/billing_credit_transfer.rs: COLLECTION_NAME=billing_credit_transfers | actor_user_id, source_owner_id, destination_owner_id
+backend/src/models/billing_funding_link.rs: COLLECTION_NAME=billing_funding_links | donor_user_id, org_id
 backend/src/models/billing_topup_session.rs: COLLECTION_NAME=billing_topup_sessions | owner_id
+backend/src/models/billing_transferred_purchase_lot.rs: COLLECTION_NAME=billing_transferred_purchase_lots | owner_id, source_owner_id
+backend/src/models/billing_fx.rs: RATES=billing_fx_rates, SNAPSHOTS=billing_invoice_fx_snapshots | owner_id
+backend/src/models/billing_profile.rs: COLLECTION_NAME=billing_profiles | owner_id
 backend/src/models/billing_wallet.rs: COLLECTION_NAME=billing_wallet | owner_id
+backend/src/models/billing_wallet_setup.rs: COLLECTION_NAME=billing_wallet_setups | owner_id
 backend/src/models/catalog_delegation_grant.rs: COLLECTION_NAME=catalog_delegation_grants | user_id
 backend/src/models/channel_adapter.rs: BINDINGS=channel_adapter_bindings, SESSIONS=channel_adapter_sessions, EVENTS=channel_adapter_events, CLAIMS=channel_adapter_resource_claims | user_id
 backend/src/models/channel_bot.rs: COLLECTION_NAME=channel_bots | user_id
@@ -533,9 +591,10 @@ backend/src/models/oracle_session.rs: COLLECTION_NAME=oracle_sessions | owner_us
 backend/src/models/oracle_task.rs: COLLECTION_NAME=oracle_tasks | submitter_user_id
 backend/src/models/oracle_worker.rs: COLLECTION_NAME=oracle_workers | owner_user_id
 backend/src/models/oracle_worker_command.rs: COLLECTION_NAME=oracle_worker_commands | created_by_user_id
-backend/src/models/org_invite.rs: COLLECTION_NAME=org_invites | created_by, org_user_id
+backend/src/models/org_invite.rs: COLLECTION_NAME=org_invites | created_by, org_user_id, targeted.issuer_id, targeted.recipient.user_id
 backend/src/models/org_membership.rs: COLLECTION_NAME=org_memberships | member_user_id, org_user_id
 backend/src/models/org_role_scope.rs: COLLECTION_NAME=org_role_scopes | org_user_id
+backend/src/models/ownership_transfer.rs: PENDING_COLLECTION_NAME=pending_ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
 backend/src/models/ownership_transfer.rs: COLLECTION_NAME=ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
 backend/src/models/permission_policy.rs: COLLECTION_NAME=permission_key_policies | user_id
 backend/src/models/platform_binding.rs: COLLECTION_NAME=platform_onboarding_bindings, REQUESTS=platform_onboarding_binding_requests | approved_user_id, user_id
@@ -581,7 +640,10 @@ backend/src/models/user_provider_credentials.rs: COLLECTION_NAME=user_provider_c
 backend/src/models/user_provider_token.rs: COLLECTION_NAME=user_provider_tokens | credential_user_id, user_id
 backend/src/models/user_service.rs: COLLECTION_NAME=user_services | created_by, identity_include_email, identity_include_user_id, user_id
 backend/src/models/user_service_connection.rs: COLLECTION_NAME=user_service_connections | user_id
+backend/src/models/zoho_lark_transfer.rs: COLLECTION_NAME=zoho_lark_transfers | user_id
 ```
+
+Targeted organization invitations expire after 24 hours. The local inventory deletes pending invitations for the departing issuer or target user ID. The export includes the existing metadata projection for invitations the account redeemed.
 
 ## Ownership and retained lifecycle evidence
 
@@ -879,7 +941,7 @@ exports still retain their query timeouts and report unavailable subsections.
 ## Crash diagnostics collections
 
 `client_error_reports` is owner-linked by `user_id` and is deleted by the local
-personal-erasure inventory. Revision 5 reopens revision-4 and earlier local
+personal-erasure inventory. The effective current revision reopens older local
 checkpoints, including completed jobs, to remove these reports. Admission uses
 the existing owner erasure barrier.
 `client_error_report_counters` contains only anonymous hourly platform/outcome
@@ -900,3 +962,26 @@ days. The census uses them to reconcile updates and deletes at its witnessed
 cut. The personal-data registry classifies them as retained erasure
 bookkeeping and excludes them from personal export. The generation and every
 staged partition share an `expires_at` TTL index.
+
+## Browser SSO data
+
+| Collection | Ownership and erasure | Export and retention |
+| --- | --- | --- |
+| `browser_auth_migrations` | Deployment cutover marker; no personal owner. Retained across erasure and restarts. | Excluded as deployment configuration. |
+| `browser_sso_clients` | Operator registration, callback, credential hash and revision; no personal owner. | Excluded as deployment configuration. |
+| `browser_sso_transactions` | Anonymous state before a person is identified. | Five-minute feature TTL; browser binding, nonce and PKCE verifier are excluded. |
+| `browser_sso_codes` | Exact issuer `user_id`; local inventory removes authorization proofs. | Two-minute TTL; excluded as credential material. |
+| `browser_sso_grants` | Exact issuer `user_id`; local inventory removes issued grants. | Absolute session lifetime plus ten minutes; safe security metadata only, excluding proof and UserInfo hashes. |
+| `browser_sso_enrollments` | Exact local `user_id`; local inventory permanently removes the issuer/subject identity link, including mappings left after a session expires. | Safe account identity metadata only; no TTL. |
+
+The three personal collections have awaited `user_id` prefix indexes through
+`personal_erasure_service::ensure_startup_indexes`. Enrollment creation, code
+issuance, redemption and local session/MFA issuance take the persistent personal
+write-admission fence in the same transaction as their writes. Erasure acceptance
+closes that fence permanently; a held writer cannot recreate rows after cleanup
+or source deletion. Enrollment removal conflicts with local session admission on
+the exact enrollment revision. Unrelated people and adjacent upstream subjects
+are retained. Base local inventory revision 7 covers these stores. The
+[effective revision and repair contract](#upgrade-compatibility-and-repair-cadence)
+reconciles completed revision-6 and revision-7 jobs under the surviving admission
+barrier. The production source scan includes all six collections.

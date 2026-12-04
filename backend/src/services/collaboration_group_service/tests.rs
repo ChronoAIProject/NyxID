@@ -1781,7 +1781,13 @@ async fn real_shared_agent_settlement_notifies_only_the_requester_from_its_publi
     assert_eq!(listed.items.len(), 1);
     assert_eq!(listed.items[0].preview, result.text);
     assert!(listed.items[0].url.contains(&format!("c={}", group.id)));
-    assert_eq!(feed::summary(db, &f.admin).await.unwrap().unread_count, 0);
+    assert_eq!(
+        feed::summary(db, &f.admin, false)
+            .await
+            .unwrap()
+            .unread_count,
+        0
+    );
     assert!(
         svc::assistant_nyxagent::finish_turn(
             db,
@@ -3477,6 +3483,7 @@ async fn collaboration_model_runtime_uses_requester_key_and_refuses_after_revoca
     let context = worker::owner_context(row).unwrap();
     let (sender, _) = tokio::sync::broadcast::channel(256);
     let mut events = worker::Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -3690,6 +3697,7 @@ async fn execution_permission_group_roots_bind_requester_audience_and_cancel_at_
         Some(chat),
         &key.id,
         dispatch::Effect {
+            rest_path: None,
             connection: &connection,
             owner: &f.member,
             target: &target,
@@ -3883,6 +3891,8 @@ async fn execution_proposal_shared_private_and_group_resume_keep_requester_and_p
             .collection("service_approval_configs")
             .insert_one(
                 crate::models::service_approval_config::ServiceApprovalConfig {
+                    disabled: false,
+                    grant_expiry_days: None,
                     approvers: Default::default(),
                     id: Uuid::new_v4().to_string(),
                     user_id: f.member.clone(),
@@ -4109,10 +4119,21 @@ async fn execution_proposal_shared_private_and_group_resume_keep_requester_and_p
             f.state.clone(),
             crate::test_utils::test_auth_user(&f.member),
         );
-        let text = proposals::resume_turn(&f.state, egress.as_ref(), &resumed)
+        let credential =
+            crate::services::assistant_agent_credential_service::load_for_conversation(
+                &f.state.db,
+                &f.state.encryption_keys,
+                &resumed.user_id,
+                &resumed.id,
+            )
             .await
             .unwrap()
-            .expect("resume receipt");
+            .unwrap();
+        let text = proposals::resume_turn(&f.state, egress.as_ref(), &resumed, &credential)
+            .await
+            .unwrap()
+            .expect("resume receipt")
+            .into_text();
         assert!(text.contains("HTTP 200"), "{text}");
         assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
         if collaboration {

@@ -364,9 +364,23 @@ async fn real_work_indexes_only_include_rows_with_work_owner_evidence() {
     let db = connect_transaction_test_database("real_work_partial_indexes").await;
     ensure_indexes(&db).await.unwrap();
     let mut seen = 0;
-    for (collection, field, expected) in [
-        ("assistant_messages", "turn_metadata.work.owner_id", 3),
-        ("trigger_runs", "work.owner_id", 2),
+    for (collection, prefix, field, expected, export_index, export_filter) in [
+        (
+            "assistant_messages",
+            "assistant_work_",
+            "turn_metadata.work.owner_id",
+            3,
+            "owner_work_export_turns",
+            doc! {"turn_metadata.work.settled_at":{"$exists":true}},
+        ),
+        (
+            "trigger_runs",
+            "trigger_work_",
+            "work.owner_id",
+            2,
+            "owner_work_export_runs",
+            doc! {"finished_at":{"$type":"date"}},
+        ),
     ] {
         let rows = db.collection::<Document>(collection);
         let indexes: Vec<_> = rows
@@ -376,6 +390,15 @@ async fn real_work_indexes_only_include_rows_with_work_owner_evidence() {
             .try_collect()
             .await
             .unwrap();
+        let export_options = indexes
+            .iter()
+            .filter_map(|index| index.options.as_ref())
+            .find(|options| options.name.as_deref() == Some(export_index))
+            .expect("owner work export index");
+        assert_eq!(
+            export_options.partial_filter_expression.as_ref(),
+            Some(&export_filter)
+        );
         let work_indexes: Vec<_> = indexes
             .into_iter()
             .filter(|index| {
@@ -383,7 +406,7 @@ async fn real_work_indexes_only_include_rows_with_work_owner_evidence() {
                     .options
                     .as_ref()
                     .and_then(|o| o.name.as_ref())
-                    .is_some_and(|name| name.contains("_work_"))
+                    .is_some_and(|name| name.starts_with(prefix))
             })
             .collect();
         assert_eq!(work_indexes.len(), expected);

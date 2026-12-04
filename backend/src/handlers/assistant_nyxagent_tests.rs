@@ -202,6 +202,7 @@ async fn new_user_nyxagent_chat_transport_completes_without_approval_preferences
             Some("new-user-turn"),
             None,
             Some(SERVER_TURN_POLICY),
+            None,
         )
         .await
         .unwrap();
@@ -248,6 +249,7 @@ async fn pinned_nyxagent_request_refuses_a_changed_destination_before_forwarding
             Some("pinned-window"),
             Some(NyxAgentDestination::for_service(&service.id, url)),
             Some(SERVER_TURN_POLICY),
+            None,
         )
         .await;
         if succeeds {
@@ -2100,7 +2102,7 @@ async fn panicking_turn_execution_settles_without_sweep_and_keeps_diagnostics_co
                 })
                 .await
                 .unwrap_err();
-                assert_eq!((error.code, error.stage), ("internal_error", "panic"));
+                assert_eq!((error.code, error.stage.as_str()), ("internal_error", "panic"));
                 assert!(error.upstream_code.is_none());
                 let result = TurnResult {
                     text: String::new(),
@@ -2117,6 +2119,7 @@ async fn panicking_turn_execution_settles_without_sweep_and_keeps_diagnostics_co
                     &result,
                     permit,
                     Events {
+                        inflight: None,
                         checkpoint: None,
                         sender,
                         cursor: 0,
@@ -2271,6 +2274,7 @@ async fn settlement_recovers_the_actual_saved_reply_after_an_ambiguous_finish() 
         &result,
         permit,
         Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,
@@ -2281,7 +2285,7 @@ async fn settlement_recovers_the_actual_saved_reply_after_an_ambiguous_finish() 
     )
     .await;
     assert!(
-        matches!(settled, SettledExecution::Saved { message_id, error: None } if message_id == saved_id)
+        matches!(settled, SettledExecution::Saved { message_id, error: None, .. } if message_id == saved_id)
     );
     server.abort();
     state.db.drop().await.unwrap();
@@ -2329,6 +2333,7 @@ async fn settlement_failure_is_bounded_emits_terminal_error_and_releases_permit(
             &result,
             permit,
             Events {
+                inflight: None,
                 checkpoint: None,
                 sender,
                 cursor: 0,
@@ -2372,6 +2377,7 @@ async fn lagged_browser_subscription_keeps_full_text_and_terminal_event() {
     let (sender, receiver) = broadcast::channel(256);
     let response = subscribe_events(receiver);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -3071,6 +3077,10 @@ async fn approval_wait_2705_history_surfaces_every_linked_proxy_card() {
             .await
             .unwrap();
     let request = |label: &str, status: &str, minutes: i64| ApprovalRequest {
+        fresh_decision: false,
+        caller_api_key_id: None,
+        approval_protocol: None,
+        grant_expiry_days_snapshot: None,
         org_policy: None,
         activity_outcome: None,
         activity_execution: None,
@@ -3839,6 +3849,7 @@ async fn channel_thread_execution_rechecks_orphaned_binding_before_upstream() {
     let auth = test_auth_user(OWNER);
     let (sender, _receiver) = broadcast::channel(256);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -3963,6 +3974,7 @@ async fn resumed_image_input_keeps_marked_context_and_image_parts() {
 fn instruction_refresh_and_upstream_recovery_emit_only_one_reset_notice() {
     let (sender, mut receiver) = broadcast::channel(8);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -4210,6 +4222,7 @@ async fn attachment_expiring_after_admission_is_announced_in_input() {
             .unwrap();
     let (sender, _receiver) = broadcast::channel(256);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -4564,11 +4577,12 @@ async fn optional_image_preparation_read_failure_does_not_start_a_round() {
         !images
             .prepare(
                 &state,
-                http_egress(state.clone(), test_auth_user(OWNER)).as_ref(),
+                turn_http_egress(&row, state.clone(), test_auth_user(OWNER)).as_ref(),
                 &crate::services::assistant_nyxagent_runtime::owner_context(&row).unwrap(),
                 &row,
                 &credential,
-                None
+                None,
+                None,
             )
             .await
             .unwrap()
@@ -5027,10 +5041,13 @@ fn activity_response_failure_contract_omits_absent_http_status() {
             id: "activity".into(),
             label: "tool".into(),
             status: "error".into(),
-            failure: Some(ToolFailure {
-                reason: None,
-                kind: kind.into(),
-                status,
+            failure: Some(crate::models::assistant_conversation::ActivityFailure {
+                classification: ToolFailure {
+                    reason: None,
+                    kind: kind.into(),
+                    status,
+                },
+                provider_detail: None,
             }),
             started_at: Utc::now(),
             ended_at: None,
@@ -5446,6 +5463,7 @@ async fn slow_preparation_does_not_consume_first_request_admission_window() {
             .unwrap();
     let (sender, _receiver) = broadcast::channel(256);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -5702,6 +5720,7 @@ async fn capacity_retry_after_never_extends_trigger_grace_deadline() {
                 .unwrap();
         let (sender, _receiver) = broadcast::channel(256);
         let mut events = Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,
@@ -5915,6 +5934,7 @@ async fn expired_or_nearly_expired_run_grace_preserves_dispatch_and_response_bou
                 .unwrap();
         let (sender, _receiver) = broadcast::channel(256);
         let mut events = Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,
@@ -6620,7 +6640,10 @@ async fn a_queued_turn_gives_up_at_its_deadline_without_resetting_context() {
     )
     .await
     .unwrap_err();
-    assert_eq!((error.code, error.stage), ("queue_timeout", "queue"));
+    assert_eq!(
+        (error.code, error.stage.as_str()),
+        ("queue_timeout", "queue")
+    );
     assert!(error.preserves_session());
     // Settlement keeps the turn, but its queue place is already free.
     assert!(!permit.is_queued());

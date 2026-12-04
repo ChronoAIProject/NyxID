@@ -229,6 +229,7 @@ pub async fn reject_unassured(
             if changed.modified_count == 0 {
                 return Ok(());
             }
+            super::browser_sso_provider::revoke_source(db, tx, id).await?;
             db.collection::<Document>(REFRESH_TOKENS)
                 .update_many(
                     doc! {"user_id": user, "session_id": id, "revoked": false},
@@ -318,7 +319,7 @@ pub(crate) async fn revoke_all_in_transaction(
     db.collection::<Document>(USERS)
         .update_one(
             doc! {"_id": user_id},
-            doc! {"$inc": {"mfa_state_version": 1_i64}},
+            doc! {"$inc": {"mfa_state_version": 1_i64, "browser_sso_generation": 1_i64}},
         )
         .session(&mut *transaction)
         .await?;
@@ -338,6 +339,7 @@ pub(crate) async fn revoke_all_in_transaction(
         )
         .session(&mut *transaction)
         .await?;
+    revoke_session_fallback_mcp_in_transaction(db, user_id, transaction).await?;
     Ok(result.modified_count)
 }
 
@@ -351,6 +353,13 @@ pub(crate) async fn revoke_other_sessions_in_transaction(
     current_session_id: Option<&str>,
     transaction: &mut mongodb::ClientSession,
 ) -> crate::errors::AppResult<u64> {
+    db.collection::<Document>(USERS)
+        .update_one(
+            doc! {"_id": user_id},
+            doc! {"$inc": {"browser_sso_generation": 1_i64}},
+        )
+        .session(&mut *transaction)
+        .await?;
     let mut filter = doc! {"user_id": user_id, "revoked": false};
     if let Some(current) = current_session_id {
         filter.insert("_id", doc! {"$ne": current});
@@ -395,9 +404,19 @@ pub(crate) async fn revoke_other_sessions_in_transaction(
         .session(&mut *transaction)
         .await?;
 
-    // MCP fallback sessions are bearer-less authority and must not outlive
-    // the login they were derived from. Delete the rows and their slot/
-    // notification records while the account transition is still fenced.
+    revoke_session_fallback_mcp_in_transaction(db, user_id, transaction).await?;
+    Ok(changed.modified_count)
+}
+
+/// MCP fallback sessions are bearer-less authority and must not outlive the
+/// login they were derived from. Delete this user's fallback rows and their
+/// slot/notification records while the account transition is still fenced.
+/// Bearer-authorized MCP sessions and other users' rows are untouched.
+async fn revoke_session_fallback_mcp_in_transaction(
+    db: &mongodb::Database,
+    user_id: &str,
+    transaction: &mut mongodb::ClientSession,
+) -> crate::errors::AppResult<()> {
     let mcp = db.collection::<Document>(MCP_SESSION_COLLECTION);
     let mut mcp_cursor = mcp
         .find(doc! {"user_id": user_id, "session_fallback_allowed": true})
@@ -421,5 +440,5 @@ pub(crate) async fn revoke_other_sessions_in_transaction(
             .session(&mut *transaction)
             .await?;
     }
-    Ok(changed.modified_count)
+    Ok(())
 }

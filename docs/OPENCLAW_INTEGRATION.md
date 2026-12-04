@@ -13,13 +13,13 @@ This repository ships an OpenClaw integration at [`integrations/openclaw`](../in
 The hosted NyxID base URL is:
 
 ```
-https://nyx-api.chrono-ai.fun
+https://api.nyxid.ai
 ```
 
 The hosted NyxID dashboard is:
 
 ```
-https://nyx.chrono-ai.fun
+https://nyxid.ai
 ```
 
 ## Installation
@@ -84,7 +84,7 @@ source "$HOME/.cargo/env"
 cargo install --git https://github.com/ChronoAIProject/NyxID nyxid-cli
 
 # 2. Log in via browser SSO (saves URL; only needed once)
-nyxid login --base-url https://nyx-api.chrono-ai.fun
+nyxid login --base-url https://api.nyxid.ai
 
 # 3. Create an API key for OpenClaw
 nyxid api-key create --name "openclaw-agent" --scopes "proxy read"
@@ -137,7 +137,7 @@ For interactive OAuth login with token refresh and delegation:
   "plugins": {
     "nyxid": {
       "enabled": true,
-      "baseUrl": "https://nyx-api.chrono-ai.fun",
+      "baseUrl": "https://api.nyxid.ai",
       "clientId": "your-client-id",
       "clientSecret": "your-client-secret",
       "defaultScopes": "openid profile email",
@@ -166,7 +166,7 @@ The `nyxid` CLI is the recommended way for AI agents to interact with NyxID. Ins
 ```bash
 # Install CLI and log in (one-time; saves URL for all future commands)
 cargo install --git https://github.com/ChronoAIProject/NyxID nyxid-cli
-nyxid login --base-url https://nyx-api.chrono-ai.fun
+nyxid login --base-url https://api.nyxid.ai
 
 # Add services non-interactively (credential from env var)
 nyxid service add llm-anthropic --credential-env ANTHROPIC_KEY --output json

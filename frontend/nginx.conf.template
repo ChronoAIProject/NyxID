@@ -103,7 +103,8 @@ server {
         proxy_buffers 8 32k;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -120,12 +121,21 @@ server {
         proxy_buffers 8 32k;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
+
+        # Human attachment uploads accept 20 MiB in the backend. Allow the
+        # documented 21 MiB ingress budget on both upload routes only.
+        location ~ ^/api/v1/assistant/nyxagent/(conversations|groups)/[^/]+/attachments$ {
+            client_max_body_size 21m;
+            error_page 413 = @assistant_upload_too_large;
+            proxy_pass @@BACKEND_URL@@;
+        }
 
         # Reply routes enforce their text/media budgets in the backend. Keep
         # nginx's default 1 MiB cap from rejecting complete 2 MiB text replies.
@@ -135,12 +145,30 @@ server {
         }
     }
 
+    location @assistant_upload_too_large {
+        include @@PROXY_HEADERS@@;
+        default_type application/json;
+        return 413 '{"error":"request_body_too_large","error_code":11700,"message":"Choose a file between 1 byte and 20 MB."}';
+    }
+
+    # The backend serves and verifies the standalone acceptance document.
+    location ~ ^/nodes/(?:[^/]+/credentials/pending/[^/]+/accept|credentials/pending/[^/]+/fan-out/accept)$ {
+        include @@PROXY_HEADERS@@;
+        proxy_pass @@BACKEND_URL@@;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
     # Standalone credential scripts are verified and served by the backend.
     # ^~ prevents the static .js regex from intercepting this prefix.
     location ^~ /credential-accept/ {
         include @@PROXY_HEADERS@@;
         proxy_pass @@BACKEND_URL@@;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -157,7 +185,8 @@ server {
     location ^~ /oauth/ {
         include @@PROXY_HEADERS@@;
         proxy_pass @@BACKEND_URL@@;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -167,7 +196,8 @@ server {
     location ^~ /.well-known {
         include @@PROXY_HEADERS@@;
         proxy_pass @@BACKEND_URL@@;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -177,7 +207,8 @@ server {
     location ^~ /mcp {
         include @@PROXY_HEADERS@@;
         proxy_pass @@BACKEND_URL@@;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -234,7 +265,8 @@ server {
     location ^~ /health {
         include @@PROXY_HEADERS@@;
         proxy_pass @@BACKEND_URL@@;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_cache off;
         proxy_hide_header Cache-Control;
         add_header Cache-Control "no-store" always;
@@ -243,7 +275,8 @@ server {
     location = /ready {
         include @@PROXY_HEADERS@@;
         proxy_pass @@BACKEND_URL@@;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_connect_timeout 1s;
         proxy_read_timeout 2s;
         proxy_send_timeout 1s;

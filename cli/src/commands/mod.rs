@@ -7,6 +7,7 @@ pub mod api_key;
 pub mod approval;
 pub mod auth_flows;
 pub mod billing;
+pub mod billing_funding;
 pub mod billing_units;
 pub mod catalog;
 pub mod channel_bot;
@@ -158,4 +159,6 @@ mod managed_billing;
 pub mod nyxbot;
 
 pub mod admin_assistant;
+pub mod admin_skill_templates;
 pub mod models;
+pub(crate) mod zoho_lark_transfer;

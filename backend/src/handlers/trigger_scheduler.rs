@@ -115,6 +115,9 @@ fn recheck_at(run: &TriggerRun, job: &Document) -> chrono::DateTime<Utc> {
 }
 
 async fn run_job_once(state: &AppState, job: &Document) -> AppResult<()> {
+    if job.get_str("kind").ok() == Some(crate::services::assistant_group_task::JOB_KIND) {
+        return Box::pin(super::assistant_group_task_worker::run(state, job)).await;
+    }
     if job.get_str("kind").ok() == Some("pause_notice") {
         return deliver_pause_notice(state, job).await;
     }
@@ -1131,7 +1134,7 @@ async fn settle_notification_result(
                                 run.capacity_wait_ms,
                             )
                         } else {
-                            engine::TurnError::new(code).message
+                            engine::TurnError::new(code).message.to_string()
                         }
                     });
                     // Leave time to persist the receipt before this claim expires,
@@ -1251,7 +1254,7 @@ async fn settle_chat_result(
         if code == "capacity_exceeded" {
             crate::services::assistant_turn_observability::capacity_message(run.capacity_wait_ms)
         } else {
-            engine::TurnError::new(code).message
+            engine::TurnError::new(code).message.to_string()
         }
     });
     let text = failure.as_deref().unwrap_or(text);

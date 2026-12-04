@@ -1,3 +1,5 @@
+import { NyxBotPricing } from "./nyxbot-pricing";
+import { restorePanelFocus } from "@/lib/assistant/panel-focus";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { Button } from "@/components/ui/button";
@@ -23,6 +25,7 @@ import {
   GroupedList,
   GroupedRow,
   GroupedInput,
+  GroupedFooter,
 } from "@/components/ui/grouped-list";
 import { DialogBody, DialogClose } from "@/components/ui/dialog";
 import {
@@ -45,10 +48,12 @@ import { TunedSwitch } from "@/components/assistant/ui/tuned-switch";
 import { ASSISTANT_FIELD, GrantPills } from "./grant-pills";
 import { useMachineGrantRows } from "./machine-grant-picker";
 import { useAgentGrantServices } from "@/hooks/use-agent-grant-services";
-import { useCreateNyxBotAgent } from "@/hooks/use-nyxbot-agents";
 import { agentInitials } from "@/lib/assistant/nyxbot-avatar";
-import { restorePanelFocus } from "@/lib/assistant/panel-focus";
 import { cn } from "@/lib/utils";
+import { useCreateNyxBotAgent, useNyxBotAgents, useNyxBotOrgLimits } from "@/hooks/use-nyxbot-agents";
+import { useAuthStore } from "@/stores/auth-store";
+import { ACCOUNT_PANEL_KEYS } from "@/lib/assistant/account-panel-search";
+import { useAccountPanel } from "@/hooks/use-account-panel";
 import {
   ASSISTANT_AGENT_DISPLAY_NAME_MAX,
   ASSISTANT_AGENT_PERSONA_MAX,
@@ -124,7 +129,7 @@ export function ServiceGrantPicker({
   const { keys, models, rows } = useServiceGrantRows(value, org);
   const [search, setSearch] = useState("");
   useDrawerSearchEntries(keys.isPending ? [] : rows.map((service) => ({
-    id: `service-${service.slug}`, title: service.label, breadcrumb: `Access › Services › ${service.slug}`,
+    id: `service-${service.slug}`, title: service.label, breadcrumb: `${translateUi("Access")} › ${translateUi("Services")} › ${service.slug}`,
     keywords: `${service.slug} ${value.includes(service.slug) ? "Granted" : "Available"}`,
     reveal: () => setSearch(""),
   })));
@@ -156,6 +161,7 @@ export function ServiceGrantPicker({
       footer={
         <>
           {footer}
+          <NyxBotPricing />
           {models.hasNextPage && <Button type="button" variant="ghost" disabled={models.isFetchingNextPage} onClick={() => void models.fetchNextPage()}>{translateUi("More platform models")}</Button>}
           {keys.error ? (
             <span role="alert" className="text-destructive">{translateUi("Could not refresh services. Your selections are kept.")}</span>
@@ -213,7 +219,7 @@ export function ServiceGrantPicker({
                   aria-hidden
                   className={
                     value.includes(service.slug)
-                      ? "size-[1.125em] shrink-0 text-primary"
+                      ? "size-[1.125em] shrink-0 text-current"
                       : "invisible size-[1.125em] shrink-0"
                   }
                 />
@@ -516,18 +522,28 @@ export function usePagePushBack(active = true) {
   }, [active]);
 }
 
+function ChangeLimitAction({organization,onOpen}: {readonly organization:boolean;readonly onOpen:()=>void}) {
+  const panel = useAccountPanel();
+  return <Button type="button" variant="link" className="h-auto px-0 py-1" onClick={(event) => {
+    onOpen();
+    void panel.open("nyxbot", {panelTab:organization ? "tasks/organizations" : "tasks"}, event.currentTarget);
+  }}>{translateUi("Change limit")}</Button>;
+}
+
 /**
- * Create a specialist ("Calm form", DESIGN.md "New agent window"). The visible Name is the display name; the @handle the API
- * needs follows it until edited under More options.
+ * Create a specialist ("Calm form", DESIGN.md "New agent window"). The visible Name is the display name;
+ * the @handle the API needs follows it until edited under More options.
  */
 export function NewAgentDialog({
   owner = "personal",
   onClose,
+  returnFocus,
   onCreated,
 }: {
   /** "org" starts on the first organization the person can create agents for. */
   readonly owner?: "personal" | "org";
   readonly onClose: () => void;
+  readonly returnFocus?: HTMLElement | null;
   readonly onCreated: (created: {
     id: string;
     home_conversation_id: string;
@@ -535,6 +551,8 @@ export function NewAgentDialog({
 }) {
   useUiTranslation();
   const create = useCreateNyxBotAgent();
+  const actorId = useAuthStore((state) => state.user?.id);
+  const created = useRef(false);
   const orgAgentsEnabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
   const form = useAppForm<AssistantAgentCreate>({
     mode: "onChange",
@@ -553,12 +571,20 @@ export function NewAgentDialog({
   const [moreOpen, setMoreOpen] = useState(false);
   usePagePushBack();
   const [opener] = useState(captureOpener);
-  const created = useRef(false);
   const nameInput = useRef<HTMLInputElement | null>(null);
   const ids = { access: useId(), accessHelp: useId(), more: useId() };
   const org = form.watch("org");
   const displayName = form.watch("display_name") ?? "";
   const handle = form.watch("name");
+  const [limitSettingsVisited, setLimitSettingsVisited] = useState(false);
+  const agents = useNyxBotAgents(true, { refetchOnMount: "always" });
+  const orgLimits = useNyxBotOrgLimits(orgAgentsEnabled);
+  const selectedLimit = orgLimits.data?.organizations.find((entry) => entry.org_id === org);
+  const personalLive = agents.data?.agents.filter((agent) => agent.kind === "specialist" && !agent.destroyed_at && !agent.share_role && agent.owner_kind !== "org" && (!agent.owner_id || agent.owner_id === actorId)).length;
+  const live = org ? selectedLimit?.live_specialists : personalLive;
+  const limit = org ? selectedLimit?.max_live_subagents : agents.data?.limits.max_live_subagents;
+  const atLimit = live !== undefined && limit !== undefined && live >= limit;
+
   const firstOrg = useWritableOrgs()[0]?.id;
   // Organizations may still be loading when the dialog opens; preselect once known.
   useEffect(() => {
@@ -576,6 +602,7 @@ export function NewAgentDialog({
   }
 
   async function submit(values: AssistantAgentCreate) {
+    if (atLimit) return;
     setError(undefined);
     const display = values.display_name?.trim() ?? "";
     try {
@@ -602,11 +629,13 @@ export function NewAgentDialog({
   return (
     <GroupedDialog
       open
+      retainedSearchKeys={ACCOUNT_PANEL_KEYS}
       onOpenChange={(open) => {
         if (!open && !create.isPending) onClose();
       }}
     >
       <GroupedDialogContent
+        data-retains-account-panels=""
         scrollMode="body"
         onOpenAutoFocus={(event) => {
           event.preventDefault();
@@ -614,9 +643,9 @@ export function NewAgentDialog({
         }}
         onCloseAutoFocus={(event) => {
           // After creating, the new agent's chat takes focus instead.
-          if (created.current) return;
+          if (created.current) { event.preventDefault(); return; }
           event.preventDefault();
-          restorePanelFocus(opener);
+          restorePanelFocus(returnFocus ?? opener);
         }}
         className={ASSISTANT_WINDOW}
       >
@@ -640,6 +669,17 @@ export function NewAgentDialog({
               }}
             />
             <DialogBody className="space-y-5 pt-4 pb-[18px] md:px-5">
+              {live !== undefined && limit !== undefined && <GroupedList>
+                <GroupedRow title={translateUi("Live specialists: {{live}} of {{limit}}", { live, limit })} />
+                {(atLimit || limitSettingsVisited) && <GroupedFooter>
+                  <div className="space-y-1">
+                    {atLimit && <p role="alert" className="text-warning">{translateUi("The live-specialist limit has been reached. Reuse or destroy a specialist, or raise the limit.")}</p>}
+                    {org && !selectedLimit?.can_edit
+                      ? atLimit && <p>{translateUi("Ask an organization admin to raise it.")}</p>
+                      : <ChangeLimitAction organization={Boolean(org)} onOpen={() => setLimitSettingsVisited(true)} />}
+                  </div>
+                </GroupedFooter>}
+              </GroupedList>}
               <div className="flex items-center gap-3.5">
                 <NameFace name={displayName} />
                 <FormField
@@ -845,7 +885,7 @@ export function NewAgentDialog({
               <AssistantButton
                 type="submit"
                 isLoading={create.isPending}
-                disabled={!trimmedName || !form.formState.isValid || create.isPending}
+                disabled={!trimmedName || !form.formState.isValid || create.isPending || atLimit}
                 className="max-w-[60%]"
               >
                 <span className="min-w-0 truncate">

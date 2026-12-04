@@ -274,6 +274,54 @@ pub static JOINED_CHILD_SPECS: &[JoinedChildSpec] = &[
 
 pub static ENTRIES: &[Entry] = &[
     Entry {
+        collection: "browser_auth_migrations",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("deployment configuration or anonymous pre-identity state"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "browser_auth_migrations: Durable deployment cookie-isolation cutoff, with no person identity.",
+    },
+    Entry {
+        collection: "browser_sso_clients",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("deployment configuration or anonymous pre-identity state"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "browser_sso_clients: Operator-managed restricted client configuration and secret hash, with no person owner.",
+    },
+    Entry {
+        collection: "browser_sso_transactions",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("deployment configuration or anonymous pre-identity state"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "browser_sso_transactions: Anonymous pre-identity browser state, nonce and PKCE verifier; expires after five minutes through the feature TTL index.",
+    },
+    Entry {
+        collection: "browser_sso_codes",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::SecretMaterial),
+        export_selector: ExportSelector::None,
+        why: "browser_sso_codes: Two-minute issuer authorization proofs, removed by user_id after erasure admission; proof hashes, PKCE and nonce are excluded from export.",
+    },
+    Entry {
+        collection: "browser_sso_enrollments",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("account"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "browser_sso_enrollments: Permanent local-person mapping to an upstream issuer and subject; erasure removes the cross-environment identity link, and export includes only identity metadata.",
+    },
+    Entry {
+        collection: "browser_sso_grants",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("security"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "browser_sso_grants: Issuer grants owned by user_id; erasure removes them and export permits only client, source and lifecycle metadata, excluding grant and UserInfo credentials or hashes.",
+    },
+    Entry {
         collection: "client_error_reports",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,
@@ -660,6 +708,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "assistant_group_requests stores the person-owned assistant group requests record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
+        collection: "assistant_group_tasks",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "assistant_group_tasks holds the personal group owner's task contract, due date and delivery receipts; user_id scopes the export and the complete record is removed during personal erasure.",
+    },
+    Entry {
         collection: "assistant_group_transfers",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::Retained(RetainedCategory::SharedAttribution),
@@ -756,6 +812,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "assistant_notification_worker is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
     },
     Entry {
+        collection: "assistant_guest_approval_notifications",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "assistant_guest_approval_notifications stores feed metadata for each recipient. The user_id fence covers creation and local erasure removes the recipient’s rows.",
+    },
+    Entry {
         collection: "assistant_notifications",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,
@@ -810,6 +874,14 @@ pub static ENTRIES: &[Entry] = &[
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
         why: "assistant_skill_draft_attempts stores the person-owned assistant skill draft attempts record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+    },
+    Entry {
+        collection: "assistant_skill_template_catalog",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::Retained(RetainedCategory::SharedAttribution),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "assistant_skill_template_catalog is shared platform configuration for verified public Ornn projections. created_by, updated_by and nested reviewed_by retain opaque administrator UUIDs as shared attribution; person publisher identity and names are not stored.",
     },
     Entry {
         collection: "assistant_system_skills",
@@ -948,12 +1020,28 @@ pub static ENTRIES: &[Entry] = &[
         why: "billing_account_verify_state is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
     },
     Entry {
+        collection: "billing_credit_transfers",
+        owner: OwnerSelector::Fields(&["actor_user_id", "source_owner_id", "destination_owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "billing_credit_transfers retains immutable financial transfer and recovery evidence; source erasure scrubs free-text notes while preserving accounting and opaque attribution.",
+    },
+    Entry {
         collection: "billing_cutover_operations",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::NotPersonal("shared or coordination record"),
         export: Export::Excluded(ExclusionReason::NotPersonal),
         export_selector: ExportSelector::None,
         why: "billing_cutover_operations is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
+    },
+    Entry {
+        collection: "billing_funding_links",
+        owner: OwnerSelector::Fields(&["donor_user_id", "org_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "billing_funding_links retains two-sided consent and revocation evidence for linked personal funding; erasure revokes live links while preserving financial accountability.",
     },
     Entry {
         collection: "billing_hold_observations",
@@ -1080,6 +1168,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "billing_topup_sessions is retained as FinancialBilling evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
     },
     Entry {
+        collection: "billing_transferred_purchase_lots",
+        owner: OwnerSelector::Fields(&["owner_id", "source_owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "billing_transferred_purchase_lots retains purchase provenance and targeted-expiry recovery evidence so erasure cannot change purchased-credit accounting.",
+    },
+    Entry {
         collection: "billing_usage_comparison_control",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::NotPersonal("singleton usage-comparison coverage and schedule state"),
@@ -1119,12 +1215,44 @@ pub static ENTRIES: &[Entry] = &[
         ),
     },
     Entry {
+        collection: "billing_fx_rates",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("operator exchange rates without customer identity"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "billing_fx_rates stores public numeric exchange rates and source/date policy; no buyer or creator personal identity.",
+    },
+    Entry {
+        collection: "billing_invoice_fx_snapshots",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Section("billing"),
+        export_selector: ExportSelector::Person("owner_id"),
+        why: "billing_invoice_fx_snapshots retains invoice identity and exact numeric USD/SGD presentation and correction history; no mutable buyer or seller details.",
+    },
+    Entry {
+        collection: "billing_profiles",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("billing"),
+        export_selector: ExportSelector::Person("owner_id"),
+        why: "billing_profiles stores editable buyer details, deleted for a personal owner and through organization deletion; provider financial documents keep their existing retention.",
+    },
+    Entry {
         collection: "billing_wallet",
         owner: OwnerSelector::Fields(&["owner_id"]),
         erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
         export: Export::Section("billing"),
         export_selector: ExportSelector::Person("owner_id"),
         why: "billing_wallet is retained as FinancialBilling evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
+    },
+    Entry {
+        collection: "billing_wallet_setups",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "billing_wallet_setups is recoverable personal setup coordination, contains no financial movements, and is deleted with its owner.",
     },
     Entry {
         collection: "billing_wallet_refresh_requests",
@@ -2065,6 +2193,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "mobile_social_deliveries holds a short-lived encrypted sign-in response. Account erasure deletes it by user_id.",
     },
     Entry {
+        collection: "social_invite_flows",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("pre-authentication flow with TTL"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "social_invite_flows binds a registration attempt to an invitation before the provider identifies a person.",
+    },
+    Entry {
         collection: "mobile_social_flows",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::NotPersonal("pre-authentication flow with TTL"),
@@ -2362,11 +2498,15 @@ pub static ENTRIES: &[Entry] = &[
     },
     Entry {
         collection: "org_invites",
-        owner: OwnerSelector::Fields(&["created_by"]),
+        owner: OwnerSelector::Fields(&[
+            "created_by",
+            "targeted.issuer_id",
+            "targeted.recipient.user_id",
+        ]),
         erasure: Erasure::LocalInventory,
         export: Export::Section("account"),
         export_selector: ExportSelector::Person("redeemed_by"),
-        why: "org_invites stores the person-owned org invites record keyed by created_by; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "org_invites stores organization invitations. Local cleanup deletes pending invitations issued by a departing person or addressed to their account ID.",
     },
     Entry {
         collection: "org_memberships",
@@ -2391,6 +2531,18 @@ pub static ENTRIES: &[Entry] = &[
         export: Export::Excluded(ExclusionReason::RetainedRecord),
         export_selector: ExportSelector::None,
         why: "ownership_transfers stores shared ownership-transfer history; retention keeps opaque account ids while redacting human names; deletion retains this record for its documented lifecycle.",
+    },
+    Entry {
+        collection: "pending_ownership_transfers",
+        owner: OwnerSelector::Fields(&[
+            "actor_user_id",
+            "previous_owner_user_id",
+            "new_owner_user_id",
+        ]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "pending_ownership_transfers stores 24-hour proposals. Erasure deletes proposals involving the departing account. The completed receipt preserves attribution.",
     },
     Entry {
         collection: "permission_key_policies",
@@ -3402,6 +3554,14 @@ pub static ENTRIES: &[Entry] = &[
         export_selector: ExportSelector::Person("_id"),
         why: "users is cleaned by the source lifecycle, which applies the domain-specific external-effect and ownership fences.",
     },
+    Entry {
+        collection: "zoho_lark_transfers",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("account"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "zoho_lark_transfers holds personal archive consent and receipts. Owner erasure removes local records while leaving external Drive files with their owner.",
+    },
 ];
 
 pub fn entries() -> &'static [Entry] {
@@ -3450,6 +3610,9 @@ pub(crate) const EXPORT_SELECTOR_INDEX_GAPS: &[(&str, &str)] = &[
 /// blanket "one index per field" loop: existing indexes are reused whenever
 /// their first key covers the predicate.
 pub(crate) const OWNER_INDEX_GAPS: &[(&str, &str)] = &[
+    ("browser_sso_codes", "user_id"),
+    ("browser_sso_enrollments", "user_id"),
+    ("browser_sso_grants", "user_id"),
     ("assistant_agents", "org_maintainer_user_ids"),
     ("service_approval_configs", "approver_user_ids"),
     ("assistant_agents", "org_user_ids"),
@@ -4971,6 +5134,24 @@ mod tests {
         let db =
             crate::test_utils::connect_transaction_test_database("privacy_startup_indexes").await;
         crate::db::ensure_indexes(&db).await.unwrap();
+        // A prior local task-proposal draft has an owner-first pending-only
+        // index. Keep it while still installing broad owner/export coverage.
+        db.collection::<bson::Document>("assistant_group_messages")
+            .create_index(
+                mongodb::IndexModel::builder()
+                    .keys(bson::doc! {"user_id":1,"group_id":1,"seq":-1})
+                    .options(
+                        mongodb::options::IndexOptions::builder()
+                            .name("group_task_pending_proposals".to_owned())
+                            .partial_filter_expression(
+                                bson::doc! {"task_proposal.status":"pending"},
+                            )
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await
+            .unwrap();
         crate::services::personal_erasure_service::ensure_startup_indexes(&db)
             .await
             .unwrap_or_else(|error| panic!("startup indexes: {error}"));
@@ -4980,6 +5161,17 @@ mod tests {
             .unwrap_or_else(|error| panic!("startup indexes second run: {error}"));
         assert_owner_prefix_coverage(&db).await;
         export_index_coverage::assert_export_prefix_coverage(&db).await;
+        let messages = index_snapshot(&db).await;
+        for name in [
+            "group_task_pending_proposals",
+            "group_task_pending_proposals_by_group",
+        ] {
+            assert!(
+                messages["assistant_group_messages"]
+                    .iter()
+                    .any(|index| { index.get_str("name") == Ok(name) })
+            );
+        }
     }
 
     #[tokio::test]

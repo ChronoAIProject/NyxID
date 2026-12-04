@@ -796,6 +796,7 @@ async fn seed_existing_session(fixture: &Fixture) {
             mfa_method: None,
             mfa_assured: Some(false),
             mfa_exemption: None,
+            federation: None,
             token_hash: crate::crypto::token::hash_token("unrelated-existing-session-fixture"),
             ip_address: None,
             user_agent: None,

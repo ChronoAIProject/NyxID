@@ -460,6 +460,7 @@ export function useUpdateProvider(providerId: string) {
       readonly description?: string;
       readonly is_active?: boolean;
       readonly credential_mode?: string;
+      readonly token_endpoint_auth_method?: string;
       readonly authorization_url?: string;
       readonly token_url?: string;
       revocation_url?: string;
@@ -467,6 +468,7 @@ export function useUpdateProvider(providerId: string) {
       readonly default_scopes?: readonly string[];
       readonly client_id?: string;
       readonly client_secret?: string;
+      readonly clear_client_credentials?: boolean;
       readonly supports_pkce?: boolean;
       readonly authorization_nonce_required?: boolean;
       readonly device_code_url?: string;

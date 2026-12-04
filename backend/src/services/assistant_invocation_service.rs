@@ -359,6 +359,9 @@ pub async fn settle_in_session(
     Ok(())
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static FAIL_HOOK_ACK: std::sync::Arc<std::sync::atomic::AtomicBool>; }
+
 pub async fn hooks_done(db: &Database, row: &AssistantConversation) -> AppResult<()> {
     let Some(turn) = row
         .active_turn
@@ -367,12 +370,38 @@ pub async fn hooks_done(db: &Database, row: &AssistantConversation) -> AppResult
     else {
         return Ok(());
     };
-    db.collection::<InvocationTurn>(TURNS)
+    #[cfg(test)]
+    super::execution_permission_dispatch::proposals::resume_boundary(
+        db,
+        row,
+        "before_invocation_hooks_done",
+    )
+    .await;
+    #[cfg(test)]
+    if FAIL_HOOK_ACK
+        .try_with(|failure| failure.swap(false, std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(false)
+    {
+        db.run_command(doc! {"find":"","filter":{}}).await?;
+    }
+    let changed = db
+        .collection::<InvocationTurn>(TURNS)
         .update_one(
-            doc! {"_id":&turn.turn_id,"user_id":&row.user_id},
+            doc! {
+                "_id":&turn.turn_id,"user_id":&row.user_id,"invocation_id":&turn.invocation_id,
+                "conversation_id":&row.id,"result_message_id":{"$type":"string"},
+                "state":{"$in":["completed","failed","cancelled"]},
+            },
             doc! {"$set":{"hooks_pending":false}},
         )
-        .await?;
+        .await?
+        .matched_count
+        == 1;
+    if !changed {
+        return Err(AppError::NotFound(
+            "Invocation hook receipt unavailable".into(),
+        ));
+    }
     Ok(())
 }
 

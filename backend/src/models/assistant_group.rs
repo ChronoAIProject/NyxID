@@ -67,6 +67,10 @@ pub struct AssistantGroup {
 /// One message in a group transcript.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GroupMessage {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_task_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_proposal: Option<super::assistant_group_task::TaskProposal>,
     /// Independent of author/owner, including system notices.
     #[serde(default)]
     pub collaboration: Option<super::assistant_group_collaboration::MessageBinding>,

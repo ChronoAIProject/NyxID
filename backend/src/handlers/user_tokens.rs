@@ -161,12 +161,6 @@ pub struct DisconnectProviderResponse {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct OAuthCallbackQuery {
-    pub code: String,
-    pub state: String,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct GenericOAuthCallbackQuery {
     pub code: Option<String>,
     pub state: Option<String>,
@@ -207,7 +201,8 @@ pub async fn list_my_tokens(
 ) -> AppResult<Json<UserTokenListResponse>> {
     let user_id_str = auth_user.user_id.to_string();
     let target_org_user_id =
-        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref()).await?;
+        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref(), true)
+            .await?;
     let effective_user_id = target_org_user_id.as_deref().unwrap_or(&user_id_str);
 
     let summaries = user_token_service::list_user_tokens(&state.db, effective_user_id).await?;
@@ -314,14 +309,15 @@ async fn resolve_oauth_target_org(
     state: &AppState,
     actor: &str,
     target_org_id: Option<&str>,
+    provider_wide: bool,
 ) -> AppResult<Option<String>> {
     let Some(target) = target_org_id else {
         return Ok(None);
     };
     let access = org_service::resolve_owner_access(&state.db, actor, target).await?;
-    if !access.can_write() {
+    if !access.can_write() || (provider_wide && access.service_scope().is_some()) {
         return Err(AppError::OrgRoleInsufficient(
-            "you must be an admin of the target org to manage provider tokens on its behalf"
+            "you must be an unscoped admin for provider-wide changes in the target org to manage provider tokens on its behalf"
                 .to_string(),
         ));
     }
@@ -351,24 +347,38 @@ async fn resolve_oauth_target_org(
 /// safe: the callback simply takes the legacy write path.
 async fn resolve_api_key_for_auth_flow(
     state: &AppState,
+    actor: &str,
     owner_id: &str,
     key_id: Option<&str>,
-) -> Option<crate::models::user_api_key::UserApiKey> {
-    let key_id = key_id?;
-    // Primary path: `key_id` is a `UserService` id (what both wizard
-    // frontends send). Resolve service -> its `api_key_id` -> that
-    // `UserApiKey`'s `connection_id`.
-    if let Ok(service) = user_service_service::get_user_service(&state.db, owner_id, key_id).await
-        && let Some(api_key_id) = service.api_key_id.as_deref()
-        && let Ok(key) = user_api_key_service::get_api_key(&state.db, owner_id, api_key_id).await
+) -> AppResult<Option<crate::models::user_api_key::UserApiKey>> {
+    let access = org_service::resolve_owner_access(&state.db, actor, owner_id).await?;
+    let Some(key_id) = key_id else {
+        // The legacy provider-wide write cannot be confined to a concrete service.
+        if !access.can_write() || access.service_scope().is_some() {
+            return Err(AppError::NotFound("Provider connection not found".into()));
+        }
+        return Ok(None);
+    };
+    let api_key_id = match user_service_service::get_user_service(&state.db, owner_id, key_id).await
     {
-        return Some(key);
+        Ok(service) => {
+            if !access.can_write() || !access.allows_resource(&service.id) {
+                return Err(AppError::NotFound("Provider connection not found".into()));
+            }
+            service
+                .api_key_id
+                .ok_or_else(|| AppError::NotFound("Provider connection not found".into()))?
+        }
+        Err(AppError::NotFound(_)) => key_id.to_string(),
+        Err(error) => return Err(error),
+    };
+    let key =
+        super::user_api_keys_external::resolve_api_key_write_target(state, actor, &api_key_id)
+            .await?;
+    if key.user_id != owner_id {
+        return Err(AppError::NotFound("Provider connection not found".into()));
     }
-    // Fallback: `key_id` may already be a `UserApiKey` id (the original
-    // param contract). Preserved so no existing caller regresses.
-    user_api_key_service::get_api_key(&state.db, owner_id, key_id)
-        .await
-        .ok()
+    Ok(Some(key))
 }
 
 /// GET /api/v1/providers/{provider_id}/connect/oauth
@@ -404,15 +414,21 @@ pub async fn initiate_oauth_connect(
     // on behalf of the org -- the resulting token lives under the org's
     // user_id and is visible to every org member via the proxy fallback.
     let target_org_user_id =
-        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref()).await?;
+        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref(), false)
+            .await?;
 
     // Multi-connection: if the wizard passed the placeholder `key_id`,
     // thread its `connection_id` so the callback writes the token onto
     // that key. `None` (legacy provider-connect flows) keeps the
     // `user_provider_tokens` write path.
     let effective_owner = target_org_user_id.as_deref().unwrap_or(&user_id_str);
-    let flow_key =
-        resolve_api_key_for_auth_flow(&state, effective_owner, query.key_id.as_deref()).await;
+    let flow_key = resolve_api_key_for_auth_flow(
+        &state,
+        &user_id_str,
+        effective_owner,
+        query.key_id.as_deref(),
+    )
+    .await?;
     let connection_id = flow_key.as_ref().and_then(|key| key.connection_id.clone());
 
     let initiate_result = user_token_service::initiate_oauth_connect(
@@ -498,7 +514,11 @@ pub(crate) fn connector_launch_headers(
             connector_launch_service::CALLBACK_PATH,
             secure,
             state.config.cookie_domain(),
-            if secure { "None" } else { "Lax" },
+            if secure && !state.config.browser_sso.isolated_cookies {
+                "None"
+            } else {
+                "Lax"
+            },
         );
         headers.insert(
             header::SET_COOKIE,
@@ -519,25 +539,29 @@ pub async fn oauth_callback(
     State(state): State<AppState>,
     opt_auth_user: OptionalAuthUser,
     Path(provider_id): Path<String>,
-    Query(query): Query<OAuthCallbackQuery>,
+    Query(query): Query<GenericOAuthCallbackQuery>,
     headers: HeaderMap,
-) -> AppResult<axum::response::Redirect> {
-    let saved = user_token_service::peek_oauth_state(&state.db, &query.state).await?;
-    if saved.provider_config_id != provider_id {
-        return Err(AppError::NotFound("OAuth callback not found".into()));
-    }
-    Ok(generic_oauth_callback_with_headers(
-        state,
-        opt_auth_user.0,
-        GenericOAuthCallbackQuery {
-            code: Some(query.code),
-            state: Some(query.state),
-            error: None,
-            error_description: None,
-        },
-        &headers,
-    )
-    .await)
+) -> AppResult<axum::response::Response> {
+    let state_id = query.state.as_deref().unwrap_or_default();
+    let name = connector_launch_service::cookie_name(state_id);
+    let error = match user_token_service::peek_oauth_state(&state.db, state_id).await {
+        Ok(saved) if saved.provider_config_id == provider_id => {
+            return Ok(generic_oauth_callback_with_headers(
+                state,
+                opt_auth_user.0,
+                query,
+                &headers,
+            )
+            .await);
+        }
+        Ok(_) => AppError::NotFound("OAuth callback not found".into()),
+        Err(error) => error,
+    };
+    Ok(clear_connector_cookie(
+        &state,
+        Some(&name),
+        error.into_response(),
+    ))
 }
 
 /// GET /api/v1/providers/callback?code=...&state=...
@@ -549,11 +573,124 @@ pub async fn generic_oauth_callback(
     opt_auth_user: OptionalAuthUser,
     headers: HeaderMap,
     Query(query): Query<GenericOAuthCallbackQuery>,
-) -> axum::response::Redirect {
+) -> axum::response::Response {
     generic_oauth_callback_with_headers(state, opt_auth_user.0, query, &headers).await
 }
 
 async fn generic_oauth_callback_with_headers(
+    state: AppState,
+    auth_user: Option<AuthUser>,
+    query: GenericOAuthCallbackQuery,
+    headers: &HeaderMap,
+) -> axum::response::Response {
+    connector_callback_response(state, auth_user, query, headers, false).await
+}
+
+async fn connector_callback_response(
+    state: AppState,
+    auth_user: Option<AuthUser>,
+    query: GenericOAuthCallbackQuery,
+    headers: &HeaderMap,
+    form_post: bool,
+) -> axum::response::Response {
+    let cookie_name = query
+        .state
+        .as_deref()
+        .map(connector_launch_service::cookie_name);
+    let has_cookie = cookie_name.as_ref().is_some_and(|name| {
+        let name = if state.config.browser_sso.isolated_cookies {
+            format!("__Host-{name}")
+        } else {
+            name.clone()
+        };
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .any(|(key, _)| key == name)
+    });
+    // A cross-site form POST can omit Lax cookies. Stage its result and
+    // recover browser proof on a top-level GET at the browser origin.
+    if form_post
+        && let Some(id) = query.state.as_deref()
+        && let Ok(oauth) = user_token_service::peek_oauth_state(&state.db, id).await
+        && ensure_callback_user_matches_state(auth_user.as_ref(), &oauth.user_id).is_ok()
+        && connector_browser_proof(&state, &oauth, headers).is_none()
+    {
+        let staged = if let Some(error) = query.error.as_deref() {
+            connector_launch_service::stage_provider_error(
+                &state.db,
+                &state.encryption_keys,
+                &oauth,
+                normalized_oauth_error_code(error),
+            )
+            .await
+        } else if let Some(code) = query.code.as_deref().filter(|code| !code.is_empty()) {
+            connector_launch_service::stage(&state.db, &state.encryption_keys, &oauth, code).await
+        } else {
+            return clear_connector_cookie(
+                &state,
+                cookie_name.as_deref().filter(|_| has_cookie),
+                connector_error_return(
+                    &state,
+                    &oauth,
+                    "provider_error",
+                    "Missing authorization code",
+                )
+                .into_response(),
+            );
+        };
+        let response = match staged {
+            Ok(id) => axum::response::Redirect::to(&format!(
+                "{}/api/v1/providers/callback/continuation/{id}/resume",
+                state.config.frontend_url.trim_end_matches('/')
+            ))
+            .into_response(),
+            Err(_) => connector_error_return(
+                &state,
+                &oauth,
+                "state_invalid",
+                "Invalid or expired OAuth state",
+            )
+            .into_response(),
+        };
+        return clear_connector_cookie(
+            &state,
+            cookie_name.as_deref().filter(|_| has_cookie),
+            response,
+        );
+    }
+    let redirect = generic_oauth_callback_redirect(state.clone(), auth_user, query, headers).await;
+    clear_connector_cookie(
+        &state,
+        cookie_name.as_deref().filter(|_| has_cookie),
+        redirect.into_response(),
+    )
+}
+
+fn clear_connector_cookie(
+    state: &AppState,
+    name: Option<&str>,
+    mut response: axum::response::Response,
+) -> axum::response::Response {
+    if let Some(name) = name {
+        super::auth::append_set_cookie(
+            response.headers_mut(),
+            super::auth::clear_cookie(
+                name,
+                connector_launch_service::CALLBACK_PATH,
+                state.config.use_secure_cookies(),
+                state.config.cookie_domain(),
+            ),
+        )
+        .expect("fixed connector cookie");
+    }
+    response
+}
+
+async fn generic_oauth_callback_redirect(
     state: AppState,
     auth_user: Option<AuthUser>,
     query: GenericOAuthCallbackQuery,
@@ -581,8 +718,17 @@ async fn generic_oauth_callback_with_headers(
                     completion_nonce = oauth_state.attempt_nonce.clone();
                     if ensure_callback_user_matches_state(auth_user.as_ref(), &oauth_state.user_id)
                         .is_err()
-                        || !claim_callback_launch(&state, &oauth_state, headers).await
                     {
+                        let claimed = claim_callback_launch(&state, &oauth_state, headers).await;
+                        return session_mismatch_redirect(
+                            &state,
+                            auth_user.as_ref(),
+                            &oauth_state,
+                            claimed,
+                        )
+                        .await;
+                    }
+                    if !claim_callback_launch(&state, &oauth_state, headers).await {
                         let code = if normalized_oauth_error_code(error) == "access_denied" {
                             "access_denied"
                         } else {
@@ -747,88 +893,12 @@ async fn generic_oauth_callback_with_headers(
         }
     };
 
-    let provider_id = &oauth_state.provider_config_id;
-    let completion_flow = completion_page_flow(&oauth_state);
-    let completion_nonce = oauth_state.attempt_nonce.as_deref();
-
-    if let Err(_e) = ensure_callback_user_matches_state(auth_user.as_ref(), &oauth_state.user_id) {
-        let browser_session_user_id = auth_user.as_ref().map(|u| u.user_id.to_string());
-        let browser_email = match browser_session_user_id.as_deref() {
-            Some(user_id) => admin_user_service::get_user_email(&state.db, user_id)
-                .await
-                .ok()
-                .flatten(),
-            None => None,
-        };
-        let initiator_email = admin_user_service::get_user_email(&state.db, &oauth_state.user_id)
-            .await
-            .ok()
-            .flatten();
-        let message = match (initiator_email.as_deref(), browser_email.as_deref()) {
-            (Some(cli_email), Some(browser_email)) => format!(
-                "This OAuth flow was started by {}, but this browser is signed in as {}. Sign out of NyxID in this browser (or switch to the CLI account) and retry.",
-                mask_email(cli_email),
-                mask_email(browser_email)
-            ),
-            _ => "This OAuth flow was started by a different NyxID account. Sign out of NyxID in this browser (or switch to the CLI account) and retry.".to_string(),
-        };
-        let owner_id = oauth_state
-            .target_user_id
-            .as_deref()
-            .unwrap_or(&oauth_state.user_id);
-        let failed_placeholders = if claim_callback_launch(&state, &oauth_state, headers).await {
-            match fail_callback_placeholders(&state.db, &oauth_state, owner_id, &message).await {
-                Ok(count) => Some(count),
-                Err(error) => {
-                    tracing::warn!(
-                        user_id = %owner_id,
-                        provider_id = %provider_id,
-                        error = %error,
-                        "failed to mark OAuth placeholders as failed after session mismatch"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        audit_service::log_async(
-            state.db.clone(),
-            Some(oauth_state.user_id.clone()),
-            "provider_oauth_callback_failed".to_string(),
-            Some(serde_json::json!({
-                "provider_id": provider_id,
-                // Use a fixed audit error so future detailed mismatch errors cannot leak identifiers.
-                "error": "session mismatch",
-                "reason": "session_mismatch",
-                "browser_session_user_id": browser_session_user_id,
-                "on_behalf_of": &oauth_state.target_user_id,
-                "failed_placeholders": failed_placeholders,
-            })),
-            auth_user.as_ref().and_then(|u| u.ip_address.clone()),
-            auth_user.as_ref().and_then(|u| u.user_agent.clone()),
-            auth_user.as_ref().and_then(|u| u.api_key_id.clone()),
-            auth_user.as_ref().and_then(|u| u.api_key_name.clone()),
-        );
-        if let Some(uri) = oauth_state.app_return_uri.as_deref()
-            && let Some(redirect) =
-                app_return_redirect(&state.config, uri, Some("session_mismatch"))
-        {
-            return redirect;
-        }
-        if let Some(flow) = completion_flow {
-            return redirect_to_oauth_completion(
-                frontend_url,
-                "error",
-                flow.as_wire(),
-                Some("session_mismatch"),
-                completion_nonce,
-            );
-        }
-        return redirect_callback(frontend_url, "error", Some(&message));
+    if ensure_callback_user_matches_state(auth_user.as_ref(), &oauth_state.user_id).is_err() {
+        let claimed = claim_callback_launch(&state, &oauth_state, headers).await;
+        return session_mismatch_redirect(&state, auth_user.as_ref(), &oauth_state, claimed).await;
     }
 
-    let oauth_state = if let Some(proof) = connector_browser_proof(&oauth_state, headers) {
+    let oauth_state = if let Some(proof) = connector_browser_proof(&state, &oauth_state, headers) {
         match connector_launch_service::claim_browser(&state.db, &oauth_state, &proof).await {
             Ok(claimed) => claimed,
             Err(_) => {
@@ -870,12 +940,97 @@ async fn generic_oauth_callback_with_headers(
     finish_connector_callback(&state, auth_user.as_ref(), &oauth_state, code).await
 }
 
+async fn session_mismatch_redirect(
+    state: &AppState,
+    auth_user: Option<&AuthUser>,
+    oauth_state: &OAuthState,
+    claimed: bool,
+) -> axum::response::Redirect {
+    let frontend_url = state.config.frontend_url.trim_end_matches('/');
+    let provider_id = &oauth_state.provider_config_id;
+    let completion_flow = completion_page_flow(oauth_state);
+    let completion_nonce = oauth_state.attempt_nonce.as_deref();
+    let browser_session_user_id = auth_user.map(|u| u.user_id.to_string());
+    let browser_email = match browser_session_user_id.as_deref() {
+        Some(user_id) => admin_user_service::get_user_email(&state.db, user_id)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let initiator_email = admin_user_service::get_user_email(&state.db, &oauth_state.user_id)
+        .await
+        .ok()
+        .flatten();
+    let message = match (initiator_email.as_deref(), browser_email.as_deref()) {
+            (Some(cli_email), Some(browser_email)) => format!(
+                "This OAuth flow was started by {}, but this browser is signed in as {}. Sign out of NyxID in this browser (or switch to the CLI account) and retry.",
+                mask_email(cli_email),
+                mask_email(browser_email)
+            ),
+            _ => "This OAuth flow was started by a different NyxID account. Sign out of NyxID in this browser (or switch to the CLI account) and retry.".to_string(),
+        };
+    let owner_id = oauth_state
+        .target_user_id
+        .as_deref()
+        .unwrap_or(&oauth_state.user_id);
+    let failed_placeholders = if claimed {
+        match fail_callback_placeholders(&state.db, oauth_state, owner_id, &message).await {
+            Ok(count) => Some(count),
+            Err(error) => {
+                tracing::warn!(
+                    user_id = %owner_id,
+                    provider_id = %provider_id,
+                    error = %error,
+                    "failed to mark OAuth placeholders as failed after session mismatch"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    audit_service::log_async(
+        state.db.clone(),
+        Some(oauth_state.user_id.clone()),
+        "provider_oauth_callback_failed".to_string(),
+        Some(serde_json::json!({
+            "provider_id": provider_id,
+            // Use a fixed audit error so future detailed mismatch errors cannot leak identifiers.
+            "error": "session mismatch",
+            "reason": "session_mismatch",
+            "browser_session_user_id": browser_session_user_id,
+            "on_behalf_of": &oauth_state.target_user_id,
+            "failed_placeholders": failed_placeholders,
+        })),
+        auth_user.and_then(|u| u.ip_address.clone()),
+        auth_user.and_then(|u| u.user_agent.clone()),
+        auth_user.and_then(|u| u.api_key_id.clone()),
+        auth_user.and_then(|u| u.api_key_name.clone()),
+    );
+    if let Some(uri) = oauth_state.app_return_uri.as_deref()
+        && let Some(redirect) = app_return_redirect(&state.config, uri, Some("session_mismatch"))
+    {
+        return redirect;
+    }
+    if let Some(flow) = completion_flow {
+        return redirect_to_oauth_completion(
+            frontend_url,
+            "error",
+            flow.as_wire(),
+            Some("session_mismatch"),
+            completion_nonce,
+        );
+    }
+    redirect_callback(frontend_url, "error", Some(&message))
+}
+
 #[cfg(test)]
 async fn generic_oauth_callback_impl(
     state: AppState,
     auth_user: Option<AuthUser>,
     query: GenericOAuthCallbackQuery,
-) -> axum::response::Redirect {
+) -> axum::response::Response {
     let mut headers = HeaderMap::new();
     if let Some(id) = query.state.as_deref() {
         let cookie = format!(
@@ -1211,16 +1366,21 @@ fn completion_page_flow(oauth_state: &OAuthState) -> Option<OAuthFlowKind> {
     }
 }
 
-fn connector_browser_proof(state: &OAuthState, headers: &HeaderMap) -> Option<String> {
-    let cookie = super::social_auth::extract_cookie_value(
+fn connector_browser_proof(
+    state: &AppState,
+    oauth: &OAuthState,
+    headers: &HeaderMap,
+) -> Option<String> {
+    let cookie = crate::mw::browser_cookies::read_cookie(
         headers,
-        &connector_launch_service::cookie_name(&state.id),
+        &connector_launch_service::cookie_name(&oauth.id),
+        state.config.browser_sso.isolated_cookies,
     );
-    connector_launch_service::matching_proof(state, cookie.as_deref())
+    connector_launch_service::matching_proof(oauth, cookie)
 }
 
 async fn claim_callback_launch(state: &AppState, oauth: &OAuthState, headers: &HeaderMap) -> bool {
-    let Some(proof) = connector_browser_proof(oauth, headers) else {
+    let Some(proof) = connector_browser_proof(state, oauth, headers) else {
         return false;
     };
     connector_launch_service::claim_browser(&state.db, oauth, &proof)
@@ -1266,6 +1426,137 @@ pub struct ConnectorContinuationPreview {
     account: String,
 }
 
+pub async fn resume_connector_continuation(
+    State(state): State<AppState>,
+    opt_auth_user: OptionalAuthUser,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> AppResult<axum::response::Response> {
+    // The fallback includes this path segment in a Location header. Validate
+    // before either lookup or redirect construction, including expired IDs.
+    if id.len() != 36 || uuid::Uuid::parse_str(&id).is_err() {
+        return Err(AppError::NotFound("Connection request not found".into()));
+    }
+    let fallback = || {
+        axum::response::Redirect::to(&format!(
+            "{}/connector-continuation/{id}",
+            state.config.frontend_url.trim_end_matches('/')
+        ))
+        .into_response()
+    };
+    let oauth = match connector_launch_service::pending(&state.db, &id).await {
+        Ok(oauth) => oauth,
+        Err(AppError::NotFound(_)) => return Ok(fallback()),
+        Err(error) => return Err(error),
+    };
+    let proof = connector_browser_proof(&state, &oauth, &headers);
+    if ensure_callback_user_matches_state(opt_auth_user.0.as_ref(), &oauth.user_id).is_err() {
+        let claimed = if let Some(proof) = proof {
+            connector_launch_service::confirm_by_launch_proof(
+                &state.db,
+                &state.encryption_keys,
+                &id,
+                &proof,
+            )
+            .await
+            .is_ok()
+        } else {
+            false
+        };
+        let redirect =
+            session_mismatch_redirect(&state, opt_auth_user.0.as_ref(), &oauth, claimed).await;
+        return Ok(clear_connector_cookie(
+            &state,
+            Some(&connector_launch_service::cookie_name(&oauth.id)),
+            redirect.into_response(),
+        ));
+    }
+    let Some(proof) = proof else {
+        return Ok(clear_connector_cookie(
+            &state,
+            Some(&connector_launch_service::cookie_name(&oauth.id)),
+            fallback(),
+        ));
+    };
+    let response = match connector_launch_service::confirm_by_launch_proof(
+        &state.db,
+        &state.encryption_keys,
+        &id,
+        &proof,
+    )
+    .await
+    {
+        Ok((pending, code)) => {
+            finish_staged_connector_callback(&state, opt_auth_user.0.as_ref(), &pending, &code)
+                .await
+                .into_response()
+        }
+        Err(AppError::NotFound(_)) => fallback(),
+        Err(error) => error.into_response(),
+    };
+    Ok(clear_connector_cookie(
+        &state,
+        Some(&connector_launch_service::cookie_name(&oauth.id)),
+        response,
+    ))
+}
+
+async fn finish_staged_connector_callback(
+    state: &AppState,
+    auth: Option<&AuthUser>,
+    oauth: &OAuthState,
+    code: &str,
+) -> axum::response::Redirect {
+    if let Some(error) = oauth
+        .pending_callback
+        .as_ref()
+        .and_then(|pending| pending.provider_error.as_deref())
+    {
+        let message = safe_provider_error_message(error, None);
+        let owner = oauth.target_user_id.as_deref().unwrap_or(&oauth.user_id);
+        if let Some(id) = oauth.connect_link_id.as_deref()
+            && let Err(error) = crate::services::connect_link_service::record_provider_error(
+                &state.db,
+                id,
+                owner,
+                &format!("provider_{error}"),
+            )
+            .await
+        {
+            tracing::warn!(connect_link_id = id, %error, "failed to record connect-link provider decline");
+        }
+        let failed = match fail_callback_placeholders(&state.db, oauth, owner, &message).await {
+            Ok(count) => Some(count),
+            Err(error) => {
+                tracing::warn!(%error, "failed to mark staged OAuth placeholders as failed");
+                None
+            }
+        };
+        audit_service::log_async(
+            state.db.clone(),
+            Some(oauth.user_id.clone()),
+            "provider_oauth_callback_failed".into(),
+            Some(serde_json::json!({"error": error, "failed_placeholders": failed})),
+            auth.and_then(|user| user.ip_address.clone()),
+            auth.and_then(|user| user.user_agent.clone()),
+            auth.and_then(|user| user.api_key_id.clone()),
+            auth.and_then(|user| user.api_key_name.clone()),
+        );
+        connector_error_return(
+            state,
+            oauth,
+            if error == "access_denied" {
+                "access_denied"
+            } else {
+                "provider_error"
+            },
+            &message,
+        )
+    } else {
+        finish_connector_callback(state, auth, oauth, code).await
+    }
+}
+
 pub async fn preview_connector_continuation(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1299,7 +1590,7 @@ pub async fn confirm_connector_continuation(
     let user_id = auth_user.user_id.to_string();
     let (pending, code) =
         connector_launch_service::confirm(&state.db, &state.encryption_keys, &id, &user_id).await?;
-    let response = finish_connector_callback(&state, Some(&auth_user), &pending, &code)
+    let response = finish_staged_connector_callback(&state, Some(&auth_user), &pending, &code)
         .await
         .into_response();
     let location = response
@@ -1331,11 +1622,15 @@ pub async fn confirm_connector_continuation(
         });
     // End the form submission before a custom-scheme or cross-origin
     // navigation. The interstitial rechecks the destination at the sink.
-    Ok(super::oauth_consent_response::redirect_interstitial(
-        return_url.as_str(),
-        "Returning to the application",
-        "Redirecting to the application…",
-        0,
+    Ok(clear_connector_cookie(
+        &state,
+        Some(&connector_launch_service::cookie_name(&pending.id)),
+        super::oauth_consent_response::redirect_interstitial(
+            return_url.as_str(),
+            "Returning to the application",
+            "Redirecting to the application…",
+            0,
+        ),
     ))
 }
 
@@ -1381,14 +1676,14 @@ pub async fn generic_oauth_callback_post(
     opt_auth_user: OptionalAuthUser,
     headers: HeaderMap,
     Form(params): Form<HashMap<String, String>>,
-) -> axum::response::Redirect {
+) -> axum::response::Response {
     let query = GenericOAuthCallbackQuery {
         code: params.get("code").cloned(),
         state: params.get("state").cloned(),
         error: params.get("error").cloned(),
         error_description: params.get("error_description").cloned(),
     };
-    generic_oauth_callback_with_headers(state, opt_auth_user.0, query, &headers).await
+    connector_callback_response(state, opt_auth_user.0, query, &headers, true).await
 }
 
 /// Build a redirect URL to the frontend callback page with status params.
@@ -1483,7 +1778,8 @@ pub async fn disconnect_provider(
     };
     options.validate()?;
     let target_org_user_id =
-        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref()).await?;
+        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref(), true)
+            .await?;
     let effective_user_id = target_org_user_id.as_deref().unwrap_or(&user_id_str);
 
     let audit_actor = audit_service::AuditActor::from_auth_user(&auth_user);
@@ -1575,7 +1871,8 @@ pub async fn manual_refresh(
 ) -> AppResult<Json<ConnectResponse>> {
     let user_id_str = auth_user.user_id.to_string();
     let target_org_user_id =
-        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref()).await?;
+        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref(), true)
+            .await?;
     let effective_user_id = target_org_user_id.as_deref().unwrap_or(&user_id_str);
 
     // Attempt to get active token (which triggers lazy refresh for expired OAuth tokens)
@@ -1628,15 +1925,21 @@ pub async fn request_device_code(
 
     // See `initiate_oauth_connect` for the org-targeting contract.
     let target_org_user_id =
-        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref()).await?;
+        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref(), false)
+            .await?;
 
     // Multi-connection: thread the placeholder's `connection_id` (if the
     // wizard passed `key_id`) so the device-code completion writes the
     // token onto that key. `None` keeps the legacy `user_provider_tokens`
     // path. See `initiate_oauth_connect` for the full rationale.
     let effective_owner = target_org_user_id.as_deref().unwrap_or(&user_id_str);
-    let flow_key =
-        resolve_api_key_for_auth_flow(&state, effective_owner, query.key_id.as_deref()).await;
+    let flow_key = resolve_api_key_for_auth_flow(
+        &state,
+        &user_id_str,
+        effective_owner,
+        query.key_id.as_deref(),
+    )
+    .await?;
     let connection_id = flow_key.as_ref().and_then(|key| key.connection_id.clone());
 
     let result = user_token_service::request_device_code(
@@ -2022,6 +2325,10 @@ mod tests {
     fn test_provider_config(provider_id: &str) -> ProviderConfig {
         let now = Utc::now();
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: provider_id.to_string(),
             slug: "github".to_string(),
@@ -2114,6 +2421,8 @@ mod tests {
     fn test_oauth_state(state_id: &str, user_id: &str, provider_id: &str) -> OAuthState {
         let now = Utc::now();
         OAuthState {
+            apex_issuing_app: None,
+            apex_revision: None,
             launch_proof_hash: Some(crate::crypto::token::hash_token("test-launch-proof")),
             pending_callback: None,
             history_context: crate::services::service_history::context::current(),
@@ -2180,7 +2489,7 @@ mod tests {
             .unwrap()
     }
 
-    fn redirect_location(redirect: axum::response::Redirect) -> String {
+    fn redirect_location(redirect: impl IntoResponse) -> String {
         let response = redirect.into_response();
         assert!(response.status().is_redirection());
         response
@@ -2400,6 +2709,86 @@ mod tests {
         let json = serde_json::to_value(&response).expect("serialization");
 
         assert!(json.get("metadata").is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_auth_flow_checks_exact_service_scope_and_never_falls_back_on_denial() {
+        use crate::models::org_membership::{COLLECTION_NAME as MEMBERS, OrgMembership, OrgRole};
+        use crate::models::user::User;
+        let db = connect_test_database("casa_provider_scope")
+            .await
+            .expect("MongoDB required");
+        let org = Uuid::new_v4().to_string();
+        let actor = Uuid::new_v4().to_string();
+        db.collection::<User>(USERS)
+            .insert_many([
+                test_user(&org, UserType::Org),
+                test_user(&actor, UserType::Person),
+            ])
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        let mut keys = Vec::new();
+        for label in ["allowed", "hidden"] {
+            let key = test_pending_oauth_api_key(&Uuid::new_v4().to_string(), &org, "provider");
+            let mut service = crate::test_utils::test_user_service(
+                &Uuid::new_v4().to_string(),
+                &org,
+                label,
+                &Uuid::new_v4().to_string(),
+                None,
+                None,
+            );
+            service.api_key_id = Some(key.id.clone());
+            ids.push(service.id.clone());
+            keys.push(key.id.clone());
+            db.collection::<crate::models::user_service::UserService>(
+                crate::models::user_service::COLLECTION_NAME,
+            )
+            .insert_one(service)
+            .await
+            .unwrap();
+            db.collection::<UserApiKey>(USER_API_KEYS)
+                .insert_one(key)
+                .await
+                .unwrap();
+        }
+        db.collection::<OrgMembership>(MEMBERS)
+            .insert_one(crate::test_utils::test_membership(
+                &org,
+                &actor,
+                OrgRole::Admin,
+                Some(vec![ids[0].clone()]),
+            ))
+            .await
+            .unwrap();
+        let state = test_app_state(db.clone());
+        assert_eq!(
+            resolve_api_key_for_auth_flow(&state, &actor, &org, Some(&ids[0]))
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            keys[0]
+        );
+        for id in [&ids[1], &keys[1], &Uuid::new_v4().to_string()] {
+            assert!(
+                resolve_api_key_for_auth_flow(&state, &actor, &org, Some(id))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            resolve_api_key_for_auth_flow(&state, &actor, &org, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_oauth_target_org(&state, &actor, Some(&org), true)
+                .await
+                .is_err()
+        );
+        assert_eq!(get_api_key(&db, &keys[1]).await.status, "pending_auth");
     }
 
     #[tokio::test]
@@ -4345,6 +4734,264 @@ mod tests {
             Some("nyxid://services/oauth-return")
         );
         assert_eq!((saved.expires_at - saved.created_at).num_seconds(), 600);
+    }
+
+    #[tokio::test]
+    async fn connector_resume_rejects_malformed_ids_before_redirect_or_database_access() {
+        let state = crate::test_utils::test_app_state_no_db().await;
+        for id in [
+            "invalid",
+            "\n",
+            "invalid\r\nLocation: https://other.example",
+        ] {
+            let result = resume_connector_continuation(
+                State(state.clone()),
+                OptionalAuthUser(None),
+                Path(id.to_owned()),
+                HeaderMap::new(),
+            )
+            .await;
+            assert!(matches!(result, Err(AppError::NotFound(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_connector_callbacks_clear_launch_proof_and_resume_post_results() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("isolated_connector_resume").await;
+        let mut state = test_app_state(db.clone());
+        state.config.frontend_url = "https://browser.example.test".into();
+        state.config.base_url = "https://api.example.test".into();
+        state.config.browser_sso.isolated_cookies = true;
+        let user = Uuid::new_v4().to_string();
+        let rows = db.collection::<OAuthState>(OAUTH_STATES);
+        for scenario in [
+            "code",
+            "denial",
+            "mismatch",
+            "no_proof",
+            "duplicate",
+            "expired",
+            "invalid_payload",
+        ] {
+            let id = Uuid::new_v4().to_string();
+            let oauth = test_oauth_state(&id, &user, &Uuid::new_v4().to_string());
+            rows.insert_one(&oauth).await.unwrap();
+            let name = format!("__Host-{}", connector_launch_service::cookie_name(&id));
+            let mut headers = HeaderMap::new();
+            if scenario != "no_proof" {
+                headers.append(
+                    header::COOKIE,
+                    format!("{name}=test-launch-proof").parse().unwrap(),
+                );
+            }
+            if scenario == "duplicate" {
+                headers.append(
+                    header::COOKIE,
+                    format!("{name}=test-launch-proof").parse().unwrap(),
+                );
+                assert!(connector_browser_proof(&state, &oauth, &headers).is_none());
+            }
+            let posted = connector_callback_response(
+                state.clone(),
+                None,
+                GenericOAuthCallbackQuery {
+                    code: (scenario != "denial").then(|| "provider-code".into()),
+                    state: Some(id.clone()),
+                    error: (scenario == "denial").then(|| "access_denied".into()),
+                    error_description: Some("never persist this description".into()),
+                },
+                &HeaderMap::new(),
+                true,
+            )
+            .await;
+            let resume_url = redirect_location(posted);
+            let pending_id = resume_url.rsplit('/').nth(1).unwrap();
+            assert!(resume_url.contains("/continuation/") && resume_url.ends_with("/resume"));
+            if scenario == "expired" {
+                rows.update_one(
+                    doc! {"_id": &id},
+                    doc! {"$set": {"pending_callback.expires_at": bson::DateTime::from_millis(0)}},
+                )
+                .await
+                .unwrap();
+            }
+            if scenario == "invalid_payload" {
+                rows.update_one(
+                    doc! {"_id": &id},
+                    doc! {"$set": {"pending_callback.encrypted_code": "00"}},
+                )
+                .await
+                .unwrap();
+            }
+            let auth = (scenario == "mismatch")
+                .then(|| crate::test_utils::test_auth_user(&Uuid::new_v4().to_string()));
+            let resumed = resume_connector_continuation(
+                State(state.clone()),
+                OptionalAuthUser(auth),
+                Path(pending_id.to_owned()),
+                headers,
+            )
+            .await
+            .unwrap();
+            if scenario == "invalid_payload" {
+                assert!(resumed.status().is_client_error() || resumed.status().is_server_error());
+                assert!(
+                    resumed.headers()[header::SET_COOKIE]
+                        .to_str()
+                        .unwrap()
+                        .contains("Max-Age=0")
+                );
+                assert!(
+                    rows.find_one(doc! {"_id": &id})
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .consumed
+                );
+                continue;
+            }
+            let location = resumed.headers()[header::LOCATION].to_str().unwrap();
+            let completed = matches!(scenario, "code" | "denial" | "mismatch");
+            assert_eq!(
+                location.contains("/connector-continuation/"),
+                !completed,
+                "{scenario}"
+            );
+            if completed {
+                assert!(
+                    resumed.headers()[header::SET_COOKIE]
+                        .to_str()
+                        .unwrap()
+                        .contains("Max-Age=0")
+                );
+            }
+            let saved = rows.find_one(doc! {"_id": &id}).await.unwrap().unwrap();
+            assert_eq!(saved.consumed, completed, "{scenario}");
+            if completed {
+                assert!(saved.pending_callback.is_none());
+                let replay = resume_connector_continuation(
+                    State(state.clone()),
+                    OptionalAuthUser(None),
+                    Path(pending_id.to_owned()),
+                    HeaderMap::new(),
+                )
+                .await
+                .unwrap();
+                assert!(redirect_location(replay).contains("/connector-continuation/"));
+            }
+        }
+        for error in [None, Some("access_denied")] {
+            let id = Uuid::new_v4().to_string();
+            let oauth = test_oauth_state(&id, &user, &Uuid::new_v4().to_string());
+            rows.insert_one(&oauth).await.unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::COOKIE,
+                format!(
+                    "__Host-{}=test-launch-proof",
+                    connector_launch_service::cookie_name(&id)
+                )
+                .parse()
+                .unwrap(),
+            );
+            let response = generic_oauth_callback_with_headers(
+                state.clone(),
+                None,
+                GenericOAuthCallbackQuery {
+                    code: Some("provider-code".into()),
+                    state: Some(id.clone()),
+                    error: error.map(str::to_owned),
+                    error_description: None,
+                },
+                &headers,
+            )
+            .await;
+            assert!(
+                !response.headers()[header::LOCATION]
+                    .to_str()
+                    .unwrap()
+                    .contains("/connector-continuation/")
+            );
+            assert!(
+                response.headers()[header::SET_COOKIE]
+                    .to_str()
+                    .unwrap()
+                    .contains("Max-Age=0")
+            );
+            assert!(
+                rows.find_one(doc! {"_id": &id})
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .consumed
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_legacy_connector_callbacks_clear_proof_on_denial_and_invalid_state() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("legacy_connector_cleanup").await;
+        let mut state = test_app_state(db.clone());
+        state.config.frontend_url = "https://browser.example.test".into();
+        state.config.base_url = "https://api.example.test".into();
+        state.config.browser_sso.isolated_cookies = true;
+        for scenario in ["denial", "wrong_provider", "missing_state"] {
+            let id = Uuid::new_v4().to_string();
+            let oauth = test_oauth_state(
+                &id,
+                &Uuid::new_v4().to_string(),
+                &Uuid::new_v4().to_string(),
+            );
+            if scenario != "missing_state" {
+                db.collection::<OAuthState>(OAUTH_STATES)
+                    .insert_one(&oauth)
+                    .await
+                    .unwrap();
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::COOKIE,
+                format!(
+                    "__Host-{}=test-launch-proof",
+                    connector_launch_service::cookie_name(&id)
+                )
+                .parse()
+                .unwrap(),
+            );
+            let provider = if scenario == "wrong_provider" {
+                Uuid::new_v4().to_string()
+            } else {
+                oauth.provider_config_id.clone()
+            };
+            let response = oauth_callback(
+                State(state.clone()),
+                OptionalAuthUser(None),
+                Path(provider),
+                Query(GenericOAuthCallbackQuery {
+                    code: None,
+                    state: Some(id),
+                    error: Some("access_denied".into()),
+                    error_description: None,
+                }),
+                headers,
+            )
+            .await
+            .unwrap();
+            let expected = match scenario {
+                "denial" => axum::http::StatusCode::SEE_OTHER,
+                "wrong_provider" => axum::http::StatusCode::NOT_FOUND,
+                _ => axum::http::StatusCode::BAD_REQUEST,
+            };
+            assert_eq!(response.status(), expected);
+            assert!(
+                response.headers()[header::SET_COOKIE]
+                    .to_str()
+                    .unwrap()
+                    .contains("Max-Age=0")
+            );
+        }
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@ INPUTS = (
     ".github/scripts/start-test-mongodb.sh",
     ".github/scripts/prepare-backend-runner.sh",
     ".github/scripts/install-linux-build-deps.sh",
+    ".github/scripts/ubuntu-apt-acquire.sh",
 )
 
 

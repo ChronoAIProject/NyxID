@@ -26,6 +26,8 @@ export function isPublicPath(path: string): boolean {
     path === "/activity/" ||
     path === "/login" ||
     path === "/register" ||
+    path === "/testing" ||
+    path === "/testing/welcome" ||
     path === "/nyxbot/onboarding" ||
     path === "/nyxbot/link" ||
     path === "/onboarding" ||

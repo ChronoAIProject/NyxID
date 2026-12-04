@@ -6,7 +6,7 @@
 use axum::{extract::DefaultBodyLimit, extract::Extension, middleware as axum_mw};
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
-use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
+use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -34,6 +34,7 @@ mod startup_signal_tests;
 mod telemetry;
 mod telemetry_erasure_cli;
 mod turn_trace;
+mod unique_json;
 
 #[cfg(test)]
 mod test_utils;
@@ -494,6 +495,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Create or disable the environment-managed browser SSO registration.
+    BrowserSsoClient {
+        #[arg(long)]
+        disable: bool,
+    },
+    /// Bind an upstream subject to an existing local person.
+    BrowserSsoEnroll {
+        #[arg(long)]
+        subject: uuid::Uuid,
+        #[arg(long)]
+        user: uuid::Uuid,
+        #[arg(long)]
+        remove: bool,
+    },
     /// Authenticate with a NyxID server and print an access token.
     Login(login_cli::LoginArgs),
     /// SSH client helper commands for certificate issuance and ProxyCommand integration.
@@ -555,6 +570,10 @@ async fn load_prepared_hmac_keyset(
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--invoice-pdf-worker") {
+        services::billing::invoice_pdf::worker();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--attachment-worker") {
         services::attachment_extraction::worker();
         return;
@@ -657,6 +676,9 @@ async fn server_run(cli: Cli) {
     let db = db::create_connection(&config)
         .await
         .expect("Failed to connect to database");
+    let browser_cutover = mw::browser_cookies::resolve_configuration(&db, &mut config)
+        .await
+        .expect("Failed to resolve browser cookie configuration");
     #[cfg(all(test, unix))]
     startup_signal_tests::at_step("database_ready").await;
     if let Some(signals) = &startup_signals
@@ -693,10 +715,44 @@ async fn server_run(cli: Cli) {
             .expect("Key lifecycle initialization fence changed");
         return;
     }
+    match post_db_command.as_ref() {
+        Some(Commands::BrowserSsoClient { disable }) => {
+            let result = services::browser_sso_provider::provision(&db, &config, *disable).await;
+            initialization
+                .finish(&db)
+                .await
+                .expect("Key lifecycle initialization fence changed");
+            result.expect("Could not provision browser SSO client");
+            return;
+        }
+        Some(Commands::BrowserSsoEnroll {
+            subject,
+            user,
+            remove,
+        }) => {
+            let result = async {
+                services::browser_sso_rp::initialize(&db, &config).await?;
+                services::browser_sso_rp::enroll(&db, &config, *subject, *user, *remove).await
+            }
+            .await;
+            initialization
+                .finish(&db)
+                .await
+                .expect("Key lifecycle initialization fence changed");
+            result.expect("Could not change browser SSO enrollment");
+            return;
+        }
+        _ => {}
+    }
     services::platform_help_service::ensure(&db)
         .await
         .expect("Failed to initialize public help");
     services::assistant_nyxagent::warn_at_startup(&db).await;
+    services::skill_template_catalog_service::seed_if_needed(
+        &services::transaction_service::durable_database(&db),
+    )
+    .await
+    .expect("Failed to initialize the curated template catalog");
     services::assistant_access_policy::ensure_cutover(&db)
         .await
         .expect("Failed to read the immutable assistant skill-routing cutover");
@@ -765,6 +821,18 @@ async fn server_run(cli: Cli) {
             .expect("Key lifecycle initialization fence changed");
         return;
     }
+
+    // Only serving startup activates browser cutover and SSO runtime indexes.
+    // Maintenance commands above retain read-only configuration validation.
+    mw::browser_cookies::initialize_resolved(&db, &mut config, browser_cutover)
+        .await
+        .expect("Failed to initialize browser cookie cutover");
+    services::browser_sso_provider::initialize(&db, &config)
+        .await
+        .expect("Failed to initialize browser SSO provider");
+    services::browser_sso_rp::initialize(&db, &config)
+        .await
+        .expect("Failed to initialize browser SSO relying party");
 
     let jobs = Arc::new(services::job_health::Jobs::new(&config));
     services::billing::exact_migration::spawn(db.clone(), config.billing_exact_cutover_drained);
@@ -1183,26 +1251,6 @@ async fn server_run(cli: Cli) {
         db.clone(),
         Arc::new(config.clone()),
     ));
-    if config.billing_enabled {
-        if billing.lago_configured() {
-            match billing.backfill_existing_owner_wallets().await {
-                Ok(stats) => tracing::info!(
-                    scanned = stats.scanned,
-                    provisioned = stats.provisioned,
-                    existing = stats.existing,
-                    failed = stats.failed,
-                    "Billing wallet backfill complete"
-                ),
-                Err(error) => {
-                    tracing::warn!(error = %error, "Billing wallet backfill failed");
-                }
-            }
-        } else {
-            tracing::warn!(
-                "BILLING_ENABLED=true but Lago is not configured; billing wallet backfill skipped"
-            );
-        }
-    }
     let broker_policy_verified_at = tokio::time::Instant::now();
     let broker_policy = services::platform_settings_service::load_broker_policy(&db, &config)
         .await
@@ -1465,6 +1513,9 @@ async fn server_run(cli: Cli) {
         services::personal_erasure_orphan_sweep::jobs::spawn_worker(state.clone());
     let _personal_erasure_worker = services::personal_erasure_service::spawn_worker(state.clone());
     services::telemetry_erasure_service::spawn_worker(state.db.clone(), erasure_clients);
+    services::skill_template_catalog_service::spawn_worker(
+        services::transaction_service::durable_database(&state.db),
+    );
     let _usage_rollup_worker =
         services::billing::usage_rollup::spawn_worker(state.db.clone(), Arc::new(config.clone()));
     let _billing_reconcile_worker = services::billing::reconcile::spawn_reconcile_worker(
@@ -1473,6 +1524,7 @@ async fn server_run(cli: Cli) {
         state.jobs.billing_reconcile.clone(),
     );
     state.billing.spawn_refresh_worker();
+    services::billing::wallet_setup::spawn(state.billing.clone(), state.db.clone());
     services::assistant_upload_retention::refresh(&state.db, &state.upload_retention)
         .await
         .expect("Upload retention policy");
@@ -2199,6 +2251,12 @@ async fn server_run(cli: Cli) {
         "Internal replica listener started"
     );
 
+    let _metrics = handlers::job_metrics::start(
+        std::env::var_os("METRICS_BIND_ADDR"),
+        shutdown_state.jobs.clone(),
+        shutdown_state.shutdown.clone(),
+    )
+    .await;
     let mut servers = shutdown_servers::Servers::new(
         shutdown_state.shutdown.clone(),
         listener,
@@ -2282,6 +2340,38 @@ async fn server_run(cli: Cli) {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), discord_worker).await;
 }
 
+/// Ordinary hooks execute at their own commit boundary. Optional retained
+/// recovery runs only after that work and cannot discard its returned receipts.
+pub(crate) async fn settle_shutdown_turns(
+    state: &AppState,
+) -> errors::AppResult<
+    Vec<(
+        models::assistant_conversation::AssistantConversation,
+        services::assistant_nyxagent::TurnError,
+    )>,
+> {
+    let settled =
+        services::shutdown::drain::settle_remaining_with(state, |row, error| async move {
+            if !services::execution_permission_dispatch::proposals::retained_turn(&row) {
+                handlers::assistant_team::after_turn_boxed(
+                    state.clone(),
+                    row,
+                    String::new(),
+                    Some(error),
+                )
+                .await;
+            }
+        })
+        .await;
+    if let Err(error) = handlers::assistant_team::recover_completion_handoffs(state).await {
+        tracing::warn!(
+            error_code = error.error_code(),
+            "Shutdown retained handoff recovery deferred"
+        );
+    }
+    settled
+}
+
 async fn finish_shutdown(
     state: &AppState,
     drain: &services::shutdown::drain::Drain,
@@ -2301,28 +2391,13 @@ async fn finish_shutdown(
         .await
         .is_ok();
     if stopped {
-        if let Ok(Ok(rows)) = tokio::time::timeout_at(
-            settle_deadline,
-            services::shutdown::drain::settle_remaining(state),
-        )
-        .await
+        if let Ok(Err(error)) =
+            tokio::time::timeout_at(settle_deadline, settle_shutdown_turns(state)).await
         {
-            // The transaction already persisted terminal state. Existing hooks
-            // publish channel/group/trigger delivery, under the same bound.
-            let deliveries = async {
-                use futures::StreamExt;
-                futures::stream::iter(rows)
-                    .for_each_concurrent(16, |(row, error)| {
-                        handlers::assistant_team::after_turn_boxed(
-                            state.clone(),
-                            row,
-                            String::new(),
-                            Some(error),
-                        )
-                    })
-                    .await;
-            };
-            let _ = tokio::time::timeout_at(settle_deadline, deliveries).await;
+            tracing::warn!(
+                error_code = error.error_code(),
+                "Shutdown turn settlement unavailable"
+            );
         }
     } else {
         tracing::warn!("Shutdown tasks did not stop before cleanup deadline");
@@ -2638,7 +2713,9 @@ fn private_cors(allowed_origins: std::collections::HashSet<axum::http::HeaderVal
             axum::http::HeaderName::from_static(handlers::invocation_diagnostics::EXPIRES_HEADER),
             axum::http::HeaderName::from_static(turn_trace::REQUEST_HEADER),
         ])
-        .allow_credentials(true)
+        .allow_credentials(AllowCredentials::predicate(|_, request| {
+            request.uri.path() != "/api/v1/public/skill-templates"
+        }))
 }
 
 #[cfg(test)]
@@ -3207,6 +3284,7 @@ mod tests {
                 balance_credits: None,
                 dedupe_key: None,
                 wallet_id: None,
+                stripe_payment: None,
                 created_at: chrono::Utc::now(),
             },
             old.billing_ledger().as_slice(),
@@ -3367,6 +3445,55 @@ mod tests {
                         .headers()
                         .contains_key("access-control-allow-origin"),
                     origin == "https://new.example" || (aliases && origin == "https://old.example")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn public_template_cors_uses_configured_origins_without_credentials() {
+        use tower::ServiceExt;
+        let mut config = crate::test_utils::test_app_config();
+        config.frontend_url = "https://app.example".into();
+        config.cors_allowed_origins = vec!["https://public.example".into()];
+        config.domain_aliases.frontend_urls = vec!["https://alias.example".into()];
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/public/skill-templates",
+                axum::routing::get(|| async {}),
+            )
+            .layer(private_cors(configured_cors_origins(&config)));
+        for origin in [
+            "https://app.example",
+            "https://public.example",
+            "https://alias.example",
+            "https://public.example.evil",
+        ] {
+            for method in ["GET", "OPTIONS"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method(method)
+                            .uri("/api/v1/public/skill-templates")
+                            .header("Origin", origin)
+                            .header("Access-Control-Request-Method", "GET")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response
+                        .headers()
+                        .get("access-control-allow-origin")
+                        .and_then(|value| value.to_str().ok()),
+                    (origin != "https://public.example.evil").then_some(origin)
+                );
+                assert!(
+                    !response
+                        .headers()
+                        .contains_key("access-control-allow-credentials")
                 );
             }
         }

@@ -21,6 +21,57 @@ pub const API_GROUP: &str = "agents.x-k8s.io";
 pub const API_VERSION: &str = "v1beta1";
 pub const KIND: &str = "Sandbox";
 
+/// A denial returned by the Sandbox write itself. Unstructured failures and
+/// scheduling delays are not evidence of a refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ProvisioningRefusal {
+    #[error("sandbox quota exceeded")]
+    QuotaExceeded,
+    #[error("sandbox capacity unavailable")]
+    CapacityUnavailable,
+}
+
+impl ProvisioningRefusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::QuotaExceeded => "create_quota_exceeded",
+            Self::CapacityUnavailable => "create_capacity_unavailable",
+        }
+    }
+
+    fn from_status(status: &Value, http: StatusCode, name: &str) -> Option<Self> {
+        if status["kind"] != "Status"
+            || status["apiVersion"] != "v1"
+            || status["status"] != "Failure"
+            || status["code"].as_u64() != Some(http.as_u16().into())
+        {
+            return None;
+        }
+        match (http, status["reason"].as_str()?) {
+            (StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS, "QuotaExceeded") => {
+                Some(Self::QuotaExceeded)
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS,
+                "CapacityUnavailable",
+            ) => Some(Self::CapacityUnavailable),
+            // The built-in resourcequota admission plugin wraps exceeded quota
+            // in apierrors.NewForbidden, with the exact GroupResource and name.
+            (StatusCode::FORBIDDEN, "Forbidden")
+                if status["details"]["group"] == API_GROUP
+                    && status["details"]["kind"] == "sandboxes"
+                    && status["details"]["name"] == name
+                    && status["message"].as_str()?.starts_with(&format!(
+                        "sandboxes.{API_GROUP} {name:?} is forbidden: exceeded quota: "
+                    )) =>
+            {
+                Some(Self::QuotaExceeded)
+            }
+            _ => None,
+        }
+    }
+}
+
 fn dns_subdomain(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 253
@@ -840,6 +891,26 @@ impl VolumeAttachmentObservation {
 }
 
 impl SandboxObservation {
+    pub fn provisioning_refusal(&self) -> Option<ProvisioningRefusal> {
+        let mut ready = self
+            .conditions
+            .iter()
+            .filter(|c| c.condition_type == "Ready");
+        let condition = ready.next()?;
+        if ready.next().is_some()
+            || condition.status != "False"
+            || self.generation? <= 0
+            || condition.observed_generation != self.generation
+        {
+            return None;
+        }
+        match condition.reason.as_deref()? {
+            "QuotaExceeded" => Some(ProvisioningRefusal::QuotaExceeded),
+            "CapacityUnavailable" => Some(ProvisioningRefusal::CapacityUnavailable),
+            _ => None,
+        }
+    }
+
     pub fn from_object(object: &Value) -> Result<Self> {
         let metadata = object
             .get("metadata")
@@ -1542,6 +1613,36 @@ impl SandboxApi {
         Ok(Some(observation))
     }
 
+    async fn apply_response(
+        response: reqwest::Response,
+        context: ObservationContext,
+        name: &str,
+    ) -> Result<SandboxObservation> {
+        let status = response.status();
+        if let Err(error) = context.check_status(&response) {
+            if matches!(
+                status,
+                StatusCode::FORBIDDEN
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::SERVICE_UNAVAILABLE
+            ) && let Ok(body) = Self::observation_json(response, context).await
+                && let Some(reason) = ProvisioningRefusal::from_status(&body, status, name)
+            {
+                return Err(reason.into());
+            }
+            return Err(error);
+        }
+        let context = context.received(&response);
+        SandboxObservation::from_object(&Self::observation_json(response, context).await?).map_err(
+            |_| {
+                context.error(
+                    ObservationStage::ValidateItem,
+                    ObservationErrorKind::InvalidResponse,
+                )
+            },
+        )
+    }
+
     pub async fn apply(&self, intent: &SandboxIntent) -> Result<SandboxObservation> {
         intent.validate()?;
         // API-level admission only; PVC binding/provisioning remains observed
@@ -1562,15 +1663,7 @@ impl SandboxApi {
         let context =
             ObservationContext::new(ObservationResourceKind::Sandbox, ObservationVerb::Patch);
         let response = self.observation_send(request, context).await?;
-        let context = context.check_status(&response)?;
-        SandboxObservation::from_object(&Self::observation_json(response, context).await?).map_err(
-            |_| {
-                context.error(
-                    ObservationStage::ValidateItem,
-                    ObservationErrorKind::InvalidResponse,
-                )
-            },
-        )
+        Self::apply_response(response, context, &intent.name).await
     }
 
     /// Apply only when the live object still has the expected UID. This is the
@@ -1581,7 +1674,13 @@ impl SandboxApi {
         intent: &SandboxIntent,
         expected_uid: &str,
     ) -> Result<SandboxObservation> {
-        intent.validate()?;
+        let invalid = || {
+            ObservationContext::new(ObservationResourceKind::Sandbox, ObservationVerb::Patch).error(
+                ObservationStage::ValidateIdentity,
+                ObservationErrorKind::InvalidIdentity,
+            )
+        };
+        intent.validate().map_err(|_| invalid())?;
         let get_context =
             ObservationContext::new(ObservationResourceKind::Sandbox, ObservationVerb::Get);
         let (current_object, get_context) = self
@@ -1590,46 +1689,38 @@ impl SandboxApi {
                 get_context,
             )
             .await?
-            .context("Sandbox disappeared before UID-preconditioned apply")?;
+            .ok_or_else(invalid)?;
         let current = SandboxObservation::from_object(&current_object).map_err(|_| {
             get_context.error(
                 ObservationStage::ValidateItem,
                 ObservationErrorKind::InvalidResponse,
             )
         })?;
-        ensure!(
-            current.sandbox_uid.as_deref() == Some(expected_uid),
-            "Sandbox UID precondition failed"
-        );
+        if current.sandbox_uid.as_deref() != Some(expected_uid) {
+            return Err(invalid());
+        }
         let mut body = intent.apply_object();
-        // A retained template is the storage authority, including an omitted
-        // class. Today's deployment setting/default must not migrate a disk.
-        // Validate the complete fixed template after substituting only its
-        // original class; all ownership, size and shape checks remain exact.
+        // Retained immutable templates remain the storage authority on SSA updates.
         let mut retained = intent.clone();
         retained.workspace_storage_class =
             match current_object.pointer("/spec/volumeClaimTemplates/0/spec/storageClassName") {
                 None => None,
                 Some(Value::String(name)) => {
-                    validate_storage_class_name(name)?;
+                    validate_storage_class_name(name).map_err(|_| invalid())?;
                     Some(name.clone())
                 }
-                Some(_) => return Err(anyhow!("Sandbox retained storage class is invalid")),
+                Some(_) => return Err(invalid()),
             };
         let retained_body = retained.apply_object();
-        ensure!(
-            current_object.pointer("/spec/volumeClaimTemplates")
-                == retained_body.pointer("/spec/volumeClaimTemplates"),
-            "Sandbox workspace template ownership or storage conflict"
-        );
+        if current_object.pointer("/spec/volumeClaimTemplates")
+            != retained_body.pointer("/spec/volumeClaimTemplates")
+        {
+            return Err(invalid());
+        }
         body["spec"]["volumeClaimTemplates"] =
             retained_body["spec"]["volumeClaimTemplates"].clone();
         body["metadata"]["uid"] = json!(expected_uid);
-        body["metadata"]["resourceVersion"] = json!(
-            current
-                .resource_version
-                .context("Sandbox has no resourceVersion")?
-        );
+        body["metadata"]["resourceVersion"] = json!(current.resource_version.ok_or_else(invalid)?);
         let request = self
             .client
             .patch(self.resource_url(&intent.namespace, Some(&intent.name))?)
@@ -1642,15 +1733,7 @@ impl SandboxApi {
         let context =
             ObservationContext::new(ObservationResourceKind::Sandbox, ObservationVerb::Patch);
         let response = self.observation_send(request, context).await?;
-        let context = context.check_status(&response)?;
-        SandboxObservation::from_object(&Self::observation_json(response, context).await?).map_err(
-            |_| {
-                context.error(
-                    ObservationStage::ValidateItem,
-                    ObservationErrorKind::InvalidResponse,
-                )
-            },
-        )
+        Self::apply_response(response, context, &intent.name).await
     }
 
     pub async fn delete(&self, namespace: &str, name: &str) -> Result<bool> {
@@ -2023,14 +2106,26 @@ impl SandboxApi {
     }
 
     pub async fn node(&self, name: &str) -> Result<Option<NodeObservation>> {
-        validate_resource_segment(name)?;
+        let context = ObservationContext::new(ObservationResourceKind::Node, ObservationVerb::Get);
+        validate_resource_segment(name).map_err(|_| {
+            context.error(
+                ObservationStage::ValidateIdentity,
+                ObservationErrorKind::InvalidIdentity,
+            )
+        })?;
         let mut url = self.base_url.clone();
         url.set_path(&format!("/api/v1/nodes/{name}"));
-        self.read_optional_object(url)
-            .await?
-            .as_ref()
-            .map(NodeObservation::from_object)
-            .transpose()
+        let Some((object, context)) = self.observation_optional_object(url, context).await? else {
+            return Ok(None);
+        };
+        let observation = NodeObservation::from_object(&object).map_err(|_| {
+            context.error(
+                ObservationStage::ValidateItem,
+                ObservationErrorKind::InvalidResponse,
+            )
+        })?;
+        // The manager compares this identity with its retained binding and latches conflicts.
+        Ok(Some(observation))
     }
 
     pub async fn persistent_volume(
@@ -2056,55 +2151,6 @@ impl SandboxApi {
                 })
             })
             .transpose()
-    }
-
-    async fn read_optional_object(&self, url: Url) -> Result<Option<Value>> {
-        let response = self.request(Method::GET, url).await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        ensure!(
-            response.status().is_success(),
-            "Kubernetes resource observation failed ({})",
-            response.status()
-        );
-        Ok(Some(response.json().await?))
-    }
-
-    async fn read_recovery_json(mut response: reqwest::Response) -> Result<Value> {
-        const MAX_BYTES: usize = 1024 * 1024;
-        ensure!(
-            response
-                .content_length()
-                .is_none_or(|length| length <= MAX_BYTES as u64),
-            "Kubernetes recovery response too large"
-        );
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                bytes.len().saturating_add(chunk.len()) <= MAX_BYTES,
-                "Kubernetes recovery response too large"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&bytes).context("Kubernetes recovery response invalid")
-    }
-
-    async fn read_recovery_optional_object(&self, url: Url) -> Result<Option<Value>> {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let response = self.request(Method::GET, url).await?;
-            if response.status() == StatusCode::NOT_FOUND {
-                return Ok(None);
-            }
-            ensure!(
-                response.status().is_success(),
-                "Kubernetes recovery observation failed ({})",
-                response.status()
-            );
-            Ok(Some(Self::read_recovery_json(response).await?))
-        })
-        .await
-        .context("Kubernetes recovery observation timed out")?
     }
 
     /// A complete bounded list of one resource kind. Pagination shares one
@@ -2360,20 +2406,40 @@ impl SandboxApi {
     }
 
     pub async fn node_lease(&self, name: &str) -> Result<Option<NodeLeaseObservation>> {
-        validate_resource_segment(name)?;
+        let context = ObservationContext::new(ObservationResourceKind::Lease, ObservationVerb::Get);
+        validate_resource_segment(name).map_err(|_| {
+            context.error(
+                ObservationStage::ValidateIdentity,
+                ObservationErrorKind::InvalidIdentity,
+            )
+        })?;
         let mut url = self.base_url.clone();
         url.set_path(&format!(
             "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/{name}"
         ));
-        let Some(object) = self.read_recovery_optional_object(url).await? else {
+        let Some((object, context)) = self.observation_optional_object(url, context).await? else {
             return Ok(None);
         };
-        validate_recovery_object(&object, "Lease", "coordination.k8s.io/v1", true)?;
-        let observation = NodeLeaseObservation::from_object(&object)?;
-        ensure!(
-            observation.name == name && observation.namespace == "kube-node-lease",
-            "Kubernetes Node Lease identity conflict"
-        );
+        validate_recovery_object(&object, "Lease", "coordination.k8s.io/v1", true).map_err(
+            |_| {
+                context.error(
+                    ObservationStage::ValidateItem,
+                    ObservationErrorKind::InvalidResponse,
+                )
+            },
+        )?;
+        let observation = NodeLeaseObservation::from_object(&object).map_err(|_| {
+            context.error(
+                ObservationStage::ValidateItem,
+                ObservationErrorKind::InvalidResponse,
+            )
+        })?;
+        if observation.name != name || observation.namespace != "kube-node-lease" {
+            return Err(context.error(
+                ObservationStage::ValidateIdentity,
+                ObservationErrorKind::InvalidIdentity,
+            ));
+        }
         Ok(Some(observation))
     }
 
@@ -4041,6 +4107,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn provisioning_refusal_requires_a_specific_negative_result() {
+        let status = json!({"apiVersion":"v1","kind":"Status","status":"Failure","code":403,
+            "reason":"Forbidden","details":{"group":API_GROUP,"kind":"sandboxes","name":"machine"},
+            "message":"permission denied; no quota or capacity information"});
+        assert_eq!(
+            ProvisioningRefusal::from_status(&status, StatusCode::FORBIDDEN, "machine"),
+            None
+        );
+        let mut status = status;
+        status["reason"] = json!("QuotaExceeded");
+        assert_eq!(
+            ProvisioningRefusal::from_status(&status, StatusCode::SERVICE_UNAVAILABLE, "machine"),
+            None
+        );
+        let mut observation = SandboxObservation {
+            generation: Some(3),
+            conditions: vec![Condition {
+                condition_type: "Ready".into(),
+                status: "False".into(),
+                reason: Some("CapacityUnavailable".into()),
+                observed_generation: Some(2),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(observation.provisioning_refusal(), None);
+        observation.conditions[0].observed_generation = Some(3);
+        assert_eq!(
+            observation.provisioning_refusal(),
+            Some(ProvisioningRefusal::CapacityUnavailable)
+        );
+        observation.conditions[0].reason = Some("Pending".into());
+        assert_eq!(observation.provisioning_refusal(), None);
+    }
+
     #[tokio::test]
     async fn apply_is_digest_pinned_and_returns_bound_observation() {
         let server = MockServer::start().await;
@@ -4480,6 +4582,103 @@ mod tests {
             let api = SandboxApi::new(server.uri().parse().unwrap(), None).unwrap();
             assert!(api.apply_if_uid(&desired, "sandbox-uid").await.is_err());
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_node_and_lease_failures_are_typed_and_redacted() {
+        for lease in [false, true] {
+            for (status, kind) in [
+                (401, ObservationErrorKind::Authentication),
+                (403, ObservationErrorKind::Forbidden),
+                (409, ObservationErrorKind::HttpStatus),
+                (503, ObservationErrorKind::HttpStatus),
+            ] {
+                let server = MockServer::start().await;
+                Mock::given(method("GET"))
+                    .respond_with(
+                        ResponseTemplate::new(status)
+                            .set_body_string("private-node-name secret-token upstream-body"),
+                    )
+                    .mount(&server)
+                    .await;
+                let api = SandboxApi::new(server.uri().parse().unwrap(), None).unwrap();
+                let error = if lease {
+                    api.node_lease("private-node-name").await.unwrap_err()
+                } else {
+                    api.node("private-node-name").await.unwrap_err()
+                };
+                let diagnostic = observation_error(&error);
+                assert_eq!(
+                    diagnostic.resource_kind,
+                    if lease {
+                        ObservationResourceKind::Lease
+                    } else {
+                        ObservationResourceKind::Node
+                    }
+                );
+                assert_eq!(diagnostic.error_kind, kind);
+                assert_eq!(diagnostic.http_status, Some(status));
+                for private in ["private-node-name", "secret-token", "upstream-body"] {
+                    assert!(!format!("{error:?}").contains(private));
+                }
+            }
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            let api = SandboxApi::new(server.uri().parse().unwrap(), None).unwrap();
+            if lease {
+                assert!(api.node_lease("gone").await.unwrap().is_none());
+            } else {
+                assert!(api.node("gone").await.unwrap().is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_uid_apply_validation_and_http_failures_are_typed() {
+        for case in ["uid", "template", "missing", "forbidden", "conflict"] {
+            let server = MockServer::start().await;
+            let desired = intent(&server);
+            let mut live = object(&desired, "sandbox-uid");
+            if case == "uid" {
+                live["metadata"]["uid"] = json!("foreign");
+            }
+            if case == "template" {
+                live["spec"]["volumeClaimTemplates"][0]["spec"]["resources"]["requests"]["storage"] =
+                    json!("999Gi");
+            }
+            Mock::given(method("GET"))
+                .respond_with(if case == "missing" {
+                    ResponseTemplate::new(404)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(live)
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("PATCH"))
+                .respond_with(ResponseTemplate::new(if case == "forbidden" {
+                    403
+                } else {
+                    409
+                }))
+                .mount(&server)
+                .await;
+            let api = SandboxApi::new(server.uri().parse().unwrap(), None).unwrap();
+            let error = api.apply_if_uid(&desired, "sandbox-uid").await.unwrap_err();
+            let diagnostic = observation_error(&error);
+            assert_eq!(diagnostic.resource_kind, ObservationResourceKind::Sandbox);
+            assert_eq!(diagnostic.verb, ObservationVerb::Patch);
+            assert_eq!(
+                diagnostic.error_kind,
+                match case {
+                    "forbidden" => ObservationErrorKind::Forbidden,
+                    "conflict" => ObservationErrorKind::HttpStatus,
+                    _ => ObservationErrorKind::InvalidIdentity,
+                }
+            );
         }
     }
 

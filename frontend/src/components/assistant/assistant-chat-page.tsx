@@ -108,6 +108,8 @@ import { isLegacyConversationId } from "@/lib/assistant/conversation-ids";
 import { markChatActivity } from "@/lib/assistant/connect-watch";
 import { directAssistantTransport } from "@/lib/assistant/direct-transport";
 import { parseAssistantSearch } from "@/lib/assistant/search";
+import { PinnedSkillsetOverview } from "./skillset-overview";
+import { skillsetWorkflowState } from "@/lib/assistant/skillset-workflow-status";
 import {
   useAssistantOnboarding,
   useHideSuggestions,
@@ -228,8 +230,8 @@ export function ChannelUserEntry({
   );
 }
 
-export function NyxAgentThreadMessageList({ session, bottomInset, renderMessage, projectionVersion, notice, emptyDescription, focusMessageId }: { readonly session: ChatSessionState | null; readonly bottomInset: number; readonly renderMessage?: (message: import("@/lib/assistant/chat-types").ChatMessage) => React.ReactNode; readonly projectionVersion?: string; readonly notice?: React.ReactNode; readonly emptyDescription?: React.ReactNode; readonly focusMessageId?: string }) {
-  useUiTranslation(); return <ChatMessageList session={session} bottomInset={bottomInset} feedbackEnabled renderMessage={renderMessage} projectionVersion={projectionVersion} notice={notice} emptyDescription={emptyDescription} focusMessageId={focusMessageId} />; }
+export function NyxAgentThreadMessageList({ session, bottomInset, renderMessage, projectionVersion, notice, introduction, emptyDescription, focusMessageId }: { readonly session: ChatSessionState | null; readonly bottomInset: number; readonly renderMessage?: (message: import("@/lib/assistant/chat-types").ChatMessage) => React.ReactNode; readonly projectionVersion?: string; readonly notice?: React.ReactNode; readonly introduction?: React.ReactNode; readonly emptyDescription?: React.ReactNode; readonly focusMessageId?: string }) {
+  useUiTranslation(); return <ChatMessageList session={session} bottomInset={bottomInset} feedbackEnabled renderMessage={renderMessage} projectionVersion={projectionVersion} notice={notice} introduction={introduction} emptyDescription={emptyDescription} focusMessageId={focusMessageId} />; }
 
 export function AssistantChatPage() {
   useUiTranslation();
@@ -903,6 +905,8 @@ function NyxAgentThreadPage() {
         c: latestThreadId,
         ...(linkedDetails ? { agent: search.agent } : {}),
         ...(search.details ? { details: search.details } : {}),
+        ...(search.machine ? { machine: search.machine } : {}),
+        ...(search.connection ? { connection: search.connection } : {}),
         ...(search.proposal ? { proposal: search.proposal } : {}),
         ...(search.mock ? { mock: 1 as const } : {}),
       }),
@@ -918,6 +922,8 @@ function NyxAgentThreadPage() {
     search.agent,
     search.c,
     search.details,
+    search.machine,
+    search.connection,
     search.draft,
     search.mock,
     search.proposal,
@@ -979,14 +985,19 @@ function NyxAgentThreadPage() {
   const showSuggestions = useShowSuggestions();
   const [introOpen, setIntroOpen] = useState(false);
   const [touring, setTouring] = useState(false);
+  useEffect(() => {
+    if (!home || !search.tour || !onChatRoute) return;
+    setTouring(true);
+    void navigate({ to: "/assistant", search: (previous) => ({ ...previous, tour: undefined }), replace: true });
+  }, [home, navigate, onChatRoute, search.tour]);
   const introShown = useRef(false);
   const pendingStep = useRef<{ readonly step: NextStep; readonly at: number } | undefined>(undefined);
   useEffect(() => {
-    if (onboarding.data?.show_intro && home && !introShown.current) {
+    if (onboarding.data?.show_intro && home && !touring && !search.tour && !introShown.current) {
       introShown.current = true;
       setIntroOpen(true);
     }
-  }, [onboarding.data?.show_intro, home]);
+  }, [onboarding.data?.show_intro, home, touring, search.tour]);
   function startNextStep(step: NextStep) {
     if (chat.isStreaming) {
       toast.info(translateUi("NyxBot is still replying"), {
@@ -1013,6 +1024,36 @@ function NyxAgentThreadPage() {
   }, [home, chat.isStreaming]);
 
   const conversation = chat.conversation;
+  const gallery = conversation?.gallery_skillset ?? conversation?.gallery_skill;
+  const templateSlug = gallery?.slug ?? (chat.isLoading && !conversation ? search.template : undefined);
+  const template = templateSlug ? { slug: templateSlug, title: () => translateUi("Workflow overview") } : undefined;
+  const galleryQueued = gallery?.state === "queued";
+  const [cancellingGallery, setCancellingGallery] = useState(false);
+  const workflow = conversation?.gallery_skillset ? skillsetWorkflowState(conversation.gallery_skillset.state, chat.session.messages, Boolean(chat.isStreaming || conversation.active_turn)) : undefined;
+  const skillsetStatus = workflow === "working" ? translateUi("Working on your workflow…")
+    : workflow === "queued" ? translateUi("Workflow queued")
+    : workflow === "cancelled" ? translateUi("Workflow cancelled")
+    : workflow === "unavailable" ? translateUi("This saved workflow is unavailable. Review Skills before trying again.")
+    : workflow === "failed" ? translateUi("Workflow failed. Review the response below before retrying.")
+    : workflow === "waiting" ? translateUi("Waiting for your reply") : undefined;
+  const launchStatus = skillsetStatus ?? (galleryQueued ? translateUi("Waiting for NyxBot to start the skill…")
+    : gallery?.state === "cancelled" ? translateUi("Skill start cancelled.")
+    : gallery?.state === "unavailable" ? translateUi("The pinned skill changed before NyxBot could start it.")
+    : undefined);
+
+  async function stopGallery() {
+    const scope = errorScope;
+    setRequestError(undefined);
+    setCancellingGallery(true);
+    try {
+      await chat.stop();
+      await chat.refreshHistory();
+    } catch {
+      setRequestError({ scope, message: "Could not stop NyxBot. Try again shortly." });
+    } finally {
+      setCancellingGallery(false);
+    }
+  }
   // Threads carry the agent's handle; its display name lives on the agent list.
   const headerNamed = headerAgent ? withDisplayName(headerAgent, agents.data?.agents) : undefined;
   const agentName = headerNamed ? agentTitle(headerNamed) : "NyxBot";
@@ -1222,7 +1263,7 @@ function NyxAgentThreadPage() {
           </>
         ) : undefined}
       />
-      {conversation && !chat.isStreaming ? (
+      {conversation && !chat.isStreaming && !galleryQueued ? (
         <PendingEventsNote count={conversation.pending_events} agentName={agentName} />
       ) : null}
       {headerAgent?.kind === "nyxbot" ? <NyxAgentRequestLinks
@@ -1243,7 +1284,7 @@ function NyxAgentThreadPage() {
         {restrictedAgentId && <Button variant="outline" onClick={() => setDetailsAgentId(restrictedAgentId)}>{translateUi("Agent details")}</Button>}
       </div>
       <AgentDetailsSheet agentId={openDetailsAgentId} agents={agents.data?.agents ?? []}
-        tab={search.details} proposalId={search.proposal} connectionId={search.connection}
+        tab={search.details} proposalId={search.proposal} connectionId={search.connection} machineId={search.machine}
         open={Boolean(openDetailsAgentId)} onOpenChange={(next) => {
           if (!next) { setDetailsAgentId(undefined); if (linkedDetails) navigateTo({ agent: restrictedAgentId }); }
         }} onDeleted={() => navigateTo({})} />
@@ -1318,7 +1359,7 @@ function NyxAgentThreadPage() {
           agentId={openDetailsAgentId}
           agents={agents.data?.agents ?? []}
           proposalId={search.proposal}
-          connectionId={search.connection}
+          connectionId={search.connection} machineId={search.machine}
           tab={search.details}
           open={openDetailsAgentId !== undefined}
           onOpenChange={(open) => {
@@ -1406,7 +1447,7 @@ function NyxAgentThreadPage() {
             }}
             onNavigate={(to) => void navigate({ to })}
           />
-        ) : chat.isLoading && !chat.session.messages.length ? (
+        ) : chat.isLoading && !chat.session.messages.length && !template ? (
           <div className="flex flex-1 items-center justify-center text-14 text-text-tertiary">{translateUi("Loading conversation...")}</div>
         ) : (
           <CardLanguageContext.Provider value={cardLanguage}>
@@ -1421,6 +1462,20 @@ function NyxAgentThreadPage() {
             <ReplyAvatarContext value={headerAgent ? <AgentAvatar agent={headerAgent} size="md" /> : null}>
             <NyxAgentThreadMessageList
               session={voiceSession}
+              introduction={template ? (
+                <div className="space-y-3">
+                  {selectedId && <PinnedSkillsetOverview key={`${selectedId}:${template.slug}`} template={template} conversationId={selectedId} />}
+                  {launchStatus ? (
+                    <div className="flex flex-wrap items-center gap-3">
+                      <p role="status" className="type-body text-muted-foreground">{launchStatus}</p>
+                      {galleryQueued ? (
+                        <Button type="button" variant="outline" size="sm" disabled={cancellingGallery}
+                          onClick={() => void stopGallery()}>{translateUi("Cancel skill start")}</Button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : undefined}
               renderMessage={(message) => {
                 if (message.voiceGroup) return (
                   <NyxAgentAssistantEntry
@@ -1636,14 +1691,14 @@ function NyxAgentThreadPage() {
             }}
             active={chat.isStreaming}
             sending={chat.isStreaming}
-            disabled={destroyed}
+            disabled={destroyed || galleryQueued || Boolean(template && !conversation)}
             ownerUserId={user?.id ?? null}
             draftKey={
               selectedId
                 ? `conv:${selectedId}`
                 : headerAgent?.kind === "specialist"
-                  ? `screen:nyxagent:agent:${headerAgent.id}`
-                  : "screen:nyxagent:assistant"
+                    ? `screen:nyxagent:agent:${headerAgent.id}`
+                    : "screen:nyxagent:assistant"
             }
             focusRequest={focusRequest}
             agentOverride={agentOverride}

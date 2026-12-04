@@ -586,9 +586,50 @@ field-specific explanations directly below their field in `text-13 text-text-ter
 actions are destructive-colored rows in their own neutral group.
 
 Single on/off settings and acknowledgments use Switch; Checkbox is reserved for
-multi-select lists. Selection lists use checkmark or switch rows, search when there are more than
-eight items, and scroll internally only for long lists. `GroupedFormScope viewport` gives
-the whole drawer or inline settings surface one dirty-only `GroupedFormBar viewport`. Use a compact row with `py-2`, right-aligned Discard and Save changes; wrap actions to another row when needed and allow long button labels to wrap within their insets. Announce unsaved section names through sr-only live text in the “Unsaved changes” region, with no visible unsaved label. Put this bar outside the scrolling `FormViewport` as a flex sibling, pinned to the viewport bottom. It remains available during search and detail navigation. Mobile sheets track `visualViewport` resize/offset changes so the actions stay above the keyboard; menus use the editing viewport as their collision boundary and scroll their own content above the actions. Save runs each
+multi-select lists. Single-choice selection lists use named radio groups with
+checkmark rows and arrow-key navigation; search when there are more than eight
+items, and scroll internally only for long lists. A page earns its place with a
+list, several related fields or long text. Keep a short field, switch or small
+choice inline on its parent. Use root → page, with existing individual-item
+pages as the only third level; never add a page only to list further pages.
+Retain the explicitly separate channel-binding lists and destructive Delete account page.
+Aim for one phone screen: merge related controls into two or three titled groups,
+and cap growing lists with Show all or pagination. Roots remain short and show
+truthful saved summaries; keep them during background refreshes and omit them
+before first load or on error. Display may use three addressed peer views in one shell.
+Derive parents from section paths; deep links mount ancestors, Back walks one level
+with a replace, and focus returns to the originating row. Preserve existing history
+contracts: Account Settings navigation replaces; Billing tab, owner, period and
+service-filter changes push, while its new drill-ins and parent Back replace.
+Automatic Billing cleanup replaces and consumes top-up actions only once. Agent
+tab changes add no entries (URL replace); formerly local sheet buttons open/close
+with replace, while linked sheet closes retain push. Unavailable pages replace
+to the nearest available ancestor. Keep one form scope and save bar across the tree;
+live values refresh pristine fields while dirty drafts survive.
+Workspace search indexes each page's rendered setting and option labels in the
+current language, alongside synonyms, from the same definitions as the forms.
+Use distinct leading icons only on the first category list of each surface or tab; nested category lists omit them. Root summaries use already loaded values. Unvisited editors must not fetch; retained pages share their original query/form owners.
+Keep settings roots limited to category disclosures and at most one essential
+context sentence per group. Billing roots may also show the existing balance,
+period spend and benefits totals; Usage shows its summary inline. Put charts, tables and history on focused pages.
+Keep short editors at one level. Share section vocabulary, parent derivation and
+availability rules between navigation and search; retain the original form owner
+when its fields are spread across pages. Section cleanup waits for the address and
+rendered route to agree, so a pending navigation cannot erase its destination.
+
+Account Settings alone trials a sidebar and content pane when its available
+container width reaches 42rem. Use the existing selected navigation treatment,
+category icons and a divider between account and app categories; labels have no
+summaries beside visible content. Sidebar search indexes rendered setting labels
+in the current language and uses the drawer's focus/scroll/highlight reveal.
+An absent section shows Profile without a URL write. The pane retains visited
+forms, scrolls independently and owns the same pinned save bar. At narrower
+widths retain the summary root and drill-ins. Keep the dialog name Account
+Settings; title the content region with its category. NyxBot, Billing and agent
+details keep their existing navigation during this trial.
+
+`GroupedFormScope viewport` gives
+the whole drawer or inline settings surface one dirty-only `GroupedFormBar viewport`. Use a compact row with `py-2`, right-aligned Discard and Save changes; wrap actions to another row when needed and allow long button labels to wrap within their insets. Show the pinned unsaved-section summary in the “Unsaved changes” region. Put this bar outside the scrolling `FormViewport` as a flex sibling, pinned to the viewport bottom. It remains available during search and detail navigation. Mobile sheets track `visualViewport` resize/offset changes so the actions stay above the keyboard; menus use the editing viewport as their collision boundary and scroll their own content above the actions. Save runs each
 dirty form in order with its own validation, payload and revision fence. A failed
 form keeps its draft and local error; successful forms stay saved. Discard resets
 all dirty forms in that scope. Save uses `variant="primary"`; Discard uses ghost
@@ -608,7 +649,13 @@ existing behavior requires it.
 inputs and linked errors in row and footer slots. `GroupedDialog`, `GroupedSheet`
 and `GroupedPage` register dirty drafts for X, Escape, overlay, route navigation
 and browser unload. Each dialog isolates its save scope from a settings form
-behind it. Immediate reviewed decisions retain their existing buttons and register
+behind it.
+A dialog that stays mounted under a URL-driven panel may explicitly retain that
+panel's search keys; changing only those keys preserves its draft. Other
+navigation retains the discard guard. A panel opened from a dialog that explicitly
+retains account panels takes the next overlay layer and returns focus to its
+opener on close.
+Immediate reviewed decisions retain their existing buttons and register
 only their acknowledgment draft. Dialogs always show Cancel (ghost/outline) and a
 primary action through `GroupedDialogActions` (or `GroupedFormBar dialog` for a
 coordinated edit). They never show Unsaved or Discard. Edit Save additionally requires
@@ -616,9 +663,10 @@ a dirty form; Create can submit valid pristine defaults. Cancel follows the same
 discard guard as X, Escape and the overlay. Dirty-only bars are for inline drawer
 tabs/drill-ins, the Account Settings and NyxBot settings panels and machine
 settings sheets. Account Settings uses the same background for its header and
-body, segmented tabs, and one save bar outside the tab scroll viewports.
-Visited tabs remain mounted to preserve drafts, and tab changes retain them
-without a discard prompt. Studio `/settings` shares these grouped sections
+body, a short category root, and one save bar outside the page scroll viewports.
+Visited pages remain mounted to preserve drafts. Agent details retains its five
+tabs; tab changes retain drafts without a discard prompt, while detail Back guards
+the departing page and its descendants. Studio `/settings` shares these grouped sections
 and reviewed saves; its page header and route remain intact. Display and
 privacy controls retain their immediate persistence. Persisted
 request retries stay explicit actions, available without a new draft;
@@ -853,9 +901,7 @@ live render data. Stable IDs identify entries and reveal targets. Index only
 entries shown for the current agent, permissions and flags; no DOM-derived index
 or separate inventory. Match case and diacritic insensitively, requiring every
 query word; rank exact titles, title prefixes, title substrings, then metadata.
-Cap results at 80 and group them in tab order. Channel chat metadata is fetched
-with its existing GET hook while the drawer is mounted so unopened chats are
-searchable; chat controls and mutations keep their existing behavior.
+Cap results at 80 and group them in tab order. Unvisited pages register their available setting labels from the shared vocabulary without mounting editors. Once Channels is first visited, its existing GET hooks index connected bots and unopened chats; chat controls and mutations keep their existing behavior.
 
 Search retains mounted tabs and visited detail pages, including their drafts.
 While searching, one opaque save bar aggregates dirty forms across the drawer,
@@ -895,10 +941,10 @@ The Close button stays fixed in place. Reduced motion switches instantly.
 
 ### Side panels
 
-Automation history, a saved login, app details, the machine panels (View details, Activity,
-Settings, How to reconnect), a chat's Working context and the agent details drawer open as side panels.
-They are Radix dialogs; app details use `PluginSidePanel` (`plugin-side-panel.tsx`), the machine panels build
-the same frame in `machines.tsx` and keep the unsaved-draft guard, Automations and Saved logins build it inline,
+Automation history, a saved login, app details, machine details, a chat's Working context and the agent
+details drawer open as side panels.
+They are Radix dialogs; app details use `PluginSidePanel` (`plugin-side-panel.tsx`), machine details use
+the grouped sheet in `machines.tsx` with the same floating frame and unsaved-draft guard, Automations and Saved logins build it inline,
 and Working context and agent details use the
 shared Sheet's `side="panel"` option with `ASSISTANT_PANEL_SCRIM` as the backdrop. Agent details is
 480px wide because it holds the most.
@@ -1079,8 +1125,9 @@ capability-gated and NyxBot settings requires the NyxAgent engine. Notification
 settings links to Studio at `/approvals/settings` with a visible Studio hint.
 Open Studio and Log out complete both menus. Studio `/settings` and `/billing`
 retain their pages and chrome. Lago checkout returns to Studio `/billing`.
-Panels push on open and explicit close (Back after close reopens); Settings tabs
-replace, while Billing user changes push and automatic cleanup replaces.
+Panels push on open and explicit close (Back after close reopens). Account,
+NyxBot, agent and Billing section/tab changes replace, as does automatic cleanup;
+Billing owner, period and service-filter changes retain their existing push behavior.
 
 ### Naming reconciliation
 The sidebar label and page title can drift; track this when writing breadcrumbs or copy:
@@ -1270,10 +1317,11 @@ Automations, Machines, Plugins and Approvals share one shape inside the
   automation and the card fades with it; a failed save moves the switch back with an error. Run history
   opens in a [side panel](#side-panels) with Run now, Change and Delete in its footer. The empty page
   offers three idea chips that open the create form filled in.
-- **Machines.** One card per machine with its state in plain words and one main action: Open desktop
-  when running, Add credits when paused for billing, How to reconnect when offline. The cloud computer
-  has no Stop button. What agents can do on a machine is shown read-only. With no computers, one dashed
-  box offers Get a cloud computer and Connect my computer.
+- **Machines.** Hosted and self-hosted machines share a card grid. Each card shows its management
+  label and state, with Details as the main action. Connected machines retain desktop and activity
+  actions. Details uses the tab switcher in a floating side panel; see the
+  [Machines workspace owner guide](docs/MACHINE_NODES.md#owner-guide-for-the-machines-workspace)
+  for the shared sections, access controls and hosted lifecycle actions.
 - **Saved logins.** One list (the "Keychain"): initials, name and address, an "Asks you first" tag and
   when it was last used. A row opens its details in a side panel with the actions in its footer.
 - **Plugins, Connectors tab.** Connected apps are pills with a status dot; AI models always show; "Find
@@ -1288,7 +1336,8 @@ Automations, Machines, Plugins and Approvals share one shape inside the
   top, a card grid of results and "Show more" under them.
 - **Approvals.** A 340px list of waiting requests (most urgent first, arrow keys move the choice) beside
   one open [approval card](#approval-cards); below 1180px the card sits above the list. History groups
-  decisions by local day.
+  decisions by local day. Rules shares the tab switcher. With no waiting requests or configured
+  protections, Rules is the initial tab; the selection stays put while rules are saved.
 - **Not shown until the data exists:** runs this month and the run dots on automation cards, per-machine
   ability switches, the agents on a saved login, a one-click "Ask me before each sign-in" switch, plugin
   task categories and skill shelf counts, the chat steps side panel and the booking "ticket". There is no
@@ -1339,6 +1388,8 @@ The "Calm form" (`nyxbot-agent-forms.tsx`), one short page:
   organization), the account access Tuned switch, and "More options" folding the Handle, "How it
   talks", and the machine and saved-login pickers.
 - The Create button names the agent ("Create Scout") and is disabled while the name is empty.
+- The current owner's live-specialist count and limit appear above the fields. Creation is disabled
+  at the limit; Change limit opens the existing personal or organization settings without closing the draft.
 - The window dims the page with a 38% tint and no blur, and [pushes the page back](#assistant-motion).
 - Focus moves to Name, Tab stays inside, Escape closes it and focus returns to what opened it. It keeps the
   grouped dialog's unsaved-draft guard.
@@ -1434,10 +1485,16 @@ Get Started / Shortcuts = actionable setup steps inside the product. Quick Links
 | 2026-11-28 | Sign-in and sign-up use the assistant's look in one split card with a dithered NyxID mark (see Sign-in pages) | Chloe chose it from the mockup over the public site's painting layout. The pages fit one screen with no scrollbar; a short window scales the form column instead. The approval pages keep their own look. |
 | 2026-11-27 | The assistant has its own scoped theme, fonts and full-size type (see Assistant themes and Assistant type) | Tokens and fonts are scoped to `html.assistant-display`, so Studio keeps its own look. The assistant renders at a 100% root so its type matches the mockup's px. Controls with fixed sizes carry `assistant-ui` and skip the shared icon-row padding. Parts of the mockup with no backing data stay out of the UI rather than showing invented data. |
 | 2026-11-27 | The assistant is designed for non-technical users (see Aesthetic Direction → Assistant workspace) | The audience is non-technical, so the assistant favours plain words, calm surfaces, one type and spacing scale, the system font for text and keyboard reach for every control. The designer picked each choice from side-by-side prototypes on the mockup at `designs/assistant-redesign/assistant-new.html`. |
+| 2026-11-30 | Native voice call controls follow the dictation row | User found the Hands-free/Hold to talk toggle buttons poor and asked for a sleek row consistent with dictation, with the whole composer as the Hold to talk target and a small hint saying what to do. A slim status line sits above one 44pt row: outlined microphone, quiet mode label with a ⇅ affordance (one tap switches the current call), the shared dictation level line and a solid End circle. In Hold to talk the whole call area is the press-and-hold target (its own buttons still win their touches), with a small hint (“Press and hold anywhere to speak”, then “Release to send” beside the live line and a violet tint while held); the hint is the accessible Hold to talk control. Voice preferences keeps a segmented control for next-call defaults. See the [voice UI spec](docs/chat/11-voice.md#13-ui-mobile-and-accessibility). |
+| 2026-11-27 | Show the listening mode selector in native voice | User requested visible controls for Hands-free and Hold to talk in the current voice panel. The selector changes the current supported call, with next-call defaults managed separately in preferences. See the [voice UI spec](docs/chat/11-voice.md#13-ui-mobile-and-accessibility). |
 | 2026-11-27 | Restore the native voice composer's pastel aura | User requested the original mint-and-blush halo around the current compact native voice controls while retaining the voice lifecycle and control fixes. The [voice UI spec](docs/chat/11-voice.md#13-ui-mobile-and-accessibility) defines its behavior. |
 | 2026-11-26 | Pending human decisions share a compact pinned card stack | User-requested layering keeps live decisions above the composer, separates the pending count from card position, and returns settled requests to history. Following Opus visual review, long requests open full review with one scrolling body and a fixed decision footer; short requests keep direct controls in a fixed card footer. One interactive copy, stable selection, preserved choices, inert inactive cards and guarded promotion protect exact approvals. |
 | 2026-11-26 | Natural web emotes use an authored Rive controller | Twelve states animate true eye apertures over configurable shared artwork. Home cards stay still; details retain a 56px pinned preview. Local script-free assets and worker-only WASM CSP preserve the existing SPA policy. Native retains the portable renderer. |
 | 2026-11-25 | Shared configurable face kit behind `assistant:avatars` | The source face kit supplies editable heads, eyes, 35 palette pairs, all dither/character styles, and twelve voice ripple colourways. NyxBot starts in brand purple. One portable composition drives web, native and deterministic export; observed process facts drive decoration while status text remains authoritative. |
+| 2026-11-18 | Trial a sidebar and content pane for wide Account Settings only | Search and categories stay beside independently scrolling content at 42rem of available width; phones retain the summary root. Default Profile does not rewrite the URL. |
+| 2026-11-17 | Consolidate settings pages after the first version over-split | Short choices and fields edit inline; related forms share a page. Roots stay short, lists are capped, and existing saves, authority, billing figures and history remain intact. |
+| 2026-11-17 | Account, NyxBot and billing settings use focused section trees | Short roots expose current values; retained pages keep existing saves and authority fences. Slash paths support deep links and translated field-label search. New drill-ins and parent Back replace; Billing tabs/owner/filters still push, and cleanup replaces. Settings navigation adds no entries. Billing figures and checkout contracts are unchanged. |
+| 2026-11-16 | NyxBot settings use a URL-addressable hierarchy | Short category groups lead to retained focused pages with permission, task, automation and channel settings. Section navigation replaces history; one scope preserves reviewed saves and drafts. Live values refresh pristine fields, and NyxBot may change safe settings while approval widening stays with the owner. |
 | 2026-11-05 | Account text and range rows use deliberate shared layouts | Stack account text labels above left-aligned borderless inputs, provide explicit password placeholders and an editable-name affordance, and truncate long read-only email values beside their verification context. RangeControl aligns each label and current value above the slider with one muted helper, in both shells and mobile widths. MFA switches reflect the server state through setup/disable confirmation, announce pending/errors, and prevent dismissal during requests. |
 | 2026-11-05 | Conversation previews require an intentional gesture | Passing pointers leave the rail quiet. Press and drag preview until release; keyboard focus retains its preview. Browser coverage includes virtualized-message jumps, isolated wheel scrolling and one roving tab stop. |
 | 2026-11-05 | Account Settings shares inset grouped editing in both shells | Profile, Security, Sessions, MCP, Display and Privacy use sibling groups and external help. The panel header shares its background; visited segmented tabs retain drafts and one dirty-only viewport bar reviews profile/password edits without exposing passwords. Studio reuses the same forms; immediate actions and URL/focus/dismiss behavior stay intact. Mobile uses the full-width dialog sheet with keyboard-aware actions. |

@@ -61,7 +61,7 @@ Set or clear your primary org — the tiebreaker when a service slug exists in m
 Manage members of an org:
 
 - **`member list <org>`** — list members.
-- **`member add <org> --user-id <id> [--role member] [--scope-source inherit|override] [--allowed-service-ids <ids>]`** — add directly (prefer `org invite create`).
+- **`member add <org> --user-id <id> [--role member] [--scope-source inherit|override] [--allowed-service-ids <ids>]`** — invite the exact user. They accept or decline on the Organizations page.
 - **`member update <org> <member-id> [--role <r>] [--scope-source <s>] [--allowed-service-ids <ids>]`** — change role or service scope.
 - **`member remove <org> <member-id> [--yes]`** — remove a member.
 

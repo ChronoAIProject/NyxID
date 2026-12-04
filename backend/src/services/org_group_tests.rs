@@ -2373,7 +2373,7 @@ async fn notifications_are_published_by_org_group_settlement_only_for_the_acting
             .items
             .is_empty()
     );
-    let summary = feed::summary(&f.state.db, &f.member).await.unwrap();
+    let summary = feed::summary(&f.state.db, &f.member, false).await.unwrap();
     assert_eq!(summary.unread_count, 1);
     assert_eq!(summary.by_source[0].id, group.id);
     publish(&f, &group.id, &agent, "Second member result", false).await;

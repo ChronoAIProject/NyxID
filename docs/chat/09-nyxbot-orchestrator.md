@@ -149,6 +149,8 @@ thread; returns started, busy or pool_full), `wait_for_subagents` (≤ 120 s),
 `use` or `all`, plus `none` and guest-only operation selections behind
 `assistant:guest-operation-scopes`), `update_subagent`, `decide_permission`, `destroy_subagent`,
 `create_group`, `list_groups`, `post_to_group`, `update_group`, `delete_group`,
+`get_settings` (owner panel values, bounds and section URLs), `update_settings`
+(owner-requested partial panel changes with approval tightening only),
 `settings_link` (the exact NyxID page for configuration the tools do not cover,
 such as creating an agent key, security, profile, billing, organizations or
 triggers), `channel_bot_setup_link`, `connect_channel_bot` (to NyxBot or a personal
@@ -292,7 +294,7 @@ event turns per owner per hour and 3 consecutive event turns per NyxBot thread
 without a user message. Specialist and event turns share an owner pool of
 `max_concurrent_subagent_turns` (default 3, at most 8; NyxBot gets one extra
 slot); live specialists are capped by `max_live_subagents` (default 8, at most
-32). Both are owner settings because the turns spend the owner's credits. A
+32). Organization-owned specialists use [their organization's cap](../ORG_AGENTS.md#specialist-limits). A
 background task runs every 15 seconds: it resolves watches (§9a) and retries
 deferred wake-ups and waiting group members.
 
@@ -519,7 +521,9 @@ Deleting a
 group deletes its transcript and member threads; purging an agent removes it
 from its groups. HTTP: `/assistant/nyxagent/groups[/{id}[/messages]]`; NyxBot
 tools: `create_group`, `list_groups`, `post_to_group`, `update_group`,
-`delete_group`.
+`delete_group`. In a personal group, the owner can also create a task with
+explicit delivery receipts, independent review and a single scheduled deadline
+check. See [One-time deadline for a personal group task](../NYXBOT_SCHEDULES.md#one-time-deadline-for-a-personal-group-task).
 
 ## 11. Lifecycle
 
@@ -1793,8 +1797,8 @@ mode with `access_mode_override`.
 
 ### Progress replies during external checks
 
-In an agent’s Profile, **Channel progress reply** enables the optional
-`channel_checking_notice` boolean. A first-party human maintainer can also set
+In Agent details → Channels, **Channel progress reply** enables the optional
+`channel_checking_notice` boolean. When Channels is unavailable, its editor appears in Overview. The setting uses Review changes and Save changes. A first-party human maintainer can also set
 it through `PATCH /api/v1/assistant/nyxagent/agents/{id}`. Omitted fields preserve
 the current value; existing agents default to `false`. This applies to both
 NyxBot and specialists, including their authorized guest channel turns.
@@ -1817,7 +1821,7 @@ Only opted-in channel turns run the timer; other turns add no polling reads.
 
 ### Access modes
 
-NyxBot settings support `nyxmode`, `autopilot`, and `ask_every_time`. One shared action classifier covers account, team, service, meta (`nyx__*`), and machine tools. Owner cards describe the action, scope, and risk class; resource confirmations remain enforced in Auto and Ask every time; Full access bypasses ordinary resource policies with receipts; covered org connections still require trusted instruction or an exact card. Agent overrides require owner ACL, mode changes are owner-card actions, and `assistant_access_mode_changed` audit rows record the transition.
+NyxBot settings support `nyxmode`, `autopilot`, and `ask_every_time`. One shared action classifier covers account, team, service, meta (`nyx__*`), and machine tools. Owner cards describe the action, scope, and risk class; resource confirmations remain enforced in Auto and Ask every time; Full access bypasses ordinary resource policies with receipts; covered org connections still require trusted instruction or an exact card. Agent overrides require owner ACL, mode changes are owner-card actions, and `assistant_access_mode_changed` audit rows record the transition. NyxBot may also tighten its own mode on owner request through `update_settings`; that Change follows the effective mode (Auto and Full access permit it, Ask every time requires a card).
 
 Per-service `approval_mode`, per-machine `machine_confirm`, saved-login
 `confirm_each_sign_in`, webhook `confirmation_policy`, machine-update cards and
@@ -1981,7 +1985,7 @@ An absent bot agent binding means NyxBot. Agent/reason claims are transactional
 and limited to one per 24 hours; metadata receipts expire after 48 hours. No
 model wake-up is needed, no visitor content is included, and no group receives
 the owner's diagnostic. See the engine's guest model route section for the
-closed reasons, runtime fixtures and model-routes.json maintenance contract.
+owner setup, readiness reasons and runtime request fixtures.
 
 ## Protected org connections and hosted personal setup
 
@@ -2003,7 +2007,8 @@ Specialists never mint links, even in routed mode. Their refusal includes only s
 
 Opening private chats to everyone, enabling group members or relinking an open
 bot starts model setup for the linked agent/profile. NyxBot should report the
-returned `guest_readiness`: `setting_up` means preparation is running, `ready`
+returned `guest_readiness`. For `pending`, setup starts automatically when the
+first visitor messages. Status `setting_up` means preparation is running. Status `ready`
 means the model route is ready (not proof of complete business information or testing), and `not_ready` includes the fix for a real failure
 (such as unavailable model credentials or credits). Do not ask owners to send a
 warm-up message. The first admitted visitor waits in a source-bound guest queue,
@@ -2417,6 +2422,76 @@ admin's personal specialist while that admin retains live org-admin authority.
 The org owns the bot/route/route key and pays channel usage; this is distinct from
 an enrolled organization-specialist execution lane. See
 [authenticated X outcomes](../CHANNEL_ACTIVITY.md#authenticated-inbound-outcomes-and-x-chat-limits).
+
+### Owner settings tool contract
+
+`nyxid__get_settings` is NyxBot-only and classified Read. It returns the current
+owner's panel settings, `limits` keyed by each numeric field with `minimum` and
+`maximum`, and `sections` entries with section ID and URL. It exposes no owner
+information beyond REST GET, excludes voice and the legacy approval switch, and
+accepts no owner selector. Cite the relevant section URL when answering a settings
+question. Specialists and guests are refused before settings access.
+
+`nyxid__settings_link` accepts optional `section` with
+`area: "nyxbot_settings"`. Allowed values are `permissions`,
+`tasks`, `automations`, `notifications`, `channels`,
+`channels/adapters`, `channels/links`. It emits `panelTab` only when supplied;
+missing section retains the existing root link. It also accepts `account_settings`
+with any Account Settings section, the existing `profile`, `security`, `sessions`,
+`mcp`, `display` and `privacy` areas with sections under that category,
+`agent_details` with an optional authorized `agent` selector and one of the five
+canonical tabs (`overview`, `grants`, `skills`, `memory`, `channels`),
+and `billing`/`usage` with sections under that tab. Billing uses `panelSection`;
+agent details uses its canonical tab in `details`. The closed lists in
+`assistant_links.rs` are drift-tested against frontend vocabulary modules.
+Unknown or cross-area sections reject validation. Omitting section preserves
+existing destinations; `account_settings` opens the root and `agent_details` opens
+Overview. These links grant no new write authority for profile, security, billing
+or per-agent access mode. The UI normalizes unavailable pages to their
+nearest available ancestor. Short controls now share their parent forms: Permissions
+includes specialist requests, Tasks includes all five limits, and Automations
+includes timezone/budgets. Account and billing destinations follow the
+consolidated trees in the frontend navigation contract. Removed IDs are no longer
+accepted by the tool; old browser links fall back to a surviving ancestor.
+
+`nyxid__update_settings` accepts at least one panel field, rejects unknown
+properties and shares REST validation and server limits:
+
+- `max_auto_continuations`, `max_live_subagents`,
+  `max_concurrent_subagent_turns`, `max_group_handoffs`,
+  `max_group_handoffs_per_hour`;
+- `timezone`, `schedule_minimum_minutes`, `trigger_runs_per_hour`,
+  `trigger_runs_per_day`;
+- `notifications.push`, a nonempty partial object of `automation_result`,
+  `automation_problem`, `needs_decision`, `agent_update`, `chat_update`,
+  `group_mention` booleans (omitted kinds retain their values);
+- `access_mode` only toward stricter approvals:
+  `autopilot` → `nyxmode` → `ask_every_time`; and
+- `specialist_access_requests` accepts only `"denied"`; explicitly requesting
+  `"routed_to_nyxbot"` is refused even when it is already stored.
+
+NyxBot changes settings only when the owner asks. It never relaxes its own
+approvals: a wider access mode or an explicit `routed_to_nyxbot` value returns MCP `isError` with
+`error: "settings_authority_widening"`, `url` and `sections` pointing to
+the consolidated `permissions` page. The whole mixed patch is refused
+before any settings write, even if other fields are valid. Refusals retain the
+metadata-only failed tool audit. An unchanged access mode is a no-op. Omitting
+`specialist_access_requests` preserves the owner's choice. An atomic snapshot
+fence rechecks concurrent owner edits. Per-agent `access_mode_override`, voice and
+other settings stay outside this tool; give the owner the exact page link.
+
+The existing Change classification is retained: Ask every time requires a card
+for a change; Auto and Full access do not. A complete no-op writes no document,
+settings audit, tool audit or automatic receipt. Successful changes use the same
+settings audit path as REST, with a mode-transition audit when appropriate, and
+return current settings plus `changed_sections` IDs/URLs. REST GET/PUT and stored
+documents remain compatible; REST notification updates retain their full-object
+semantics. Owner live events refresh an open panel without replacing dirty drafts.
+`system_skills_for_specialists` remains human-only: the feature-gated REST editor
+on Tasks & specialists owns it; neither settings tool accepts or returns it.
+Account sections include `notifications`; `area: "account_settings", section:
+"notifications"` opens that panel page, while bare `area: "notifications"` retains
+`/approvals/settings` and its SPA redirect to `/settings?tab=notifications`.
 
 Gateway reply-target receipt waits reuse this preparation state: exact 409 `routed_reply_in_progress`, any 5xx, no HTTP response and unreadable/unparseable 2xx allow only the identical same-key operation, with admission recorded only for the exact 409. Marker v2 excludes #2561 workers; v1 upgrades on acquire. A stale sending row needs the frozen request hash v1 and committed target, and retains the original send barrier as its deadline anchor. Every pending wait remains `started` in dispatch lookup. The [receipt and dispatch lookup contract](../CHANNEL_EVENT_GATEWAY.md#reply-target-receipts-and-dispatch-lookup) specifies bounds, automatic compatibility readiness and output suppression after local ownership.
 

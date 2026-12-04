@@ -1,3 +1,4 @@
+import { ServicePricing } from "@/components/services/service-pricing";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -205,13 +206,17 @@ export function ServiceDetailPage() {
 
   if (service.offering_kind === "tool" && !user?.is_admin) {
     return canWriteTool(user, service) ? (
-      <ToolManagerEditor service={service} />
+      <div className="space-y-6">
+        <ToolManagerEditor service={service} />
+        <ServicePricing service={service} />
+      </div>
     ) : (
       <div className="space-y-6">
         <PageHeader
           title={service.name}
           description={service.description ?? undefined}
         />
+        <ServicePricing service={service} />
         <EndpointList
           serviceId={service.id}
           service={service}
@@ -342,6 +347,8 @@ export function ServiceDetailPage() {
         <DetailRow label={translateUi("Created")} value={formatDate(service.created_at)} />
         <DetailRow label={translateUi("Updated")} value={formatDate(service.updated_at)} />
       </DetailSection>
+
+      <ServicePricing service={service} />
 
       {/*
         Issue #416: Your Routing — viewer-scoped node binding for this

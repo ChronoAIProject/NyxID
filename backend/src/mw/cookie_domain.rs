@@ -9,7 +9,7 @@ use axum::{
 };
 use std::net::SocketAddr;
 
-fn request_authority(headers: &HeaderMap, trusted_proxy: bool) -> Option<&str> {
+pub(super) fn request_authority(headers: &HeaderMap, trusted_proxy: bool) -> Option<&str> {
     let name = if trusted_proxy && headers.contains_key("x-forwarded-host") {
         "x-forwarded-host"
     } else {
@@ -162,6 +162,9 @@ pub async fn middleware(
         });
     if mcp_route {
         return with_mcp_resource_origin(&state.config, request, trusted, next).await;
+    }
+    if state.config.browser_sso.isolated_cookies {
+        return next.run(request).await;
     }
     let domain = alias_domain(&state.config, request.headers(), trusted).map(str::to_owned);
     if let Some(origin) = callback_origin(&state.config, request.headers(), trusted) {

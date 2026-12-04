@@ -138,7 +138,7 @@ export function NyxAgentAcknowledgementCard({
             {actionRiskLabel(acknowledgement.confirmation.risk, translateUi)}
           </span>
           {" · "}
-          {confirmationReason(acknowledgement.confirmation, translateUi)}
+          {confirmationReason(acknowledgement.confirmation, translateUi, acknowledgement.tool_name)}
         </p>
       ) : null}
       {/*

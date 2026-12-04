@@ -15,6 +15,9 @@ pub(super) fn fallback_reason(row: &NyxbotChannel) -> Option<String> {
     ) {
         return None;
     }
+    if code == crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED {
+        return Some(crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_SETUP.into());
+    }
     let status = "NyxID relay selected; check channel health for delivery status.";
     Some(format!(
         "{status} Native gateway activation did not complete: {}.",

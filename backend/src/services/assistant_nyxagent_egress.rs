@@ -356,6 +356,7 @@ impl NyxAgentEgress for Egress {
             &service.id,
             &operation,
             false,
+            Some(&key.id),
         )
         .await?
         {
@@ -432,6 +433,9 @@ impl NyxAgentEgress for Egress {
             && let Some(proof) = super::assistant_platform_model::Orchestration::for_body(state, &row, body).await? {
             context = context.with_platform_model_orchestration(&proof);
         }
+        if context.billing_owner_id == row.user_id {
+            context.turn_usage = super::billing::turn_usage_identity(&row);
+        }
         context.org_channel_guest = org_access
             .as_ref()
             .and_then(|a| a.channel())
@@ -443,14 +447,14 @@ impl NyxAgentEgress for Egress {
         let context = context
             .with_assistant_provenance(false, true, false)
             .with_operation(priced_operation.as_deref())
-            .with_request_body((!payload.is_empty()).then_some(payload.as_slice()));
+            .with_llm_request_bound(request.method.as_str(), &request.relative_path, (!payload.is_empty()).then_some(payload.as_slice()), None, state.config.llm_max_body_size);
         let lease =
             service_concurrency_service::acquire(&state.db, &target.service, user_id).await?;
         let cancellation = CancellationToken::new();
         if let Some(lease) = &lease {
             lease.cancel_on_loss(cancellation.clone());
         }
-        let metered = state.billing.open(&context).await?;
+        let metered = state.billing.open(&context).await?.with_hold_lease(&state.db);
         // Revalidate after target/policy/billing awaits and immediately before
         // marking dispatch. Platform fencing always joins a real transaction.
         let dispatch_fence = if self.model_setup {
@@ -598,9 +602,9 @@ impl NyxAgentEgress for Egress {
                     &headers,
                     "upstream_error",
                 );
-                // Dispatch was marked before transport: preserve the meter for
-                // ordinary stale-forwarded reconciliation; do not release an
-                // ambiguous provider effect or invent zero usage here.
+                // The last request owner records task exit. Shared recovery
+                // settles a recorded final checkpoint first, otherwise applies
+                // the audited unknown-consumption policy to return unused holds.
                 return Err(error.into_app_error());
             }
             Err(_) => return Err(AppError::ClientDisconnected),

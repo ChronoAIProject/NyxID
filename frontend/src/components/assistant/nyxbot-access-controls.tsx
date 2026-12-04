@@ -1,3 +1,4 @@
+import { NyxBotPricing } from "./nyxbot-pricing";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { GroupedSelectTrigger } from "@/components/ui/grouped-list";
@@ -159,6 +160,7 @@ export function ModelSelect({
   const models = useNyxAgentModels(true, { agentId, conversationId });
   const options = modelOptions(models.data, value);
   return (
+    <>
     <Select
       value={value ?? ""}
       disabled={disabled || models.isPending}
@@ -187,6 +189,8 @@ export function ModelSelect({
         ))}
       </SelectContent>
     </Select>
+    <NyxBotPricing modelId={value} />
+    </>
   );
 }
 

@@ -62,6 +62,8 @@ impl Registry {
                 disabled: false,
             }],
             skills_revision: 1,
+            skillsets: Vec::new(),
+            skillset_metadata: Default::default(),
             skill_metadata: BTreeMap::from([(
                 ID.into(),
                 AgentSkillMetadata {
@@ -77,6 +79,7 @@ impl Registry {
             model: "nyxagent/channel".into(),
             owner_model_route: None,
             guest_model_notices: Default::default(),
+            guest_approval_refusals: Default::default(),
             access_mode_override: None,
             home_conversation_id: None,
             memory: vec![],

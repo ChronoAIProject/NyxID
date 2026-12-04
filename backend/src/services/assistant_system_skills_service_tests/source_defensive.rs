@@ -160,6 +160,7 @@ async fn skill_read_builtin_guid_beats_attached_alias_on_all_paths() {
                     None,
                     "GET",
                     &format!("/api/v1/skills/{id}/versions/1.0/download"),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -172,7 +173,8 @@ async fn skill_read_builtin_guid_beats_attached_alias_on_all_paths() {
                     Some(&f.chat),
                     None,
                     "GET",
-                    &format!("/api/v1/skills/{}/versions/1.0/download", alias.skill_id)
+                    &format!("/api/v1/skills/{}/versions/1.0/download", alias.skill_id),
+                    None,
                 )
                 .await
                 .is_err()
@@ -195,7 +197,8 @@ async fn skill_read_builtin_guid_beats_attached_alias_on_all_paths() {
                     Some(&f.chat),
                     None,
                     "GET",
-                    &format!("/api/v1/skills/{ID}/versions/1.0/download")
+                    &format!("/api/v1/skills/{ID}/versions/1.0/download"),
+                    None,
                 )
                 .await
                 .is_err()

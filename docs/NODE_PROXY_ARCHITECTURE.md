@@ -220,6 +220,14 @@ an old process or socket cannot change its replacement.
 
 A connection stores its primary node in `UserService.node_id`. Active bindings
 for the same owner and catalog supply fallback and credential fan-out targets.
+Fan-out checks the requested owner's write authority before reading its connections
+or bindings. An organization scope authorizes concrete connection IDs for that
+catalog; a catalog ID alone does not satisfy the scope. Each different node owner
+requires its own write authority. Transfer invalidates every active pending
+credential enrollment containing that node, including secondary fan-out targets;
+deletion removes those enrollments atomically with node retirement. Completed
+credential writes on other targets remain intact; stale ciphertext cannot finish
+a retired enrollment.
 
 Creating a catalog connection on a node or explicitly setting its node through
 either PUT or the assistant route action ensures an active binding for the node

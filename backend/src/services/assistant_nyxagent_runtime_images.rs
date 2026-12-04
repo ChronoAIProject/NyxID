@@ -91,17 +91,25 @@ impl ToolImages {
         row: &AssistantConversation,
         credential: &AssistantCredential,
         policy: Option<BillingRoutePolicy>,
+        expected_window: Option<&str>,
     ) -> Result<bool, TurnError> {
         self.parts.clear();
         self.note.clear();
         self.pending.clear();
-        let refreshed = if row.collaboration.is_some() {
+        let retained = super::super::execution_permission_dispatch::proposals::retained_turn(row);
+        let refreshed = if retained {
+            super::super::assistant_turn_restart::validate_replay(&state.db, row, expected_window)
+                .await
+        } else if row.collaboration.is_some() {
             crate::services::collaboration_group_service::runtime::refresh(&state.db, row).await
         } else {
             engine::get(&state.db, &row.user_id, &row.id).await
         };
         let current = match refreshed {
             Ok(current) => current,
+            Err(error) if retained => {
+                return Err(super::retained_guard_error(error, "image_prepare"));
+            }
             Err(_) => {
                 tracing::warn!("Optional tool image preparation could not read the conversation");
                 return Ok(false);

@@ -311,7 +311,6 @@ pub async fn destination_candidates(
             bson::to_bson(&vec![
                 doc! { "_id": { "$in": known } },
                 doc! { "_id": search },
-                doc! { "email": search.to_lowercase() },
             ])
             .map_err(|e| AppError::Internal(e.to_string()))?,
         );

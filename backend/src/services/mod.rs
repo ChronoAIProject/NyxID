@@ -34,6 +34,7 @@ pub mod assistant_cma_reservation_recovery;
 pub mod assistant_cma_reservation_service;
 pub mod assistant_cma_sandbox_service;
 pub(crate) mod assistant_cma_slot_audit;
+pub(crate) mod assistant_completion_handoff;
 pub mod assistant_direct;
 pub mod assistant_engine_policy;
 pub mod assistant_engine_worker;
@@ -44,6 +45,7 @@ mod assistant_learning_record;
 pub mod assistant_links;
 pub mod assistant_memory_recovery;
 pub mod assistant_model_observer;
+pub mod assistant_org_settings_service;
 pub mod assistant_readiness_service;
 pub mod assistant_real_work;
 pub(crate) mod assistant_record_service;
@@ -63,6 +65,8 @@ pub mod auth_agent_key_login_service;
 pub mod auth_device_service;
 pub mod auth_service;
 pub mod billing;
+pub mod browser_sso_provider;
+pub mod browser_sso_rp;
 pub mod cae_webhook_service;
 pub mod call_channels;
 pub mod caller_token_approval;
@@ -172,6 +176,7 @@ pub(crate) mod job_health;
 pub(crate) mod key_lifecycle;
 pub mod key_service;
 pub mod lark_attachment_tool;
+pub mod lark_base_attachment_read;
 pub mod lark_im_tool;
 pub mod lark_permission;
 pub mod llm_gateway_service;
@@ -314,6 +319,7 @@ mod startup_seed_service;
 #[cfg(test)]
 mod startup_seed_tests;
 pub mod telegram_formatting;
+pub(crate) mod telegram_media_notice;
 pub mod telegram_new_admin;
 pub mod telegram_new_api;
 pub mod telegram_new_claims;
@@ -363,6 +369,7 @@ mod assistant_citation_markers;
 pub mod assistant_continuation;
 pub mod assistant_group_kind;
 pub mod assistant_group_service;
+pub mod assistant_group_task;
 pub mod assistant_instruction_context;
 pub mod assistant_job_service_use;
 pub mod assistant_live;
@@ -394,6 +401,7 @@ pub(crate) mod channel_source_result;
 pub(crate) mod channel_turn_context;
 pub mod channel_turn_delivery;
 pub mod collaboration_group_service;
+pub mod guest_approval_refusal_service;
 pub mod provider_link_service;
 pub mod retired_service_service;
 pub mod service_history;
@@ -461,6 +469,7 @@ pub mod permission_policy_service;
 
 pub mod agent_skill_service;
 pub mod assistant_channel_media;
+pub(crate) mod assistant_skill_templates;
 pub mod assistant_upload_retention;
 pub mod assistant_upload_service;
 pub mod attachment_extraction;
@@ -511,6 +520,7 @@ pub mod machine_oauth_consent_service;
 pub mod machine_external_grant_service;
 pub mod machine_external_service;
 
+pub mod remote_machine_create_recovery;
 pub mod remote_machine_delete_recovery;
 pub mod remote_machine_delete_retry;
 pub mod remote_machine_events;
@@ -622,6 +632,7 @@ pub mod assistant_feedback_thread;
 #[cfg(test)]
 mod shared_agent_tests;
 
+pub(crate) mod accepted_answer_receipt;
 pub(crate) mod nyxbot_admission_service;
 pub(crate) mod nyxbot_event_record;
 pub(crate) mod nyxbot_gateway_source;
@@ -683,3 +694,21 @@ pub(crate) mod nyxbot_channel_setup_service;
 pub mod assistant_avatar_service;
 pub(crate) mod channel_meta_journal_erasure;
 pub mod channel_meta_management_service;
+
+pub mod zoho_lark_transfer;
+
+pub mod agent_skillset_service;
+
+pub mod skill_template_catalog_service;
+
+#[cfg(all(test, unix))]
+mod apex_live_app_tests;
+pub(crate) mod apex_oauth_service;
+pub(crate) mod client_assertion_service;
+pub(crate) mod oauth_client_auth;
+
+#[cfg(test)]
+mod apex_connector_integration_tests;
+
+#[cfg(test)]
+mod apex_connector_c2_tests;

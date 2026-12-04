@@ -1658,6 +1658,8 @@ pub(crate) mod tests {
             skills: Vec::new(),
             skills_revision: 0,
             system_skill_overrides: Default::default(),
+            skillsets: Vec::new(),
+            skillset_metadata: Default::default(),
             skill_metadata: Default::default(),
             operation_scope_revisions: Default::default(),
             machine_node_ids: Vec::new(),
@@ -1667,6 +1669,7 @@ pub(crate) mod tests {
             model: "test".into(),
             owner_model_route: None,
             guest_model_notices: Default::default(),
+            guest_approval_refusals: Default::default(),
             access_mode_override: None,
             home_conversation_id: None,
             memory: Vec::new(),
@@ -2061,7 +2064,7 @@ pub(crate) mod tests {
         let release_handler = release.clone();
         let router = Router::new()
             .route("/models", get(|| async {
-                Json(serde_json::json!({"data":[{"id":"gpt-6-luna"}]}))
+                Json(serde_json::json!({"data":[{"id":"gpt-6.2-sol"}]}))
             }))
             .route("/chat/completions", post(move || {
                 let entered = entered_handler.clone();
@@ -2194,9 +2197,9 @@ pub(crate) mod tests {
         set_flag(true).await;
         Mock::given(method("POST")).respond_with(|request: &wiremock::Request| {
             let body: serde_json::Value = request.body_json().unwrap();
-            assert_eq!(body["model"], "gpt-6-luna");
+            assert_eq!(body["model"], "gpt-6.2-sol");
             assert_eq!(body["max_completion_tokens"], 1024);
-            assert_eq!(body["reasoning_effort"], "none");
+            assert_eq!(body["reasoning_effort"], "low");
             ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":"{\"schema_version\":1,\"kind\":\"none\"}"}}]}))
         }).expect(1).mount(&mock).await;
         let run_id = run.id.clone();

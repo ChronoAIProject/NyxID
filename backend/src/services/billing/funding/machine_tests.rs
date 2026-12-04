@@ -954,3 +954,48 @@ async fn sandbox_bundle_reserves_exact_shared_funds_and_rolls_back_all_component
     );
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn stripe_machine_admission_snapshots_usage_tax_and_rejects_an_expired_period_or_hold() {
+    let db = fixture("stripe_machine_usage_tax", 60).await;
+    let wallets = db.collection::<Document>(WALLETS);
+    wallets.update_one(doc! {"_id": WALLET}, doc! {"$set": {"stripe_enrollment": {
+        "stripe_account_id": "acct_fixture", "stripe_customer_id": "cus_fixture", "lago_wallet_id": "provider-wallet",
+        "lago_subscription_id": "subscription", "plan_code": "fixture", "livemode": false,
+        "usage_verified_until": bson::DateTime::from_chrono(Utc::now() + chrono::Duration::minutes(5)),
+    }}}).await.unwrap();
+    let reservation = reserve(&db, 10, "stripe-machine-window").await.unwrap();
+    assert_eq!(reservation.total_reserved_credits, credits(10));
+    let layer = &reservation.layers[0];
+    assert!(layer.applied_tax.is_some());
+    let saved = db
+        .collection::<UsageMeterRow>("usage_meter")
+        .find_one(doc! {"_id": "stripe-machine-window"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.funding.unwrap().tax_accounting);
+    wallets
+        .update_one(
+            doc! {"_id": WALLET},
+            doc! {"$set": {"stripe_enrollment.reversal_holds": ["btu_held"]}},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reserve(&db, 1, "stripe-machine-held").await,
+        Err(AppError::WalletPaymentReview)
+    ));
+    wallets
+        .update_one(
+            doc! {"_id": WALLET},
+            doc! {"$set": {"stripe_enrollment.reversal_holds": Vec::<String>::new(),
+            "stripe_enrollment.usage_verified_until": bson::DateTime::from_millis(0)}},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reserve(&db, 1, "stripe-machine-expired").await,
+        Err(AppError::BillingProviderUnavailable(_))
+    ));
+}

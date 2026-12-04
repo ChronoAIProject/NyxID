@@ -39,6 +39,12 @@ export function providerFormValues(
     client_secret: "",
     client_id_param_name: provider.client_id_param_name ?? "",
     supports_pkce: provider.supports_pkce,
+    token_endpoint_auth_method:
+      provider.token_endpoint_auth_method === "client_secret_post" ||
+      provider.token_endpoint_auth_method === "client_secret_basic" ||
+      provider.token_endpoint_auth_method === "none"
+        ? provider.token_endpoint_auth_method
+        : undefined,
     authorization_nonce_required: provider.authorization_nonce_required ?? false,
     device_code_url: provider.device_code_url ?? "",
     device_token_url: provider.device_token_url ?? "",

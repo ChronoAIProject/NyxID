@@ -98,19 +98,19 @@ fn validate_proof_claims(
         .ok_or_else(|| AppError::Unauthorized("invalid DPoP proof".to_string()))?;
     let header_json = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(header_segment)
-        .map_err(|_| AppError::Unauthorized("invalid DPoP proof header".to_string()))?;
+        .map_err(|_| AppError::Unauthorized("invalid DPoP proof".to_string()))?;
     let header: DpopHeader = serde_json::from_slice(&header_json)
-        .map_err(|_| AppError::Unauthorized("invalid DPoP proof header".to_string()))?;
+        .map_err(|_| AppError::Unauthorized("invalid DPoP proof".to_string()))?;
 
     if header.typ != DPOP_ACCEPTED_TYP {
-        return Err(AppError::Unauthorized("unsupported DPoP typ".to_string()));
+        return Err(AppError::Unauthorized("invalid DPoP proof".to_string()));
     }
     if header.alg != "ES256" {
-        return Err(AppError::Unauthorized("unsupported DPoP alg".to_string()));
+        return Err(AppError::Unauthorized("invalid DPoP proof".to_string()));
     }
 
     let key = DecodingKey::from_jwk(&header.jwk)
-        .map_err(|_| AppError::Unauthorized("invalid DPoP key".to_string()))?;
+        .map_err(|_| AppError::Unauthorized("invalid DPoP proof".to_string()))?;
 
     let mut validation = Validation::new(Algorithm::ES256);
     validation.required_spec_claims.clear();
@@ -118,7 +118,7 @@ fn validate_proof_claims(
     validation.validate_nbf = false;
     validation.validate_aud = false;
     let data = decode::<DpopClaims>(dpop_header, &key, &validation)
-        .map_err(|_| AppError::Unauthorized("invalid DPoP signature".to_string()))?;
+        .map_err(|_| AppError::Unauthorized("invalid DPoP proof".to_string()))?;
 
     let claims = data.claims;
     if claims.htm != expected_method {

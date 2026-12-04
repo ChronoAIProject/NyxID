@@ -18,7 +18,7 @@ use mongodb::{
     Database,
     bson::{self, doc},
 };
-use nyxid_service_adapters::image_publication::{ImagePublisher, LinkedIn};
+use nyxid_service_adapters::image_publication::{ImagePublisher, LinkedIn, LinkedInMember};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -44,16 +44,27 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 pub(crate) struct Connector {
-    pub adapter: &'static dyn ImagePublisher,
+    default_adapter: &'static dyn ImagePublisher,
+    additional_adapters: &'static [&'static dyn ImagePublisher],
     pub managed_spec_key: &'static str,
 }
+impl Connector {
+    fn for_author(&self, author: &str) -> AppResult<&'static dyn ImagePublisher> {
+        std::iter::once(self.default_adapter)
+            .chain(self.additional_adapters.iter().copied())
+            .find(|adapter| adapter.company(author))
+            .ok_or_else(|| refused("author"))
+    }
+}
 static LINKEDIN: Connector = Connector {
-    adapter: &LinkedIn,
+    default_adapter: &LinkedIn,
+    additional_adapters: &[&LinkedInMember],
     managed_spec_key: "linkedin",
 };
 #[cfg(test)]
 static FIXTURE: Connector = Connector {
-    adapter: &nyxid_service_adapters::image_publication::FixturePublisher,
+    additional_adapters: &[],
+    default_adapter: &nyxid_service_adapters::image_publication::FixturePublisher,
     // The fixture deliberately shares the host's managed chat input contract;
     // all provider requests, recipients and receipts use its independent adapter.
     managed_spec_key: "linkedin",
@@ -74,13 +85,21 @@ pub(crate) fn mark_catalog_operations(
     catalog: Option<&DownstreamService>,
     endpoints: &mut [McpToolEndpoint],
 ) {
-    if catalog.is_some_and(|c| connector(c).is_ok()) {
+    if let Some(connector) = catalog.and_then(|c| connector(c).ok()) {
         for endpoint in endpoints {
             if endpoint.name == OPERATION && endpoint.path == PATH {
-                endpoint.attachment_input =
-                    Some(super::lark_attachment_tool::Projection::ImagePublication);
+                mark_publisher(endpoint, connector);
             }
         }
+    }
+}
+
+fn mark_publisher(endpoint: &mut McpToolEndpoint, connector: &Connector) {
+    endpoint.attachment_input = Some(super::lark_attachment_tool::Projection::ImagePublication);
+    if let Some(spec) = super::catalog_spec_registry::spec_for_key(connector.managed_spec_key)
+        && let Some(description) = spec["paths"][PATH]["post"]["x-nyxid-chat-description"].as_str()
+    {
+        endpoint.description = Some(description.to_owned());
     }
 }
 
@@ -91,9 +110,9 @@ pub(crate) fn append_catalog_operation(
     rows: &[&ServiceEndpoint],
     catalog: Option<&DownstreamService>,
 ) {
-    if catalog.is_none_or(|c| connector(c).is_err()) {
+    let Some(connector) = catalog.and_then(|c| connector(c).ok()) else {
         return;
-    }
+    };
     if published
         .iter()
         .any(|ep| ep.name == OPERATION && !candidate(ep))
@@ -109,7 +128,7 @@ pub(crate) fn append_catalog_operation(
             .collect::<Vec<_>>(),
     );
     for endpoint in &mut managed {
-        endpoint.attachment_input = Some(super::lark_attachment_tool::Projection::ImagePublication);
+        mark_publisher(endpoint, connector);
     }
     published.extend(managed);
 }
@@ -132,7 +151,7 @@ pub(crate) async fn require_operation(
     db: &Database,
     service: &McpToolService,
     endpoint: &McpToolEndpoint,
-) -> AppResult<&'static dyn ImagePublisher> {
+) -> AppResult<&'static Connector> {
     let McpToolSource::UserManaged {
         catalog_service_id: Some(catalog_id),
         user_service_id,
@@ -152,7 +171,7 @@ pub(crate) async fn require_operation(
         .await?
         .ok_or_else(|| refused("catalog_unavailable"))?;
     let connector = connector(&catalog)?;
-    let adapter = connector.adapter;
+    let adapter = connector.default_adapter;
     let instance = super::user_service_service::find_user_service_by_id(db, user_service_id)
         .await?
         .filter(|s| s.is_active)
@@ -223,7 +242,7 @@ pub(crate) async fn require_operation(
     {
         return Err(refused("contract_changed"));
     }
-    Ok(adapter)
+    Ok(connector)
 }
 
 fn validate_origin(adapter: &dyn ImagePublisher, raw: &str) -> AppResult<()> {
@@ -337,7 +356,7 @@ impl Prepared {
     }
     pub fn summary(&self) -> String {
         format!(
-            "{} image attachment\nCompany page: {}\nFull caption:\n{}\nImage: {} ({} bytes)\n{}",
+            "{} image attachment\nAuthor: {}\nFull caption:\n{}\nImage: {} ({} bytes)\n{}",
             if self.publish() { "Publish" } else { "Prepare" },
             self.company,
             self.caption,
@@ -357,7 +376,7 @@ pub(crate) async fn prepare(
     body: &Value,
 ) -> AppResult<Prepared> {
     let chat = eligible_chat(db, chat).await?;
-    let adapter = require_operation(db, service, endpoint).await?;
+    let connector = require_operation(db, service, endpoint).await?;
     let obj = body.as_object().ok_or_else(|| refused("arguments"))?;
     if obj.keys().any(|k| {
         ![
@@ -391,9 +410,12 @@ pub(crate) async fn prepare(
     let company = body["company"]
         .as_str()
         .or_else(|| draft.as_ref().map(|d| d.company.as_str()))
-        .filter(|s| adapter.company(s))
-        .ok_or_else(|| refused("company"))?
+        .ok_or_else(|| refused("author"))?
         .to_owned();
+    if action != "preview" && draft.as_ref().is_some_and(|row| row.company != company) {
+        return Err(refused("draft_changed_preview_again"));
+    }
+    let adapter = connector.for_author(&company)?;
     let caption = body["caption"].as_str().unwrap_or_default().to_owned();
     if matches!(action, "publish" | "preview")
         && (caption.trim().is_empty()
@@ -551,7 +573,9 @@ impl Guard<'_> {
     pub(crate) fn revalidate(&self) -> futures::future::BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
             eligible_chat(self.db, Some(&self.prepared.chat)).await?;
-            let adapter = require_operation(self.db, self.service, self.endpoint).await?;
+            let adapter = require_operation(self.db, self.service, self.endpoint)
+                .await?
+                .for_author(&self.prepared.company)?;
             validate_origin(adapter, &self.target.base_url)?;
             self.admission
                 .revalidate(self.db, &self.service.service_id, Some(self.target))
@@ -652,9 +676,9 @@ fn receipt(adapter: &dyn ImagePublisher, row: &ImagePublication) -> Value {
         None
     };
     let instructions = if matches!(row.state.as_str(), "unknown" | "dispatching") {
-        "Outcome unknown; do not submit again. Reconcile the saved receipt or check the selected company page."
+        "Outcome unknown; do not submit again. Reconcile the saved receipt or check the selected LinkedIn destination."
     } else if row.state == "created" && row.post.is_none() {
-        "The provider accepted creation without a usable post ID. Do not create another post. Check the selected company page."
+        "The provider accepted creation without a usable post ID. Do not create another post. Check the selected LinkedIn destination."
     } else {
         "Use status to check current visibility. A creation receipt is separate from current visibility."
     };
@@ -756,7 +780,9 @@ fn definite_refusal(status: u16) -> bool {
 
 pub(crate) async fn execute(guard: &Guard<'_>, transport: Transport<'_>) -> AppResult<Value> {
     guard.revalidate().await?;
-    let adapter = require_operation(guard.db, guard.service, guard.endpoint).await?;
+    let adapter = require_operation(guard.db, guard.service, guard.endpoint)
+        .await?
+        .for_author(&guard.prepared.company)?;
     match guard.prepared.action.as_str() {
         "preview" => {
             let (mut row, claimed) = preview_claim(guard, adapter).await?;
@@ -898,7 +924,7 @@ async fn add_preview(value: &mut Value, guard: &Guard<'_>) -> AppResult<()> {
     };
     value["preview"] = json!({"company":p.company,"company_url":p.company_url,"caption":p.caption,"attachment_id":p.attachment,"image_endpoint":p.image_url(),"content_type":content_type,"label":label});
     value["instructions"] = json!(
-        "Show this company, full caption and original image in this chat. Edits require preview again with draft_id. Publish with this exact draft_id, company, caption and attachment_id to request the human's publication confirmation. Never delegate this file to another thread."
+        "Show this author, full caption and original image in this chat. Edits require preview again with draft_id. Publish with this exact draft_id, author, caption and attachment_id to request the human's publication confirmation. Never delegate this file to another thread."
     );
     Ok(())
 }

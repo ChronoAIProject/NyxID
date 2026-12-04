@@ -1,0 +1,365 @@
+[
+  {
+    "slug": "research-paper-writing-rigor",
+    "source": {
+      "kind": "skill",
+      "skill_id": "a22344ff-4cf3-4ea7-a22e-2f0f98792c10",
+      "name": "research-paper-writing-rigor",
+      "version": "2.0",
+      "sha256": "0820b8532ad9601d32749207469ebaaf15d66c49d5a077051f69a47ca845ad0e"
+    },
+    "unbound_reason": null,
+    "curated": {
+      "category": "research",
+      "rank": 0,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Strengthen a research paper",
+          "summary": "Review a draft for reproducible methods, complete reporting, and conclusions that match the evidence.",
+          "inputs": [
+            {
+              "label": "Manuscript",
+              "help": "Share the draft, outline, or sections you want reviewed."
+            },
+            {
+              "label": "Contribution",
+              "help": "State the main result and the evidence or proof behind it."
+            },
+            {
+              "label": "Scope",
+              "help": "Name the target venue and where you want the review to focus."
+            }
+          ],
+          "output": "Prioritized revision checklist with gaps in the argument, evidence, and reproducibility"
+        },
+        "zh-CN": {
+          "title": "完善研究论文",
+          "summary": "检查草稿中的方法是否可复现、报告是否完整，以及结论是否有证据支持。",
+          "inputs": [
+            {
+              "label": "稿件",
+              "help": "提供草稿、提纲或希望审阅的章节。"
+            },
+            {
+              "label": "贡献",
+              "help": "说明主要结果及其证据或证明。"
+            },
+            {
+              "label": "范围",
+              "help": "说明目标发表渠道和希望重点审查的内容。"
+            }
+          ],
+          "output": "按优先级排序的修订清单，指出论证、证据和可复现性方面的缺口"
+        },
+        "zh-TW": {
+          "title": "完善研究論文",
+          "summary": "檢查草稿中的方法能否重現、報告是否完整，以及結論是否有證據支持。",
+          "inputs": [
+            {
+              "label": "稿件",
+              "help": "提供草稿、大綱或希望審閱的章節。"
+            },
+            {
+              "label": "貢獻",
+              "help": "說明主要結果及其證據或證明。"
+            },
+            {
+              "label": "範圍",
+              "help": "說明目標發表管道和希望重點審查的內容。"
+            }
+          ],
+          "output": "依優先順序排列的修訂清單，指出論證、證據和可重現性方面的缺口"
+        }
+      }
+    }
+  },
+  {
+    "slug": "research-claim-fidelity-reviewer",
+    "source": {
+      "kind": "skill",
+      "skill_id": "be585a18-7c28-45e3-a8f4-e098904e3304",
+      "name": "research-claim-fidelity-reviewer",
+      "version": "0.1",
+      "sha256": "585d20211e65ae72f52c7d02f5b3517c121a927b313f4a08a059b99a403dcf27"
+    },
+    "unbound_reason": null,
+    "curated": {
+      "category": "research",
+      "rank": 1,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Audit research claims",
+          "summary": "Check each claim against its source and flag wording that overstates the findings.",
+          "inputs": [
+            {
+              "label": "Draft copy",
+              "help": "Paste the post or thread and describe its intended audience."
+            },
+            {
+              "label": "Source material",
+              "help": "Share the paper, artifact links, or excerpts that support the claims."
+            },
+            {
+              "label": "Claims to check",
+              "help": "Flag the numbers or technical statements that need close review."
+            }
+          ],
+          "output": "Claim-by-claim verdicts, source anchors, and safer wording"
+        },
+        "zh-CN": {
+          "title": "核查研究论断",
+          "summary": "逐条对照论断与来源，标出夸大研究结果的措辞。",
+          "inputs": [
+            {
+              "label": "文案草稿",
+              "help": "粘贴帖子或讨论串，并说明目标受众。"
+            },
+            {
+              "label": "来源材料",
+              "help": "提供支持论断的论文、资料链接或摘录。"
+            },
+            {
+              "label": "待核实的论断",
+              "help": "标出需要仔细审查的数字或技术陈述。"
+            }
+          ],
+          "output": "逐项判断、来源引用和更稳妥的措辞"
+        },
+        "zh-TW": {
+          "title": "查核研究論述",
+          "summary": "逐條比對論述與來源，標出誇大研究結果的措辭。",
+          "inputs": [
+            {
+              "label": "文案草稿",
+              "help": "貼上貼文或討論串，並說明目標受眾。"
+            },
+            {
+              "label": "來源資料",
+              "help": "提供支持論述的論文、資料連結或摘錄。"
+            },
+            {
+              "label": "待查核的論述",
+              "help": "標出需要仔細審查的數字或技術陳述。"
+            }
+          ],
+          "output": "逐項判斷、來源引文和更穩妥的措辭"
+        }
+      }
+    }
+  },
+  {
+    "slug": "source-grounded-research-announcement",
+    "source": {
+      "kind": "skill",
+      "skill_id": "47cb35ba-4230-4a7b-88df-1377b8cf6896",
+      "name": "source-grounded-research-announcement",
+      "version": "0.1",
+      "sha256": "d74e3a08785a9e144b891eca70bc562239305480e74104d2636234f95a51cd9e"
+    },
+    "unbound_reason": null,
+    "curated": {
+      "category": "communications",
+      "rank": 2,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Announce a research result",
+          "summary": "Turn a paper and supporting materials into a readable announcement with source-backed claims.",
+          "inputs": [
+            {
+              "label": "Research artifact",
+              "help": "Share the paper and the links readers can use to verify it."
+            },
+            {
+              "label": "Claim ledger",
+              "help": "List each proposed claim, its exact source, and any caveats."
+            },
+            {
+              "label": "Announcement",
+              "help": "Choose the audience and format, such as a short post or X thread."
+            }
+          ],
+          "output": "Draft announcement, claim ledger, and reviewer checklist"
+        },
+        "zh-CN": {
+          "title": "撰写研究成果公告",
+          "summary": "根据论文和支持材料撰写通俗易懂的公告，并为主要论断注明来源。",
+          "inputs": [
+            {
+              "label": "研究成果",
+              "help": "分享论文及读者可用来核实的链接。"
+            },
+            {
+              "label": "论断记录",
+              "help": "列出每项拟议论断、确切来源和适用限制。"
+            },
+            {
+              "label": "公告",
+              "help": "选择受众和发布形式，例如短帖或 X 讨论串。"
+            }
+          ],
+          "output": "公告草稿、论断记录和审查清单"
+        },
+        "zh-TW": {
+          "title": "撰寫研究成果公告",
+          "summary": "根據論文和佐證資料撰寫通俗易懂的公告，並為主要論述註明來源。",
+          "inputs": [
+            {
+              "label": "研究成果",
+              "help": "分享論文及讀者可用來查核的連結。"
+            },
+            {
+              "label": "論述記錄",
+              "help": "列出每項擬議論述、確切來源和適用限制。"
+            },
+            {
+              "label": "公告",
+              "help": "選擇受眾和發佈形式，例如短貼文或 X 討論串。"
+            }
+          ],
+          "output": "公告草稿、論述記錄和審查清單"
+        }
+      }
+    }
+  },
+  {
+    "slug": "public-copy-release-guard",
+    "source": {
+      "kind": "skill",
+      "skill_id": "296dd304-8f24-4966-b0d9-7e1be2ee7c57",
+      "name": "public-copy-release-guard",
+      "version": "0.2",
+      "sha256": "16a6b3eb91b35c20be92ac22f72fcbc46f929ac9a0a047072cef076c2b24575f"
+    },
+    "unbound_reason": null,
+    "curated": {
+      "category": "communications",
+      "rank": 3,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Review copy before publishing",
+          "summary": "Check public copy for sensitive details, unapproved claims, and wording that needs review.",
+          "inputs": [
+            {
+              "label": "Copy to review",
+              "help": "Paste the text you plan to publish and name the channel."
+            },
+            {
+              "label": "Claims and sources",
+              "help": "Share the approved claims and their supporting evidence."
+            },
+            {
+              "label": "Release constraints",
+              "help": "List any internal terms, topic limits, or details to keep private."
+            }
+          ],
+          "output": "Release blockers with suggested edits and a final pass checklist"
+        },
+        "zh-CN": {
+          "title": "审核发布前的文案",
+          "summary": "检查公开文案中是否存在敏感细节、未经批准的声明或需要复核的措辞。",
+          "inputs": [
+            {
+              "label": "待审查文案",
+              "help": "粘贴计划发布的文字，并说明渠道。"
+            },
+            {
+              "label": "主张与来源",
+              "help": "提供已批准的主张及其佐证。"
+            },
+            {
+              "label": "发布限制",
+              "help": "列出内部用语、主题限制或需要保密的细节。"
+            }
+          ],
+          "output": "发布阻碍、修改建议和最终审查清单"
+        },
+        "zh-TW": {
+          "title": "審閱發布前的文案",
+          "summary": "檢查公開文案中是否有敏感細節、未經核准的聲明或需要複核的措辭。",
+          "inputs": [
+            {
+              "label": "待審查文案",
+              "help": "貼上計畫發佈的文字，並說明管道。"
+            },
+            {
+              "label": "主張與來源",
+              "help": "提供已核准的主張及其佐證。"
+            },
+            {
+              "label": "發佈限制",
+              "help": "列出內部用語、主題限制或需要保密的細節。"
+            }
+          ],
+          "output": "發佈阻礙、修改建議和最終審查清單"
+        }
+      }
+    }
+  },
+  {
+    "slug": "weekly-budget-variance-digest",
+    "source": null,
+    "unbound_reason": "unsuitable_legacy_source",
+    "curated": {
+      "category": "operations",
+      "rank": 4,
+      "featured": true,
+      "locales": {
+        "en": {
+          "title": "Explain weekly budget changes"
+        },
+        "zh-CN": {
+          "title": "解读每周预算差异"
+        },
+        "zh-TW": {
+          "title": "解讀每週預算差異"
+        }
+      }
+    }
+  },
+  {
+    "slug": "saas-license-utilization-review",
+    "source": null,
+    "unbound_reason": "unsuitable_legacy_source",
+    "curated": {
+      "category": "operations",
+      "rank": 5,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Review software license usage"
+        },
+        "zh-CN": {
+          "title": "检查软件许可证使用情况"
+        },
+        "zh-TW": {
+          "title": "檢查軟體授權使用情形"
+        }
+      }
+    }
+  },
+  {
+    "slug": "release-readiness-review",
+    "source": null,
+    "unbound_reason": "unsuitable_legacy_source",
+    "curated": {
+      "category": "engineering",
+      "rank": 6,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Assess release readiness"
+        },
+        "zh-CN": {
+          "title": "评估发布准备情况"
+        },
+        "zh-TW": {
+          "title": "評估發布準備情形"
+        }
+      }
+    }
+  }
+]

@@ -57,7 +57,6 @@ import { useServiceOAuth } from "./useServiceOAuth";
 import { oauthOutcomeCopy } from "./serviceOAuthModel";
 
 const ROOT = ["workspace", "services"] as const;
-const MANAGEMENT_TABS = ["overview", "advanced", "history"] as const;
 const messageOf = (cause: unknown) =>
   cause instanceof Error
     ? cause.message
@@ -66,10 +65,12 @@ const messageOf = (cause: unknown) =>
 export function ServicesScreen({
   initialConnectionId,
   initialCatalogSlug,
+  preferPlatformKey,
   onClose,
 }: {
   initialConnectionId?: string;
   initialCatalogSlug?: string;
+  preferPlatformKey?: boolean;
   onClose?: () => void;
 } = {}) {
   const appLanguage = useAppLanguage().language;
@@ -305,6 +306,7 @@ export function ServicesScreen({
     return (
       <ConnectForm
         entry={adding}
+        defaultPlatform={Boolean(preferPlatformKey && adding.platform_key?.available)}
         busy={busy}
         error={error}
         onRefresh={reload}
@@ -451,6 +453,11 @@ export function ServicesScreen({
                   "Ask your agent to use {{providerName}}. For a specialist, first select this connection in Agents & Crews → choose the agent → Service permissions, then save.",
                   { providerName: providerName },
                 );
+    const managementTabs = [
+      { id: "overview", label: t("Overview") },
+      { id: "advanced", label: t("Advanced") },
+      { id: "history", label: t("History") },
+    ] satisfies { id: typeof managementTab; label: string }[];
     return (
       <WorkspacePage
         title={translateApp("Manage connection")}
@@ -475,13 +482,11 @@ export function ServicesScreen({
           </SettingsGroup>
         )}
         <SegmentControl
-          segments={MANAGEMENT_TABS.map((value) => ({
-            label: value.charAt(0).toUpperCase() + value.slice(1),
-          }))}
-          activeIndex={MANAGEMENT_TABS.indexOf(managementTab)}
+          segments={managementTabs}
+          activeIndex={managementTabs.findIndex((tab) => tab.id === managementTab)}
           disabled={busy}
           onPress={(index) => {
-            const value = MANAGEMENT_TABS[index];
+            const value = managementTabs[index]?.id;
             if (!value) return;
             setManagementTab(value);
             setReplacement("");
@@ -1174,6 +1179,7 @@ export function ServicesScreen({
 
 function ConnectForm({
   entry,
+  defaultPlatform,
   busy,
   error,
   onRefresh,
@@ -1181,6 +1187,7 @@ function ConnectForm({
   onDirty,
 }: {
   entry: CatalogEntry;
+  defaultPlatform: boolean;
   onDirty: (dirty: boolean) => void;
   busy: boolean;
   error?: string;
@@ -1199,10 +1206,10 @@ function ConnectForm({
   const [credential, setCredential] = useState("");
   const [endpointUrl, setEndpointUrl] = useState("");
   const [fields, setFields] = useState<Record<string, string>>({});
-  const [platform, setPlatform] = useState(false);
+  const [platform, setPlatform] = useState(defaultPlatform);
   const dirty =
     label !== entry.name ||
-    Boolean(credential || endpointUrl || platform) ||
+    Boolean(credential || endpointUrl) || platform !== defaultPlatform ||
     Object.values(fields).some(Boolean);
   useEffect(() => {
     onDirty(dirty);
@@ -1485,13 +1492,14 @@ const sentence = (value: string) =>
   value.charAt(0).toUpperCase() + value.slice(1);
 
 function credentialKind(connection: ServiceConnection) {
-  return connection.credential_binding === "platform"
-    ? translateApp("Platform key")
-    : connection.credential_type === "none"
-      ? translateApp("No authentication")
-      : connection.credential_type === "oauth2"
-        ? "OAuth"
-        : connection.credential_type.replaceAll("_", " ");
+  if (connection.credential_binding === "platform") return translateApp("Platform key");
+  switch (connection.credential_type) {
+    case "none": return translateApp("No authentication");
+    case "oauth2": return "OAuth";
+    case "api_key": return translateApp("API key");
+    case "node_managed": return translateApp("Managed on your node");
+    default: return connection.credential_type.replaceAll("_", " ");
+  }
 }
 
 const styles = StyleSheet.create({

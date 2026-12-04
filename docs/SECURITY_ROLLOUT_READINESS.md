@@ -226,6 +226,7 @@ feature flags requires deployment readiness:
 | `channel:discord-gateway` | Relay socket ownership and gateway transport handoff; every transport writer must wait for relay shutdown before remote setup. The socket worker additionally requires live readiness at acquisition and renewal. |
 | `nyxbot:guest-audience-v1` | Global-only channel guest access with per-bot opt-in, rollout selection, and work revision checks. |
 | `approval:org-service-named-approvers-v1` | Organization service approver authoring. Effective enables, clear-that-enables and every approver-list PUT require activation and support from every live generation. |
+| `assistant:skillset-templates-v1` | Native skillset template Start and attachment writes; read-only overviews remain available. |
 | `assistant:org-agents` | Creation/configuration and use-oriented organization-agent discovery gate (`delegation_summaries`); direct use retains live membership/resource ACLs. |
 | `assistant:org-agent-access-lists-v1` | Organization specialist access-list authoring. Effective flag enables, clearing an override that enables authoring, and each policy PUT require durable activation and live fleet support. |
 | `assistant:operation-scopes` | Scope editing gate; stored scopes are enforced during authentication and execution with the flag off. |
@@ -238,6 +239,7 @@ feature flags requires deployment readiness:
 | `permissions:execution-authoring-v1` | Part A assistant MCP/proxy proposal readers/writers, human decisions, retained-effect resume and legacy decision refusal. Every live writer must advertise support before activation. |
 | `permissions:execution-authoring-v2` | B1 personal external-key, standalone LLM, native-key, watch and human voice-task proposals. Default connected waits never become background work; external background execution requires explicit async opt-in. Required for person/org/global activation alongside the existing capabilities. |
 | `permissions:execution-authoring-private-conversations-v1` | Optional v3 assistant proposal reader/writer and explicit across-private-conversations choice. Gates v3 creation, decisions, resume and send; does not become a prerequisite for existing cohort activation or v1/v2 sources. Every live reader and worker must advertise support. |
+| `permissions:execution-owner-continuation-v3` | Optional personal owner private/channel success-to-model handoff with independent original decision proofs, atomically joined handoffs, receipt reconciliation and v2 original-root covered-dispatch evidence. Gates eligible fresh personal owner root evidence, continuation-capable retained dispatch and atomic release after model preparation. Version-0 original/prospective-union intent and mixed-wake refusal commit with normal named-event admission before optional readiness work; only observed readiness promotes/joins an eligible v3 handoff. Fresh otherwise authorized effects on prior v2-marked or unmarked legacy roots retain one-send receipt-only behavior while optional readiness is unavailable; existing positive pending continuations refuse. Every reader, admission, dispatch, settlement and recovery worker must support v3; v1/v2 support is insufficient. Startup installs the versioned release indexes before advertisement. Disable execution cohorts and drain/cancel pending continuations and marked original tasks on upgraded workers before binary rollback; old binaries must not rejoin activated work. See [exact resume and recovery](EXECUTION_PERMISSIONS.md#exact-resume-and-recovery). |
 | `permissions:execution-enrollment-v1` | Broad enrollment snapshot, scoped hints and live admission integration. Advertised by production heartbeats with complete auth/admission and Phase B integration. Required for global/org activation and clear-that-enables. |
 | `assistant:org-instruction-v1` | Exact owner instruction or a single-use owner card before covered org credential effects, in every access mode. |
 | `assistant:hosted-connect-intent-v1` | New assistant MCP and Plugins links persist immutable personal/platform intent; completion always enforces an existing lock. |
@@ -466,6 +468,35 @@ binaries before downgrade. Cap-free spend and all legacy settings remain retaine
 old code may refuse above-cap admissions or changed digests. Never reset spend or
 silently regenerate legacy authority to make rollback permissive.
 
+## Personal approval rules
+
+`approvals:personal-rules-v1` advertises key-aware personal readers, exact policy
+editing, revision checks, disabling and atomic/clearable policy durations.
+The capability participates in the normal fleet observation and durable activation
+protocol described above.
+
+Before authoring new personal fields, upgrade every serving replica and worker and
+retire older generations. `GET /api/v1/approvals/capabilities` exposes
+`personal_rules`, which reflects the serving assessment.
+Until readiness is reported, NyxBot keeps basic protections, ordinary edits and
+removal available but disables key limits, disabling and per-policy days. An old
+server returns 404 for this endpoint and the UI treats those newer controls as
+unavailable; it must never send key-limited Allow, disable or per-policy-day
+payloads based on a version string or a cached assumption. Updated backend writers independently require the
+same fleet capability. Invalid data fails validation without policy/grant changes.
+
+This is a reader/writer rollout, not a data migration. Existing policies, grants,
+pending requests, history and connections remain stored and keep working.
+Legacy clients keep their semantics: `default_effect: null` without
+`expected_revision` leaves the fallback unchanged, a default-only create remains
+valid, and DELETE without `expected_revision` still revokes every grant for the
+service and expires pending grant-mode requests.
+Do not restart an older binary after authoring new policy fields: it cannot enforce
+those fields or carry personal rule membership through Agent Key rotation, even
+though updated replicas detect its missing capability. Disable
+new authoring and drain all readers before any coordinated rollback that removes
+or converts the new policy data. No rollout tool mutates policy or connections.
+
 ## Billing usage receipt continuity
 
 `billing:usage-receipts-v1` gates observational comparison only. The lease holder
@@ -590,3 +621,37 @@ days after the first activation timestamp, including sessions awaiting migration
 A client then reinitializes with its live credential. Old binaries must not
 rejoin after activation. If the fleet rolls back below this release, older
 readers cannot resolve hash-only sessions and their clients must reinitialize.
+
+## Skillset template readers and writers
+
+`assistant:skillset-templates-v1` advertises readers and writers that retain
+`AssistantAgent.skillsets`, its metadata and `AssistantConversation.gallery_skillset`,
+including whole-document steering updates. Native skillset Start and attachment
+writes independently call `require_serving`; missing activation or unsupported
+live generations return `security_readiness_unavailable` (503). Overview reads
+need no readiness gate. There is no additional feature flag.
+
+Upgrade every serving API and worker before writing these fields. Missing
+skillset fields deserialize as empty/absent, and single-skill launches retain
+their existing contract. A loss of serving readiness refuses new writes without
+rewriting stored pins or launch history. Keep compatible readers and writers
+while skillset launch threads exist; disabling new starts does not make older
+whole-document writers safe for those threads. See the
+[skillset template contract](SKILL_TEMPLATES.md#skillset-templates).
+
+
+## Curated template catalog readers and writers
+
+`assistant:skill-template-catalog-v1` advertises DB-backed template lookup,
+curator revision fences, first-Start binding checks and anonymous reconciliation.
+Curator writes and publication call `require_serving`; unsupported live
+generations or absent activation return `security_readiness_unavailable` (503).
+Catalog reads do not activate readiness or publish entries.
+
+Deploy and drain older compiled-catalog API/workers before curator publication.
+New replicas initially have draft seeds and show an empty Learn; old replicas
+continue showing their compiled entries during the mixed fleet. Once readiness
+is active, a first-party human admin verifies, reviews and publishes the eligible
+DB entries. A loss of readiness refuses new curator writes without changing
+saved launch references or default skills. Keep compatible readers while DB
+catalog bindings are in use. See the [catalog rollout runbook](SKILL_TEMPLATES.md#rollout).

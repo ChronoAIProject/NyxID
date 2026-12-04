@@ -14,7 +14,8 @@ import { cn } from "@/lib/utils";
 import { AssistantButton } from "./ui/button";
 import { AssistantTab, AssistantTabList, AssistantTabPanel, AssistantTabs } from "./ui/tab-switcher";
 import { ASSISTANT_LIST, ASSISTANT_PAGE_WIDTH, ASSISTANT_QUIET_BOX, ASSISTANT_ROW_PRESS } from "./ui/surfaces";
-import { useDecideApproval } from "@/hooks/use-approvals";
+import { useDecideApproval, useServiceApprovalConfigs } from "@/hooks/use-approvals";
+import { ApprovalRules } from "./approval-rules";
 import { useAssistantApprovals } from "@/hooks/use-assistant-workspace";
 import { ApiError } from "@/lib/api-client";
 import type { AssistantApprovalEntry } from "@/lib/assistant/approvals";
@@ -286,7 +287,19 @@ function WaitingList({
 export function ApprovalsView() {
   useUiTranslation();
   const approvals = useAssistantApprovals();
-  const [tab, setTab] = useState("pending");
+  const protections = useServiceApprovalConfigs();
+  const [chosenTab, setTab] = useState<string | null>(null);
+  // With nothing waiting and nothing set up, the useful place to land is Rules.
+  // Decided once per visit, so saving the first protection does not move the tab.
+  const [landingTab, setLandingTab] = useState<string | null>(null);
+  if (landingTab === null && !approvals.isLoading && !approvals.isError && protections.data) {
+    setLandingTab(
+      approvals.pending.length === 0 && protections.data.configs?.length === 0
+        ? "rules"
+        : "pending",
+    );
+  }
+  const tab = chosenTab ?? landingTab ?? "pending";
   const [chosenId, setChosenId] = useState<string | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -355,15 +368,17 @@ export function ApprovalsView() {
             {translateUi("Waiting")} <span className="tabular-nums">({pending.length.toLocaleString(getFormattingLocale())})</span>
           </AssistantTab>
           <AssistantTab value="history">{translateUi("History")}</AssistantTab>
+          <AssistantTab value="rules">{translateUi("Rules")}</AssistantTab>
         </AssistantTabList>
-        {approvals.isError ? (
+        <AssistantTabPanel value="rules"><ApprovalRules /></AssistantTabPanel>
+        {tab === "rules" ? null : approvals.isError ? (
           <div className={cn(ASSISTANT_QUIET_BOX, "mb-6 flex flex-wrap items-center gap-3")}>
             <span className="min-w-0 flex-1">{translateUi("Approvals may be out of date until the backend responds.")}</span>
             <AssistantButton variant="quiet" onClick={approvals.refetch}>
               <RefreshCw aria-hidden />{translateUi("Retry")}</AssistantButton>
           </div>
         ) : null}
-        {approvals.isLoading ? (
+        {tab === "rules" ? null : approvals.isLoading ? (
           <div
             role="status"
             aria-label={translateUi("Loading approvals")}

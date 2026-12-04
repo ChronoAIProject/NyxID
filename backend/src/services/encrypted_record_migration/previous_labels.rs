@@ -296,3 +296,6 @@ pub(super) const META_CONSENT_BASE_DIGEST: &str =
 
 pub(super) const BEFORE_CHANNEL_GUEST_DIGEST: &str =
     "c526844b3d17aa7a1211f84b3e167ffa92c1e7fae23853506517fc966a0a8dae";
+
+pub(super) const BEFORE_CLIENT_SIGNING_DIGEST: &str =
+    "1df363937ded7ca109215e65e91c148cec0bafc8778f65b4b5c0d2f82821f1bd";

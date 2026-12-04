@@ -1,9 +1,10 @@
 use crate::models::credits::Credits;
 use crate::services::billing::amounts::credit_expr;
+use crate::services::billing::webhook::MAX_BILLING_WEBHOOK_BODY_BYTES;
 use axum::{
     Json,
     body::Bytes,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -25,6 +26,11 @@ use crate::models::service_billing::BillingMetric;
 use crate::models::usage_meter::COLLECTION_NAME as USAGE_METER;
 use crate::mw::auth::AuthUser;
 
+#[path = "billing_usage_groups.rs"]
+mod usage_groups;
+#[path = "billing_work_export.rs"]
+pub mod work_export;
+
 type HmacSha256 = Hmac<Sha256>;
 
 const LAGO_SIGNATURE_HEADER: &str = "x-lago-signature";
@@ -32,8 +38,11 @@ const LAGO_SIGNATURE_ALGORITHM_HEADER: &str = "x-lago-signature-algorithm";
 const LAGO_UNIQUE_KEY_HEADER: &str = "x-lago-unique-key";
 const LAGO_HMAC_SHA256_ALGORITHM: &str = "hmac";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct UsageQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub group_by: Option<String>,
     pub owner_id: Option<String>,
     pub machine_id: Option<String>,
     pub job_id: Option<String>,
@@ -50,12 +59,28 @@ pub struct BillingUsageResponse {
     pub period: String,
     pub covers_from: DateTime<Utc>,
     pub rows: Vec<BillingUsageRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub covers_to: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<usage_groups::UsageGroup>>,
     pub totals: BillingUsageTotals,
     pub billing: BillingReadOnlyBlock,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BillingUsageRow {
+    pub conversation_id: Option<String>,
+    pub model_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_id: Option<String>,
+    pub model_calls: i64,
+    pub tool_calls: i64,
+    #[serde(skip)]
+    model_tokens: Option<crate::models::service_billing::TokenBreakdown>,
     /// A verified organization channel guest, never a platform sender ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub org_channel_guest: Option<crate::models::org_channel::GuestUsage>,
@@ -68,7 +93,7 @@ pub struct BillingUsageRow {
     pub metric: BillingMetric,
     pub lago_metric_code: String,
     pub layer: String,
-    /// Downstream model for LLM-shaped usage; None for other services.
+    /// Compatibility field containing the same owner-visible selection as model_label.
     pub model: Option<String>,
     /// Agent (API key) the usage is attributed to; None for session auth.
     pub api_key_id: Option<String>,
@@ -121,6 +146,7 @@ pub struct BillingUsageTotals {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BillingReadOnlyBlock {
+    pub org_credit_funding_available: bool,
     pub charging_enabled: bool,
     pub lago_configured: bool,
     pub source: String,
@@ -148,6 +174,7 @@ pub struct BillingWalletResponse {
     pub reserved_credits: i64,
     pub pending_lago_debits: i64,
     pub pending_topup_expiry_credits: i64,
+    pub pending_transfer_out_credits: i64,
     pub available_credits: i64,
     pub available_with_overdraft_credits: i64,
     pub has_payment_instrument: bool,
@@ -160,10 +187,14 @@ pub struct BillingWalletResponse {
     pub created_at: chrono::DateTime<Utc>,
     pub updated_at: chrono::DateTime<Utc>,
     pub created: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stripe_purchase_offer: Option<crate::services::billing::purchases::PurchaseOffer>,
+    pub stripe_funded: bool,
     pub balance: Credits,
     pub reserved: Credits,
     pub pending_debits: Credits,
     pub pending_expiry: Credits,
+    pub pending_transfers: Credits,
     pub available: Credits,
     pub available_with_overdraft: Credits,
     pub overdraft_cap: Credits,
@@ -176,9 +207,19 @@ pub struct WalletViewResponse {
     pub reserved: Credits,
     pub pending_debits: Credits,
     pub pending_expiry: Credits,
+    pub pending_transfers: Credits,
     pub available: Credits,
     pub overdraft_cap: Credits,
     pub unit: &'static str,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WalletReadinessResponse {
+    pub status: &'static str,
+    pub reason: Option<&'static str>,
+    pub retryable: bool,
+    pub retry_after_seconds: Option<i64>,
+    pub wallet: Option<BillingWalletResponse>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -188,6 +229,7 @@ pub struct TopUpResponse {
     pub idempotency_key: String,
     pub checkout_url: String,
     pub payment_provider: Option<String>,
+    pub stripe_funded: bool,
     pub lago_wallet_transaction_id: Option<String>,
     pub lago_invoice_id: Option<String>,
     pub status: BillingTopUpStatus,
@@ -213,11 +255,33 @@ pub struct TopUpHistoryEntry {
     pub checkout_url: Option<String>,
     /// True when a receipt PDF can be downloaded for this top-up.
     pub receipt_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stripe: Option<StripePurchaseHistory>,
     pub paid_at: Option<chrono::DateTime<Utc>>,
     pub credits_expire_at: Option<chrono::DateTime<Utc>>,
     pub expired_credits_micros: i64,
     pub expired_credits: Credits,
+    pub transferred_out_credits: Credits,
     pub credits_expired_at: Option<chrono::DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct StripePurchaseHistory {
+    pub currency: String,
+    pub subtotal_minor: i64,
+    pub total_minor: Option<i64>,
+    pub document_available: bool,
+    pub refunded_minor: i64,
+    pub reversals: Vec<StripePurchaseReversalHistory>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct StripePurchaseReversalHistory {
+    pub kind: String,
+    pub amount_minor: i64,
+    pub returned_credits: i64,
+    pub provider_status: String,
+    pub resolution_status: Option<crate::models::billing_topup_session::StripeReversalState>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -249,6 +313,9 @@ pub struct InvoiceDownloadResponse {
     params(
         ("owner_id" = Option<String>, Query, description = "Organization owner; requires org admin"),
         ("period" = Option<String>, Query, description = "Usage period: 24h, 7d, 30d, 90d, or all; periods longer than 30 days align to whole UTC days and use permanent rollups; allowance quantity is reported only for rows with detail_retained: true"),
+        ("from" = Option<String>, Query, description="Inclusive RFC3339 start, paired with to"),
+        ("to" = Option<String>, Query, description="Exclusive RFC3339 end, up to 31 days after from"),
+        ("group_by" = Option<String>, Query, description="Comma-separated day, turn, conversation, agent, trigger"),
         ("bucket" = Option<String>, Query, description = "`day` splits rows by UTC day")
     ),
     responses(
@@ -261,6 +328,22 @@ pub async fn get_usage(
     auth_user: AuthUser,
     Query(query): Query<UsageQuery>,
 ) -> AppResult<Json<BillingUsageResponse>> {
+    if query.group_by.is_some() || query.from.is_some() || query.to.is_some() {
+        return tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            owner_usage(&state, &auth_user, query),
+        )
+        .await
+        .map_err(|_| AppError::AdminUsageQueryTimeout)?;
+    }
+    owner_usage(&state, &auth_user, query).await
+}
+
+async fn owner_usage(
+    state: &AppState,
+    auth_user: &AuthUser,
+    query: UsageQuery,
+) -> AppResult<Json<BillingUsageResponse>> {
     let actor_id = auth_user.user_id.to_string();
     let owner_id = if let Some(owner_id) = query.owner_id.as_deref() {
         let owner = state
@@ -268,12 +351,31 @@ pub async fn get_usage(
             .owner_resolver()
             .resolve_for_wallet_management(&actor_id, Some(owner_id))
             .await?;
-        ensure_billing_rollout(&state, &owner.owner_id, &actor_id).await?;
+        ensure_billing_rollout(state, &owner.owner_id, &actor_id).await?;
         owner.owner_id
     } else {
-        actor_id
+        actor_id.clone()
     };
-    let period = query.period.unwrap_or_else(|| "30d".to_string());
+    let window = if query.from.is_some() || query.to.is_some() {
+        Some(
+            crate::services::admin_usage_service::AdminUsageQuery {
+                from: query.from,
+                to: query.to,
+                period: query.period.clone(),
+                ..Default::default()
+            }
+            .validate(Utc::now())?
+            .window,
+        )
+    } else {
+        None
+    };
+    let period = window
+        .as_ref()
+        .map(|w| w.period.clone())
+        .or(query.period)
+        .unwrap_or_else(|| "30d".to_string());
+    let group = usage_groups::Grouping::parse(query.group_by.as_deref())?;
     let machine_id = query
         .machine_id
         .map(|id| {
@@ -299,12 +401,17 @@ pub async fn get_usage(
             ));
         }
     };
-    let requested_since = period_start(&period);
+    let by_day = by_day || group.day;
+    let requested_since = window
+        .as_ref()
+        .map_or_else(|| period_start(&period), |w| w.from);
+    let until = window.as_ref().map(|w| w.to);
     let long_period = matches!(period.as_str(), "90d" | "all");
     let filtered_long = long_period && (machine_id.is_some() || job_id.is_some());
     let boundary = usage_rollup_boundary(Utc::now());
+    let historical = window.is_some() && requested_since < Utc::now() - Duration::days(30);
     let db = state.db.clone();
-    let (mut rows, use_rollups, since) = if long_period && !filtered_long {
+    let (mut rows, use_rollups, since) = if (long_period && !filtered_long) || historical {
         let owner_for_read = owner_id.clone();
         let period_for_read = period.clone();
         let machine_for_read = machine_id.clone();
@@ -329,6 +436,9 @@ pub async fn get_usage(
                         job_id.as_deref(),
                         by_day,
                         context,
+                        until,
+                        group,
+                        historical,
                     )
                     .await
                 }
@@ -354,6 +464,9 @@ pub async fn get_usage(
             job_id.as_deref(),
             by_day,
             context,
+            until,
+            group,
+            historical,
         )
         .await?
     };
@@ -379,6 +492,35 @@ pub async fn get_usage(
         allowance_quantity: rows.iter().map(|row| row.allowance_quantity).sum(),
     };
 
+    let org_credit_funding_available = if crate::mw::auth::require_first_party_human(auth_user)
+        .is_ok()
+        && state.billing.billing_enabled()
+    {
+        use crate::services::billing::transfers;
+        if owner_id == actor_id {
+            crate::services::feature_flag_service::personal_flag_enabled(
+                &state.db,
+                &actor_id,
+                transfers::FLAG,
+            )
+            .await
+            .unwrap_or(false)
+                && crate::services::security_readiness_service::require_serving(
+                    &state.db,
+                    transfers::READINESS,
+                )
+                .await
+                .is_ok()
+        } else if let Ok(role) = transfers::member_role(&state.db, &actor_id, &owner_id).await {
+            transfers::check_rollout(&state.db, &actor_id, &owner_id, role)
+                .await
+                .is_ok()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     Ok(Json(BillingUsageResponse {
         machine_id,
         job_id,
@@ -391,15 +533,30 @@ pub async fn get_usage(
         } else {
             requested_since
         },
+        covers_to: until,
+        groups: group.summarize(&rows)?,
         rows,
         totals,
         billing: BillingReadOnlyBlock {
+            org_credit_funding_available,
             charging_enabled: state.billing.billing_enabled() && state.billing.lago_configured(),
             lago_configured: state.billing.lago_configured(),
             source: "usage_meter".to_string(),
             rates_are_approximate: true,
         },
     }))
+}
+
+#[utoipa::path(get,path="/api/v1/billing/usage/turns",tag="Billing",
+    params(("owner_id"=Option<String>,Query),("period"=Option<String>,Query),("from"=Option<String>,Query),("to"=Option<String>,Query)),
+    responses((status=200,body=BillingUsageResponse)),security(("bearer_auth"=[])))]
+pub async fn get_turn_usage(
+    state: State<AppState>,
+    auth: AuthUser,
+    Query(mut query): Query<UsageQuery>,
+) -> AppResult<Json<BillingUsageResponse>> {
+    query.group_by = Some("turn".into());
+    get_usage(state, auth, Query(query)).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -413,6 +570,9 @@ async fn read_usage_rows(
     job_id: Option<&str>,
     by_day: bool,
     context: crate::services::admin_usage_service::RollupReadContext,
+    until: Option<DateTime<Utc>>,
+    group: usage_groups::Grouping,
+    historical: bool,
 ) -> AppResult<(Vec<BillingUsageRow>, bool, DateTime<Utc>)> {
     #[cfg(test)]
     if context.use_snapshot
@@ -427,12 +587,23 @@ async fn read_usage_rows(
         ));
     }
     let long_period = matches!(period, "90d" | "all");
-    let use_rollups =
-        long_period && context.daily_ready && machine_id.is_none() && job_id.is_none();
-    let since = if use_rollups {
+    let use_rollups = ((long_period && context.daily_ready) || historical)
+        && machine_id.is_none()
+        && job_id.is_none();
+    let since = if use_rollups && !historical {
         utc_midnight_at_or_before(requested_since)
     } else {
         requested_since
+    };
+    use crate::services::billing::usage_rollup::hour;
+    let (summary_from, summary_to) = if historical {
+        let start = hour(since);
+        (
+            start + Duration::hours(i64::from(start < since)),
+            hour(until.unwrap_or(boundary).min(boundary)),
+        )
+    } else {
+        (since, boundary)
     };
     let mut match_doc = doc! {
         "billing_owner_id": owner_id,
@@ -440,6 +611,12 @@ async fn read_usage_rows(
         "created_at": { "$gte": bson::DateTime::from_chrono(since) },
         "status": { "$in": ["finalized", "dead_letter"] },
     };
+    if let Some(end) = until {
+        match_doc
+            .get_document_mut("created_at")
+            .expect("date range")
+            .insert("$lt", bson::DateTime::from_chrono(end));
+    }
     if use_rollups {
         // Keep the owner and created_at equality/range prefix usable by the
         // existing {billing_owner_id: 1, created_at: -1} index. The residual
@@ -447,7 +624,8 @@ async fn read_usage_rows(
         match_doc.insert(
             "$and",
             vec![doc! { "$or": [
-                { "created_at": { "$gte": bson::DateTime::from_chrono(boundary) } },
+                { "created_at": { "$gte": bson::DateTime::from_chrono(summary_to) } },
+                { "created_at": { "$lt": bson::DateTime::from_chrono(summary_from) } },
                 { "rollup_pending": { "$in": [true, null] } },
             ] }],
         );
@@ -466,9 +644,10 @@ async fn read_usage_rows(
         ],
     );
 
-    let pipeline = vec![
+    let mut pipeline = vec![
         doc! { "$match": match_doc },
         doc! { "$set": {
+            "primary": { "$eq": ["$transaction_id", { "$concat": ["$billing_request_id", ":platform"] }] },
             "exact_cost": crate::services::billing::amounts::funding_cost_present(),
             "consumed_grant_micros": { "$sum": { "$map": {
                 "input": { "$ifNull": ["$funding.grant_consumptions", []] },
@@ -515,6 +694,15 @@ async fn read_usage_rows(
                     // optional on the ledger, so absent values group together.
                     "model": "$model",
                     "api_key_id": "$api_key_id",
+                    "model_label": {"$cond": [
+                        {"$eq": ["$assistant_source","other"]},
+                        "$requested_model_label",
+                        "$turn_usage.model_label"
+                    ]},
+                    "conversation_id": "$turn_usage.conversation_id",
+                    "turn_id": group.turn_key(),
+                    "agent_id": "$turn_usage.agent_id",
+                    "run_id": group.run_key(),
                     "org_channel_guest": "$org_channel_guest",
                     "machine_usage": "$machine_usage",
                     // Rows without a wallet were metered for observability
@@ -561,6 +749,11 @@ async fn read_usage_rows(
                 "legacy_reservation_allowance": { "$sum": reservation_cost("$consumed_allowance_quantity") },
                 "legacy_grant_micros": { "$sum": { "$cond": ["$exact_cost", 0, "$consumed_grant_micros"] } },
                 "legacy_allowance_quantity": { "$sum": { "$cond": ["$exact_cost", 0, "$consumed_allowance_quantity"] } },
+                "model_calls": {"$sum":{"$cond":[{"$and":["$primary",{"$eq":["$assistant_source","model"]}]},1,0]}},
+                "tool_calls": {"$sum":{"$cond":[{"$and":["$primary",{"$eq":["$assistant_source","tool"]}]},1,0]}},
+                "model_input": usage_groups::model_tokens("prompt_tokens"),
+                "model_cached": usage_groups::model_tokens("cached_tokens"),
+                "model_output": usage_groups::model_tokens("completion_tokens"),
                 "events": { "$sum": 1 },
                 // Token-class observability sums; absent on non-LLM rows
                 // and rows written before breakdown capture shipped.
@@ -572,13 +765,39 @@ async fn read_usage_rows(
         },
         doc! { "$sort": { "_id.service_slug": 1, "_id.layer": 1, "_id.metric": 1, "_id.day": 1 } },
     ];
+    if group.trigger {
+        pipeline.push(doc! {"$lookup":{
+            "from":crate::models::trigger_run::COLLECTION_NAME, "localField":"_id.run_id",
+            "foreignField":"_id", "pipeline":[{"$match":{"user_id":owner_id}},{"$project":{"trigger_id":1}}],"as":"run"
+        }});
+        pipeline.push(doc! {"$set":{"_id.trigger_id":{"$first":"$run.trigger_id"}}});
+    }
+    if group.enabled() || until.is_some() {
+        pipeline.push(doc! {"$limit": usage_groups::ROW_LIMIT + 1});
+    }
     // Both aggregates must use one atClusterTime when a fold is active.
     let mut snapshot = if context.use_snapshot {
         Some(db.client().start_session().snapshot(true).await?)
     } else {
         None
     };
+    if historical {
+        let edge_hours: std::collections::BTreeSet<_> = [Some(since), until]
+            .into_iter()
+            .flatten()
+            .filter(|time| *time < boundary && *time != hour(*time))
+            .map(hour)
+            .collect();
+        for edge in edge_hours {
+            usage_groups::verify_raw_hour(db, owner_id, edge, snapshot.as_mut()).await?;
+        }
+    }
     let documents = usage_documents(db, USAGE_METER, pipeline, snapshot.as_mut()).await?;
+    if (group.enabled() || until.is_some()) && documents.len() > usage_groups::ROW_LIMIT as usize {
+        return Err(AppError::ValidationError(
+            "Too many usage rows. Choose a narrower window".into(),
+        ));
+    }
     let mut rows = Vec::new();
     for doc in documents {
         let Some(id_doc) = doc.get_document("_id").ok() else {
@@ -604,7 +823,21 @@ async fn read_usage_rows(
         )
         .await?;
         let costs = usage_costs(&doc, billable, pricing)?;
+        let label = id_doc.get_str("model_label").ok().map(str::to_owned);
         rows.push(BillingUsageRow {
+            conversation_id: id_doc.get_str("conversation_id").ok().map(str::to_owned),
+            turn_id: id_doc.get_str("turn_id").ok().map(str::to_owned),
+            agent_id: id_doc.get_str("agent_id").ok().map(str::to_owned),
+            trigger_id: id_doc.get_str("trigger_id").ok().map(str::to_owned),
+            model_calls: doc_i64(&doc, "model_calls").unwrap_or(0),
+            tool_calls: doc_i64(&doc, "tool_calls").unwrap_or(0),
+            model_tokens: Some(crate::models::service_billing::TokenBreakdown {
+                prompt_tokens: doc_i64(&doc, "model_input").unwrap_or(0),
+                cached_tokens: doc_i64(&doc, "model_cached").unwrap_or(0),
+                completion_tokens: doc_i64(&doc, "model_output").unwrap_or(0),
+                cache_creation_tokens: 0,
+            }),
+            model_label: label.clone(),
             org_channel_guest: id_doc
                 .get_document("org_channel_guest")
                 .ok()
@@ -623,7 +856,7 @@ async fn read_usage_rows(
             metric,
             lago_metric_code,
             layer: id_doc.get_str("layer").unwrap_or("platform").to_string(),
-            model,
+            model: label,
             api_key_id: id_doc.get_str("api_key_id").ok().map(ToString::to_string),
             api_key_name: None,
             quantity,
@@ -665,12 +898,13 @@ async fn read_usage_rows(
         read.notify_one();
         resume.notified().await;
     }
-    if use_rollups {
-        let mut older = aggregate_daily_usage(
+    if use_rollups && summary_from < summary_to {
+        let mut older = aggregate_rollup_usage(
             db,
             owner_id,
-            since,
-            boundary,
+            summary_from,
+            summary_to,
+            historical,
             by_day,
             context.rollup_normalized,
             snapshot.as_mut(),
@@ -679,6 +913,142 @@ async fn read_usage_rows(
         rows.append(&mut older);
     }
     Ok((rows, use_rollups, since))
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct BillingAddressResponse {
+    pub line1: Option<String>,
+    pub line2: Option<String>,
+    pub city: Option<String>,
+    pub state: Option<String>,
+    pub postal_code: Option<String>,
+    pub country: String,
+}
+impl From<crate::models::billing_profile::BillingAddress> for BillingAddressResponse {
+    fn from(a: crate::models::billing_profile::BillingAddress) -> Self {
+        Self {
+            line1: a.line1,
+            line2: a.line2,
+            city: a.city,
+            state: a.state,
+            postal_code: a.postal_code,
+            country: a.country,
+        }
+    }
+}
+#[derive(Serialize, ToSchema)]
+pub struct BillingProfileResponse {
+    pub owner_id: String,
+    pub version: i64,
+    pub customer_type: crate::models::billing_profile::BillingCustomerType,
+    pub legal_name: Option<String>,
+    pub registration_number: Option<String>,
+    pub tax_id: Option<String>,
+    pub address: Option<BillingAddressResponse>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub source: String,
+    pub lago_sync_status: crate::models::billing_profile::BillingProfileSyncStatus,
+    pub lago_synced_version: i64,
+    pub lago_synced_at: Option<DateTime<Utc>>,
+}
+impl BillingProfileResponse {
+    fn project(
+        owner_id: String,
+        p: Option<crate::models::billing_profile::BillingProfile>,
+    ) -> Self {
+        if let Some(p) = p {
+            Self {
+                owner_id,
+                version: p.version,
+                customer_type: p.customer_type,
+                legal_name: p.legal_name,
+                registration_number: p.registration_number,
+                tax_id: p.tax_id,
+                address: p.address.map(Into::into),
+                updated_at: Some(p.updated_at),
+                source: p.source,
+                lago_sync_status: p.lago_sync_status,
+                lago_synced_version: p.lago_synced_version,
+                lago_synced_at: p.lago_synced_at,
+            }
+        } else {
+            Self {
+                owner_id,
+                version: 0,
+                customer_type: Default::default(),
+                legal_name: None,
+                registration_number: None,
+                tax_id: None,
+                address: None,
+                updated_at: None,
+                source: "user_profile".into(),
+                lago_sync_status:
+                    crate::models::billing_profile::BillingProfileSyncStatus::NotProvisioned,
+                lago_synced_version: 0,
+                lago_synced_at: None,
+            }
+        }
+    }
+}
+#[utoipa::path(get, path="/api/v1/billing/profile", tag="Billing", params(("owner_id"=Option<String>, Query)), responses((status=200,body=BillingProfileResponse)), security(("bearer_auth"=[])))]
+pub async fn get_profile(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ProvisionWalletRequest>,
+) -> AppResult<Json<BillingProfileResponse>> {
+    let actor = auth.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
+    let p = crate::services::billing::profile::get(&state.db, &owner.owner_id).await?;
+    Ok(Json(BillingProfileResponse::project(owner.owner_id, p)))
+}
+#[utoipa::path(put, path="/api/v1/billing/profile", tag="Billing", params(("owner_id"=Option<String>, Query)), request_body=crate::services::billing::profile::ProfileUpdate, responses((status=200,body=BillingProfileResponse)), security(("bearer_auth"=[])))]
+pub async fn put_profile(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ProvisionWalletRequest>,
+    Json(body): Json<crate::services::billing::profile::ProfileUpdate>,
+) -> AppResult<Json<BillingProfileResponse>> {
+    let actor = auth.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
+    crate::services::billing::profile::save(
+        &state.db,
+        &owner.owner_id,
+        body,
+        &crate::services::audit_service::AuditActor::from_auth_user(&auth),
+        state.audit_chain_hmac_key.as_slice(),
+    )
+    .await?;
+    let p = state.billing.sync_profile(&owner.owner_id).await?;
+    Ok(Json(BillingProfileResponse::project(owner.owner_id, p)))
+}
+#[utoipa::path(post, path="/api/v1/billing/profile/sync", tag="Billing", params(("owner_id"=Option<String>, Query)), responses((status=200,body=BillingProfileResponse)), security(("bearer_auth"=[])))]
+pub async fn sync_profile(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ProvisionWalletRequest>,
+) -> AppResult<Json<BillingProfileResponse>> {
+    let actor = auth.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
+    let p = state.billing.sync_profile(&owner.owner_id).await?;
+    if state.billing.get_wallet(&owner.owner_id).await?.is_some() {
+        crate::services::audit_service::log_actor_event(state.db.clone(),&crate::services::audit_service::AuditActor::from_auth_user(&auth),"billing_profile_sync_requested",Some(serde_json::json!({"owner_id":owner.owner_id,"version":p.as_ref().map_or(0,|p|p.version)}))).await?;
+    }
+    Ok(Json(BillingProfileResponse::project(owner.owner_id, p)))
 }
 
 /// Reject wallet surfaces for owners outside the staged billing rollout.
@@ -720,7 +1090,9 @@ pub async fn get_wallet(
     ensure_billing_rollout(&state, &owner.owner_id, &auth_user.user_id.to_string()).await?;
     if let Some(wallet) = state.billing.get_wallet(&owner.owner_id).await? {
         return Ok(Json(Some(BillingWalletResponse::from_wallet(
-            wallet, false,
+            wallet,
+            false,
+            &state.billing,
         )?)));
     }
     // Explicit owner views are read-only, even when an organization-owned
@@ -734,7 +1106,59 @@ pub async fn get_wallet(
     Ok(Json(Some(BillingWalletResponse::from_wallet(
         provisioned.wallet,
         provisioned.created,
+        &state.billing,
     )?)))
+}
+
+/// Native billing views must not provision a wallet as a read side effect.
+#[utoipa::path(
+    get,
+    path = "/api/v1/billing/wallet/readiness",
+    tag = "Billing",
+    responses(
+        (status = 200, description = "Read-only personal wallet readiness; private, no-store", body = WalletReadinessResponse),
+        (status = 400, description = "owner_id is unsupported"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "First-party person required")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn wallet_readiness(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Query(query): Query<ProvisionWalletRequest>,
+) -> AppResult<impl axum::response::IntoResponse> {
+    super::login_client_context::require_first_party_human(&auth_user)?;
+    if auth_user.mfa_enabled.is_none() {
+        return Err(AppError::Forbidden(
+            "A first-party person account is required".into(),
+        ));
+    }
+    if query.owner_id.is_some() {
+        return Err(AppError::ValidationError(
+            "owner_id is unsupported for personal readiness".into(),
+        ));
+    }
+    let observation = crate::services::billing::wallet_setup::readiness(
+        &state.db,
+        &state.billing,
+        &auth_user.user_id.to_string(),
+    )
+    .await?;
+    let wallet = observation
+        .wallet
+        .map(|wallet| BillingWalletResponse::from_wallet(wallet, false, &state.billing))
+        .transpose()?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(WalletReadinessResponse {
+            status: observation.status,
+            reason: observation.reason,
+            retryable: observation.retry_after_seconds.is_some(),
+            retry_after_seconds: observation.retry_after_seconds,
+            wallet,
+        }),
+    ))
 }
 
 /// Native billing views must not provision a wallet as a read side effect.
@@ -810,6 +1234,7 @@ pub async fn provision_wallet(
     Ok(Json(BillingWalletResponse::from_wallet(
         wallet,
         provisioned.created,
+        &state.billing,
     )?))
 }
 
@@ -851,6 +1276,7 @@ pub async fn create_topup(
         idempotency_key: checkout.session.idempotency_key,
         checkout_url,
         payment_provider: checkout.session.payment_provider,
+        stripe_funded: checkout.session.stripe_purchase.is_some(),
         lago_wallet_transaction_id: checkout.session.lago_wallet_transaction_id,
         lago_invoice_id: checkout.session.lago_invoice_id,
         status: checkout.session.status,
@@ -910,11 +1336,16 @@ pub async fn list_topups(
     // on the credit invoice. Lago being unreachable degrades to local
     // statuses rather than failing the page.
     let invoices = match state.billing.lago_client() {
-        Some(lago) => lago
-            .credit_invoices(&owner.owner_id)
-            .await
-            .unwrap_or_default(),
-        None => Vec::new(),
+        Some(lago)
+            if sessions
+                .iter()
+                .any(|session| session.stripe_purchase.is_none()) =>
+        {
+            lago.credit_invoices(&owner.owner_id)
+                .await
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
     };
     let invoices_by_id: std::collections::HashMap<
         &str,
@@ -934,7 +1365,9 @@ pub async fn list_topups(
         let wallets_needing_backfill: std::collections::BTreeSet<&str> = sessions
             .iter()
             .filter(|session| {
-                session.lago_invoice_id.is_none() && session.lago_wallet_transaction_id.is_some()
+                session.stripe_purchase.is_none()
+                    && session.lago_invoice_id.is_none()
+                    && session.lago_wallet_transaction_id.is_some()
             })
             .map(|session| session.lago_wallet_id.as_str())
             .collect();
@@ -958,22 +1391,35 @@ pub async fn list_topups(
             let invoice = lago_invoice_id
                 .as_deref()
                 .and_then(|id| invoices_by_id.get(id).copied());
-            let status = match invoice {
-                Some(invoice) if invoice.status == "voided" => "voided",
-                Some(invoice) if invoice.payment_status == "succeeded" => "paid",
-                Some(invoice) if invoice.payment_status == "failed" => "failed",
-                _ if matches!(
-                    session.status,
-                    crate::models::billing_topup_session::BillingTopUpStatus::Failed
-                ) =>
-                {
-                    "failed"
+            let status = if let Some(purchase) = &session.stripe_purchase {
+                match () {
+                    _ if purchase.reversal_review_required => "reversal_review",
+                    _ if purchase.reversals.iter().any(|event| event.decision.as_ref().is_some_and(|d|
+                        d.state == crate::models::billing_topup_session::StripeReversalState::Applied)) => "payment_reversed",
+                    _ if purchase.credits_available_at.is_some() => "credits_available",
+                    _ if session.paid_at.is_some() => "paid_credits_pending",
+                    _ if purchase.expired => "expired",
+                    _ if purchase.async_failed => "failed",
+                    _ => "pending",
                 }
-                // Stripe checkout sessions expire after 24 hours and Lago
-                // returns the same cached session per transaction, so an
-                // old pending checkout can no longer be completed.
-                _ if session.created_at < checkout_expiry_cutoff => "expired",
-                _ => "pending",
+            } else {
+                match invoice {
+                    Some(invoice) if invoice.status == "voided" => "voided",
+                    Some(invoice) if invoice.payment_status == "succeeded" => "paid",
+                    Some(invoice) if invoice.payment_status == "failed" => "failed",
+                    _ if matches!(
+                        session.status,
+                        crate::models::billing_topup_session::BillingTopUpStatus::Failed
+                    ) =>
+                    {
+                        "failed"
+                    }
+                    // Stripe checkout sessions expire after 24 hours and Lago
+                    // returns the same cached session per transaction, so an
+                    // old pending checkout can no longer be completed.
+                    _ if session.created_at < checkout_expiry_cutoff => "expired",
+                    _ => "pending",
+                }
             };
             TopUpHistoryEntry {
                 id: session.id,
@@ -982,14 +1428,40 @@ pub async fn list_topups(
                 status: status.to_string(),
                 invoice_number: invoice.map(|invoice| invoice.number.clone()),
                 lago_invoice_id,
-                checkout_url: (status == "pending")
-                    .then_some(session.payment_url)
-                    .flatten(),
+                checkout_url: (status == "pending"
+                    && session
+                        .stripe_purchase
+                        .as_ref()
+                        .is_none_or(|p| p.checkout_expires_at > Utc::now()))
+                .then_some(session.payment_url)
+                .flatten(),
                 receipt_available: status == "paid",
+                stripe: session
+                    .stripe_purchase
+                    .map(|purchase| StripePurchaseHistory {
+                        currency: purchase.currency,
+                        subtotal_minor: purchase.subtotal_minor,
+                    refunded_minor: purchase.refunded_minor,
+                    reversals: purchase.reversals.into_iter().map(|event| {
+                        let resolution_status = event.decision.as_ref().map(|d| d.state);
+                        StripePurchaseReversalHistory {
+                            kind: if event.provider_id.starts_with("re_") {"refund"} else {"dispute"}.into(),
+                            amount_minor: event.amount_minor,
+                            returned_credits: event.decision.filter(|d| d.state == crate::models::billing_topup_session::StripeReversalState::Applied)
+                                .map(|d| d.credits).unwrap_or_default(),
+                            provider_status: event.status,
+                            resolution_status,
+                        }
+                    }).collect(),
+                        total_minor: purchase.total_minor,
+                        document_available: purchase.stripe_invoice_id.is_some()
+                            && session.paid_at.is_some(),
+                    }),
                 paid_at: session.paid_at,
                 credits_expire_at: session.credits_expire_at,
                 expired_credits_micros: session.expired_credits.display_micros(),
                 expired_credits: session.expired_credits,
+                transferred_out_credits: session.transferred_out_credits,
                 credits_expired_at: session.credits_expired_at,
             }
         })
@@ -1050,7 +1522,41 @@ pub struct CurrentBillResponse {
     pub total: Credits,
 }
 #[derive(Debug, Serialize, ToSchema)]
+pub struct SgdInvoiceEquivalentResponse {
+    pub currency: String,
+    pub fx_rate_id: String,
+    pub fx_rate: String,
+    pub fx_effective_date: String,
+    pub fx_source: String,
+    pub rounding_mode: String,
+    pub subtotal_cents: String,
+    pub tax_cents: String,
+    pub rounding_adjustment_cents: String,
+    pub total_cents: String,
+    pub prepaid_credits_applied_cents: String,
+    pub amount_due_cents: String,
+}
+impl From<crate::models::billing_fx::SgdInvoiceEquivalent> for SgdInvoiceEquivalentResponse {
+    fn from(s: crate::models::billing_fx::SgdInvoiceEquivalent) -> Self {
+        Self {
+            currency: s.currency,
+            fx_rate_id: s.fx_rate_id,
+            fx_rate: s.fx_rate,
+            fx_effective_date: s.fx_effective_date,
+            fx_source: s.fx_source,
+            rounding_mode: s.rounding_mode,
+            subtotal_cents: s.subtotal_cents.to_string(),
+            tax_cents: s.tax_cents.to_string(),
+            rounding_adjustment_cents: s.rounding_adjustment_cents.to_string(),
+            total_cents: s.total_cents.to_string(),
+            prepaid_credits_applied_cents: s.prepaid_credits_applied_cents.to_string(),
+            amount_due_cents: s.amount_due_cents.to_string(),
+        }
+    }
+}
+#[derive(Debug, Serialize, ToSchema)]
 pub struct UsageInvoiceResponse {
+    pub sgd_equivalent: Option<SgdInvoiceEquivalentResponse>,
     pub id: String,
     pub number: String,
     pub issuing_date: String,
@@ -1158,6 +1664,26 @@ pub async fn list_invoices(
         .ok_or_else(|| AppError::BillingNotConfigured("Lago client is not configured".into()))?;
     let result =
         crate::services::billing::bill::past(lago.as_ref(), &wallet, page, per_page).await?;
+    let mut summaries = std::collections::HashMap::new();
+    for invoice in &result.invoices {
+        match crate::services::billing::invoice_fx::snapshot(
+            &state.db,
+            &owner.owner_id,
+            invoice,
+            &state.config,
+        )
+        .await
+        {
+            Ok(Some(snapshot)) => {
+                summaries.insert(invoice.id.clone(), snapshot.current.sgd);
+            }
+            Ok(None) => {}
+            Err(AppError::BillingProviderUnavailable(_) | AppError::ValidationError(_)) => {
+                tracing::warn!(invoice_id=%invoice.id,"Invoice SGD summary unavailable; retaining original amounts");
+            }
+            Err(error) => return Err(error),
+        }
+    }
     Ok(Json(UsageInvoicesResponse {
         owner_id: owner.owner_id,
         page,
@@ -1167,6 +1693,7 @@ pub async fn list_invoices(
             .invoices
             .into_iter()
             .map(|i| UsageInvoiceResponse {
+                sgd_equivalent: summaries.remove(&i.id).map(Into::into),
                 id: i.id,
                 number: i.number,
                 issuing_date: i.issuing_date,
@@ -1244,13 +1771,7 @@ pub async fn lago_webhook(
         AppError::Unauthorized("Lago webhook signature verification failed".to_string())
     })?;
 
-    verify_lago_signature(&headers, &body, expected_secret).map_err(|error| {
-        tracing::warn!(error = %error, "Lago webhook signature verification failed");
-        AppError::Unauthorized("Lago webhook signature verification failed".to_string())
-    })?;
-
-    let payload: serde_json::Value = serde_json::from_slice(&body)
-        .map_err(|_| AppError::BadRequest("Lago webhook payload must be valid JSON".to_string()))?;
+    let payload = parse_signed_lago_webhook(&headers, &body, expected_secret)?;
     let event_type = lago_event_type(&payload).ok_or_else(|| {
         AppError::BadRequest("Lago webhook payload is missing webhook_type".to_string())
     })?;
@@ -1285,6 +1806,86 @@ pub async fn lago_webhook(
             action: outcome.action.as_str().to_string(),
         }),
     ))
+}
+
+pub async fn create_stripe_portal(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Json(body): Json<ProvisionWalletRequest>,
+) -> AppResult<Json<InvoiceDownloadResponse>> {
+    let actor_id = auth_user.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor_id, body.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor_id).await?;
+    let file_url = state.billing.stripe_portal(&owner.owner_id).await?;
+    Ok(Json(InvoiceDownloadResponse { file_url }))
+}
+
+pub async fn download_stripe_purchase(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Path(order_id): Path<String>,
+    Query(query): Query<ProvisionWalletRequest>,
+) -> AppResult<Json<InvoiceDownloadResponse>> {
+    let actor_id = auth_user.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor_id, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor_id).await?;
+    let file_url = state
+        .billing
+        .stripe_purchase_document(&owner.owner_id, &order_id)
+        .await?;
+    Ok(Json(InvoiceDownloadResponse { file_url }))
+}
+
+pub async fn stripe_billing_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<StatusCode> {
+    let signature = headers
+        .get("stripe-signature")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| AppError::BadRequest("Stripe webhook signature is required".into()))?;
+    match state.billing.stripe_billing_webhook(signature, &body).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(AppError::BillingProviderUnavailable(error)) => {
+            tracing::warn!(%error, "Stripe billing webhook requires retry");
+            Ok(StatusCode::SERVICE_UNAVAILABLE)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn parse_signed_lago_webhook(
+    headers: &HeaderMap,
+    body: &[u8],
+    secret: &str,
+) -> AppResult<serde_json::Value> {
+    if body.len() > MAX_BILLING_WEBHOOK_BODY_BYTES {
+        return Err(AppError::RequestBodyTooLarge {
+            max_bytes: MAX_BILLING_WEBHOOK_BODY_BYTES,
+            context: "Lago billing webhook".into(),
+        });
+    }
+    verify_lago_signature(headers, body, secret).map_err(|error| {
+        tracing::warn!(error = %error, "Lago webhook signature verification failed");
+        AppError::Unauthorized("Lago webhook signature verification failed".to_string())
+    })?;
+    let invalid_payload = |_: serde_json::Error| {
+        AppError::BadRequest("Lago webhook payload must be valid JSON".to_string())
+    };
+    // Parse only JSON values within the byte budget and consume the whole document.
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let payload = serde_json::Value::deserialize(&mut deserializer).map_err(invalid_payload)?;
+    deserializer.end().map_err(invalid_payload)?;
+    Ok(payload)
 }
 
 fn verify_lago_signature(
@@ -1372,34 +1973,52 @@ async fn usage_documents(
     session: Option<&mut mongodb::ClientSession>,
 ) -> AppResult<Vec<Document>> {
     let collection = db.collection::<Document>(collection);
-    let aggregate = collection.aggregate(pipeline);
+    use crate::services::admin_usage_service::query_error;
+    let aggregate = collection
+        .aggregate(pipeline)
+        .allow_disk_use(true)
+        .max_time(std::time::Duration::from_secs(10));
     match session {
         Some(session) => Ok(aggregate
             .session(&mut *session)
-            .await?
+            .await
+            .map_err(query_error)?
             .stream(session)
             .try_collect()
-            .await?),
-        None => Ok(aggregate.await?.try_collect().await?),
+            .await
+            .map_err(query_error)?),
+        None => aggregate
+            .await
+            .map_err(query_error)?
+            .try_collect()
+            .await
+            .map_err(query_error),
     }
 }
 
-async fn aggregate_daily_usage(
+#[allow(clippy::too_many_arguments)]
+async fn aggregate_rollup_usage(
     db: &mongodb::Database,
     owner_id: &str,
     since: DateTime<Utc>,
     boundary: DateTime<Utc>,
+    hourly: bool,
     by_day: bool,
     rollup_normalized: bool,
     session: Option<&mut mongodb::ClientSession>,
 ) -> AppResult<Vec<BillingUsageRow>> {
+    let (collection, bucket) = if hourly {
+        (crate::models::usage_rollup_hourly::COLLECTION_NAME, "hour")
+    } else {
+        (crate::models::usage_rollup_daily::COLLECTION_NAME, "day")
+    };
     let day_key = if by_day {
-        Bson::String("$day".into())
+        Bson::Document(doc! {"$dateTrunc":{"date":format!("${bucket}"),"unit":"day"}})
     } else {
         Bson::Null
     };
     let pipeline = vec![
-        doc! { "$match": { "owner": owner_id, "day": { "$gte": bson::DateTime::from_chrono(since), "$lt": bson::DateTime::from_chrono(boundary) } } },
+        doc! { "$match": { "owner": owner_id, bucket: { "$gte": bson::DateTime::from_chrono(since), "$lt": bson::DateTime::from_chrono(boundary) } } },
         // The admin tier reader selects exact mirrors after normalization and
         // handles nested/legacy mirrors before the marker. Keep this user
         // reader on that same expression so both tiers remain parity-safe.
@@ -1419,13 +2038,7 @@ async fn aggregate_daily_usage(
             "prompt_tokens": { "$sum": "$prompt_tokens" }, "completion_tokens": { "$sum": "$completion_tokens" }, "cached_tokens": { "$sum": "$cached_tokens" }, "cache_creation_tokens": { "$sum": "$cache_creation_tokens" },
         } },
     ];
-    let documents = usage_documents(
-        db,
-        crate::models::usage_rollup_daily::COLLECTION_NAME,
-        pipeline,
-        session,
-    )
-    .await?;
+    let documents = usage_documents(db, collection, pipeline, session).await?;
     let mut rows = Vec::new();
     for doc in documents {
         let id = doc
@@ -1449,6 +2062,14 @@ async fn aggregate_daily_usage(
         .await?;
         let costs = usage_costs(&doc, billable, pricing)?;
         rows.push(BillingUsageRow {
+            model_label: None,
+            conversation_id: None,
+            agent_id: None,
+            turn_id: None,
+            trigger_id: None,
+            model_calls: 0,
+            tool_calls: 0,
+            model_tokens: None,
             org_channel_guest: None,
             machine_usage: None,
             operation: None,
@@ -1457,7 +2078,7 @@ async fn aggregate_daily_usage(
             metric,
             lago_metric_code: id.get_str("lago_metric_code").unwrap_or("").to_string(),
             layer: id.get_str("layer").unwrap_or("platform").to_string(),
-            model: id.get_str("model").ok().map(ToString::to_string),
+            model: None,
             api_key_id: None,
             api_key_name: None,
             quantity: doc_i64(&doc, "quantity").unwrap_or(0),
@@ -1691,6 +2312,7 @@ impl WalletViewResponse {
             reserved: wallet.reserved_credits,
             pending_debits: wallet.pending_lago_debits,
             pending_expiry: wallet.pending_topup_expiry_credits,
+            pending_transfers: wallet.pending_transfer_out_credits,
             overdraft_cap: wallet.overdraft_cap_credits,
             unit: "credits",
         })
@@ -1698,7 +2320,13 @@ impl WalletViewResponse {
 }
 
 impl BillingWalletResponse {
-    fn from_wallet(wallet: BillingWallet, created: bool) -> AppResult<Self> {
+    fn from_wallet(
+        wallet: BillingWallet,
+        created: bool,
+        billing: &crate::services::billing::BillingService,
+    ) -> AppResult<Self> {
+        let stripe_purchase_offer = billing.stripe_purchase_offer(&wallet);
+        let stripe_funded = wallet.stripe_enrollment.is_some();
         let available_credits = wallet.available_credits()?;
         let available_with_overdraft_credits = wallet.available_with_overdraft_credits()?;
         let suspended = wallet.is_suspended();
@@ -1708,6 +2336,7 @@ impl BillingWalletResponse {
             reserved: wallet.reserved_credits,
             pending_debits: wallet.pending_lago_debits,
             pending_expiry: wallet.pending_topup_expiry_credits,
+            pending_transfers: wallet.pending_transfer_out_credits,
             available: available_credits,
             available_with_overdraft: available_with_overdraft_credits,
             overdraft_cap: wallet.overdraft_cap_credits,
@@ -1718,6 +2347,7 @@ impl BillingWalletResponse {
             reserved_credits: wallet.reserved_credits.display_whole(),
             pending_lago_debits: wallet.pending_lago_debits.display_whole(),
             pending_topup_expiry_credits: wallet.pending_topup_expiry_credits.display_whole(),
+            pending_transfer_out_credits: wallet.pending_transfer_out_credits.display_whole(),
             available_credits: available_credits.display_whole(),
             available_with_overdraft_credits: available_with_overdraft_credits.display_whole(),
             has_payment_instrument: wallet.has_payment_instrument,
@@ -1730,6 +2360,8 @@ impl BillingWalletResponse {
             created_at: wallet.created_at,
             updated_at: wallet.updated_at,
             created,
+            stripe_purchase_offer,
+            stripe_funded,
         })
     }
 }
@@ -1774,6 +2406,38 @@ mod tests {
     }
 
     #[test]
+    fn lago_webhook_bounds_signed_json_before_deserialization() {
+        let mut body = br#"{"webhook_type":"wallet.updated"}"#.to_vec();
+        body.resize(MAX_BILLING_WEBHOOK_BODY_BYTES, b' ');
+        let headers = signed_headers("secret", &body);
+        let payload = parse_signed_lago_webhook(&headers, &body, "secret").unwrap();
+        assert_eq!(lago_event_type(&payload), Some("wallet.updated"));
+
+        body.push(b' ');
+        let headers = signed_headers("secret", &body);
+        assert!(matches!(
+            parse_signed_lago_webhook(&headers, &body, "secret"),
+            Err(AppError::RequestBodyTooLarge { max_bytes, .. })
+                if max_bytes == MAX_BILLING_WEBHOOK_BODY_BYTES
+        ));
+    }
+
+    #[test]
+    fn lago_webhook_rejects_signed_trailing_documents_and_excessive_nesting() {
+        let nested = format!("{}0{}", "[".repeat(129), "]".repeat(129));
+        for body in [
+            br#"{"webhook_type":"wallet.updated"} {}"#.as_slice(),
+            nested.as_bytes(),
+        ] {
+            let headers = signed_headers("secret", body);
+            assert!(matches!(
+                parse_signed_lago_webhook(&headers, body, "secret"),
+                Err(AppError::BadRequest(_))
+            ));
+        }
+    }
+
+    #[test]
     fn lago_event_type_reads_webhook_type() {
         let payload = serde_json::json!({ "webhook_type": "wallet.updated" });
 
@@ -1796,4 +2460,79 @@ mod tests {
 tokio::task_local! {
     pub(crate) static TEST_USAGE_SNAPSHOT_EXPIRED: bool;
     pub(crate) static TEST_USAGE_READ_PAUSE: std::cell::RefCell<Option<(std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>)>>;
+}
+
+#[utoipa::path(get,path="/api/v1/billing/invoices/{invoice_id}/pdf",tag="Billing",params(("invoice_id"=String,Path),("owner_id"=Option<String>,Query)),responses((status=200,description="Invoice PDF with eligible SGD summary",content_type="application/pdf"),(status=503,description="invoice_pdf_unavailable (11310): retry or explicitly download original without SGD summary",body=crate::errors::ErrorResponse)),security(("bearer_auth"=[])))]
+pub async fn invoice_pdf(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(invoice_id): Path<String>,
+    Query(query): Query<BillQuery>,
+) -> AppResult<axum::response::Response> {
+    use crate::services::billing::invoice_pdf::provider_error;
+    use axum::response::IntoResponse;
+    let actor = auth.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
+    let lago = state
+        .billing
+        .lago_client()
+        .ok_or_else(|| AppError::BillingNotConfigured("Lago unavailable".into()))?;
+    let raw = lago
+        .invoice_detail(&invoice_id)
+        .await
+        .map_err(provider_error)?
+        .filter(|i| {
+            i.pointer("/customer/external_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(owner.owner_id.as_str())
+                && i["lago_id"].as_str() == Some(invoice_id.as_str())
+        })
+        .ok_or_else(|| AppError::NotFound("Invoice not found".into()))?;
+    let projected = crate::services::billing::bill::project_invoices(
+        &serde_json::json!({"invoices":[raw],"meta":{"total_count":1}}),
+        &owner.owner_id,
+    )
+    .map_err(provider_error)?;
+    let snapshot = if let Some(invoice) = projected.invoices.first() {
+        crate::services::billing::invoice_fx::snapshot(
+            &state.db,
+            &owner.owner_id,
+            invoice,
+            &state.config,
+        )
+        .await
+        .map_err(provider_error)?
+    } else {
+        None
+    };
+    let url = lago
+        .invoice_download_url(&invoice_id)
+        .await
+        .map_err(provider_error)?
+        .ok_or(AppError::InvoicePdfUnavailable)?;
+    let bytes = crate::services::billing::invoice_pdf::fetch(&url, &state.config).await?;
+    let bytes = if let Some(snapshot) = snapshot {
+        crate::services::billing::invoice_pdf::render(bytes, snapshot).await?
+    } else {
+        bytes
+    };
+    let mut response = bytes.into_response();
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/pdf"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        axum::http::HeaderValue::from_static("attachment; filename=invoice.pdf"),
+    );
+    Ok(response)
 }

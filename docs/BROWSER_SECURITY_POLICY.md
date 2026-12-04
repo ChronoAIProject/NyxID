@@ -42,6 +42,25 @@ must also appear in the explicit deployment connect list.
 
 ## Supported resource inventory
 
+The homepage's parser-blocking, content-hashed external entry script reads only
+the host-local presentation hint before the prerendered body can paint. With
+`__Host-nyx_app_hint=1`, `/`, `/zh` and `/zh/` replace the document with
+`/assistant`, preserving the query and fragment. Without the hint the static
+homepage remains visible; background profile verification does not reverse that
+initial choice. Explicit public, login and protected URLs retain their intent.
+The hint contains no identity or credential and grants no access. The app renders
+a neutral session-loading/retry surface until its HttpOnly session is verified.
+Network and server failures retain that surface; a current authoritative 401
+clears the hint and enters sign-in. Profile results are fenced against newer
+identity confirmations and logout, including confirmations of the same account.
+
+Completed browser sign-in writes the readable, Secure, SameSite=Lax hint with
+Path=/, no Domain, and the session's lifetime. HTTP development uses
+`nyxid_app_hint`. A confirmed profile can backfill an absent hint as a browser
+session cookie, without extending an existing hint's expiry. Local logout clears
+the hint and account state immediately and still requests server revocation and
+expiration of the HttpOnly session. Failed revocation is reported as an error.
+
 | Resource / owner | Policy and execution behavior |
 |---|---|
 | Vite SPA chunks, prerendered legal theme | Self scripts; legal theme is a hashed external asset. Script inline handlers and eval are forbidden. Zod's interpreter is initialized through an exact Vite alias before any schema executes, including split chunks and standalone/wizard builds. |

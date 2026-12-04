@@ -175,6 +175,302 @@ pub(crate) fn awaiting_reply(row: &AssistantConversation, turn_id: &str) -> bool
     })
 }
 
+/// Validate the original admitted authority and the current saved replay
+/// material in the same transaction as any following retained transition.
+pub(crate) async fn fence_recovery_in_session(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+    original: &AssistantConversation,
+    window_key: Option<&str>,
+) -> AppResult<AssistantConversation> {
+    super::execution_permission_dispatch::proposals::fence_checkpoint(db, session, original)
+        .await?;
+    #[cfg(test)]
+    super::execution_permission_dispatch::proposals::resume_boundary(
+        db,
+        original,
+        "inside_recovery_read",
+    )
+    .await;
+    let mut filter = WorkerFence::matching(original, doc! {"active_turn.stop_requested": false})?;
+    if let Some(key) = window_key {
+        filter.insert("active_turn.restart_admission.window.key", key);
+        filter.insert(
+            "active_turn.restart_admission.credential_ended",
+            doc! {"$ne": true},
+        );
+    } else {
+        // Foreground/unenrolled requests expect no saved window. Absence is
+        // part of the authority, not permission to adopt a replacement.
+        filter.insert("active_turn.restart_admission.window", bson::Bson::Null);
+    }
+    #[cfg(test)]
+    if FAIL_RECOVERY_READ
+        .try_with(|failure| failure.swap(false, std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(false)
+    {
+        // An invalid namespace makes the actual owned Mongo read fail. This
+        // exercises the database error path without a process-wide failpoint.
+        db.run_command(doc! {"find": "", "filter": {}})
+            .session(&mut *session)
+            .await?;
+    }
+    let current = db
+        .collection::<AssistantConversation>(COLLECTION_NAME)
+        .find_one(filter)
+        .session(&mut *session)
+        .await?
+        .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+    if !super::execution_permission_dispatch::proposals::retained_identity_matches(
+        original, &current,
+    ) || retained_recovery_error(&current).is_some()
+    {
+        return Err(crate::errors::AppError::Conflict(
+            "Retained replay authority is unavailable".into(),
+        ));
+    }
+    Ok(current)
+}
+
+/// A single retained window mutation keeps its own exact state predicates in
+/// addition to original/current admitted authority. Ordinary lanes keep their CAS.
+pub(crate) async fn update_window(
+    db: &Database,
+    row: &AssistantConversation,
+    key: &str,
+    filter: &bson::Document,
+    update: &bson::Document,
+) -> AppResult<bool> {
+    let context = (db, row, key, filter, update);
+    super::transaction_service::run_db_only(
+        db,
+        &context,
+        |session, (db, row, key, filter, update)| {
+            Box::pin(async move {
+                let retained = super::execution_permission_dispatch::proposals::retained_turn(row);
+                let current = if retained {
+                    fence_recovery_in_session(db, session, row, Some(key)).await?
+                } else {
+                    let Some(current) = db
+                        .collection::<AssistantConversation>(COLLECTION_NAME)
+                        .find_one((*filter).clone())
+                        .session(&mut *session)
+                        .await?
+                    else {
+                        return Ok(false);
+                    };
+                    current
+                };
+                let mut update = (*update).clone();
+                let next = update
+                    .get_document("$set")
+                    .ok()
+                    .and_then(|fields| {
+                        fields
+                            .get_str("active_turn.restart_admission.window.key")
+                            .ok()
+                    })
+                    .map(str::to_owned);
+                if current
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.reply.is_some())
+                    && let Ok(fields) = update.get_document_mut("$set")
+                    && let Ok(next) = fields
+                        .get_str("active_turn.restart_admission.window.key")
+                        .map(str::to_owned)
+                {
+                    fields.insert("active_turn.reply.window_key", next);
+                }
+                let changed = db
+                    .collection::<bson::Document>(COLLECTION_NAME)
+                    .update_one((*filter).clone(), update)
+                    .session(&mut *session)
+                    .await?
+                    .matched_count
+                    == 1;
+                if !changed {
+                    return if retained {
+                        Err(crate::errors::AppError::AssistantTurnRequired)
+                    } else {
+                        Ok(false)
+                    };
+                }
+                if let Some(next) = next {
+                    super::assistant_service_execution::bind_model_window_in_session(
+                        db,
+                        session,
+                        &current,
+                        key,
+                        Some(&next),
+                    )
+                    .await?;
+                }
+                Ok(true)
+            })
+        },
+    )
+    .await
+}
+
+pub(crate) async fn downgrade_window(
+    db: &Database,
+    original: &AssistantConversation,
+    key: &str,
+    status: u16,
+    code: &str,
+    fields: &bson::Document,
+    credential: &super::assistant_agent_credential_service::AssistantCredential,
+) -> AppResult<AssistantConversation> {
+    if status != 400 || !matches!(code, "background_disabled" | "idempotency_key_required") {
+        return Err(crate::errors::AppError::AssistantTurnRequired);
+    }
+    let context = (db, original, key, status, code, fields, credential);
+    super::transaction_service::run_db_only(
+        db,
+        &context,
+        |session, (db, row, key, status, code, fields, credential)| {
+            Box::pin(async move {
+                let current = fence_recovery_in_session(db, session, row, Some(key)).await?;
+                let retained = super::execution_permission_dispatch::proposals::retained_turn(row);
+                if retained {
+                    super::execution_permission_dispatch::proposals::fence_verified_actor(
+                        db, session, row, credential,
+                    )
+                    .await?;
+                }
+                let active = current
+                    .active_turn
+                    .as_ref()
+                    .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+                if active.running_response.is_some()
+                    || active
+                        .reply
+                        .as_ref()
+                        .is_some_and(|reply| !reply.text.is_empty() || reply.upstream.is_some())
+                {
+                    return Err(crate::errors::AppError::AssistantTurnRequired);
+                }
+                let filter = WorkerFence::matching(
+                    row,
+                    doc! {
+                        "credential_api_key_id": &row.credential_api_key_id,
+                        "active_turn.stop_requested": false,
+                        "active_turn.engine_attempts": 1,
+                        "active_turn.restart_admission.window.key": *key,
+                        "active_turn.restart_admission.window.accepted": {"$ne": true},
+                        "active_turn.restart_admission.window.terminal": {"$ne": true},
+                        "active_turn.restart_admission.credential_ended": {"$ne": true},
+                    },
+                )?;
+                let mut fields = (*fields).clone();
+                if retained {
+                    fields.insert("active_turn.execution_permission_resume", true);
+                }
+                fields.insert(
+                    "active_turn.background_refusal",
+                    doc! {
+                        "window_key": *key, "status": i32::from(*status), "code": *code,
+                    },
+                );
+                let saved = db
+                    .collection::<AssistantConversation>(COLLECTION_NAME)
+                    .find_one_and_update(
+                        filter,
+                        doc! {
+                            "$unset": {"active_turn.restart_admission": ""}, "$set": fields,
+                        },
+                    )
+                    .return_document(mongodb::options::ReturnDocument::After)
+                    .session(&mut *session)
+                    .await?
+                    .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+                super::assistant_service_execution::bind_model_window_in_session(
+                    db, session, row, key, None,
+                )
+                .await?;
+                Ok(saved)
+            })
+        },
+    )
+    .await
+}
+
+pub(crate) async fn validate_cancel(
+    db: &Database,
+    original: &AssistantConversation,
+    key: &str,
+) -> AppResult<AssistantConversation> {
+    let context = (db, original, key);
+    super::transaction_service::run_db_only(db, &context, |session, (db, row, key)| {
+        Box::pin(async move {
+            if row
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.stop_requested)
+            {
+                let turn = row
+                    .active_turn
+                    .as_ref()
+                    .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+                if db
+                    .collection::<bson::Document>(COLLECTION_NAME)
+                    .find_one(doc! {
+                        "_id": &row.id, "user_id": &row.user_id, "active_turn": null,
+                        "credential_api_key_id": &row.credential_api_key_id,
+                        "stopped_window.turn_id": &turn.turn_id, "stopped_window.window_key": *key,
+                        "stopped_window.credential_id": &row.credential_api_key_id,
+                    })
+                    .session(&mut *session)
+                    .await?
+                    .is_some()
+                {
+                    return Ok((*row).clone());
+                }
+            }
+            super::execution_permission_dispatch::proposals::fence_retained_settlement(
+                db, session, row,
+            )
+            .await?;
+            let filter = WorkerFence::matching(
+                row,
+                doc! {"credential_api_key_id": &row.credential_api_key_id,
+                "active_turn.restart_admission.window.key": *key},
+            )?;
+            let current = db
+                .collection::<AssistantConversation>(COLLECTION_NAME)
+                .find_one(filter)
+                .session(session)
+                .await?
+                .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+            if !super::execution_permission_dispatch::proposals::retained_identity_matches(
+                row, &current,
+            ) || (!current
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.stop_requested)
+                && retained_recovery_error(&current).is_some())
+            {
+                return Err(crate::errors::AppError::AssistantTurnRequired);
+            }
+            Ok(current)
+        })
+    })
+    .await
+}
+
+pub(crate) async fn validate_replay(
+    db: &Database,
+    original: &AssistantConversation,
+    window_key: Option<&str>,
+) -> AppResult<AssistantConversation> {
+    let context = (db, original, window_key);
+    super::transaction_service::run_db_only(db, &context, |session, (db, original, key)| {
+        Box::pin(fence_recovery_in_session(db, session, original, *key))
+    })
+    .await
+}
+
 pub(crate) async fn confirm_window(
     db: &Database,
     row: &AssistantConversation,
@@ -187,6 +483,32 @@ pub(crate) async fn confirm_window(
             "active_turn.restart_admission.window.key": window_key,
         },
     )?;
+    if super::execution_permission_dispatch::proposals::retained_turn(row) {
+        let context = (db, row, window_key, &filter);
+        return super::transaction_service::run_db_only(
+            db,
+            &context,
+            |session, (db, row, key, filter)| {
+                Box::pin(async move {
+                    fence_recovery_in_session(db, session, row, Some(key)).await?;
+                    Ok(db
+                        .collection::<AssistantConversation>(COLLECTION_NAME)
+                        .update_one(
+                            (*filter).clone(),
+                            doc! {"$set": {
+                                "active_turn.restart_admission.window.terminal": true,
+                                "active_turn.running_response": bson::Bson::Null,
+                            }},
+                        )
+                        .session(session)
+                        .await?
+                        .matched_count
+                        == 1)
+                })
+            },
+        )
+        .await;
+    }
     Ok(db
         .collection::<AssistantConversation>(COLLECTION_NAME)
         .update_one(
@@ -296,15 +618,26 @@ pub(crate) fn offer(
     loss: Loss<'_>,
 ) -> futures::future::BoxFuture<'static, AppResult<bool>> {
     let change = offer_change(row, loss);
+    let original = row.clone();
     let db = db.clone();
     Box::pin(async move {
         let Some((filter, update)) = change? else {
             return Ok(false);
         };
-        let context = (db.clone(), filter, update);
-        super::transaction_service::run_db_only(&db, &context, |session, (db, filter, update)| {
-            Box::pin(save_offer(db, session, filter.clone(), update.clone()))
-        })
+        let context = (db.clone(), original, filter, update);
+        super::transaction_service::run_db_only(
+            &db,
+            &context,
+            |session, (db, original, filter, update)| {
+                Box::pin(save_offer(
+                    db,
+                    session,
+                    original,
+                    filter.clone(),
+                    update.clone(),
+                ))
+            },
+        )
         .await
     })
 }
@@ -342,10 +675,12 @@ pub(crate) async fn audit(
 async fn save_offer(
     db: &Database,
     session: &mut mongodb::ClientSession,
+    original: &AssistantConversation,
     filter: bson::Document,
     update: bson::Document,
 ) -> AppResult<bool> {
-    let Some(row) = db
+    let prior = retained_material(db, session, original, &filter).await?;
+    let Some(mut row) = db
         .collection::<AssistantConversation>(COLLECTION_NAME)
         .find_one_and_update(filter, update)
         .return_document(mongodb::options::ReturnDocument::After)
@@ -354,6 +689,13 @@ async fn save_offer(
     else {
         return Ok(false);
     };
+    if let Some(material) = prior {
+        rebind_retained_material(db, session, &mut row, material).await?;
+    }
+    super::assistant_service_execution::transfer_model_attempt_in_session(
+        db, session, original, &row,
+    )
+    .await?;
     let turn = row
         .active_turn
         .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
@@ -379,7 +721,7 @@ pub(crate) async fn offer_expired_in_session(
     now: DateTime<Utc>,
 ) -> AppResult<()> {
     if let Some((filter, update)) = offer_change(row, Loss::Expiry(now))? {
-        save_offer(db, session, filter, update).await?;
+        save_offer(db, session, row, filter, update).await?;
     }
     Ok(())
 }
@@ -429,6 +771,182 @@ pub(crate) async fn claim(
         Box::pin(claim_capacity(db, offered, survivor, None, session))
     })
     .await
+}
+
+struct RetainedMaterial {
+    reply: Option<crate::models::assistant_conversation::StreamReply>,
+    window: bool,
+    unavailable: bool,
+}
+
+/// Incompatible material is uncertainty, not an ownership failure or evidence
+/// that a model request never started. Current authority can settle it locally.
+pub(crate) fn retained_recovery_error(
+    row: &AssistantConversation,
+) -> Option<super::assistant_nyxagent::TurnError> {
+    if !super::execution_permission_dispatch::proposals::retained_turn(row) {
+        return None;
+    }
+    let turn = row.active_turn.as_ref()?;
+    let unavailable = !turn
+        .events
+        .iter()
+        .any(|event| event.id.starts_with("execution-decision:"))
+        || !super::assistant_stream_checkpoint::window_matches_snapshot(row, turn)
+        || turn.reply.as_ref().is_some_and(|reply| {
+            !super::assistant_stream_checkpoint::matches_snapshot(row, turn, reply)
+        });
+    unavailable.then(|| {
+        let mut error =
+            super::assistant_nyxagent::TurnError::internal("outcome_unknown", "retained_recovery");
+        error.disposition = super::assistant_nyxagent::TurnFailureDisposition::PermissionRefusal;
+        error
+    })
+}
+
+/// Saved material belongs to the complete original authority, not just IDs.
+/// An offer and its successor claim both transfer it in their own transaction.
+async fn retained_material(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+    original: &AssistantConversation,
+    filter: &bson::Document,
+) -> AppResult<Option<RetainedMaterial>> {
+    if !super::execution_permission_dispatch::proposals::retained_turn(original) {
+        return Ok(None);
+    }
+    let Some(current) = db
+        .collection::<AssistantConversation>(COLLECTION_NAME)
+        .find_one(filter.clone())
+        .session(&mut *session)
+        .await?
+    else {
+        // A concurrent identical offer/claim already won. Preserve the normal
+        // idempotent no-match result without touching the replacement worker.
+        return Ok(None);
+    };
+    super::execution_permission_dispatch::proposals::fence_retained_settlement(
+        db, session, original,
+    )
+    .await?;
+    let turn = current
+        .active_turn
+        .as_ref()
+        .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+    if retained_recovery_error(&current).is_some() {
+        return Ok(Some(RetainedMaterial {
+            reply: None,
+            window: false,
+            unavailable: true,
+        }));
+    }
+    Ok(Some(RetainedMaterial {
+        reply: turn.reply.clone(),
+        window: turn
+            .restart_admission
+            .as_ref()
+            .is_some_and(|admission| admission.window.is_some()),
+        unavailable: false,
+    }))
+}
+
+async fn rebind_retained_material(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+    row: &mut AssistantConversation,
+    material: RetainedMaterial,
+) -> AppResult<()> {
+    if material.unavailable {
+        let changed = db.collection::<bson::Document>(COLLECTION_NAME)
+            .update_one(
+                WorkerFence::capture(row)?.filter(),
+                doc! {"$set": {"active_turn.restart_admission.retained_recovery_unavailable": true}, "$unset": {
+                    "active_turn.reply": "",
+                    "active_turn.restart_admission.window.input": "",
+                    "active_turn.restart_admission.window.input_context_version": "",
+                }},
+            ).session(&mut *session).await?;
+        if changed.matched_count != 1 {
+            return Err(crate::errors::AppError::AssistantTurnRequired);
+        }
+        let turn = row
+            .active_turn
+            .as_mut()
+            .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+        turn.reply = None;
+        let source = turn
+            .restart_admission
+            .as_mut()
+            .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+        source.retained_recovery_unavailable = true;
+        if let Some(window) = source.window.as_mut() {
+            window.input = None;
+            window.input_context_version = None;
+        }
+        return Ok(());
+    }
+    let active = row
+        .active_turn
+        .as_ref()
+        .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+    let mut set = doc! {};
+    let reply = material
+        .reply
+        .map(|mut reply| -> AppResult<_> {
+            reply.retained_authority =
+                super::execution_permission_dispatch::proposals::checkpoint_identity(row, active)?;
+            set.insert(
+                "active_turn.reply",
+                bson::to_bson(&reply)
+                    .map_err(|_| crate::errors::AppError::AssistantTurnRequired)?,
+            );
+            Ok(reply)
+        })
+        .transpose()?;
+    let window_proof = if material.window {
+        let proof = super::execution_permission_dispatch::proposals::window_identity(
+            row,
+            active,
+            &active
+                .restart_admission
+                .as_ref()
+                .and_then(|source| source.window.as_ref())
+                .ok_or(crate::errors::AppError::AssistantTurnRequired)?
+                .key,
+        )?;
+        set.insert(
+            "active_turn.restart_admission.window.retained_authority",
+            proof
+                .as_deref()
+                .ok_or(crate::errors::AppError::AssistantTurnRequired)?,
+        );
+        proof
+    } else {
+        None
+    };
+    if !set.is_empty() {
+        let changed = db
+            .collection::<bson::Document>(COLLECTION_NAME)
+            .update_one(WorkerFence::capture(row)?.filter(), doc! {"$set": set})
+            .session(&mut *session)
+            .await?;
+        if changed.matched_count != 1 {
+            return Err(crate::errors::AppError::AssistantTurnRequired);
+        }
+    }
+    let active = row
+        .active_turn
+        .as_mut()
+        .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+    active.reply = reply;
+    if let Some(window) = active
+        .restart_admission
+        .as_mut()
+        .and_then(|admission| admission.window.as_mut())
+    {
+        window.retained_authority = window_proof;
+    }
+    Ok(())
 }
 
 pub(crate) async fn claim_capacity(
@@ -529,18 +1047,25 @@ pub(crate) async fn claim_capacity(
         );
     }
     let collection = db.collection::<AssistantConversation>(COLLECTION_NAME);
+    let prior = retained_material(db, session, offered, &filter).await?;
     let change = collection
         .find_one_and_update(filter, doc! {"$set":fields})
         .return_document(mongodb::options::ReturnDocument::After);
-    let claimed = change.session(&mut *session).await?;
+    let mut claimed = change.session(&mut *session).await?;
+    if let (Some(row), Some(material)) = (claimed.as_mut(), prior) {
+        rebind_retained_material(db, session, row, material).await?;
+    }
     if let Some(active) = claimed.as_ref().and_then(|row| row.active_turn.as_ref()) {
-        if let (Some(source), Some(attempt)) =
-            (&active.restart_admission, &active.execution_attempt)
-        {
-            db.collection::<bson::Document>(super::assistant_service_execution::COLLECTION)
-                .update_one(doc! {"_id":&source.reply_id,"user_id":&offered.user_id,"conversation_id":&offered.id,"turn_id":&turn.turn_id,"kind":"model_attempt"},
-                    doc! {"$set":{"active":true,"claim_id":&attempt.claim_id,"expires_at":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::minutes(35))}})
-                .session(&mut *session).await?;
+        if active.restart_admission.is_some() && active.execution_attempt.is_some() {
+            super::assistant_service_execution::transfer_model_attempt_in_session(
+                db,
+                session,
+                offered,
+                claimed
+                    .as_ref()
+                    .ok_or(crate::errors::AppError::AssistantTurnRequired)?,
+            )
+            .await?;
         }
         audit(
             db,
@@ -590,3 +1115,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static FAIL_RECOVERY_READ: std::sync::Arc<std::sync::atomic::AtomicBool>; }

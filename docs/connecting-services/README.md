@@ -4,7 +4,7 @@ Connect a downstream API (OpenAI, Anthropic, GitHub, your private API) to NyxID 
 
 **The deliverable:** an `HTTP/1.1 200` response from your first proxied request.
 
-This guide works for **hosted** (`https://nyx.chrono-ai.fun`) and **self-host** (`http://localhost:3001`). It works for your first service and your tenth.
+This guide works for **hosted** (`https://nyxid.ai`) and **self-host** (`http://localhost:3001`). It works for your first service and your tenth.
 
 ## Two kinds of credential — don't mix them up
 

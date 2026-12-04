@@ -152,6 +152,10 @@ pub struct AssistantAgent {
     pub system_skill_overrides: BTreeMap<String, bool>,
     #[serde(default)]
     pub skill_metadata: BTreeMap<String, AgentSkillMetadata>,
+    #[serde(default)]
+    pub skillsets: Vec<super::ornn_skillset::SkillsetReference>,
+    #[serde(default)]
+    pub skillset_metadata: BTreeMap<String, super::ornn_skillset::SkillsetMetadata>,
     /// Includes revisions for services returned to all operations.
     #[serde(default)]
     pub operation_scope_revisions: BTreeMap<String, i64>,
@@ -171,6 +175,9 @@ pub struct AssistantAgent {
     /// Closed-reason notification timestamps; BSON datetimes, never guest text.
     #[serde(default)]
     pub guest_model_notices: std::collections::BTreeMap<String, bson::DateTime>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guest_approval_refusals:
+        BTreeMap<String, super::guest_approval_refusal::GuestApprovalRefusal>,
     /// Optional per-agent approval policy; absent inherits the owner's mode.
     #[serde(default)]
     pub access_mode_override: Option<super::assistant_settings::AccessMode>,

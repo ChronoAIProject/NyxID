@@ -10,7 +10,7 @@ import {
   type RegisterFormData,
 } from "@/schemas/auth";
 import { useLogin, useRegister } from "@/hooks/use-auth";
-import { ApiError } from "@/lib/api-client";
+import { api, ApiError } from "@/lib/api-client";
 import { openExternal } from "@/lib/navigation";
 import { resolveTrustedAuthReturnTo } from "@/lib/return-url";
 import {
@@ -31,6 +31,7 @@ import { AUTH_PROVIDER_ICONS } from "@/components/auth/provider-icons";
 import { LoginMethods } from "@/components/auth/login-methods";
 import { LoginProviderRow, SIGNIN_LIST_CLASS } from "@/components/auth/login-provider-row";
 import { useLoginAppearance } from "@/components/auth/signin-look";
+import { beginSkillSetupSso } from "@/lib/assistant/skill-template-handoff";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -79,14 +80,17 @@ const SOCIAL_ERROR_MESSAGES: Record<string, string> = {
   social_auth_conflict:
     "This social account is already linked elsewhere. Please use your original sign-in method or contact support.",
   social_auth_no_email:
-    "We couldn't retrieve an email address from your social account. Please ensure your email is public or use email/password sign-in.",
+    "Your provider did not share a verified email address. Verify an email address in your provider settings and allow NyxID to read it, then try again.",
   social_auth_deactivated:
     "Your account has been deactivated. Please contact support for assistance.",
   social_auth_registration_closed:
-    "No NyxID account found for this social login. Registration requires an invite code — please register with email and your invite code first, then sign in with your social account using the same email address to link it.",
+    "To create a NyxID account, choose Sign up, enter your invite code, and select your sign-in provider.",
   social_auth_failed: "Social sign-in failed. Please try again.",
   social_auth_exchange:
     "Social sign-in failed due to a temporary error. Please try again.",
+  invite_code_invalid: "Invalid invite code",
+  invite_code_deactivated: "Invite code has been deactivated",
+  invite_code_exhausted: "Invite code has been used up",
   invite_code_already_redeemed:
     "This invite code has already been redeemed with this account.",
 };
@@ -144,6 +148,7 @@ export function AuthFlow({
   const [panel, setPanel] = useState<AuthPanel>(
     initialPanel === 2 && !emailAuthEnabled ? 1 : initialPanel,
   );
+  const [startingSocial, setStartingSocial] = useState(false);
   const [inviteError, setInviteError] = useState(false);
   const [fadeOpacity, setFadeOpacity] = useState(1);
   const fadingRef = useRef(false);
@@ -291,14 +296,34 @@ export function AuthFlow({
   }
 
   // -- Register social login (passes invite code) --
-  function handleRegisterSocialLogin(providerId: string) {
-    if (!requireInviteCode()) return;
+  async function handleRegisterSocialLogin(providerId: string) {
+    if (startingSocial || !requireInviteCode()) return;
+    const code = inviteCode.trim().toUpperCase();
+    if (code) {
+      setStartingSocial(true);
+      try {
+        const { authorization_url } = await api.post<{ authorization_url: string }>(
+          `/auth/social/${encodeURIComponent(providerId)}`,
+          { invite_code: code, return_to: returnTo },
+        );
+        beginSkillSetupSso(returnTo);
+        openExternal(authorization_url);
+        return;
+      } catch (error) {
+        if (!(error instanceof ApiError) || (error.status !== 404 && error.status !== 405)) {
+          toast.error(translateUi("Social sign-in failed. Please try again."));
+          return;
+        }
+      } finally {
+        setStartingSocial(false);
+      }
+    }
     const params = new URLSearchParams();
     if (returnTo) params.set("return_to", returnTo);
-    const code = inviteCode.trim().toUpperCase();
     if (code) params.set("invite_code", code);
     const qs = params.toString();
     const url = `${window.location.origin}/api/v1/auth/social/${encodeURIComponent(providerId)}${qs ? `?${qs}` : ""}`;
+    beginSkillSetupSso(returnTo);
     void openExternal(url);
   }
 
@@ -323,10 +348,17 @@ export function AuthFlow({
           {socialError && (
             <div className="mb-4">
               <Notice testId="social-error">
-                {SOCIAL_ERROR_MESSAGES[socialError] ??
-                  translateUi("Social sign-in failed. Please try again.")}
+                {translateUi(SOCIAL_ERROR_MESSAGES[socialError] ?? "Social sign-in failed. Please try again.")}
               </Notice>
             </div>
+          )}
+
+          {publicConfig?.browser_sso_enabled && (
+            <AssistantButton asChild variant="quiet" className="mb-3 w-full">
+              <a href={`/api/v1/auth/browser-sso/start${returnTo ? `?return_to=${encodeURIComponent(returnTo)}` : ""}`}>
+                {translateUi("Continue with NyxID production")}
+              </a>
+            </AssistantButton>
           )}
 
           <LoginMethods
@@ -339,6 +371,7 @@ export function AuthFlow({
               const params = new URLSearchParams();
               if (returnTo) params.set("return_to", returnTo);
               const qs = params.toString();
+              beginSkillSetupSso(returnTo);
               void openExternal(`${window.location.origin}/api/v1/auth/social/${provider}${qs ? `?${qs}` : ""}`);
             }}
           >
@@ -507,7 +540,8 @@ export function AuthFlow({
                   key={provider.id}
                   icon={provider.icon}
                   label={provider.label}
-                  onClick={() => handleRegisterSocialLogin(provider.id)}
+                  disabled={startingSocial}
+                  onClick={() => void handleRegisterSocialLogin(provider.id)}
                 />
               ))}
 

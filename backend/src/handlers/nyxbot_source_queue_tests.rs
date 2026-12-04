@@ -1401,6 +1401,8 @@ fn verified_context(
     event: &NyxbotEvent,
 ) -> crate::models::assistant_conversation::ChannelTurnContext {
     crate::models::assistant_conversation::ChannelTurnContext {
+        source_message: None,
+        source_attachment_ids: Vec::new(),
         meta_grant: None,
         text_completeness: None,
         channel_guest: None,

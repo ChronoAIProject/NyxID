@@ -177,6 +177,7 @@ jobs:
           python3 .github/scripts/retry_incremental.py
           --log-file "$RUNNER_TEMP/clippy.log" --
           python3 .github/scripts/ci_resources.py clippy
+          python3 scripts/raw-aes/check.py dev
           cargo clippy --workspace --all-targets -- -D warnings
       - name: Release compile reserve before caching
         run: bash .github/scripts/prepare-backend-runner.sh --release
@@ -294,6 +295,52 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: resources-warm-features-${{ matrix.variant }}
+          path: ${{ runner.temp }}/nyxid-ci-resources
+          if-no-files-found: ignore
+          retention-days: 14
+
+  raw-aes-kms:
+    name: Warm raw AES KMS inventory
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 1
+      RUST_MIN_STACK: 8388608
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install system dependencies
+        timeout-minutes: 5
+        run: bash .github/scripts/install-linux-build-deps.sh
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+        with:
+          components: clippy
+      - uses: ./.github/actions/ci-rust-cache
+        id: rust-cache
+        with:
+          backend-reserve: 'true'
+          save-if: 'true'
+          shared-key: raw-aes-kms
+          incremental: 'true'
+      - name: Prepare backend memory reserve
+        run: bash .github/scripts/prepare-backend-runner.sh
+      - name: Check the feature-enabled server and its test targets
+        run: python3 .github/scripts/ci_resources.py raw-aes-kms python3 scripts/raw-aes/check.py kms
+      - name: Release compile reserve before caching
+        run: bash .github/scripts/prepare-backend-runner.sh --release
+      - name: Save incremental cache
+        if: success() && steps.rust-cache.outputs.save-enabled == 'true'
+        uses: ./.github/actions/ci-rust-incremental-save
+        with:
+          key: ${{ steps.rust-cache.outputs.incremental-key }}
+          path: ${{ steps.rust-cache.outputs.incremental-path }}
+      - name: Upload resource samples
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: resources-warm-raw-aes-kms
           path: ${{ runner.temp }}/nyxid-ci-resources
           if-no-files-found: ignore
           retention-days: 14

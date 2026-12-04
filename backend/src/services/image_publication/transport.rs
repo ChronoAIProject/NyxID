@@ -260,9 +260,10 @@ impl Transport<'_> {
         let (url, client) = super::super::proxy_destination::http::public_delivery(&upload.url)?;
         // The fixed adapter recipient is checked before selected BYO credential
         // injection. No catalog defaults, proxy identity or caller headers cross.
-        let mut request = client
-            .put(url)
-            .header(reqwest::header::CONTENT_TYPE, &guard.prepared.mime);
+        let mut request = client.put(url).header(
+            reqwest::header::CONTENT_TYPE,
+            adapter.upload_content_type(&guard.prepared.mime),
+        );
         for (name, value) in &upload.headers {
             if matches!(
                 name.to_ascii_lowercase().as_str(),

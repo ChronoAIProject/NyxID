@@ -1,7 +1,7 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useLayoutEffect, useRef } from "react";
-import { Link, Outlet } from "@tanstack/react-router";
+import { Link, Outlet, useLocation } from "@tanstack/react-router";
 import { Moon, Sun } from "lucide-react";
 import { GitHubButton } from "@/components/shared/github-button";
 import { NyxidIcon } from "@/components/brand/nyxid-icon";
@@ -11,6 +11,9 @@ import { useLogoHref } from "@/hooks/use-logo-href";
 import { useApplyTheme } from "@/hooks/use-theme";
 import { usePublicTheme, usePublicThemeElement } from "@/features/public-site/public-theme";
 import "@/components/auth/signin.css";
+import { skillSetupReturn } from "@/lib/assistant/skill-template-handoff";
+import { SkillTemplateAuthLayout } from "@/components/assistant/skill-template-preview";
+import "@/features/website-a/public-reading.css";
 
 /**
  * Sign-in and sign-up (DESIGN.md "Sign-in pages"): one screen holding a split card. The whole frame is the
@@ -18,6 +21,14 @@ import "@/components/auth/signin.css";
  * public day/night choice, which never changes the app's own theme preference.
  */
 export function AuthLayout() {
+  const search = useLocation({ select: (location) => location.searchStr });
+  const setup = skillSetupReturn(new URLSearchParams(search).get("return_to") ?? undefined);
+  return setup
+    ? <SkillTemplateAuthLayout slug={setup.skill}><Outlet /></SkillTemplateAuthLayout>
+    : <StandardAuthLayout />;
+}
+
+function StandardAuthLayout() {
   const { i18n } = useUiTranslation();
   useApplyTheme("assistant");
   const scope = useRef<HTMLDivElement>(null);

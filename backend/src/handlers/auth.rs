@@ -5,6 +5,7 @@ use axum::{
     body::Bytes,
     extract::{ConnectInfo, State},
     http::{HeaderMap, header},
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use validator::{Validate, ValidationError};
@@ -85,6 +86,7 @@ pub(crate) const REFRESH_TOKEN_COOKIE_NAME: &str = "nyx_refresh_token";
 const WEB_CLIENT_KIND: &str = "web";
 const MOBILE_CLIENT_KIND: &str = "mobile";
 const TOKEN_CLIENT_KIND: &str = "token";
+const CLI_CLIENT_KIND: &str = "cli";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AuthClientMode {
@@ -275,7 +277,26 @@ pub(crate) fn apply_browser_session_cookies(
             domain,
         ),
     )?;
+    // Readable presentation hint, scoped to this host even before cookie
+    // isolation is activated. It carries no authentication material.
+    append_set_cookie(response_headers, app_entry_hint_cookie(secure, false))?;
     clear_legacy_auth_cookies(response_headers, secure, domain)
+}
+
+fn app_entry_hint_cookie(secure: bool, clear: bool) -> String {
+    let name = if secure {
+        "__Host-nyx_app_hint"
+    } else {
+        "nyxid_app_hint"
+    };
+    let value = if clear { "" } else { "1" };
+    let max_age = if clear {
+        0
+    } else {
+        token_service::SESSION_TTL_SECS
+    };
+    let secure_flag = if secure { "; Secure" } else { "" };
+    format!("{name}={value}; Path=/; SameSite=Lax; Max-Age={max_age}{secure_flag}")
 }
 
 fn looks_like_browser_request(headers: &HeaderMap) -> bool {
@@ -300,6 +321,7 @@ pub(crate) fn resolve_auth_client_mode(
         }
         Some(client)
             if client.eq_ignore_ascii_case(MOBILE_CLIENT_KIND)
+                || client.eq_ignore_ascii_case(CLI_CLIENT_KIND)
                 || client.eq_ignore_ascii_case(TOKEN_CLIENT_KIND) =>
         {
             AuthClientMode::TokenClient
@@ -425,10 +447,6 @@ pub async fn register(
         None,
         None,
     );
-    if result.actually_created {
-        ensure_billing_wallet_after_user_create(&state, &result.user_id).await;
-    }
-
     let message = "Registration processed. You can now sign in.".to_string();
 
     // Telemetry: user.signed_up. Pre-auth path, so surface comes from
@@ -497,6 +515,37 @@ pub async fn register(
 /// Authenticate with email and password. If MFA is enabled, returns a
 /// 403 with mfa_required unless a valid mfa_code is provided.
 /// On success, sets HttpOnly cookies and returns the access token.
+pub async fn login_http(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<LoginRequest>,
+) -> AppResult<Response> {
+    let cookie_challenge = state.config.browser_sso.isolated_cookies
+        && resolve_auth_client_mode(&headers, body.client.as_deref())
+            == AuthClientMode::BrowserSession;
+    if cookie_challenge {
+        crate::mw::browser_cookies::require_frontend(&state.config, &headers, peer)?;
+    }
+    match login(State(state), ConnectInfo(peer), headers, Json(body)).await {
+        Ok(result) => Ok(result.into_response()),
+        Err(AppError::MfaRequired { session_token }) if cookie_challenge => {
+            let mut error = AppError::MfaRequired {
+                session_token: String::new(),
+            }
+            .response_body();
+            error.session_token = None;
+            let mut response = (axum::http::StatusCode::FORBIDDEN, Json(error)).into_response();
+            append_set_cookie(
+                response.headers_mut(),
+                super::mfa::mfa_challenge_cookie(&session_token, true, None),
+            )?;
+            Ok(crate::mw::browser_cookies::private_response(response))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -504,10 +553,8 @@ pub async fn login(
     Json(body): Json<LoginRequest>,
 ) -> AppResult<(HeaderMap, Json<LoginResponse>)> {
     body.validate()
-        .map_err(|e| AppError::ValidationError(e.to_string()))?;
-
+        .map_err(|error| AppError::ValidationError(error.to_string()))?;
     let user = auth_service::authenticate_user(&state.db, &body.email, &body.password).await?;
-
     finish_password_login(state, peer, headers, body, user).await
 }
 
@@ -519,6 +566,7 @@ pub(crate) async fn finish_password_login(
     user: crate::models::user::User,
 ) -> AppResult<(HeaderMap, Json<LoginResponse>)> {
     let mut mfa_completion = None;
+    let client_mode = resolve_auth_client_mode(&headers, body.client.as_deref());
     // Check MFA requirement
     if user.mfa_enabled {
         match &body.mfa_code {
@@ -605,7 +653,11 @@ pub(crate) async fn finish_password_login(
                 // The temp_token is hashed and stored in the database
                 // so the MFA step can be tied to a prior password verification.
                 let temp_token = crate::crypto::token::generate_random_token();
-                let temp_token_hash = crate::crypto::token::hash_token(&temp_token);
+                let temp_token_hash = token_service::mfa_challenge_hash(
+                    &temp_token,
+                    state.config.browser_sso.isolated_cookies
+                        && client_mode == AuthClientMode::BrowserSession,
+                );
 
                 // Store the MFA session as a short-lived session record
                 token_service::create_mfa_pending_session_for_password(
@@ -631,7 +683,6 @@ pub(crate) async fn finish_password_login(
     // before-the-match risked reporting "logged in" on a request that
     // later failed inside `create_session*`.
     let tele_login = TelemetryContext::pre_auth(&headers);
-    let client_mode = resolve_auth_client_mode(&headers, body.client.as_deref());
     let secure = state.config.use_secure_cookies();
     let domain = state.config.cookie_domain();
     let mut response_headers = HeaderMap::new();
@@ -655,7 +706,7 @@ pub(crate) async fn finish_password_login(
                 None
             };
             let session_mfa_assured = mfa_completion.is_some();
-            let session_result = token_service::create_session_with_transaction_and_assurance(
+            let session_result = token_service::create_browser_session(
                 &state.db,
                 &user.id,
                 ip.as_deref(),
@@ -665,6 +716,8 @@ pub(crate) async fn finish_password_login(
                     .map(|completion| &mut completion.transaction)
                     .or(password_transaction.as_mut()),
                 session_mfa_assured,
+                None,
+                state.config.browser_sso.isolated_cookies,
             )
             .await;
             let session = match session_result {
@@ -850,6 +903,7 @@ pub async fn logout(
         token_service::revoke_session(
             &state.db,
             &session_id.to_string(),
+            token_service::RevocationReason::Logout,
             Some(&state.mcp_sessions),
         )
         .await?;
@@ -876,6 +930,7 @@ pub async fn logout(
             .parse()
             .map_err(|_| AppError::Internal("Failed to build cookie header".to_string()))?,
     );
+    append_set_cookie(&mut response_headers, app_entry_hint_cookie(secure, true))?;
     response_headers.append(
         header::SET_COOKIE,
         clear_cookie(ACCESS_TOKEN_COOKIE_NAME, "/", secure, domain)
@@ -1138,9 +1193,11 @@ pub async fn change_password(
     {
         return Err(AppError::RateLimited);
     }
-    auth_service::change_password(
+    let current_session_id = user.session_id.map(|id| id.to_string());
+    let other_sessions_revoked = auth_service::change_password(
         &state.db,
         &user_id,
+        current_session_id.as_deref(),
         body.current_password,
         body.new_password,
     )
@@ -1149,14 +1206,17 @@ pub async fn change_password(
         state.db.clone(),
         Some(user_id),
         "password_changed".into(),
-        Some(serde_json::json!({ "sessions_retained": true })),
+        Some(serde_json::json!({
+            "current_session_retained": current_session_id.is_some(),
+            "other_sessions_revoked": other_sessions_revoked,
+        })),
         Some(ip.to_string()),
         extract_user_agent(&headers),
         None,
         None,
     );
     Ok(Json(ResetPasswordResponse {
-        message: "Password changed successfully. Existing sessions remain signed in.".into(),
+        message: "Password changed successfully. Other sessions have been signed out.".into(),
     }))
 }
 
@@ -1233,7 +1293,7 @@ pub async fn setup(
         None,
         None,
     );
-    ensure_billing_wallet_after_user_create(&state, &user_id).await;
+    record_billing_wallet_setup_after_user_create(&state, &user_id).await;
 
     tracing::info!(user_id = %user_id, email = %body.email, "Initial admin created via bootstrap");
 
@@ -1243,25 +1303,14 @@ pub async fn setup(
     }))
 }
 
-async fn ensure_billing_wallet_after_user_create(state: &AppState, user_id: &str) {
-    if !state.billing.billing_enabled() {
-        return;
-    }
-    if !state.billing.lago_configured() {
-        tracing::warn!(
-            user_id,
-            "Billing is enabled but Lago is not configured; new-user wallet provisioning skipped"
-        );
-        return;
-    }
-
-    if let Err(error) = state.billing.ensure_wallet(user_id).await {
-        tracing::warn!(
-            user_id,
-            error = %error,
-            "New-user billing wallet provisioning failed"
-        );
-    }
+async fn record_billing_wallet_setup_after_user_create(state: &AppState, user_id: &str) {
+    // Public/invited signup already committed its obligation with the user.
+    // Bootstrap and older writers also recover through durable discovery. All
+    // provider work belongs to the gated lifecycle worker, outside this request.
+    Box::pin(crate::services::billing::wallet_setup::after_human_login(
+        &state.db, user_id,
+    ))
+    .await;
 }
 
 /// POST /api/v1/auth/cli-token
@@ -1278,12 +1327,61 @@ pub async fn cli_token(
     auth_user: AuthUser,
     headers: HeaderMap,
     body: Bytes,
-) -> AppResult<Json<CliTokenResponse>> {
+) -> AppResult<impl IntoResponse> {
     super::login_client_context::require_first_party_human(&auth_user)?;
-    let client_ua = parse_cli_token_request_body(body)?.and_then(|body| body.client_ua);
+    let request = parse_cli_token_request_body(body)?;
+    let challenge = request
+        .as_ref()
+        .and_then(|body| body.code_challenge.as_deref());
+    let method = request
+        .as_ref()
+        .and_then(|body| body.code_challenge_method.as_deref());
+    if (challenge.is_some() || method.is_some())
+        && !(method == Some("S256")
+            && challenge.is_some_and(crate::services::mobile_social_service::valid_challenge))
+    {
+        return Err(AppError::ValidationError(
+            "Invalid CLI sign-in challenge".into(),
+        ));
+    }
+    let client_ua = request.as_ref().and_then(|body| body.client_ua.clone());
 
     let user_id_str = auth_user.user_id.to_string();
     let user_agent = resolve_cli_session_user_agent(client_ua, &headers);
+
+    if let Some(challenge) = challenge {
+        let prepared = token_service::prepare_derived_session_tokens(
+            &state.db,
+            &state.config,
+            &state.jwt_keys,
+            &user_id_str,
+            AuditIp::resolve(&headers, Some(peer), &state.config.trusted_proxy_ips)
+                .0
+                .as_deref(),
+            user_agent.as_deref(),
+            auth_user.derived_mfa_authority(),
+        )
+        .await?;
+        let code = crate::services::mobile_social_service::issue_code_for(
+            &state.db,
+            &state.encryption_keys,
+            prepared,
+            &user_id_str,
+            challenge,
+            crate::services::mobile_social_service::DeliveryPurpose::Cli,
+        )
+        .await?;
+        crate::services::billing::schedules::eligibility::after_human_login(
+            &state.db,
+            &user_id_str,
+        )
+        .await;
+        return Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({"code": code})),
+        )
+            .into_response());
+    }
 
     let tokens = token_service::create_derived_session_tokens(
         &state.db,
@@ -1300,10 +1398,14 @@ pub async fn cli_token(
 
     crate::services::billing::schedules::eligibility::after_human_login(&state.db, &user_id_str)
         .await;
-    Ok(Json(CliTokenResponse {
-        access_token: tokens.access_token,
-        refresh_token: tokens.refresh_token,
-    }))
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(CliTokenResponse {
+            access_token: tokens.access_token,
+            refresh_token: tokens.refresh_token,
+        }),
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize, Validate)]
@@ -1312,6 +1414,9 @@ pub struct CliTokenRequest {
     #[validate(length(max = 512, message = "CLI user-agent too long"))]
     #[validate(custom(function = "validate_cli_user_agent"))]
     pub client_ua: Option<String>,
+    /// Native callback delivery requires a caller-held S256 verifier.
+    pub code_challenge: Option<String>,
+    pub code_challenge_method: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1367,6 +1472,20 @@ mod tests {
             resolve_auth_client_mode(&headers, Some("mobile")),
             AuthClientMode::TokenClient
         );
+    }
+
+    #[test]
+    fn explicit_cli_client_preserves_token_mode_with_injected_browser_headers() {
+        for client in ["cli", "CLI", " Cli "] {
+            for name in [header::ORIGIN, header::REFERER] {
+                let mut headers = HeaderMap::new();
+                headers.insert(name, "https://app.example.com".parse().unwrap());
+                assert_eq!(
+                    resolve_auth_client_mode(&headers, Some(client)),
+                    AuthClientMode::TokenClient
+                );
+            }
+        }
     }
 
     #[test]
@@ -1437,6 +1556,8 @@ mod tests {
     fn cli_token_request_rejects_overlong_client_user_agent() {
         let body = CliTokenRequest {
             client_ua: Some("x".repeat(513)),
+            code_challenge: None,
+            code_challenge_method: None,
         };
 
         assert!(body.validate().is_err());
@@ -1446,6 +1567,8 @@ mod tests {
     fn cli_token_request_rejects_control_characters() {
         let body = CliTokenRequest {
             client_ua: Some("nyxid-cli/0.1.0\nspoof".to_string()),
+            code_challenge: None,
+            code_challenge_method: None,
         };
 
         assert!(body.validate().is_err());
@@ -1477,6 +1600,19 @@ mod tests {
         assert!(c.contains("Max-Age=3600"));
         assert!(c.contains("; Secure"));
         assert!(c.contains("Domain=.example.com"));
+    }
+
+    #[test]
+    fn app_entry_hint_is_readable_host_only_and_tracks_session_lifetime() {
+        let cookie = app_entry_hint_cookie(true, false);
+        assert!(cookie.starts_with("__Host-nyx_app_hint=1;"));
+        assert!(cookie.contains("; Secure"));
+        assert!(cookie.contains("; Path=/"));
+        assert!(cookie.contains(&format!("Max-Age={}", token_service::SESSION_TTL_SECS)));
+        assert!(!cookie.contains("HttpOnly"));
+        assert!(!cookie.contains("Domain="));
+        assert!(app_entry_hint_cookie(true, true).contains("Max-Age=0"));
+        assert!(app_entry_hint_cookie(false, false).starts_with("nyxid_app_hint=1;"));
     }
 
     #[test]

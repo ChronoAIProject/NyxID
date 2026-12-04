@@ -15,6 +15,15 @@ const ROOT = "/assistant/nyxagent";
 let fixture: NyxAgentHttpFixtures;
 let now: number;
 
+it("provides the live grant inventory shape for the preview Access editor", async () => {
+  const inventory = await call("GET", "/grant-services");
+  expect(inventory.body).toEqual({ services: [{ id: "github", slug: "github", label: "GitHub", executable: true, catalog_slug: "github" }] });
+  expect(getMockResponse("/saved-logins?available=true")).toEqual([]);
+  expect(getMockResponse("/service-preferences")).toEqual({ groups: [], version: 0, updated_at: null });
+  expect(getMockResponse("/triggers")).toEqual({ triggers: [] });
+
+});
+
 async function call(method: string, endpoint: string, body?: unknown) {
   const response = await fixture.handler({
     endpoint: `${ROOT}${endpoint}`,
@@ -382,4 +391,35 @@ describe("built-in skills HTTP fixtures", () => {
       window.history.replaceState(null, "", previous);
     }
   });
+});
+
+it("persists organization limits and applies them independently of personal capacity", async () => {
+  const listed = await call("GET","/settings/organizations");
+  expect(listed).toMatchObject({status:200,body:{organizations:[{org_id:"org-0001",can_edit:true,live_specialists:0,max_live_subagents:8}],max_live_subagents_limit:32}});
+  expect((await call("PUT","/settings/organizations/missing",{max_live_subagents:12})).status).toBe(404);
+  expect((await call("PUT","/settings/organizations/org-0001",{max_live_subagents:33})).status).toBe(400);
+  expect((await call("PUT","/settings/organizations/org-0001",{max_live_subagents:1,access_mode:"autopilot"})).status).toBe(400);
+  await call("PUT","/settings/organizations/org-0001",{max_live_subagents:0});
+  const request = {org:"org-0001",name:"org-helper",description:"Organization helper"};
+  expect(await call("POST","/agents",request)).toMatchObject({status:409,body:{message:expect.stringContaining("ChronoAI has reached its limit of live specialists (0)")}});
+  await call("PUT","/settings",{max_live_subagents:0});
+  await call("PUT","/settings/organizations/org-0001",{max_live_subagents:1});
+  expect((await call("POST","/agents",request)).status).toBe(201);
+  expect((await call("POST","/agents",{name:"personal-helper",description:"Helper"})).status).toBe(409);
+  fixture = new NyxAgentHttpFixtures();
+  expect(await call("GET","/settings/organizations")).toMatchObject({body:{organizations:[{max_live_subagents:1,live_specialists:1}]}});
+  const agents = assistantAgentListSchema.parse((await call("GET","/agents")).body).agents;
+  expect(agents.find((agent) => agent.name === "org-helper")).toMatchObject({owner_kind:"org",owner_id:"org-0001"});
+});
+
+it("persists approval, channel progress and call instructions independently in local fixtures", async () => {
+  const { researcher } = await agentIds();
+  await call("PATCH", `/agents/${researcher}`, { access_mode_override: "ask_every_time" });
+  await call("PATCH", `/agents/${researcher}`, { channel_checking_notice: true });
+  await call("PATCH", `/agents/${researcher}`, { voice_instructions: "Speak briefly" });
+  fixture = new NyxAgentHttpFixtures();
+  const { body } = await call("GET", `/agents/${researcher}`);
+  expect(body).toMatchObject({ agent: { access_mode_override: "ask_every_time", channel_checking_notice: true, voice_instructions: "Speak briefly" } });
+  await call("PATCH", `/agents/${researcher}`, { access_mode_override: null });
+  expect((await call("GET", `/agents/${researcher}`)).body).toMatchObject({ agent: { access_mode_override: null, channel_checking_notice: true, voice_instructions: "Speak briefly" } });
 });

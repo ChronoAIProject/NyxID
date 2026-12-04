@@ -990,6 +990,17 @@ async fn local_journey_free_http_cleanup_slot() {
         ResourceState::Stopping
     );
     j.kube.suspended.store(true, Ordering::SeqCst);
+    // The first incomplete stop observation reserves the next periodic attempt.
+    // Advance that durable window without sleeping through the fixture's clock.
+    let stopping = current(&j.f, id).await;
+    let due = j.f.db.collection::<Document>(OPERATIONS).update_one(
+        doc! {"_id":&stopping.active_operation_id,"action":"pause","terminal_at":bson::Bson::Null,"retry_count":1_i64},
+        doc! {"$set":{"next_attempt_at":bson::DateTime::from_chrono(Utc::now()-Duration::milliseconds(1))}},
+    ).await.unwrap();
+    assert_eq!(
+        due.matched_count, 1,
+        "one failed stop attempt schedules a retry"
+    );
     Box::pin(j.manager.tick()).await.unwrap();
     let paused = current(&j.f, id).await;
     assert_eq!(paused.resource_state, ResourceState::Paused);

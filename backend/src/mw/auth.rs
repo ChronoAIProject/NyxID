@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::crypto::jwt;
+#[cfg(test)]
 use crate::crypto::token::hash_token;
 use crate::errors::{AppError, AppResult, access_denial::CredentialType};
 use crate::models::api_key::{ApiKey, ApiKeyPurpose, COLLECTION_NAME as API_KEYS};
@@ -1746,10 +1747,16 @@ impl FromRequestParts<AppState> for AuthUser {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
 
-            let session_token = parse_cookie(cookie_header, SESSION_COOKIE_NAME);
+            let session_token = if state.config.browser_sso.isolated_cookies {
+                super::browser_cookies::unique_cookie(&parts.headers, super::browser_cookies::SESSION_COOKIE)
+            } else {
+                parse_cookie(cookie_header, SESSION_COOKIE_NAME)
+            };
 
             if let Some(token) = session_token {
-                let token_hash = hash_token(token);
+                let token_hash = crate::services::token_service::browser_session_hash(
+                    token, state.config.browser_sso.isolated_cookies,
+                );
 
                 let session = state
                     .db
@@ -1763,7 +1770,10 @@ impl FromRequestParts<AppState> for AuthUser {
                 }
 
                 match session {
-                    Some(sess) if sess.expires_at > chrono::Utc::now() => {
+                    Some(sess) if sess.expires_at > chrono::Utc::now()
+                        && state.config.browser_sso.cutover_at.is_none_or(|cutover|
+                            bson::DateTime::from_chrono(sess.created_at) > cutover
+                        ) => {
                         let user_id = Uuid::parse_str(&sess.user_id).map_err(|_| {
                             AppError::Internal("Invalid user_id in session".to_string())
                         })?;
@@ -1785,6 +1795,15 @@ impl FromRequestParts<AppState> for AuthUser {
                                     return Err(AppError::Unauthorized(
                                         "MFA verification required; sign in again".into(),
                                     ));
+                                }
+                                if let Some(binding) = &sess.federation {
+                                    crate::services::browser_sso_rp::authorize_session(
+                                        state, &sess, binding, &parts.method, request_path,
+                                        parts.headers.contains_key(header::UPGRADE),
+                                    ).await?;
+                                    parts.extensions.insert(
+                                        crate::services::browser_sso_rp::FederatedBrowserSession,
+                                    );
                                 }
                                 // Session-based auth uses an empty scope string.
                                 // RBAC-scoped claims (roles, groups) are only
@@ -2685,6 +2704,8 @@ mod tests {
             "/api/v1/integrations/openclaw/mappings",
             "/api/v1/billing/wallet",
             "/api/v1/billing/wallet/view",
+            "/api/v1/billing/profile",
+            "/api/v1/billing/invoices/invoice-id/pdf",
             "/api/v1/oracle/pools",
             "/api/v1/ownership/service/id/authorization",
             "/api/v1/ownership/service/id/destinations",
@@ -3666,6 +3687,7 @@ mod tests {
         let invite_nonce = "redeemable-org-invite-nonce-fixture";
         db.collection::<OrgInvite>(ORG_INVITES)
             .insert_one(OrgInvite {
+                targeted: None,
                 id: Uuid::new_v4().to_string(),
                 org_user_id: visible_org_id.to_string(),
                 nonce: invite_nonce.to_string(),
@@ -3830,6 +3852,10 @@ mod tests {
         let provider_id = Uuid::new_v4().to_string();
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(ProviderConfig {
+                apex_profile: None,
+                client_assertion: None,
+                client_signing_key_encrypted: None,
+                apex_api_key_encrypted: None,
                 secret_context_versions: Default::default(),
                 id: provider_id.clone(),
                 slug: "delegated-provider".to_string(),

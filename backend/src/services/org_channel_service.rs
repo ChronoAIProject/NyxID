@@ -23,6 +23,8 @@ pub(crate) mod guest_history;
 pub(crate) mod lifecycle;
 pub(crate) mod links;
 pub(crate) mod management;
+#[cfg(test)]
+pub(crate) mod partition_test_hooks;
 pub(crate) mod preview;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -401,6 +403,9 @@ pub(crate) async fn live_doc(
     filter: Document,
     fence: bool,
 ) -> AppResult<Document> {
+    #[cfg(test)]
+    let observe_partition =
+        partition_test_hooks::is_partition_lookup(db, collection, &filter, fence);
     let rows = db.collection::<Document>(collection);
     let found = if fence {
         rows.find_one_and_update(filter, doc! {"$inc":{"org_channel_fence":1_i64}})
@@ -409,6 +414,10 @@ pub(crate) async fn live_doc(
     } else {
         rows.find_one(filter).session(session).await?
     };
+    #[cfg(test)]
+    if observe_partition {
+        partition_test_hooks::partition_lookup_result(found.is_none());
+    }
     found.ok_or_else(denied)
 }
 
@@ -753,6 +762,10 @@ pub(crate) async fn conversation_access(
     db: &Database,
     row: &AssistantConversation,
 ) -> AppResult<Option<Arc<super::org_agent_service::RequestAccess>>> {
+    #[cfg(test)]
+    let projected = partition_test_hooks::project_conversation(db, row);
+    #[cfg(test)]
+    let row = projected.as_deref().unwrap_or(row);
     match origin(row) {
         Some(origin) => {
             let access = validate(

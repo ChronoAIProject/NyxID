@@ -8,6 +8,7 @@ export const runtimeConfigSchema = z.object({
     .url("API base URL must be a valid URL")
     .refine((value) => isHttpUrl(value, true), "API base URL must be an HTTP(S) origin")
     .transform((value) => new URL(value).origin),
+  browser_origin: z.string().url().refine((value) => isHttpUrl(value, true)).optional(),
   release_integrity: z.object({
     enabled: z.boolean(),
     manifest_url: z

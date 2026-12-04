@@ -1,3 +1,4 @@
+import { ErrorBanner } from "@/components/shared/error-banner";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useRef, useState } from "react";
@@ -200,10 +201,8 @@ export function SavedLoginsPage() {
       {logins.isLoading ? (
         <p role="status" className="type-body text-muted-foreground">{translateUi("Loading saved logins…")}</p>
       ) : null}
-      {logins.error ? (
-        <p role="alert" className="type-body text-stop">
-          {logins.error.message}
-        </p>
+      {logins.error || remove.error ? (
+        <ErrorBanner message={(logins.error ?? remove.error)?.message ?? translateUi("Saved logins could not be loaded.")} onRetry={logins.error ? () => void logins.refetch() : undefined} />
       ) : null}
       {empty ? (
         <div className={cn(ASSISTANT_BOX, "flex flex-col items-center gap-2 px-6 py-[34px] text-center")}>
@@ -265,7 +264,7 @@ export function SavedLoginsPage() {
         <KeyRound aria-hidden className="mt-px size-4 shrink-0 text-violet-deep" />
         <div className="space-y-1">
           <p>{translateUi("NyxID keeps these locked. Agents can use them to sign in, but nobody can read a password back, not even you.")}</p>
-          <p>{SAVED_LOGIN_RESIDUAL}</p>
+          <p>{translateUi(SAVED_LOGIN_RESIDUAL)}</p>
         </div>
       </div>
       <DialogPrimitive.Root

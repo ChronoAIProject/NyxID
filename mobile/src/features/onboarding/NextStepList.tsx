@@ -2,7 +2,7 @@ import { useAppLanguage } from "../../i18n/LanguageProvider";
 import { onboardingText } from "../../../../shared/onboardingCopy";
 import { useState } from "react";
 import { NextStepConnect } from "./NextStepConnect";
-import { Feather } from "@expo/vector-icons";
+import Feather from "@expo/vector-icons/Feather";
 import { Pressable, StyleSheet, useWindowDimensions, View } from "react-native";
 import { Label } from "../../components/workspace/WorkspaceUI";
 import { useTheme } from "../../theme/ThemeContext";

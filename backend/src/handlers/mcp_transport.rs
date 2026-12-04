@@ -142,6 +142,21 @@ fn tool_failure(response: &Response) -> Option<crate::models::assistant_conversa
     })
 }
 
+#[derive(Clone)]
+struct ProviderDetail(String);
+
+fn activity_failure(
+    response: &Response,
+) -> Option<crate::models::assistant_conversation::ActivityFailure> {
+    Some(crate::models::assistant_conversation::ActivityFailure {
+        classification: tool_failure(response)?,
+        provider_detail: response
+            .extensions()
+            .get::<ProviderDetail>()
+            .map(|detail| detail.0.clone()),
+    })
+}
+
 fn result_digest(value: &serde_json::Value) -> ToolResultDigest {
     ToolResultDigest(crate::services::assistant_continuation::canonical_digest(
         value,
@@ -256,7 +271,7 @@ fn operation_access_failure(
     request_id: Option<serde_json::Value>,
     error: &crate::errors::AppError,
 ) -> Response {
-    let response = tool_result(request_id, &error.to_string(), true);
+    let response = tool_result(request_id, &error.public_message(), true);
     if matches!(error, crate::errors::AppError::ApiKeyScopeForbidden(_)) {
         guest_service_failure(auth, GuestServiceFailure::GuestOperationDenied, response)
     } else {
@@ -269,7 +284,12 @@ fn concurrency_limited_response(id: Option<serde_json::Value>) -> Response {
     let mut response = rpc_error(
         id,
         -32000,
-        &format!("{} ({}): {error}", error.error_key(), error.error_code()),
+        &format!(
+            "{} ({}): {}",
+            error.error_key(),
+            error.error_code(),
+            error.public_message()
+        ),
     );
     *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
     response.headers_mut().insert(
@@ -283,7 +303,12 @@ fn request_body_too_large_tool_result(
     id: Option<serde_json::Value>,
     error: &crate::errors::AppError,
 ) -> Response {
-    let message = format!("{} ({}): {error}", error.error_key(), error.error_code());
+    let message = format!(
+        "{} ({}): {}",
+        error.error_key(),
+        error.error_code(),
+        error.public_message()
+    );
     tool_result(id, &message, true)
 }
 
@@ -366,6 +391,7 @@ fn classify_service_tool_response(
     response: &mut Response,
     is_policy_refusal: bool,
     failure: Option<crate::models::assistant_conversation::ToolFailure>,
+    provider_detail: Option<String>,
 ) {
     if is_policy_refusal {
         response
@@ -374,6 +400,9 @@ fn classify_service_tool_response(
         response.extensions_mut().insert(ToolOutcome::PolicyRefusal);
     } else if let Some(failure) = failure {
         response.extensions_mut().insert(failure);
+        if let Some(detail) = provider_detail {
+            response.extensions_mut().insert(ProviderDetail(detail));
+        }
     }
 }
 
@@ -560,9 +589,9 @@ async fn service_tool_content(
     if guest_downstream_error {
         GuestServiceFailure::DownstreamHttpError.record(Stage::Mcp, Some(status));
     }
-    let Some(media) = response.media.filter(|_| !is_error) else {
+    let Some(media) = response.media.as_ref().filter(|_| !is_error) else {
         let text = if is_error {
-            format!("Error ({status}): {}", response.text)
+            response.service_error_text()
         } else {
             let evidence = auth.chat.as_ref().and_then(|_| {
                 response.resources.as_ref().and_then(|read| {
@@ -1914,17 +1943,11 @@ pub async fn mcp_post(
         }
 
         "notifications/initialized" => {
-            if let Ok(sid) = require_session(&headers) {
-                match state.mcp_sessions.touch(&sid).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return session_not_found(request.id);
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "Failed to persist MCP session activity");
-                        return rpc_error(request.id, -32603, "Internal error");
-                    }
-                }
+            if let Ok(sid) = require_session(&headers)
+                && let Err(response) =
+                    validate_session(&state, &sid, &user_id, request.id.clone()).await
+            {
+                return response;
             }
             StatusCode::ACCEPTED.into_response()
         }
@@ -2525,6 +2548,17 @@ async fn handle_tools_list(
             code = error.error_code(),
             "Failed to filter connector tools"
         );
+        return rpc_error(request.id.clone(), -32603, "Failed to load tools");
+    }
+    if let Err(error) = crate::services::lark_base_attachment_read::filter_discovery(
+        &state.db,
+        auth.attachment_chat(),
+        &auth.assistant_operation_scopes,
+        &mut services,
+    )
+    .await
+    {
+        tracing::warn!(code = error.error_code(), "Failed to filter Lark reader");
         return rpc_error(request.id.clone(), -32603, "Failed to load tools");
     }
     crate::services::agent_operation_scope_service::filter_catalog(
@@ -3250,7 +3284,7 @@ async fn handle_tools_call_inner(
     }
     lark_diagnostics::decorate_current(&mut response);
     if let Some((chat, id)) = activity {
-        let failure = tool_failure(&response);
+        let failure = activity_failure(&response);
         let _ = crate::services::assistant_nyxagent::activity_finished_for_turn(
             &state.db,
             &chat.user_id,
@@ -3308,7 +3342,7 @@ async fn dispatch_tools_call(
         let known_account_tool = tool_name.strip_prefix("nyxid__").is_some_and(|name| {
             crate::services::assistant_account_tools::TOOL_NAMES.contains(&name)
                 || crate::services::assistant_team_tools::TOOL_NAMES.contains(&name)
-                || crate::services::assistant_team_tools::AGENT_TOOL_NAMES.contains(&name)
+                || crate::services::assistant_team_tools::is_agent_tool(name)
         });
         let _ = audit_service::log_actor_event(
             state.db.clone(),
@@ -3350,7 +3384,7 @@ async fn dispatch_tools_call(
             && !(tool_name == crate::services::assistant_tool_result_service::TOOL_NAME
                 && retained_results::chat(auth).is_some())
         {
-            return guest_refused(request.id.clone());
+            return guest_refused_for_tool(tool_name, request.id.clone());
         }
     } else if let Some(refused) = guest_tool_refusal(auth, tool_name, request.id.clone()) {
         return refused;
@@ -3370,6 +3404,15 @@ async fn dispatch_tools_call(
             state,
             auth,
             tool_name,
+            &arguments,
+            request.id.clone(),
+        ))
+        .await;
+    }
+    if tool_name == crate::services::zoho_lark_transfer::chat::TOOL {
+        return Box::pin(handle_archive_zoho(
+            state,
+            auth,
             &arguments,
             request.id.clone(),
         ))
@@ -3796,7 +3839,7 @@ async fn handle_resource_get(
     .await
     {
         Ok(row) => row,
-        Err(error) => return tool_result(request_id, &error.to_string(), true),
+        Err(error) => return tool_result(request_id, &error.public_message(), true),
     };
     let tool_name = row.source.tool_name.clone();
     let mut source_arguments = row.arguments.clone();
@@ -4178,7 +4221,9 @@ fn dispatch_service_tool<'a>(
                 .await
                 {
                     Ok(watch) => Some(watch),
-                    Err(error) => return tool_result(request.id.clone(), &error.to_string(), true),
+                    Err(error) => {
+                        return tool_result(request.id.clone(), &error.public_message(), true);
+                    }
                 }
             } else {
                 None
@@ -4193,7 +4238,7 @@ fn dispatch_service_tool<'a>(
             if let Err(error) =
                 crate::services::assistant_resource_service::require_live(&state.db, chat).await
             {
-                return tool_result(request.id.clone(), &error.to_string(), true);
+                return tool_result(request.id.clone(), &error.public_message(), true);
             }
             prepared.bind_resource(row.source.clone());
         }
@@ -4278,7 +4323,7 @@ fn dispatch_service_tool<'a>(
                 }
                 return tool_failure_with_diagnostic(
                     request.id.clone(),
-                    &format!("Tool execution failed: {e}"),
+                    &format!("Tool execution failed: {}", e.public_message()),
                     diagnostic.as_ref(),
                 );
             }
@@ -4309,6 +4354,7 @@ fn dispatch_service_tool<'a>(
         }
 
         let concurrency = response.concurrency.take();
+        let provider_detail = response.provider_detail.take();
         let is_policy_refusal = response.is_policy_refusal();
         let (content, is_error, failure) = if is_policy_refusal {
             if let (Some((row, output)), Some(chat)) = (&resource, auth.chat.as_ref())
@@ -4340,7 +4386,7 @@ fn dispatch_service_tool<'a>(
             match result {
                 Ok(content) => (content, false, None),
                 Err(error) => (
-                    vec![serde_json::json!({"type":"text","text":error.to_string()})],
+                    vec![serde_json::json!({"type":"text","text":error.public_message()})],
                     true,
                     Some(crate::models::assistant_conversation::ToolFailure {
                         reason: None,
@@ -4365,7 +4411,11 @@ fn dispatch_service_tool<'a>(
             .await;
         }
         let (content, business_digest) =
-            box_tool_future(|| retained_results::project(state, auth, content, is_error)).await;
+            if crate::services::lark_base_attachment_read::candidate(endpoint) {
+                (content, None)
+            } else {
+                box_tool_future(|| retained_results::project(state, auth, content, is_error)).await
+            };
         let mut result = content_result_with_diagnostic(
             request.id.clone(),
             content,
@@ -4375,7 +4425,7 @@ fn dispatch_service_tool<'a>(
         if let Some(digest) = business_digest {
             result.extensions_mut().insert(digest);
         }
-        classify_service_tool_response(&mut result, is_policy_refusal, failure);
+        classify_service_tool_response(&mut result, is_policy_refusal, failure, provider_detail);
         match concurrency {
             Some(lease) => lease.hold_response(result),
             None => result,
@@ -4540,7 +4590,7 @@ async fn authorize_mcp_tool_operation(
     .map_err(|e| {
         tool_result(
             request_id.clone(),
-            &format!("Approval check failed: {e}"),
+            &format!("Approval check failed: {}", e.public_message()),
             true,
         )
     })?;
@@ -4585,13 +4635,14 @@ async fn authorize_mcp_operation(
             auth.auth_method == AuthMethod::Session,
             target.is_auto_connected,
             auth.chat.as_ref(),
+            auth.api_key_id.as_deref(),
         )
     })
     .await
     .map_err(|e| {
         tool_result(
             request_id.clone(),
-            &format!("Approval check failed: {e}"),
+            &format!("Approval check failed: {}", e.public_message()),
             true,
         )
     })?;
@@ -4605,7 +4656,20 @@ async fn authorize_mcp_operation(
     let pending = match approval_outcome {
         // An approval the owner granted for their own requests is theirs: a
         // guest in the same chat shares the chat's key, not the approval.
-        approval_service::ApprovalOutcome::Allowed { required: true } if guest_turn(auth) => {
+        approval_service::ApprovalOutcome::Allowed { required: true }
+        | approval_service::ApprovalOutcome::NeedsApproval(_)
+            if guest_turn(auth) =>
+        {
+            Box::pin(crate::services::guest_approval_refusal_service::record(
+                &state.db,
+                auth.chat.as_ref(),
+                target.connection_id.as_deref(),
+                &target.service_id,
+                &target.service_name,
+                operation,
+                &approval_outcome,
+            ))
+            .await;
             return Err(guest_service_failure(
                 auth,
                 GuestServiceFailure::ApprovalRequired,
@@ -4626,6 +4690,7 @@ async fn authorize_mcp_operation(
                         catalog: target.service_id,
                         descriptor: operation.clone(),
                         auto_connected: target.is_auto_connected,
+                        api_key_id: auth.api_key_id.clone(),
                     },
                 ));
             }
@@ -4636,15 +4701,6 @@ async fn authorize_mcp_operation(
                 auth,
                 GuestServiceFailure::ApprovalDenied,
                 tool_result(request_id, "Operation denied by approval policy", true),
-            ));
-        }
-        // Nobody but the owner asks the owner to approve: a guest's request
-        // would look like the owner's own.
-        approval_service::ApprovalOutcome::NeedsApproval(_) if guest_turn(auth) => {
-            return Err(guest_service_failure(
-                auth,
-                GuestServiceFailure::ApprovalRequired,
-                guest_refused(request_id),
             ));
         }
         approval_service::ApprovalOutcome::NeedsApproval(pending) => pending,
@@ -4680,19 +4736,21 @@ async fn wait_for_mcp_approval(
         pending,
     )
     .await
-    .map_err(|e| format!("Approval check failed: {e}"))?;
+    .map_err(|e| format!("Approval check failed: {}", e.public_message()))?;
     let timeout_recipient = notify_user_ids
         .first()
         .cloned()
         .ok_or_else(|| "Approval recipient list unexpectedly empty".to_owned())?;
     let channel = notification_service::get_or_create_channel(&state.db, &timeout_recipient)
         .await
-        .map_err(|e| format!("Approval channel lookup failed: {e}"))?;
+        .map_err(|e| format!("Approval channel lookup failed: {}", e.public_message()))?;
     let timeout_secs = channel.approval_timeout_secs;
     let mut request_operation = approval_service::ApprovalRequestOperation::from_descriptor(
         operation,
         pending.resolution.grant_scope.clone(),
     );
+    request_operation.fresh_decision = pending.resolution.fresh_decision;
+    request_operation.caller_api_key_id = auth.api_key_id.clone();
     request_operation.org_policy = pending.resolution.policy_stamp();
     request_operation.assistant_group = crate::services::org_group_service::approval_binding(
         &state.db,
@@ -4711,7 +4769,7 @@ async fn wait_for_mcp_approval(
         timeout_secs,
     )
     .await
-    .map_err(|e| format!("Approval check failed: {e}"))?;
+    .map_err(|e| format!("Approval check failed: {}", e.public_message()))?;
     let approval_request = approval_service::create_approval_request(
         &state.db,
         &state.config,
@@ -4759,6 +4817,19 @@ async fn wait_for_mcp_approval(
                 approval_service::wait_failure_result(error, &req_id, &state.config.frontend_url);
             outcome.to_string()
         })?;
+    approval_service::recheck_after_decision(
+        &state.db,
+        &auth.effective_approval_owner_user_id(),
+        &target.service_owner_user_id,
+        &target.service_id,
+        operation,
+        target.is_auto_connected,
+        auth.api_key_id.as_deref(),
+        &approval_request.approval_mode,
+    )
+    .await
+    .map_err(|error| error.public_message())?;
+
     if let Some(chat) = auth.chat.as_ref() {
         crate::services::assistant_activity_decision::approval(
             &state.db,
@@ -4889,6 +4960,15 @@ fn guest_refused(request_id: Option<serde_json::Value>) -> Response {
     )
 }
 
+fn guest_refused_for_tool(name: &str, request_id: Option<serde_json::Value>) -> Response {
+    native_team_tool_result(
+        request_id,
+        name,
+        &crate::services::assistant_acknowledgement_service::guest_refusal(),
+        true,
+    )
+}
+
 /// Refuse a tool a guest turn may not call. NyxBot holds every service of
 /// the owner, so its guest turns call no tools at all; a specialist's guest
 /// turns may discover and read within its grants.
@@ -4899,14 +4979,14 @@ fn guest_tool_refusal(
 ) -> Option<Response> {
     let chat = auth.chat.as_ref().filter(|chat| chat.guest)?;
     if chat.is_orchestrator() {
-        return Some(tool_result(
+        return Some(native_team_tool_result(
             request_id,
-            &crate::services::assistant_acknowledgement_service::orchestrator_guest_refusal()
-                .to_string(),
+            tool_name,
+            &crate::services::assistant_acknowledgement_service::orchestrator_guest_refusal(),
             true,
         ));
     }
-    (!guest_tool_allowed(tool_name)).then(|| guest_refused(request_id))
+    (!guest_tool_allowed(tool_name)).then(|| guest_refused_for_tool(tool_name, request_id))
 }
 
 /// Refuse a guest's service call beyond what the owner lets guests do with
@@ -5244,7 +5324,7 @@ fn permission_admission_failure(
         );
         tool_result(id, &result.to_string(), true)
     } else {
-        tool_result(id, &error.to_string(), true)
+        tool_result(id, &error.public_message(), true)
     }
 }
 
@@ -5308,6 +5388,42 @@ fn native_team_tool_result(
     value: &serde_json::Value,
     is_error: bool,
 ) -> Response {
+    if is_error
+        && matches!(
+            name,
+            "nyxid__set_agent_operations" | "nyxid__request_agent_operations"
+        )
+    {
+        use crate::errors::operation_scope::ScopeReason;
+        let mut refusal = value.clone();
+        let reason = serde_json::from_value::<ScopeReason>(refusal["details"]["reason"].clone())
+            .unwrap_or_else(|_| ScopeReason::for_refusal(&refusal));
+        if refusal["error"] == "conflict" {
+            refusal["instructions"] = serde_json::json!(
+                "Read get_agent_operations again without a cursor. Review the current selection and revision before submitting a new change."
+            );
+        }
+        if !refusal["message"].is_string() {
+            refusal["message"] = refusal
+                .get("instructions")
+                .cloned()
+                .unwrap_or_else(|| reason.to_string().into());
+        }
+        // Card outcomes carry their own state, review instructions and retry arguments.
+        if refusal["acknowledgement_id"].is_string() {
+            return tool_result(request_id, &refusal.to_string(), true);
+        }
+        refusal["details"]["reason"] = serde_json::json!(reason);
+        let mut response = tool_result(request_id, &refusal.to_string(), true);
+        response
+            .extensions_mut()
+            .insert(crate::models::assistant_conversation::ToolFailure {
+                kind: "tool_error".into(),
+                reason: refusal["details"]["reason"].as_str().map(str::to_owned),
+                status: None,
+            });
+        return response;
+    }
     let mut response = tool_result(request_id, &value.to_string(), is_error);
     if name == "nyxid__remember" && value["details"]["failed_activity_id"].is_string() {
         // The reference identifies this activity, so identical rejections
@@ -5396,10 +5512,15 @@ async fn handle_account_tool(
     request_id: Option<serde_json::Value>,
 ) -> Response {
     if guest_turn(auth) {
-        return guest_refused(request_id);
+        return guest_refused_for_tool(name, request_id);
     }
     let Ok(user_id) = uuid::Uuid::parse_str(&auth.user_id) else {
-        return tool_result(request_id, "{\"error\":\"unauthorized\"}", true);
+        return native_team_tool_result(
+            request_id,
+            name,
+            &serde_json::json!({"error":"unauthorized"}),
+            true,
+        );
     };
     let user = auth::AuthUser {
         execution_enrolled: false,
@@ -5457,9 +5578,10 @@ async fn handle_account_tool(
     }
     if crate::services::assistant_team_tools::is_team_tool(name) {
         let Some(chat) = auth.chat.as_ref() else {
-            return tool_result(
+            return native_team_tool_result(
                 request_id,
-                "{\"error\":\"conversation_key_required\"}",
+                name,
+                &serde_json::json!({"error":"conversation_key_required"}),
                 true,
             );
         };
@@ -5482,6 +5604,32 @@ async fn handle_account_tool(
         super::assistant_team::permission_requested(state, chat, request).await;
     }
     tool_result(request_id, &result.value.to_string(), result.is_error)
+}
+
+async fn handle_archive_zoho(
+    state: &AppState,
+    auth: &McpAuthContext,
+    args: &serde_json::Value,
+    id: Option<serde_json::Value>,
+) -> Response {
+    use crate::services::zoho_lark_transfer::chat;
+    let outcome = async {
+        let user = build_permission_dispatch_auth(auth, auth.api_key_credential_id.clone())?;
+        Box::pin(chat::execute(state, &user, args)).await
+    }
+    .await;
+    match outcome {
+        Ok(chat::ResultBody::Card(card)) => tool_result(id, &card.to_string(), true),
+        Ok(chat::ResultBody::Receipt(receipt)) => {
+            tool_result(id, &serde_json::json!(receipt).to_string(), false)
+        }
+        Err(error) => tool_result(
+            id,
+            &serde_json::json!({"error":error.error_key(),"message":error.response_body().message})
+                .to_string(),
+            true,
+        ),
+    }
 }
 
 async fn handle_artifact_delivery(
@@ -5846,7 +5994,7 @@ async fn handle_meta_call_tool(
         let retained_read = tool_name == crate::services::assistant_tool_result_service::TOOL_NAME
             && retained_results::chat(auth).is_some();
         if (!guest_sheets_tool_name(tool_name) && !retained_read) || result_query.is_some() {
-            return guest_refused(request_id);
+            return guest_refused_for_tool(tool_name, request_id);
         }
     }
 
@@ -5854,6 +6002,9 @@ async fn handle_meta_call_tool(
         update_activity_label(state, auth, tool_name).await;
     }
 
+    if tool_name == crate::services::zoho_lark_transfer::chat::TOOL {
+        return Box::pin(handle_archive_zoho(state, auth, &inner_args, request_id)).await;
+    }
     if crate::services::machine_tools::is_tool(tool_name) {
         return handle_machine_tool(state, auth, tool_name, inner_args, request_id).await;
     }
@@ -6174,7 +6325,9 @@ async fn handle_meta_call_tool(
             .await
             {
                 Ok(watch) => Some(watch),
-                Err(error) => return tool_result(request_id.clone(), &error.to_string(), true),
+                Err(error) => {
+                    return tool_result(request_id.clone(), &error.public_message(), true);
+                }
             }
         } else {
             None
@@ -6259,7 +6412,7 @@ async fn handle_meta_call_tool(
             }
             return tool_failure_with_diagnostic(
                 request_id,
-                &format!("Tool execution failed: {e}"),
+                &format!("Tool execution failed: {}", e.public_message()),
                 diagnostic.as_ref(),
             );
         }
@@ -6291,6 +6444,7 @@ async fn handle_meta_call_tool(
     }
 
     let concurrency = response.concurrency.take();
+    let provider_detail = response.provider_detail.take();
     let is_policy_refusal = response.is_policy_refusal();
     let (content, is_error, failure) =
         box_tool_future(|| service_tool_content(state, auth, tool_name, response, result_query))
@@ -6314,7 +6468,11 @@ async fn handle_meta_call_tool(
     }
 
     let (content, business_digest) =
-        box_tool_future(|| retained_results::project(state, auth, content, is_error)).await;
+        if crate::services::lark_base_attachment_read::candidate(endpoint) {
+            (content, None)
+        } else {
+            box_tool_future(|| retained_results::project(state, auth, content, is_error)).await
+        };
     // Embed tools/list_changed inline for SSE-capable clients
     let mut result = if changed && client_accepts_sse {
         content_result_with_notifications_and_diagnostic(
@@ -6333,7 +6491,7 @@ async fn handle_meta_call_tool(
     if let Some(digest) = business_digest {
         result.extensions_mut().insert(digest);
     }
-    classify_service_tool_response(&mut result, is_policy_refusal, failure);
+    classify_service_tool_response(&mut result, is_policy_refusal, failure, provider_detail);
     match concurrency {
         Some(lease) => lease.hold_response(result),
         None => result,
@@ -6350,6 +6508,9 @@ async fn chat_native_definitions(
     chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
 ) -> Vec<mcp_service::McpToolDefinition> {
     let mut tools = Box::pin(machine_discovery_definitions(state, chat)).await;
+    if crate::services::zoho_lark_transfer::chat::available(chat) {
+        tools.push(crate::services::zoho_lark_transfer::chat::definition());
+    }
     tools.push(crate::services::assistant_upload_service::definition());
     tools.push(crate::services::assistant_upload_service::list_definition());
     tools.push(crate::services::assistant_nyxagent::conversation_history_definition());
@@ -6657,7 +6818,7 @@ async fn unavailable_tool_result(
         .await
         .ok()?;
     Some(tool_result(request_id, &serde_json::json!({
-        "error": error.error_key(), "error_code": error.error_code(), "message": error.to_string(),
+        "error": error.error_key(), "error_code": error.error_code(), "message": error.public_message(),
     }).to_string(), true))
 }
 
@@ -6690,6 +6851,13 @@ async fn load_all_services_for_meta_tools(
     crate::services::image_publication::filter_discovery(
         &state.db,
         auth.chat.as_ref(),
+        &mut services,
+    )
+    .await?;
+    crate::services::lark_base_attachment_read::filter_discovery(
+        &state.db,
+        auth.attachment_chat(),
+        &auth.assistant_operation_scopes,
         &mut services,
     )
     .await?;
@@ -6978,7 +7146,7 @@ async fn handle_meta_connect(
     }
     let catalog = match resolved {
         Some(Ok(catalog)) => Some(catalog),
-        Some(Err(error)) => return tool_result(request_id, &error.to_string(), true),
+        Some(Err(error)) => return tool_result(request_id, &error.public_message(), true),
         None => None,
     };
     let service_id = match catalog.as_ref() {
@@ -7009,7 +7177,7 @@ async fn handle_meta_connect(
     let credential_label = arguments.get("credential_label").and_then(|l| l.as_str());
     let scopes = match mcp_service::parse_connect_scopes(arguments.get("scopes")) {
         Ok(scopes) => scopes,
-        Err(error) => return tool_result(request_id, &error.to_string(), true),
+        Err(error) => return tool_result(request_id, &error.public_message(), true),
     };
 
     if credential.is_none_or(|value| value.trim().is_empty()) {
@@ -7430,7 +7598,7 @@ async fn handle_mcp_ssh_exec(
         .await
         {
             Ok(row) => row,
-            Err(error) => return tool_result(request_id, &error.to_string(), true),
+            Err(error) => return tool_result(request_id, &error.public_message(), true),
         }
     } else {
         let id = match resolve_ssh_service_id(&state.db, &auth.user_id, service_ref).await {
@@ -7449,7 +7617,13 @@ async fn handle_mcp_ssh_exec(
     // Get SSH config
     let ssh_svc = match ssh_service::get_ssh_service(&state.db, &service_id).await {
         Ok(svc) => svc,
-        Err(e) => return tool_result(request_id, &format!("SSH service error: {e}"), true),
+        Err(e) => {
+            return tool_result(
+                request_id,
+                &format!("SSH service error: {}", e.public_message()),
+                true,
+            );
+        }
     };
 
     if auth.chat.is_some()
@@ -7504,7 +7678,13 @@ async fn handle_mcp_ssh_exec(
 
     let service = match fetch_service(state, &service_id).await {
         Ok(service) => service,
-        Err(e) => return tool_result(request_id, &format!("SSH service error: {e}"), true),
+        Err(e) => {
+            return tool_result(
+                request_id,
+                &format!("SSH service error: {}", e.public_message()),
+                true,
+            );
+        }
     };
     let operation = operation_descriptor::build_ssh_descriptor(
         operation_descriptor::SshOperationKind::Exec,
@@ -7540,12 +7720,12 @@ async fn handle_mcp_ssh_exec(
     };
 
     if let Err(error) = super::ssh_exec::check_dangerous_command(command) {
-        return tool_result(request_id, &error.to_string(), true);
+        return tool_result(request_id, &error.public_message(), true);
     }
     let decision=match crate::services::assistant_native_execution::ssh_gate(state,auth.chat.as_ref(),&connection,&ssh_svc,
         &serde_json::json!({"command":command,"principal":resolved_principal,"timeout_secs":timeout_secs,
             "acknowledgement_id":arguments.get("acknowledgement_id")})).await {
-        Ok(value)=>value,Err(error)=>return tool_result(request_id,&error.to_string(),true),
+        Ok(value)=>value,Err(error)=>return tool_result(request_id,&error.public_message(),true),
     };
     if let Some(refusal) = decision.refusal {
         return tool_result(request_id, &refusal.to_string(), true);
@@ -7614,7 +7794,11 @@ async fn handle_mcp_ssh_exec(
         Err(crate::errors::AppError::ServiceConcurrencyLimited) => {
             return concurrency_limited_response(request_id);
         }
-        Err(e) => tool_result(request_id, &format!("SSH exec failed: {e}"), true),
+        Err(e) => tool_result(
+            request_id,
+            &format!("SSH exec failed: {}", e.public_message()),
+            true,
+        ),
     };
     match concurrency {
         Some(lease) => lease.hold_response(response),
@@ -7737,7 +7921,7 @@ async fn resolve_ssh_service_id(
         let user_service =
             user_service_service::find_by_catalog_service_id(db, user_id, service_ref)
                 .await
-                .map_err(|e| format!("Database error: {e}"))?
+                .map_err(|e| format!("Service lookup failed: {}", e.public_message()))?
                 .ok_or_else(|| format!("SSH service not found: {service_ref}"))?;
 
         if user_service.service_type != "ssh" {
@@ -7749,7 +7933,7 @@ async fn resolve_ssh_service_id(
 
     let service = user_service_service::find_by_slug(db, user_id, service_ref)
         .await
-        .map_err(|e| format!("Database error: {e}"))?
+        .map_err(|e| format!("Service lookup failed: {}", e.public_message()))?
         .ok_or_else(|| format!("SSH service not found: {service_ref}"))?;
 
     if service.service_type != "ssh" {
@@ -7850,11 +8034,14 @@ async fn execute_ssh_command_internal(
         None,
         false,
     );
-    let metered = state.billing.open(&billing_ctx).await?;
-    let request_len = command.len() as i64;
-
-    // Session limiting
+    // Session limiting must precede billing admission.
     let session_guard = state.ssh_session_manager.try_acquire(user_id).await?;
+    let metered = state
+        .billing
+        .open(&billing_ctx)
+        .await?
+        .with_hold_lease(&state.db);
+    let request_len = command.len() as i64;
 
     // Generate ephemeral SSH credentials (key + cert as strings, no files)
     let ephemeral = super::ssh_web_terminal::generate_ephemeral_credentials(
@@ -7919,7 +8106,7 @@ async fn execute_ssh_command_internal(
                         error = %error,
                         "MCP SSH exec node signing secret resolution failed"
                     );
-                    last_error = Some(format!("Signing secret error: {error}"));
+                    last_error = Some(format!("Signing secret error: {}", error.public_message()));
                     continue;
                 }
             }
@@ -8059,6 +8246,117 @@ async fn execute_ssh_command_internal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::AppError;
+
+    #[tokio::test]
+    async fn initialized_notification_cannot_touch_another_users_session() {
+        use axum::extract::ConnectInfo;
+        use tower::ServiceExt;
+        let db = crate::test_utils::connect_transaction_test_database("casa_mcp_touch_owner").await;
+        let mut state = crate::test_utils::test_app_state(db.clone());
+        state.mcp_sessions = std::sync::Arc::new(
+            crate::models::mcp_session::McpSessionStore::with_db(db.clone()),
+        );
+        let owner = uuid::Uuid::new_v4().to_string();
+        let stranger = uuid::Uuid::new_v4().to_string();
+        db.collection::<User>(USERS)
+            .insert_many([
+                crate::test_utils::test_user(&owner, crate::models::user::UserType::Person),
+                crate::test_utils::test_user(&stranger, crate::models::user::UserType::Person),
+            ])
+            .await
+            .unwrap();
+        let login = crate::services::token_service::create_session_and_issue_tokens(
+            &db,
+            &state.config,
+            &state.jwt_keys,
+            &owner,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let other = crate::services::token_service::create_session_and_issue_tokens(
+            &db,
+            &state.config,
+            &state.jwt_keys,
+            &stranger,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let sid = state
+            .mcp_sessions
+            .create_with_parent_session(&owner, true, true, Some(&login.session_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let records =
+            db.collection::<bson::Document>(crate::models::mcp_session::MCP_SESSION_COLLECTION);
+        let earlier =
+            bson::DateTime::from_chrono(chrono::Utc::now() + chrono::Duration::seconds(60));
+        records
+            .update_one(
+                doc! {"user_id":&owner},
+                doc! {"$set":{"expires_at":earlier}},
+            )
+            .await
+            .unwrap();
+        for (token, allowed) in [(&other.access_token, false), (&login.access_token, true)] {
+            let (_, router) = crate::routes::build_router_with_state(state.clone());
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("mcp-session-id", &sid)
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                ))
+                .unwrap();
+            request.extensions_mut().insert(ConnectInfo(
+                "127.0.0.1:41000".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            let response = router
+                .with_state(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status() == StatusCode::ACCEPTED, allowed);
+            let row = records
+                .find_one(doc! {"user_id":&owner})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(*row.get_datetime("expires_at").unwrap() > earlier, allowed);
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_crypto_and_database_details_are_hidden_from_tool_results() {
+        use axum::body::to_bytes;
+        for error in [
+            AppError::Internal("AES decryption failed: CASA_SECRET".into()),
+            AppError::DatabaseError(mongodb::error::Error::custom(
+                "CASA_SECRET database detail".to_owned(),
+            )),
+        ] {
+            let response = tool_result(Some(serde_json::json!(1)), &error.public_message(), true);
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(text.contains("An internal error occurred"), "{text}");
+            assert!(
+                !text.contains("CASA_SECRET")
+                    && !text.contains("AES")
+                    && !text.contains("database detail")
+            );
+            assert!(
+                error.to_string().contains("CASA_SECRET"),
+                "protected diagnostic remains available"
+            );
+        }
+    }
 
     #[test]
     fn guest_turns_cannot_use_invocation_diagnostics() {
@@ -8828,7 +9126,12 @@ mod tests {
                 content_result(None, content.clone(), is_error),
                 content_result_with_notifications(None, content.clone(), is_error, Vec::new()),
             ] {
-                classify_service_tool_response(&mut response, is_policy_refusal, failure.clone());
+                classify_service_tool_response(
+                    &mut response,
+                    is_policy_refusal,
+                    failure.clone(),
+                    None,
+                );
                 assert_eq!(response.status(), StatusCode::OK);
                 assert!(!tool_succeeded(&response));
                 let failure = tool_failure(&response).unwrap();
@@ -8836,6 +9139,44 @@ mod tests {
                 assert_eq!(failure.status, Some(status));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn html_refusal_is_a_service_error_without_the_upstream_page() {
+        let state = crate::test_utils::test_app_state_no_db().await;
+        let auth = api_key_auth(Vec::new());
+        for (mime, body) in [
+            (None, " \n<!doctype html><title>403</title>403 Forbidden"),
+            (Some("text/plain"), "\u{feff}<HTML lang=en>Forbidden</HTML>"),
+            (Some("Text/HTML; charset=UTF-8"), "<p>private details</p>"),
+        ] {
+            let response = mcp_service::tool_response(403, mime, body.as_bytes());
+            let (content, is_error, failure) =
+                service_tool_content(&state, &auth, "catalog__operation", response, None).await;
+            assert!(is_error);
+            let failure = failure.unwrap();
+            assert_eq!(failure.kind, "service_status");
+            assert_eq!(failure.status, Some(403));
+            assert_eq!(
+                content[0]["text"],
+                "The upstream service returned HTTP 403 Forbidden. HTML error page omitted."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn long_downstream_error_keeps_a_bounded_utf8_detail() {
+        let state = crate::test_utils::test_app_state_no_db().await;
+        let auth = api_key_auth(Vec::new());
+        let body = format!("detail {}", "界".repeat(2000));
+        let response = mcp_service::tool_response(422, Some("text/plain"), body.as_bytes());
+        let (content, is_error, _) =
+            service_tool_content(&state, &auth, "catalog__operation", response, None).await;
+        assert!(is_error);
+        let text = content[0]["text"].as_str().unwrap();
+        let detail = text.strip_prefix("Error (422): ").unwrap();
+        assert!(detail.len() <= 2048);
+        assert!(body.starts_with(detail.strip_suffix("…").unwrap()));
     }
 
     #[test]
@@ -9059,6 +9400,7 @@ mod tests {
 
     #[test]
     fn activity_labels_use_only_compiled_native_registry() {
+        assert!(native_activity_names().contains("nyxid__skillset_read"));
         for name in native_activity_names()
             .iter()
             .filter(|name| name.as_str() != "nyx__call_tool")
@@ -9392,6 +9734,8 @@ mod tests {
 
         let now = chrono::Utc::now();
         let config = ServiceApprovalConfig {
+            disabled: false,
+            grant_expiry_days: None,
             approvers: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             user_id: org_id.clone(),
@@ -9616,6 +9960,8 @@ mod tests {
             .expect("insert allowlisted cancellation endpoint");
         db.collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
             .insert_one(ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
                 approvers: Default::default(),
                 id: uuid::Uuid::new_v4().to_string(),
                 user_id: actor_id.clone(),
@@ -12346,7 +12692,7 @@ mod typed_outcome_tests {
                     ),
                 ),
             ] {
-                classify_service_tool_response(&mut response, is_policy_refusal, None);
+                classify_service_tool_response(&mut response, is_policy_refusal, None, None);
                 assert!(!tool_succeeded(&response));
                 assert_eq!(tool_failure(&response).is_none(), is_policy_refusal);
                 if is_policy_refusal {
@@ -12491,6 +12837,7 @@ mod skill_authoring_discovery_tests {
         auth.api_key_id = Some("chat-key".into());
         auth.chat = Some(ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,
@@ -13324,6 +13671,10 @@ mod broad_enrollment_tests {
 #[cfg(test)]
 #[path = "mcp_invocation_diagnostic_tests.rs"]
 mod invocation_diagnostic_tests;
+
+#[cfg(test)]
+#[path = "mcp_sheets_tests.rs"]
+mod sheets_tests;
 
 #[cfg(test)]
 #[path = "memory_write_tests.rs"]

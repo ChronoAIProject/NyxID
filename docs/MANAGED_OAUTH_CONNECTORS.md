@@ -35,7 +35,27 @@ Without a platform app or user-supplied credentials, the OAuth start fails
 with "requires either admin-configured OAuth app credentials or your own OAuth
 app credentials".
 
-NyxID's managed-app scope allowlist covers only selected seeded providers. Add
+An administrator can configure a public OAuth2 application with
+`token_endpoint_auth_method: none`, `supports_pkce: true` and
+`credential_mode: admin` or `both`. The managed application uses its nonempty client ID
+without a client secret. Authorization requests use S256 PKCE; code exchange
+and refresh send `client_id` without a secret or HTTP Basic authentication.
+Confidential clients retain the ID-and-secret requirement. Public client
+configuration is Admin-only. In `both` mode, the dashboard Add AI Service dialog and CLI pairing wizard let people choose the managed app or their own public PKCE app. A user-supplied public app requires only its client ID; NyxID pins that ID to the connection for authorization, reconnect and refresh without changing the shared app. Confidential user-supplied apps still require a secret. Hosted connect links and the terminal-only `service add` flow require paired credentials for custom apps, so they cannot configure a custom public app; the managed app remains available through those flows. Use the provider editor's **Clear OAuth client**
+action and confirm its change review before switching between public and
+confidential authentication, then configure the new application and reconnect
+existing accounts. Deploy all backend replicas and the frontend
+before opting a provider into public-client authentication; older replicas
+refuse new managed connections without a secret.
+
+Managed-only entries display the NyxID brand when Direct routing is selected.
+A missing shared application is shown as not configured, and hosted Connect
+is unavailable until the managed client is configured. The node route keeps
+its separate node-owned credential setup. IFTTT's
+dedicated MCP route registers its managed client on first connection and
+remains available before that registration.
+
+NyxID's managed-app scope allowlist covers selected providers. Add
 reviewed entries for these providers before exposing a shared app, and keep
 the scope picker aligned with the scopes registered upstream.
 
@@ -84,6 +104,21 @@ refresh rotation, reconnection, and deletion before a deployment offers it
 broadly.
 
 ## Provider notes
+
+### Xero
+
+Xero public PKCE applications have a client ID and no client secret. Set the
+public-client configuration above for that application type. Confidential
+Web applications instead use `client_secret_basic` and their genuine client
+secret. The NyxID-managed scope allowlist permits only `offline_access`,
+`accounting.invoices.read`, `accounting.banktransactions.read`,
+`accounting.reports.aged.read` and `accounting.reports.banksummary.read`.
+Bind the selected organisation to each connection before enabling accounting
+operations; the accounting API requires `xero-tenant-id`. App setup alone
+does not establish financial-tool or refresh/disconnect acceptance.
+
+See [Xero PKCE](https://developer.xero.com/documentation/guides/oauth2/pkce-flow/)
+and [scopes](https://developer.xero.com/documentation/guides/oauth2/scopes/).
 
 ### Stripe
 

@@ -253,7 +253,7 @@ pub fn remote_credential_integrity_verification_opt_out(user: &User) -> bool {
 /// permanently undeletable, because the soft-deleted row stays in
 /// the collection forever.
 ///
-/// **Cascaded** (deleted alongside the org user record): memberships,
+/// **Cascaded** (deleted alongside the org user record): assistant settings, memberships,
 /// invites, decided approval requests (approved/rejected/expired),
 /// expired/revoked approval grants, soft-deleted blocker tombstones
 /// (user services, legacy service connections, API keys, service
@@ -699,6 +699,9 @@ pub async fn delete_org_user(
     db.collection::<bson::Document>(crate::models::notification_channel::COLLECTION_NAME)
         .delete_many(doc! { "user_id": org_user_id })
         .await?;
+    db.collection::<bson::Document>(crate::models::assistant_settings::COLLECTION_NAME)
+        .delete_one(doc! {"_id":org_user_id})
+        .await?;
     // Cascade memberships
     crate::services::org_role_scope_service::delete_all_for_org(db, org_user_id).await?;
     crate::services::feature_flag_service::delete_all_for_org(db, org_user_id).await?;
@@ -827,27 +830,6 @@ pub async fn create_membership(
         scope_source,
         allowed_service_ids,
         None,
-    )
-    .await
-}
-
-pub async fn create_membership_as(
-    db: &mongodb::Database,
-    org_user_id: &str,
-    member_user_id: &str,
-    role: OrgRole,
-    scope_source: MemberScopeSource,
-    allowed_service_ids: Option<Vec<String>>,
-    actor: &super::audit_service::AuditActor,
-) -> AppResult<OrgMembership> {
-    membership::create(
-        db,
-        org_user_id,
-        member_user_id,
-        role,
-        scope_source,
-        allowed_service_ids,
-        Some(actor),
     )
     .await
 }
@@ -1136,6 +1118,22 @@ pub enum OwnerAccess {
 }
 
 impl OwnerAccess {
+    /// Effective concrete-service restriction, shared by list and action gates.
+    pub fn service_scope(&self) -> Option<&[String]> {
+        match self {
+            Self::Direct => None,
+            Self::Forbidden => Some(&[]),
+            Self::AsOrgAdmin {
+                allowed_service_ids,
+                ..
+            }
+            | Self::AsOrgMember {
+                allowed_service_ids,
+                ..
+            } => allowed_service_ids.as_deref(),
+        }
+    }
+
     pub(crate) fn eligibility_revision(&self) -> i64 {
         match self {
             Self::AsOrgAdmin {

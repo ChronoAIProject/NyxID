@@ -742,6 +742,7 @@ pub async fn enqueue(db: &Database, w: &AsyncServiceOperation) -> AppResult<bool
                 source_org_use_revision: 0,
                 source_eligibility_revision: 0,
                 member_use: row.member_use,
+                channel_bot: None,
                 channel_message: None,
                 wake: None,
                 automation_work: w.delivery.automation_work.clone(),
@@ -769,6 +770,15 @@ pub async fn enqueue(db: &Database, w: &AsyncServiceOperation) -> AppResult<bool
             conversations.update_one(doc!{"_id":&row.id,"user_id":&w.user_id},doc!{"$push":{"pending_events":bson::to_bson(&event).map_err(|_|invalid())?}}).session(&mut *session).await?;Ok(true)
         }).await;transactions::transaction_result(result)
     }).await.map_err(transactions::map_transaction_error)
+}
+
+/// Retained Stop cannot select watches or queued events belonging to a successor.
+pub(crate) async fn cancel_turn(db: &Database, user: &str, id: &str, turn: &str) -> AppResult<()> {
+    db.collection::<bson::Document>(WATCHES).update_many(
+        doc!{"user_id":user,"conversation_id":id,"turn_id":turn,"state":{"$in":["submitting","waiting","ready","queued"]}},
+        doc!{"$unset":{"secret_context_versions.result_encrypted":""},"$set":{"state":"cancelling","result_encrypted":null,"lease_id":null,"lease_until":null,"poll_at":bson::DateTime::now()}}
+    ).await?;
+    Ok(())
 }
 
 pub async fn cancel(db: &Database, user: &str, id: &str) -> AppResult<()> {

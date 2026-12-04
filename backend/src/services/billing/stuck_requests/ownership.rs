@@ -82,6 +82,14 @@ impl Registry {
                 if id.is_empty() || *marked > self.now {
                     return Err(unavailable());
                 }
+                if let Some(exited) = owner.get("exited_at") {
+                    return match exited {
+                        Bson::DateTime(exited) if marked <= exited && *exited <= self.now => {
+                            Ok("owner_task_exited")
+                        }
+                        _ => Err(unavailable()),
+                    };
+                }
                 if self.live.contains_key(id) {
                     return Ok("owned_by_live_generation");
                 }

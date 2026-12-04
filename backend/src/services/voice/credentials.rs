@@ -196,6 +196,9 @@ pub(crate) async fn resolve_audio(
             )
         }
     };
+    if target.apex_binding.is_some() {
+        return Err(AppError::VoiceProviderUnavailable);
+    }
     let key = std::mem::take(&mut target.credential);
     if target.auth_method != "bearer" || key.is_empty() {
         return Err(AppError::VoiceProviderUnavailable);
@@ -558,6 +561,7 @@ async fn authorize_operation(
             access.actor(),
             &selected,
             service,
+            auth.api_key_id.as_deref(),
         )
         .await?;
         let owner = &selected.user_id;
@@ -582,6 +586,7 @@ async fn authorize_operation(
             selected.source.as_deref() == Some("auto_provision"),
             Some(&selected.id),
             auth.assistant_chat.as_deref(),
+            auth.api_key_id.as_deref(),
         )
         .await?;
         match outcome {

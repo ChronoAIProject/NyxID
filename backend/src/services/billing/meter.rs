@@ -16,15 +16,22 @@ pub const PLATFORM_REQUESTS_METRIC_CODE: &str = "platform_requests";
 pub const PLATFORM_BYTES_METRIC_CODE: &str = "platform_bytes";
 pub const PLATFORM_TOKENS_METRIC_CODE: &str = "platform_tokens";
 const SETTLEMENT_INTENT_RECOVERY_BATCH_SIZE: i64 = 100;
+mod hold_lease;
 
 #[derive(Clone, Debug, Default)]
 pub struct MeteredProxyContext {
     pub route: Option<BillingRouteContext>,
     // Actual admitted funding, not merely a configured billable route.
     pub(crate) funded: bool,
+    fresh: bool,
+    hold_lease: Option<std::sync::Arc<hold_lease::HoldLease>>,
 }
 
 impl MeteredProxyContext {
+    pub(crate) fn with_fresh(mut self, fresh: bool) -> Self {
+        self.fresh = fresh;
+        self
+    }
     pub(crate) fn with_funding(mut self, funded: bool) -> Self {
         self.funded = funded;
         self
@@ -34,6 +41,7 @@ impl MeteredProxyContext {
         Self {
             route: None,
             funded: false,
+            ..Default::default()
         }
     }
 
@@ -45,6 +53,7 @@ impl MeteredProxyContext {
         Self {
             route: Some(route.clone()),
             funded: false,
+            ..Default::default()
         }
     }
 }
@@ -320,7 +329,17 @@ pub async fn open(
         return Err(error);
     }
 
-    Ok(MeteredProxyContext::from_route(ctx).with_funding(reservation.is_some()))
+    Ok(MeteredProxyContext::from_route(ctx)
+        .with_funding(reservation.is_some())
+        .with_fresh(
+            inserted_row_ids.len()
+                == usize::from(ctx.resale.is_some())
+                    + if ctx.platform_metered() {
+                        ctx.platform_specs().count()
+                    } else {
+                        0
+                    },
+        ))
 }
 
 // Free tariffs still need a live binding fence and atomic component rows.
@@ -372,6 +391,7 @@ pub async fn mark_forwarded(
     let Some(ctx) = &metered.route else {
         return Ok(());
     };
+    metered.lease_forwarded();
     let mut set = doc! {"status":"forwarded","forwarded":true,"updated_at":"$$NOW"};
     if let Some(generation) = crate::services::security_readiness_service::local_generation() {
         set.insert("forwarded_owner",doc! {
@@ -405,6 +425,18 @@ pub(super) async fn persist_settlement_intent(
     resale: Option<ResaleUsage>,
     model: Option<String>,
 ) -> AppResult<Vec<UsageMeterRow>> {
+    let rows = persist_settlement_intent_inner(db, metered, platform, resale, model).await?;
+    metered.lease_resolved();
+    Ok(rows)
+}
+
+async fn persist_settlement_intent_inner(
+    db: &mongodb::Database,
+    metered: &MeteredProxyContext,
+    platform: PlatformUsage,
+    resale: Option<ResaleUsage>,
+    model: Option<String>,
+) -> AppResult<Vec<UsageMeterRow>> {
     let Some(ctx) = &metered.route else {
         return Ok(Vec::new());
     };
@@ -426,7 +458,7 @@ pub(super) async fn persist_settlement_intent(
                 vector
                     .quantities
                     .get(&c.lago_metric_code)
-                    .is_none_or(|n| *n < 0 || *n > c.max_quantity)
+                    .is_none_or(|n| *n < 0 || *n > ctx.model_component_ceiling(c))
             })
             || platform.reported_model.is_some()
         {
@@ -823,8 +855,13 @@ pub(super) async fn settle_persisted(
 ) -> AppResult<()> {
     let mut first_error = None;
     for row in finalized_rows {
-        if let Err(error) = reservation::claim_released_and_settle(db, &row).await {
-            reservation::record_settlement_failure(db, &row, Utc::now()).await?;
+        if let Err(error) =
+            super::recovery_batch::annotate_waits(reservation::claim_released_and_settle(db, &row))
+                .await
+        {
+            if !super::recovery_batch::is_wait(&error) {
+                reservation::record_settlement_failure(db, &row, Utc::now()).await?;
+            }
             if first_error
                 .as_ref()
                 .is_none_or(super::recovery_batch::is_wait)
@@ -856,7 +893,9 @@ pub(super) async fn reject_before_send(
             "updated_at": bson::DateTime::from_chrono(Utc::now())}},
         )
         .await?;
-    fail(db, metered, reason).await
+    fail(db, metered, reason).await?;
+    metered.lease_resolved();
+    Ok(())
 }
 
 pub async fn fail(
@@ -875,6 +914,7 @@ pub async fn fail(
         Some(reason),
     )
     .await?;
+    metered.lease_failed_before_send();
     Ok(())
 }
 
@@ -953,7 +993,7 @@ pub(super) fn reserved_row(
                         evidence_digest: None,
                         tariff_id: s.tariff().id.clone(),
                         public_model: s.tariff().public_model.clone(),
-                        max_quantity: c.max_quantity,
+                        max_quantity: ctx.model_component_ceiling(c),
                     })
                 })
         }),
@@ -970,6 +1010,8 @@ pub(super) fn reserved_row(
         actor_user_id: ctx.actor_user_id.clone(),
         api_key_id: ctx.api_key_id.clone(),
         assistant_source: ctx.assistant_source.clone(),
+        turn_usage: ctx.turn_usage.clone(),
+        requested_model_label: ctx.requested_model_label.clone(),
         user_service_id: ctx.user_service_id.clone(),
         service_id: ctx
             .catalog_service_id
@@ -2699,6 +2741,7 @@ mod tests {
             .insert_one(BillingWallet {
                 snapshot_generation: 0,
                 tax_generation: 0,
+                stripe_enrollment: None,
                 tax_guard_token: None,
                 id: format!("wallet-{owner_id}"),
                 owner_id: owner_id.to_string(),
@@ -2710,6 +2753,8 @@ mod tests {
                 reserved_credits: crate::models::credits::Credits::from_whole(0),
                 pending_lago_debits: crate::models::credits::Credits::from_whole(0),
                 pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+                pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+                active_wallet_transfer: None,
                 has_payment_instrument: false,
                 overdraft_cap_credits: crate::models::credits::Credits::from_whole(
                     overdraft_cap_credits,

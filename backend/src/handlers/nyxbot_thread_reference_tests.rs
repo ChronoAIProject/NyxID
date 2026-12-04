@@ -4,6 +4,7 @@ use bson::Document;
 
 async fn activity(f: &Fixture, relay: &str) {
     let sender = Sender {
+        source_message: None,
         id: "fixture-sender",
         display_name: None,
         kind: crate::models::channel_thread::ThreadSenderKind::Human,

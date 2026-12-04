@@ -8,7 +8,7 @@ use crate::{
         nyxbot_channel::{COLLECTION_NAME as CHANNELS, NyxbotChannel},
     },
     services::{
-        assistant_nyxagent::{excerpt, identifier},
+        assistant_nyxagent::{bot_display_label, bot_key_name},
         channel_platform::canonical_platform,
         channel_routing_service, feature_flag_service, key_service,
         nyxbot_channel_key as channel_key,
@@ -240,7 +240,7 @@ pub(crate) async fn create_gateway_agent_key(
     key_service::create_api_key(
         &state.db,
         owner,
-        &format!("NyxBot gateway agent {}", identifier(label)),
+        &bot_key_name("NyxBot gateway agent", label),
         "read proxy",
         crate::services::api_key_validation::NewKeyExpiry::NeverExpires(
             crate::services::api_key_validation::NonExpiringReason::ManagedNyxbot,
@@ -494,7 +494,7 @@ pub(crate) async fn connect(
     let may_fall_back = wants_gateway && platform != "telegram";
     let now = Utc::now();
     let id = Uuid::new_v4().to_string();
-    let label = excerpt(&bot.label, 60);
+    let label = bot_display_label(&bot.label).unwrap_or_default();
     let direct_callback =
         super::nyxbot_channel_query_service::direct_callback(&state.config.base_url, &id);
     let mut preflight_error = None;
@@ -523,7 +523,7 @@ pub(crate) async fn connect(
             key_service::create_api_key(
                 &state.db,
                 &bot_owner_id,
-                &format!("NyxBot channel route {}", identifier(&label)),
+                &bot_key_name("NyxBot channel route", &label),
                 "read proxy",
                 crate::services::api_key_validation::NewKeyExpiry::NeverExpires(
                     crate::services::api_key_validation::NonExpiringReason::ManagedNyxbot,
@@ -574,6 +574,7 @@ pub(crate) async fn connect(
         gateway_native_delivery: None,
         gateway_intake: None,
         gateway_discord_connection: None,
+        gateway_discord_attempt: None,
         gateway_bot_mentions: Default::default(),
         gateway_threads: Default::default(),
         follow_capacity_revision: 0,

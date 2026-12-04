@@ -254,6 +254,8 @@ async fn pending_source_read_keeps_one_retryable_proposal_without_a_card() {
         )
         .insert_one(
             crate::models::service_approval_config::ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
                 approvers: Default::default(),
                 id: Uuid::new_v4().to_string(),
                 user_id: f.owner.clone(),
@@ -1145,7 +1147,8 @@ fn authoring_guidance_uses_three_parts_and_existing_skills_first() {
     }
     assert!(prompt.ends_with(" Description=role/scope; persona=tone; skills=procedures."));
     for preserved in [
-        "For uncovered settings (agent-key creation, security, profile, billing, organizations), give the exact page with nyxid__settings_link.",
+        "Use nyxid__get_settings; nyxid__update_settings only on owner request.",
+        "Link wider approvals/uncovered settings with nyxid__settings_link.",
         "the owner's account and connected services.",
         "When the owner must finish a connect link, channel bot setup or verification outside chat, explain what to do and end your turn.",
         "NyxID resumes you when they finish; never ask them to reply that they are done or connected.",
@@ -2501,6 +2504,8 @@ async fn authored_approval_uses_signed_person_and_pins_exact_post_then_put_versi
         )
         .insert_one(
             crate::models::service_approval_config::ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
                 approvers: Default::default(),
                 id: Uuid::new_v4().to_string(),
                 user_id: f.owner.clone(),
@@ -5839,6 +5844,8 @@ async fn pending_source_read_timeout_keeps_retryable_reservation_without_a_card(
         )
         .insert_one(
             crate::models::service_approval_config::ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
                 approvers: Default::default(),
                 id: Uuid::new_v4().to_string(),
                 user_id: f.owner.clone(),

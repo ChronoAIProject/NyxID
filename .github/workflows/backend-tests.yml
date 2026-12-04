@@ -37,9 +37,9 @@ jobs:
   build:
     name: Build test archive
     runs-on: ubuntu-24.04
-    # A cold combined build can spend nearly an hour compiling before the
-    # archive and inventory are packaged and uploaded.
-    timeout-minutes: 90
+    # Instrumentation can spend nearly 90 minutes compiling on a standard
+    # runner; retain time for inventory and archive uploads after compilation.
+    timeout-minutes: ${{ inputs.coverage && 120 || 90 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install system dependencies

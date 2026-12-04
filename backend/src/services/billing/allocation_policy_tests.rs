@@ -46,6 +46,7 @@ fn rule(refs: &[&str], amount: &str) -> CreditServiceLimitInput {
 }
 fn input() -> grants::IssueCreditGrantInput {
     grants::IssueCreditGrantInput {
+        allow_org_transfer: false,
         amount_credits: 0,
         amount: Some("0.00000000001".parse().unwrap()),
         target_kind: BillingTargetKind::AllUsers,
@@ -165,6 +166,7 @@ async fn legacy_creates_preserve_v4_identity_and_success_without_post_write_read
     let schedule = schedules::create_schedule(
         &db,
         schedules::CreateScheduleInput {
+            allow_org_transfer: false,
             amount_credits: 7,
             amount: None,
             request_id: None,
@@ -413,6 +415,7 @@ async fn rules_reject_alias_overlap_unknown_and_contradictory_scope_and_bound_re
 async fn recurring_exact_policy_snapshot_and_sparse_pause_survive_retired_catalog() {
     let db = seed("allocation_schedule_snapshot").await;
     let create = schedules::CreateScheduleInput {
+        allow_org_transfer: false,
         amount_credits: 0,
         amount: Some("0.3".parse().unwrap()),
         recurrence: ScheduleRecurrence::Monthly,
@@ -456,6 +459,7 @@ async fn recurring_exact_policy_snapshot_and_sparse_pause_survive_retired_catalo
         &db,
         &schedule.id,
         schedules::UpdateScheduleInput {
+            allow_org_transfer: None,
             amount: Some("0.4".parse().unwrap()),
             service_limits: Some(vec![rule(&["svc-a"], "0.2")]),
             ..Default::default()
@@ -471,6 +475,7 @@ async fn recurring_exact_policy_snapshot_and_sparse_pause_survive_retired_catalo
         &db,
         &schedule.id,
         schedules::UpdateScheduleInput {
+            allow_org_transfer: None,
             is_active: Some(false),
             ..Default::default()
         },
@@ -504,6 +509,7 @@ async fn recurring_exact_policy_snapshot_and_sparse_pause_survive_retired_catalo
         &db,
         &schedule.id,
         schedules::UpdateScheduleInput {
+            allow_org_transfer: None,
             is_active: Some(true),
             ..Default::default()
         },

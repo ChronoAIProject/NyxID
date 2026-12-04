@@ -27,6 +27,8 @@ use crate::services::{audit_service, billing};
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateCreditScheduleRequest {
+    #[serde(default)]
+    pub allow_org_transfer: bool,
     pub amount: Option<crate::models::credits::Credits>,
     #[serde(default)]
     pub service_limits: Vec<crate::models::credit_service_limit::CreditServiceLimitInput>,
@@ -54,6 +56,7 @@ pub struct CreateCreditScheduleRequest {
 #[derive(Debug, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateCreditScheduleRequest {
+    pub allow_org_transfer: Option<bool>,
     pub amount: Option<crate::models::credits::Credits>,
     pub service_limits: Option<Vec<crate::models::credit_service_limit::CreditServiceLimitInput>>,
     pub amount_credits: Option<i64>,
@@ -74,6 +77,7 @@ pub struct UpdateCreditScheduleRequest {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CreditSchedulePeriodResponse {
+    pub allow_org_transfer: bool,
     pub service_limits: Vec<super::billing_credits::ServiceLimitResponse>,
     pub target_kind: BillingTargetKind,
     pub target_user_ids: Vec<String>,
@@ -99,6 +103,7 @@ pub struct CreditScheduleRecipientResponse {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CreditScheduleResponse {
+    pub allow_org_transfer: bool,
     pub service_limits: Vec<super::billing_credits::ServiceLimitResponse>,
     pub id: String,
     pub amount_credits: i64,
@@ -172,7 +177,7 @@ pub async fn seed_schedule(
             period_start: body.period_start,
             after_user_id: body.after_user_id,
         },
-        Utc::now(),
+        billing::schedules::calendar_now(),
     )
     .await?;
     audit_service::log_for_user(
@@ -223,6 +228,7 @@ pub async fn create_schedule(
     let schedule = billing::schedules::create_schedule(
         &state.db,
         billing::schedules::CreateScheduleInput {
+            allow_org_transfer: body.allow_org_transfer,
             amount: body.amount,
             service_limits: body.service_limits,
             request_id: body.request_id,
@@ -323,6 +329,7 @@ pub async fn update_schedule(
         &state.db,
         &schedule_id,
         billing::schedules::UpdateScheduleInput {
+            allow_org_transfer: body.allow_org_transfer,
             amount: body.amount,
             service_limits: body.service_limits,
             amount_credits: body.amount_credits,
@@ -403,6 +410,7 @@ fn schedule_response(
             .collect()
     });
     CreditScheduleResponse {
+        allow_org_transfer: schedule.allow_org_transfer,
         id: schedule.id,
         amount_credits: schedule.amount_credits,
         amount_micros: schedule.amount.display_micros(),
@@ -429,6 +437,7 @@ fn schedule_response(
         last_disbursed_at: schedule.last_disbursed_at,
         skipped_periods: schedule.skipped_periods,
         current_period: period.map(|period| CreditSchedulePeriodResponse {
+            allow_org_transfer: period.allow_org_transfer,
             target_kind: period.target_kind,
             target_user_ids: period.target_user_ids,
             target_org_ids: period.target_org_ids,
@@ -531,6 +540,7 @@ mod tests {
         targets: Vec<String>,
     ) -> CreateCreditScheduleRequest {
         CreateCreditScheduleRequest {
+            allow_org_transfer: false,
             amount: None,
             service_limits: Vec::new(),
             request_id: None,
@@ -725,6 +735,12 @@ mod tests {
 
     #[tokio::test]
     async fn seeding_is_admin_only_and_retries_do_not_refill_existing_grants() {
+        billing::schedules::TEST_CALENDAR_NOW
+            .scope(Utc::now(), check_seed_retry_in_one_period())
+            .await;
+    }
+
+    async fn check_seed_retry_in_one_period() {
         let Some((state, admin_id, operator_id, _)) = setup("schedule_handler_seed").await else {
             return;
         };
@@ -821,6 +837,7 @@ mod tests {
             test_auth_user(&admin_id),
             Path(created.id.clone()),
             Json(UpdateCreditScheduleRequest {
+                allow_org_transfer: None,
                 is_active: Some(false),
                 ..Default::default()
             }),
@@ -838,6 +855,7 @@ mod tests {
                 operator,
                 Path(created.id),
                 Json(UpdateCreditScheduleRequest {
+                    allow_org_transfer: None,
                     is_active: Some(true),
                     ..Default::default()
                 }),
@@ -906,6 +924,7 @@ mod tests {
         billing::grants::issue_grants(
             &state.db,
             IssueCreditGrantInput {
+                allow_org_transfer: false,
                 amount: None,
                 service_limits: Vec::new(),
                 request_id: None,

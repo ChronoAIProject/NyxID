@@ -1,7 +1,7 @@
 import { AttachmentSourcePicker } from "./AttachmentSourcePicker";
 import { localizedError } from "../../i18n/localizedError";
 import { useLocalizedState } from "../../i18n/useLocalizedState";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { AssistantRightPanel } from "./AssistantRightPanel";
 import {
   RightPanelProvider,
@@ -1462,9 +1462,7 @@ export function AssistantScreen({
           !!assistant.deciding || !assistant.online || assistant.loadingOlder
         }
         deciding={assistant.deciding === row.id}
-        onDecision={(choice) =>
-          void perform(() => assistant.decide(row.id, choice))
-        }
+        onDecision={(choice) => assistant.decide(row.id, choice)}
         authoredReview={
           row.authored_skill ? renderAuthoredReview(row) : undefined
         }
@@ -2433,7 +2431,8 @@ function Sheet({
       onRequestClose={onClose}
       onDismiss={onDismiss}
     >
-      <View
+      <SafeAreaView
+        edges={Platform.OS === "android" ? ["top"] : []}
         style={[
           styles.sheet,
           {
@@ -2473,7 +2472,7 @@ function Sheet({
         ) : (
           <View style={styles.fill}>{children}</View>
         )}
-      </View>
+      </SafeAreaView>
     </Modal>
   );
 }

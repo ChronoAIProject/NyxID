@@ -146,6 +146,15 @@ async fn response_read_2588_live_consumer_preserves_text_marker_and_completion()
 
 #[tokio::test]
 async fn response_read_2588_replica_acceptance_lifecycle_and_fifo_receipt() {
+    replica_fifo(false).await;
+}
+
+#[tokio::test]
+async fn accepted_answer_delayed_submission_reuses_body_and_target() {
+    replica_fifo(true).await;
+}
+
+async fn replica_fifo(primary: bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let f = Box::pin(Fixture::with_output(
         "response_read_replica",
@@ -153,20 +162,30 @@ async fn response_read_2588_replica_acceptance_lifecycle_and_fifo_receipt() {
         pretool_output(GATEWAY_LINK_REPLY),
     ))
     .await;
-    advertised(&f).await;
+    if primary {
+        advertise_primary(&f).await;
+    } else {
+        advertised(&f).await;
+    }
+    let route = if primary {
+        "/reply-targets/cmaeg1.rt.read/accepted-answer"
+    } else {
+        "/reply-targets/cmaeg1.rt.read/messages"
+    };
     let parent_completed = Arc::new(AtomicBool::new(false));
     Mock::given(method("POST")).and(path("/events/cmaeg1.ev.sealed-reference/reply-target"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"reply_target_ref":"cmaeg1.rt.read", "expires_at":(Utc::now()+ChronoDuration::hours(23)).timestamp()})))
         .mount(&f.gateway).await;
     let gate = parent_completed.clone();
     Mock::given(method("POST"))
-        .and(path("/reply-targets/cmaeg1.rt.read/messages"))
+        .and(path(route))
         .respond_with(move |_: &wiremock::Request| {
             if gate.load(Ordering::SeqCst) {
                 ResponseTemplate::new(200)
                     .set_body_json(json!({"delivery":{"outcome":"confirmed"}}))
             } else {
                 ResponseTemplate::new(409)
+                    .insert_header("Retry-After", "180")
                     .set_body_json(json!({"detail":"routed_reply_in_progress"}))
             }
         })
@@ -263,11 +282,33 @@ async fn response_read_2588_replica_acceptance_lifecycle_and_fifo_receipt() {
     let sends = |requests: Vec<wiremock::Request>| {
         requests
             .into_iter()
-            .filter(|r| r.url.path().ends_with("/messages"))
+            .filter(|r| r.url.path() == route)
             .collect::<Vec<_>>()
     };
     let first_send = sends(f.gateway.received_requests().await.unwrap()).remove(0);
     let message = first_send.body_json::<Value>().unwrap();
+    let message = if primary {
+        assert_eq!(message["response_id"], id);
+        assert_eq!(message["item_id"], format!("msg_{id}"));
+        let raw = f
+            .state
+            .db
+            .collection::<bson::Document>(EVENTS)
+            .find_one(doc! {"_id":&saved.id})
+            .await
+            .unwrap()
+            .unwrap();
+        let due = raw
+            .get_document("delivery")
+            .unwrap()
+            .get_datetime("receipt_due_at")
+            .unwrap()
+            .to_chrono();
+        assert!(due > Utc::now() + ChronoDuration::seconds(160));
+        &message["message"]
+    } else {
+        &message
+    };
     assert_eq!(message["thread_reply"], true);
     assert_eq!(message["text"], GATEWAY_LINK_REPLY);
     // The mock gateway closes only a parent accepted by submit_frozen whose
@@ -1036,5 +1077,178 @@ async fn followed_answer_delivery_health_tracks_the_answer_receipt() {
         !health["answer_delivery"]
             .to_string()
             .contains("Here is your answer")
+    );
+}
+
+async fn advertise_primary(f: &Fixture) {
+    crate::services::security_readiness_service::ready_test_replica(&f.state.db).await;
+    crate::services::security_readiness_service::observe_test_admission_readiness(&f.state.db)
+        .await;
+    relay_responses::clear_capabilities(&f.gateway.uri());
+    Mock::given(method("GET"))
+        .and(path("/channel-capabilities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "relay_authoring":{"response_recovery_providers":["nyxbot"]},
+            "source_features":["accepted_answer_delivery_receipts_v1"]})))
+        .mount(&f.gateway)
+        .await;
+}
+
+async fn answer_health(f: &Fixture) -> Value {
+    let bot = crate::services::channel_bot_service::get_bot(&f.state.db, &f.row.channel_bot_id)
+        .await
+        .unwrap();
+    let health = Box::pin(crate::handlers::channel_bots::health_loaded(
+        &f.state, &bot, true, true,
+    ))
+    .await
+    .unwrap();
+    serde_json::to_value(health).unwrap()["answer_delivery"].clone()
+}
+
+#[tokio::test]
+async fn accepted_answer_live_replay_and_receipt_recovery() {
+    use crate::services::accepted_answer_receipt::reconcile;
+    use wiremock::matchers::{body_json, header};
+    let f = Box::pin(Fixture::with_output(
+        "primary_follow",
+        false,
+        pretool_output(GATEWAY_LINK_REPLY),
+    ))
+    .await;
+    advertise_primary(&f).await;
+    let (mut request, event) = f.input("answer", ThreadAddress::Mention, false, true).await;
+    metadata(&mut request, &event);
+    let response = Box::pin(respond(&f.state, &f.key, &request, &event)).await;
+    let id = response.headers()["x-cma-response-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let live = frames(&body_text(response).await);
+    assert_eq!(live[0]["response"]["thread_reply"], true);
+    let done = live
+        .iter()
+        .find(|frame| frame["type"] == "response.output_item.done")
+        .unwrap();
+    assert_eq!(done["item"]["cmaeg_delivery"], "primary_v1");
+    assert_eq!(
+        live.iter()
+            .filter(|f| f["item"]["cmaeg_delivery"] == "primary_v1")
+            .count(),
+        1
+    );
+    let replay = native_responses::events(
+        State(f.state.clone()),
+        Path(id.clone()),
+        axum::extract::Query(native_responses::Cursor {
+            starting_after: None,
+        }),
+        bearer(&f.key),
+    )
+    .await;
+    assert_eq!(frames(&body_text(replay).await), live);
+    let events = f.state.db.collection::<bson::Document>(EVENTS);
+    let saved = events
+        .find_one(doc! {"channel_id":&f.row.id,"event_id":&event})
+        .await
+        .unwrap()
+        .unwrap();
+    let row_id = saved.get_str("_id").unwrap();
+    let expected = json!({"channel_id":"cmaeg1.ch.test","binding_id":"bnd_chats","event_id":event,"response_id":id,"item_id":done["item"]["id"]});
+    let lookup = || {
+        Mock::given(method("POST"))
+            .and(path("/accepted-answer-receipts/lookup"))
+            .and(header("authorization", format!("Bearer {}", f.key)))
+            .and(body_json(&expected))
+    };
+    let alias = Box::pin(respond(&f.state, &f.key, &request, "primary-alias")).await;
+    let alias_frames = frames(&body_text(alias).await);
+    assert_eq!(
+        alias_frames.last().unwrap()["response"]["output"],
+        json!([])
+    );
+    assert_eq!(
+        events
+            .count_documents(doc! {"channel_id":&f.row.id,"event_id":&event})
+            .await
+            .unwrap(),
+        1
+    );
+    let nturns = f.calls.lock().await.len();
+    // Lose the response after the gateway has settled. A new worker only
+    // receives the durable event id and can recover after the lease expires.
+    lookup()
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{", "application/json"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&f.gateway)
+        .await;
+    reconcile(&f.state, row_id).await.unwrap();
+    assert_eq!(answer_health(&f).await["state"], "unconfirmed");
+    let mut previous = saved.clone();
+    previous.insert("_id", "newer-answer");
+    previous.insert("event_id", "newer");
+    previous.insert(
+        "created_at",
+        bson::DateTime::from_chrono(Utc::now() + ChronoDuration::seconds(1)),
+    );
+    previous.remove("accepted_answer");
+    previous.remove("response_read");
+    previous.remove("dispatch_identity");
+    events.insert_one(previous).await.unwrap();
+    let receipt = json!({"answer":expected,"result":{"delivery_id":"opaque-delivery-canary","settled_at":Utc::now().timestamp(),
+        "dispatch":"attempted","outcome":"unknown","reason":"partial_delivery","detail":"private-platform-canary"}});
+    lookup()
+        .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+        .expect(1)
+        .mount(&f.gateway)
+        .await;
+    events
+        .update_one(
+            doc! {"_id":row_id},
+            doc! {"$set":{"accepted_answer.due":bson::DateTime::from_millis(0)}},
+        )
+        .await
+        .unwrap();
+    let observations = futures::future::join_all((0..8).map(|_| reconcile(&f.state, row_id))).await;
+    assert!(observations.iter().all(Result::is_ok));
+    let saved = events.find_one(doc! {"_id":row_id}).await.unwrap().unwrap();
+    let result = saved
+        .get_document("accepted_answer")
+        .unwrap()
+        .get_document("result")
+        .unwrap();
+    assert_eq!(result.get_str("reason"), Ok("partial_delivery"));
+    assert_eq!(
+        answer_health(&f).await["reason"],
+        "gateway_does_not_confirm"
+    );
+    events
+        .delete_one(doc! {"_id":"newer-answer"})
+        .await
+        .unwrap();
+    let health = answer_health(&f).await;
+    assert_eq!(health["state"], "partial");
+    assert_eq!(health["reason"], "partial_delivery");
+    assert!(health["settled_at"].is_string());
+    assert_eq!(health.as_object().unwrap().len(), 3);
+    for private in [
+        &f.key,
+        "opaque-delivery-canary",
+        "private-platform-canary",
+        GATEWAY_LINK_REPLY,
+        "cmaeg1.ev.sealed-reference",
+    ] {
+        assert!(!health.to_string().contains(private));
+        assert!(!result.to_string().contains(private));
+    }
+    reconcile(&f.state, row_id).await.unwrap();
+    assert_eq!(f.calls.lock().await.len(), nturns);
+    let requests = f.gateway.received_requests().await.unwrap();
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.url.path().ends_with("/accepted-answer")
+                || r.url.path().ends_with("/messages"))
     );
 }

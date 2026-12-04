@@ -2,6 +2,7 @@ import { apiClient, ApiError } from "@/lib/api-client";
 import { getAssistantIdentityRevision } from "./identity";
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
+import { getAuthRevision } from "@/lib/auth-revision";
 
 const ACCOUNT_KEY = "nyxid:assistant-account";
 
@@ -23,7 +24,9 @@ export function watchAssistantSession() {
     const request = new AbortController();
     pending = request;
     const revision = getAssistantIdentityRevision();
-    const current = () => pending === request && revision === getAssistantIdentityRevision();
+    const authRevision = getAuthRevision();
+    const current = () => pending === request && revision === getAssistantIdentityRevision()
+      && authRevision === getAuthRevision();
     if (cover) hide();
     const timeout = window.setTimeout(() => request.abort(), 5000);
     try {
