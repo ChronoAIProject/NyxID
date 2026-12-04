@@ -111,6 +111,15 @@ async fn in_session(
     } else {
         None
     };
+    let exit_cause = if raw.iter().any(|r| {
+        r.get_document("forwarded_owner")
+            .ok()
+            .is_some_and(|o| o.get_datetime("exited_at").is_ok())
+    }) {
+        "owner_task_exited"
+    } else {
+        "owner_generation_absent"
+    };
     let recorded = voice_evidence.as_ref().and_then(|e| e.usage.as_ref());
     let applied_policy = if recorded.is_some() {
         "recorded_voice_usage"
@@ -234,7 +243,7 @@ async fn in_session(
         key,
         "billing_unknown_request_ended",
         serde_json::json!({
-            "request_id":request,"policy":applied_policy,"rows":metadata,
+            "request_id":request,"policy":applied_policy,"exit_cause":exit_cause,"rows":metadata,
         }),
     )
     .await?;

@@ -116,12 +116,14 @@ function Root() {
   }, []);
 
   useEffect(() => {
-    useAuthStore
+    let active = true;
+    void useAuthStore
       .getState()
       .checkAuth({ ephemeral: isLoginApprovalPage() })
       .finally(() => {
-        setReady(true);
+        if (active) setReady(true);
       });
+    return () => { active = false; };
   }, []);
 
   // Initialize telemetry once:

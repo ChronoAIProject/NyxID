@@ -447,10 +447,6 @@ pub async fn register(
         None,
         None,
     );
-    if result.actually_created {
-        ensure_billing_wallet_after_user_create(&state, &result.user_id).await;
-    }
-
     let message = "Registration processed. You can now sign in.".to_string();
 
     // Telemetry: user.signed_up. Pre-auth path, so surface comes from
@@ -1292,7 +1288,7 @@ pub async fn setup(
         None,
         None,
     );
-    ensure_billing_wallet_after_user_create(&state, &user_id).await;
+    record_billing_wallet_setup_after_user_create(&state, &user_id).await;
 
     tracing::info!(user_id = %user_id, email = %body.email, "Initial admin created via bootstrap");
 
@@ -1302,25 +1298,14 @@ pub async fn setup(
     }))
 }
 
-async fn ensure_billing_wallet_after_user_create(state: &AppState, user_id: &str) {
-    if !state.billing.billing_enabled() {
-        return;
-    }
-    if !state.billing.lago_configured() {
-        tracing::warn!(
-            user_id,
-            "Billing is enabled but Lago is not configured; new-user wallet provisioning skipped"
-        );
-        return;
-    }
-
-    if let Err(error) = state.billing.ensure_wallet(user_id).await {
-        tracing::warn!(
-            user_id,
-            error = %error,
-            "New-user billing wallet provisioning failed"
-        );
-    }
+async fn record_billing_wallet_setup_after_user_create(state: &AppState, user_id: &str) {
+    // Public/invited signup already committed its obligation with the user.
+    // Bootstrap and older writers also recover through durable discovery. All
+    // provider work belongs to the gated lifecycle worker, outside this request.
+    Box::pin(crate::services::billing::wallet_setup::after_human_login(
+        &state.db, user_id,
+    ))
+    .await;
 }
 
 /// POST /api/v1/auth/cli-token

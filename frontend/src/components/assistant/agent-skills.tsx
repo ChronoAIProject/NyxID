@@ -1,3 +1,4 @@
+import { AttachedSkillsets } from "./attached-skillsets";
 import { Label } from "@/components/ui/label";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
@@ -47,6 +48,7 @@ import { SkillTemplateCard } from "./skill-template-card";
 import { SkillInstructions } from "./skill-instructions";
 
 const HISTORY_LABELS: Record<string, string> = {
+  get assistant_skillsets_updated() { return translateUi("Attached skillsets changed"); },
   get assistant_system_skill_toggled() { return translateUi("Built-in skill changed"); },
   get assistant_skills_updated() { return translateUi("Attached skills changed"); },
   assistant_skill_preload_updated: "Skill preload settings changed",
@@ -422,6 +424,7 @@ export function AgentSkills({
       aria-label={translateUi("Skills")}
       className="space-y-6 outline-none"
     >
+      {current.data && current.data.skillsets?.length ? <AttachedSkillsets agentId={agentId} current={current.data} readOnly={readOnly} /> : null}
       {!readOnly ? <GroupedList><GroupedDisclosure onClick={() => {
         if (navigate) void navigate("find-skills");
         else { skillSearchInput.current?.scrollIntoView?.({ block: "center" }); skillSearchInput.current?.focus(); }

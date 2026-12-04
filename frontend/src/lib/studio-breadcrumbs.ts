@@ -160,6 +160,7 @@ const PAGE_LABELS: Record<string, string> = {
   get "/admin/nodes"() { return translateUi("Nodes"); },
   get "/admin/ownership"() { return translateUi("Ownership transfers"); },
   get "/admin/assistant/system-skills"() { return translateUi("Built-in skills"); },
+  get "/admin/assistant/skill-templates"() { return translateUi("Learn catalog"); },
 };
 
 const DETAIL_LABELS: Record<string, string> = {

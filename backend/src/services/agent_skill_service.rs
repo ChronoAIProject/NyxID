@@ -29,17 +29,33 @@ pub(crate) mod source_fixture;
 #[derive(Clone)]
 pub(crate) struct OrnnSkillRead {
     agent_id: String,
-    root: std::sync::Arc<SkillReference>,
+    target: BoundTarget,
+}
+
+#[derive(Clone)]
+enum BoundTarget {
+    Skill(std::sync::Arc<SkillReference>),
+    Skillset(std::sync::Arc<crate::models::ornn_skillset::SkillsetReference>),
 }
 
 impl OrnnSkillRead {
     pub(crate) fn new(agent_id: &str, root: SkillReference) -> Self {
         Self {
             agent_id: agent_id.into(),
-            root: std::sync::Arc::new(root),
+            target: BoundTarget::Skill(std::sync::Arc::new(root)),
+        }
+    }
+    pub(crate) fn skillset(
+        agent_id: &str,
+        reference: crate::models::ornn_skillset::SkillsetReference,
+    ) -> Self {
+        Self {
+            agent_id: agent_id.into(),
+            target: BoundTarget::Skillset(std::sync::Arc::new(reference)),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn revalidate<'a>(
         &'a self,
         db: &'a Database,
@@ -48,54 +64,60 @@ impl OrnnSkillRead {
         connection: Option<&'a str>,
         method: &'a str,
         path: &'a str,
+        query: Option<&'a str>,
     ) -> futures::future::BoxFuture<'a, AppResult<()>> {
         Box::pin(async move {
-            // Keep the live database and authority checks in the caller's
-            // cancellation scope. This is a short, bounded read path; an
-            // independent task would outlive the shutdown inventory unless it
-            // were routed through the server shutdown runtime.
-            self.revalidate_inner(db, person, chat, connection, method, path)
-                .await
+            let denied =
+                || AppError::SkillRead(crate::errors::skill_read::SkillReadReason::SkillNotBound);
+            if method != "GET"
+                || chat.is_some_and(|chat| {
+                    chat.guest || chat.agent_id != self.agent_id || chat.user_id != person
+                })
+            {
+                return Err(denied());
+            }
+            match &self.target {
+                BoundTarget::Skill(root) => {
+                    if query.is_some() {
+                        return Err(denied());
+                    }
+                    super::assistant_system_skills_service::validate_download(
+                        db,
+                        person,
+                        false,
+                        &self.agent_id,
+                        root,
+                        path,
+                    )
+                    .await?;
+                }
+                BoundTarget::Skillset(reference) => {
+                    if chat.is_some_and(|chat| !super::agent_skillset_service::owner_lane(chat)) {
+                        return Err(denied());
+                    }
+                    super::agent_skillset_service::validate_bound(
+                        db,
+                        person,
+                        &self.agent_id,
+                        reference,
+                        method,
+                        path,
+                        query,
+                    )
+                    .await?;
+                }
+            }
+            if let Some(chat) = chat {
+                crate::services::assistant_service_execution::bound_skill_authority(
+                    db,
+                    chat,
+                    "assistant.skill_read",
+                    connection,
+                )
+                .await?;
+            }
+            Ok(())
         })
-    }
-
-    async fn revalidate_inner(
-        &self,
-        db: &Database,
-        person: &str,
-        chat: Option<&super::assistant_acknowledgement_service::ChatAuthority>,
-        connection: Option<&str>,
-        method: &str,
-        path: &str,
-    ) -> AppResult<()> {
-        if method != "GET"
-            || chat.is_some_and(|chat| {
-                chat.guest || chat.agent_id != self.agent_id || chat.user_id != person
-            })
-        {
-            return Err(AppError::SkillRead(
-                crate::errors::skill_read::SkillReadReason::SkillNotBound,
-            ));
-        }
-        super::assistant_system_skills_service::validate_download(
-            db,
-            person,
-            chat.is_some_and(|chat| chat.guest),
-            &self.agent_id,
-            &self.root,
-            path,
-        )
-        .await?;
-        if let Some(chat) = chat {
-            crate::services::assistant_service_execution::bound_skill_authority(
-                db,
-                chat,
-                "assistant.skill_read",
-                connection,
-            )
-            .await?;
-        }
-        Ok(())
     }
 }
 
@@ -105,6 +127,9 @@ pub enum OrnnCode {
     Forbidden,
     SkillNotFound,
     SkillVersionNotFound,
+    SkillsetNotFound,
+    SkillsetVersionNotFound,
+    InvalidSkillset,
     PayloadTooLarge,
     InvalidZip,
     TooManyFiles,
@@ -260,6 +285,9 @@ impl OrnnCode {
             "forbidden" => Self::Forbidden,
             "skill_not_found" => Self::SkillNotFound,
             "skill_version_not_found" => Self::SkillVersionNotFound,
+            "skillset_not_found" => Self::SkillsetNotFound,
+            "skillset_version_not_found" => Self::SkillsetVersionNotFound,
+            "invalid_skillset" => Self::InvalidSkillset,
             "payload_too_large" => Self::PayloadTooLarge,
             "invalid_zip" => Self::InvalidZip,
             "too_many_files" => Self::TooManyFiles,
@@ -439,7 +467,9 @@ impl PublicationDispatch {
 
 #[async_trait::async_trait]
 pub trait OrnnReader: Sync {
-    /// Must use the acting person's live identity, never a shared master credential.
+    /// Owner/bound readers use the acting person's live identity, never a shared
+    /// master credential. The public catalog reader is the anonymous exception:
+    /// it sends no identity and reads only positively verified public content.
     async fn get(&self, path: &str) -> AppResult<Vec<u8>>;
 
     /// Publication is opt-in for the fixed L1 publisher. Ordinary readers
@@ -552,6 +582,8 @@ pub struct SkillsResponse {
     pub revision: i64,
     pub skills: Vec<SkillReference>,
     pub metadata: BTreeMap<String, AgentSkillMetadata>,
+    pub skillsets: Vec<crate::models::ornn_skillset::SkillsetReference>,
+    pub skillset_metadata: BTreeMap<String, crate::models::ornn_skillset::SkillsetMetadata>,
 }
 impl From<AssistantAgent> for SkillsResponse {
     fn from(agent: AssistantAgent) -> Self {
@@ -562,6 +594,8 @@ impl From<AssistantAgent> for SkillsResponse {
             revision: agent.skills_revision,
             skills: agent.skills,
             metadata: agent.skill_metadata,
+            skillsets: agent.skillsets,
+            skillset_metadata: agent.skillset_metadata,
         }
     }
 }
@@ -592,7 +626,7 @@ pub(crate) struct OrnnAuthor {
 }
 
 impl OrnnAuthor {
-    fn from_meta(meta: &Value) -> Option<Self> {
+    pub(crate) fn from_meta(meta: &Value) -> Option<Self> {
         let name = meta["createdByDisplayName"].as_str()?.trim();
         (!name.is_empty()).then(|| Self {
             id: meta["createdBy"].as_str().map(str::to_owned),
@@ -617,7 +651,14 @@ pub enum PublisherKind {
 /// The publisher's kind from NyxID's own records; `None` when NyxID doesn't
 /// know the account or can't read it, so no author is shown.
 pub async fn publisher_kind(db: &Database, preview: &Preview) -> Option<PublisherKind> {
-    let id = preview.author.as_ref()?.id.as_deref()?;
+    publisher_kind_for_author(db, preview.author.as_ref()).await
+}
+
+pub(crate) async fn publisher_kind_for_author(
+    db: &Database,
+    author: Option<&OrnnAuthor>,
+) -> Option<PublisherKind> {
+    let id = author?.id.as_deref()?;
     let user = db
         .collection::<bson::Document>(crate::models::user::COLLECTION_NAME)
         .find_one(doc! {"_id": id})
@@ -651,7 +692,15 @@ pub fn catalog_preview(preview: &Preview, publisher: Option<PublisherKind>) -> V
             .as_deref()
             .and_then(|md| super::skill_outline::parse(md, &preview.reference.dependencies))
     );
-    value["author"] = match (&preview.author, publisher) {
+    value["author"] = publisher_value(preview.author.as_ref(), publisher);
+    value
+}
+
+pub(crate) fn publisher_value(
+    author: Option<&OrnnAuthor>,
+    publisher: Option<PublisherKind>,
+) -> Value {
+    match (author, publisher) {
         (Some(author), _) if author.system_skill => json!({
             "kind": "platform", "name": author.name, "service": author.service, "system_skill": true,
         }),
@@ -665,8 +714,7 @@ pub fn catalog_preview(preview: &Preview, publisher: Option<PublisherKind>) -> V
             json!({"kind": "person", "name": author.name})
         }
         _ => Value::Null,
-    };
-    value
+    }
 }
 
 fn invalid(message: &str) -> AppError {
@@ -675,7 +723,7 @@ fn invalid(message: &str) -> AppError {
 fn inaccessible() -> AppError {
     AppError::Forbidden("Skill unavailable or not visible through your Ornn access".into())
 }
-fn literal(id: &str, version: &str) -> AppResult<()> {
+pub(crate) fn literal(id: &str, version: &str) -> AppResult<()> {
     if uuid::Uuid::parse_str(id).is_err()
         || version.len() > 32
         || !regex::Regex::new(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
@@ -936,7 +984,7 @@ async fn preview_matching(
     })
 }
 
-async fn download(
+pub(crate) async fn download(
     reader: &impl OrnnReader,
     id: &str,
     version: &str,
@@ -978,7 +1026,7 @@ pub(super) fn safe_path(path: &str) -> bool {
             .all(|s| !s.is_empty() && s != "." && s != "..")
 }
 /// No extraction, file creation, script execution or unbounded decompression.
-fn package(bytes: &[u8]) -> AppResult<BTreeMap<String, Vec<u8>>> {
+pub(crate) fn package(bytes: &[u8]) -> AppResult<BTreeMap<String, Vec<u8>>> {
     let mut archive =
         zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| invalid("Invalid skill ZIP"))?;
     if archive.len() > MAX_FILES {
@@ -1380,7 +1428,7 @@ fn page_with(
     )
 }
 
-fn page_with_metadata(
+pub(crate) fn page_with_metadata(
     content: &str,
     identity: (&str, &str, &str),
     offset: usize,
@@ -1646,6 +1694,12 @@ pub(crate) async fn apply_verified_in_session(
 }
 
 pub fn instructions(agent: &AssistantAgent) -> String {
+    let mut text = skill_instructions(agent);
+    text.push_str(&super::agent_skillset_service::instructions(agent));
+    text
+}
+
+fn skill_instructions(agent: &AssistantAgent) -> String {
     if agent.skills.is_empty() {
         return String::new();
     }
@@ -1670,10 +1724,11 @@ pub fn instructions(agent: &AssistantAgent) -> String {
 mod tests;
 
 /// Audit events that make up an agent's skill history.
-pub const HISTORY_EVENTS: [&str; 9] = [
+pub const HISTORY_EVENTS: [&str; 10] = [
     "assistant_system_skill_toggled",
     "assistant_skill_preload_updated",
     "assistant_skills_updated",
+    "assistant_skillsets_updated",
     "assistant_learning_proposal_edited",
     "assistant_learning_proposal_rejected",
     "assistant_learning_proposal_reprepared",

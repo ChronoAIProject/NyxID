@@ -578,6 +578,13 @@ streaming reply, keeps the reader's place when older messages load above, and
 brings an unmounted row into view for a linked review card or a
 `#message-<id>` link. Shorter transcripts stay whole so find-in-page works.
 
+Workflow overviews use the transcript's existing scroll area and composer
+reservation. Activating an overview summary pauses tail-follow before its content expands,
+keeping the reader's place. Growth while paused offers Jump to latest; unrelated
+introduction controls do not pause following. Windowed rows track changes to the
+introduction's height. An appended user message resumes ordinary tail-follow;
+loading an older history page preserves the reader's position.
+
 ## Optimistic user messages
 
 The composer clears before `onSend` resolves. The page therefore carries a pending send echo from the start of the mutation until the transport projection contains the corresponding new user message.
@@ -1011,12 +1018,18 @@ bots, including the organisation bots in the all-scope inventory shown by the
 manager (connected bots and Connect another bot). Saved summaries remain visible
 during background refetches; omit them before first load and on error.
 
+The account submenu includes NyxBot settings and Upper limits when the NyxAgent
+engine is available. NyxBot settings opens the root; Upper limits opens
+`?panel=nyxbot&panelTab=tasks`, with personal limits and the Organization agents
+disclosure in the same settings hierarchy.
+
 `panelTab` is namespaced to this panel and identifies a page:
 
 | Section | Contents |
 | --- | --- |
 | `permissions` | Access mode and specialist access requests in two checkmark groups; Full access warning |
 | `tasks` | Five limits in continuations and specialist/group hand-off groups; feature-gated Built-in skills for specialists |
+| `tasks/organizations` | [Organization specialist limits](../ORG_AGENTS.md#specialist-limits) |
 | `automations` | Capped automation list, Manage automations, timezone and budgets |
 | `notifications` | Push-kind switches and explanations |
 | `channels` | Channel bot manager |

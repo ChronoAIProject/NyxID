@@ -3194,6 +3194,7 @@ pub fn generate_tool_definitions(
 /// as potentially destructive. Unknown names return `None`.
 pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde_json::Value> {
     let (read_only, destructive, open_world) = match name {
+        "nyxid__skillset_read" => (true, false, true),
         "nyxid__set_agent_operations" => (false, false, false),
         "nyxid__get_settings"
         | "nyxid__get_agent_operations"
@@ -3252,6 +3253,7 @@ pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde
 pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
     let fixed = match name {
         "nyxid__get_settings" => "Read NyxBot settings",
+        "nyxid__skillset_read" => "Read an attached skillset",
         "nyxid__get_agent_operations" => "List specialist operations by effect",
         "nyxid__set_agent_operations" => "Set specialist operation scope",
         "nyxid__task_status" => "Read task execution status",
@@ -7657,7 +7659,7 @@ async fn execute_tool_resolved_inner(
         }
         let metered = box_mcp_forwarding(|| billing.open(&billing_ctx))
             .await
-            .inspect_err(|error| request_audit.admission_error(error))?;
+            .inspect_err(|error| request_audit.admission_error(error))?.with_hold_lease(db);
         let request_len = body.as_ref().map(|body| body.len() as i64).unwrap_or(0);
         let node_file_chat = super::assistant_tool_files::eligible(assistant_chat.as_ref())
             .filter(|_| exec_ctx.attachment_owner_key && node_route.is_some());
@@ -12507,6 +12509,9 @@ mod tests {
 
     #[test]
     fn tool_annotations_cover_every_meta_tool_with_boolean_hints() {
+        let skillset = tool_annotations("nyxid__skillset_read", &[]).unwrap();
+        assert_eq!(skillset["readOnlyHint"], true);
+        assert_eq!(skillset["destructiveHint"], false);
         for tool in generate_tool_definitions(&[], None) {
             let annotations = tool_annotations(&tool.name, &[])
                 .unwrap_or_else(|| panic!("{} has no annotations", tool.name));
@@ -16625,6 +16630,7 @@ mod tests {
         let service = crate::models::downstream_service::test_helpers::dummy_service();
         proxy_service::UserServiceResolution {
             target: proxy_service::ProxyTarget {
+                apex_binding: None,
                 catalog_is_public: false,
                 catalog_slug: None,
                 execution_request: None,

@@ -3222,6 +3222,7 @@ async fn finalized_absence_stop_survives_new_unresolved_original_creation_work_a
     // journaled. This retains the original request and full runtime tuple;
     // it grants no authority to submit new work after deletion.
     let unresolved = MachineSubmissionDispatch {
+        refused_code: None,
         id: dispatch_id.clone(),
         started_at: submission.started_at,
         completed_at: None,

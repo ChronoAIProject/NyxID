@@ -50,6 +50,22 @@ describe("apiClient", () => {
       expect.objectContaining({ signal: controller.signal }),
     );
   });
+  it("supports GET cancellation together with caller-owned session refusal handling", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ error: "unauthorized", error_code: 2000, message: "Unauthorized" }, 401));
+    const controller = new AbortController();
+    const authorityGuard = vi.fn();
+    await expect(api.get("/billing/wallet/readiness", {
+      signal: controller.signal,
+      preserveSessionOn401: true,
+      authorityGuard,
+    })).rejects.toThrow(ApiError);
+    expect(mockFetch).toHaveBeenCalledExactlyOnceWith(
+      "/api/v1/billing/wallet/readiness",
+      expect.objectContaining({ method: "GET", signal: controller.signal }),
+    );
+    expect(authorityGuard).toHaveBeenCalled();
+    expect(mockSetUser).not.toHaveBeenCalled();
+  });
   it("makes a GET request by default", async () => {
     mockFetch.mockResolvedValueOnce(jsonResponse({ id: "1" }));
 

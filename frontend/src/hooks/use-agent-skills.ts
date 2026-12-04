@@ -117,12 +117,9 @@ function skillPreviewQuery(
 ) {
   return {
     queryKey: ["ornn-preview", owner, id, version],
-    queryFn: async () =>
-      skillPreviewSchema.parse(
-        await assistantJson(
-          `${base}/skills/catalog?skill=${encodeURIComponent(id!)}&version=${encodeURIComponent(version)}`,
-        ),
-      ),
+    queryFn: async () => skillPreviewSchema.parse(await assistantJson(
+      `${base}/skills/catalog?skill=${encodeURIComponent(id!)}&version=${encodeURIComponent(version)}`,
+    )),
     retry: false,
   } as const;
 }

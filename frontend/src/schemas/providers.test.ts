@@ -27,6 +27,16 @@ describe("public OAuth app configuration", () => {
     expect(updateProviderSchema.safeParse(publicApp).success).toBe(true);
   });
 
+  it("accepts Admin or User public PKCE and keeps user-only configuration restricted", () => {
+    const both = { ...publicApp, credential_mode: "both" };
+    expect(createProviderSchema.safeParse(both).success).toBe(true);
+    expect(updateProviderSchema.safeParse(both).success).toBe(true);
+    expect(createProviderSchema.safeParse({ ...both, client_id: undefined }).success).toBe(true);
+    expect(updateProviderSchema.safeParse({ ...both, credential_mode: "user" }).success).toBe(false);
+    expect(updateProviderSchema.safeParse({ ...both, client_secret: "secret" }).success).toBe(false);
+    expect(updateProviderSchema.safeParse({ ...both, supports_pkce: false }).success).toBe(false);
+  });
+
   it("preserves confidential-client validation and rejects a public-client secret or missing PKCE", () => {
     expect(
       createProviderSchema.safeParse({

@@ -319,7 +319,7 @@ async fn provider_supports_platform_key(
         .collection::<ProviderConfig>(PROVIDERS)
         .find_one(doc! { "_id": id })
         .await?
-        .is_some_and(|p| !p.requires_gateway_url))
+        .is_some_and(|p| !p.requires_gateway_url && p.apex_profile.is_none()))
 }
 
 pub async fn available(
@@ -348,10 +348,10 @@ pub async fn available_with_provider(
     owner_id: &str,
 ) -> AppResult<bool> {
     if !has_platform_key(service)
-        || service
-            .provider_config_id
-            .as_deref()
-            .is_some_and(|id| !provider.is_some_and(|p| p.id == id && !p.requires_gateway_url))
+        || service.provider_config_id.as_deref().is_some_and(|id| {
+            !provider
+                .is_some_and(|p| p.id == id && !p.requires_gateway_url && p.apex_profile.is_none())
+        })
     {
         return Ok(false);
     }
@@ -406,9 +406,10 @@ fn available_view_with_grants(
     grants: &OwnerGrants,
 ) -> bool {
     if !service.has_platform_key()
-        || service
-            .provider_config_id
-            .is_some_and(|id| !provider.is_some_and(|p| p.id == id && !p.requires_gateway_url))
+        || service.provider_config_id.is_some_and(|id| {
+            !provider
+                .is_some_and(|p| p.id == id && !p.requires_gateway_url && p.apex_profile.is_none())
+        })
     {
         return false;
     }
