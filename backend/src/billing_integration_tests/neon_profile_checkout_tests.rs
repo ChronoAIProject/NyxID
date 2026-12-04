@@ -540,17 +540,28 @@ async fn neon_profile_local_owner_or_stripe_preflight_never_mutates_lago() {
     );
     assert_eq!(http.state.gets.load(Ordering::SeqCst), 0);
     f.wallet.stripe_enrollment = None;
-    f.db.collection::<Document>(USERS)
-        .delete_one(doc! {"_id":&f.owner})
-        .await
-        .unwrap();
-    assert!(
-        f.sync(http.lago.as_ref(), None)
+    let before_removal = f.get().await;
+    let removed =
+        f.db.collection::<Document>(USERS)
+            .delete_one(doc! {"_id":&f.owner})
             .await
-            .sync_claim_id
-            .is_none()
-    );
+            .unwrap();
+    assert_eq!(removed.deleted_count, 1);
+    // The shared owner fence refuses a removed owner before provider work.
+    // Keep Fixture::sync strict for every case expecting a returned profile.
+    assert!(matches!(
+        profile::sync(&f.db, http.lago.as_ref(), None, &f.owner, Some(&f.wallet)).await,
+        Err(AppError::NotFound(ref reason)) if reason == "Billing owner unavailable"
+    ));
     assert_eq!(http.state.gets.load(Ordering::SeqCst), 0);
+    assert_eq!(http.state.entities.load(Ordering::SeqCst), 0);
+    assert_eq!(http.state.posts.load(Ordering::SeqCst), 0);
+    assert!(http.state.bodies.lock().unwrap().is_empty());
+    let after_removal = f.get().await;
+    assert_eq!(after_removal.version, before_removal.version);
+    assert_eq!(after_removal.sync_claim_id, before_removal.sync_claim_id);
+    assert!(after_removal.sync_claim_id.is_none());
+    assert_eq!(after_removal.lago_synced_version, 0);
     let other = insert_owner(&f.db).await;
     let state = billing_route_state(f.db.clone(), f.fake.clone(), 0);
     let w = state.billing.ensure_wallet(&other).await.unwrap().wallet;
@@ -567,7 +578,15 @@ async fn neon_profile_local_owner_or_stripe_preflight_never_mutates_lago() {
         .unwrap()
         .unwrap();
     assert_eq!(synced.lago_synced_version, 1);
+    {
+        let names = safe.profile_names.lock().unwrap();
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0], "Other");
+    }
     assert_eq!(f.get().await.lago_synced_version, 0);
+    assert_eq!(http.state.gets.load(Ordering::SeqCst), 0);
+    assert_eq!(http.state.entities.load(Ordering::SeqCst), 0);
+    assert_eq!(http.state.posts.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
 async fn neon_profile_warm_wallet_repairs_save_between_cold_sync_and_wallet_insert_once() {
