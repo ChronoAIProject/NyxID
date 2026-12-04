@@ -1674,6 +1674,26 @@ specialist guests remain attachment-free.
 
 ## Drafting agent skills
 
+An attached skill's **View instructions** action reads its exact pinned
+`SKILL.md` and package files through
+`GET /api/v1/assistant/nyxagent/agents/{id}/skills/{skill_id}/files`.
+This first-party human route checks live agent access, uses the existing
+owner-scoped Ornn reader, and verifies the pinned version, hash and dependency
+closure. It returns the unchanged reference, publisher identity, and a bounded
+file inventory (`path`, `size_bytes`, nullable UTF-8 `content`). Binary files
+are listed without a text preview. The viewer displays untrusted plain text;
+opening, switching files, closing or going back creates no proposal, owner
+card, publication or pin change. Reopening rechecks access; cached text stays
+hidden while verification is fetching or paused offline and after a refusal.
+The viewer overrides the app's freshness window and unmounts its read observer
+when hidden, cancelling unfinished requests so a later opening uses a fresh read.
+Cancelled reads and superseded sessions cannot apply login-state side effects.
+Disabled pins remain inspectable through ordinary authorized reads, without
+the enabled-binding download exception.
+**Create improvement draft** explicitly starts the separate authoring lifecycle.
+Review rows label reserved targets **Proposed version** and use **Published
+version** only for `pinned` or `published_unpinned` proposals.
+
 When creating or improving an agent, use description for role/scope, persona for
 tone/style, and Ornn skills for repeatable procedures, checklists, domain
 reference, output templates and multi-step workflows. NyxBot searches existing
