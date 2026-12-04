@@ -858,9 +858,6 @@ pins these reads.
 
 The restaurant front-desk template is an optional restaurant example with no
 dependencies. [Example package](examples/skill-templates/restaurant-front-desk/SKILL.md)
-In the local web preview, open `/assistant?mock=1&nyxbot=1`, send
-“Use the Restaurant front desk template” and press **Start**. The preview supplies sample
-owner replies.
 
 For a private staging pilot, choose any eligible skill the pilot can read in
 Ornn, such as their own private package or an explicitly shared package.
