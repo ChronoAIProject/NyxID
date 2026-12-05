@@ -216,6 +216,12 @@ fixture renderer. The production build assertion rejects the fixture-data marker
 
 ## Workspace behavior
 
+The Usage heading and Dashboard, List and NyxBot tabs remain available while the
+workspace loads or fails. Initial loading and retryable errors occupy the workspace
+panel. A background refresh retains the loaded workspace and unsaved edits,
+including after a refresh error. NyxBot remains accessible independently of the
+billing workspace request.
+
 Filters and time ranges belong to the persisted workspace. The URL retains the
 active tab and List sorting/pagination; obsolete time/user/service parameters are
 removed so the address does not disagree with the saved filters.
