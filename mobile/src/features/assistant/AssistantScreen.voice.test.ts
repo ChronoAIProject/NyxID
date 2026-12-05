@@ -98,6 +98,7 @@ function setup(
   const nativePerf = {
     frames: [] as { focused: boolean; streaming: boolean; scope: unknown }[],
     events: [] as string[],
+    launchInput: undefined as { target: string; eligible: boolean } | undefined,
   };
   const alerts: { text: string; style?: string; onPress?: () => void }[][] = [];
   const drafts: {
@@ -238,6 +239,7 @@ function setup(
     },
     blocked: false,
     picking: false,
+    pickerVisible: false,
     pick: async () => {},
     choose: (extra?: any) => events.push(["choose-attachment", extra]),
     remove: (key: string) => {
@@ -524,6 +526,11 @@ function setup(
         follow: () => {},
         pause: () => {},
       }),
+    },
+    "../../lib/performance/launchPerformance": {
+      useLaunchInput: (target: string, eligible: boolean) => () => {
+        nativePerf.launchInput = { target, eligible };
+      },
     },
     "../../lib/performance/useNativePerformance": {
       useChatNativeFrames: (options: { focused: boolean; streaming: boolean; scope: unknown }) => {
@@ -3656,6 +3663,52 @@ test("a batched reply commits through the matching saved bubble after the live r
   assert.equal(typeof x.perf.submitted[0]?.first_text_commit_ms, "number");
   assert.equal(body(1).onTextCommit, undefined);
   x.harness.unmount();
+});
+
+test("chat input launch readiness follows editing offline, steering and screen visibility", () => {
+  const view = setup(A);
+  function check(editable: boolean, eligible = editable) {
+    const input = view.input();
+    assert.equal(input.props.editable, editable);
+    input.props.onInputLayout();
+    assert.deepEqual(view.nativePerf.launchInput, {
+      target: "chat_composer",
+      eligible,
+    });
+  }
+
+  view.assistant.online = false;
+  view.harness.render();
+  check(true);
+  view.input().props.onChangeText("Offline draft");
+  view.harness.flush();
+  assert.equal(view.input().props.value, "Offline draft");
+
+  view.assistant.online = true;
+  view.assistant.history!.conversation.active_turn = {
+    turn_id: "turn",
+    steering_allowed: true,
+  };
+  view.guidance.canSteer = true;
+  view.harness.render();
+  check(true);
+  view.guidance.canSteer = false;
+  view.harness.render();
+  check(false);
+
+  view.guidance.canSteer = true;
+  view.uploads.pickerVisible = true;
+  view.harness.render();
+  check(true, false);
+  view.uploads.pickerVisible = false;
+  view.harness.render();
+  check(true);
+  view.setFocused(false);
+  check(true, false);
+  view.setFocused(true);
+  view.setDictating(true);
+  check(true, false);
+  view.harness.unmount();
 });
 
 test("transcript handlers forward frame boundaries while retaining scroll follow", () => {

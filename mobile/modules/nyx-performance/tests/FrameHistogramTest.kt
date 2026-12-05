@@ -1,6 +1,10 @@
 package dev.nyxid.performance
 
 fun main() {
+  check(parsePeakRssBytes("Name:\tqa\nVmHWM:\t 12345 kB\nVmRSS:\t 100 kB\n") == 12345L * 1024)
+  for (invalid in listOf("VmRSS: 123 kB", "VmHWM: 0 kB", "VmHWM: -1 kB", "VmHWM: 123 MB", "VmHWM: 999999999999999999999 kB")) {
+    check(parsePeakRssBytes(invalid) == null)
+  }
   val histogram = FrameHistogram(100.0)
   histogram.add(10.0, 1000.0 / 120, 2)
   histogram.add(16.0, 1000.0 / 60, 3)
@@ -22,6 +26,12 @@ fun main() {
   overflow.add(1400.0, 16.0)
   overflow.add(1300.0, 16.0)
   check(overflow.result(2000.0)!!["interval_p95_ms"] == 1400.0)
+  val stalls = FrameHistogram(0.0)
+  for (duration in listOf(699.99, 700.0, 700.01, 1500.0)) {
+    stalls.add(duration, 16.0, droppedCallbacks = 3)
+  }
+  check(stalls.result(4000.0)!!["frozen_frame_count"] == 2)
+  check(result["frozen_frame_count"] == 0)
   // Equal frame work durations can have very different observed render rates.
   val fast = FrameHistogram(0.0)
   repeat(120) { fast.add(2.0, 1000.0 / 120) }

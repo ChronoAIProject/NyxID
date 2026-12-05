@@ -1,6 +1,6 @@
 # NyxID React Native 性能监控与排查手册
 
-适用范围为 NyxID 的原生 Android / iOS 应用。本分支区分冷启动和热启动，分别采集进入前台、首帧和关键输入可用的耗时，同时采集聊天响应、观测帧率、JS 长任务或事件循环延迟，并在构建时记录产物大小。正式版内存趋势直接看 Apple 和 Google 的商店报告。下面的看板配置、告警阈值和教学数据分别用于配置与读图。
+适用范围为 NyxID 的原生 Android / iOS 应用。本分支区分冷启动和热启动，分别采集进入前台、首帧和关键输入可用的耗时，同时采集聊天响应、观测帧率、JS 长任务或事件循环延迟，并在构建时记录产物大小。全 App 记录系统低内存警告和可确认的内存终止。聊天采样另记录进程内存峰值。下面的看板配置、告警阈值和教学数据分别用于配置与读图。
 
 ## 1. 一个问题该去哪里看
 
@@ -58,15 +58,21 @@ Android 测试人员登录 GitHub 后，从表里的链接下载本次 APK，文
 - **正式版。** iOS 在 Xcode Organizer 的 Metrics 里选 Memory，在同一设备类型上对比新旧版本。Android 在 Play Console 的 Android vitals 里按版本和设备内存档位看内存占用，再看每天遇到可感知低内存终止的用户占比。两个平台各用自己的口径对比版本。参与设备太少时，商店可能暂时没有数据。[Apple 线上指标](https://developer.apple.com/documentation/xcode/analyzing-the-performance-of-your-shipping-app) · [Android 内存占用](https://developer.android.com/google/play/vitals/memory-usage) · [Android 低内存终止率](https://developer.android.com/google/play/vitals/lmk)
 - **侧载 QA 包。** 使用可分析的构建，在真机上打开 Instruments → Allocations 或 Android Studio → Memory Profiler。从空闲开始录制，反复进入同一段长聊天、打开同一张图片再退出。记录每次峰值和退出后稳定的占用。若后者逐轮上升，再检查哪些对象仍被保留。[Apple 内存分析](https://developer.apple.com/documentation/xcode/gathering-information-about-memory-use) · [Android 内存分析工具](https://developer.android.com/studio/profile/memory-profiler)
 
-目前直接查看商店报告。以后需要在 PostHog 统一看发版数据时，可启用商店连接器，只同步所需的版本汇总表。同步行数计入数据仓库用量，商店样本不足时同步后也会缺数。[PostHog 的 Apple 连接器](https://posthog.com/docs/data-pipelines/sources/app-store-connect) · [PostHog 的 Google Play 连接器](https://posthog.com/docs/data-pipelines/sources/google-play-console)
+**先看系统内存事件。** 在移动性能看板打开「系统内存警告与内存终止次数（按上报日）」。优先看 App 在前台被终止的次数，这会直接打断正在进行的操作。后台终止和低内存警告各自单列。用户开启本机性能分享后，采集覆盖整个 App，无需打开聊天或访问特定页面。每行按系统、构建、状态和收到报告的日期汇总；取 `sum(count)` 得到次数。一条系统报告可以包含多次终止。这些记录没有足以计算全体用户发生率的分母。[系统内存事件面板](https://us.posthog.com/project/266893/insights/GIHTBoYR)
+
+iOS 收到 UIKit 低内存警告时计数。MetricKit 延后提供符合条件的退出汇总，分别记录前台或后台超出 App 内存上限、以及后台因系统内存紧张被终止。Android 使用系统实际送达的低内存回调。Android 14 起系统不再送达这些旧的压力回调。Android 11 起，在之后启动时读取系统明确标记为低内存的本 App 主进程终止记录。部分设备只提供信号退出原因，无法确认内存终止时会留空。警告和终止之间没有一一对应关系。用户没有重新打开 App、系统尚未交付或离线发送失败，都可能漏报。[Apple 退出指标](https://developer.apple.com/documentation/metrickit/mxappexitmetric) · [Android 内存回调](https://developer.android.com/reference/android/content/ComponentCallbacks2) · [Android 进程退出原因](https://developer.android.com/reference/android/app/ApplicationExitInfo#REASON_LOW_MEMORY)
+
+**辅助排查看聊天采样的进程峰值。** 已开启分享且完成观测的聊天窗口上报进程启动以来的常驻内存峰值 `peak_rss_bytes`。按平台、构建和 `peak_rss_source` 分组，将字节除以 1,048,576 得到 MiB；过滤掉没有读数的窗口。单个峰值不能说明退出页面后内存是否释放。商店崩溃和 ANR 使用下文的独立日报。
 
 ## 3. NyxID 的 PostHog 看板怎么搭
 
-本版设计采用 **RN 客户端 → PostHog**。App 在本机测量，使用 `posthog-react-native` 的即时发送路径向项目的 `/batch/` 接口发送四个自定义事件。客户端配置取自目标 PostHog 项目的公开 Project Token 和接收事件的 host。个人 API key 只用于有管理权限的操作，不能打进 App。构建脚本从构建机直连同一项目，另发一类产物事件。现有产品分析使用 NyxID relay。[PostHog RN SDK](https://posthog.com/docs/libraries/react-native) · [现有产品分析约定](https://github.com/ChronoAIProject/NyxID/blob/9e25a66955abe4a0d8d685392fb4b60d77292e55/docs/TELEMETRY.md)
+QA 看板提供冷启动、首帧、首屏内容、可交互、聊天卡顿、进程内存和商店稳定性图表。查询结果中的行数、启动次数和采样窗口数可用来判断数据覆盖。正式环境配置独立项目时，在接收正式数据的项目使用同一查询，并按正式环境和构建号筛选。[NyxID 移动性能 QA](https://us.posthog.com/project/266893/dashboard/2410912)
+
+本版设计采用 **RN 客户端 → PostHog**。App 在本机测量，使用 `posthog-react-native` 的即时发送路径向项目的 `/batch/` 接口发送性能事件。客户端配置取自目标 PostHog 项目的公开 Project Token 和接收事件的 host。个人 API key 只用于有管理权限的操作，不能打进 App。构建脚本从构建机直连同一项目，另发一类产物事件。现有产品分析使用 NyxID relay。[PostHog RN SDK](https://posthog.com/docs/libraries/react-native) · [现有产品分析约定](https://github.com/ChronoAIProject/NyxID/blob/9e25a66955abe4a0d8d685392fb4b60d77292e55/docs/TELEMETRY.md)
 
 **构建配置**。在对应环境的移动端构建配置中设置 `DEV_PERFORMANCE_POSTHOG_TOKEN` 与 `DEV_PERFORMANCE_POSTHOG_HOST`，或对应的 `PROD_` 变量。Project Settings 里的公开项目 token 以 `phc_` 开头；host 使用实际 HTTPS 接收域名，例如美国区 `https://us.i.posthog.com` 或欧洲区 `https://eu.i.posthog.com`。每个环境独立配置，留空时隐藏性能开关。首次安装需要包含新原生模块的构建。
 
-本机开关在设置的隐私页，默认关闭。选择绑定本机配置的接收项目。撤回会使仍在测量或准备发送的样本失效；已经交给网络的请求可能送达。性能客户端使用内存匿名身份、关闭回放、自动采集和地理位置解析，每个事件即时发送一次，离线失败直接丢弃。跨设备撤回不在本版范围内。开发环境抽取所有符合条件的交互，生产环境对每次符合条件的交互独立抽样 10%。每次开始时决定是否抽样，最多同时发送 8 条；抽中的事件仍可能因关闭、退出或传输失败而缺失。
+本机开关在设置的隐私页，默认关闭。选择绑定本机配置的接收项目。撤回会使仍在测量或准备发送的样本失效；已经交给网络的请求可能送达。性能客户端使用内存匿名身份、关闭回放、自动采集和地理位置解析，每个事件即时发送一次，离线失败直接丢弃。跨设备撤回不在本版范围内。开发环境抽取所有符合条件的交互，生产环境对每次符合条件的交互独立抽样 10%。系统内存信号在已授权设备上独立收集，不按交互再抽样。交互采样最多同时发送 8 条；抽中的事件仍可能因关闭、退出或传输失败而缺失。
 
 每条事件包含 `surface=mobile`、`environment`、`platform`、原生 App 版本 `client_version` 和构建号 `build_number`。
 
@@ -74,23 +80,33 @@ Android 测试人员登录 GitHub 后，从表里的链接下载本次 APK，文
 
 | 事件 | 一条代表什么 | 字段和测量边界 |
 |---|---|---|
-| `mobile.perf_launch` | 一次已授权、被抽中的启动达到一个阶段 | `startup_kind` 为 cold 或 hot。三个阶段共用原生单调时钟起点，分别上报 `app_active`、`first_frame`、`interaction_ready` 的 `duration_ms`。用 `origin_source`、`measurement_source` 和 `target` 区分平台、终点和控件。 |
+| `mobile.perf_launch` | 一次已授权、被抽中的启动达到一个阶段 | `startup_kind` 为 cold 或 hot。各阶段共用原生单调时钟起点，用 `duration_ms` 记录 `app_active`、`first_frame`、`interaction_ready`，以及冷启动的 `first_content_layout`。用 `origin_source`、`measurement_source` 和 `target` 区分平台、终点和控件。 |
 | `mobile.perf_chat_turn` | 一轮通过输入框发送的聊天 | `headers_ms`、`first_text_ms`、`first_text_commit_ms` 均从发送操作起算；`duration_ms` 在轮次终态时冻结。 `outcome` 为 completed、no_text、cancelled、error 或 timeout。能看到正文但结束后两秒仍未观察到提交时，省略提交耗时。|
-| `mobile.perf_frames` | 聊天页内一次可观测的拖动或流式输出窗口 | `scenario` 区分 chat_drag、chat_drag_during_stream 和 chat_streaming。`measurement_source`、`duration_ms`、`sample_count`、`over_budget_count` 及 `interval_p50_ms`、`interval_p95_ms`、`interval_max_ms` 描述这一窗口。Android 采 Window FrameMetrics，可用时含 `dropped_callback_count`。iOS 采 CADisplayLink 回调间隔，超预算回调是显示节奏的近似值。Apple 官方动画停顿数据在 Instruments 或 Organizer 核对。|
+| `mobile.perf_frames` | 聊天页内一次可观测的拖动或流式输出窗口 | `scenario` 区分 chat_drag、chat_drag_during_stream 和 chat_streaming。`measurement_source`、`duration_ms`、`sample_count`、`over_budget_count` 及 `interval_p50_ms`、`interval_p95_ms`、`interval_max_ms` 描述这一窗口。Android 采 Window FrameMetrics，`frozen_frame_count` 计数超过 700 ms 的实际绘制；可用时含 `dropped_callback_count`。iOS 的 `long_display_link_interval_count` 计数超过 700 ms 的 CADisplayLink 回调间隔。两端在有效窗口结束后读取 `peak_rss_bytes`，不能读取时省略。Apple 官方动画停顿数据在 Instruments 或 Organizer 核对。|
+| `mobile.perf_memory_pressure` | 本机开启分享期间，系统送达的警告及可归因的内存终止 | `signal` 区分 warning 和 termination，`source` 区分系统来源，`app_state` 为 foreground、background 或 unknown，`count` 为次数。按上报时间汇总。 |
 | `mobile.perf_js_tasks` | 每次进入前台或在前台开启分享，抽取一次约 10 秒的连续窗口 | `rn_longtask` 表示 RN 能观测已完成的 ≥50 ms JS 任务，报告 `task_count`、最长任务 `max_task_ms` 和超过阈值的累计 `blocked_ms`。如运行时未提供该能力，每 250 ms 测一次定时器延迟，来源为 `event_loop_lag`，单列 `stall_count`、`max_lag_ms`。延迟次数与长任务次数口径不同。窗口中途进后台或撤回即丢弃。 |
 | `mobile.perf_artifact` | 构建工具读取最终产物后发送一次 | `size_bytes` 是文件字节数。按 `platform`、`build_number`、`build_configuration` 和 `artifact_kind` 分组；同构建重报时按最新值显示。APK、AAB、IPA 分别比较。iOS 模拟器的 `simulator_app_uncompressed` 是 .app 内普通文件的逻辑大小之和，跳过符号链接。 |
 
-**启动图应怎样读**。同一平台、构建号和启动类型下，三张图回答三个不同的问题。
+**启动图应怎样读**。比较同一平台、构建号和启动类型下各阶段的耗时。
 
 | 看板 | 起点到终点 | 读数边界 |
 |---|---|---|
 | 冷启动与热启动 | Android 冷启动从系统的进程启动时点计，热启动从同一 Activity 经后台重新进入 started 状态计，到 Activity 恢复。iOS 冷启动从 didFinishLaunching 计，热启动从 willEnterForeground 计，到 didBecomeActive。 | iOS 冷启动读数从回调开始，系统加载和 pre-main 用 Instruments 单独核验。Android 排除主线程已经空闲才创建首个 Activity 的预启动进程。同一 Activity 的短暂失焦可继续原有观测，只有真正退到后台再返回才开启一轮热启动。 |
 | 首帧展示 | 从同一次启动的起点计到应用窗口的第一个可观测帧。Android 用窗口帧指标回调；iOS 用窗口提交后的一次显示节奏回调估算。 | 这是客户端可观测的显示时点；屏幕上是否有业务内容、物理像素哪一刻点亮，可对照系统轨迹或录像。 |
+| 首屏内容布局 | 冷启动到启动图消失、初始路由无遮挡、默认入口标题完成非零布局并获得一次动画帧回调机会。 | `target=login_welcome` 为登录页欢迎标题，`assistant_home_greeting` 为 NyxBot 首页问候语。其它深链入口和热启动缺少这个样本。像素实际呈现及网络内容就绪需要分别核验。 |
 | 关键交互可用 | 从同一起点计到当前路由无遮挡、已启用的登录邮箱输入框或聊天输入框布局完成并通过就绪检查。 | 每个启动最多一个目标。无对应输入框的页面没有该样本。测试时应实际点击控件并输入字符，检查其在同一页面响应；人的思考或打字等待时间不计入线上耗时。 |
 
-按平台、阶段和 `target` 比较版本的 P50、P95 和样本数。进入前台、绘出首帧和输入可用各有自己的样本数。首次在设置里开启分享，只对后续符合条件的启动生效。
+按平台、阶段和 `target` 比较版本的 P50、P95 和样本数。每个阶段单独统计样本数。首次在设置里开启分享，只对后续符合条件的启动生效。
 
 **帧率图**读取 `mobile.perf_frames`。窗口的 `observed_fps` 为实际观测帧回调数除以经过的秒数。Android 窗口只在应用产生帧时收到回调，静止画面的低值也可能代表没有重绘需求。iOS 记录 CADisplayLink 回调频率。比较同平台、同场景和同构建类型，同时看慢帧占比。
+
+**iOS 每百次会话崩溃次数**使用事件 `mobile.store_reliability`，筛选 `source=app_store_connect` 和 `metric=crashes_per_100_sessions`。取同日 iPhone、iPad 和 iPod touch 的 `App Crashes` 次数，除以 `App Sessions Standard` 会话数，再乘以 100。例如 1.5 表示每百次会话发生 1.5 次崩溃。Apple 只提供同意共享且满足隐私门槛的汇总样本。导入处理过去 14 天的报告，等待五天完整性窗口，分子或分母缺失的日期留空。绘图按 `report_date` 取最近一次上报，以包含 Apple 的迟报和修订。[Apple 崩溃报告](https://developer.apple.com/documentation/analytics-reports/app-crashes) · [Apple 会话报告](https://developer.apple.com/documentation/analytics-reports/app-sessions)
+
+默认分支上的 **App Store crash rate** 工作流需要该 App 已开启持续分析报告请求（`ONGOING`）。配置有读取该报告权限的 App Store Connect 团队密钥。在仓库 Variables 设置 `PROD_APPLE_ASC_APP_ID`、`ASC_API_KEY_ID`、`ASC_API_KEY_ISSUER_ID`、`PROD_PERFORMANCE_POSTHOG_HOST`，在 Secrets 设置 PEM 格式的 `ASC_API_KEY_P8` 和 `PROD_PERFORMANCE_POSTHOG_TOKEN`。手动运行一次后，将变量 `APP_STORE_RELIABILITY_ENABLED` 设为 `true` 可每日导入。
+
+**Google Play 崩溃率和 ANR 率**使用事件 `mobile.store_reliability`，筛选 `source=google_play_vitals`。两个 `metric` 分别是 `user_perceived_crash_rate` 和 `user_perceived_anr_rate`。每条记录给出洛杉矶日期 `report_date` 的用户百分比 `rate_pct`。例如 0.5 表示 0.5%。`population_count` 是 Play 对该指标的近似用户数，有值时随记录返回。使用各指标、日期的最新观测绘图，缺失日期留空。[Play 崩溃率](https://developers.google.com/play/developer/reporting/reference/rest/v1beta1/vitals.crashrate) · [Play ANR 率](https://developers.google.com/play/developer/reporting/reference/rest/v1beta1/vitals.anrrate)
+
+默认分支上的 **Google Play Android vitals** 工作流读取最近七个已发布日。服务账号需要在 Google Cloud 启用 Play Developer Reporting API，并在 Play Console 获得该 App 的「查看应用信息（只读）」权限。在仓库 Secrets 设置 `PLAY_SERVICE_ACCOUNT_JSON` 和 `PROD_PERFORMANCE_POSTHOG_TOKEN`，在 Variables 设置 `PROD_PERFORMANCE_POSTHOG_HOST`，手动运行工作流核对返回数据后，将 `PLAY_VITALS_ENABLED` 设为 `true` 以启用每天的同步。默认应用为 `fun.chronoai.nyxid`，可通过变量 `PROD_ANDROID_PACKAGE` 指定发布包名。
 
 **包大小图**从标准 Android AAB 和 iOS IPA 发布脚本自动取数，只传构建元数据；独立于用户的本机开关，失败不阻断出包。QA 可在 mobile/ 中运行 `APP_ENV=dev node scripts/performance-artifact.js --kind apk --configuration debug --version 1.0.4 --build 112502 --file /path/to/build.apk`。同一种产物按构建号看变化，再用分发平台提供的拆包报告估算用户下载量。
 

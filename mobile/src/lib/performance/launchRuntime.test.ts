@@ -298,3 +298,62 @@ test("Android fresh activity start discards prior partial measurements and a per
   assert.deepEqual(unsampled.events, []);
   unsampled.launch.reset();
 });
+
+test("cold first-content layout waits for the original route and splash, and sends only its static heading target once", async (t) => {
+  const x = fixture();
+  t.after(x.launch.reset);
+  x.launch.state("active");
+  x.launch.shell("auth-private-route-key", true);
+  x.launch.content("auth-private-route-key", "login_welcome");
+  await tick();
+  assert.deepEqual(x.events.map(e => e.milestone), ["app_active", "first_frame"]);
+  x.launch.splash();
+  await tick();
+  x.launch.content("auth-private-route-key", "login_welcome");
+  x.launch.shell("auth-private-route-key", true);
+  await tick();
+  assert.deepEqual(x.events.slice(2), [{
+    startup_kind: "cold", milestone: "first_content_layout", target: "login_welcome",
+    origin_source: "android_process_uptime", duration_ms: 525,
+    measurement_source: "react_native_content_layout_after_splash",
+  }]);
+  x.launch.state("background");
+  x.read(async () => hot);
+  x.launch.state("active");
+  await tick();
+  assert.equal(x.events.filter(e => e.milestone === "first_content_layout").length, 1);
+});
+
+test("first-content layout cannot cross routes, consent epochs, background or an unmount", async () => {
+  for (const change of ["reroute", "revoke", "background", "remove", "covered"]) {
+    const x = fixture();
+    const delayed = deferred<number | null>();
+    x.measure(() => delayed.promise);
+    x.launch.splash();
+    x.launch.shell("initial", true);
+    x.launch.state("active");
+    await tick();
+    const remove = x.launch.content("initial", "assistant_home_greeting");
+    if (change === "reroute") x.launch.shell("deep-link", true);
+    if (change === "revoke") x.epoch(null);
+    if (change === "background") x.launch.state("background");
+    if (change === "remove") remove();
+    if (change === "covered") x.launch.shell("initial", false);
+    delayed.resolve(800);
+    await tick();
+    assert.deepEqual(x.events.map(e => e.milestone), ["app_active", "first_frame"], change);
+    x.launch.reset();
+  }
+});
+
+test("navigation during cold grant resolution cannot substitute a later page's content", async (t) => {
+  const x = fixture();
+  t.after(x.launch.reset);
+  x.launch.state("active");
+  x.launch.shell("deep-link", true);
+  x.launch.shell("later-home", true);
+  x.launch.splash();
+  x.launch.content("later-home", "assistant_home_greeting");
+  await tick();
+  assert.deepEqual(x.events.map(e => e.milestone), ["app_active", "first_frame"]);
+});

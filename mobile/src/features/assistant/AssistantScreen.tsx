@@ -215,6 +215,7 @@ import {
 type AssistantScreenProps = {
   contextual?: boolean;
   route?: {
+    key?: string;
     params?: AssistantParams;
   };
 };
@@ -655,10 +656,23 @@ export function AssistantScreen({
       conversation?.active_turn?.stop_requested,
   });
   const voiceAvailable = trailingControl.kind === "voice";
+  const composerEditable =
+    !destroyed &&
+    !assistant.recoveryRequired &&
+    !route?.params?.openLatest &&
+    (!running || guidance.canSteer);
+  const voiceConversationVisible =
+    !!voiceThread && voiceThread === assistant.conversationId;
   const launchInputLayout = useLaunchInput(
     "chat_composer",
-    focused && canCompose && (homeVisible || transcriptScroll.ready) && !sheet && !dictation.active &&
-      !voiceThread && !openingVoice && !voicePreferencesOpen && !uploads.picking && !uploads.session.sending,
+    focused &&
+      composerEditable &&
+      !assistant.restricted &&
+      !voiceConversationVisible &&
+      !dictation.active &&
+      !sheet &&
+      !connection.open &&
+      !uploads.pickerVisible,
     draftKey,
   );
   const voiceContext = useRef({
@@ -923,9 +937,7 @@ export function AssistantScreen({
     afterPickerDismissal(() => navigation.push("Notifications"));
   }
 
-  const hasVoicePreferences =
-    !!voiceThread && voiceThread === assistant.conversationId;
-  const voiceMenuSurface = hasVoicePreferences ? voiceSurfaceToken : undefined;
+  const voiceMenuSurface = voiceConversationVisible ? voiceSurfaceToken : undefined;
   function openVoicePreferences() {
     if (
       getAuthEpoch() === voiceEpoch &&
@@ -1615,6 +1627,7 @@ export function AssistantScreen({
         {homeVisible ? (
           <NyxBotHome
             key={getAuthEpoch()}
+            launchRouteKey={focused && !contextual && !sheet && !voiceThread ? route?.key : undefined}
                   widePanel={widePanel}
                   scrollProps={{
               style: styles.fill,
@@ -1999,7 +2012,7 @@ export function AssistantScreen({
       <ChatComposerDock>
         {/* Voice mode slides up in place of the composer; the chat above stays
             on screen, so its cards and links work during the call. */}
-        {voiceThread && voiceThread === assistant.conversationId ? (
+        {voiceConversationVisible ? (
           <AssistantVoiceConversation
             key={`voice:${voiceThread}`}
             thread={voiceThread}
@@ -2096,12 +2109,7 @@ export function AssistantScreen({
               value={draft}
               onChangeText={updateDraft}
               generation={`${draftKey}:${composerGeneration}`}
-              editable={
-                !destroyed &&
-                !assistant.recoveryRequired &&
-                !route?.params?.openLatest &&
-                (!running || guidance.canSteer)
-              }
+              editable={composerEditable}
               accessibilityLabel={translateApp("Message to assistant")}
                     placeholder={
                 guidance.canSteer

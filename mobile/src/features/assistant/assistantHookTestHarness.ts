@@ -162,7 +162,7 @@ export function hookHarness<T>(
                   ? { ...require(name), translateApp: (phrase: string, values?: Record<string, string | number>) =>
                       englishTranslation((Object.entries(mocks).find(([key]) => key.endsWith("/i18n/LanguageProvider"))![1] as { useAppLanguage(): { t: typeof englishTranslation } }).useAppLanguage().t(phrase, values), values) }
                 : name.endsWith("/performance/launchPerformance")
-                  ? { useLaunchInput: () => () => {}, useLaunchLifecycle: () => {}, useLaunchShell: () => {}, launchSplashHidden() {} }
+                  ? { useLaunchContentLayout: () => () => {}, useLaunchInput: () => () => {}, useLaunchLifecycle: () => {}, useLaunchShell: () => {}, launchSplashHidden() {} }
                 : name.endsWith("/performance/useNativePerformance")
                   ? {
                       usePerformanceLifecycle: () => {},
