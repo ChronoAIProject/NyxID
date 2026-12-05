@@ -33,7 +33,7 @@ import { decodeJwtSub } from "../../lib/auth/jwt";
 import { useMobileConsent } from "../../lib/consent";
 
 const PROACTIVE_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
-const RESTORE_TIMEOUT_MS = 6000;
+const RESTORE_HELP_DELAY_MS = 6000;
 const SIGN_OUT_PUSH_CAPTURE_TIMEOUT_MS = 250;
 async function captureSignOutPush(accessToken?: string): Promise<Awaited<ReturnType<typeof capturePushLogout>>> {
   const fallback = { accessToken, registration: null };
@@ -58,6 +58,7 @@ export const SESSION_STORAGE_FAILED_MESSAGE =
 type AuthSessionContextValue = {
   isAuthenticated: boolean;
   isRestoring: boolean;
+  openSignInAfterDelay?: () => void;
   signInWithSession: (session: StoredAuthSession) => Promise<void>;
   signOut: () => Promise<void>;
 };
@@ -69,6 +70,7 @@ export function AuthSessionProvider({ children }: PropsWithChildren) {
   const queryClient = useQueryClient();
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [isRestoring, setIsRestoring] = useState(true);
+  const [openSignInAfterDelay, setOpenSignInAfterDelay] = useState<() => void>();
   useEffect(() => { void crashLifecycle?.setRestoring(isRestoring); }, [isRestoring]);
   const admittedSessionRef = useRef<StoredAuthSession | null>(null);
   const signOutFlight = useRef<Promise<void> | null>(null);
@@ -175,6 +177,7 @@ export function AuthSessionProvider({ children }: PropsWithChildren) {
   }, [isRestoring, isAuthenticated, consentHydrated, consentEnabled, accountId]);
 
   useEffect(() => {
+    if (!isRestoring) return;
     let active = true;
     let settled = false;
     // Sign-in or sign-out during a slow or retried restore owns the state.
@@ -183,31 +186,23 @@ export function AuthSessionProvider({ children }: PropsWithChildren) {
     const superseded = () => authSessionGeneration() !== restoreGeneration || authIntentRef.current !== restoreIntent;
     let inFlight = false;
     let foregroundFailures = 0;
-    let restoreTimeout: ReturnType<typeof setTimeout> | undefined;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    const armTimeout = () => {
-      clearTimeout(restoreTimeout);
-      restoreTimeout = setTimeout(() => {
-      if (!active || settled) return;
-        // A background launch stays on the splash: the keychain may only be
-        // waiting for the device to unlock. The timeout re-arms on foreground.
-        if (AppState.currentState !== "active") return;
-      if (__DEV__) console.warn("[auth] restore session timeout, continuing without cache");
-      setIsRestoring(false);
-    }, RESTORE_TIMEOUT_MS);
-    };
     const settle = () => {
+      if (!active || settled) return;
       settled = true;
-      clearTimeout(restoreTimeout);
       clearTimeout(retryTimer);
-      foregroundSubscription.remove();
+      setOpenSignInAfterDelay(undefined);
       setIsRestoring(false);
     };
+    // Elapsed time can offer a way out, but only a read or a user action
+    // should choose the route. A pending read keeps its chance to succeed.
+    const helpTimer = setTimeout(() => {
+      if (active && !settled) setOpenSignInAfterDelay(() => settle);
+    }, RESTORE_HELP_DELAY_MS);
     const foregroundSubscription = AppState.addEventListener(
       "change",
       (next) => {
         if (next !== "active" || !active || settled) return;
-        armTimeout();
         clearTimeout(retryTimer);
         restore();
       },
@@ -252,24 +247,22 @@ export function AuthSessionProvider({ children }: PropsWithChildren) {
         if (__DEV__) console.warn("[auth] restore session failed", error);
         if (!active || settled) return;
           if (superseded()) return settle();
-          // An unreadable keychain never proves sign-out. Release the splash
-          // after the timeout, but retain foreground and bounded active retries.
+          // A locked keychain can become readable after the device unlocks.
           if (AppState.currentState !== "active") return;
           const delay = Math.min(RESTORE_RETRY_DELAY_MS * 2 ** Math.min(foregroundFailures++, 6), RESTORE_MAX_RETRY_DELAY_MS);
           retryTimer = setTimeout(() => { if (AppState.currentState === "active") restore(); }, delay);
         }).finally(() => { inFlight = false; });
     };
 
-    armTimeout();
     restore();
 
     return () => {
       active = false;
-      clearTimeout(restoreTimeout);
+      clearTimeout(helpTimer);
       clearTimeout(retryTimer);
       foregroundSubscription.remove();
     };
-  }, []);
+  }, [isRestoring]);
 
   const value = useMemo<AuthSessionContextValue>(() => {
     const signInWithSession = async (session: StoredAuthSession) => {
@@ -334,10 +327,11 @@ export function AuthSessionProvider({ children }: PropsWithChildren) {
     return {
       isAuthenticated,
       isRestoring,
+      openSignInAfterDelay: isRestoring ? openSignInAfterDelay : undefined,
       signInWithSession,
       signOut: performSignOut,
     };
-  }, [isAuthenticated, isRestoring, performSignOut, queryClient, t]);
+  }, [isAuthenticated, isRestoring, openSignInAfterDelay, performSignOut, queryClient, t]);
 
   return (
     <AuthSessionContext.Provider value={value}>{children}</AuthSessionContext.Provider>

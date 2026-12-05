@@ -5,11 +5,13 @@ import { fonts } from "../theme/designTokens";
 import { useTheme } from "../theme/ThemeContext";
 import { BrandNebula, BreathingMark } from "./brand/BrandNebula";
 import { PortalMarkLogo } from "./brand/PortalMark";
+import { PrimaryButton } from "./PrimaryButton";
 import { ScreenContainer } from "./ScreenContainer";
 
 type FullScreenLoadingProps = {
   title?: string;
   subtitle?: string;
+  action?: { label: string; onPress: () => void };
 };
 
 /**
@@ -20,21 +22,23 @@ type FullScreenLoadingProps = {
 export function FullScreenLoading({
   title = translateApp("Loading…"),
   subtitle,
+  action,
 }: FullScreenLoadingProps) {
   useAppLanguage();
   const { colors } = useTheme();
   return (
     <ScreenContainer>
-      <View
-        accessibilityRole="progressbar"
-        accessibilityLabel={subtitle ? `${title} ${subtitle}` : title}
-        style={styles.center}
-      >
+      <View style={styles.center}>
         <BrandNebula fill />
         <BreathingMark>
           <PortalMarkLogo size={88} />
         </BreathingMark>
-        <View style={styles.copy}>
+        <View
+          accessible
+          accessibilityRole="progressbar"
+          accessibilityLabel={subtitle ? `${title} ${subtitle}` : title}
+          style={styles.copy}
+        >
           <Text style={[styles.title, { color: colors.textPrimary }]}>{title}</Text>
           {subtitle ? (
             <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
@@ -42,6 +46,7 @@ export function FullScreenLoading({
             </Text>
           ) : null}
         </View>
+        {action && <PrimaryButton kind="ghost" label={action.label} onPress={action.onPress} />}
       </View>
     </ScreenContainer>
   );

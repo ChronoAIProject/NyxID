@@ -919,14 +919,17 @@ export function AppNavigator({
   renderWorkspace: (children: React.ReactNode) => React.ReactElement;
 }) {
   const { t } = useAppLanguage();
-  const { isAuthenticated, isRestoring } = useAuthSession();
+  const { isAuthenticated, isRestoring, openSignInAfterDelay } = useAuthSession();
   const reducedMotion = useReducedMotion();
   const { colors } = useTheme();
   if (isRestoring)
     return (
       <FullScreenLoading
         title={t("Signing you in…")}
-        subtitle={translateApp("Restoring your secure session")}
+        subtitle={openSignInAfterDelay
+          ? t("Reading your saved sign-in is taking longer than usual.")
+          : t("Restoring your secure session")}
+        action={openSignInAfterDelay && { label: t("Sign in manually"), onPress: openSignInAfterDelay }}
       />
     );
   return (
