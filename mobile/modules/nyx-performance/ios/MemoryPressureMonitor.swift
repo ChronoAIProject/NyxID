@@ -30,7 +30,7 @@ final class MemoryPressureMonitor: NSObject, MXMetricManagerSubscriber {
 
   // The caller supplies only a binding validated against the installed binary.
   func setBinding(_ value: String?) {
-    if let value, binding == value { return }
+    if binding == value, value != nil || defaults.object(forKey: key) == nil { return }
     if let observer = warningObserver {
       NotificationCenter.default.removeObserver(observer)
       warningObserver = nil

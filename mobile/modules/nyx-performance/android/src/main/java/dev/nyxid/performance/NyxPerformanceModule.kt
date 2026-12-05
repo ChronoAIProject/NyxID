@@ -12,7 +12,10 @@ import expo.modules.kotlin.modules.ModuleDefinition
 
 /** Frame observers run only during a JS-authorized session. */
 class NyxPerformanceModule : Module() {
-  private val notifyMemory = { sendEvent("onMemorySignal") }
+  // A callback can overlap JS teardown. A later active drain still sees the count.
+  private val notifyMemory: () -> Unit = {
+    try { sendEvent("onMemorySignal") } catch (_: RuntimeException) { }
+  }
   private val main = Handler(Looper.getMainLooper())
   private val sessions = LinkedHashMap<String, FrameHistogram>()
   private var attached: Window? = null

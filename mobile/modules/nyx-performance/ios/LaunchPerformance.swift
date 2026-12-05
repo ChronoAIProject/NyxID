@@ -29,7 +29,6 @@ final class LaunchPerformance {
       configured: Bundle.main.object(forInfoDictionaryKey: "NyxPerformanceLaunchBinding") as? String,
       saved: saved)
     durableBinding = saved
-    MemoryPressureMonitor.shared.setBinding(state.authorized ? saved : nil)
     let center = NotificationCenter.default
     notifications.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
       guard let self else { return }
@@ -53,6 +52,7 @@ final class LaunchPerformance {
     // unauthorized, without reading the performance clock in that state.
     state.cold(at: state.authorized ? now() : 0)
     updateWindowObservation()
+    MemoryPressureMonitor.shared.setBinding(state.authorized ? durableBinding : nil)
   }
   private func updateWindowObservation() {
     if state.launchID != nil && !state.hasFirstFrame {
