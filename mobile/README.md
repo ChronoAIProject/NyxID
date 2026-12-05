@@ -382,7 +382,7 @@ All under `/api/v1` on the configured `*_API_BASE_URL`. The workspace API famili
 ## Session
 
 - Access + refresh tokens persist in `SecureStore` (iOS Keychain / Android EncryptedSharedPreferences).
-- Cold start restores the session and routes to `Assistant` if valid, `Auth` otherwise.
+- Cold start reads the saved session before choosing `Assistant` or `Auth`. If secure storage is temporarily unavailable, the app retries in the foreground. After six seconds the user can keep waiting or open sign-in manually.
 - 401 after refresh failure triggers a full sign-out (state + storage + push deregistration).
 
 ## Key source files
