@@ -1,7 +1,7 @@
 # Native performance measurements
 
-This local Expo module measures application launch milestones and chat frame
-timing. The JavaScript consent layer in `src/lib/performance` supplies a valid,
+This local Expo module measures application launch milestones, chat frame
+timing and OS memory pressure. The JavaScript consent layer in `src/lib/performance` supplies a valid,
 sampled grant before calling `startFrames` and rechecks it before sending the
 result.
 
@@ -30,6 +30,16 @@ RSS high-water mark. Android reads `VmHWM` from `/proc/self/status` off the
 UI thread and converts KiB to bytes. Darwin returns `getrusage`'s `ru_maxrss`
 in bytes. The event carries `peak_rss_bytes` and `peak_rss_source` together
 when the OS read succeeds. Compare within one platform, environment and build.
+
+The destination-bound device consent also enables process-wide OS memory
+signals. UIKit warnings and Android low-memory callbacks count notifications.
+MetricKit supplies per-period foreground and background memory-limit exits
+and background memory-pressure exits. Android API 30+ exposes recent OS-confirmed
+low-memory deaths through ApplicationExitInfo. Devices that omit the reason
+and processes that never reopen can leave a gap in coverage. JS consumes bounded
+counts through `readMemorySignals` on foreground entry and native wake-up.
+Only the source, warning or termination, app state and count leave the module.
+PostHog uses the report receipt date. RSS is separate from these signals.
 
 The `observed_fps` field counts observed frame callbacks per second of elapsed
 window time. Compare windows of the same platform, source and gesture.

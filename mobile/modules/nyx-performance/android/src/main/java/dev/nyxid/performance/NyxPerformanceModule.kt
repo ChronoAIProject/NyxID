@@ -12,6 +12,7 @@ import expo.modules.kotlin.modules.ModuleDefinition
 
 /** Frame observers run only during a JS-authorized session. */
 class NyxPerformanceModule : Module() {
+  private val notifyMemory = { sendEvent("onMemorySignal") }
   private val main = Handler(Looper.getMainLooper())
   private val sessions = LinkedHashMap<String, FrameHistogram>()
   private var attached: Window? = null
@@ -38,6 +39,10 @@ class NyxPerformanceModule : Module() {
   }
   override fun definition() = ModuleDefinition {
     Name("NyxPerformance")
+    Events("onMemorySignal")
+    OnStartObserving("onMemorySignal") { MemorySignals.listeners.add(notifyMemory) }
+    OnStopObserving("onMemorySignal") { MemorySignals.listeners.remove(notifyMemory) }
+    AsyncFunction("readMemorySignals") { LaunchMonitor.readMemorySignals() }.runOnQueue(Queues.DEFAULT)
     // Expo's default async module queue keeps the bounded procfs read off the UI thread.
     AsyncFunction("getPeakRssBytes") { readPeakRssBytes() }.runOnQueue(Queues.DEFAULT)
     OnActivityEntersForeground {
@@ -46,7 +51,10 @@ class NyxPerformanceModule : Module() {
       }
     }
     OnActivityEntersBackground { main.post { pause() } }
-    OnDestroy { main.post { pause(); LaunchMonitor.invalidate() } }
+    OnDestroy {
+      MemorySignals.listeners.remove(notifyMemory)
+      main.post { pause(); LaunchMonitor.invalidate() }
+    }
     AsyncFunction("setLaunchConsent") { binding: String? ->
       LaunchMonitor.consent(binding, appContext.currentActivity)
     }.runOnQueue(Queues.MAIN)

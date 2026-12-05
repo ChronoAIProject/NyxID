@@ -29,6 +29,7 @@ final class LaunchPerformance {
       configured: Bundle.main.object(forInfoDictionaryKey: "NyxPerformanceLaunchBinding") as? String,
       saved: saved)
     durableBinding = saved
+    MemoryPressureMonitor.shared.setBinding(state.authorized ? saved : nil)
     let center = NotificationCenter.default
     notifications.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
       guard let self else { return }
@@ -115,22 +116,27 @@ final class LaunchPerformance {
   }
   func setConsent(_ binding: String?) throws {
     guard state.setBinding(binding) else {
+      MemoryPressureMonitor.shared.setBinding(nil)
       try? persistBinding(nil)
       stopProxy(); updateWindowObservation()
       throw NSError(domain: "NyxPerformance", code: 1, userInfo: [NSLocalizedDescriptionKey: "Launch measurement configuration is unavailable."])
     }
-    if binding == nil { stopProxy(); proxyLaunch = nil }
+    if binding == nil {
+      MemoryPressureMonitor.shared.setBinding(nil)
+      stopProxy(); proxyLaunch = nil
+    }
     updateWindowObservation()
     // Hydration and revisiting settings do not synchronously rewrite a mirror
     // that was already read from disk or successfully persisted in this process.
-    guard !durableStateKnown || binding != durableBinding else { return }
-    try persistBinding(binding)
+    if !durableStateKnown || binding != durableBinding { try persistBinding(binding) }
+    if let binding { MemoryPressureMonitor.shared.setBinding(binding) }
   }
   private func persistBinding(_ binding: String?) throws {
     if let binding { defaults.set(binding, forKey: preference) }
     else { defaults.removeObject(forKey: preference) }
     guard defaults.synchronize() else {
       durableStateKnown = false
+      MemoryPressureMonitor.shared.setBinding(nil)
       state.setBinding(nil); defaults.removeObject(forKey: preference); stopProxy()
       updateWindowObservation()
       throw NSError(domain: "NyxPerformance", code: 2, userInfo: [NSLocalizedDescriptionKey: "Launch measurement choice could not be saved."])

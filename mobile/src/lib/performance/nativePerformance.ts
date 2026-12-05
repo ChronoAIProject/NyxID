@@ -1,3 +1,4 @@
+import type { MemoryPressureBridge } from "./memoryPressure";
 import type { LaunchBridge } from "./launchRuntime";
 import { requireOptionalNativeModule } from "expo-modules-core";
 
@@ -20,7 +21,7 @@ export type FrameTiming = {
   dropped_callback_count?: number;
   observed_fps?: number;
 };
-export interface NativePerformance extends LaunchBridge {
+export interface NativePerformance extends LaunchBridge, MemoryPressureBridge {
   getPeakRssBytes?(): Promise<number | null>;
   startFrames(token: string): Promise<boolean>;
   stopFrames(token: string): Promise<FrameTiming | null>;
