@@ -633,6 +633,21 @@ Bulk administrator revocation commits its generation bump, token-row updates and
 
 ## API Reference
 
+### Organization grant eligibility
+
+An organization administrator can check one account with `GET /api/v1/orgs/{org_id}/service-accounts/{service_account_id}/authorization`. Use UUIDs for both parameters and authenticate with the administrator's human session or personal OAuth access token. An application that already uses the administrator's `openid profile` OAuth token can make this call using the same token. NyxID checks the current organization role each time the endpoint is called.
+
+The response has four fields.
+
+| Field | Meaning |
+|-------|---------|
+| `id` | Service account subject UUID |
+| `owner_id` | UUID of the organization that owns this account |
+| `purpose` | Account type such as `general` |
+| `is_active` | Current active state |
+
+The endpoint responds with HTTP 404 when the organization or account is absent or the account belongs to another owner. A disabled account in the named organization returns `is_active: false`. A caller without the required credential or organization role receives HTTP 401 or 403. The downstream application uses these facts to enforce its own business permissions.
+
 ### Admin Endpoints
 
 | Method | Path | Description |

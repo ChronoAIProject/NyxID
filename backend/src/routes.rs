@@ -2402,6 +2402,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/{org_id}/authorization",
             get(handlers::orgs::get_org_authorization),
         )
+        .route(
+            "/{org_id}/service-accounts/{service_account_id}/authorization",
+            get(handlers::orgs::get_org_service_account_authorization),
+        )
         .route("/{org_id}/members", get(handlers::orgs::list_members))
         .route(
             "/{org_id}/members/{member_id}/authorization",

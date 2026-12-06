@@ -26,11 +26,12 @@ use crate::AppState;
 use crate::errors::{AppError, AppResult};
 use crate::models::org_invite::{InviteRecipient, OrgInvite};
 use crate::models::org_membership::{MemberScopeSource, OrgMembership, OrgRole};
+use crate::models::service_account::ServiceAccountPurpose;
 use crate::models::user::User;
-use crate::mw::auth::AuthUser;
+use crate::mw::auth::{AuthMethod, AuthUser};
 use crate::services::{
     audit_service, feature_flag_service, org_invite_service, org_role_scope_service, org_service,
-    org_slug,
+    org_slug, service_account_service,
 };
 
 /// Maximum invite TTL accepted by `POST /orgs/{id}/invites` and the
@@ -786,6 +787,47 @@ pub async fn get_org_authorization(
     Ok(Json(OrgAuthorizationEvidenceResponse::from_org_response(
         &detail,
     )))
+}
+
+#[derive(Debug, Serialize)]
+pub struct OrgServiceAccountAuthorizationResponse {
+    id: String,
+    owner_id: String,
+    purpose: ServiceAccountPurpose,
+    is_active: bool,
+}
+
+/// The downstream application authorizes its own grant. Return only the facts
+/// it needs to identify the prospective grantee.
+pub async fn get_org_service_account_authorization(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Path((org_id, service_account_id)): Path<(uuid::Uuid, uuid::Uuid)>,
+) -> AppResult<Json<OrgServiceAccountAuthorizationResponse>> {
+    if !matches!(
+        auth_user.auth_method,
+        AuthMethod::Session | AuthMethod::AccessToken
+    ) {
+        return Err(AppError::Forbidden(
+            "An organization administrator's session or access token is required".into(),
+        ));
+    }
+
+    let org_id = org_id.to_string();
+    require_org_admin(&state.db, &auth_user.user_id.to_string(), &org_id).await?;
+    let service_account_id = service_account_id.to_string();
+    let account =
+        service_account_service::get_service_account(&state.db, &service_account_id).await?;
+    if account.effective_owner_user_id() != org_id {
+        return Err(AppError::ServiceAccountNotFound(service_account_id));
+    }
+
+    Ok(Json(OrgServiceAccountAuthorizationResponse {
+        id: account.id,
+        owner_id: org_id,
+        purpose: account.purpose,
+        is_active: account.is_active,
+    }))
 }
 
 /// PATCH /api/v1/orgs/{org_id}

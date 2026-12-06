@@ -540,6 +540,182 @@ async fn scheduled_invocation_keys_cannot_read_org_metadata() {
 }
 
 #[tokio::test]
+async fn org_service_account_authorization_is_owner_scoped_and_accepts_app_oauth() {
+    use crate::models::oauth_client::ScopeProvenance;
+    use crate::models::service_account::{COLLECTION_NAME as SERVICE_ACCOUNTS, ServiceAccount};
+    use crate::services::{consent_service, oauth_client_service, service_account_service};
+    use bson::doc;
+
+    let f = Fixture::new("org_sa_authorization").await;
+    let db = &f.state.db;
+    let (client, _) = oauth_client_service::create_client(
+        db,
+        "Downstream membership fixture",
+        &["https://client.example/callback".into()],
+        "confidential",
+        &f.admin,
+        "",
+        "openid profile",
+        ScopeProvenance::Explicit,
+        false,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    let consent = consent_service::grant_consent(db, &f.admin, &client.id, "openid profile")
+        .await
+        .unwrap();
+    let authority = consent_service::ensure_issuance_reference(db, &consent)
+        .await
+        .unwrap();
+    let oauth = jwt::generate_oauth_access_token_with_consent(
+        &f.state.jwt_keys,
+        &f.state.config,
+        &Uuid::parse_str(&f.admin).unwrap(),
+        "openid profile",
+        None,
+        None,
+        None,
+        None,
+        None,
+        &client.id,
+        Some(&authority),
+    )
+    .unwrap();
+
+    let (account, secret) = service_account_service::create_service_account(
+        db,
+        "Publisher",
+        Some("Metadata outside the grant evidence"),
+        "openid",
+        &[],
+        None,
+        &f.org.id,
+    )
+    .await
+    .unwrap();
+    let org_account_token = service_account_service::authenticate_client_credentials(
+        db,
+        &f.state.config,
+        &f.state.jwt_keys,
+        &account.client_id,
+        &secret,
+        Some("openid"),
+    )
+    .await
+    .unwrap()
+    .access_token;
+    let (personal_account, _) = service_account_service::create_service_account(
+        db,
+        "Personal",
+        None,
+        "openid",
+        &[],
+        None,
+        &f.admin,
+    )
+    .await
+    .unwrap();
+
+    let lookup = |account_id: &str| {
+        format!(
+            "/api/v1/orgs/{}/service-accounts/{account_id}/authorization",
+            f.org.id
+        )
+    };
+    let path = lookup(&account.id);
+    let oauth_bearer = format!("Bearer {oauth}");
+    let oauth_header = Some(("authorization", oauth_bearer.as_str()));
+    let (status, _, evidence) = f.request("GET", &path, oauth_header).await;
+    assert_eq!(status, StatusCode::OK, "{evidence}");
+    assert_eq!(
+        evidence,
+        serde_json::json!({
+            "id": account.id,
+            "owner_id": f.org.id,
+            "purpose": "general",
+            "is_active": true,
+        })
+    );
+
+    let member_token = jwt::generate_access_token(
+        &f.state.jwt_keys,
+        &f.state.config,
+        &Uuid::parse_str(&f.member).unwrap(),
+        "openid",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let delegated = jwt::generate_delegated_access_token(
+        &f.state.jwt_keys,
+        &f.state.config,
+        &Uuid::parse_str(&f.admin).unwrap(),
+        "account:read",
+        "downstream-test",
+        60,
+        None,
+    )
+    .unwrap();
+    let admin_key = f.key(&f.admin).await;
+    let org_key = f.key(&f.org.id).await;
+    let member_bearer = format!("Bearer {member_token}");
+    let delegated_bearer = format!("Bearer {delegated}");
+    let account_bearer = format!("Bearer {org_account_token}");
+    for (name, credential) in [
+        ("member", ("authorization", member_bearer.as_str())),
+        ("delegation", ("authorization", delegated_bearer.as_str())),
+        (
+            "service account",
+            ("authorization", account_bearer.as_str()),
+        ),
+        (
+            "administrator key",
+            ("x-api-key", admin_key.full_key.as_str()),
+        ),
+        ("organization key", ("x-api-key", org_key.full_key.as_str())),
+    ] {
+        let (status, _, body) = f.request("GET", &path, Some(credential)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {body}");
+    }
+
+    let unknown_account_id = Uuid::new_v4().to_string();
+    for id in [&personal_account.id, &unknown_account_id] {
+        let (status, _, body) = f.request("GET", &lookup(id), oauth_header).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+    let (status, _, _) = f.request("PUT", &path, oauth_header).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
+    db.collection::<ServiceAccount>(SERVICE_ACCOUNTS)
+        .update_one(
+            doc! {"_id": &account.id},
+            doc! {"$set": {"is_active": false}},
+        )
+        .await
+        .unwrap();
+    let (status, _, evidence) = f.request("GET", &path, oauth_header).await;
+    assert_eq!(status, StatusCode::OK, "{evidence}");
+    assert_eq!(evidence["is_active"], false);
+
+    db.collection::<OrgMembership>(MEMBERSHIPS)
+        .update_one(
+            doc! {"org_user_id": &f.org.id, "member_user_id": &f.admin},
+            doc! {"$set": {"role": "member"}},
+        )
+        .await
+        .unwrap();
+    let (status, _, evidence) = f.request("GET", &path, oauth_header).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{evidence}");
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn merged_org_methods_preserve_allow_headers_and_human_writes() {
     let f = Fixture::new("org_method_merge").await;
     let key = f.key(&f.admin).await;
