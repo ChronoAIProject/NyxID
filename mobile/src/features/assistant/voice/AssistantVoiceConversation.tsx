@@ -294,6 +294,8 @@ function VoiceConversation({
   const session = voice.snapshot?.session;
   const sessionTerminal =
     session?.state === "closed" || session?.state === "failed";
+  const userEndedCall =
+    session?.state === "closed" && session.end_reason === "user_ended";
   const conflictTerminal =
     voice.conflict?.state === "closed" || voice.conflict?.state === "failed";
   // A terminal session may retain end_requested; it has already finished.
@@ -654,7 +656,7 @@ function VoiceConversation({
   useEffect(() => {
     if (
       (endRequested ||
-        (confirmedEnd &&
+        ((confirmedEnd || userEndedCall) &&
           !restartIntent.current &&
           !restarting &&
           !restartNotice &&
@@ -671,6 +673,7 @@ function VoiceConversation({
   }, [
     endRequested,
     confirmedEnd,
+    userEndedCall,
     ending,
     checking,
     conflict,

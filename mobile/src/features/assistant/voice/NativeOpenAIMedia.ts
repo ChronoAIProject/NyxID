@@ -245,7 +245,7 @@ export class NativeOpenAIMedia implements VoiceMediaAdapter {
           peer.iceConnectionState === "failed" ||
           peer.iceConnectionState === "closed"
         )
-          this.fail(translateApp(connectionError));
+          this.fail(translateApp(connectionError), true);
       };
       this.listen(peer, "connectionstatechange", state);
       this.listen(peer, "iceconnectionstatechange", state);
@@ -256,7 +256,8 @@ export class NativeOpenAIMedia implements VoiceMediaAdapter {
         if (this.remoteTracks.size >= 4) return this.fail(translateApp(connectionError));
         this.remoteTracks.add(track);
         this.listen(track, "ended", () => {
-          if (this.alive(generation)) this.fail(translateApp(connectionError));
+          if (this.alive(generation))
+            this.fail(translateApp(connectionError), true);
         });
         this.applySpeaker();
       });
@@ -283,7 +284,8 @@ export class NativeOpenAIMedia implements VoiceMediaAdapter {
       });
       for (const event of ["error", "close"])
         this.listen(channel, event, () => {
-          if (this.alive(generation)) this.fail(translateApp(connectionError));
+          if (this.alive(generation))
+            this.fail(translateApp(connectionError), true);
         });
       await this.wait(
         (async () => {
@@ -494,10 +496,10 @@ export class NativeOpenAIMedia implements VoiceMediaAdapter {
     }
   }
 
-  private fail(message: string) {
+  private fail(message: string, providerDisconnected = false) {
     if (this.closed) return;
     this.close();
-    this.emit({ type: "error", message });
+    this.emit({ type: "error", message, providerDisconnected });
   }
 
   private releaseStream(stream: NativeAudioStream) {

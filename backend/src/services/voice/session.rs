@@ -426,6 +426,30 @@ pub async fn control(
     .await
 }
 
+/// A first-party caller's explicit spoken End. Fence on this coordinator's
+/// call generation so obsolete provider input cannot close a recovered call.
+pub(super) async fn end_from_speech(db: &Database, row: &VoiceSession) -> AppResult<VoiceSession> {
+    let mut filter = fence(row);
+    filter.insert("state", "active");
+    filter.insert("end_requested", false);
+    let updated = db
+        .collection::<VoiceSession>(COLLECTION_NAME)
+        .find_one_and_update(
+            filter,
+            doc! {
+                "$set": {"end_requested":true,"state":"closing","end_reason":"user_ended"},
+                "$inc": {"control_revision":1},
+            },
+        )
+        .return_document(ReturnDocument::After)
+        .await?;
+    match updated {
+        Some(row) => Ok(row),
+        // A concurrent explicit End wins. Refresh still requires the same lease.
+        None => refresh(db, row).await,
+    }
+}
+
 /// Internal End for the exact start whose response was not consumed. Like a
 /// caller End, intent survives lease transfer and must not overwrite another End.
 pub(super) async fn end_undelivered_start(

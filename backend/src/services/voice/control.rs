@@ -1,4 +1,5 @@
-//! Semantic task Stop uses authoritative user speech and a bounded server call.
+//! Closed call controls and semantic task Stop use authoritative user speech.
+use super::transcript::{Segment, Speaker};
 use crate::{
     AppState,
     errors::AppResult,
@@ -7,6 +8,164 @@ use crate::{
 use futures::TryStreamExt;
 use mongodb::bson::doc;
 use serde::Deserialize;
+use std::time::Duration;
+use tokio::time::Instant;
+
+pub(super) const HANGUP_INSTRUCTIONS: &str = "If the caller directly asks to end this call (in a short, explicit command such as 挂吧, 挂断电话, or hang up), say one short goodbye in the caller’s language and wait for NyxID to disconnect. Do not spawn thinking, delegate, or call a tool. A question about hanging up or a quote is ordinary conversation. Only NyxID controls the connection; never claim it has already disconnected.";
+
+pub(super) struct Hangup {
+    after_ms: i64,
+    deadline: Instant,
+}
+
+impl Hangup {
+    pub(super) fn from_speech(segment: &Segment, now: Instant) -> Option<Self> {
+        (segment.speaker == Speaker::User
+            && segment.sealed
+            && segment.complete
+            && is_hangup_command(&segment.text))
+        .then(|| Self {
+            after_ms: segment.end_ms,
+            deadline: now + Duration::from_secs(5),
+        })
+    }
+
+    pub(super) fn ready<'a>(
+        &self,
+        output: impl Iterator<Item = &'a Segment>,
+        playback_ms: i64,
+        now: Instant,
+    ) -> bool {
+        now >= self.deadline
+            || output.into_iter().any(|segment| {
+                segment.speaker == Speaker::Assistant
+                    && segment.sealed
+                    && segment.complete
+                    && !segment.text.trim().is_empty()
+                    && segment.start_ms >= self.after_ms
+                    && segment.end_ms > segment.start_ms
+                    && playback_ms >= segment.end_ms
+            })
+    }
+}
+
+/// OpenAI has an authoritative transcript but no relay-owned microphone gate.
+pub(super) fn possible_echo<'a>(
+    input: &Segment,
+    output: impl Iterator<Item = &'a Segment>,
+) -> bool {
+    output.into_iter().any(|segment| {
+        segment.speaker == Speaker::Assistant
+            && input.end_ms > segment.start_ms
+            && (input.start_ms < segment.end_ms
+                || (input.start_ms < segment.end_ms.saturating_add(1500)
+                    && super::confirmation::same_speech(&input.text, &segment.text)))
+    })
+}
+
+/// Match complete call commands. Preserve quotes and question marks so that
+/// an example or discussion of hanging up cannot become a control.
+fn is_hangup_command(text: &str) -> bool {
+    if text.len() > 256 {
+        return false;
+    }
+    let separator = |c: char| c.is_whitespace() || "，。！,!.、…".contains(c);
+    let commands: Vec<_> = text
+        .split(separator)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let chinese = commands.concat();
+    let mut chinese = chinese.as_str();
+    for fillers in [
+        &["嗯", "呃", "哦", "啊"][..],
+        &[
+            "没事了",
+            "沒事了",
+            "没事",
+            "沒事",
+            "谢谢",
+            "謝謝",
+            "好了",
+            "好的",
+            "好",
+        ][..],
+        &[
+            "你可以",
+            "可以",
+            "麻烦你",
+            "麻煩你",
+            "麻烦",
+            "麻煩",
+            "你",
+            "请",
+            "請",
+        ][..],
+        &["先", "就"][..],
+    ] {
+        if let Some(rest) = fillers
+            .iter()
+            .find_map(|filler| chinese.strip_prefix(filler))
+        {
+            chinese = rest;
+        }
+    }
+    if let Some(without_goodbye) = chinese.strip_suffix("拜拜") {
+        chinese = without_goodbye;
+    }
+    if matches!(
+        chinese,
+        "挂吧"
+            | "掛吧"
+            | "挂了"
+            | "掛了"
+            | "挂了吧"
+            | "掛了吧"
+            | "挂断"
+            | "掛斷"
+            | "挂断吧"
+            | "掛斷吧"
+            | "挂电话"
+            | "掛電話"
+            | "挂电话吧"
+            | "掛電話吧"
+            | "挂断电话"
+            | "掛斷電話"
+            | "挂断电话吧"
+            | "掛斷電話吧"
+            | "挂断通话"
+            | "掛斷通話"
+            | "把电话挂了"
+            | "把電話掛了"
+            | "把电话挂断"
+            | "把電話掛斷"
+            | "把通话挂断"
+            | "把通話掛斷"
+            | "结束这通电话"
+            | "結束這通電話"
+            | "结束通话"
+            | "結束通話"
+            | "结束通话吧"
+            | "結束通話吧"
+            | "结束这次通话"
+            | "結束這次通話"
+    ) {
+        return true;
+    }
+
+    let english = commands.join(" ").to_ascii_lowercase();
+    let english = english.strip_prefix("please ").unwrap_or(&english);
+    let english = english.strip_suffix(" please").unwrap_or(english);
+    matches!(
+        english,
+        "hang up"
+            | "hang up the call"
+            | "hang up now"
+            | "end the call"
+            | "end this call"
+            | "disconnect the call"
+            | "disconnect this call"
+    )
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "intent", rename_all = "snake_case", deny_unknown_fields)]
@@ -90,5 +249,111 @@ fn parse(value: &str, tasks: &[&str]) -> Option<String> {
     match serde_json::from_str::<Intent>(value).ok()? {
         Intent::Stop { request_id } if tasks.contains(&request_id.as_str()) => Some(request_id),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segment(speaker: Speaker, text: &str, start_ms: i64, end_ms: i64) -> Segment {
+        Segment {
+            id: "voice-segment".into(),
+            speaker,
+            text: text.into(),
+            start_ms,
+            end_ms,
+            sealed: true,
+            complete: true,
+            interrupted: false,
+            fragments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn recognizes_direct_call_commands() {
+        for text in [
+            "呃……没事,挂吧",
+            "呃......沒事，掛吧。",
+            "好，先挂了吧，拜拜！",
+            "请挂断电话",
+            "请把电话挂断",
+            "可以挂了",
+            "结束通话。",
+            "PLEASE hang up!",
+            "End this call, please.",
+        ] {
+            assert!(is_hangup_command(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn preserves_negation_quotes_questions_and_other_tasks() {
+        for text in [
+            "先别挂吧",
+            "带点挂面回来",
+            "挂吧怎么说",
+            "挂吧？",
+            "“挂吧”",
+            "她刚说挂吧",
+            "请挂断那个客户的电话",
+            "挂吧。等一下",
+            "没事",
+            "拜拜",
+            "别挂，先告诉我",
+            "挂",
+            "cancel the task",
+            "don't hang up",
+            "Can you hang up?",
+            "‘hang up’",
+            "explain how to hang up",
+            "hang up my coat",
+            "end the call if it gets noisy",
+        ] {
+            assert!(!is_hangup_command(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_a_complete_caller_segment_can_start_hangup() {
+        let now = Instant::now();
+        let mut candidate = segment(Speaker::Assistant, "挂吧", 200, 500);
+        assert!(Hangup::from_speech(&candidate, now).is_none());
+        candidate.speaker = Speaker::User;
+        candidate.sealed = false;
+        assert!(Hangup::from_speech(&candidate, now).is_none());
+        candidate.sealed = true;
+        candidate.complete = false;
+        assert!(Hangup::from_speech(&candidate, now).is_none());
+        candidate.complete = true;
+        assert!(Hangup::from_speech(&candidate, now).is_some());
+    }
+
+    #[test]
+    fn suppresses_overlap_and_nearby_recaptured_output() {
+        let candidate = segment(Speaker::User, "挂吧", 1700, 2200);
+        let overlap = segment(Speaker::Assistant, "你还可以继续问我。", 1500, 2000);
+        assert!(possible_echo(&candidate, [&overlap].into_iter()));
+        let nearby = segment(Speaker::Assistant, "挂吧。", 1000, 1500);
+        assert!(possible_echo(&candidate, [&nearby].into_iter()));
+        let old = segment(Speaker::Assistant, "挂吧。", 10, 100);
+        assert!(!possible_echo(&candidate, [&old].into_iter()));
+    }
+
+    #[test]
+    fn waits_for_playback_after_command_or_a_bounded_deadline() {
+        let now = Instant::now();
+        let command = segment(Speaker::User, "挂吧", 1000, 2000);
+        let hangup = Hangup::from_speech(&command, now).unwrap();
+        let prior = segment(Speaker::Assistant, "你好。", 500, 1000);
+        let mut farewell = segment(Speaker::Assistant, "好，下次聊。", 2500, 3400);
+
+        assert!(!hangup.ready([&prior].into_iter(), 1000, now));
+        assert!(!hangup.ready([&farewell].into_iter(), 3399, now));
+        farewell.sealed = false;
+        assert!(!hangup.ready([&farewell].into_iter(), 3400, now));
+        farewell.sealed = true;
+        assert!(hangup.ready([&farewell].into_iter(), 3400, now));
+        assert!(hangup.ready(std::iter::empty(), 0, now + Duration::from_secs(5)));
     }
 }
