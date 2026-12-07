@@ -31,39 +31,44 @@ async function mockUsage(page: Page, withImages = true) {
       },
     }),
   );
-  await page.route("**/api/v1/admin/usage/analytics?**", (route) => {
-    const params = new URL(route.request().url()).searchParams;
-    const measure = params.get("measure")!;
-    const label =
-      params.get("breakdown") === "model" ? "gpt-6-luna" : "Image service";
-    const value = measure.endsWith("_tokens")
-      ? totals[measure as keyof typeof totals]
-      : measure === "requests"
-        ? totals.requests
-        : totals.gross_cost_micros;
-    const point = {
-      bucket: "2026-10-06T00:00:00Z",
-      value,
-      requests: totals.requests,
-      unknown_cost_events: 0,
+  await page.route("**/api/v1/admin/usage/analytics/batch?**", (route) => {
+    const specs = (
+      new URL(route.request().url()).searchParams.get("panels") ?? ""
+    )
+      .split(",")
+      .filter(Boolean);
+    const window = {
+      from: "2026-10-06T00:00:00Z",
+      to: "2026-10-07T00:00:00Z",
+      period: "24h",
+    };
+    const freshness = {
+      rolled_up_through: "2026-10-07T00:00:00Z",
+      tail_rows: 0,
+      validated: true,
     };
     const responseTotals = { ...totals } as Record<string, unknown>;
     if (!withImages) {
       delete responseTotals.image_input_tokens;
       delete responseTotals.image_output_tokens;
     }
-    return route.fulfill({
-      json: {
-        window: {
-          from: "2026-10-06T00:00:00Z",
-          to: "2026-10-07T00:00:00Z",
-          period: "24h",
-        },
-        freshness: {
-          rolled_up_through: "2026-10-07T00:00:00Z",
-          tail_rows: 0,
-          validated: true,
-        },
+    const results = specs.map((spec) => {
+      const [measure = "cost", , breakdown = "service"] = spec.split(":");
+      const label = breakdown === "model" ? "gpt-6-luna" : "Image service";
+      const value = measure.endsWith("_tokens")
+        ? totals[measure as keyof typeof totals]
+        : measure === "requests"
+          ? totals.requests
+          : totals.gross_cost_micros;
+      const point = {
+        bucket: "2026-10-06T00:00:00Z",
+        value,
+        requests: totals.requests,
+        unknown_cost_events: 0,
+      };
+      return {
+        window,
+        freshness,
         measure,
         metric: "tokens",
         unit: measure.endsWith("_tokens")
@@ -71,7 +76,7 @@ async function mockUsage(page: Page, withImages = true) {
           : measure === "requests"
             ? "requests"
             : "microcredits",
-        breakdown: "service",
+        breakdown,
         granularity: "hour",
         total: value,
         totals: responseTotals,
@@ -95,8 +100,9 @@ async function mockUsage(page: Page, withImages = true) {
             is_other: false,
           },
         ],
-      },
+      };
     });
+    return route.fulfill({ json: { window, freshness, results } });
   });
 }
 
@@ -230,7 +236,7 @@ test("top-level filters scope dashboard, model charts, and usage records togethe
   const analytics = page.waitForRequest((request) => {
     const url = new URL(request.url());
     return (
-      url.pathname.endsWith("/usage/analytics") &&
+      url.pathname.endsWith("/usage/analytics/batch") &&
       url.searchParams.get("period") === "30d"
     );
   });
@@ -248,10 +254,10 @@ test("top-level filters scope dashboard, model charts, and usage records togethe
     .click();
   const regrouped = page.waitForRequest((request) => {
     const params = new URL(request.url()).searchParams;
+    const panels = (params.get("panels") ?? "").split(",");
     return (
-      new URL(request.url()).pathname.endsWith("/usage/analytics") &&
-      params.get("measure") === "requests" &&
-      params.get("breakdown") === "model"
+      new URL(request.url()).pathname.endsWith("/usage/analytics/batch") &&
+      panels.some((spec) => spec.startsWith("requests:tokens:model:"))
     );
   });
   await page.getByRole("option", { name: "Model", exact: true }).click();
