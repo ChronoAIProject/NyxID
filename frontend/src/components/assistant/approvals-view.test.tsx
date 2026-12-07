@@ -181,7 +181,7 @@ describe("ApprovalsView", () => {
     render(<ApprovalsView />, { wrapper: createWrapper() });
     expect(await screen.findByText("No protections yet")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Rules" })).toHaveAttribute("aria-selected", "true");
-    await userEvent.setup().click(screen.getByRole("tab", { name: /Pending/ }));
+    await userEvent.setup().click(screen.getByRole("tab", { name: /Waiting/ }));
     expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
   });
 

@@ -292,8 +292,8 @@ it.each([true,false])("prevents organization creation at capacity and offers the
   const {user,onClose} = renderDialog("org");
   expect(await screen.findByText("Live specialists: 8 of 8")).toBeVisible();
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
-  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
-  expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
+  await user.type(screen.getByRole("textbox",{name:"What should it do?"}),"Research");
+  expect(screen.getByRole("button",{name:"Create researcher"})).toBeDisabled();
   if (admin) {
     await user.click(screen.getByRole("button",{name:"Change limit"}));
     expect(onClose).not.toHaveBeenCalled();
@@ -311,8 +311,8 @@ it("prevents personal creation at capacity and opens personal NyxBot settings", 
   expect(screen.queryByRole("heading",{name:"Live specialists"})).not.toBeInTheDocument();
   expect(screen.getByRole("button",{name:"Change limit"})).toHaveClass("px-0", "h-auto");
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
-  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
-  expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
+  await user.type(screen.getByRole("textbox",{name:"What should it do?"}),"Research");
+  expect(screen.getByRole("button",{name:"Create researcher"})).toBeDisabled();
   await user.click(screen.getByRole("button",{name:"Change limit"}));
   expect(onClose).not.toHaveBeenCalled();
   expect(openLimitPanel).toHaveBeenCalledWith("nyxbot",{panelTab:"tasks"},expect.any(HTMLElement));
@@ -330,8 +330,8 @@ it("excludes shared, organization and destroyed specialists from personal capaci
   const {user}=renderDialog();
   expect(await screen.findByText("Live specialists: 0 of 1")).toBeVisible();
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
-  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
-  expect(screen.getByRole("button",{name:"Create agent"})).toBeEnabled();
+  await user.type(screen.getByRole("textbox",{name:"What should it do?"}),"Research");
+  expect(screen.getByRole("button",{name:"Create researcher"})).toBeEnabled();
 });
 
 it.each([
@@ -348,10 +348,10 @@ it.each([
   const read=vi.spyOn(nyxBotApi,"organizationLimits");
   const {user}=renderDialog("org");
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
-  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
+  await user.type(screen.getByRole("textbox",{name:"What should it do?"}),"Research");
   expect(await screen.findByText(`Live specialists: ${live} of ${cap}`)).toBeVisible();
   expect(read).toHaveBeenCalledOnce();
-  const create=screen.getByRole("button",{name:"Create agent"});
+  const create=screen.getByRole("button",{name:"Create researcher"});
   if (atCap) expect(create).toBeDisabled();
   else expect(create).toBeEnabled();
 });
@@ -369,10 +369,10 @@ it.each([
   const read=vi.spyOn(nyxBotApi,"agents");
   const {user}=renderDialog();
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
-  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
+  await user.type(screen.getByRole("textbox",{name:"What should it do?"}),"Research");
   expect(await screen.findByText(`Live specialists: 0 of ${cap}`)).toBeVisible();
   expect(read).toHaveBeenCalledOnce();
-  const create=screen.getByRole("button",{name:"Create agent"});
+  const create=screen.getByRole("button",{name:"Create researcher"});
   if (atCap) expect(create).toBeDisabled();
   else expect(create).toBeEnabled();
 });
@@ -392,12 +392,12 @@ it.each(["personal","org"] as const)("refreshes both capacity queries after a 40
   const {user,onCreated,onClose}=renderDialog(owner);
   await screen.findByText("Live specialists: 0 of 1");
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
-  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
-  await user.click(screen.getByRole("button",{name:"Create agent"}));
+  await user.type(screen.getByRole("textbox",{name:"What should it do?"}),"Research");
+  await user.click(screen.getByRole("button",{name:"Create researcher"}));
   expect(await screen.findByText(refusal)).toBeVisible();
   expect(screen.getByText("The live-specialist limit has been reached. Reuse or destroy a specialist, or raise the limit.")).toBeVisible();
   expect(screen.getByText(owner === "org" ? "Live specialists: 1 of 1" : "Live specialists: 0 of 0")).toBeVisible();
-  expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
+  expect(screen.getByRole("button",{name:"Create researcher"})).toBeDisabled();
   expect(invalidate).toHaveBeenCalledWith({queryKey:nyxBotQueryKeys.agents("owner")});
   expect(invalidate).toHaveBeenCalledWith({queryKey:nyxBotQueryKeys.orgLimits("owner")});
   expect(client.getQueryData(nyxBotQueryKeys.agents("owner"))).toMatchObject({limits:{max_live_subagents:0}});
