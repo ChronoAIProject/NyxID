@@ -24,6 +24,7 @@ import {
   PanelRight,
   ScrollText,
   ShieldCheck,
+  SlidersHorizontal,
   Wallet,
   Watch,
 } from "lucide-react-native";
@@ -400,6 +401,13 @@ export function AccountSettingsScreen({ navigation, route }: Props) {
         </SettingsGroup>
 
         <SettingsGroup title={t("Preferences")}>
+          {profile?.capabilities?.enabled_features?.includes("assistant:nyxagent-engine") && (
+            <SettingsRow
+              icon={SlidersHorizontal}
+              label={t("NyxBot limits")}
+              onPress={() => navigation.push("NyxbotLimits")}
+            />
+          )}
           <SettingsRow
             icon={Bell}
             label={t("Notifications")}

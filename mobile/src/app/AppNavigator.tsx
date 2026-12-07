@@ -49,6 +49,7 @@ import { DisplaySettingsScreen } from "../features/account/DisplaySettingsScreen
 import { VoiceSettingsScreen } from "../features/account/VoiceSettingsScreen";
 import { AppleWatchSettingsScreen } from "../features/account/AppleWatchSettingsScreen";
 import { NotificationSettingsScreen } from "../features/account/NotificationSettingsScreen";
+import { NyxbotLimitsScreen } from "../features/account/NyxbotLimitsScreen";
 import { PrivacySettingsScreen } from "../features/account/PrivacySettingsScreen";
 import {
   ProfileFieldEditScreen,
@@ -785,6 +786,11 @@ function SettingsSheetRoute({
             name="NotificationSettings"
             component={NotificationSettingsScreen}
             options={{ title: t("Notifications") }}
+          />
+          <SheetStack.Screen
+            name="NyxbotLimits"
+            component={NyxbotLimitsScreen}
+            options={{ title: t("NyxBot limits") }}
           />
           <SheetStack.Screen
             name="DisplaySettings"

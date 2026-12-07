@@ -60,6 +60,7 @@ export const settingsNames = [
   "AccountSecurity",
   "UsageCredits",
   "NotificationSettings",
+  "NyxbotLimits",
   "DisplaySettings",
   "LanguageSettings",
   "QuickAccessSettings",

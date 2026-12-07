@@ -1029,12 +1029,16 @@ disclosure in the same settings hierarchy.
 | --- | --- |
 | `permissions` | Access mode and specialist access requests in two checkmark groups; Full access warning |
 | `tasks` | Five limits in continuations and specialist/group hand-off groups; feature-gated Built-in skills for specialists |
+
 | `tasks/organizations` | [Organization specialist limits](../ORG_AGENTS.md#specialist-limits) |
 | `automations` | Capped automation list, Manage automations, timezone and budgets |
 | `notifications` | Push-kind switches and explanations |
 | `channels` | Channel bot manager |
 | `channels/adapters` | Feature-gated adapter bindings list |
 | `channels/links` | Personal platform links list |
+
+On iOS and Android, **Settings → NyxBot limits** shows the same five personal
+limits and their server ranges. Saving sends only the edited limits.
 
 For example, `/assistant?panel=nyxbot&panelTab=tasks` opens all task limits.
 The section vocabulary is defined once in `nyxbot-settings-sections.ts`; parents

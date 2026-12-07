@@ -332,6 +332,12 @@ No bodies are stored on agents. Removing a pin removes its preload metadata;
 re-pinning or publishing an improved version resets that pin's preload settings.
 Disabling a pin suspends its preload without deleting the selection.
 
+On iOS and Android, open the agent's Skills list and select an attached
+version to manage activation and preload. The activation control requires
+`assistant:skill-pin-disable`. Saving or clearing preload uses the current
+agent skill revision. Skill package previews remain read-only in the app.
+File editing opens the selected agent's Web Skills page.
+
 For each owner turn, the host retrieves each selected package once through
 the same live, scoped Ornn reader as `skill_read`, verifies its exact version
 and hash, and adds the complete selected files as quoted, untrusted reference
