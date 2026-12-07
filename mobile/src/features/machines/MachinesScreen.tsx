@@ -16,6 +16,10 @@ import { usePullRefresh } from "../../hooks/usePullRefresh";
 import { SavedLogins } from "./SavedLogins";
 import { MachineDesktopEntries } from "./MachineDesktopEntries";
 import {
+  MachineDesktopSetup,
+  MacDesktopPermissions,
+} from "./MachineDesktopSetup";
+import {
   machineConnectivity,
   machineIsolationLabel,
   machinePageContent,
@@ -261,6 +265,7 @@ export function MachineDetails({
 }) {
   useAppLanguage();
   const machine = node.machine!;
+  const hasDesktop = machine.browser === true || machine.computer;
   const updateNotes = [update?.guidance, update?.updater_guidance]
     .filter(Boolean)
     .join("\n\n");
@@ -284,6 +289,19 @@ export function MachineDetails({
           value={node.metadata?.agent_version ?? translateApp("Unknown")}
         />
       </SettingsGroup>
+      {hasDesktop ? (
+        <>
+          <MachineDesktopEntries nodeId={node.id} onOpen={onDesktop} />
+          {machine.os === "macos" && !machine.computer_ready && (
+            <MacDesktopPermissions />
+          )}
+        </>
+      ) : (
+        <MachineDesktopSetup
+          os={machine.os}
+          installation={machine.installation ?? update?.installation}
+        />
+      )}
       <SettingsGroup title={translateApp("Workspace roots")} inset={false}>
         {machine.roots.length ? (
           machine.roots.map((root) => (
@@ -369,7 +387,6 @@ export function MachineDetails({
         <SettingsRow label={translateApp("Machine Activity")}
           onPress={onActivity} />
       </SettingsGroup>
-      <MachineDesktopEntries nodeId={node.id} onOpen={onDesktop} />
     </>
   );
 }

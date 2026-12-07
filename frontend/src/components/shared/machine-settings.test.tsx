@@ -94,7 +94,44 @@ it("explains configured shared access on a headless machine without a browser to
   expect(
     screen.queryByText("separated_requires_managed_browser"),
   ).not.toBeInTheDocument();
-  expect(screen.queryByText("Live desktop")).not.toBeInTheDocument();
+  const setup = screen.getByRole("region", { name: "Set up remote desktop" });
+  expect(setup).toHaveTextContent("nyxid node machine enable --browser");
+  expect(setup).toHaveTextContent("nyxid node daemon restart");
+  expect(setup).toHaveTextContent("Screen Recording and Accessibility");
+  expect(screen.queryByRole("link", { name: "Open live desktop" })).not.toBeInTheDocument();
+});
+
+it("keeps a browser-only desktop openable and explains missing macOS permissions", () => {
+  render(<MachineNodeOverview node={{
+    ...node,
+    machine: {
+      ...node.machine!,
+      browser: true,
+      computer: false,
+      computer_ready: false,
+      computer_permissions: { screen_recording: false, accessibility: true },
+    },
+  }} />);
+  expect(screen.getByRole("link", { name: "Open live desktop" })).toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "Set up remote desktop" })).not.toBeInTheDocument();
+  expect(screen.getByText(/Screen Recording: not granted/)).toBeInTheDocument();
+  expect(screen.getByText(/System Settings → Privacy & Security/)).toBeInTheDocument();
+});
+
+it("uses container setup instructions for a Docker node", () => {
+  render(<MachineNodeOverview node={{
+    ...node,
+    machine: {
+      ...node.machine!,
+      browser: false,
+      computer: false,
+      os: "linux",
+      installation: "container",
+    },
+  }} />);
+  const setup = screen.getByRole("region", { name: "Set up remote desktop" });
+  expect(setup).toHaveTextContent(/mounted configuration, then restart the container/);
+  expect(setup).not.toHaveTextContent("nyxid node daemon restart");
 });
 
 it("keeps the non-isolated shell warning visible to readers", () => {

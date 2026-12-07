@@ -4,6 +4,8 @@ import { useCallback, useContext, useEffect, useRef, useState, type ReactNode } 
 import { ChatHeaderCompactContext } from "./chat-header-context";
 import {
   ExternalLink,
+  ArrowDown,
+  ArrowUp,
   Maximize2,
   Minimize2,
   ChevronDown,
@@ -194,6 +196,17 @@ export function MachineDesktopPanel({
       socket.current.send(JSON.stringify({ type, note }));
   }, []);
   useEffect(() => {
+    if (!connected || !controls) return;
+    const releaseControl = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) control("hand_back");
+    };
+    window.addEventListener("keydown", releaseControl, true);
+    return () => window.removeEventListener("keydown", releaseControl, true);
+  }, [connected, controls, control]);
+  useEffect(() => {
     const target = canvas.current;
     setConnected(false);
     setError(undefined);
@@ -381,13 +394,18 @@ export function MachineDesktopPanel({
       if (
         !controls ||
         socket.current?.readyState !== WebSocket.OPEN ||
-        socket.current.bufferedAmount > 65536
+        socket.current.bufferedAmount > 65536 ||
+        !session.current
       )
-        return;
-      if (session.current)
+        return false;
+      try {
         socket.current.send(
           desktopInput(session.current, ++sequence.current, tool, args),
         );
+        return true;
+      } catch {
+        return false;
+      }
     },
     [controls],
   );
@@ -572,7 +590,7 @@ export function MachineDesktopPanel({
           height={800}
           tabIndex={controls ? 0 : -1}
           aria-label={translateUi("Machine screen. Take control to use mouse and keyboard.")}
-          className={`block ${pane ? "" : "max-h-[65vh] "}w-full rounded-xl bg-background object-contain focus:outline-none focus:ring-1 focus:ring-primary ${controls ? "cursor-crosshair" : "cursor-default"}`}
+          className={`block ${pane ? "" : "max-h-[65vh] "}w-full rounded-xl bg-background object-contain focus:outline-none focus:ring-1 focus:ring-primary ${controls ? "touch-none cursor-crosshair" : "cursor-default"}`}
           onPointerMove={(event) => {
             const position = point(event);
             if (
@@ -712,12 +730,90 @@ export function MachineDesktopPanel({
         controller={controller}
         control={control}
       />
-      {controls ? (
-        <p className="text-muted-foreground">{translateUi("The agent cannot use this machine while you control it. Screen frames and input are not recorded.")}</p>
-      ) : null}
+      {controls && !collapsed && (
+        <TouchDesktopControls
+          input={input}
+          scroll={(direction) => {
+            const target = canvas.current;
+            return !!target && input("scroll", {
+              x: Math.floor(target.width / 2),
+              y: Math.floor(target.height / 2),
+              direction,
+              amount: 3,
+            });
+          }}
+        />
+      )}
+      {connected && !collapsed && (
+        <div className="space-y-1 text-muted-foreground">
+          {controls && (
+            <>
+              <p>{translateUi("The agent cannot use this machine while you control it. Screen frames and input are not recorded.")}</p>
+              <p>{translateUi("Press Alt+Shift+Esc (Option+Shift+Esc on Mac) to hand back control.")}</p>
+            </>
+          )}
+          <p>{translateUi("If the live picture repeats this page, open this desktop from another device.")}</p>
+        </div>
+      )}
     </section>
   );
 }
+
+function TouchDesktopControls({
+  input,
+  scroll,
+}: {
+  readonly input: (tool: string, args: Record<string, unknown>) => boolean;
+  readonly scroll: (direction: "up" | "down") => boolean;
+}) {
+  const form = useAppForm({ defaultValues: { text: "" } });
+  const [failed, setFailed] = useState(false);
+  const report = (sent: boolean) => {
+    setFailed(!sent);
+    return sent;
+  };
+
+  return (
+    <form
+      className="hidden flex-wrap items-center gap-2 max-sm:flex pointer-coarse:flex"
+      onSubmit={form.handleSubmit(({ text }) => {
+        if (text && report(input("type_text", { text }))) form.reset();
+      })}
+    >
+      <Input
+        aria-label={translateUi("Remote keyboard")}
+        placeholder={translateUi("Type text to send")}
+        type="password"
+        autoComplete="off"
+        // Leave room in the 16 KiB input frame even for escaped JSON characters.
+        maxLength={2500}
+        className="min-w-0 flex-1 text-base"
+        {...form.register("text")}
+      />
+      <Button type="submit" size="sm" disabled={!form.watch("text")}>{translateUi("Send text")}</Button>
+      <div className="flex gap-2">
+        <Button type="button" size="sm" variant="outline" onClick={() => report(input("press_key", { key: "ENTER" }))}>
+          {translateUi("Enter")}
+        </Button>
+        <Button
+          type="button"
+          size="icon"
+          variant="outline"
+          aria-label={translateUi("Backspace")}
+          onClick={() => report(input("press_key", { key: "BACKSPACE" }))}
+        >⌫</Button>
+        <Button type="button" size="icon" variant="outline" aria-label={translateUi("Scroll up")} onClick={() => report(scroll("up"))}>
+          <ArrowUp />
+        </Button>
+        <Button type="button" size="icon" variant="outline" aria-label={translateUi("Scroll down")} onClick={() => report(scroll("down"))}>
+          <ArrowDown />
+        </Button>
+      </div>
+      {failed && <p role="status" className="basis-full text-destructive">{translateUi("Input could not be sent. Try again.")}</p>}
+    </form>
+  );
+}
+
 function DesktopControls({
   connected,
   controls,

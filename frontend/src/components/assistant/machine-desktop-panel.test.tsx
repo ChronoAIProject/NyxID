@@ -153,6 +153,42 @@ it("clears authority after disconnect and reconnects with a fresh socket", () =>
   expect(Socket.instances).toHaveLength(2);
   expect(socket.close).toHaveBeenCalledOnce();
 });
+it("sends touch keyboard input only under owner control and retains text while the socket is busy", async () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  const label = "Remote keyboard";
+  expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
+  act(() => socket.message({
+    type: "connected", session_id: "12345678-1234-4234-8234-123456789abc",
+    controller: "owner", controls: true,
+  }));
+  const field = screen.getByLabelText(label);
+  const form = field.closest("form")!;
+  const sentInput = () => {
+    const frame = socket.send.mock.lastCall![0] as ArrayBuffer;
+    return JSON.parse(new TextDecoder().decode(new Uint8Array(frame).slice(30)));
+  };
+  fireEvent.change(field, { target: { value: "fixture text" } });
+  socket.bufferedAmount = 65537;
+  await act(async () => fireEvent.submit(form));
+  expect(field).toHaveValue("fixture text");
+  expect(socket.send).not.toHaveBeenCalled();
+  socket.bufferedAmount = 0;
+  await act(async () => fireEvent.submit(form));
+  expect(sentInput()).toEqual({ tool: "type_text", arguments: { text: "fixture text" } });
+  expect(field).toHaveValue("");
+  fireEvent.click(screen.getByRole("button", { name: "Backspace", hidden: true }));
+  expect(sentInput()).toEqual({ tool: "press_key", arguments: { key: "BACKSPACE" } });
+  fireEvent.click(screen.getByRole("button", { name: "Scroll down", hidden: true }));
+  expect(sentInput()).toEqual({ tool: "scroll", arguments: { x: 640, y: 400, direction: "down", amount: 3 } });
+  const canvas = screen.getByLabelText(/Machine screen/);
+  fireEvent.keyDown(canvas, { key: "Escape" });
+  expect(sentInput()).toEqual({ tool: "press_key", arguments: { key: "ESC" } });
+  fireEvent.keyDown(canvas, { key: "Escape", altKey: true, shiftKey: true });
+  expect(JSON.parse(socket.send.mock.lastCall![0])).toEqual({ type: "hand_back" });
+  act(() => socket.message({ type: "state", controller: "agent", controls: false }));
+  expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
+});
 it("paints ordered dirty rectangles and requests a full frame when a base is missing", async () => {
   const drawImage = vi.fn();
   vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue({

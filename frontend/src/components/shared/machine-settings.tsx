@@ -19,6 +19,7 @@ import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useAppForm } from "@/components/ui/form";
 import { MachineUpdate } from "@/components/shared/machine-update";
+import { CopyableField } from "@/components/shared/copyable-field";
 import type { MachineUpdateStatus } from "@/schemas/machines";
 import {
   useMachineUpdatePolicy,
@@ -238,8 +239,46 @@ export function MachineNodeOverview({ node }: { readonly node: NodeInfo }) {
   useUiTranslation();
   const machine = node.machine;
   if (!machine) return null;
+  const desktopEnabled = machine.computer || machine.browser;
+  const isContainer = machine.installation === "container";
+  const isMac = machine.os === "macos";
+  const macPermissions = machine.computer_permissions;
+  const needsMacPermissions = isMac && (!desktopEnabled || !machine.computer_ready);
+  const macPermissionSteps = needsMacPermissions
+    ? translateUi("On the Mac, open System Settings → Privacy & Security and allow Screen Recording and Accessibility for the app that runs the node. Restart the node after changing permissions.")
+    : undefined;
   return (
     <>
+      {!desktopEnabled && (
+        <GroupedList title={translateUi("Set up remote desktop")}>
+          <div className="space-y-3 p-4 type-body text-muted-foreground">
+            {isContainer ? (
+              <p>{translateUi("Enable Browser inside the existing container using the node's mounted configuration, then restart the container.")}</p>
+            ) : (
+              <>
+                <p>{translateUi("Run this on the machine you want to control. Browser lets you watch and take over the managed browser. Add --computer if you also want an agent to operate desktop apps.")}</p>
+                <CopyableField
+                  label={translateUi("Enable Browser")}
+                  value="nyxid node machine enable --browser"
+                  grouped
+                />
+                <p>{translateUi("If you use a named profile or custom config directory, pass your existing --profile or --config before enable.")}</p>
+                {macPermissionSteps && <p>{macPermissionSteps}</p>}
+                {machine.os === "linux" && (
+                  <p>{translateUi("The node needs an X11 session. For a headless host, configure Xvfb or use a machine container.")}</p>
+                )}
+                <p>{translateUi("Restart the node using the same method you used to start it. For the NyxID daemon, run this command with the same --profile or --config if you set one.")}</p>
+                <CopyableField
+                  label={translateUi("Restart the node daemon")}
+                  value="nyxid node daemon restart"
+                  grouped
+                />
+              </>
+            )}
+            <p>{translateUi("When the node reconnects, return to Machines and choose Watch / Take over desktop.")}</p>
+          </div>
+        </GroupedList>
+      )}
       <GroupedList
         title={translateUi("Status and capabilities")}
         footer={
@@ -270,21 +309,23 @@ export function MachineNodeOverview({ node }: { readonly node: NodeInfo }) {
           }
         />
       </GroupedList>
-      {(machine.computer || machine.browser) && (
+      {desktopEnabled && (
         <GroupedList
           title={translateUi("Live desktop")}
           footer={
-            machine.computer_permissions && (
-              <p>{translateUi("Screen Recording:")}{" "}
-                {machine.computer_permissions.screen_recording
-                  ? translateUi("allowed")
-                  : translateUi("not granted")}
-                {translateUi(". Accessibility:")}{" "}
-                {machine.computer_permissions.accessibility
-                  ? translateUi("allowed")
-                  : translateUi("not granted")}
-                {translateUi(". Enable permissions for the app running the node in macOS System Settings. ")}</p>
-            )
+            <>
+              {macPermissions && (
+                <p>{translateUi("Screen Recording:")}{" "}
+                  {macPermissions.screen_recording
+                    ? translateUi("allowed")
+                    : translateUi("not granted")}
+                  {translateUi(". Accessibility:")}{" "}
+                  {macPermissions.accessibility
+                    ? translateUi("allowed")
+                    : translateUi("not granted")}</p>
+              )}
+              {macPermissionSteps && <p>{macPermissionSteps}</p>}
+            </>
           }
         >
           <GroupedRow

@@ -160,6 +160,18 @@ const nodes = [
       ip_address: null,
     },
   },
+  {
+    ...base,
+    id: "headless",
+    name: "My Mac",
+    machine: {
+      ...base.machine!,
+      browser: false,
+      computer: false,
+      computer_ready: false,
+      os: "macos",
+    },
+  },
 ];
 const auth = useAuthStore.getState();
 afterEach(() => {
@@ -199,7 +211,7 @@ it("lists usable machines with connection and isolation state and opens their se
   expect(
     screen.queryByText("Hosted node awaiting list"),
   ).not.toBeInTheDocument();
-  expect(screen.getAllByText("Not isolated")).toHaveLength(2);
+  expect(screen.getAllByText("Not isolated")).toHaveLength(3);
   expect(screen.getByText(/Team · Disconnected/)).toBeInTheDocument();
   expect(
     screen.getAllByRole("link", { name: "Watch / Take over desktop" })[0],
@@ -222,6 +234,23 @@ it("lists usable machines with connection and isolation state and opens their se
   expect(state.navigate).toHaveBeenCalledWith({
     to: "/assistant/machines/new",
   });
+});
+
+it("opens setup for a commands-and-files machine and keeps the desktop link for an enabled machine", async () => {
+  show();
+  const headless = within(screen.getByRole("article", { name: "My Mac" }));
+  expect(headless.queryByRole("link", { name: "Watch / Take over desktop" })).toBeNull();
+  const offline = within(screen.getByRole("article", { name: "Team VM" }));
+  expect(offline.getByRole("button", { name: "Watch / Take over desktop" })).toBeDisabled();
+  const enabled = within(screen.getByRole("article", { name: "My VM" }));
+  expect(enabled.getByRole("link", { name: "Watch / Take over desktop" }))
+    .toHaveAttribute("href", "/assistant/machines/machine/desktop");
+  await userEvent.click(headless.getByRole("button", { name: "Set up remote desktop" }));
+  expect(state.navigate).toHaveBeenCalledWith({
+    to: "/assistant/machines",
+    search: { machine: "headless", section: undefined },
+  });
+  expect(within(screen.getByRole("dialog")).getByText("Overview for My Mac")).toBeVisible();
 });
 
 it("opens the saved-login manager from the tab query and keeps tab navigation shareable", async () => {

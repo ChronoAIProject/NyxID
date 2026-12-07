@@ -345,13 +345,13 @@ test("activity agent filter is a checkmark list that returns its choice to the a
   ]);
 });
 
-test("machine detail is label/value groups with policy, activity and desktop as rows", () => {
+function machineDetails(machineNode: MachineNode) {
   const opened: string[] = [];
   const x = render(
     "MachinesScreen.tsx",
     "MachineDetails",
     {
-      node,
+      node: machineNode,
       update: undefined,
       onPolicy: () => opened.push("policy"),
       onActivity: () => opened.push("activity"),
@@ -363,6 +363,10 @@ test("machine detail is label/value groups with policy, activity and desktop as 
       "../../components/SegmentControl": { SegmentControl: "Segments" },
       "./SavedLogins": { SavedLogins: "SavedLogins" },
       "./MachineDesktopEntries": { MachineDesktopEntries: "Desktop" },
+      "./MachineDesktopSetup": {
+        MachineDesktopSetup: "DesktopSetup",
+        MacDesktopPermissions: "MacDesktopPermissions",
+      },
       "./MachinePresentation": {
         machineConnectivity: (n: MachineNode) =>
           n.is_connected ? "Online" : "Offline",
@@ -375,6 +379,11 @@ test("machine detail is label/value groups with policy, activity and desktop as 
       "./MachineUI": {},
     },
   );
+  return { ...x, opened };
+}
+
+test("machine detail keeps the desktop viewer for browser-enabled nodes", () => {
+  const x = machineDetails(node);
   assert.equal(x.row("Status").props.value, "Online");
   assert.equal(x.row("Platform").props.value, "macos/arm64");
   assert.equal(x.row("Commands").props.value, "Available");
@@ -390,8 +399,63 @@ test("machine detail is label/value groups with policy, activity and desktop as 
   );
   x.row("Owner Policy and Updates").props.onPress();
   x.row("Machine Activity").props.onPress();
-  assert.deepEqual(opened, ["policy", "activity"]);
+  assert.deepEqual(x.opened, ["policy", "activity"]);
   assert.ok(x.all().some((n) => n.type === "Desktop"));
+  assert.ok(x.all().some((n) => n.type === "MacDesktopPermissions"));
+  assert.ok(!x.all().some((n) => n.type === "DesktopSetup"));
+});
+
+test("an online Commands and Files machine gets setup, and legacy Computer opens the viewer", () => {
+  const withoutDesktop = { ...node.machine, browser: false };
+  const setup = machineDetails({ ...node, machine: withoutDesktop });
+  assert.ok(
+    setup.all().some((n) => n.type === "DesktopSetup" && n.props.os === "macos"),
+  );
+  assert.ok(!setup.all().some((n) => n.type === "Desktop"));
+
+  const legacy = machineDetails({
+    ...node,
+    machine: {
+      ...withoutDesktop,
+      browser: undefined,
+      computer: true,
+      computer_ready: true,
+    },
+  });
+  assert.ok(legacy.all().some((n) => n.type === "Desktop"));
+  assert.ok(!legacy.all().some((n) => n.type === "MacDesktopPermissions"));
+});
+
+test("remote desktop setup reveals the target Mac commands and copies the selected command", async () => {
+  const clipboard: string[] = [];
+  const x = render(
+    "MachineDesktopSetup.tsx",
+    "MachineDesktopSetup",
+    { os: "macos", installation: "native" },
+    {
+      "react-native": { Alert: {} },
+      "expo-clipboard": {
+        setStringAsync: async (command: string) => {
+          clipboard.push(command);
+          return true;
+        },
+      },
+    },
+  );
+  const setup = () => x.row("Set up remote desktop");
+  assert.equal(setup().props.accessibilityState.expanded, false);
+  assert.doesNotMatch(x.text(), /nyxid node machine enable/);
+  setup().props.onPress();
+  await x.harness.settle();
+  assert.equal(setup().props.accessibilityState.expanded, true);
+  assert.match(x.text(), /Screen Recording and Accessibility/);
+  assert.match(x.text(), /--computer if you also want an agent/);
+  assert.doesNotMatch(x.text(), /Linux desktop requirements/);
+  x.row("nyxid node machine enable --browser").props.onPress();
+  await x.harness.settle();
+  assert.deepEqual(clipboard, ["nyxid node machine enable --browser"]);
+  assert.equal(x.row("nyxid node machine enable --browser").props.value, "Copied");
+  assert.equal(x.row("nyxid node daemon restart").props.value, "Copy");
 });
 
 function savedLoginList(query: Record<string, unknown>) {

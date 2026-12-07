@@ -133,6 +133,7 @@ function SelfHostedMachineCard({
 }) {
   useUiTranslation();
   const machine = node.machine!;
+  const desktopEnabled = machine.computer || machine.browser;
   return (
     <MachineCard
       name={node.name}
@@ -141,9 +142,17 @@ function SelfHostedMachineCard({
       onOpen={onSettings}
       actions={
         <>
-          {(machine.computer || machine.browser) && (node.is_connected ? <Button asChild>
-            <Link to="/assistant/machines/$nodeId/desktop" params={{ nodeId: node.id }}>{translateUi("Watch / Take over desktop")}</Link>
-          </Button> : <Button disabled>{translateUi("Watch / Take over desktop")}</Button>)}
+          {!desktopEnabled ? (
+            <Button onClick={onSettings}>{translateUi("Set up remote desktop")}</Button>
+          ) : node.is_connected ? (
+            <Button asChild>
+              <Link to="/assistant/machines/$nodeId/desktop" params={{ nodeId: node.id }}>
+                {translateUi("Watch / Take over desktop")}
+              </Link>
+            </Button>
+          ) : (
+            <Button disabled>{translateUi("Watch / Take over desktop")}</Button>
+          )}
           <Button onClick={onActivity}><History />{translateUi("Activity")}</Button>
         </>
       }

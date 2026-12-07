@@ -71,6 +71,7 @@ function linkedMachine() {
     "../../hooks/usePullRefresh": { usePullRefresh: () => ({}) },
     "./SavedLogins": { SavedLogins: "SavedLogins" },
     "./MachineDesktopEntries": { MachineDesktopEntries: "Desktop" },
+    "./MachineDesktopSetup": {},
     "./MachinePresentation": { machineTabs: [], machinePageContent: {} },
     "../../lib/api/machinesApi": { machinesApi: {} },
     "./machineContracts": {},

@@ -1,10 +1,43 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import type { OrientationLock } from "expo-screen-orientation";
-import { createDesktopOrientation } from "./desktopOrientation";
-import { deferred } from "../features/assistant/assistantHookTestHarness";
+import { deferred, hookHarness } from "../features/assistant/assistantHookTestHarness";
 
 const locks = { LANDSCAPE: 5, PORTRAIT_UP: 3 } as const;
+
+function loadDesktopOrientation(lockAsync = async (_lock: number) => {}) {
+  const platform = { OS: "ios", isPad: false };
+  const harness = hookHarness({
+    "react-native": new Proxy({ Platform: platform }, {
+      ownKeys() {
+        throw new Error("Loading the full React Native namespace evaluates unrelated native modules.");
+      },
+    }),
+    "expo-screen-orientation": { lockAsync, OrientationLock: locks },
+  });
+  return {
+    ...harness.load(
+      fileURLToPath(new URL("./desktopOrientation.ts", import.meta.url)),
+    ) as typeof import("./desktopOrientation"),
+    platform,
+  };
+}
+
+const { createDesktopOrientation } = loadDesktopOrientation();
+
+test("native orientation reads Platform without importing unrelated React Native exports", async () => {
+  const calls: number[] = [];
+  const orientation = loadDesktopOrientation(async (lock) => { calls.push(lock); });
+  await orientation.lockDesktopLandscape();
+  await orientation.restorePortrait();
+  assert.deepEqual(calls, [locks.LANDSCAPE, locks.PORTRAIT_UP]);
+  orientation.platform.isPad = true;
+  await orientation.lockDesktopLandscape();
+  await orientation.restorePortrait();
+  assert.deepEqual(calls, [locks.LANDSCAPE, locks.PORTRAIT_UP]);
+});
+
 function setup(lockAsync: (lock: number) => Promise<void>) {
   let loads = 0;
   const orientation = createDesktopOrientation(async () => {

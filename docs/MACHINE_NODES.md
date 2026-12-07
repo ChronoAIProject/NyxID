@@ -35,6 +35,12 @@ For a self-hosted machine, select **Browser** if the agent will visit websites. 
 
 For example, on a managed machine created with Browser only, you can grant a specialist Secure browser access later. Enabling shell commands for that specialist requires a machine created with Commands enabled.
 
+### Set up remote desktop on a connected machine
+
+On the web or in the mobile app, open **Machines**. If a self-hosted machine has neither **Browser** nor **Computer** enabled, its owner or organization admin can open **Set up remote desktop** to see the steps for the target computer. To add managed-browser viewing and takeover, run `nyxid node machine enable --browser` on that computer. Add `--computer` if an agent needs desktop tools. Use the profile or configuration directory the existing node uses.
+
+On macOS, allow **Screen Recording** and **Accessibility** for the app that starts the node. Restart the existing node, wait for it to reconnect and refresh **Machines**. Open the desktop from that machine and take control when you need to send input. The phone web viewer has an on-screen keyboard and scroll controls. The native app opens its full-screen desktop viewer.
+
 ### Give an agent access
 
 1. Open **Machines → Details → Access** on the machine you want. The same agent picker is available for a **Personal connection**, an **Organization connection**, and a machine **Managed by NyxID**.

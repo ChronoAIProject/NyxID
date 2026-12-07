@@ -1,3 +1,5 @@
+import { Platform } from "react-native";
+
 type ScreenOrientation = Pick<
   typeof import("expo-screen-orientation"),
   "lockAsync" | "OrientationLock"
@@ -28,10 +30,10 @@ export function createDesktopOrientation(
   };
 }
 
-// Load the native module only when used: an older dev client can keep running
-// management pages until the new binary has been installed.
+// Load expo-screen-orientation only when used so older development clients
+// can still open management pages.
 export const { lockDesktopLandscape, restorePortrait } =
-  createDesktopOrientation(undefined, async () => {
-    const { Platform } = await import("react-native");
-    return Platform.OS === "ios" && Platform.isPad;
-  });
+  createDesktopOrientation(
+    undefined,
+    () => Platform.OS === "ios" && Platform.isPad,
+  );
