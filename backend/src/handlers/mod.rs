@@ -265,6 +265,7 @@ pub(crate) mod invocation_diagnostics;
 pub mod assistant_system_skills;
 mod platform_model_gateway;
 pub mod platform_models;
+pub mod skill_template_catalog;
 
 pub mod channel_meta;
 pub mod crash_reports;

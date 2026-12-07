@@ -135,3 +135,16 @@ test("included and expiring balances use the selected credit unit and announce e
     assert.ok(funded.every(row => row.accessibilityLabel.includes("1000.000000000002 " + unit)));
   }
 });
+
+test("missing wallet retains exact granted credits and free allowance units without a numeric wallet balance", (t) => {
+  const screen = setup("BillingWalletCard", {
+    wallet: null, now: Date.parse("2026-10-28T00:00:00Z"),
+    grants: grantsSchema.parse({ grants: [{ ...grantFixture, remaining: "10", held: "0", service_limits: [] }] }).grants,
+    allowances: allowancesSchema.parse({ allowances: [allowanceFixture] }).allowances,
+  });
+  t.after(screen.harness.unmount);
+  const visible = rows(screen);
+  assert.equal(visible.some((row) => row.label === "Available credits"), false);
+  assert.ok(visible.some((row) => row.accessibilityLabel === "Included credits · example: 10 credits"));
+  assert.ok(visible.some((row) => row.label === "Requests" && row.value === "690 of 1,000 left"));
+});

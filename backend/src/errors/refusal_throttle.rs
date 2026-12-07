@@ -74,6 +74,7 @@ impl AppError {
             | Self::SkillRead(_)
             | Self::AssistantMissingAccess(_)
             | Self::Conflict(_)
+            | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. }
@@ -263,7 +264,9 @@ impl AppError {
             | Self::ErasurePreparing
             | Self::PlanEntitlementRequired(_)
             | Self::WalletSuspended
-            | Self::WalletPaymentReview => false,
+            | Self::WalletPaymentReview
+            | Self::BillingProfileSyncPending
+            | Self::InvoicePdfUnavailable => false,
         };
         counted
             && self.status_code().is_client_error()

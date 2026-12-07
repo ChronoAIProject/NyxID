@@ -44,6 +44,12 @@ class CoverageIdentityTests(unittest.TestCase):
         config.write_text("[profile.ci]\ntest-threads = 1\n")
         self.assertNotEqual(original, self.identity())
 
+    def test_ubuntu_acquisition_changes_invalidate_reports(self):
+        original = self.identity()
+        helper = self.root / ".github/scripts/ubuntu-apt-acquire.sh"
+        helper.write_text("changed package acquisition")
+        self.assertNotEqual(original, self.identity())
+
     def test_all_measurement_runners_must_match_for_report_reuse(self):
         paths = [self.root / f"runner-{index}.json" for index in range(4)]
         for path in paths:

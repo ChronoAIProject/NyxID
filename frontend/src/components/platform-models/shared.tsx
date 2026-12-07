@@ -1,3 +1,4 @@
+import { metricLabel } from "@/schemas/billing-metrics";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useFormState } from "react-hook-form";
@@ -75,7 +76,7 @@ export function PriceRows({
           <dd className="type-body tabular-nums">
             {component.explicit_free
               ? translateUi("Free")
-              : translateUi("{{value1}} credits / unit", { value1: component.credits_per_unit })}
+              : translateUi("{{amount}} credits / {{unit}}", { amount: component.credits_per_unit, unit: metricLabel(component.metric, 1) })}
           </dd>
         </div>
       ))}

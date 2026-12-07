@@ -9,10 +9,22 @@ pub const COLLECTION_NAME: &str = "user_api_keys";
 /// descriptive metadata; `credential_source` remains the routing choice.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OAuthAppObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuing_app: Option<OAuthIssuingApp>,
     pub source: String,
     pub credential_epoch: i64,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub observed_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthIssuingApp {
+    pub configuration_revision: i64,
+    #[serde(default)]
+    pub catalog_service_id: Option<String>,
+    pub provider_config_id: String,
+    pub client_fingerprint: String,
+    pub environment: super::provider_config::ApexEnvironment,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

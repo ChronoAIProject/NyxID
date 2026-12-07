@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { QueryClient } from "@tanstack/react-query";
 import { startPublicSession } from "./session";
+import { forgetAppEntry, rememberAppEntry } from "@/lib/app-entry-hint";
 import { beginSkillSetupSso, clearPendingSkillSetup, createSkillSetup, pendingSkillSetupLanding } from "@/lib/assistant/skill-template-handoff";
 
 const runtime = vi.hoisted(() => ({
@@ -44,6 +45,7 @@ function publicRouter() {
 }
 
 beforeEach(() => {
+  forgetAppEntry();
   vi.clearAllMocks();
   clearPendingSkillSetup();
   sessionStorage.clear();
@@ -55,6 +57,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  forgetAppEntry();
   clearPendingSkillSetup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -87,7 +90,8 @@ it("passes the public discovery hint to the existing crash permission gate", asy
   expect(client.getQueryData(["public-config"])).toEqual(config);
 });
 
-it.each(["/", "/zh"])("retains dev's signed-in Assistant entry from %s", async path => {
+it.each(["/", "/zh"])("retains the hinted signed-in Assistant entry from %s", async path => {
+  rememberAppEntry();
   window.history.replaceState({}, "", path);
   runtime.auth.isAuthenticated = true;
   runtime.auth.user = { id: "example-user" };
@@ -96,6 +100,17 @@ it.each(["/", "/zh"])("retains dev's signed-in Assistant entry from %s", async p
   await startPublicSession(publicRouter());
 
   expect(replace).toHaveBeenCalledWith("/assistant");
+});
+
+it("does not reverse a hint-free homepage choice when background verification backfills the hint", async () => {
+  window.history.replaceState({}, "", "/");
+  runtime.auth.checkAuth.mockImplementationOnce(async () => {
+    runtime.auth.isAuthenticated = true;
+    rememberAppEntry();
+  });
+  const replace = vi.spyOn(window.location, "replace").mockImplementation(() => {});
+  await startPublicSession(publicRouter());
+  expect(replace).not.toHaveBeenCalled();
 });
 
 it.each(["/", "/zh"])("carries a pending SSO skill across the public entry at %s", async path => {
@@ -128,8 +143,7 @@ it.each(["/?other=destination", "/zh#section", "/nyxbot", "/pricing", "/docs"])(
     await startPublicSession(publicRouter());
 
     expect(pendingSkillSetupLanding()).toBeUndefined();
-    if (["/", "/zh"].includes(window.location.pathname)) expect(replace).toHaveBeenCalledWith("/assistant");
-    else expect(replace).not.toHaveBeenCalled();
+    expect(replace).not.toHaveBeenCalled();
   },
 );
 
@@ -144,6 +158,7 @@ it("does not recover a setup on a later client navigation to the home page", asy
   await startPublicSession(router);
   window.history.replaceState({}, "", "/");
   runtime.auth.isAuthenticated = true;
+  rememberAppEntry();
   const replace = vi.spyOn(window.location, "replace").mockImplementation(() => {});
   const redirect = subscribe.mock.calls.find(([event]) => event === "onResolved")![1];
   redirect({} as never);

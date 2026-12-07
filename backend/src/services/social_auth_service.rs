@@ -19,7 +19,20 @@ pub enum SocialProvider {
     Apple,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum BrowserFlow {
+    Query,
+    FormPostWithNonce,
+}
+
 impl SocialProvider {
+    pub(crate) fn browser_flow(self) -> BrowserFlow {
+        match self {
+            Self::Google | Self::GitHub => BrowserFlow::Query,
+            Self::Apple => BrowserFlow::FormPostWithNonce,
+        }
+    }
+
     /// Parse from URL path segment. Returns None for unsupported providers.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
@@ -751,10 +764,14 @@ pub async fn find_or_create_user_with_invite(
                         error => error,
                     })?;
             } else {
-                users
-                    .insert_one(&new_user)
-                    .await
-                    .map_err(map_social_link_error)?;
+                Box::pin(super::auth_service::insert_user_with_wallet_setup(
+                    db, &new_user,
+                ))
+                .await
+                .map_err(|error| match error {
+                    AppError::DatabaseError(error) => map_social_link_error(error),
+                    error => error,
+                })?;
             }
             super::billing::schedules::eligibility::after_user_created(
                 db,
@@ -1042,6 +1059,10 @@ mod tests {
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,
             lago_webhook_secret: None,
+            billing_fx_max_age_days: 90,
+            billing_sg_gst_tax_codes: vec!["sg_gst_9".into()],
+            billing_sg_entity_codes: vec![],
+            lago_file_origin_allowlist: vec![],
             billing_reconcile_interval_secs: 300,
             billing_rate_cache_ttl_secs: 900,
             billing_reservation_abandon_secs: 600,

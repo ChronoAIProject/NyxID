@@ -361,19 +361,19 @@ impl JwtKeys {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|_| AppError::Unauthorized("Invalid token".into()))?;
         if header.alg != Algorithm::RS256 {
-            return Err(AppError::Unauthorized("Invalid token algorithm".into()));
+            return Err(AppError::Unauthorized("Invalid token".into()));
         }
         let kid = header
             .kid
             .as_deref()
-            .ok_or_else(|| AppError::Unauthorized("Missing token key identifier".into()))?;
+            .ok_or_else(|| AppError::Unauthorized("Invalid token".into()))?;
         if kid == self.kid {
             return Ok(&self.decoding);
         }
         self.retained
             .get(kid)
             .map(|(key, _)| key)
-            .ok_or_else(|| AppError::Unauthorized("Unknown token key identifier".into()))
+            .ok_or_else(|| AppError::Unauthorized("Invalid token".into()))
     }
 
     pub fn public_keys(&self, legacy_active: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -1829,6 +1829,10 @@ mod tests {
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,
             lago_webhook_secret: None,
+            billing_fx_max_age_days: 90,
+            billing_sg_gst_tax_codes: vec!["sg_gst_9".into()],
+            billing_sg_entity_codes: vec![],
+            lago_file_origin_allowlist: vec![],
             billing_reconcile_interval_secs: 300,
             billing_rate_cache_ttl_secs: 900,
             billing_reservation_abandon_secs: 600,
@@ -2085,6 +2089,93 @@ mod tests {
         let (keys, config) = test_keys_and_config();
         let result = verify_token(&keys, &config, "invalid.jwt.token");
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn verification_failure_classes_have_identical_public_responses() {
+        use axum::{body::to_bytes, response::IntoResponse};
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let (keys, config) = test_keys_and_config();
+        let valid = generate_access_token(
+            &keys,
+            &config,
+            &Uuid::new_v4(),
+            "",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut claims = verify_token(&keys, &config, &valid).unwrap();
+        let missing_kid = encode(&Header::new(Algorithm::RS256), &claims, &keys.encoding).unwrap();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(Uuid::new_v4().to_string());
+        let unknown_kid = encode(&header, &claims, &keys.encoding).unwrap();
+        header.alg = Algorithm::HS256;
+        header.kid = Some(keys.kid.clone());
+        let unsupported_algorithm = encode(
+            &header,
+            &claims,
+            &EncodingKey::from_secret(crate::crypto::token::generate_random_token().as_bytes()),
+        )
+        .unwrap();
+        let parts: Vec<_> = valid.split('.').collect();
+        let mut signature = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        signature[0] ^= 1;
+        let bad_signature = format!(
+            "{}.{}.{}",
+            parts[0],
+            parts[1],
+            URL_SAFE_NO_PAD.encode(signature)
+        );
+        let no_algorithm = format!(
+            "{}.{}.",
+            URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({"alg":"none","kid":keys.kid})).unwrap()
+            ),
+            parts[1],
+        );
+        header.alg = Algorithm::RS256;
+        claims.iss = "https://wrong-issuer.example".into();
+        let wrong_issuer = encode(&header, &claims, &keys.encoding).unwrap();
+        claims.iss = config.jwt_issuer.clone();
+        claims.aud = "wrong-audience".into();
+        let wrong_audience = encode(&header, &claims, &keys.encoding).unwrap();
+        let mut expected_body = None;
+        for token in [
+            "invalid.jwt.token".to_owned(),
+            missing_kid,
+            unknown_kid,
+            unsupported_algorithm,
+            no_algorithm,
+            bad_signature,
+            wrong_issuer,
+            wrong_audience,
+        ] {
+            let error = verify_token(&keys, &config, &token).unwrap_err();
+            assert!(
+                matches!(&error, AppError::Unauthorized(message) if message == "Invalid token")
+            );
+            let response = error.into_response();
+            assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["message"], "Unauthorized: Invalid token");
+            if let Some(expected) = &expected_body {
+                assert_eq!(&body, expected);
+            } else {
+                expected_body = Some(body);
+            }
+        }
+        claims.aud = config.jwt_audience().to_owned();
+        claims.exp = Utc::now().timestamp() - 3600;
+        let expired = encode(&header, &claims, &keys.encoding).unwrap();
+        assert!(matches!(
+            verify_token(&keys, &config, &expired),
+            Err(AppError::TokenExpired)
+        ));
     }
 
     #[test]

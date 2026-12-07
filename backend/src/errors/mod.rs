@@ -157,6 +157,9 @@ pub enum AppError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    #[error("Skillset selection changed; reload or manage attached skillsets")]
+    SkillsetConflict(skill_read::SkillsetConflictReason),
+
     #[error("Conflict: {message}")]
     CmaSandboxSlotOccupied {
         message: &'static str,
@@ -907,6 +910,12 @@ pub enum AppError {
     #[error("Insufficient billing credits")]
     InsufficientCredits,
 
+    #[error("Billing profile sync is pending; retry syncing your invoice details")]
+    BillingProfileSyncPending,
+
+    #[error("Invoice PDF is temporarily unavailable. Retry or download the original invoice.")]
+    InvoicePdfUnavailable,
+
     #[error("Billing is not configured: {0}")]
     BillingNotConfigured(String),
 
@@ -985,6 +994,7 @@ impl AppError {
             Self::CrashReportConsentRequired => StatusCode::FORBIDDEN,
             Self::NotFound(_) | Self::MonitoringNotConfigured => StatusCode::NOT_FOUND,
             Self::Conflict(_)
+            | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. }
@@ -1005,7 +1015,9 @@ impl AppError {
             Self::AssistantModelAuthorityChanged => StatusCode::FORBIDDEN,
             Self::OrgAgentAccessAuthoringUnavailable => StatusCode::FORBIDDEN,
             Self::AssistantAttachmentExpired => StatusCode::GONE,
-            Self::AttachmentExtractionUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::AttachmentExtractionUnavailable | Self::InvoicePdfUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::ServiceConcurrencyLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::RateLimited | Self::RateLimitedWithRetry { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::MfaRequired { .. } | Self::MfaStepUpRequired => StatusCode::FORBIDDEN,
@@ -1211,7 +1223,7 @@ impl AppError {
             | Self::BillingProviderUnavailable(_)
             | Self::PlanEntitlementRequired(_)
             | Self::WalletSuspended => StatusCode::PAYMENT_REQUIRED,
-            Self::WalletPaymentReview => StatusCode::CONFLICT,
+            Self::WalletPaymentReview | Self::BillingProfileSyncPending => StatusCode::CONFLICT,
             Self::AnonymousIncompatibleBilling(_) => StatusCode::BAD_REQUEST,
             Self::PoolAttemptTransport(PoolAttemptTransportKind::ResolutionUnavailable) => {
                 StatusCode::BAD_GATEWAY
@@ -1245,6 +1257,7 @@ impl AppError {
             | Self::AssistantMissingAccess(_) => 1002,
             Self::NotFound(_) => 1003,
             Self::Conflict(_)
+            | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. } => 1004,
@@ -1483,6 +1496,8 @@ impl AppError {
             Self::AnonymousIncompatibleBilling(_) => 11304,
             Self::WalletSuspended => 11307,
             Self::WalletPaymentReview => 11308,
+            Self::BillingProfileSyncPending => 11309,
+            Self::InvoicePdfUnavailable => 11310,
             Self::GrantCascadeConfirmationRequired(_) => 11500,
         }
     }
@@ -1553,6 +1568,7 @@ impl AppError {
             Self::AssistantMissingAccess(_) => "missing_access",
             Self::NotFound(_) => "not_found",
             Self::Conflict(_)
+            | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. } => "conflict",
@@ -1800,6 +1816,8 @@ impl AppError {
             Self::AnonymousIncompatibleBilling(_) => "anonymous_incompatible_billing",
             Self::WalletSuspended => "wallet_suspended",
             Self::WalletPaymentReview => "wallet_payment_review",
+            Self::BillingProfileSyncPending => "billing_profile_sync_pending",
+            Self::InvoicePdfUnavailable => "invoice_pdf_unavailable",
         }
     }
 }
@@ -1833,6 +1851,12 @@ impl AppError {
     }
 
     /// The same client-safe payload for JSON responses and streaming errors.
+    /// User-visible text for HTTP, tool results and streaming transports.
+    /// Internal diagnostics stay in protected server logs.
+    pub fn public_message(&self) -> String {
+        self.response_body().message
+    }
+
     pub fn response_body(&self) -> ErrorResponse {
         if let Self::BillingRecoveryFailed { source, .. }
         | Self::BillingRecoveryWaiting { source } = self
@@ -1884,6 +1908,7 @@ impl AppError {
             )),
             AppError::CmaSandboxSlotOccupied { details, .. } => Some(details.as_ref().clone()),
             AppError::SkillPublication(failure) => Some(serde_json::json!(failure)),
+            AppError::SkillsetConflict(reason) => Some(serde_json::json!({"reason": reason})),
             AppError::MemoryWrite(reason) => {
                 Some(serde_json::json!({"reason": reason, "category": reason.category()}))
             }
@@ -1944,7 +1969,10 @@ impl AppError {
                 {
                     format!("Skill draft failed validation ({}); details unavailable.", diagnostic.rule)
                 }
-                other => other.to_string(),
+                Self::ExternalTokenInvalid(_) => "External ID token is invalid".into(),
+            Self::DevicePollSignatureInvalid(_) => "Invalid device poll signature".into(),
+            Self::ChannelWebhookVerificationFailed(_) => "Webhook verification failed".into(),
+            other => other.to_string(),
             },
             session_token: mfa_session_token,
             consent_url,
@@ -2011,6 +2039,38 @@ impl From<crate::models::credits::CreditsError> for AppError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crypto_operation_public_errors_hide_failure_classes_and_diagnostics() {
+        for detail in [
+            "bad encoding",
+            "bad signature",
+            "unknown key",
+            "SECRET_KMS_DETAIL",
+        ] {
+            for (error, expected) in [
+                (
+                    AppError::ExternalTokenInvalid(detail.into()),
+                    "External ID token is invalid",
+                ),
+                (
+                    AppError::DevicePollSignatureInvalid(detail.into()),
+                    "Invalid device poll signature",
+                ),
+                (
+                    AppError::ChannelWebhookVerificationFailed(detail.into()),
+                    "Webhook verification failed",
+                ),
+            ] {
+                assert_eq!(error.response_body().message, expected);
+                assert_eq!(error.public_message(), expected);
+                assert!(
+                    error.to_string().contains(detail),
+                    "protected diagnostic is retained"
+                );
+            }
+        }
+    }
+
     #[test]
     fn invocation_diagnostic_error_preserves_source_and_redacts_handle() {
         let error = AppError::InvocationDiagnostic {

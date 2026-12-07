@@ -1,0 +1,33 @@
+{
+  "environment": "sandbox",
+  "resource_origin": "https://fake-agency.example",
+  "resources": [
+    {
+      "catalog_service_id": "00000000-0000-4000-8000-000000000001",
+      "sandbox_get_paths": [
+        "/fake-cpf/validate"
+      ],
+      "default_scopes": [
+        "fake.cpf.read"
+      ],
+      "allowed_scopes": [
+        "fake.cpf.read"
+      ]
+    },
+    {
+      "catalog_service_id": "00000000-0000-4000-8000-000000000002",
+      "sandbox_get_paths": [
+        "/fake-iras/validate"
+      ],
+      "default_scopes": [
+        "fake.iras.read"
+      ],
+      "allowed_scopes": [
+        "fake.iras.read"
+      ]
+    }
+  ],
+  "token_lifetime_secs": 300,
+  "refresh_supported": false,
+  "revocation_supported": false
+}

@@ -25,7 +25,9 @@ import zhCN from "@/i18n/locales/app/zh-CN";
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
 import {
+  billingBenefitPreview,
   billingCatalog,
+  billingReadiness,
   billingUsage,
   billingWallet,
 } from "@/test/billing-fixture";
@@ -78,8 +80,23 @@ vi.mock("@/hooks/use-billing", () => ({
   BILLING_INVOICES_PAGE_SIZE: 10,
   useCurrentBill: () => query(undefined),
   useBillingInvoices: () => query({ invoices: [], total: 0 }),
-  useBillingWallet: () => ({ ...query(state.walletPending ? undefined : billingWallet()), isLoading: state.walletPending }),
+  useBillingWallet: () => {
+    const wallet = billingWallet({ owner_id: person.id });
+    return {
+      ...query(state.walletPending ? undefined : wallet),
+      readiness: state.walletPending ? undefined : billingReadiness(wallet),
+      automaticRefreshPaused: false,
+      isLoading: state.walletPending,
+    };
+  },
   useBillingUsage: () => query(billingUsage()),
+  useBillingProfile: () => query({
+    owner_id: "person", version: 0, customer_type: "individual", legal_name: null,
+    registration_number: null, tax_id: null, address: null, source: "user_profile",
+    updated_at: null, lago_sync_status: "not_provisioned", lago_synced_version: 0, lago_synced_at: null,
+  }),
+  useUpdateBillingProfile: () => ({ mutateAsync: vi.fn() }),
+  useSyncBillingProfile: () => ({ mutateAsync: vi.fn() }),
   useTopUpHistory: () => query({ topups: [], total: 0 }),
   useProvisionBillingWallet: () => ({ mutateAsync: vi.fn() }),
   useTopUpBilling: () => ({ mutateAsync: vi.fn() }),
@@ -157,6 +174,9 @@ vi.mock("@/components/assistant/assistant-engine-sidebar", async () => {
     ),
   };
 });
+vi.mock("@/pages/assistant-learn", () => ({
+  AssistantLearnPage: () => <h2>Learn workspace content</h2>,
+}));
 vi.mock("@/pages/automations", () => ({
   AutomationsPage: () => <h2>Automation workspace content</h2>,
 }));
@@ -193,21 +213,30 @@ beforeEach(() => {
   useCreditsDenialStore.getState().reset();
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost").pathname;
-    const fixtures: Record<string, unknown> = { "/api/v1/public/config": { mcp_url: "https://nyxid.test/mcp" }, "/api/v1/sessions": [], "/api/v1/orgs": { orgs: [] } };
+    const fixtures: Record<string, unknown> = {
+      "/api/v1/public/config": { mcp_url: "https://nyxid.test/mcp" },
+      "/api/v1/sessions": [],
+      "/api/v1/orgs": { orgs: [] },
+      "/api/v1/billing/benefits": {
+        ...billingBenefitPreview([]),
+        grants: [],
+        total_grants: 0,
+      },
+    };
     if (!(path in fixtures)) throw new Error(`Unexpected request: ${path}`);
     return new Response(JSON.stringify(fixtures[path]));
   }));
   state.mockUser = person;
   state.logout.mockReset();
+  useAuthStore.getState().setUser(person);
   useAuthStore.setState({
-    isAuthenticated: true,
     isLoading: false,
-    user: person,
   });
 });
 afterEach(async () => {
   cleanup();
   await appI18n.changeLanguage("en");
+  useAuthStore.getState().setUser(null);
   useAuthStore.setState(originalAuth);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -249,10 +278,12 @@ it.each(["/dashboard", "/dashboard?explicit=1"])(
     useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: false });
     const assign = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
     const returnTo = `${window.location.origin}${path}`;
-    await open(path);
+    const signedOut = await open(path);
 
     const loginPath = `/login?return_to=${encodeURIComponent(returnTo)}`;
-    expect(assign).toHaveBeenCalledWith(loginPath);
+    expect(signedOut.state.location.pathname).toBe("/login");
+    expect(signedOut.state.location.search).toEqual({ return_to: returnTo });
+    expect(assign).not.toHaveBeenCalled();
     cleanup();
 
     const previousUrl = window.location.href;
@@ -287,6 +318,7 @@ it("shows the preview placeholders in the Calvin server capability cohort", asyn
 
 for (const nyxagent of [true, false]) {
   it.each([
+    ["learn", "Learn", "Learn"],
     ["automations", "Automation", "Automations"],
     ["machines", "Machine", "Machines"],
     ["machines/new", "Setup", "Machines"],
@@ -307,6 +339,7 @@ for (const nyxagent of [true, false]) {
       );
       const expected = [
         "Home",
+        "Learn",
         "Automations",
         "Machines",
         "Plugins",
@@ -342,6 +375,17 @@ for (const nyxagent of [true, false]) {
   );
 }
 
+it("reaches Learn by keyboard from the signed-in workspace with skill runs off", async () => {
+  const router = await open("/assistant");
+  const sidebar = within(screen.getByTestId("sidebar-nyxagent"));
+  sidebar.getByRole("link", { name: "Home" }).focus();
+  await userEvent.tab();
+  expect(sidebar.getByRole("link", { name: "Learn" })).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(await screen.findByRole("heading", { name: "Learn workspace content" })).toBeVisible();
+  expect(router.state.location.pathname).toBe("/assistant/learn");
+});
+
 it("redirects the shipped automation URL preserving validated setup and agent", async () => {
   const setup = "11111111-1111-4111-8111-111111111111";
   const router = await open(
@@ -368,6 +412,7 @@ it("keeps desktop standalone and all assistant workspace routes under the shared
   ).not.toBeInTheDocument();
   const routes = appRouter.routesByPath;
   for (const path of [
+    "/assistant/learn",
     "/assistant/automations",
     "/assistant/machines",
     "/assistant/machines/new",
@@ -420,9 +465,11 @@ it.each(["settings", "billing", "nyxbot"])("preserves a signed-out %s panel for 
   const assign = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
   const path = `/assistant?panel=${panel}&panelTab=security`;
   const router = await open(path);
-  expect(assign).toHaveBeenCalledWith(`/login?return_to=${encodeURIComponent(`${window.location.origin}${path}`)}`);
-  expect(router.state.location.searchStr).toBe(path.slice(path.indexOf("?")));
-  expect(screen.getByRole("button", { name: "Open chats" })).toBeInTheDocument();
+  expect(router.state.location.pathname).toBe("/login");
+  expect(router.state.location.search).toEqual({ return_to: `${window.location.origin}${path}` });
+  expect(assign).not.toHaveBeenCalled();
+  expect(screen.getByRole("heading", { name: "Login route content" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Open chats" })).not.toBeInTheDocument();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
@@ -498,12 +545,12 @@ it.each(["/assistant?panel=settings&panelTab=display", "/assistant?panel=billing
   await waitFor(() => expect(screen.queryByRole("button", { name: "Close chats", hidden: true })).not.toBeInTheDocument());
 });
 
-it.each([true, false])("shows the same account actions with NyxAgent enabled or disabled (%s)", async (nyxagent) => {
+it.each([true, false])("gates NyxBot account actions on NyxAgent availability (%s)", async (nyxagent) => {
   setEngine(nyxagent);
   await open("/assistant/plugins");
   await userEvent.click(screen.getByRole("button", { name: "Account menu" }));
   expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
-    "Settings", "Billing", "Usage", "Open Studio", "Log out",
+    "Settings", ...(nyxagent ? ["NyxBot settings", "Upper limits"] : []), "Billing", "Usage", "Open Studio", "Log out",
   ]);
   expect(screen.getByRole("menuitem", { name: "Open Studio" })).toHaveAttribute("href", "/dashboard");
 });
@@ -658,7 +705,7 @@ it.each(["panel-first", "credits-first", "refresh"])("keeps credits visually and
   const credits = await screen.findByRole("dialog", { name: "Not enough credits to continue" });
   if (order === "credits-first") await act(() => router.navigate({ to: "/assistant/plugins", search: { panel: "nyxbot" } }));
   if (order === "refresh") { act(() => useAuthStore.setState({ isLoading: true })); act(() => useAuthStore.setState({ isLoading: false })); }
-  expect(credits).toHaveStyle({ zIndex: "120" });
+  expect(credits).toHaveStyle({ zIndex: "130" });
   await userEvent.keyboard("{Tab}");
   expect(credits.contains(document.activeElement)).toBe(true);
   await userEvent.keyboard("{Escape}");
@@ -697,8 +744,10 @@ it.each(["settings", "billing", "nyxbot"])("preserves signed-out %s deep links i
   const assign = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
   const path = `/assistant?panel=${panel}`;
   const router = await open(path);
-  expect(assign).toHaveBeenCalledWith(`/login?return_to=${encodeURIComponent(`${window.location.origin}${path}`)}`);
-  expect(router.state.location.search).toMatchObject({ panel });
+  expect(router.state.location.pathname).toBe("/login");
+  expect(router.state.location.search).toEqual({ return_to: `${window.location.origin}${path}` });
+  expect(assign).not.toHaveBeenCalled();
+  expect(screen.getByRole("heading", { name: "Login route content" })).toBeVisible();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 

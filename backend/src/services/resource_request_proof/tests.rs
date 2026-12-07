@@ -255,6 +255,7 @@ impl Fixture {
             .unwrap()
             .unwrap();
         super::super::proxy_service::ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,

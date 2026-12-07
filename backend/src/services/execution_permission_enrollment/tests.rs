@@ -459,7 +459,7 @@ async fn readiness_gates_broad_enables_and_clear_that_widens_but_not_disable() {
 }
 
 #[tokio::test]
-async fn signup_keeps_plain_insert_without_enrollment_reads_or_transactions() {
+async fn signup_records_wallet_obligation_without_enrollment_reads() {
     use mongodb::event::{EventHandler, command::CommandEvent};
     use std::sync::{Arc, Mutex};
     let f = Fixture::new("enrollment_signup").await;
@@ -496,10 +496,35 @@ async fn signup_keeps_plain_insert_without_enrollment_reads_or_transactions() {
     .unwrap();
     assert!(created.actually_created);
     let commands = commands.lock().unwrap().clone();
+    let user_insert = commands
+        .iter()
+        .find(|command| command.get_str("insert").ok() == Some(USERS))
+        .unwrap();
+    let wallet_setup = commands
+        .iter()
+        .find(|command| {
+            command.get_str("update").ok()
+                == Some(crate::models::billing_wallet_setup::COLLECTION_NAME)
+        })
+        .unwrap();
+    // Account creation owns this DB-only transaction; execution enrollment
+    // still contributes no reads or writes to it.
+    assert_eq!(user_insert.get_bool("autocommit"), Ok(false));
+    assert_eq!(wallet_setup.get_bool("autocommit"), Ok(false));
+    assert_eq!(
+        user_insert.get_document("lsid").unwrap(),
+        wallet_setup.get_document("lsid").unwrap()
+    );
+    assert_eq!(
+        user_insert.get_i64("txnNumber").unwrap(),
+        wallet_setup.get_i64("txnNumber").unwrap()
+    );
     assert!(
-        commands
-            .iter()
-            .all(|command| !command.contains_key("autocommit"))
+        f.db.collection::<bson::Document>(crate::models::billing_wallet_setup::COLLECTION_NAME)
+            .find_one(doc! {"owner_id":&created.user_id})
+            .await
+            .unwrap()
+            .is_some()
     );
     assert_eq!(
         commands

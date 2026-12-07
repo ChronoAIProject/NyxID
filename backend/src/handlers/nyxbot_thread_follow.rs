@@ -212,6 +212,12 @@ async fn inbound_impl_inner(
         return Ok(Some(Inbound::Silent("refused_empty_content")));
     }
     let sender = Sender {
+        source_message: crate::services::channel_turn_context::followed_source_message(
+            row,
+            &source,
+            &facts.chat_id,
+            facts.native_thread_id.as_deref(),
+        ),
         truncated_original_bytes,
         // Native followed events have no relay-message pointer. Reuse this
         // exact retained source after binding its provider chat/sender/thread.

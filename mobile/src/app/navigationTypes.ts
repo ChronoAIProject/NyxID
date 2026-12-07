@@ -93,7 +93,7 @@ export type WorkspaceContentParamList = Omit<
     /** Only Services/Plugins may set this boolean; link parsing never does. */
     autoConnect?: boolean;
   };
-  ServiceSetup: { connectionId?: string; catalogSlug?: string };
+  ServiceSetup: { connectionId?: string; catalogSlug?: string; preferPlatformKey?: boolean };
   AgentSkills: { agentId: string };
   SkillDetail: SkillPageParams;
   SkillVersions: SkillPageParams;

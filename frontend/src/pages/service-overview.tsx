@@ -1,3 +1,4 @@
+import { ServicePricing } from "@/components/services/service-pricing";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useBreadcrumbLabel } from "@/components/layout/dashboard-layout";
@@ -162,6 +163,15 @@ export function ServiceOverviewPage() {
           message={translateUi("Catalog metadata could not be loaded.")}
           onRetry={catalog.refetch}
         />
+      )}
+      {entry && (
+        <ServicePricing service={{
+          billing: {
+            ...entry.billing,
+            byok_pricing: entry.byok_pricing ?? entry.billing?.byok_pricing,
+            platform_key_pricing: entry.platform_key?.pricing ?? entry.billing?.platform_key_pricing,
+          },
+        }} />
       )}
       <Tabs
         className="sm:pt-1"

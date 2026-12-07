@@ -39,7 +39,7 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
       await page.evaluate(() => {
         const { authStore } = (window as unknown as { __nyxApp: { authStore: typeof import("../src/stores/auth-store").useAuthStore } }).__nyxApp;
         const user = authStore.getState().user!;
-        authStore.setState({ user: { ...user, capabilities: { ...user.capabilities, enabled_features: [...(user.capabilities?.enabled_features ?? []), "assistant:notifications", "nyxbot:service-adapters"] } } });
+        authStore.setState({ user: { ...user, capabilities: { ...user.capabilities, enabled_features: [...(user.capabilities?.enabled_features ?? []), "assistant:notifications", "nyxbot:service-adapters", "assistant:org-agents"] } } });
       });
       await expect(page.locator("html")).toHaveClass(new RegExp(`theme-${mode}`));
       await openNyxBotSettings(page);
@@ -106,7 +106,7 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
       await page.evaluate(() => {
         const { authStore } = (window as unknown as { __nyxApp: { authStore: typeof import("../src/stores/auth-store").useAuthStore } }).__nyxApp;
         const user = authStore.getState().user!;
-        authStore.setState({ user: { ...user, capabilities: { ...user.capabilities, enabled_features: [...(user.capabilities?.enabled_features ?? []), "assistant:notifications", "nyxbot:service-adapters"] } } });
+        authStore.setState({ user: { ...user, capabilities: { ...user.capabilities, enabled_features: [...(user.capabilities?.enabled_features ?? []), "assistant:notifications", "nyxbot:service-adapters", "assistant:org-agents"] } } });
       });
       for (const section of NYXBOT_SETTINGS_SECTIONS) {
         await sectionAddress(page, "/assistant", { panel: "nyxbot", panelTab: section });

@@ -730,3 +730,126 @@ async fn local_private_pdf_regression() {
         );
     }
 }
+#[tokio::test]
+async fn inherited_text_pdf_upload_reads_without_vision_or_derived_pages() {
+    let _budget_guard = byte_budget::test_guard().await;
+    let source = super::super::attachment_extraction::pdf_resources_tests::issue_3203_c();
+    let (state, user, id) = super::integration_tests::fixture().await;
+    let item = upload(
+        &state.db,
+        &state.encryption_keys,
+        &user,
+        &id,
+        "synthetic-quotation.pdf",
+        source,
+    )
+    .await
+    .unwrap();
+    assert_eq!(item.pdf.as_ref().unwrap().text_pages, vec![1]);
+    assert!(item.pdf.as_ref().unwrap().unread_pages.is_empty());
+    let row = engine::begin_turn(
+        &state.db,
+        &user,
+        &super::integration_tests::request(&id, vec![item.id.clone()]),
+        &state.encryption_keys,
+    )
+    .await
+    .unwrap();
+    let chat = acks::for_key(&state.db, &user, Some(&row.credential_api_key_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let result = read(
+        &state.db,
+        &state.encryption_keys,
+        &chat,
+        &json!({"attachment_id":item.id}),
+    )
+    .await
+    .unwrap();
+    assert!(result["text"].as_str().unwrap().contains("Q-TEST-0001"));
+    assert_eq!(result["complete"], true);
+    let input = pdf::prepare(
+        &state,
+        &row,
+        std::slice::from_ref(&item),
+        &capabilities(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(input.images.is_empty());
+    assert_eq!(input.reports[0].1.text_pages, vec![1]);
+    assert!(input.reports[0].1.unread_pages.is_empty());
+    assert_eq!(
+        state
+            .db
+            .collection::<bson::Document>(COLLECTION_NAME)
+            .count_documents(doc! {"origin":pdf::ORIGIN})
+            .await
+            .unwrap(),
+        0
+    );
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pdf_vision_user_override_renders_only_for_the_selected_person() {
+    let _budget_guard = byte_budget::test_guard().await;
+    let (state, row, item, _) = bound(&[None, None], false).await;
+    let off = pdf::prepare(
+        &state,
+        &row,
+        std::slice::from_ref(&item),
+        &capabilities(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(off.reports[0].1.reason.as_deref(), Some("disabled"));
+    assert_eq!(off.reports[0].1.unread_pages, vec![1, 2]);
+    assert!(off.images.is_empty());
+    let other = Uuid::new_v4().to_string();
+    state
+        .db
+        .collection::<crate::models::user::User>("users")
+        .insert_one(crate::test_utils::test_user(
+            &other,
+            crate::models::user::UserType::Person,
+        ))
+        .await
+        .unwrap();
+    state
+        .db
+        .collection::<bson::Document>("feature_flag_overrides")
+        .insert_one(doc! {
+            "_id":Uuid::new_v4().to_string(),"flag_key":"assistant:pdf-vision","enabled":true,
+            "target_kind":"user","target_key":&row.user_id,"created_at":bson::DateTime::now(),
+            "updated_at":bson::DateTime::now(),"updated_by":"fixture"
+        })
+        .await
+        .unwrap();
+    assert!(
+        !super::super::feature_flag_service::personal_flag_enabled(
+            &state.db,
+            &other,
+            "assistant:pdf-vision"
+        )
+        .await
+        .unwrap()
+    );
+    let input = pdf::prepare(
+        &state,
+        &row,
+        std::slice::from_ref(&item),
+        &capabilities(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(input.images.len(), 2);
+    assert_eq!(input.reports[0].1.image_pages, vec![1, 2]);
+    assert!(input.reports[0].1.unread_pages.is_empty());
+    assert!(input.reports[0].1.text_pages.is_empty());
+    state.db.drop().await.unwrap();
+}

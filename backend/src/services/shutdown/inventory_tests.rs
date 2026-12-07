@@ -733,6 +733,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "main.rs",
         "server_run",
+        "services::billing::wallet_setup::spawn",
+        1,
+        "Personal wallet lifecycle wrapper enters shutdown Runtime; discovery stops at owner boundaries while the current fenced provisioning protocol finishes.",
+    ),
+    (
+        "main.rs",
+        "server_run",
         "services::billing::usage_rollup::spawn_worker",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
@@ -762,6 +769,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "main.rs",
         "server_run",
         "services::remote_machine_manager::spawn",
+        1,
+        "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
+    ),
+    (
+        "main.rs",
+        "server_run",
+        "services::skill_template_catalog_service::spawn_worker",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
     ),
@@ -806,6 +820,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "method::spawn",
         1,
         "The turn awaits the renderer. Dropping the render future kills the process group, and the child uses kill_on_drop.",
+    ),
+    (
+        "services/billing/invoice_pdf.rs",
+        "render",
+        "method::spawn",
+        1,
+        "The request awaits this invoice renderer inside an eight-second timeout; its child uses kill_on_drop and the worker has CPU/memory limits.",
     ),
     (
         "services/billing/mod.rs",
@@ -1016,6 +1037,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "tokio::spawn",
         1,
         "Startup signal observer owns only receivers: joined at the bind checkpoint and aborted on early return/failed startup; no database work or durable claims.",
+    ),
+    (
+        "services/skill_template_catalog_service/reconcile.rs",
+        "spawn_worker",
+        "method::spawn_worker",
+        1,
+        "runtime is shutdown::process(); each tick retains Work through leased reconciliation and stops taking work during drain.",
     ),
     (
         "services/voice/grok_runtime.rs",

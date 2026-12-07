@@ -15,6 +15,9 @@ use tokio::{
 mod ephemeral;
 mod pdf_forms;
 mod pdf_metrics;
+mod pdf_resources;
+#[cfg(test)]
+pub(crate) mod pdf_resources_tests;
 mod pdf_text;
 pub(crate) use ephemeral::extract_ephemeral;
 
@@ -161,7 +164,7 @@ fn parse_document(
         });
     }
     if is_pdf(bytes) {
-        let document = lopdf::Document::load_mem(bytes).map_err(|_| malformed())?;
+        let mut document = lopdf::Document::load_mem(bytes).map_err(|_| malformed())?;
         if document.is_encrypted() {
             return Err(bad(
                 "Encrypted PDFs are not supported. Export an unencrypted copy.",
@@ -174,6 +177,7 @@ fn parse_document(
         if pages.len() > MAX_PDF_PAGES {
             return Err(bad("PDF must contain at most 200 pages."));
         }
+        let unread_resources = pdf_resources::normalize(&mut document, &pages);
         let mut out = Extracted {
             pdf: None,
             content_type: "application/pdf".into(),
@@ -185,12 +189,16 @@ fn parse_document(
         let mut budget = PdfTextBudget::default();
         let mut requested_error = None;
         for (page, object_id) in &pages {
-            let (text, unread) =
-                match pdf_text::page_text_bounded(&document, *page, *object_id, &mut budget) {
-                    Ok(text) => (text, false),
-                    Err(PdfError::Unread) => (String::new(), true),
-                    Err(PdfError::Limit(error)) => return Err(error),
-                };
+            let extracted = if unread_resources.contains(object_id) {
+                Err(pdf_unread())
+            } else {
+                pdf_text::page_text_bounded(&document, *page, *object_id, &mut budget)
+            };
+            let (text, unread) = match extracted {
+                Ok(text) => (text, false),
+                Err(PdfError::Unread) => (String::new(), true),
+                Err(PdfError::Limit(error)) => return Err(error),
+            };
             if text.chars().any(|c| !c.is_whitespace()) {
                 coverage.text_pages.push(*page);
             } else {

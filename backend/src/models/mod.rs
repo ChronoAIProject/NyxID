@@ -16,8 +16,10 @@ pub mod auth_device_code;
 pub mod authorization_code;
 pub mod billing_credit_transfer;
 pub mod billing_funding_link;
+pub mod billing_fx;
 pub mod billing_ledger;
 pub mod billing_plan_sync;
+pub mod billing_profile;
 pub mod billing_rate_cache;
 pub mod billing_rate_epoch;
 pub mod billing_target;
@@ -28,6 +30,7 @@ pub mod billing_transferred_purchase_lot;
 pub mod billing_usage_comparison;
 pub mod billing_usage_delivery;
 pub mod billing_wallet;
+pub mod billing_wallet_setup;
 pub mod bson_bytes;
 pub mod bson_datetime;
 pub mod catalog_delegation_grant;
@@ -312,3 +315,7 @@ pub mod channel_meta;
 pub mod nyxbot_response_read;
 
 pub mod zoho_lark_transfer;
+
+pub mod ornn_skillset;
+
+pub mod skill_template_catalog;
