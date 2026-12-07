@@ -422,7 +422,8 @@ or edit MongoDB to investigate a held reservation.
 1. Find `cma_sandbox_slot_occupied` in the audit log. Its metadata identifies the
    owner, reservation, catalog service and holding class. New refusals keep the
    original HTTP 409/code 1004/message bytes. The owner receives the local
-   reservation ID, holding class, creation time and release condition in
+   reservation ID, holding class, creation time, release condition, `reason`
+   (`cma_sandbox_account_slot_occupied`), and an actionable per-holding `hint` in
    `details`. A separate transactional TTL claim
    bounds these audits to one per owner/reservation/hour across upgraded replicas.
    A process-local cache suppresses looping clients before database work; the
@@ -632,17 +633,57 @@ unchanged and are not listed here.
 | Forbidden | 403 | 1002 | `forbidden` | `Forbidden: <reason>` |
 | Not found | 404 | 1003 | `not_found` | `Not found: <reason>` |
 | Conflict | 409 | 1004 | `conflict` | `Conflict: <reason>` |
+| Provenance conflict | 409 | 13700 | `cma_sandbox_provenance_required` | `Sandbox was not created through NyxID. Create the Sandbox through NyxID (POST /api/v1/proxy/s/cma/api/v1/sandboxes or POST /api/v1/proxy/s/cma/api/v1/agents without a parent) to run commands on it through the NyxID proxy.` |
 
 Native `nyxid__` CMA tools return error tool results with the same `error` and
-`error_code`. Their `message` is the reason without a prefix (at most 300
-characters) for Validation and Forbidden, `Resource not found.` for Not found,
-`The resource changed. Inspect it and request a new acknowledgement.` for
-Conflict, and `The account operation could not be completed. Review it in the
-NyxID UI.` for Bad request.
+`error_code`. For `cma_sandbox_provenance_required` (`13700`), they return
+`message` and `details` (`reason`, `hint`) verbatim. Otherwise their `message`
+is the reason without a prefix (at most 300 characters) for Validation and
+Forbidden, `Resource not found.` for Not found, `The resource changed. Inspect
+it and request a new acknowledgement.` for Conflict, and `The account operation
+could not be completed. Review it in the NyxID UI.` for Bad request.
 
 The HTTP message `Conflict: cma_sandbox_account_slot_occupied` is byte-pinned:
-slot diagnostics never change its status, code or message. The reasons below are
-exact current text; `{login_url}` is the only variable part.
+slot diagnostics never change its status, code or message, and `details`
+carries `reservation_id`, `holding`, `created_at`, `release_condition`,
+`reason` (`cma_sandbox_account_slot_occupied`), and an actionable per-holding
+`hint`. The reasons below are exact current text; `{login_url}` is the only
+variable part.
+
+### Proxy creation and Responses v2 journey
+
+Read-only CMA proxy requests (`GET`, `HEAD`, `OPTIONS` under
+`/api/v1/proxy/s/cma/...`) forward CMA's response directly without requiring a
+NyxID creation record.
+
+Mutating and creation routes targeting an existing parent (`POST /api/v1/agents`
+with `sandbox_id` or `workspace_id`, `POST /api/v1/workspaces/{id}/agents`,
+`POST /api/v2/responses`, `POST /api/v2/agents/{id}/responses`, and Sandbox or
+Agent lifecycle/input/control commands) require either a NyxID-created Sandbox
+record (`assistant_cma_sandboxes` with `source = "nyxbot"`) or verified
+pre-cutoff legacy proof:
+
+- **Tracked NyxID Sandbox or verified pre-cutoff legacy Sandbox:** NyxID
+  forwards the exact request body and `Idempotency-Key` and streams `POST`
+  Responses v2 `text/event-stream` replies untouched. Tracked mutations require
+  a stable `Idempotency-Key` header. `stream` validation is left to CMA, so
+  `stream: false` on an eligible Agent returns CMA's HTTP 422 `stream_required`
+  response.
+- **Personally owned Sandbox not created through NyxID (post-cutoff):** when
+  CMA proves the caller personally owns the target Sandbox on the active catalog
+  deployment, NyxID refuses before dispatch with HTTP 409
+  `cma_sandbox_provenance_required` (`error_code: 13700`) and
+  `details: {"reason":"sandbox_not_created_through_nyxid","hint":"..."}` telling
+  the caller to create the Sandbox through NyxID.
+- **Missing, unauthorized, foreign, shared, or unverified resource:** NyxID
+  conceals existence and refuses before dispatch with HTTP 404 `not_found`
+  (`error_code: 1003`, `Not found: Sandbox was not created through NyxID`).
+- **Parentless creation when the account slot is held:** `POST /api/v1/sandboxes`
+  or parentless `POST /api/v1/agents` returns HTTP 409 `conflict`
+  (`error_code: 1004`, `Conflict: cma_sandbox_account_slot_occupied`) with
+  `details.hint` explaining whether to pass the existing NyxID Sandbox's
+  `sandbox_id`/`workspace_id`, wait for retirement, or retry with the original
+  `Idempotency-Key`.
 
 **CMA gateway outcomes** (any CMA read or command):
 
@@ -665,11 +706,11 @@ exact current text; `{login_url}` is the only variable part.
 | --- | --- | --- |
 | Bad request | `Invalid CMA execution request` | Malformed managed request, for example both a Sandbox and a Workspace parent, a query on a change, or a creation reply over 2 MiB. |
 | Bad request | `Omit machine_included when selecting an existing parent` | Agent creation names a parent and `machine_included`. |
-| Bad request | `CMA tasks require stream=true` | Task submission without `stream: true`. |
-| Bad request | `CMA changes require a stable Idempotency-Key` | A change other than a file write has no `Idempotency-Key`. |
+| Bad request | `CMA changes require a stable Idempotency-Key` | A tracked change other than a file write has no `Idempotency-Key`. |
 | Validation | `Invalid CMA creation request` | The creation body is not a bounded JSON object or contains credential-shaped keys. |
 | Forbidden | `cma_operation_not_supported: use the published personal Agent and Sandbox operations` | The operation is not a published personal Agent or Sandbox operation. |
-| Conflict | `cma_sandbox_account_slot_occupied` | The account's one NyxID-created Sandbox allocation is held (byte-pinned). |
+| Provenance conflict (13700) | `cma_sandbox_provenance_required` | The caller personally owns the target Sandbox on the active catalog deployment, but it was not created through NyxID (and is not pre-cutoff legacy); `details` carries `reason` (`sandbox_not_created_through_nyxid`) and `hint`. |
+| Conflict | `cma_sandbox_account_slot_occupied` | The account's one NyxID-created Sandbox allocation is held (byte-pinned message; `details` includes `reservation_id`, `holding`, `created_at`, `release_condition`, `reason`, and `hint`). |
 | Conflict | `cma_sandbox_account_slot_occupied: the earlier creation is not confirmed absent; retry later to recheck its original request; do not delete or reconnect` | Automatic recovery of the held allocation could not prove the earlier creation absent; the new request is not dispatched. |
 | Conflict | `cma_nyxid_sandbox_required` | The selected parent is not this account's NyxID-created Sandbox. |
 | Conflict | `cma_sandbox_retiring: new Agents and tasks are closed` | The parent Sandbox is retiring. |
@@ -688,7 +729,7 @@ exact current text; `{login_url}` is the only variable part.
 | --- | --- | --- |
 | Not found | `CMA Sandbox access is not enabled` | `assistant:cma-sandboxes` is off for the owner. |
 | Forbidden | `A personal account is required` | The owner is not an active person. |
-| Not found | `Sandbox not found`, `Sandbox was not created through NyxID` | No NyxID-created Sandbox matches. |
+| Not found | `Sandbox not found`, `Sandbox was not created through NyxID` | No matching NyxID-created Sandbox exists, or the target resource is missing, inaccessible, foreign, shared, or unverified. |
 | Not found | `CMA Agent not found`, `CMA Agent parent not found` | No owned Agent or parent reference matches. |
 | Validation | `One Idempotency-Key is required` | A `pause` or `revive` command, or a retirement, has no, or more than one, `Idempotency-Key` (`recover_creation` takes none). |
 | Validation | `Sandbox label must contain 1–120 bytes without control characters` | After trimming, a rename's label is empty, longer than 120 bytes, or contains a control character. |

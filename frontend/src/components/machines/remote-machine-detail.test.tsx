@@ -1,3 +1,4 @@
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import {
   act,
   cleanup,
@@ -1384,7 +1385,7 @@ it("displays the server retry limit and schedule without an invented limit or co
   render(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
   expect(screen.getByText("4 / 12")).toBeInTheDocument();
   expect(
-    screen.getByText(new Date("2099-01-01T00:03:00Z").toLocaleString()),
+    screen.getByText(new Date("2099-01-01T00:03:00Z").toLocaleString(getFormattingLocale())),
   ).toBeInTheDocument();
   expect(
     screen.queryByRole("button", { name: "Retry deletion" }),

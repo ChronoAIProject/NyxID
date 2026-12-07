@@ -430,32 +430,39 @@ test("the live workspace renders API values and keeps the time range on one line
       json: { revision: saved ? 1 : 0, config: saved?.config ?? null },
     });
   });
-  await page.route("**/api/v1/admin/usage/analytics?**", async (route) => {
-    const measure = new URL(route.request().url()).searchParams.get("measure");
-    const total =
-      measure === "requests"
-        ? 41
-        : measure === "total_tokens"
-          ? 8200
-          : 12_000_000;
-    const point = {
-      bucket: "2026-09-23T00:00:00Z",
-      value: total,
-      requests: 41,
-      unknown_cost_events: 0,
+  await page.route("**/api/v1/admin/usage/analytics/batch?**", async (route) => {
+    const specs = (
+      new URL(route.request().url()).searchParams.get("panels") ?? ""
+    )
+      .split(",")
+      .filter(Boolean);
+    const window = {
+      from: "2026-09-23T00:00:00Z",
+      to: "2026-09-24T00:00:00Z",
+      period: "24h",
     };
-    await route.fulfill({
-      json: {
-        window: {
-          from: "2026-09-23T00:00:00Z",
-          to: "2026-09-24T00:00:00Z",
-          period: "24h",
-        },
-        freshness: {
-          rolled_up_through: "2026-09-23T00:00:00Z",
-          tail_rows: 0,
-          validated: true,
-        },
+    const freshness = {
+      rolled_up_through: "2026-09-23T00:00:00Z",
+      tail_rows: 0,
+      validated: true,
+    };
+    const results = specs.map((spec) => {
+      const [measure] = spec.split(":");
+      const total =
+        measure === "requests"
+          ? 41
+          : measure === "total_tokens"
+            ? 8200
+            : 12_000_000;
+      const point = {
+        bucket: "2026-09-23T00:00:00Z",
+        value: total,
+        requests: 41,
+        unknown_cost_events: 0,
+      };
+      return {
+        window,
+        freshness,
         granularity: "hour",
         unit:
           measure === "requests"
@@ -496,8 +503,9 @@ test("the live workspace renders API values and keeps the time range on one line
             is_other: false,
           },
         ],
-      },
+      };
     });
+    await route.fulfill({ json: { window, freshness, results } });
   });
   await page.goto("/admin/usage?mock=1");
   await expect(
@@ -529,7 +537,7 @@ test("the live workspace renders API values and keeps the time range on one line
         selectBounds!.height / 2,
     ),
   ).toBeLessThan(2);
-  await page.route("**/api/v1/admin/usage/analytics?**", (route) =>
+  await page.route("**/api/v1/admin/usage/analytics/batch?**", (route) =>
     route.fulfill({ status: 503, json: { error: "Usage unavailable" } }),
   );
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
@@ -870,69 +878,81 @@ for (const chart of ["bar", "line", "combo", "pie"] as const) {
       requests: 1,
       unknown_cost_events: index === 1 ? 1 : 0,
     }));
-    await page.route("**/api/v1/admin/usage/analytics?**", (route) =>
-      route.fulfill({
-        json: {
-          window: {
-            from: "2026-09-23T00:00:00Z",
-            to: "2026-09-24T00:00:00Z",
-            period: "24h",
-          },
-          freshness: {
-            rolled_up_through: "2026-09-23T00:00:00Z",
-            tail_rows: 0,
-            validated: true,
-          },
-          granularity: "hour",
-          unit: "microcredits",
-          total: 21,
-          exact_total: null,
-          totals: {
-            requests: 21,
-            events: 21,
-            quantities: {},
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            cached_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 0,
-            gross_cost_micros: 21,
-            wallet_cost_micros: 21,
-            grant_cost_micros: 0,
-            allowance_cost_micros: 0,
-            gross_cost: null,
-            wallet_cost: null,
-            grant_cost: "0",
-            allowance_cost: "0",
-            exact_cost_events: 20,
-            legacy_cost_events: 0,
-            unknown_cost_events: 1,
-            unique_users: 1,
-            unique_services: 21,
-          },
-          points: [
-            {
-              ...points[0],
-              value: 21,
-              exact_value: null,
-              requests: 21,
-              unknown_cost_events: 1,
-            },
-          ],
-          series: points.map((point, index) => ({
-            label: `Service ${index}`,
-            is_other: index === 20,
-            points: [point],
-          })),
-          slices: points.map((point, index) => ({
-            ...point,
-            id: null,
-            label: `Service ${index}`,
-            is_other: index === 20,
-          })),
+    await page.route("**/api/v1/admin/usage/analytics/batch?**", (route) => {
+      const specs = (
+        new URL(route.request().url()).searchParams.get("panels") ?? ""
+      )
+        .split(",")
+        .filter(Boolean);
+      const window = {
+        from: "2026-09-23T00:00:00Z",
+        to: "2026-09-24T00:00:00Z",
+        period: "24h",
+      };
+      const freshness = {
+        rolled_up_through: "2026-09-23T00:00:00Z",
+        tail_rows: 0,
+        validated: true,
+      };
+      const item = {
+        window,
+        freshness,
+        granularity: "hour",
+        unit: "microcredits",
+        total: 21,
+        exact_total: null,
+        totals: {
+          requests: 21,
+          events: 21,
+          quantities: {},
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          cached_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 0,
+          gross_cost_micros: 21,
+          wallet_cost_micros: 21,
+          grant_cost_micros: 0,
+          allowance_cost_micros: 0,
+          gross_cost: null,
+          wallet_cost: null,
+          grant_cost: "0",
+          allowance_cost: "0",
+          exact_cost_events: 20,
+          legacy_cost_events: 0,
+          unknown_cost_events: 1,
+          unique_users: 1,
+          unique_services: 21,
         },
-      }),
-    );
+        points: [
+          {
+            ...points[0],
+            value: 21,
+            exact_value: null,
+            requests: 21,
+            unknown_cost_events: 1,
+          },
+        ],
+        series: points.map((point, index) => ({
+          label: `Service ${index}`,
+          is_other: index === 20,
+          points: [point],
+        })),
+        slices: points.map((point, index) => ({
+          ...point,
+          id: null,
+          label: `Service ${index}`,
+          is_other: index === 20,
+        })),
+      };
+      return route.fulfill({
+        json: {
+          window,
+          freshness,
+          results: specs.map(() => item),
+        },
+      });
+    });
     await page.goto("/admin/usage?mock=1");
     const panel = page.getByRole("article", {
       name: "Exact credits",

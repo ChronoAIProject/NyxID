@@ -6686,6 +6686,7 @@ pub struct ChatApproval {
     pub service_slug: String,
     pub service_name: String,
     pub summary: String,
+    pub presentation: Option<super::approval_presentation::ApprovalPresentation>,
     pub approval_mode: crate::models::service_approval_config::ApprovalMode,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -6800,14 +6801,19 @@ async fn chat_approvals(
         }
         rows.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
     }
+    let mut presentations = super::approval_presentation::present_requests(db, &rows).await;
     Ok(rows
         .into_iter()
-        .map(|row| chat_approval(row, &key.key_prefix))
+        .map(|row| {
+            let presentation = presentations.remove(&row.id);
+            chat_approval(row, &key.key_prefix, presentation)
+        })
         .collect())
 }
 fn chat_approval(
     row: crate::models::approval_request::ApprovalRequest,
     key_prefix: &str,
+    presentation: Option<super::approval_presentation::ApprovalPresentation>,
 ) -> ChatApproval {
     let proposal = super::execution_permission_dispatch::proposals::view(&row);
     ChatApproval {
@@ -6821,6 +6827,7 @@ fn chat_approval(
         service_slug: row.service_slug,
         service_name: row.service_name,
         summary: row.action_description.unwrap_or(row.operation_summary),
+        presentation,
         approval_mode: row.approval_mode,
         created_at: row.created_at,
         expires_at: row.expires_at,
@@ -6838,7 +6845,8 @@ pub(crate) async fn include_execution_card(
         return Ok(());
     }
     if let Some(row)=db.collection::<crate::models::approval_request::ApprovalRequest>("approval_requests").find_one(super::execution_permission_dispatch::proposals::v3::source_selector(doc!{"_id":id,"user_id":actor,"execution_proposal.v1.conversation_id":&conversation.id,"execution_proposal.v1.key_id":&conversation.credential_api_key_id})).await? {
-        rows.push(chat_approval(row,""));
+        let presentation = super::approval_presentation::present_request(db, &row).await;
+        rows.push(chat_approval(row, "", presentation));
     }
     Ok(())
 }

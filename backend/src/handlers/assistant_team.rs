@@ -1765,6 +1765,38 @@ async fn execute_authorized_tool_impl(
         let group_delegation = if name=="manage_collaboration_group" {
             super::collaboration_group::guest_widening(state,&chat.user_id,args).await?
         } else {false};
+        let schedule_update = if name == "update_schedule" {
+            match Box::pin(super::assistant_schedules::prepare_update(
+                state,
+                &chat.user_id,
+                args,
+            ))
+            .await
+            {
+                Ok(prepared) => Some(prepared),
+                Err(error)
+                    if matches!(
+                        error,
+                        AppError::TriggerNotFound
+                            | AppError::NotFound(_)
+                            | AppError::ValidationError(_)
+                    ) =>
+                {
+                    if let Some(ack_id) = args["acknowledgement_id"].as_str()
+                        && let Some(refusal) = Box::pin(acks::expire_stale_automation_update_card(
+                            &state.db, chat, ack_id, tool_name, args,
+                        ))
+                        .await?
+                    {
+                        return Ok((refusal, true));
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         if !matches!(
             name,
             "set_agent_operations"
@@ -1823,16 +1855,31 @@ async fn execute_authorized_tool_impl(
                     )
                     .await?;
                 }
-                if !delegation_approved
-                    && let Some(mut refusal) =
+                if !delegation_approved {
+                    let refusal = if let Some(prepared) = schedule_update.as_ref() {
+                        Box::pin(acks::confirm_action_for_automation_update(
+                            &state.db,
+                            chat,
+                            tool_name,
+                            args,
+                            &need,
+                            &summary,
+                            prepared.review.clone(),
+                        ))
+                        .await?
+                    } else {
                         acks::confirm_action(&state.db, chat, tool_name, args, &need, &summary)
                             .await?
-                {
-                    if let Some(preview) = &channel_preview { refusal["channel_preview"] = json!(preview); }
-                    if let Some(facts) = &audience_readiness {
-                        refusal["audience_readiness"] = json!(facts);
+                    };
+                    if let Some(mut refusal) = refusal {
+                        if let Some(preview) = &channel_preview {
+                            refusal["channel_preview"] = json!(preview);
+                        }
+                        if let Some(facts) = &audience_readiness {
+                            refusal["audience_readiness"] = json!(facts);
+                        }
+                        return Ok((refusal, true));
                     }
-                    return Ok((refusal, true));
                 }
                 if recovery.is_some() {
                     // Reaching here consumed the exact action confirmation.
@@ -1864,6 +1911,16 @@ async fn execute_authorized_tool_impl(
                     }
                 },
             )).await
+        } else if let Some(prepared) = schedule_update {
+            (
+                Box::pin(super::assistant_schedules::apply_prepared_update(
+                    state,
+                    &chat.user_id,
+                    prepared,
+                ))
+                .await?,
+                false,
+            )
         } else {
             dispatch(state, chat, name, args, delegation_approved).await?
         };
