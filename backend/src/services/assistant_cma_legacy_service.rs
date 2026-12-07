@@ -141,13 +141,16 @@ pub(super) async fn verify(
             .await
             .map_err(|_| sandboxes::missing_creation())?,
     };
-    if observed.id != remote_id || !observed.created_before(owner, cutoff) {
+    if observed.id != remote_id || !observed.is_owned_personal(owner) {
         return Err(sandboxes::missing_creation());
+    }
+    if !observed.created_before(owner, cutoff) {
+        return Err(sandboxes::provenance_required());
     }
     if can_enroll(method, path)
         && legacy_runtime_enrollment_policy() == LegacyRuntimeEnrollmentPolicy::Refuse
     {
-        return Err(sandboxes::missing_creation());
+        return Err(sandboxes::provenance_required());
     }
     Ok(())
 }

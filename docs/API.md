@@ -9791,7 +9791,24 @@ Agent parent bindings, `nyxid__list_cma_resources`, and cached assistant context
 External `discovered`, `claimed`, or `conflict` references are hidden and cannot
 be used to manage an external Sandbox. There are no Sandbox `claim` or
 `unregistered` management endpoints. Raw CMA catalog proxy reads retain CMA's
-own response and may list other resources in the upstream account.
+own response and may list other resources in the upstream account. Mutating and
+creation calls on `/api/v1/proxy/s/cma/...` targeting an existing parent
+(`POST /api/v1/agents` with `sandbox_id` or `workspace_id`,
+`POST /api/v2/responses`, `POST /api/v2/agents/{id}/responses`, and Sandbox or
+Agent lifecycle commands) require a NyxID-created Sandbox or pre-cutoff legacy
+proof: when CMA proves the caller personally owns a post-cutoff Sandbox not
+created through NyxID, NyxID refuses with HTTP 409
+`cma_sandbox_provenance_required` (`error_code: 13700`) and `details`
+(`reason`, `hint`) instructing the caller to create the Sandbox through NyxID;
+missing, unauthorized, foreign, or shared resources remain concealed as HTTP 404
+`not_found` (`error_code: 1003`). Eligible Responses v2 calls forward the body,
+`Idempotency-Key`, and `text/event-stream` response untouched (including
+`stream: false`, which CMA answers with HTTP 422 `stream_required`). Parentless
+`POST /api/v1/sandboxes` and `POST /api/v1/agents` calls refused for a held
+account slot return HTTP 409 `conflict` (`error_code: 1004`) with the
+byte-pinned message `Conflict: cma_sandbox_account_slot_occupied` and `details`
+(`reservation_id`, `holding`, `created_at`, `release_condition`, `reason`, and
+per-holding `hint`). See [CMA refusal reference](chat/12-cma-sessions.md#refusal-reference).
 
 The Agent summaries in `nyxid__list_cma_resources` include nullable
 `last_known_response_id`, taken from an existing observed
