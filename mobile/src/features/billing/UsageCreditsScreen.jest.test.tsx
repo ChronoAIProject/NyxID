@@ -3,14 +3,19 @@ import { AppState } from "react-native";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ApiError } from "../../lib/api/ApiError";
 import { getAuthEpoch } from "../../lib/auth/authEpoch";
+import { setAuthAccountId } from "../../lib/auth/authAccount";
 import { UsageCreditsScreen } from "./UsageCreditsScreen";
-import { walletFixture } from "./billingFixtures";
+import { ORG_ADMIN, organizationsFixture, usageFixture, walletFixture } from "./billingFixtures";
 
 let mockOnline = true;
 const mockRequest = jest.fn();
 jest.mock("../../lib/api/billingApi", () => ({
   billingApi: require("./billingTransport").createBillingApi((path: string, options: unknown) => mockRequest(path, options)),
 }));
+jest.mock("../../lib/api/http", () => ({ requestAuthenticatedBytes: jest.fn() }));
+jest.mock("expo-file-system", () => ({ Directory: jest.fn(), File: jest.fn(), Paths: { cache: "file:///cache" } }));
+jest.mock("expo-sharing", () => ({ shareAsync: jest.fn() }));
+jest.mock("expo-web-browser", () => ({ openBrowserAsync: jest.fn() }));
 jest.mock("@react-navigation/native", () => ({ useIsFocused: () => true }));
 jest.mock("../auth/AuthSessionContext", () => ({ useAuthSession: () => ({ isAuthenticated: true }) }));
 jest.mock("../../hooks/useNetworkStatus", () => ({ useNetworkStatus: () => {
@@ -37,7 +42,8 @@ jest.mock("../../components/settings/SettingsList", () => {
       <Text testID="pull-state">{String(refreshing)}</Text>{children}
     </View>,
     SettingsGroup: ({ children, title }: any) => <View><Text>{title}</Text>{children}</View>,
-    SettingsRow: ({ label, value, onPress }: any) => <Pressable onPress={onPress}><Text>{label}</Text><Text>{value}</Text></Pressable>,
+    SettingsRow: ({ label, value, detail, onPress }: any) => <Pressable onPress={onPress}><Text>{label}</Text><Text>{value}</Text><Text>{detail}</Text></Pressable>,
+    SettingsMenuRow: ({ options, onChange }: any) => <View>{options.map(({ value, label }: any) => <Pressable key={value} onPress={() => onChange(value)}><Text>{label}</Text></Pressable>)}</View>,
   };
 });
 jest.mock("../../components/Skeleton", () => ({ SkeletonRows: ({ accessibilityLabel }: any) => {
@@ -68,6 +74,7 @@ async function mount() {
 }
 beforeEach(() => {
   jest.useFakeTimers();
+  setAuthAccountId("person");
   mockOnline = true;
   readinessRead = async () => ready;
   walletRead = async () => zeroWallet;
@@ -76,16 +83,67 @@ beforeEach(() => {
     if (path === walletPath) return walletRead();
     if (path === "/billing/grants") return { grants: [] };
     if (path === "/billing/allowances") return { allowances: [] };
+    if (path === "/orgs") return { orgs: [] };
     throw new Error(`Unexpected read: ${path}`);
   });
   Object.defineProperty(AppState, "currentState", { configurable: true, value: "active" });
   jest.spyOn(AppState, "addEventListener").mockReturnValue({ remove() {} });
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
 });
-afterEach(() => { client.clear(); jest.restoreAllMocks(); jest.useRealTimers(); });
+afterEach(() => { client.clear(); setAuthAccountId(null); jest.restoreAllMocks(); jest.useRealTimers(); });
 
 const walletCalls = () => mockRequest.mock.calls.filter(([path]) => path === walletPath).length;
 const noFalseAbsence = () => expect(screen.queryByText("No billing account yet.")).toBeNull();
+
+test("organization refresh follows current membership before reading any protected billing records", async () => {
+  let orgRole = "admin";
+  let topupStatus = "pending";
+  const baseRequest = mockRequest.getMockImplementation()!;
+  mockRequest.mockImplementation(async (path: string, options: unknown) => {
+    if (path === "/orgs") return { orgs: [{ ...organizationsFixture.orgs[0], your_role: orgRole }] };
+    if (path === `/billing/bill?owner_id=${ORG_ADMIN}`) {
+      return { owner_id: ORG_ADMIN, currency: "USD", from: "2026-12-01", to: "2026-12-31", charges: [], subtotal: "2", taxes: [], tax_total: "0", rounding: "0", total: "2" };
+    }
+    if (path.startsWith("/billing/invoices?")) return { owner_id: ORG_ADMIN, page: 1, per_page: 10, total: 0, invoices: [] };
+    if (path.startsWith("/billing/topups?")) return {
+      owner_id: ORG_ADMIN, page: 1, per_page: 10, total: 1,
+      topups: [{ id: "synthetic-topup", amount_credits: 10, status: topupStatus, created_at: "2026-12-01T00:00:00Z" }],
+    };
+    if (path.startsWith("/billing/usage?")) return { ...usageFixture, owner_id: ORG_ADMIN };
+    if (path === `/billing/grants?owner_id=${ORG_ADMIN}`) return { grants: [] };
+    if (path === `/billing/allowances?owner_id=${ORG_ADMIN}`) return { allowances: [] };
+    return baseRequest(path, options);
+  });
+  await mount();
+  await fireEvent.press(screen.getByText("Admin organization"));
+  await tick(1);
+  expect(screen.queryByText("Available credits")).toBeNull();
+  await fireEvent.press(screen.getByText("Billing records"));
+  await fireEvent.press(screen.getByText("Usage history"));
+  await tick(1);
+  expect(screen.getByText("Current bill")).toBeTruthy();
+  expect(screen.getByText("Pending")).toBeTruthy();
+  await fireEvent.press(screen.getByText("example"));
+  expect(screen.getByText("input tokens")).toBeTruthy();
+
+  topupStatus = "paid";
+  await fireEvent.press(screen.getByTestId("pull-refresh"));
+  await tick(5);
+  expect(screen.getByText("Paid")).toBeTruthy();
+
+  orgRole = "member";
+  mockRequest.mockClear();
+  await fireEvent.press(screen.getByTestId("pull-refresh"));
+  await tick(5);
+  expect(screen.queryByText("Billing records")).toBeNull();
+  expect(screen.queryByText("Paid")).toBeNull();
+  expect(screen.queryByText("Usage history")).toBeNull();
+  expect(screen.getByText("Organization admins can view bills, recharges, receipts, and usage.")).toBeTruthy();
+  expect(mockRequest.mock.calls.map(([path]) => path).sort()).toEqual([
+    `/billing/allowances?owner_id=${ORG_ADMIN}`, `/billing/grants?owner_id=${ORG_ADMIN}`, "/orgs",
+  ]);
+  expect(mockRequest.mock.calls.every(([, options]) => options.method === "GET")).toBe(true);
+});
 
 test("a shared outage recovers automatically to ready and re-reads the failed minimal view", async () => {
   const recoveredView = deferred<unknown>();

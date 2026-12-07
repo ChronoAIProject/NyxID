@@ -216,8 +216,23 @@ Ready, disabled, ineligible, unsupported and non-retryable states stop setup
 polling. Old servers retain supported read-only wallet information; a null
 wallet never triggers provisioning or implies pending setup. Grants, free
 allowances and optional usage history load independently of wallet readiness.
-Unavailable wallet data never becomes a zero balance. Native billing stays
-GET-only with no purchase actions or web purchase prompts.
+Unavailable wallet data never becomes a zero balance. Billing records include
+the current bill and tax breakdown, paginated invoices, and recharge history.
+Usage history expands each service into its model, metric, layer, quantity and
+funding amounts. Purchase status comes from recharge history and the wallet
+balance comes from the wallet view. Pull to refresh and foreground checks
+reread the server.
+
+The billing account selector follows the signed-in person's active
+organization memberships. Members and Viewers can read organization grants
+and allowances. Admins can also read the organization's bill, invoices,
+recharge history, receipts and usage. Organization refresh revalidates
+membership before reading scoped data. The personal wallet view stays
+personal. Invoice PDFs use the authenticated PDF endpoint. When that endpoint
+is unavailable, the app offers the explicitly labelled original invoice.
+Recharge receipts open the provider's server-authorized document. Purchase
+and payment-method management follow the mobile store scope in
+[Native integration](NATIVE_INTEGRATION.md#scope-and-status).
 
 Native NyxAgent turns retain tool failures, activity bounds, saved live-reply
 checkpoints, queued/capacity timing, continuation and retry notices, delivery

@@ -1,9 +1,11 @@
+import { useState } from "react";
 import { useAppLanguage } from "../../i18n/LanguageProvider";
 import { translateApp } from "../../i18n/appTranslation";
 import { SettingsGroup, SettingsRow } from "../../components/settings/SettingsList";
-import { formatCredits, formatExactCredits } from "./credits";
+import { formatCredits, formatExactCredits, formatQuantity } from "./credits";
 import type { BillingAllowance, BillingGrant, BillingWallet, serviceUsage } from "./billingContracts";
 import { balanceRows } from "./balanceSummary";
+import { billingMetricName } from "./billingMetric";
 
 /** Balance and included benefits as iOS groups: label on the left, value on the right. */
 export function BillingWalletCard({ wallet, grants, allowances, now }: { wallet?: BillingWallet | null; grants: BillingGrant[]; allowances: BillingAllowance[]; now: number;
@@ -45,14 +47,38 @@ export function BillingWalletCard({ wallet, grants, allowances, now }: { wallet?
 export function BillingServiceCard({ service }: { service: ReturnType<typeof serviceUsage>[number];
 }) {
   useAppLanguage();
+  const [expanded, setExpanded] = useState(false);
+  const [limit, setLimit] = useState(10);
+  function funding(label: string, credits: string | null) {
+    return credits === null ? undefined : translateApp("{{label}}: {{amount}} credits", { label, amount: formatExactCredits(credits) });
+  }
   return (
-    <SettingsRow label={service.name} detail={service.meteringOnly ? translateApp("Metering only") : undefined}
-    value={service.cost === null ? translateApp("Unavailable")
-          : translateApp("{{credits}} credits", {
-              credits: formatExactCredits(service.cost),
-            })
-      }
-    accessibilityLabel={(service.cost === null ? translateApp("{{service}}: unavailable", { service: service.name }) : translateApp("{{service}}: {{credits}} credits", { service: service.name, credits: formatCredits(service.cost)}))} />
+    <>
+      <SettingsRow
+        label={service.name}
+        detail={service.meteringOnly ? translateApp("Metering only") : undefined}
+        value={service.cost === null ? translateApp("Unavailable") : translateApp("{{credits}} credits", { credits: formatExactCredits(service.cost) })}
+        accessibilityLabel={service.cost === null ? translateApp("{{service}}: unavailable", { service: service.name }) : translateApp("{{service}}: {{credits}} credits", { service: service.name, credits: formatCredits(service.cost) })}
+        accessibilityState={{ expanded }}
+        onPress={() => setExpanded(!expanded)}
+      />
+      {expanded && service.rows.slice(0, limit).map((row, index) => (
+        <SettingsRow
+          key={`${row.metric}:${row.layer}:${row.model ?? ""}:${index}`}
+          label={row.model ? `${row.model} · ${billingMetricName(row.metric)}` : billingMetricName(row.metric)}
+          value={formatQuantity(row.quantity)}
+          detail={[
+            row.layer.replaceAll("_", " "),
+            row.billable ? funding(translateApp("Estimated cost"), row.cost) : translateApp("Metering only"),
+            row.billable ? funding(translateApp("Wallet"), row.wallet) : undefined,
+            row.billable ? funding(translateApp("Included credits"), row.grants) : undefined,
+            row.billable ? funding(translateApp("Free usage"), row.allowances) : undefined,
+          ].filter(Boolean).join(" · ")}
+        />
+      ))}
+      {expanded && service.rows.length > limit && <SettingsRow tone="action"
+        label={translateApp("Show more usage details")} onPress={() => setLimit(limit + 10)} />}
+    </>
   );
 }
 
