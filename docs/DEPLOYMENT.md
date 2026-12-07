@@ -678,8 +678,9 @@ the start audit's time bound and are cancelled before finish; they cannot keep
 work non-idle or extend cleanup. The last successful checkpoint bounds how far
 a killed drain got, though an audit failure can also explain a missing checkpoint.
 
-After the public, internal and private metrics listeners bind,
-`backend_process_started` records the generation, build, bind time, and the latest other generation and heartbeat observed under
+After the public and internal listeners and any configured private metrics
+listener bind, `backend_process_started` records the generation, build, bind time,
+and the latest other generation and heartbeat observed under
 the same instance name (if any), through the chained audit path; its background
 lookup is bounded to one second and the entire attempt to three seconds, without
 holding up serving. `previous_lookup` distinguishes `found`, `none`, and
@@ -1100,23 +1101,8 @@ server {
 
 ## Private background-worker metrics
 
-Every backend process starts a separate `/metrics` listener at
-`METRICS_BIND_ADDR` (default `127.0.0.1:9091`). Kubernetes deployments must set
-`0.0.0.0:9091` and opt the backend service into chrono-cd Pod metrics discovery
-with `metrics: {port: 9091, path: /metrics}`. Only the monitoring namespace may
-reach this unauthenticated port. Do not expose it through the public Service,
-NodePort, LoadBalancer, ingress, HTTPRoute or NyxID's service proxy, and do not
-open the replica-dispatch listener for scraping. Verify all matching
-NetworkPolicies because their allow rules are additive.
-
-The stored chrono-cd app spec and effective collector config are external to
-this repository. The deployment owner applies the backend spec; the monitoring
-owner verifies namespace discovery, network enforcement and the effective scrape
-settings. Per-Pod collection verification covers two staging replicas and target
-replacement during rollout. Alertmanager routing, receivers and the timed
-failure-to-human drill are separate monitoring responsibilities. See
-[worker monitoring](SERVICE_MONITORING.md#background-worker-health) for the
-metric contract, deployment snippet, queries and required verification evidence.
+See [Private worker metrics](#private-worker-metrics) for listener configuration,
+network isolation, per-Pod discovery and rollout verification.
 
 ## TLS and Certificates
 
@@ -1229,10 +1215,13 @@ readinessProbe:
 
 ### Private worker metrics
 
-The backend serves the five worker observations on a dedicated listener,
-enabled by default at `127.0.0.1:9091`. The example below belongs under the
-backend Deployment's `spec.template`. Keep the discovery label out of the
-immutable Deployment selector. Apply the network boundary before binding the
+The backend serves the five worker observations on a dedicated listener when
+`METRICS_BIND_ADDR` is set. Unset starts no listener and reserves no metrics port;
+explicit empty/malformed values and bind failures abort startup. Use
+`127.0.0.1:9091` for local inspection, with a distinct port for each backend on
+the same host. The example below belongs under the backend Deployment's
+`spec.template`. Keep the discovery label out of the immutable Deployment
+selector. Apply the network boundary before binding the
 listener to a pod-reachable interface.
 
 ```yaml

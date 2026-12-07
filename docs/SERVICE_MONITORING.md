@@ -350,9 +350,10 @@ paths, handles and tokens are never written to audit or telemetry.
 
 ## Background worker health
 
-Each NyxID process exports its five worker observations through a dedicated
-private `GET /metrics` listener. The platform collector discovers and scrapes
-**each Pod IP**, writes to VictoriaMetrics, and supplies vmalert/Alertmanager.
+Each NyxID process configured with `METRICS_BIND_ADDR` exports its five worker
+observations through a dedicated private `GET /metrics` listener. The platform
+collector discovers and scrapes **each Pod IP**, writes to VictoriaMetrics, and
+supplies vmalert/Alertmanager.
 chrono-probe continues blackbox `/health`, readiness and credential-proxy checks;
 it does not discover NyxID Pods or translate the internal JSON response.
 Independent MongoDB, NyxAgent and CMA checks remain necessary. Public health,
@@ -361,10 +362,12 @@ never changes business readiness.
 
 ### Listener and metric contract
 
-`METRICS_BIND_ADDR` defaults to `127.0.0.1:9091` and is enabled on every server
-process. Set `0.0.0.0:9091` in Kubernetes so another Pod can scrape it. It accepts
-only a numeric IP and port; empty/malformed values fail startup, as does a bind
-failure. Port 0 is supported for isolated tests; discovery requires a fixed port.
+`METRICS_BIND_ADDR` is unset by default, so no metrics listener starts and no
+metrics port is reserved. Set `127.0.0.1:9091` for local inspection or
+`0.0.0.0:9091` in Kubernetes so another Pod can scrape it. Explicit values must
+be a numeric IP and port; empty/malformed values fail startup, as does a bind
+failure. Local backends sharing a host must use distinct metrics ports when
+enabled. Port 0 is supported for isolated tests; discovery requires a fixed port.
 This listener serves only `/metrics`, never dispatch or business routes.
 The public and internal routers do not expose `/metrics`. Responses use
 `text/plain; version=0.0.4; charset=utf-8` and `Cache-Control: no-store`.

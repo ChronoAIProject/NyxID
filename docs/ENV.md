@@ -195,7 +195,7 @@ matching approved-runtime ConfigMap values.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `METRICS_BIND_ADDR` | `127.0.0.1:9091` | Always-enabled, independent Prometheus listener serving only `/metrics`. Numeric IP:port required (IPv6 in brackets); empty/malformed config and bind failures abort startup. Use `0.0.0.0:9091` in Kubernetes with monitoring-namespace-only NetworkPolicy. No HTTP authentication. Never publish this port through a public Service, ingress, HTTPRoute or NyxID proxy. Port 0 is supported for isolated tests; production discovery must use a fixed port matching Pod annotations. |
+| `METRICS_BIND_ADDR` | *(unset, disabled)* | Optional, independent Prometheus listener serving only `/metrics`; an unset value reserves no port. Numeric IP:port required (IPv6 in brackets); empty/malformed config and bind failures abort startup. Use `0.0.0.0:9091` in Kubernetes with monitoring-namespace-only NetworkPolicy. No HTTP authentication. Never publish this port through a public Service, ingress, HTTPRoute or NyxID proxy. Port 0 is supported for isolated tests; production discovery must use a fixed port matching Pod annotations. |
 
 Scrapes read only process-local worker observations and never affect business
 readiness. See [worker monitoring](SERVICE_MONITORING.md#background-worker-health)

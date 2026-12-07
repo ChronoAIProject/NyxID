@@ -2226,12 +2226,9 @@ async fn server_run(cli: Cli) {
     let internal_listener = TcpListener::bind(&config.internal_bind_addr)
         .await
         .expect("Failed to bind internal dispatch address");
-    let metrics_listener = TcpListener::bind(&config.metrics_bind_addr)
+    let metrics_listener = services::job_health::metrics::bind(config.metrics_bind_addr.as_deref())
         .await
         .expect("Failed to bind private metrics address (METRICS_BIND_ADDR)");
-    let metrics_local_addr = metrics_listener
-        .local_addr()
-        .expect("Read bound private metrics address");
     #[cfg(all(test, unix))]
     startup_signal_tests::listeners_bound();
     let listeners_bound_at = chrono::Utc::now();
@@ -2258,12 +2255,17 @@ async fn server_run(cli: Cli) {
         "Internal replica listener started"
     );
 
-    let _metrics_server = services::job_health::metrics::Listener::serve(
-        metrics_listener,
-        shutdown_state.jobs.clone(),
-        shutdown_state.shutdown.clone(),
-    );
-    tracing::info!(bind = %metrics_local_addr, "Private metrics listener started");
+    let _metrics_server = metrics_listener.map(|listener| {
+        let address = listener
+            .local_addr()
+            .expect("Read bound private metrics address");
+        tracing::info!(bind = %address, "Private metrics listener started");
+        services::job_health::metrics::Listener::serve(
+            listener,
+            shutdown_state.jobs.clone(),
+            shutdown_state.shutdown.clone(),
+        )
+    });
 
     let mut servers = shutdown_servers::Servers::new(
         shutdown_state.shutdown.clone(),

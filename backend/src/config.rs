@@ -122,7 +122,6 @@ impl CrashReportingConfig {
 pub const DEFAULT_CHANNEL_MEDIA_MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 const DEFAULT_INTERNAL_BIND_ADDR: &str = "127.0.0.1:3002";
-const DEFAULT_METRICS_BIND_ADDR: &str = "127.0.0.1:9091";
 
 fn resolve_internal_advertise_url(
     explicit_url: Option<&str>,
@@ -632,7 +631,7 @@ pub struct AppConfig {
     /// Dedicated private listener for inter-replica traffic.
     pub internal_bind_addr: String,
     /// Dedicated private Prometheus listener; never served by the business router.
-    pub metrics_bind_addr: String,
+    pub metrics_bind_addr: Option<String>,
     /// Peer-reachable base URL for this exact replica.
     pub internal_advertise_url: String,
     /// Optional 32-byte hex override for the internal request HMAC key.
@@ -1655,8 +1654,7 @@ impl AppConfig {
                 env::var("SECURITY_ROLLOUT_DRAINED").is_ok_and(|v| v == "true"),
             ).expect("invalid security rollout configuration"),
             internal_bind_addr,
-            metrics_bind_addr: env::var("METRICS_BIND_ADDR")
-                .unwrap_or_else(|_| DEFAULT_METRICS_BIND_ADDR.to_string()),
+            metrics_bind_addr: env::var("METRICS_BIND_ADDR").ok(),
             internal_advertise_url,
             internal_dispatch_hmac_key: env::var("INTERNAL_DISPATCH_HMAC_KEY")
                 .ok()
@@ -2160,9 +2158,11 @@ impl AppConfig {
 
     /// Reject an invalid private metrics address before starting workers.
     pub fn validate_metrics_config(&self) {
-        self.metrics_bind_addr
-            .parse::<std::net::SocketAddr>()
-            .expect("METRICS_BIND_ADDR must be a socket address");
+        if let Some(address) = self.metrics_bind_addr.as_deref() {
+            address
+                .parse::<std::net::SocketAddr>()
+                .expect("METRICS_BIND_ADDR must be a socket address");
+        }
     }
 
     pub fn validate_cluster_runtime_config(&self) {
@@ -2462,7 +2462,7 @@ mod tests {
             admin_mfa_enforcement: Default::default(),
             auth_verification_legacy_cutoff_at: None,
             internal_bind_addr: "127.0.0.1:3002".to_string(),
-            metrics_bind_addr: "127.0.0.1:9091".to_string(),
+            metrics_bind_addr: None,
             internal_advertise_url: "http://127.0.0.1:3002".to_string(),
             internal_dispatch_hmac_key: None,
             internal_auth_max_skew_secs: 30,

@@ -703,9 +703,12 @@ async fn metrics_lease_contender_does_not_claim_a_successful_billing_pass() {
 
 #[test]
 fn metrics_config_rejects_invalid_addresses() {
+    let mut config = test_app_config();
+    config.metrics_bind_addr = None;
+    config.validate_metrics_config();
     for address in ["", "localhost:9091", "9091", "0.0.0.0:65536"] {
         let mut config = test_app_config();
-        config.metrics_bind_addr = address.to_owned();
+        config.metrics_bind_addr = Some(address.to_owned());
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                 || config.validate_metrics_config()
@@ -721,7 +724,22 @@ fn metrics_config_rejects_invalid_addresses() {
         "127.0.0.1:0",
     ] {
         let mut config = test_app_config();
-        config.metrics_bind_addr = address.to_owned();
+        config.metrics_bind_addr = Some(address.to_owned());
         config.validate_metrics_config();
     }
+}
+
+#[tokio::test]
+async fn metrics_binding_is_opt_in_and_explicit_conflicts_are_errors() {
+    // Two backends on the same host need no metrics port when unconfigured.
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = occupied.local_addr().unwrap().to_string();
+    for _ in 0..2 {
+        assert!(metrics::bind(None).await.unwrap().is_none());
+    }
+    let error = metrics::bind(Some(&address)).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    drop(occupied);
+    let listener = metrics::bind(Some(&address)).await.unwrap().unwrap();
+    assert_eq!(listener.local_addr().unwrap().to_string(), address);
 }

@@ -82,6 +82,16 @@ async fn read_until(
 }
 
 async fn check_step(step: &str, second: bool, args: Option<&str>) {
+    check_step_with_metrics(step, second, args, Some("127.0.0.1:0"), None).await;
+}
+
+async fn check_step_with_metrics(
+    step: &str,
+    second: bool,
+    args: Option<&str>,
+    metrics: Option<&str>,
+    serving_barrier: Option<std::sync::Arc<tokio::sync::Barrier>>,
+) {
     // This database starts completely empty so the early safe points prove
     // that even schema/seed/readiness writes have not happened.
     let one_shot = args.is_some();
@@ -141,7 +151,6 @@ async fn check_step(step: &str, second: bool, args: Option<&str>) {
         .env("CHAIN_VERIFY_INTERVAL_SECS", "3600")
         .env("PORT", "0")
         .env("INTERNAL_BIND_ADDR", "127.0.0.1:0")
-        .env("METRICS_BIND_ADDR", "127.0.0.1:0")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("ALL_PROXY", "http://127.0.0.1:1")
@@ -152,6 +161,9 @@ async fn check_step(step: &str, second: bool, args: Option<&str>) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(address) = metrics {
+        command.env("METRICS_BIND_ADDR", address);
+    }
     if let Some(args) = args {
         command.env("NYXID_TEST_STARTUP_ONE_SHOT", args);
         if args.starts_with("--promote-admin") {
@@ -181,6 +193,10 @@ async fn check_step(step: &str, second: bool, args: Option<&str>) {
                 .is_some(),
                 "{transcript}"
             );
+            if let Some(barrier) = serving_barrier {
+                // Keep both processes bound before either receives its stop signal.
+                barrier.wait().await;
+            }
             assert_eq!(
                 unsafe { libc::kill(child.id().unwrap() as libc::pid_t, libc::SIGTERM) },
                 0
@@ -352,4 +368,13 @@ async fn unenrolled_database_commands_finish_without_lifecycle_environment() {
     ] {
         check_step("one_shot", false, Some(args)).await;
     }
+}
+
+#[tokio::test]
+async fn startup_two_backends_without_metrics_can_serve_on_one_host() {
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    tokio::join!(
+        check_step_with_metrics("serving", false, None, None, Some(barrier.clone())),
+        check_step_with_metrics("serving", false, None, None, Some(barrier)),
+    );
 }

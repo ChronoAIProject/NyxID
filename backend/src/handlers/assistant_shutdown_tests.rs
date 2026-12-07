@@ -414,10 +414,6 @@ async fn actual_server_process(scenario: ProcessDrain) {
         .env("AUDIT_CHAIN_HMAC_KEY", "02".repeat(32))
         .env("BILLING_LEDGER_HMAC_KEY", "03".repeat(32))
         .env("INTERNAL_BIND_ADDR", internal.to_string())
-        .env(
-            "METRICS_BIND_ADDR",
-            metrics_addr.map_or_else(|| "127.0.0.1:0".to_owned(), |addr| addr.to_string()),
-        )
         .env("INTERNAL_ADVERTISE_URL", format!("http://{internal}"))
         .env("INSTANCE_NAME", "drain-process-test")
         .env("NO_COLOR", "1")
@@ -430,6 +426,9 @@ async fn actual_server_process(scenario: ProcessDrain) {
         .env("NO_PROXY", "127.0.0.1,localhost")
         .stdout(Stdio::from(log.try_clone().unwrap()))
         .stderr(Stdio::from(log));
+    if let Some(address) = metrics_addr {
+        command.env("METRICS_BIND_ADDR", address.to_string());
+    }
     if scenario == ProcessDrain::DefaultDeadline {
         command.env_remove("SHUTDOWN_DRAIN_TIMEOUT_SECS");
     }

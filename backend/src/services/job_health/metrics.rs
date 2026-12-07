@@ -70,6 +70,14 @@ fn render(jobs: &Jobs, draining: bool) -> String {
     text
 }
 
+/// Unconfigured metrics consume no port. Explicit configuration must bind.
+pub(crate) async fn bind(address: Option<&str>) -> std::io::Result<Option<TcpListener>> {
+    match address {
+        Some(address) => TcpListener::bind(address).await.map(Some),
+        None => Ok(None),
+    }
+}
+
 pub(crate) fn router(jobs: Arc<Jobs>, runtime: Runtime) -> Router {
     Router::new().route(
         "/metrics",
