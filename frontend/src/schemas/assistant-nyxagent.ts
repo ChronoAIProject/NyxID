@@ -868,6 +868,7 @@ export const nyxAgentChannelAgentSchema = z.object({
   gateway_native_phase: z.string().optional(),
   gateway_native_activation: z.string().optional(),
   gateway_native_activation_detail: z.string().optional(),
+  gateway_fallback_reason: z.string().optional(),
   gateway_native_delivery: z.string().optional(),
   discord_intake: discordIntakeSchema.optional(),
   gateway_next_retry_at: z.string().optional(),
