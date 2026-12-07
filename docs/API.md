@@ -9739,19 +9739,30 @@ only workload authentication (72 KiB body limit).
 
 ## NyxBot CMA Sandbox management scope
 
-`GET /api/v1/assistant/nyxagent/sandboxes` lists only Sandboxes with a
-server-written creation record in this NyxID database. It requires a first-party
-human owner and the CMA feature flag. The response includes `sandboxes`,
-`next_cursor`, `occupied`, `limit`, `conflict`, and `inventory_complete`.
-`occupied` counts the owner's allocation across all pages, chats, roles, keys,
-and connection aliases; `limit` is `1`. Creating or logging into a Sandbox
-directly in CMA does not make it a NyxID-created resource.
+`GET /api/v1/assistant/nyxagent/sandboxes` lists both Sandboxes with a
+server-written creation record in this NyxID database (`created_via: "nyxid"`)
+and active personal Sandboxes verified live on the active catalog CMA deployment
+(`created_via: "cma"`). It requires a first-party human owner and the CMA
+feature flag. The response includes `sandboxes`, `next_cursor`, `occupied`,
+`limit`, `conflict`, and `inventory_complete`. `occupied` counts only the
+owner's NyxID-created allocation across all pages, chats, roles, keys, and
+connection aliases; `limit` is `1`. Personal Sandboxes created directly at CMA
+are linked without consuming this NyxID creation slot (`occupies_account_slot:
+false`). Foreign, shared, and organization Sandboxes are excluded.
 
-All management paths below use the prefix `/api/v1/assistant/nyxagent`; `{id}`
-is NyxID's local reference ID. Handlers require a first-party human, an active
-personal owner and `assistant:cma-sandboxes`. Delegated `account:read` is denied
-for every read, stream and upgrade path. Accepted lifecycle commands return
-`202` while pending; acknowledgement alone is not completion.
+All management paths below use the prefix `/api/v1/assistant/nyxagent`. For
+NyxID-created Sandboxes `{id}` is NyxID's local reference UUID; for linked CMA
+Sandboxes read routes (`GET /sandboxes/{id}` and `GET /sandboxes/{id}/events`)
+accept the remote CMA Sandbox ID after a live owner-authenticated personal
+ownership check. Handlers require a first-party human, an active personal owner
+and `assistant:cma-sandboxes`. Delegated `account:read` is denied for every
+read, stream and upgrade path. Accepted lifecycle commands return `202` while
+pending; acknowledgement alone is not completion. Mutating management routes
+(`PATCH /sandboxes/{id}`, `POST /sandboxes/{id}/commands`, `DELETE
+/sandboxes/{id}`) apply only to NyxID-created Sandboxes; targeting a live
+personal linked CMA Sandbox returns HTTP 409 (`Conflict: This Sandbox was
+created at CMA; manage it there`), while unknown, foreign, shared, or
+organization IDs stay concealed as HTTP 404 (`Sandbox not found`).
 
 Owner Sandbox DTOs on list, detail, label and command responses include the
 non-secret boolean `cancel_creation_available`. It is true only for a held,
@@ -9768,12 +9779,12 @@ Commands revalidate current durable authority and generation before execution.
 
 | Method | Path | Behavior |
 | --- | --- | --- |
-| GET | `/sandboxes` | NyxID-created resources and account allocation status |
-| GET | `/sandboxes/{id}` | Live detail with durable unknown/pending facts |
-| PATCH | `/sandboxes/{id}` | Local label change bound to generation |
-| POST | `/sandboxes/{id}/commands` | `pause` or `revive`, bound to generation and one stable `Idempotency-Key`; `recover_creation` or eligible `cancel_creation`, bound to generation and the original creation identity |
-| DELETE | `/sandboxes/{id}` | Retirement intent bound to generation and one stable `Idempotency-Key`; release only after exact retirement observation |
-| GET | `/sandboxes/{id}/events` | Bounded Sandbox lifecycle events |
+| GET | `/sandboxes` | NyxID-created resources (`created_via: "nyxid"`), active linked personal CMA Sandboxes (`created_via: "cma"`), and NyxID account allocation status |
+| GET | `/sandboxes/{id}` | Live detail for a NyxID-created Sandbox (by local UUID, with durable unknown/pending facts) or a linked personal CMA Sandbox (by remote CMA Sandbox ID) |
+| PATCH | `/sandboxes/{id}` | Local label change bound to generation (NyxID-created Sandboxes only; linked CMA Sandboxes return HTTP 409) |
+| POST | `/sandboxes/{id}/commands` | `pause` or `revive`, bound to generation and one stable `Idempotency-Key`; `recover_creation` or eligible `cancel_creation`, bound to generation and the original creation identity (NyxID-created Sandboxes only; linked CMA Sandboxes return HTTP 409) |
+| DELETE | `/sandboxes/{id}` | Retirement intent bound to generation and one stable `Idempotency-Key`; release only after exact retirement observation (NyxID-created Sandboxes only; linked CMA Sandboxes return HTTP 409) |
+| GET | `/sandboxes/{id}/events` | Bounded Sandbox lifecycle events for a NyxID-created or linked personal CMA Sandbox |
 | GET | `/cma-agents/{id}` | Exact Agent detail and safe profile |
 | GET | `/cma-agents/{id}/transcript` | Authoritative conversation turns and compatible flat messages |
 | GET | `/cma-agents/{id}/events/snapshot` | Agent event snapshot; the `cursor` query maps to CMA's `page_cursor` |
@@ -9786,29 +9797,36 @@ Commands revalidate current durable authority and generation before execution.
 `GET /api/v1/assistant/nyxagent/cma-sessions` is the read-only session-card
 projection described in [CMA session status cards](chat/12-cma-sessions.md).
 
-The same scope applies to Sandbox detail, label, lifecycle and event routes,
-Agent parent bindings, `nyxid__list_cma_resources`, and cached assistant context.
-External `discovered`, `claimed`, or `conflict` references are hidden and cannot
-be used to manage an external Sandbox. There are no Sandbox `claim` or
+`nyxid__list_cma_resources` lists both NyxID-created and active linked personal
+CMA Sandboxes (each tagged with `created_via: "nyxid" | "cma"`) and their live
+Agents (each tagged with `created_via`), bounded to 64 KiB per page (linked
+Sandboxes use a compact summary in this tool response and trailing linked
+entries are trimmed with `inventory_complete: false` if needed to stay within
+the bound). Agent registration, execution views, Desktop access, and
+`nyxid__cma_save_attachment` accept Agents in both NyxID-created Sandboxes and
+live-verified personal linked CMA Sandboxes, rechecking personal ownership on
+every effect without caching ownership across requests. Legacy local
+`discovered`, `claimed`, or `conflict` references remain hidden and cannot be
+used to manage an external Sandbox. There are no Sandbox `claim` or
 `unregistered` management endpoints. Raw CMA catalog proxy reads retain CMA's
 own response and may list other resources in the upstream account. Mutating and
-creation calls on `/api/v1/proxy/s/cma/...` targeting an existing parent
-(`POST /api/v1/agents` with `sandbox_id` or `workspace_id`,
-`POST /api/v2/responses`, `POST /api/v2/agents/{id}/responses`, and Sandbox or
-Agent lifecycle commands) require a NyxID-created Sandbox or pre-cutoff legacy
-proof: when CMA proves the caller personally owns a post-cutoff Sandbox not
-created through NyxID, NyxID refuses with HTTP 409
-`cma_sandbox_provenance_required` (`error_code: 13700`) and `details`
-(`reason`, `hint`) instructing the caller to create the Sandbox through NyxID;
-missing, unauthorized, foreign, or shared resources remain concealed as HTTP 404
-`not_found` (`error_code: 1003`). Eligible Responses v2 calls forward the body,
-`Idempotency-Key`, and `text/event-stream` response untouched (including
-`stream: false`, which CMA answers with HTTP 422 `stream_required`). Parentless
-`POST /api/v1/sandboxes` and `POST /api/v1/agents` calls refused for a held
-account slot return HTTP 409 `conflict` (`error_code: 1004`) with the
-byte-pinned message `Conflict: cma_sandbox_account_slot_occupied` and `details`
-(`reservation_id`, `holding`, `created_at`, `release_condition`, `reason`, and
-per-holding `hint`). See [CMA refusal reference](chat/12-cma-sessions.md#refusal-reference).
+creation calls on `/api/v1/proxy/s/cma/...` targeting an existing parent (`POST
+/api/v1/agents` with `sandbox_id` or `workspace_id`,
+`POST /api/v1/workspaces/{id}/agents`, `POST /api/v2/responses`,
+`POST /api/v2/agents/{id}/responses`, and Sandbox or Agent lifecycle, file,
+input, and control commands) accept either a NyxID-created Sandbox or any
+Sandbox on the active catalog CMA deployment whose live owner-authenticated read
+proves personal ownership by the caller. Missing, unauthorized, foreign, shared,
+organization, or unverified resources remain concealed as HTTP 404 `not_found`
+(`error_code: 1003`, `Not found: Sandbox not found`). Eligible Responses v2
+calls forward the body, `Idempotency-Key`, and `text/event-stream` response
+untouched (including `stream: false`, which CMA answers with HTTP 422
+`stream_required`). Parentless `POST /api/v1/sandboxes` and `POST /api/v1/agents`
+calls refused for a held NyxID account slot return HTTP 409 `conflict`
+(`error_code: 1004`) with the byte-pinned message `Conflict:
+cma_sandbox_account_slot_occupied` and `details` (`reservation_id`, `holding`,
+`created_at`, `release_condition`, `reason`, and per-holding `hint`). See [CMA
+refusal reference](chat/12-cma-sessions.md#refusal-reference).
 
 The Agent summaries in `nyxid__list_cma_resources` include nullable
 `last_known_response_id`, taken from an existing observed

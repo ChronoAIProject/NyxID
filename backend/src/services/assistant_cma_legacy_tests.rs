@@ -3,10 +3,6 @@ const MARKER: &str = "cma-legacy-sandboxes-v1";
 
 async fn legacy_fixture() -> Fixture {
     let f = Fixture::new().await;
-    f.db.collection::<bson::Document>(MARKERS).insert_one(doc! {
-        "_id": MARKER, "cutoff": bson::DateTime::parse_rfc3339_str("2026-01-02T00:00:00Z").unwrap(),
-        "rule": "earliest_creation"
-    }).await.unwrap();
     Mock::given(method("GET")).and(path("/api/v1/sandboxes/sandbox_1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id":"sandbox_1", "owner":f.owner, "status":"active", "created_at":"2026-01-01T00:00:00Z"
@@ -127,8 +123,14 @@ async fn legacy_safe_operations_preserve_wire_and_response_without_managed_rows(
         assert_eq!(forwarded.headers["idempotency-key"], "legacy-key");
     }
     assert_no_managed_rows(&f).await;
+    assert!(
+        sandboxes::find_created(&f.db, &f.gateway(), &f.owner, "sandbox_1")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(matches!(
-        sandboxes::resolve_created(&f.db, &f.gateway(), &f.owner, "sandbox_1").await,
+        sandboxes::observe(&f.db, &f.gateway(), &f.owner, "sandbox_1", 1).await,
         Err(AppError::NotFound(_))
     ));
     let created = f
@@ -391,9 +393,9 @@ async fn tracked_commands_and_wire_match_main() {
 }
 
 #[tokio::test]
-async fn legacy_missing_boundary_bad_future_and_foreign_proofs_stay_closed() {
+async fn linked_personal_sandboxes_ignore_creation_timestamp_while_foreign_and_mismatched_stay_closed() {
     let f = legacy_fixture().await;
-    for (owner, timestamp, id, expect_provenance) in [
+    for (owner, timestamp, id, expect_allowed) in [
         (
             Some(f.owner.as_str()),
             Some("2026-01-02T00:00:00Z"),
@@ -402,13 +404,7 @@ async fn legacy_missing_boundary_bad_future_and_foreign_proofs_stay_closed() {
         ),
         (
             Some(f.owner.as_str()),
-            Some("2026-01-03T00:00:00Z"),
-            "sandbox_1",
-            true,
-        ),
-        (
-            Some(f.owner.as_str()),
-            Some("2999-01-01T00:00:00Z"),
+            Some("2026-12-08T00:00:00Z"),
             "sandbox_1",
             true,
         ),
@@ -444,14 +440,12 @@ async fn legacy_missing_boundary_bad_future_and_foreign_proofs_stay_closed() {
                 b"{}",
             )
             .await;
-        if expect_provenance {
-            assert!(
-                matches!(result, Err(AppError::CmaSandboxProvenanceRequired)),
-                "{timestamp:?} {id}"
-            );
+        if expect_allowed {
+            let permit = result.expect("same-owner personal Sandbox must be allowed regardless of created_at");
+            assert!(permit.creation.is_none() && permit.sandbox.is_none());
         } else {
             assert!(
-                matches!(result, Err(AppError::NotFound(ref message)) if message == "Sandbox was not created through NyxID"),
+                matches!(result, Err(AppError::NotFound(ref message)) if message == sandboxes::MISSING_SANDBOX_MESSAGE),
                 "{timestamp:?} {id}"
             );
         }
@@ -628,7 +622,7 @@ async fn legacy_miss_command_budget() {
                     || route.ends_with("/responses"));
             let managed_validation_passes = query.is_none() && (key || route.ends_with("/files"));
             let expected_reads = if workspace || agent { 2 } else { 1 };
-            let expected_commands = 8
+            let expected_commands = 7
                 + usize::from(workspace || agent) * 2
                 + usize::from(create && managed_validation_passes);
             assert_eq!(
@@ -705,41 +699,7 @@ async fn unrelated_proxy_adds_no_commands_or_gateway_reads() {
     .await
     .unwrap();
     assert!(recorded.lock().unwrap().is_empty());
-    assert!(f.server.received_requests().await.unwrap().is_empty());
-    f.db.drop().await.unwrap();
-}
-
-#[tokio::test]
-async fn legacy_missing_or_unreadable_marker_is_the_old_replica_refusal() {
-    let f = legacy_fixture().await;
-    for replacement in [
-        None,
-        Some(doc! {"_id":MARKER,"rule":"unknown","cutoff":"not-a-date"}),
-    ] {
-        f.db.collection::<bson::Document>(MARKERS)
-            .delete_one(doc! {"_id":MARKER})
-            .await
-            .unwrap();
-        if let Some(row) = replacement {
-            f.db.collection::<bson::Document>(MARKERS)
-                .insert_one(row)
-                .await
-                .unwrap();
-        }
-        let result = f
-            .admit(
-                &f.target,
-                "/api/v1/sandboxes/sandbox_1/pause",
-                "example-key",
-                b"{}",
-            )
-            .await;
-        assert!(
-            matches!(result,Err(AppError::NotFound(ref message)) if message == "Sandbox was not created through NyxID")
-        );
-        assert!(f.server.received_requests().await.unwrap().is_empty());
-    }
-    assert_no_managed_rows(&f).await;
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 0);
     f.db.drop().await.unwrap();
 }
 
@@ -915,22 +875,6 @@ async fn legacy_production_workspace_creation_is_forwarded_verbatim() {
 }
 
 #[tokio::test]
-async fn legacy_marker_is_initialized_before_startup_serves_requests() {
-    let f = Fixture::new().await;
-    crate::db::initialize(&f.db).await.unwrap();
-    let marker =
-        f.db.collection::<bson::Document>(MARKERS)
-            .find_one(doc! {"_id":MARKER})
-            .await
-            .unwrap();
-    assert!(
-        marker.is_some(),
-        "startup must persist the deployment cutoff"
-    );
-    f.db.drop().await.unwrap();
-}
-
-#[tokio::test]
 async fn legacy_all_creation_selectors_accept_keyless_queries_but_tracked_parents_keep_validation()
 {
     let mut f = legacy_fixture().await;
@@ -1040,30 +984,17 @@ async fn legacy_nanosecond_boundary_and_all_missing_malformed_shared_proofs() {
             .is_ok()
         );
     }
-    for (changes, expect_provenance) in [
-        (serde_json::json!({"created_at":null}), true),
-        (serde_json::json!({"created_at":123}), true),
-        (serde_json::json!({"created_at":{}}), true),
-        (
-            serde_json::json!({"created_at":"2026-01-02T08:00:00+08:00"}),
-            true,
-        ),
-        (
-            serde_json::json!({"created_at":"2026-01-01T00:00:00"}),
-            true,
-        ),
-        (serde_json::json!({"owner":null}), false),
-        (
-            serde_json::json!({"owner":f.owner,"owner_id":"foreign-owner"}),
-            false,
-        ),
-        (
-            serde_json::json!({"owner":f.owner,"user_id":"foreign-owner"}),
-            false,
-        ),
-        (serde_json::json!({"access":"shared"}), false),
-        (serde_json::json!({"shared":true}), false),
-        (serde_json::json!({"sandbox_id":"different_sandbox"}), false),
+    for changes in [
+        serde_json::json!({"owner":null}),
+        serde_json::json!({"owner":f.owner,"owner_id":"foreign-owner"}),
+        serde_json::json!({"owner":f.owner,"user_id":"foreign-owner"}),
+        serde_json::json!({"access":"shared"}),
+        serde_json::json!({"shared":true}),
+        serde_json::json!({"owner_type":"organization"}),
+        serde_json::json!({"organization_id":"org_1"}),
+        serde_json::json!({"org_id":"org_1"}),
+        serde_json::json!({"organization":{"id":"org_1"}}),
+        serde_json::json!({"sandbox_id":"different_sandbox"}),
     ] {
         f.server.reset().await;
         let mut payload = serde_json::json!({"id":"sandbox_1","owner":f.owner,"created_at":"2026-01-01T00:00:00Z"});
@@ -1084,24 +1015,17 @@ async fn legacy_nanosecond_boundary_and_all_missing_malformed_shared_proofs() {
                 b"{}",
             )
             .await;
-        if expect_provenance {
-            assert!(
-                matches!(result, Err(AppError::CmaSandboxProvenanceRequired)),
-                "{changes}"
-            );
-        } else {
-            assert!(
-                matches!(result, Err(AppError::NotFound(ref message)) if message == "Sandbox was not created through NyxID"),
-                "{changes}"
-            );
-        }
+        assert!(
+            matches!(result, Err(AppError::NotFound(ref message)) if message == sandboxes::MISSING_SANDBOX_MESSAGE),
+            "{changes}"
+        );
     }
     assert_no_managed_rows(&f).await;
     f.db.drop().await.unwrap();
 }
 
 #[tokio::test]
-async fn legacy_gateway_outage_and_marker_read_error_never_forward() {
+async fn legacy_gateway_outage_never_forwards() {
     let f = legacy_fixture().await;
     f.server.reset().await;
     Mock::given(method("GET"))
@@ -1120,33 +1044,6 @@ async fn legacy_gateway_outage_and_marker_read_error_never_forward() {
         Err(AppError::NotFound(_))
     ));
     assert_eq!(f.post_count().await, 0);
-    f.db.collection::<bson::Document>(MARKERS)
-        .drop()
-        .await
-        .unwrap();
-    f.db.collection::<bson::Document>("marker_read_failure_source")
-        .insert_one(doc! {"_id":MARKER})
-        .await
-        .unwrap();
-    f.db.run_command(doc!{"create":MARKERS,"viewOn":"marker_read_failure_source","pipeline":[{"$set":{"cutoff":{"$divide":[1,0]}}}]}).await.unwrap();
-    assert!(
-        f.db.collection::<bson::Document>(MARKERS)
-            .find_one(doc! {"_id":MARKER})
-            .await
-            .is_err()
-    );
-    let before = f.server.received_requests().await.unwrap().len();
-    assert!(matches!(
-        f.admit(
-            &f.target,
-            "/api/v1/sandboxes/sandbox_1/pause",
-            "example-key",
-            b"{}"
-        )
-        .await,
-        Err(AppError::NotFound(_))
-    ));
-    assert_eq!(f.server.received_requests().await.unwrap().len(), before);
     assert_no_managed_rows(&f).await;
     f.db.drop().await.unwrap();
 }
@@ -1159,19 +1056,18 @@ async fn legacy_new_replica_and_old_tracked_only_boundary_share_no_managed_state
         .unwrap();
     let old_db = peer.database(f.db.name());
     let old_gateway = CatalogCmaGateway::from_parts(&old_db, &f.jwt, &f.config, &f.catalog.id);
-    let original = bson::to_vec(
-        &f.db
-            .collection::<bson::Document>(MARKERS)
-            .find_one(doc! {"_id":MARKER})
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
-    // Old replicas stop at this same tracked-only resolver. Keep it callable by
-    // first-party management as well as this independent-client rollout check.
+    let tracked_only = async {
+        match sandboxes::find_created(&old_db, &old_gateway, &f.owner, "sandbox_1").await? {
+            Some(row) => {
+                sandboxes::observe(&old_db, &old_gateway, &f.owner, &row.id, row.generation)
+                    .await
+                    .map(Some)
+            }
+            None => Ok(None),
+        }
+    };
     let (old, new) = tokio::join!(
-        sandboxes::resolve_created(&old_db, &old_gateway, &f.owner, "sandbox_1"),
+        tracked_only,
         f.admit(
             &f.target,
             "/api/v1/sandboxes/sandbox_1/pause",
@@ -1179,31 +1075,23 @@ async fn legacy_new_replica_and_old_tracked_only_boundary_share_no_managed_state
             b"{}"
         ),
     );
-    assert!(
-        matches!(old,Err(AppError::NotFound(ref message)) if message=="Sandbox was not created through NyxID")
-    );
+    assert!(old.unwrap().is_none());
     let new = new.unwrap();
     assert!(new.creation.is_none() && new.sandbox.is_none());
     new.before_send(&f.request("/api/v1/sandboxes/sandbox_1/pause", "example-key", b"{}"))
         .await
         .unwrap();
+    assert!(
+        sandboxes::find_created(&old_db, &old_gateway, &f.owner, "sandbox_1")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(matches!(
-        sandboxes::resolve_created(&old_db, &old_gateway, &f.owner, "sandbox_1").await,
-        Err(AppError::NotFound(_))
+        sandboxes::observe(&old_db, &old_gateway, &f.owner, "sandbox_1", 1).await,
+        Err(AppError::NotFound(ref message)) if message == sandboxes::MISSING_SANDBOX_MESSAGE
     ));
     assert_no_managed_rows(&f).await;
-    assert_eq!(
-        bson::to_vec(
-            &f.db
-                .collection::<bson::Document>(MARKERS)
-                .find_one(doc! {"_id":MARKER})
-                .await
-                .unwrap()
-                .unwrap()
-        )
-        .unwrap(),
-        original
-    );
     let list = sandboxes::list(&f.db, &f.owner, None).await.unwrap();
     assert!(list.sandboxes.is_empty());
     assert_eq!(list.occupied, 0);
@@ -1241,37 +1129,86 @@ async fn cma_read_methods_do_not_consult_provenance_or_cutoff() {
 }
 
 #[tokio::test]
-async fn legacy_watch_agent_registration_keeps_managed_collections_empty() {
+async fn linked_watch_agent_registration_adopts_personal_linked_agent_without_sandbox_rows() {
     let f = legacy_fixture().await;
     let source = crate::services::assistant_cma_agent_service::AgentSource {
         watch_id: Some("watch_example".into()),
         creation_operation_id: Some("operation_example".into()),
         ..Default::default()
     };
+    let registered = crate::services::assistant_cma_agent_service::register_live(
+        &f.db,
+        &f.gateway(),
+        &f.owner,
+        "agent_1",
+        Some(&source),
+    )
+    .await
+    .expect("live personal linked Agent must register");
+    assert_eq!(registered.cma_agent_id, "agent_1");
+    assert_eq!(registered.cma_sandbox_id.as_deref(), Some("sandbox_1"));
+    assert_eq!(registered.sandbox_generation, None);
+    let observed = crate::services::cma_operation::register_observed_agent(
+        &f.db,
+        &f.gateway(),
+        &f.owner,
+        "agent_1",
+        &source,
+    )
+    .await
+    .unwrap()
+    .expect("watch registration must return linked Agent reference");
+    assert_eq!(observed.id, registered.id);
+    for collection in ["assistant_cma_sandboxes", "assistant_cma_creations"] {
+        assert_eq!(
+            f.db.collection::<bson::Document>(collection)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            0,
+            "{collection}"
+        );
+    }
+
+    // Foreign or shared parents stay concealed and are not registered.
+    f.server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/agent_foreign"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id":"agent_foreign", "owner":f.owner, "sandbox_id":"sandbox_shared", "status":"ready"
+        })))
+        .mount(&f.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sandbox_shared"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id":"sandbox_shared", "owner":f.owner, "access":"shared", "status":"active"
+        })))
+        .mount(&f.server)
+        .await;
     assert!(matches!(
         crate::services::assistant_cma_agent_service::register_live(
             &f.db,
             &f.gateway(),
             &f.owner,
-            "agent_1",
+            "agent_foreign",
             Some(&source)
         )
         .await,
-        Err(AppError::CmaSandboxProvenanceRequired)
+        Err(AppError::NotFound(ref message)) if message == sandboxes::MISSING_SANDBOX_MESSAGE
     ));
     assert!(
         crate::services::cma_operation::register_observed_agent(
             &f.db,
             &f.gateway(),
             &f.owner,
-            "agent_1",
+            "agent_foreign",
             &source
         )
         .await
         .unwrap()
         .is_none()
     );
-    assert_no_managed_rows(&f).await;
     f.db.drop().await.unwrap();
 }
 
@@ -1326,14 +1263,16 @@ async fn legacy_parent_does_not_reuse_or_mutate_an_unrelated_managed_receipt() {
 }
 
 #[tokio::test]
-async fn legacy_workspace_and_agent_selectors_reject_unowned_shared_or_undated_parents() {
+async fn legacy_workspace_and_agent_selectors_reject_unowned_shared_or_org_parents() {
     let f = legacy_fixture().await;
-    for (changes, expect_provenance) in [
+    for (changes, expect_allowed) in [
         (serde_json::json!({"owner":"foreign-owner"}), false),
         (serde_json::json!({"access":"shared"}), false),
+        (serde_json::json!({"organization_id":"org_1"}), false),
+        (serde_json::json!({"owner_type":"organization"}), false),
         (serde_json::json!({"created_at":null}), true),
         (
-            serde_json::json!({"created_at":"2026-01-02T00:00:00Z"}),
+            serde_json::json!({"created_at":"2026-12-08T00:00:00Z"}),
             true,
         ),
     ] {
@@ -1373,12 +1312,8 @@ async fn legacy_workspace_and_agent_selectors_reject_unowned_shared_or_undated_p
             ("/api/v1/agents/agent_1/input", b"{}".as_slice()),
         ] {
             let result = f.admit(&f.target, route, "example-key", body).await;
-            if expect_provenance {
-                assert!(
-                    matches!(result, Err(AppError::CmaSandboxProvenanceRequired)),
-                    "{route} {changes}: {:?}",
-                    result.err()
-                );
+            if expect_allowed {
+                assert!(result.is_ok(), "{route} {changes}: {:?}", result.err());
             } else {
                 assert!(
                     matches!(result, Err(AppError::NotFound(_))),

@@ -108,7 +108,6 @@ fn proxy_error_telemetry_fields(err: &AppError) -> (u16, u32) {
         AppError::ClientDisconnected => (499, 8012),
         AppError::WorkspaceDestinationsNotActivated => (503, 12300),
         AppError::LarkTransferUnavailable => (503, 13500),
-        AppError::CmaSandboxProvenanceRequired => (409, 13700),
         AppError::CmaSandboxSlotOccupied { .. } => (409, 1004),
         AppError::ApiKeyScopeForbidden(_) => (403, 9000),
         AppError::ApiKeyScopeInactive => (403, 9001),
@@ -12342,10 +12341,6 @@ mod tests {
         assert_eq!(
             proxy_error_telemetry_fields(&AppError::ApiKeyScopeForbidden("x".into())),
             (403, 9000)
-        );
-        assert_eq!(
-            proxy_error_telemetry_fields(&AppError::CmaSandboxProvenanceRequired),
-            (409, 13700)
         );
         assert_eq!(
             proxy_error_telemetry_fields(&AppError::CmaSandboxSlotOccupied {
