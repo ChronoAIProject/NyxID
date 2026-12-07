@@ -166,6 +166,11 @@ pub enum AppError {
         details: Box<serde_json::Value>,
     },
 
+    #[error(
+        "Sandbox was not created through NyxID. Create the Sandbox through NyxID (POST /api/v1/proxy/s/cma/api/v1/sandboxes or POST /api/v1/proxy/s/cma/api/v1/agents without a parent) to run commands on it through the NyxID proxy."
+    )]
+    CmaSandboxProvenanceRequired,
+
     #[error("CMA creation requires a JSON Content-Type (application/json or application/*+json)")]
     CmaJsonContentTypeRequired,
 
@@ -996,6 +1001,7 @@ impl AppError {
             Self::Conflict(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
+            | Self::CmaSandboxProvenanceRequired
             | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. }
             | Self::GrantCascadeConfirmationRequired(_) => StatusCode::CONFLICT,
@@ -1272,6 +1278,7 @@ impl AppError {
             Self::CrashReportingUnavailable => 13400,
             Self::CrashReportConsentRequired => 13401,
             Self::CreditTransferUnsupported(_) => 13600,
+            Self::CmaSandboxProvenanceRequired => 13700,
             Self::ToolOperationNotPublished => 12700,
             Self::ManagedExecutionPending(_) => 12800,
             Self::ErasurePreparing => 12801,
@@ -1584,6 +1591,7 @@ impl AppError {
             Self::CrashReportingUnavailable => "crash_reporting_unavailable",
             Self::CrashReportConsentRequired => "crash_report_consent_required",
             Self::CreditTransferUnsupported(_) => "credit_transfer_unsupported",
+            Self::CmaSandboxProvenanceRequired => "cma_sandbox_provenance_required",
             Self::ToolOperationNotPublished => "tool_operation_not_published",
             Self::AssistantTurnRequired => "assistant_turn_required",
             Self::AssistantModelUnavailable => "model_unavailable",
@@ -1907,6 +1915,10 @@ impl AppError {
                 approve_url,
             )),
             AppError::CmaSandboxSlotOccupied { details, .. } => Some(details.as_ref().clone()),
+            AppError::CmaSandboxProvenanceRequired => Some(serde_json::json!({
+                "reason": "sandbox_not_created_through_nyxid",
+                "hint": "Create the Sandbox through NyxID (POST /api/v1/proxy/s/cma/api/v1/sandboxes or POST /api/v1/proxy/s/cma/api/v1/agents without a parent) before running mutations or responses on it through the NyxID proxy.",
+            })),
             AppError::SkillPublication(failure) => Some(serde_json::json!(failure)),
             AppError::SkillsetConflict(reason) => Some(serde_json::json!({"reason": reason})),
             AppError::MemoryWrite(reason) => {
@@ -2323,6 +2335,29 @@ mod tests {
             StatusCode::CONFLICT
         );
         assert_eq!(
+            AppError::CmaSandboxProvenanceRequired.status_code(),
+            StatusCode::CONFLICT
+        );
+        let cma_prov = AppError::CmaSandboxProvenanceRequired.response_body();
+        assert_eq!(cma_prov.error, "cma_sandbox_provenance_required");
+        assert_eq!(cma_prov.error_code, 13700);
+        assert!(
+            cma_prov
+                .message
+                .starts_with("Sandbox was not created through NyxID")
+        );
+        let cma_prov_details = cma_prov.details.expect("provenance details");
+        assert_eq!(
+            cma_prov_details["reason"],
+            "sandbox_not_created_through_nyxid"
+        );
+        assert!(
+            cma_prov_details["hint"]
+                .as_str()
+                .unwrap()
+                .contains("Create the Sandbox through NyxID")
+        );
+        assert_eq!(
             AppError::RateLimited.status_code(),
             StatusCode::TOO_MANY_REQUESTS
         );
@@ -2610,6 +2645,8 @@ mod tests {
     #[test]
     fn error_codes_unique() {
         let codes = vec![
+            AppError::CreditTransferUnsupported("".into()).error_code(),
+            AppError::CmaSandboxProvenanceRequired.error_code(),
             AppError::MonitoringUnavailable.error_code(),
             AppError::MonitoringNotConfigured.error_code(),
             AppError::DiagnosticNotReady.error_code(),

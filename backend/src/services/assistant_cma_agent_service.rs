@@ -326,7 +326,7 @@ pub async fn register_live(
     db.collection::<AssistantCmaSandbox>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
         .find_one(doc! {"user_id":owner,"cma_service_id":&service_id,"cma_sandbox_id":parent_id,"source":NYXID_CREATED_SOURCE})
         .await?
-        .ok_or_else(|| AppError::NotFound("Sandbox was not created through NyxID".into()))?;
+        .ok_or(AppError::CmaSandboxProvenanceRequired)?;
     let now = Utc::now();
     let mut set = observation_fields(&remote, now);
     if remote.status == "deleted" {
