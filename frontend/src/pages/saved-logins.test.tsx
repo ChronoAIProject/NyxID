@@ -44,7 +44,8 @@ it("shows metadata only, replaces write-only secrets and clears the form after s
     </QueryClientProvider>,
   );
   expect(screen.getByText(/deliberately/)).toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "Replace" }));
+  await user.click(screen.getByRole("button", { name: /Website/ }));
+  await user.click(screen.getByRole("button", { name: "Replace details" }));
   expect(screen.getByLabelText("Username")).toHaveValue("");
   expect(screen.getByLabelText("Username")).toHaveAttribute("type", "text");
   expect(screen.getByLabelText("Username")).toHaveAttribute(
@@ -76,6 +77,7 @@ it("requires a delete confirmation before removing a login and its grants", asyn
       <SavedLoginsPage />
     </QueryClientProvider>,
   );
+  fireEvent.click(screen.getByRole("button", { name: /Website/ }));
   fireEvent.click(screen.getByRole("button", { name: "Delete" }));
   expect(mock.remove).not.toHaveBeenCalled();
   expect(
@@ -91,7 +93,8 @@ it("shows a validation message for each invalid origin line", async () => {
       <SavedLoginsPage />
     </QueryClientProvider>,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Replace" }));
+  fireEvent.click(screen.getByRole("button", { name: /Website/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Replace details" }));
   fireEvent.change(screen.getByLabelText("Username"), {
     target: { value: "owner" },
   });

@@ -297,6 +297,35 @@ describe("NyxBot team, settings and channel schemas", () => {
     expect(assistantAgentCreateSchema.safeParse({ ...valid, name: "Researcher" }).success).toBe(false);
     expect(assistantAgentCreateSchema.safeParse({ ...valid, name: "-x" }).success).toBe(false);
     expect(assistantAgentCreateSchema.safeParse({ ...valid, name: "a".repeat(33) }).success).toBe(false);
+    const nonAscii = assistantAgentProfileSchema("specialist").safeParse({
+      name: "小秘书",
+      description: "Helps",
+      display_name: "",
+      persona: "",
+    });
+    expect(nonAscii.success).toBe(false);
+    if (!nonAscii.success) {
+      expect(nonAscii.error.issues[0]?.message).toContain("Display name");
+    }
+    for (const reserved of ["user", "nyxbot", "nyxid", "owner", "system"]) {
+      expect(assistantAgentCreateSchema.safeParse({ ...valid, name: reserved }).success).toBe(false);
+      expect(
+        assistantAgentProfileSchema("specialist").safeParse({
+          name: reserved,
+          description: "Helps",
+          display_name: "",
+          persona: "",
+        }).success,
+      ).toBe(false);
+    }
+    expect(
+      assistantAgentProfileSchema("specialist").safeParse({
+        name: "mia",
+        description: "Helps",
+        display_name: "小秘书",
+        persona: "",
+      }).success,
+    ).toBe(true);
     expect(assistantAgentCreateSchema.safeParse({ ...valid, description: " " }).success).toBe(false);
     // NyxBot keeps its name and its persona notes are optional.
     const style = { display_name: "", persona: "" };

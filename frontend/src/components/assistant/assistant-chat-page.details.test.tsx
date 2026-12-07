@@ -135,7 +135,7 @@ vi.mock("@/hooks/use-assistant-onboarding", () => ({
 }));
 vi.mock("./working-context-panel", () => ({ WorkingContextPanel: () => null }));
 vi.mock("./machine-desktop-panel", () => ({ ConversationMachineDesktops: () => null, MachinePane: () => null, MachinePaneToggle: () => null }));
-vi.mock("./chat-message", () => ({ ChatMessageList: ({ emptyDescription }: { emptyDescription?: string }) => (
+vi.mock("./chat-message", async () => ({ ReplyAvatarContext: (await import("react")).createContext(null), ChatMessageList: ({ emptyDescription }: { emptyDescription?: string }) => (
   <p data-testid="empty-description">{emptyDescription}</p>
 ) }));
 vi.mock("./assistant-link-modals", () => ({ AssistantLinkModalHost: ({ children }: { children: ReactNode }) => children }));

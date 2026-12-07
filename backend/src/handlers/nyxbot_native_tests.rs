@@ -3436,3 +3436,259 @@ async fn discord_2945_previous_event_connection_down() {
     server.abort();
     state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn discord_3176_channel_listing_preserves_message_content_fallback_reason() {
+    let (state, _, server) = setup("discord_3176_listing_mc").await;
+    let _server = tokio_util::task::AbortOnDropHandle::new(server);
+    let (row, _) = channel(&state, "direct").await;
+    state
+        .db
+        .collection::<NyxbotChannel>(CHANNELS)
+        .update_one(
+            doc! {"_id": &row.id},
+            doc! {"$set": {
+                "platform": "discord",
+                "gateway_native_activation": crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED,
+            }},
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &row.channel_bot_id},
+            doc! {"$set": {"platform": "discord", "platform_bot_id": "100"}},
+        )
+        .await
+        .unwrap();
+
+    // Test both with channel:discord-gateway off and with it on (unconfirmed relay).
+    for relay_flag in [false, true] {
+        if relay_flag {
+            crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+            crate::services::feature_flag_service::set_platform_override(
+                &state.db,
+                crate::services::feature_flag_service::DISCORD_GATEWAY_FLAG_KEY,
+                &crate::services::feature_flag_service::FlagTarget::Global,
+                true,
+                OWNER,
+            )
+            .await
+            .unwrap();
+        }
+        let listing = channel_listing(&state, OWNER, false).await.unwrap();
+        let entry = &listing["channel_agents"][0];
+        let fallback_reason = entry["gateway_fallback_reason"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            fallback_reason.contains("Message Content Intent")
+                && fallback_reason.contains("Privileged Gateway Intents"),
+            "relay_flag={relay_flag}: gateway_fallback_reason was overwritten: {fallback_reason}"
+        );
+        assert_eq!(
+            entry["delivery_status"], "failing",
+            "relay_flag={relay_flag}"
+        );
+        assert_eq!(
+            entry["delivery_error"],
+            crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED,
+            "relay_flag={relay_flag}"
+        );
+        assert!(
+            entry["delivery_reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Message Content Intent"),
+            "relay_flag={relay_flag}: {}",
+            entry["delivery_reason"]
+        );
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn discord_3176_unlink_relink_recovery_refuses_during_drain_then_selects_fresh_native_record()
+{
+    use crate::services::{
+        discord_gateway::transport::gateway_released,
+        nyxbot_gateway_release_service::settle_native_drains,
+    };
+    use std::sync::atomic::AtomicBool;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, path},
+    };
+
+    let (mut state, _, server) = setup("discord_3176_unlink_relink").await;
+    let _server = tokio_util::task::AbortOnDropHandle::new(server);
+    let (calls, gateway) = mock_gateway(&mut state, Arc::new(AtomicBool::new(false))).await;
+    let _gateway = tokio_util::task::AbortOnDropHandle::new(gateway);
+    crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+    enable_gateway_for(&state, "discord", OWNER).await;
+
+    let mut bot = bot_doc("discord", "Recovery bot");
+    bot.insert("platform_bot_id", "100");
+    bot.insert(
+        "diagnostics",
+        doc! {"failure_reason": "discord_gateway_intents_required"},
+    );
+    let bot_id = bot.get_str("_id").unwrap().to_owned();
+    state
+        .db
+        .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
+        .insert_one(bot)
+        .await
+        .unwrap();
+    let update = BotSecret::update(
+        &state.encryption_keys,
+        &bot_id,
+        OWNER,
+        doc! {},
+        &[(BotSecret::Token, b"test-discord-token")],
+    )
+    .await;
+    state
+        .db
+        .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
+        .update_one(doc! {"_id": &bot_id}, update)
+        .await
+        .unwrap();
+
+    let discord_http = MockServer::start().await;
+    crate::services::nyxbot_gateway_source::TEST_DISCORD_BASES
+        .lock()
+        .unwrap()
+        .insert(bot_id.clone(), discord_http.uri());
+    let _guard = NativeDiscordFixtureGuard(bot_id.clone());
+    discord_application(&discord_http, 1 << 19).await;
+    Mock::given(path("/users/@me"))
+        .and(header("authorization", "Bot test-discord-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "100", "bot": true})))
+        .mount(&discord_http)
+        .await;
+
+    let agent = crate::services::assistant_team_service::ensure_nyxbot(&state.db, OWNER)
+        .await
+        .unwrap();
+
+    // 1. Initial native link creates record 1 and clears any stale relay discord_gateway_* failure.
+    let (first, _) = Box::pin(connect(&state, OWNER, None, &bot_id, &agent))
+        .await
+        .unwrap();
+    assert_eq!(first.transport, "gateway");
+    assert_eq!(first.gateway_native_phase.as_deref(), Some("ready"));
+    assert!(matches!(
+        first.gateway_source,
+        Some(GatewaySource::Discord { ref bot_id }) if bot_id == "100"
+    ));
+    let first_record_id = first.gateway_record_id.clone().expect("first record id");
+    let first_channel_id = first.gateway_channel_id.clone().expect("first channel id");
+    let first_binding_id = first.binding_id.clone().expect("first binding id");
+    let bot_after_adopt = channel_bot_service::get_bot(&state.db, &bot_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        bot_after_adopt.diagnostics.failure_reason, None,
+        "native hand-over should clear stale discord_gateway_* relay failure reason"
+    );
+
+    // Simulate a parked 4014 attempt observation on the first channel before unlinking.
+    state
+        .db
+        .collection::<NyxbotChannel>(CHANNELS)
+        .update_one(
+            doc! {"_id": &first.id},
+            doc! {"$set": {"gateway_discord_attempt": {
+                "binding_id": &first_binding_id,
+                "gateway_channel_id": &first_channel_id,
+                "bot_id": "100",
+                "failure_code": "disallowed_intents",
+                "at": bson::DateTime::now(),
+            }}},
+        )
+        .await
+        .unwrap();
+
+    // 2. Unlink deletes the remote channel and starts the 90-second drain guard.
+    let unlinked = disconnect(&state, OWNER, &first.id).await.unwrap();
+    assert_eq!(unlinked["gateway_released"], true);
+    assert!(!gateway_released(&state.db, &bot_id).await.unwrap());
+
+    // 3. Relinking during the drain is refused from native with gateway_native_draining and
+    //    makes no CMA POST request.
+    calls.lock().await.clear();
+    let (during_drain, _) = Box::pin(connect(&state, OWNER, None, &bot_id, &agent))
+        .await
+        .unwrap();
+    assert_eq!(during_drain.transport, "direct");
+    assert_eq!(
+        during_drain.gateway_native_activation.as_deref(),
+        Some("gateway_native_draining")
+    );
+    assert!(during_drain.gateway_record_id.is_none());
+    assert!(
+        !calls.lock().await.iter().any(|c| c.0 == "POST"),
+        "relink during drain must not create a remote gateway channel"
+    );
+
+    // 4. Once the 90-second drain settles, the active relinked row clears gateway_native_draining.
+    settle_native_drains(&state.db).await.unwrap();
+    assert!(!gateway_released(&state.db, &bot_id).await.unwrap());
+    let changed = state
+        .db
+        .collection::<bson::Document>(crate::models::nyxbot_gateway_release::COLLECTION_NAME)
+        .update_many(
+            doc! {
+                "channel_bot_id": &bot_id,
+                "native_drain_for": {"$exists": true},
+                "native_not_before": {"$type": "date"},
+            },
+            doc! {"$set": {"native_not_before": bson::DateTime::from_chrono(Utc::now() - ChronoDuration::seconds(1))}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.modified_count, 1);
+    settle_native_drains(&state.db).await.unwrap();
+    assert!(gateway_released(&state.db, &bot_id).await.unwrap());
+    let settled_fallback = load_channel(&state, OWNER, &during_drain.id).await.unwrap();
+    assert_eq!(
+        settled_fallback.gateway_native_activation.as_deref(),
+        Some("relay_ready"),
+        "settling a prior connection's drain must clear gateway_native_draining on the new active relinked row"
+    );
+
+    // 5. Unlink the direct fallback and relink: selects native with a fresh gateway record.
+    disconnect(&state, OWNER, &during_drain.id).await.unwrap();
+    calls.lock().await.clear();
+    let (recovered, _) = Box::pin(connect(&state, OWNER, None, &bot_id, &agent))
+        .await
+        .unwrap();
+    assert_eq!(recovered.transport, "gateway");
+    assert_eq!(recovered.gateway_native_phase.as_deref(), Some("ready"));
+    assert!(matches!(
+        recovered.gateway_source,
+        Some(GatewaySource::Discord { ref bot_id }) if bot_id == "100"
+    ));
+    assert_ne!(
+        recovered.gateway_record_id.as_deref(),
+        Some(first_record_id.as_str())
+    );
+    assert_ne!(
+        recovered.gateway_channel_id.as_deref(),
+        Some(first_channel_id.as_str())
+    );
+    assert_ne!(
+        recovered.binding_id.as_deref(),
+        Some(first_binding_id.as_str())
+    );
+    assert!(recovered.gateway_discord_attempt.is_none());
+    assert_eq!(
+        calls.lock().await.iter().filter(|c| c.0 == "POST").count(),
+        1
+    );
+
+    state.db.drop().await.unwrap();
+}

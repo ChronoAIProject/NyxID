@@ -182,10 +182,11 @@ describe("PluginsView", () => {
 
   it("splits connectors into real connections and unconnected catalog entries", () => {
     render(<PluginsView />);
-    expect(screen.getByText("Connected")).toBeInTheDocument();
-    expect(screen.getByText("Browse")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Connected" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Find an app" })).toBeInTheDocument();
     // Both /keys rows are Added — including the custom (non-catalog) one.
-    expect(screen.getAllByText("Connected · 1 connection")).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "Manage OpenAI" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Manage Internal Admin API" })).toBeVisible();
     expect(screen.getByText("Internal Admin API")).toBeInTheDocument();
     // Connected catalog slugs are removed from Available: exactly one OpenAI card.
     expect(screen.getAllByText("OpenAI")).toHaveLength(1);
@@ -247,8 +248,8 @@ describe("PluginsView", () => {
     mockLoaded({ catalogRows: [...catalog.map(entry => entry.slug === "openai" ? { ...entry, inference } : entry), { ...catalog[1]!, slug: "deepseek", name: "DeepSeek", inference }] });
     render(<PluginsView />);
     expect(screen.getByRole("button", { name: "Manage OpenAI" })).toBeVisible();
-    const models = screen.getByRole("region", { name: "Models" });
-    expect(models.querySelectorAll('[data-plugin-card]')).toHaveLength(1);
+    const models = screen.getByRole("region", { name: "AI models" });
+    expect(within(models).getAllByRole("button", { name: "Add a model connection" })).toHaveLength(1);
     expect(screen.queryByRole("button", { name: "Connect DeepSeek" })).not.toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole("button", { name: "Add a model connection" }));
     const picker = screen.getByRole("dialog");
@@ -528,8 +529,8 @@ describe("PluginsView", () => {
       expect.objectContaining({ id: "assistant-plugins-load-failed" }),
     );
     // The view is still standing: heading, search, and the honest empty copy.
-    expect(screen.getByText("Connected")).toBeInTheDocument();
-    expect(screen.getByRole("textbox")).toBeEnabled();
+    expect(screen.getByRole("heading", { name: "Connected" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
     expect(
       screen.getByText("Connected services could not be loaded right now."),
     ).toBeInTheDocument();
@@ -543,7 +544,7 @@ describe("PluginsView", () => {
   it("keeps the Added section with an empty state when nothing is connected", () => {
     mockLoaded({ keyRows: [] });
     render(<PluginsView />);
-    expect(screen.getByText("Connected")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Connected" })).toBeInTheDocument();
     expect(screen.getByText(/No connected services yet/)).toBeInTheDocument();
     // All catalog entries are available when nothing is connected.
     expect(screen.getAllByRole("button", { name: /^Connect / })).toHaveLength(
@@ -555,11 +556,12 @@ describe("PluginsView", () => {
     const user = userEvent.setup();
     render(<PluginsView />);
     await user.type(
-      screen.getByPlaceholderText("Search the catalog..."),
+      screen.getByPlaceholderText("Search apps"),
       "github",
     );
     expect(screen.getByText("GitHub")).toBeInTheDocument();
-    expect(screen.queryByText("OpenAI")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Manage OpenAI" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Connect Stripe" })).not.toBeInTheDocument();
     expect(screen.queryByText("Added")).not.toBeInTheDocument();
   });
 
@@ -567,11 +569,11 @@ describe("PluginsView", () => {
     const user = userEvent.setup();
     render(<PluginsView />);
     await user.type(
-      screen.getByPlaceholderText("Search the catalog..."),
+      screen.getByPlaceholderText("Search apps"),
       "zzz-no-such-plugin",
     );
     expect(
-      screen.getByText("No plugins match this search."),
+      screen.getByText("No apps match “zzz-no-such-plugin”"),
     ).toBeInTheDocument();
   });
 });
