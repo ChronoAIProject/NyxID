@@ -4,6 +4,7 @@ import { decodeJwtSub } from "../auth/jwt";
 export type RequestOptions = {
   expectedAccountId?: string;
   authorityGuard?: () => void;
+  beforeSend?: () => void;
   method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
   body?: unknown;
   rawBody?: ArrayBuffer;
@@ -105,6 +106,7 @@ export async function executeAuthenticatedRequest<
     // SecureStore and refresh can wait behind another native operation. A
     // cancelled action or account switch must never dispatch after that wait.
     checkAdmission();
+    options.beforeSend?.();
     return input.transport(input.url, {
       method: options.method ?? "GET",
       headers,
