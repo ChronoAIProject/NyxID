@@ -1,15 +1,15 @@
-import { defineConfig, devices } from "@playwright/test";
+import { defineConfig } from "@playwright/test";
+import { desktopChrome, sharedPlaywright } from "./playwright.shared";
 export default defineConfig({
+  ...sharedPlaywright,
   testDir: "./e2e",
   testMatch: "remote-machines.spec.ts",
   workers: 1,
-  retries: 0,
   timeout: 30000,
-  reporter: [["list"]],
   outputDir: process.env.P4_E2E_OUTPUT_DIR ?? "./test-results/remote-machines",
   use: {
     baseURL: "http://localhost:4627",
-    ...devices["Desktop Chrome"],
+    ...desktopChrome,
     channel: process.env.P4_E2E_CHANNEL ?? "chrome",
     serviceWorkers: "block",
     trace: "off",

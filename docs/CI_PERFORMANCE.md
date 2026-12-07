@@ -4,7 +4,7 @@
 
 | Event | CI selection |
 | --- | --- |
-| PR into `dev` | Changed paths select fast jobs. Rust Clippy checks the workspace's libraries and binaries with two Cargo jobs and its own incremental cache. The frontend runs lint and the production build alongside five Vitest shards. |
+| PR into `dev` | Changed paths select fast jobs. Rust Clippy checks the workspace's libraries and binaries with two Cargo jobs and its own incremental cache. The frontend runs lint and the production build alongside five Vitest shards and the frontend coverage gate. The core browser journey exercises the real backend on frontend, backend or CI changes. |
 | Push to `dev` | Full correctness suite, independent of changed paths. A running build finishes. GitHub keeps only the newest pending push. The commit shows the full CI result in Actions. Publish Dev Images finishes the running image pair and keeps one pending pair. After both images succeed, it advances staging in Git ancestry order, backend first, and verifies both commits. |
 | PR into `main` | Full suite across all paths, including coverage comparisons and the release image. `Main Merge Guard` admits this repository's `dev`, a dated snapshot on `dev`, or a hotfix from current `main` with no unreleased `dev` commits. Merge a passing release PR with a merge commit. |
 | Production publish | Publish Images calls the full gate. A release PR's successful jobs can count when Actions identifies the tested PR merge commit and its Git tree matches the published tree. |
@@ -13,7 +13,7 @@
 The fast gate keeps the CI helper tests, workflow permissions, Rust formatting,
 plugin checks, Google Permissions, SDK, Mobile, CLI tests, wizard freshness and
 Oracle worker tests. Backend tests, workspace test-target compilation and lints,
-KMS feature builds, coverage, Machine Container E2E and Docker validation wait
+KMS feature builds, backend/CLI coverage, Machine Container E2E and Docker validation wait
 for the full run. PR updates cancel superseded runs. Branch protection requires
 `CI Pipeline` and the independent `Main Merge Guard`. The latter runs
 `.github/workflows/main-merge-guard.yml` from the default branch on
