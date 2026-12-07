@@ -975,10 +975,11 @@ jobs:
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'frontend-core-e2e')) &&
       (inputs.force-all || needs.changes.outputs.ci == 'true' ||
       needs.changes.outputs.frontend == 'true' || needs.changes.outputs.backend == 'true')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install system dependencies
@@ -989,11 +990,14 @@ jobs:
         with:
           backend-reserve: 'true'
           save-if: 'false'
-          shared-key: frontend-core-e2e
+          shared-key: backend-build
+          incremental: 'false'
       - name: Prepare backend memory reserve
         run: bash .github/scripts/prepare-backend-runner.sh
       - name: Build backend from this checkout
         run: cargo build --locked -p nyxid --bin nyxid-server
+      - name: Release backend memory reserve
+        run: bash .github/scripts/prepare-backend-runner.sh --release
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: .node-version
