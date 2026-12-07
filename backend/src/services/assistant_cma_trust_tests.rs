@@ -1112,7 +1112,14 @@ async fn cma_refusal_ambiguous_replay_identifies_holder_and_audits_owner() {
                 .unwrap()
                 .contains("CMA")
         );
-        assert_eq!(details.as_object().unwrap().len(), 4);
+        assert_eq!(details["reason"], "cma_sandbox_account_slot_occupied");
+        assert!(
+            details["hint"]
+                .as_str()
+                .unwrap()
+                .contains("Idempotency-Key")
+        );
+        assert_eq!(details.as_object().unwrap().len(), 6);
         let audit =
             f.db.collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME)
                 .find_one(doc! {"event_type":"cma_sandbox_slot_occupied", "user_id":&f.owner})

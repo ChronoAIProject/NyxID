@@ -1,6 +1,40 @@
 import { expect, test, type Page } from "@playwright/test";
 import { openAssistant } from "./helpers";
 
+for (const mode of ["light", "dark"] as const) {
+  test(`switching agents keeps the thread controls aligned in ${mode} mode`, async ({ page }) => {
+    await page.addInitScript((mode) => {
+      localStorage.setItem("nyxid.theme", JSON.stringify({ version: 2, state: { mode } }));
+    }, mode);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await openAssistant(page, { faults: { nyxagentEnabled: true } });
+    const roster = page.getByRole("navigation", { name: "Agents and conversations" });
+    const column = page.getByRole("complementary", { name: "Threads", exact: true });
+    const search = column.getByRole("searchbox", { name: "Search threads" });
+    const newChat = column.getByRole("button", { name: /^New chat with / });
+
+    for (const width of [1440, 1024]) {
+      await page.setViewportSize({ width, height: 900 });
+      await roster.getByRole("button", { name: /^NyxBot —/ }).click();
+      await expect(column.getByRole("heading", { name: "NyxBot", exact: true })).toBeVisible();
+      await expect(column.getByText("Channels:", { exact: true })).toBeVisible();
+      const before = { search: await search.boundingBox(), newChat: await newChat.boundingBox() };
+
+      await roster.getByRole("button", { name: /^researcher, specialist/ }).click();
+      await expect(column.getByRole("heading", { name: "researcher", exact: true })).toBeVisible();
+      await expect(column.getByText("Channels:", { exact: true })).toHaveCount(0);
+      const after = { search: await search.boundingBox(), newChat: await newChat.boundingBox() };
+
+      for (const control of ["search", "newChat"] as const) {
+        expect(before[control]).not.toBeNull();
+        expect(after[control]).not.toBeNull();
+        expect(after[control]!.x).toBeCloseTo(before[control]!.x, 1);
+        expect(after[control]!.y).toBeCloseTo(before[control]!.y, 1);
+      }
+    }
+  });
+}
+
 async function openThreadPreview(page: Page) {
   await page.route("**/api/v1/assistant/nyxagent/machines?**", (route) => route.fulfill({ json: [] }));
   await page.route("**/api/v1/assistant/nyxagent/cma-sessions?**", (route) => route.fulfill({ json: { sessions: [] } }));

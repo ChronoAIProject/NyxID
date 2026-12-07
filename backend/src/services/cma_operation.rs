@@ -620,6 +620,7 @@ pub(super) async fn register_observed_agent(
         .await
     {
         Ok(reference) => Ok(Some(reference)),
+        Err(crate::errors::AppError::CmaSandboxProvenanceRequired) => Ok(None),
         Err(crate::errors::AppError::NotFound(message))
             if message == "Sandbox was not created through NyxID" =>
         {

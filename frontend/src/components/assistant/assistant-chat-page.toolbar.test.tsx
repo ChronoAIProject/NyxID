@@ -221,15 +221,15 @@ it("updates the same approval row when history reports a decision mid-turn", () 
   const client = new QueryClient();
   const thread = () => <QueryClientProvider client={client}><NyxAgentAssistantChatPage /></QueryClientProvider>;
   const view = render(thread());
-  expect(screen.getByRole("button", { name: "Approve and send" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
   state.approvalDeadline = "2000-01-01T00:00:00Z";
   view.rerender(thread());
-  expect(screen.getByRole("button", { name: "Approve and send" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
   expect(screen.getByText("Waiting for the server")).toBeVisible();
   state.approvalStatus = "approved";
   view.rerender(thread());
   expect(screen.getByText("Approved")).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Approve and send" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
 });
 
 

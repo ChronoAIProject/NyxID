@@ -393,34 +393,39 @@ async fn tracked_commands_and_wire_match_main() {
 #[tokio::test]
 async fn legacy_missing_boundary_bad_future_and_foreign_proofs_stay_closed() {
     let f = legacy_fixture().await;
-    for (owner, timestamp, id) in [
+    for (owner, timestamp, id, expect_provenance) in [
         (
             Some(f.owner.as_str()),
             Some("2026-01-02T00:00:00Z"),
             "sandbox_1",
+            true,
         ),
         (
             Some(f.owner.as_str()),
             Some("2026-01-03T00:00:00Z"),
             "sandbox_1",
+            true,
         ),
         (
             Some(f.owner.as_str()),
             Some("2999-01-01T00:00:00Z"),
             "sandbox_1",
+            true,
         ),
-        (Some(f.owner.as_str()), Some("bad"), "sandbox_1"),
-        (Some(f.owner.as_str()), None, "sandbox_1"),
+        (Some(f.owner.as_str()), Some("bad"), "sandbox_1", true),
+        (Some(f.owner.as_str()), None, "sandbox_1", true),
         (
             Some("foreign-owner"),
             Some("2026-01-01T00:00:00Z"),
             "sandbox_1",
+            false,
         ),
-        (None, Some("2026-01-01T00:00:00Z"), "sandbox_1"),
+        (None, Some("2026-01-01T00:00:00Z"), "sandbox_1", false),
         (
             Some(f.owner.as_str()),
             Some("2026-01-01T00:00:00Z"),
             "different_sandbox",
+            false,
         ),
     ] {
         f.server.reset().await;
@@ -439,10 +444,17 @@ async fn legacy_missing_boundary_bad_future_and_foreign_proofs_stay_closed() {
                 b"{}",
             )
             .await;
-        assert!(
-            matches!(result,Err(AppError::NotFound(ref message)) if message == "Sandbox was not created through NyxID"),
-            "{timestamp:?} {id}"
-        );
+        if expect_provenance {
+            assert!(
+                matches!(result, Err(AppError::CmaSandboxProvenanceRequired)),
+                "{timestamp:?} {id}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(AppError::NotFound(ref message)) if message == "Sandbox was not created through NyxID"),
+                "{timestamp:?} {id}"
+            );
+        }
     }
     assert_no_managed_rows(&f).await;
     f.db.drop().await.unwrap();
@@ -1028,18 +1040,30 @@ async fn legacy_nanosecond_boundary_and_all_missing_malformed_shared_proofs() {
             .is_ok()
         );
     }
-    for changes in [
-        serde_json::json!({"created_at":null}),
-        serde_json::json!({"created_at":123}),
-        serde_json::json!({"created_at":{}}),
-        serde_json::json!({"created_at":"2026-01-02T08:00:00+08:00"}),
-        serde_json::json!({"created_at":"2026-01-01T00:00:00"}),
-        serde_json::json!({"owner":null}),
-        serde_json::json!({"owner":f.owner,"owner_id":"foreign-owner"}),
-        serde_json::json!({"owner":f.owner,"user_id":"foreign-owner"}),
-        serde_json::json!({"access":"shared"}),
-        serde_json::json!({"shared":true}),
-        serde_json::json!({"sandbox_id":"different_sandbox"}),
+    for (changes, expect_provenance) in [
+        (serde_json::json!({"created_at":null}), true),
+        (serde_json::json!({"created_at":123}), true),
+        (serde_json::json!({"created_at":{}}), true),
+        (
+            serde_json::json!({"created_at":"2026-01-02T08:00:00+08:00"}),
+            true,
+        ),
+        (
+            serde_json::json!({"created_at":"2026-01-01T00:00:00"}),
+            true,
+        ),
+        (serde_json::json!({"owner":null}), false),
+        (
+            serde_json::json!({"owner":f.owner,"owner_id":"foreign-owner"}),
+            false,
+        ),
+        (
+            serde_json::json!({"owner":f.owner,"user_id":"foreign-owner"}),
+            false,
+        ),
+        (serde_json::json!({"access":"shared"}), false),
+        (serde_json::json!({"shared":true}), false),
+        (serde_json::json!({"sandbox_id":"different_sandbox"}), false),
     ] {
         f.server.reset().await;
         let mut payload = serde_json::json!({"id":"sandbox_1","owner":f.owner,"created_at":"2026-01-01T00:00:00Z"});
@@ -1052,10 +1076,25 @@ async fn legacy_nanosecond_boundary_and_all_missing_malformed_shared_proofs() {
             .respond_with(ResponseTemplate::new(200).set_body_json(payload))
             .mount(&f.server)
             .await;
-        assert!(
-            matches!(f.admit(&f.target,"/api/v1/sandboxes/sandbox_1/pause","example-key",b"{}").await,
-            Err(AppError::NotFound(ref message)) if message=="Sandbox was not created through NyxID")
-        );
+        let result = f
+            .admit(
+                &f.target,
+                "/api/v1/sandboxes/sandbox_1/pause",
+                "example-key",
+                b"{}",
+            )
+            .await;
+        if expect_provenance {
+            assert!(
+                matches!(result, Err(AppError::CmaSandboxProvenanceRequired)),
+                "{changes}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(AppError::NotFound(ref message)) if message == "Sandbox was not created through NyxID"),
+                "{changes}"
+            );
+        }
     }
     assert_no_managed_rows(&f).await;
     f.db.drop().await.unwrap();
@@ -1218,7 +1257,7 @@ async fn legacy_watch_agent_registration_keeps_managed_collections_empty() {
             Some(&source)
         )
         .await,
-        Err(AppError::NotFound(_))
+        Err(AppError::CmaSandboxProvenanceRequired)
     ));
     assert!(
         crate::services::cma_operation::register_observed_agent(
@@ -1289,22 +1328,41 @@ async fn legacy_parent_does_not_reuse_or_mutate_an_unrelated_managed_receipt() {
 #[tokio::test]
 async fn legacy_workspace_and_agent_selectors_reject_unowned_shared_or_undated_parents() {
     let f = legacy_fixture().await;
-    for changes in [
-        serde_json::json!({"owner":"foreign-owner"}),
-        serde_json::json!({"access":"shared"}),
-        serde_json::json!({"created_at":null}),
-        serde_json::json!({"created_at":"2026-01-02T00:00:00Z"}),
+    for (changes, expect_provenance) in [
+        (serde_json::json!({"owner":"foreign-owner"}), false),
+        (serde_json::json!({"access":"shared"}), false),
+        (serde_json::json!({"created_at":null}), true),
+        (
+            serde_json::json!({"created_at":"2026-01-02T00:00:00Z"}),
+            true,
+        ),
     ] {
         let mut parent = serde_json::json!({"id":"sandbox_1","owner":f.owner,"created_at":"2026-01-01T00:00:00Z"});
         parent
             .as_object_mut()
             .unwrap()
             .extend(changes.as_object().unwrap().clone());
-        let scoped = Mock::given(method("GET"))
+        f.server.reset().await;
+        Mock::given(method("GET"))
             .and(path("/api/v1/sandboxes/sandbox_1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(parent))
-            .with_priority(1)
-            .mount_as_scoped(&f.server)
+            .mount(&f.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/agents/agent_1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"agent_1", "owner":f.owner, "sandbox_id":"sandbox_1", "status":"ready"
+            })))
+            .mount(&f.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/workspaces/workspace_1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"id":"workspace_1","sandbox_id":"sandbox_1"}),
+                ),
+            )
+            .mount(&f.server)
             .await;
         for (route, body) in [
             (
@@ -1314,15 +1372,21 @@ async fn legacy_workspace_and_agent_selectors_reject_unowned_shared_or_undated_p
             ("/api/v1/workspaces/workspace_1/agents", b"{}".as_slice()),
             ("/api/v1/agents/agent_1/input", b"{}".as_slice()),
         ] {
-            assert!(
-                matches!(
-                    f.admit(&f.target, route, "example-key", body).await,
-                    Err(AppError::NotFound(_))
-                ),
-                "{route}"
-            );
+            let result = f.admit(&f.target, route, "example-key", body).await;
+            if expect_provenance {
+                assert!(
+                    matches!(result, Err(AppError::CmaSandboxProvenanceRequired)),
+                    "{route} {changes}: {:?}",
+                    result.err()
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(AppError::NotFound(_))),
+                    "{route} {changes}: {:?}",
+                    result.err()
+                );
+            }
         }
-        drop(scoped);
     }
     assert_no_managed_rows(&f).await;
     f.db.drop().await.unwrap();

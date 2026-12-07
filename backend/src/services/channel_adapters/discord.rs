@@ -91,6 +91,21 @@ fn map_conversation_type(channel_type: Option<u64>) -> &'static str {
     }
 }
 
+fn nonempty_str(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Preferred display name for a Discord user object: `global_name`, falling
+/// back to `username`. Per-guild `member.nick` is not used, matching CMA native
+/// normalization and other NyxID platforms.
+pub(crate) fn user_display_name(user: &serde_json::Value) -> Option<String> {
+    nonempty_str(user.get("global_name")).or_else(|| nonempty_str(user.get("username")))
+}
+
 /// Parse sender information from a Discord interaction or message payload.
 fn extract_sender(payload: &serde_json::Value) -> (String, Option<String>) {
     // Interaction: member.user.id or user.id
@@ -102,11 +117,7 @@ fn extract_sender(payload: &serde_json::Value) -> (String, Option<String>) {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        let name = user
-            .get("username")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        return (id, name);
+        return (id, user_display_name(user));
     }
 
     // DM interaction: user.id
@@ -116,11 +127,7 @@ fn extract_sender(payload: &serde_json::Value) -> (String, Option<String>) {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        let name = user
-            .get("username")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        return (id, name);
+        return (id, user_display_name(user));
     }
 
     // Gateway message: author.id
@@ -130,11 +137,7 @@ fn extract_sender(payload: &serde_json::Value) -> (String, Option<String>) {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        let name = author
-            .get("username")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        return (id, name);
+        return (id, user_display_name(author));
     }
 
     (String::new(), None)
@@ -383,6 +386,11 @@ impl DiscordAdapter {
 
 #[async_trait::async_trait]
 impl PlatformAdapter for DiscordAdapter {
+    #[cfg(test)]
+    fn test_api_base(&self) -> Option<&str> {
+        Some(&self.base_url)
+    }
+
     async fn resolve_thread(
         &self,
         http: &reqwest::Client,
@@ -1264,8 +1272,91 @@ mod tests {
         assert_eq!(m.platform_message_id, "msg_555");
         assert_eq!(m.conversation_id, "ch_666");
         assert_eq!(m.sender_platform_id, "author_777");
+        assert_eq!(m.sender_display_name.as_deref(), Some("GatewayUser"));
         assert_eq!(m.text.as_deref(), Some("Hello from gateway"));
         assert_eq!(m.reply_to_platform_message_id.as_deref(), Some("msg_444"));
+    }
+
+    #[tokio::test]
+    async fn discord_sender_uses_global_name_falling_back_to_username() {
+        let adapter = DiscordAdapter::default();
+        // Gateway MESSAGE_CREATE: global_name wins over username; guild member.nick is not used.
+        let gateway = serde_json::json!({
+            "id": "1001",
+            "channel_id": "2001",
+            "guild_id": "3001",
+            "author": {
+                "id": "1567000000000002089",
+                "username": "alice_handle",
+                "global_name": "Alice Global"
+            },
+            "member": {
+                "nick": "Server Nick"
+            },
+            "content": "hello"
+        });
+        let msg = super::parse_gateway_message(&gateway).unwrap();
+        assert_eq!(msg.sender_platform_id, "1567000000000002089");
+        assert_eq!(msg.sender_display_name.as_deref(), Some("Alice Global"));
+
+        // Blank or null global_name falls back to username.
+        for global_name in [serde_json::Value::Null, serde_json::json!("   ")] {
+            let mut body = gateway.clone();
+            body["author"]["global_name"] = global_name;
+            let msg = super::parse_gateway_message(&body).unwrap();
+            assert_eq!(msg.sender_display_name.as_deref(), Some("alice_handle"));
+        }
+
+        // Guild interaction: member.user.global_name wins over member.user.username.
+        let guild_interaction = serde_json::json!({
+            "type": 2,
+            "id": "1002",
+            "channel_id": "2001",
+            "channel": { "type": 0 },
+            "member": {
+                "nick": "Server Nick",
+                "user": {
+                    "id": "1567000000000002089",
+                    "username": "alice_handle",
+                    "global_name": "Alice Guild"
+                }
+            },
+            "data": { "name": "book" }
+        });
+        let msgs = adapter
+            .parse_inbound(&serde_json::to_vec(&guild_interaction).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(msgs[0].sender_display_name.as_deref(), Some("Alice Guild"));
+
+        // DM interaction: user.global_name wins over user.username.
+        let dm_interaction = serde_json::json!({
+            "type": 4,
+            "id": "1003",
+            "channel_id": "2002",
+            "channel": { "type": 1 },
+            "user": {
+                "id": "1567000000000002089",
+                "username": "alice_handle",
+                "global_name": "Alice DM"
+            },
+            "data": { "custom_id": "confirm" }
+        });
+        let msgs = adapter
+            .parse_inbound(&serde_json::to_vec(&dm_interaction).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(msgs[0].sender_display_name.as_deref(), Some("Alice DM"));
+
+        // Missing/blank both returns None so downstream falls back to unnamed_sender.
+        let unnamed = serde_json::json!({
+            "id": "1004",
+            "channel_id": "2002",
+            "author": { "id": "1567000000000002089", "global_name": null, "username": "  " },
+            "content": "hi"
+        });
+        let msg = super::parse_gateway_message(&unnamed).unwrap();
+        assert_eq!(msg.sender_display_name, None);
     }
 
     #[tokio::test]

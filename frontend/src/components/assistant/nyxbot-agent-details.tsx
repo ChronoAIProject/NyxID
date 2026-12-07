@@ -35,7 +35,7 @@ import { MachineCapabilities } from "./machine-capabilities";
 import { AgentOperationScopes } from "./agent-operation-scopes";
 import { MachineGrantPicker } from "./machine-grant-picker";
 import { AgentAutomations } from "./automation-preferences";
-import { useContext, useEffect, useRef, useState, type ComponentProps } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useQueryClient } from "@tanstack/react-query";
@@ -97,6 +97,7 @@ import {
   ServiceGrantPicker,
 } from "@/components/assistant/nyxbot-agent-forms";
 import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
+import { ASSISTANT_PANEL_SCRIM } from "./ui/surfaces";
 import { AvatarRenderer } from "./avatar/avatar-renderer";
 import { AvatarPreviewContext, type AvatarPreview } from "./avatar/avatar-preview-context";
 import { useDocumentTheme } from "@/lib/assistant/use-avatar-environment";
@@ -157,7 +158,46 @@ function errorMessage(error: unknown, fallback: string): string {
  * Who can widen a specialist's access, and why the agent itself cannot. Org
  * agents are maintained by the organization: only its maintainers approve.
  */
-function accessAuthorityCopy(
+/**
+ * When the header shrinks on scroll (or grows back), the agent's picture and
+ * name glide to their new size instead of jumping: each starts from where it
+ * was, scaled to its old size, and settles in 240 ms (transform only).
+ * Positions are read relative to the header row, so the header's own slide
+ * (CompactChrome) never skews them.
+ */
+function useGlideWithHeader(compact: boolean, avatar: RefObject<HTMLElement | null>, name: RefObject<HTMLElement | null>) {
+  const last = useRef<{ compact: boolean; boxes: ({ x: number; y: number; size: number } | null)[] } | null>(null);
+  useLayoutEffect(() => {
+    const elements = [avatar.current, name.current];
+    const boxes = elements.map((el, i) => el ? {
+      x: el.offsetLeft,
+      y: el.offsetTop + el.offsetHeight / 2,
+      // The picture scales by its box, the name by its type size.
+      size: i === 0 ? el.offsetHeight : parseFloat(getComputedStyle(el).fontSize),
+    } : null);
+    const previous = last.current;
+    last.current = { compact, boxes };
+    if (!previous || previous.compact === compact || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    elements.forEach((el, i) => {
+      const from = previous.boxes[i], to = boxes[i];
+      if (!el || !from || !to || !to.size) return;
+      // Mid-glide, start from where it visibly is: the old box moved by the
+      // running animation's current transform.
+      const running = el.getAnimations().length > 0;
+      const now = running ? new DOMMatrixReadOnly(getComputedStyle(el).transform === "none" ? undefined : getComputedStyle(el).transform) : null;
+      el.getAnimations().forEach((animation) => animation.cancel());
+      const x = from.x + (now?.e ?? 0), y = from.y + (now?.f ?? 0), size = from.size * (now?.a ?? 1);
+      const scale = size / to.size;
+      if (Math.abs(scale - 1) < 0.01 && Math.abs(x - to.x) < 0.5 && Math.abs(y - to.y) < 0.5) return;
+      el.animate(
+        [{ transform: `translate(${x - to.x}px, ${y - to.y}px) scale(${scale})` }, { transform: "none" }],
+        { duration: 240, easing: "cubic-bezier(0.23, 1, 0.32, 1)" },
+      );
+    });
+  });
+}
+
+export function accessAuthorityCopy(
   agent: AssistantAgent,
   requestMode: "denied" | "routed_to_nyxbot" | undefined,
 ): string {
@@ -270,6 +310,9 @@ function AgentDetailsSheetContent({
   const [avatarPreview, setAvatarPreview] = useState<AvatarPreview | null>(null);
   const avatarTheme = useDocumentTheme();
   const compact = useCompactTitle();
+  const headerAvatar = useRef<HTMLSpanElement>(null);
+  const headerName = useRef<HTMLParagraphElement>(null);
+  useGlideWithHeader(compact, headerAvatar, headerName);
   const session = `${agentId}:${open}`;
   const [previousSession, setPreviousSession] = useState(session);
   if (previousSession !== session) {
@@ -299,6 +342,8 @@ function AgentDetailsSheetContent({
       <GroupedDraftNavigation active={open} />
       <SheetContent
         ref={setDetailContainer}
+        side="panel"
+        overlayClassName={ASSISTANT_PANEL_SCRIM}
         showCloseButton={false}
         style={viewportBounds}
         onEscapeKeyDown={(event) => {
@@ -312,7 +357,7 @@ function AgentDetailsSheetContent({
             searchHost?.querySelector<HTMLButtonElement>('button[data-search-toggle]')?.focus();
           }
         }}
-        className="agent-details-sheet flex w-full flex-col gap-0 overflow-clip bg-background p-0 sm:max-w-lg"
+        className="agent-details-sheet flex w-[min(480px,calc(100vw-24px))] flex-col gap-0 overflow-clip p-0"
         onOpenAutoFocus={() => {
           returnFocus.current =
             document.activeElement instanceof HTMLElement
@@ -326,15 +371,15 @@ function AgentDetailsSheetContent({
           }
         }}
       >
-        <CompactChrome data-agent-header="" data-search-open={searchOpen} className="relative z-30 px-4 pb-3 pt-3">
+        <CompactChrome data-agent-header="" data-search-open={searchOpen} className="relative z-30 bg-panel px-4 pb-3 pt-3">
           <SheetHeader className="space-y-0 text-left">
             <SheetTitle className="sr-only">{translateUi("Agent details")}</SheetTitle>
             <div className={`agent-header-row relative flex min-h-8 items-center ${compact ? "gap-3" : "gap-4"}`}>
               {agent ? <>
-                <span className={`agent-header-avatar flex shrink-0 items-center justify-center ${compact ? "size-8" : "size-11"}`}>
-                  {avatarPreview?.agentId === agent.id ? <AvatarRenderer config={avatarPreview.config} kind={agent.kind} theme={avatarTheme} mood={avatarPreview.mood} eventKey={avatarPreview.eventKey} pixels={compact ? 32 : 44} animated={!compact} label={translateUi("Avatar preview")} className="block size-full"/> : <AgentAvatar agent={agent} size={compact ? "lg" : "xl"} animated={!compact} mood={activityMood(agent)} />}
+                <span ref={headerAvatar} className={`agent-header-avatar flex shrink-0 items-center justify-center ${compact ? "size-8" : "size-14"}`}>
+                  {avatarPreview?.agentId === agent.id ? <AvatarRenderer config={avatarPreview.config} kind={agent.kind} theme={avatarTheme} mood={avatarPreview.mood} eventKey={avatarPreview.eventKey} pixels={compact ? 32 : 56} animated={!compact} label={translateUi("Avatar preview")} className="block size-full"/> : <AgentAvatar agent={agent} size={compact ? "lg" : "2xl"} animated={!compact} mood={activityMood(agent)} />}
                 </span>
-                <p title={agentTitle(agent)} className={`agent-header-name min-w-0 truncate type-card-title ${searchOpen ? "max-w-[30%] shrink" : "flex-1"}`}>{agentTitle(agent)}</p>
+                <p ref={headerName} title={agentTitle(agent)} className={`agent-header-name min-w-0 truncate ${compact ? "type-card-title" : "type-assistant-chat-title"} ${searchOpen ? "max-w-[30%] shrink" : "flex-1"}`}>{agentTitle(agent)}</p>
               </> : <span className="min-w-0 flex-1 type-card-title">{translateUi("Agent details")}</span>}
               <div ref={setSearchHost} className={searchOpen ? "min-w-0 flex-1" : "shrink-0"} />
               <SheetClose asChild>
@@ -502,7 +547,7 @@ function AgentDetailsContent({
     >
       <AgentDrawerSearch host={searchHost} open={searchOpen} setOpen={setSearchOpen} title={agentTitle(agent)} query={query} setQuery={setQuery} selected={selected} selectTab={setActive} container={detailContainer} />
       <div ref={setPageContainer} className={`relative order-1 flex min-h-0 flex-col gap-2 ${searching ? "shrink-0" : "flex-1"}`}>
-      <CompactChrome className="px-4">
+      <CompactChrome className="bg-panel px-4 transition-shadow duration-200 data-[compact=true]:shadow-[0_1px_0_var(--color-line)]">
         <SegmentedControlList aria-label={translateUi("Agent details sections")} className="gap-0.5 p-0.5">
           {tabs.map(([value, label]) => (
             <SegmentedControlTrigger key={value} value={value} className="min-h-6 px-1.5 py-1 text-14 [[data-compact=true]_&]:py-0.5">
@@ -727,8 +772,12 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
   const deviceVoice = useFeature(FEATURE_FLAG.VOICE_AGENT_KEY) && agent.owner_kind !== "org" && agent.status !== "destroyed";
   const nyxbot = agent.kind === "nyxbot";
   const readOnly = agent.status === "destroyed" || agent.can_maintain === false;
+  const profileSchema = assistantAgentProfileSchema(agent.kind).omit({
+    access_mode_override: true,
+    channel_checking_notice: true,
+  });
   const form = useAppForm<Omit<AssistantAgentProfile, "access_mode_override" | "channel_checking_notice">>({
-    resolver: zodResolver(assistantAgentProfileSchema(agent.kind).omit({ access_mode_override: true, channel_checking_notice: true })),
+    resolver: zodResolver(profileSchema),
     resetOptions: { keepDirtyValues: true },
     values: {
       name: agent.name,
@@ -740,7 +789,21 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
     },
   });
   const [error, setError] = useState<string>();
-  const { dirtyFields } = form.formState;
+  const { dirtyFields, errors } = form.formState;
+  const currentValues = form.watch();
+  const liveErrors: Partial<Record<keyof typeof currentValues, string>> = {};
+  if (Object.values(dirtyFields).some(Boolean)) {
+    const parsed = profileSchema.safeParse(currentValues);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        const key = issue.path[0] as keyof typeof currentValues | undefined;
+        if (key && dirtyFields[key] && !liveErrors[key]) {
+          liveErrors[key] = issue.message;
+        }
+      }
+    }
+  }
+  const hasErrors = Object.keys(errors).length > 0 || Object.keys(liveErrors).length > 0;
 
   async function save(values: Omit<AssistantAgentProfile, "access_mode_override" | "channel_checking_notice">) {
     setError(undefined);
@@ -785,14 +848,15 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
               <FormField
                 control={form.control}
                 name="name"
-                render={({ field }) => (
+                render={({ field, fieldState }) => (
                   <GroupedRow search={{ id: "profile-name", title: translateUi("Name"), breadcrumb: translateUi("Overview") + " › " + translateUi("Profile"), keywords: String(field.value ?? "") }} asChild className="grouped-field">
                     <FormItem>
-                      <FormLabel>{translateUi("Name")}</FormLabel>
+                      <FormLabel data-label-size="assistant" className="!text-foreground">{translateUi("Name")}</FormLabel>
                       <FormControl>
                         <GroupedInput
                           maxLength={32}
                           disabled={readOnly}
+                          aria-invalid={Boolean(fieldState.error || liveErrors.name)}
                           {...field}
                           onChange={(event) =>
                             field.onChange(event.target.value.toLowerCase())
@@ -800,9 +864,9 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                         />
                       </FormControl>
                       <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("The @handle used in groups and by NyxBot.")}</FormDescription>
-                      <GroupedFooter>
-                        <FormMessage />
-                      </GroupedFooter>
+                      <FormMessage role="alert" className="basis-full text-13">
+                        {liveErrors.name ? translateUi(liveErrors.name) : undefined}
+                      </FormMessage>
                     </FormItem>
                   </GroupedRow>
                 )}
@@ -811,23 +875,24 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
             <FormField
               control={form.control}
               name="display_name"
-              render={({ field }) => (
+              render={({ field, fieldState }) => (
                 <GroupedRow search={{ id: "profile-display_name", title: translateUi("Display name"), breadcrumb: translateUi("Overview") + " › " + translateUi("Profile"), keywords: String(field.value ?? "") }} asChild className="grouped-field">
                   <FormItem>
-                    <FormLabel>{translateUi("Display name")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className="!text-foreground">{translateUi("Display name")}</FormLabel>
                     <FormControl>
                       <GroupedInput
                         maxLength={ASSISTANT_AGENT_DISPLAY_NAME_MAX}
                         disabled={readOnly}
                         autoComplete="off"
                         placeholder={nyxbot ? translateUi("NyxBot") : agent.name}
+                        aria-invalid={Boolean(fieldState.error || liveErrors.display_name)}
                         {...field}
                       />
                     </FormControl>
                     <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Shown instead of ")}{nyxbot ? translateUi("NyxBot") : translateUi("@{{name}}", { name: agent.name })}{translateUi(". Leave empty to use it. ")}</FormDescription>
-                    <GroupedFooter>
-                      <FormMessage />
-                    </GroupedFooter>
+                    <FormMessage role="alert" className="basis-full text-13">
+                      {liveErrors.display_name ? translateUi(liveErrors.display_name) : undefined}
+                    </FormMessage>
                   </FormItem>
                 </GroupedRow>
               )}
@@ -839,7 +904,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                 render={({ field }) => (
                   <GroupedRow search={{ id: "profile-model", title: translateUi("Model"), breadcrumb: translateUi("Overview") + " › " + translateUi("Profile"), keywords: `${field.value ?? ""} ${models.data?.filter((model) => model.id === field.value).map(modelDisplayName).join(" ") ?? ""}` }} asChild className="grouped-field">
                     <FormItem>
-                      <FormLabel>{translateUi("Model")}</FormLabel>
+                      <FormLabel data-label-size="assistant" className="!text-foreground">{translateUi("Model")}</FormLabel>
                       <ModelSelect
                         grouped
                         label={translateUi("Agent model")}
@@ -849,9 +914,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                         onChange={field.onChange}
                       />
                       <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Used by this agent's new threads. Each thread can switch from its composer.")}</FormDescription>
-                      <GroupedFooter>
-                        <FormMessage />
-                      </GroupedFooter>
+                      <FormMessage role="alert" className="basis-full text-13" />
                     </FormItem>
                   </GroupedRow>
                 )}
@@ -860,15 +923,16 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
             <FormField
               control={form.control}
               name="description"
-              render={({ field }) => (
+              render={({ field, fieldState }) => (
                 <GroupedRow search={{ id: "profile-description", title: translateUi("Instructions"), breadcrumb: translateUi("Overview") + " › " + translateUi("Profile"), keywords: `Role purpose notes description ${field.value ?? ""}` }} asChild className="grouped-field">
                   <FormItem>
-                    <FormLabel>{translateUi("Instructions")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className="!text-foreground">{translateUi("Instructions")}</FormLabel>
                     <FormControl>
                       <GroupedTextarea
                         className="min-h-20"
                         maxLength={2048}
                         disabled={readOnly}
+                        aria-invalid={Boolean(fieldState.error || liveErrors.description)}
                         placeholder={
                           nyxbot
                             ? translateUi("How NyxBot should work with you (optional).")
@@ -878,7 +942,9 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                       />
                     </FormControl>
                     <FormDescription className="basis-full type-secondary text-text-tertiary">{nyxbot ? translateUi("How this agent should work with you. Memory keeps facts and preferences; Skills provide reusable procedures.") : translateUi("Define this specialist’s role, purpose and working instructions. Memory keeps facts and preferences; Skills provide reusable procedures.")}</FormDescription>
-                    <GroupedFooter><FormMessage /></GroupedFooter>
+                    <FormMessage role="alert" className="basis-full text-13">
+                      {liveErrors.description ? translateUi(liveErrors.description) : undefined}
+                    </FormMessage>
                   </FormItem>
                 </GroupedRow>
               )}
@@ -888,23 +954,24 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
             <FormField
               control={form.control}
               name="persona"
-              render={({ field }) => (
+              render={({ field, fieldState }) => (
                 <GroupedRow search={{ id: "profile-persona", title: translateUi("Tone and style"), breadcrumb: "Overview", keywords: `Persona personality communication ${field.value ?? ""}` }} asChild className="grouped-field">
                   <FormItem>
-                    <FormLabel>{translateUi("Tone and style")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className="!text-foreground">{translateUi("Tone and style")}</FormLabel>
                     <FormControl>
                       <GroupedTextarea
                         className="min-h-20"
                         maxLength={ASSISTANT_AGENT_PERSONA_MAX}
                         disabled={readOnly}
+                        aria-invalid={Boolean(fieldState.error || liveErrors.persona)}
                         placeholder={PERSONA_HINT}
                         {...field}
                       />
                     </FormControl>
                     <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Personality and tone only; it never changes what the agent may do.")}</FormDescription>
-                    <GroupedFooter>
-                      <FormMessage />
-                    </GroupedFooter>
+                    <FormMessage role="alert" className="basis-full text-13">
+                      {liveErrors.persona ? translateUi(liveErrors.persona) : undefined}
+                    </FormMessage>
                   </FormItem>
                 </GroupedRow>
               )}
@@ -914,21 +981,24 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
             <FormField
               control={form.control}
               name="voice_instructions"
-              render={({ field }) => (
+              render={({ field, fieldState }) => (
                 <GroupedRow search={{ id: "profile-voice-instructions", title: translateUi("Call instructions"), breadcrumb: "Overview", keywords: `Voice phone device ${field.value ?? ""}` }} asChild className="grouped-field">
                   <FormItem>
-                    <FormLabel>{translateUi("Call instructions")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className="!text-foreground">{translateUi("Call instructions")}</FormLabel>
                     <FormControl>
                       <GroupedTextarea
                         className="min-h-20"
                         maxLength={ASSISTANT_AGENT_VOICE_INSTRUCTIONS_MAX}
                         disabled={readOnly}
+                        aria-invalid={Boolean(fieldState.error || liveErrors.voice_instructions)}
                         placeholder={translateUi("How to handle calls and use connected services (optional).")}
                         {...field}
                       />
                     </FormControl>
                     <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Guidance for this Bot across all voice clients and connected services. Applies to new calls using its existing permissions.")}</FormDescription>
-                    <GroupedFooter><FormMessage /></GroupedFooter>
+                    <FormMessage role="alert" className="basis-full text-13">
+                      {liveErrors.voice_instructions ? translateUi(liveErrors.voice_instructions) : undefined}
+                    </FormMessage>
                   </FormItem>
                 </GroupedRow>
               )}
@@ -941,6 +1011,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
               label={translateUi("profile")}
               dirty={form.formState.isDirty}
               pending={update.isPending}
+              disabled={hasErrors}
               saveLabel={translateUi("Save")}
               save={form.handleSubmit(save)}
               discard={() => {
@@ -1451,7 +1522,7 @@ function GrantsForm({
                   >
                     <GroupedRow search={{ id: "account-read", title: translateUi("Read my account"), breadcrumb: translateUi("Access") + " › " + translateUi("Account"), keywords: field.value ? "On" : "Off" }}>
                       <div className="mr-auto">
-                        <FormLabel className="text-foreground">{translateUi("Read my account")}</FormLabel>
+                        <FormLabel data-label-size="assistant" className="text-foreground">{translateUi("Read my account")}</FormLabel>
                       </div>
                       <FormControl>
                         <Switch

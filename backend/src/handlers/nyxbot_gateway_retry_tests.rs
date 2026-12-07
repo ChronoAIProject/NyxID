@@ -227,15 +227,6 @@ async fn retry_2183_preflight_refuses_no_owner_flag_off_answering_and_nonhuman_w
     assert!(
         matches!(retry_http(&state,&row).await,Err(AppError::Conflict(code)) if code == "answering")
     );
-    state
-        .db
-        .collection::<NyxbotChannel>(CHANNELS)
-        .update_one(doc! {"_id":&row.id}, doc! {"$set":{"owner_sender_ids":[]}})
-        .await
-        .unwrap();
-    assert!(
-        matches!(retry_http(&state,&row).await,Err(AppError::Conflict(code)) if code == "owner_verification_required")
-    );
     assert!(calls.lock().await.is_empty());
     assert!(
         load_channel(&state, OWNER, &row.id)
@@ -305,4 +296,237 @@ async fn retry_2183_tool_is_nyxbot_only_and_uses_channel_management_confirmation
         result["error"],
         crate::services::assistant_acknowledgement_service::guest_refusal()["error"]
     );
+}
+
+#[tokio::test]
+async fn retry_3176_allows_unverified_personal_and_org_specialist_bots_while_keeping_fences() {
+    use crate::services::feature_flag_service::{FlagTarget, set_platform_override};
+
+    // Case 1: personal Discord bot with empty owner_sender_ids after Message Content fallback.
+    let (mut state, _, server) = setup("retry3176_personal_unverified").await;
+    let _server = tokio_util::task::AbortOnDropHandle::new(server);
+    let row = linked(&state, None, "discord").await;
+    let (_identity, _guard) = native_discord_identity(&state, &row).await;
+    let (calls, gateway) = mock_gateway(&mut state, Arc::new(AtomicBool::new(false))).await;
+    let _gateway = tokio_util::task::AbortOnDropHandle::new(gateway);
+    enable_gateway_for(&state, "discord", OWNER).await;
+    state
+        .db
+        .collection::<NyxbotChannel>(CHANNELS)
+        .update_one(
+            doc! {"_id": &row.id},
+            doc! {
+                "$set": {
+                    "owner_sender_ids": [],
+                    "gateway_native_activation": crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED,
+                },
+                "$unset": {"gateway_attempted_at": ""},
+            },
+        )
+        .await
+        .unwrap();
+
+    // Non-human credentials and foreign humans remain refused.
+    for auth_method in [
+        crate::mw::auth::AuthMethod::ApiKey,
+        crate::mw::auth::AuthMethod::Delegated,
+    ] {
+        let mut auth = crate::test_utils::test_auth_user(OWNER);
+        auth.auth_method = auth_method;
+        assert!(
+            gateway_retry::retry_channel(State(state.clone()), auth, Path(row.id.clone()))
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        gateway_retry::retry_channel(
+            State(state.clone()),
+            crate::test_utils::test_auth_user(&Uuid::new_v4().to_string()),
+            Path(row.id.clone()),
+        )
+        .await
+        .is_err()
+    );
+
+    // An active native drain guard still fences retry without calling the gateway.
+    state
+        .db
+        .collection::<bson::Document>(crate::models::nyxbot_gateway_release::COLLECTION_NAME)
+        .insert_one(doc! {
+            "_id": "drain-guard",
+            "channel_id": "prior-channel",
+            "channel_bot_id": &row.channel_bot_id,
+            "state": "review_required",
+            "native_drain_for": "prior-release",
+            "native_not_before": bson::DateTime::from_chrono(Utc::now() + ChronoDuration::seconds(90)),
+        })
+        .await
+        .unwrap();
+    let drained = retry_http(&state, &row).await.unwrap().0;
+    assert_eq!(drained["moved_to_gateway"], false);
+    assert_eq!(drained["code"], "gateway_native_draining");
+    assert!(calls.lock().await.is_empty());
+
+    // Once the drain clears, the unverified human owner can retry onto native Discord without
+    // gaining any sender verification authority.
+    state
+        .db
+        .collection::<bson::Document>(crate::models::nyxbot_gateway_release::COLLECTION_NAME)
+        .delete_one(doc! {"_id": "drain-guard"})
+        .await
+        .unwrap();
+    due(&state, &row.id).await;
+    let retried = retry_http(&state, &row).await.unwrap().0;
+    assert_eq!(retried["moved_to_gateway"], true);
+    assert_eq!(retried["channel_agent"]["transport"], "gateway");
+    assert_eq!(retried["channel_agent"]["owner_linked"], false);
+    let moved = load_channel(&state, OWNER, &row.id).await.unwrap();
+    assert_eq!(moved.transport, "gateway");
+    assert!(moved.owner_sender_ids.is_empty());
+    assert!(matches!(
+        moved.gateway_source,
+        Some(crate::models::nyxbot_channel::GatewaySource::Discord { .. })
+    ));
+
+    // Case 2: org-specialist Discord binding (owner_sender_ids is always empty).
+    let (mut state, _, server) = setup("retry3176_org_specialist").await;
+    let _server = tokio_util::task::AbortOnDropHandle::new(server);
+    let org = add_org(&state).await;
+    let other_admin = Uuid::new_v4().to_string();
+    let org_member = Uuid::new_v4().to_string();
+    for (person, role) in [
+        (&other_admin, OrgRole::Admin),
+        (&org_member, OrgRole::Member),
+    ] {
+        state
+            .db
+            .collection(USERS)
+            .insert_one(test_user(person, UserType::Person))
+            .await
+            .unwrap();
+        state
+            .db
+            .collection::<OrgMembership>(MEMBERSHIPS)
+            .insert_one(crate::test_utils::test_membership(&org, person, role, None))
+            .await
+            .unwrap();
+    }
+    crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+    for flag in [
+        crate::services::org_channel_service::FLAG,
+        "assistant:org-agents",
+        crate::services::feature_flag_service::NYXAGENT_ENGINE_FLAG_KEY,
+    ] {
+        set_platform_override(&state.db, flag, &FlagTarget::Global, true, OWNER)
+            .await
+            .unwrap();
+    }
+    let (specialist, _) = crate::services::assistant_team_service::create_specialist_for(
+        &state.db,
+        &state.encryption_keys,
+        OWNER,
+        &org,
+        crate::services::assistant_team_service::CreateRequest {
+            name: "discord-org-specialist".into(),
+            description: "Org specialist".into(),
+            display_name: None,
+            persona: None,
+            voice_instructions: None,
+            targets: Default::default(),
+            account_read: false,
+            machines: None,
+            logins: None,
+            specialty: None,
+            created_by: "user",
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut bot = bot_doc("discord", "Org Discord");
+    bot.insert("user_id", &org);
+    let bot_id = bot.get_str("_id").unwrap().to_owned();
+    state
+        .db
+        .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
+        .insert_one(bot)
+        .await
+        .unwrap();
+    let (row, _) = Box::pin(connect(&state, OWNER, None, &bot_id, &specialist))
+        .await
+        .unwrap();
+    assert_eq!(row.transport, "direct");
+    assert!(row.org_specialist.is_some());
+    assert!(row.owner_sender_ids.is_empty());
+
+    let (_identity, _guard) = native_discord_identity(&state, &row).await;
+    let (_, gateway) = mock_gateway(&mut state, Arc::new(AtomicBool::new(false))).await;
+    let _gateway = tokio_util::task::AbortOnDropHandle::new(gateway);
+    enable_gateway_for(&state, "discord", OWNER).await;
+    due(&state, &row.id).await;
+
+    // Regular org member is refused.
+    assert!(
+        gateway_retry::retry_channel(
+            State(state.clone()),
+            crate::test_utils::test_auth_user(&org_member),
+            Path(row.id.clone()),
+        )
+        .await
+        .is_err()
+    );
+    // Another live org admin can retry the org-specialist binding onto native Discord.
+    let retried = Box::pin(gateway_retry::retry_channel(
+        State(state.clone()),
+        crate::test_utils::test_auth_user(&other_admin),
+        Path(row.id.clone()),
+    ))
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(retried["moved_to_gateway"], true);
+    assert_eq!(retried["channel_agent"]["transport"], "gateway");
+    let moved = load_channel(&state, OWNER, &row.id).await.unwrap();
+    assert_eq!(moved.transport, "gateway");
+    assert!(moved.owner_sender_ids.is_empty());
+}
+
+#[tokio::test]
+async fn retry_3176_sweep_retries_unverified_discord_bots_without_moving_unverified_lark() {
+    let (mut state, _, server) = setup("retry3176_sweep_unverified").await;
+    let _server = tokio_util::task::AbortOnDropHandle::new(server);
+    let discord_row = linked(&state, None, "discord").await;
+    let lark_row = linked(&state, None, "lark").await;
+    let (_identity, _guard) = native_discord_identity(&state, &discord_row).await;
+    let (_, gateway) = mock_gateway(&mut state, Arc::new(AtomicBool::new(false))).await;
+    let _gateway = tokio_util::task::AbortOnDropHandle::new(gateway);
+    enable_gateway_for(&state, "discord", OWNER).await;
+    enable_gateway_for(&state, "lark", OWNER).await;
+
+    for id in [&discord_row.id, &lark_row.id] {
+        state
+            .db
+            .collection::<NyxbotChannel>(CHANNELS)
+            .update_one(
+                doc! {"_id": id},
+                doc! {
+                    "$set": {"owner_sender_ids": []},
+                    "$unset": {"gateway_attempted_at": ""},
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    switch_to_gateway(&state).await.unwrap();
+    let discord_after = load_channel(&state, OWNER, &discord_row.id).await.unwrap();
+    assert_eq!(discord_after.transport, "gateway");
+    assert!(discord_after.owner_sender_ids.is_empty());
+
+    // Non-Discord unverified bots remain untouched by the sweep.
+    switch_to_gateway(&state).await.unwrap();
+    let lark_after = load_channel(&state, OWNER, &lark_row.id).await.unwrap();
+    assert_eq!(lark_after.transport, "direct");
+    assert!(lark_after.gateway_attempted_at.is_none());
 }

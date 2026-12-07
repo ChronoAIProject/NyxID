@@ -1,3 +1,4 @@
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import {
   act,
   cleanup,
@@ -261,7 +262,7 @@ it("displays the exact reviewed authority and expiry inside the decision dialog"
   ).toHaveTextContent("parameter-digest");
   expect(
     dialog.getByText("Waiting approval expires").closest("[data-grouped-row]"),
-  ).toHaveTextContent(new Date(payload().expires_at).toLocaleString());
+  ).toHaveTextContent(new Date(payload().expires_at).toLocaleString(getFormattingLocale()));
   expect(
     dialog.getByText(/Full request content is unavailable/),
   ).toBeInTheDocument();
