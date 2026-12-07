@@ -191,8 +191,23 @@ test("root-domain production API retains canonical login trust without changing 
   assert.equal(env.EXPO_PUBLIC_API_BASE_URL, resolved.apiBaseUrl);
   assert.equal(env.EXPO_PUBLIC_NEW_API_BASE_URL, resolved.newApiBaseUrl);
   assert.equal(env.EXPO_PUBLIC_LOGIN_API_ORIGINS, "https://api.nyxid.ai");
+  assert.equal(config.android.intentFilters.length, 2);
+  const androidOptIn = expoConfig({ ...env, PROD_ANDROID_HTTPS_APP_LINKS: "true" });
+  assert.equal(androidOptIn.android.intentFilters.length, 4);
+  for (const host of ["nyxid.ai", "api.nyxid.ai"]) {
+    assert.equal(config.android.intentFilters.some((filter) =>
+      filter.data.some((entry) => entry.host === host),
+    ), false);
+    assert.ok(androidOptIn.android.intentFilters.some((filter) =>
+      filter.data.some((entry) => entry.host === host),
+    ));
+  }
 
   const domains = loadTestModule<typeof import("./domains")>("../domains.ts", { process: { env } });
+  for (const useNewDomains of [false, true]) {
+    domains.selectNewDomains(useNewDomains);
+    assert.equal(domains.activeDomains().apiBaseUrl, "https://nyxid.ai/api/v1");
+  }
   const trustedEnv = loadTestModule<typeof import("./env")>("../env.ts", {
     process: { env }, require: () => domains,
   });
@@ -204,6 +219,9 @@ test("root-domain production API retains canonical login trust without changing 
       const request = scanner.extractLoginRequestFromQr(`${origin}/login/${kind}?user_code=ABCD-EFGH`);
       assert.equal(request?.kind, kind);
       assert.equal(request?.userCode, "ABCDEFGH");
+      assert.equal(scanner.extractLoginRequestFromQr(
+        `${origin}/login/${kind}?user_code=ABCD-EFGH&user_code=ABCD-EFGH`,
+      ), null);
     }
   }
   for (const origin of ["http://api.nyxid.ai", "https://api.nyxid.ai.evil.test", "https://api.nyxid.ai:8443", "https://user@api.nyxid.ai"]) {

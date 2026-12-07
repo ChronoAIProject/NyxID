@@ -37,7 +37,7 @@ interface WebDeviceLoginProps {
   readonly disabled?: boolean;
   readonly transport?: WebAuthDeviceTransport;
   readonly onVerified?: () => void;
-  /** Only LoginPage opts into native QR payloads and mobile handoff confirmation. */
+  /** Only LoginPage opts into separate mobile app-link handoff confirmation. */
   readonly allowAppHandoff?: boolean;
 }
 
