@@ -368,8 +368,8 @@
       "kind": "skill",
       "skill_id": "754ef331-9564-4410-842d-c83db612a74c",
       "name": "metacortex-employee-front-desk",
-      "version": "1.9",
-      "sha256": "ebb1ad2ee183acc23492e81369e39b257c9ca7d9fc61a889f7d059e9d4a5f63e"
+      "version": "1.10",
+      "sha256": "681de972d2f531a1a6f21fd2305e0f05271ed66dcfc3b419a2d55a59e1f3e1c7"
     },
     "unbound_reason": null,
     "curated": {
@@ -444,8 +444,8 @@
       "kind": "skill",
       "skill_id": "5c0facff-e93a-4fc1-8e0c-2b43d47cce40",
       "name": "metacortex-employee-community-support",
-      "version": "1.9",
-      "sha256": "a5506dfc733b461b7f987954f78b7fb9400f6053d13e4d38a87db076e855e267"
+      "version": "1.10",
+      "sha256": "fc13802c49a74b79468ba7dbf06445dcf6950696c04519ad0ce20c9b5554eacc"
     },
     "unbound_reason": null,
     "curated": {
@@ -748,8 +748,8 @@
       "kind": "skill",
       "skill_id": "2c453e30-3cc3-4274-9e3b-0cf94a20e121",
       "name": "metacortex-team-content-full",
-      "version": "1.38",
-      "sha256": "7a6121fc7be3c5db033a4806d10cec94f2df34d13fb204696321bf75a123dce7"
+      "version": "1.39",
+      "sha256": "c2945c948bb67a7100804f1636ccaf54d8d256fe9f40e89d9baf68c6087de3b5"
     },
     "unbound_reason": null,
     "curated": {
@@ -824,8 +824,8 @@
       "kind": "skill",
       "skill_id": "9be894db-152e-445a-9cfb-a8d1c007e33f",
       "name": "metacortex-team-content-lite",
-      "version": "1.38",
-      "sha256": "7453447569e6795af4544a66703c67b998754197c70e9f9d7c5599b21f619727"
+      "version": "1.39",
+      "sha256": "121fe258a7726c42440862487c3da328fba40064eb55aee32ceb81609d511f32"
     },
     "unbound_reason": null,
     "curated": {
