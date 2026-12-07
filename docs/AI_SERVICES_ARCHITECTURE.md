@@ -616,6 +616,12 @@ custom, gateway-URL and node-routed destinations retain their existing rules.
 
 ## Proxy Request Flow
 
+In HTTP and WebSocket paths, propagate the caller's User-Agent unless
+`UserService.custom_user_agent` or `DownstreamService.custom_user_agent`
+sets the service override. With neither value, use `NyxID-Proxy/{version}`.
+Drop a configured legacy identity header named `User-Agent` so it cannot
+override that precedence.
+
 ```mermaid
 sequenceDiagram
     participant User as User / AI Agent

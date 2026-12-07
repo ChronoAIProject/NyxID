@@ -421,6 +421,22 @@ Audit/billing evidence and required Machine lifecycle/fencing records are retain
 
 ### Admin Action Audit Logging
 
+New authoritative audit rows go through the chained append path in
+[audit_chain_service.rs](../backend/src/services/audit_chain_service.rs).
+Commit metadata-only `security_effect_intents` with the source mutation for
+admin account, role, group, and invite changes, service-account management and
+credential grants, Agent Key credential bindings, organization membership
+and invitation changes, and OAuth broker binding/consent revocations.
+The relay chains each stable audit UUID once and deletes the intent on receipt.
+Preserve the original bounded non-secret audit facts. See the
+[audit key and metadata reference](ENV.md#audit-log-hash-chain-optional)
+and the [organization audit trail](ORG_MODEL.md#audit-trail).
+
+Revocations commit CAE notification intents with the source write. Validate
+and pin destination addresses. An ambiguous dispatch stays uncertain, and
+terminal CAE rows expire 30 days after completion. Integrity exposes bounded
+queue health.
+
 All admin user management actions are recorded in the audit log with:
 
 - **Actor:** The admin performing the action (`user_id`)

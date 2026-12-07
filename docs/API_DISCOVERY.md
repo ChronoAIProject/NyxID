@@ -499,6 +499,12 @@ nyxid catalog endpoints <slug>          # parsed OpenAPI endpoints
 
 ## Hosted Catalog Overlay Specs
 
+Startup migration `migrate_legacy_api_spec_url` removes the obsolete
+`api_spec_url` field when both fields exist and renames it where only the
+legacy field exists. Catalog updates clear the legacy stored field. The API
+continues to accept the legacy alias on input. See the
+[database migration](../backend/src/db.rs).
+
 Most official upstream APIs either publish no OpenAPI document, publish one far broader than agents need, or publish one far above the 5MB fetch limit. For those, NyxID ships small hand-curated OpenAPI 3.1 overlays in-tree under `backend/specs/catalog/` and serves them publicly at:
 
 ```text

@@ -851,12 +851,16 @@ the code again.
 |----------|---------|-------------|
 | `EMAIL_AUTH_ENABLED` | `false` | Show the email/password auth UI on `/login` and `/register` and accept `POST /api/v1/auth/register`. Defaults to **false**. Existing accounts, including prepared reviewer accounts, can use `/login?enable_email=true` to display the existing email/password login form without enabling email registration. This query parameter only controls form visibility; normal password, MFA and session checks apply. The self-host quickstart in `README.md` writes this to `true` automatically. The login API is never gated. Accepts: `true`/`1`/`yes`/`on` → enabled; anything else → disabled. |
 
+| `AUTO_VERIFY_EMAIL` | `false` | Development convenience for new email/password registrations. Mark the new email verified at account creation and skip generating a verification token. |
+
 ## Channel Bot Relay
 
 Channel relay is a first-class metadata-only gateway under ADR-013. See [CHANNEL_BOT_RELAY.md](CHANNEL_BOT_RELAY.md).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `CHANNEL_RELAY_EDIT_RATE_LIMIT_PER_SECOND` | `10` | Rate limit per resolved outbound message for edits |
+| `CHANNEL_RELAY_EDIT_RATE_LIMIT_BURST` | `20` | Burst capacity for edits per outbound message |
 | `CHANNEL_RELAY_INITIATE_RATE_LIMIT_PER_SECOND` | `1` | Shared per-conversation proactive send rate, checked before authentication; deliberately lower than replies because unsolicited messages are a spam surface |
 | `CHANNEL_RELAY_INITIATE_RATE_LIMIT_BURST` | `5` | Burst capacity for proactive sends, including retries/idempotent replays |
 | `CHANNEL_MEDIA_MAX_BYTES` | `20971520` (20 MiB) | Maximum bytes per inbound download or outbound attachment; enforced while reading. Only `/channel-relay/send`, `/reply` and `/thread-reply` accept JSON up to `ceil(cap / 3) * 4 + 65536` bytes for base64; `/reply` and `/thread-reply` accept at least 2 MiB. |

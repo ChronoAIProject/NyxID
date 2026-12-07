@@ -386,6 +386,11 @@ deletes the conversation instead. Rotation and revocation remain available to th
 
 ## Authority: NyxBot access modes and granted specialists
 
+`assistant_acknowledgement_service::known_action_class` is the closed
+classifier for native, meta and machine tools. For service operations use the
+catalog/HTTP effect classification. Keep `confirmation_needed` and
+`confirm_action` as the common gate for direct and routed actions.
+
 NyxBot is involved in a specialist's work only when the turn's admission
 snapshot says so: `ActiveTurn.report_to` (the exact assigning NyxBot thread) or
 `ActiveTurn.with_nyxbot` (a personal group whose current members include the

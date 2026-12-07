@@ -265,6 +265,12 @@ pub struct NodeServiceBinding {
 
 ### NodeRegistrationToken (collection: `node_registration_tokens`)
 
+A registration token binds the target owner separately from the person who
+issued it. Verify org-admin authority when minting. Fence the active owner
+and issuer lifecycles in both transactions. Redemption uses the owner saved
+in the token. The node's
+`user_id` holds that polymorphic owner.
+
 One-time tokens for registering new nodes. Created via the management API, consumed during WebSocket registration handshake.
 
 ```rust

@@ -117,9 +117,10 @@ value; invalid types return a generic error so credentials and header values
 cannot appear in diagnostics. CLI-only `playbook`, `operations` and `smoke_test`
 are removed before service API writes. Use the endpoint routes for operations.
 
-The field rules live in `backend/src/handlers/catalog_authority.rs`. They
-destructure every request field, so a new field does not compile until it is
-classified.
+Classify every new provider and service request field in the exhaustive
+destructuring in [catalog_authority.rs](../backend/src/handlers/catalog_authority.rs).
+Use the same authority classifier for updates reached through tools and direct
+API calls.
 
 For hosted OAuth2 providers that require a nonce, provider files and catalog
 manifests may set `authorization_nonce_required: true`. It defaults to false;

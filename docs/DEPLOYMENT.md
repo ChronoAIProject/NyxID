@@ -124,6 +124,9 @@ choose **Create a merge commit** so the hotfix keeps its commit ancestry.
 The next rollup must use a snapshot containing that sync. Its notes follow
 the first parent of `dev` and list the sync PR once.
 
+Run the script with your own authenticated `gh` login. See [CI profiles](CI_PERFORMANCE.md) for
+the full gate on pushes to `dev` and the path-filtered PR gate.
+
 ### Automatic production deploys
 
 In GitHub, create the `production` environment with a deployment branch rule
@@ -549,6 +552,10 @@ groups and restarts to install the unique index.
 ---
 
 ## Rolling deploys and graceful drain
+
+Use the same process generation in chained startup and shutdown audits. At
+the drain deadline, release only the exact generation and claim fences for
+that process.
 
 Server mode installs SIGTERM and ctrl-c receivers before configuration or database
 IO, and retains the same receivers through shutdown. Startup never cancels an
