@@ -7,6 +7,8 @@ import { TEXT_STYLES } from "@/lib/typography";
 import { formatCapacityWait } from "@/lib/assistant/capacity-wait";
 import { storedError } from "@/lib/assistant/nyxagent-transport";
 import { Link, useSearch } from "@tanstack/react-router";
+import { useNotificationSettings, usePushDevices } from "@/hooks/use-approvals";
+import { automationExecutionStatus, automationRunStatus, automationPushStatus, automationPushMessage } from "@/lib/automation-status";
 import { parseAutomationSearch } from "@/lib/automation-search";
 import { browserTimezone, formatAutomationTime } from "@/lib/automation-time";
 import { TimezoneSelect } from "@/components/shared/timezone-select";
@@ -266,12 +268,12 @@ function AutomationsContent() {
                       : row.next_run_at
                         ? translateUi("Next: {{value1}}", { value1: formatAutomationTime(row.next_run_at, zone) })
                         : translateUi("No run scheduled")} · {row.last_run?.outcome
-                    ? translateUi("Last run: {{value1}}", { value1: translateUi(row.last_run.outcome.replaceAll("_", " ")) })
+                    ? translateUi("Last run: {{value1}}", { value1: automationRunStatus(row.last_run) })
                     : translateUi("Not run yet")}
                 </span>
-                {row.last_run?.notification_delivery?.message && (
+                {row.last_run?.notification_delivery && automationPushMessage(row.last_run.notification_delivery) && (
                   <span className="mt-1 block type-secondary text-warning">
-                    {row.last_run.execution_outcome === "completed" ? translateUi("Task completed. ") : ""}{row.last_run.notification_delivery.message}
+                    {automationPushMessage(row.last_run.notification_delivery)}
                   </span>
                 )}
                 {row.pause_reason && (
@@ -871,6 +873,7 @@ export function AutomationEditor({
                       ["chat", "Channel chat"],
                       ["notification", "Mobile push"],
                     ])}
+                    {values.deliver_type === "notification" && <AutomationPushReadiness />}
                     {values.deliver_type === "chat" &&
                       select("chat_id", translateUi("Chat (posting must be allowed)"), [
                         ["", "Choose a chat…"],
@@ -1008,7 +1011,7 @@ function AutomationHistory({
                 key={run.id}
                 id={`automation-run-${run.id}`}
                 tabIndex={-1}
-                title={run.outcome.replaceAll("_", " ")}
+                title={automationRunStatus(run)}
                 footer={
                   <>
                     {run.started_at && (
@@ -1022,7 +1025,7 @@ function AutomationHistory({
                       )}
                     {run.notification_delivery && (
                       <>
-                        {run.notification_delivery.message && <p>{run.notification_delivery.message}</p>}
+                        {automationPushMessage(run.notification_delivery) && <p>{automationPushMessage(run.notification_delivery)}</p>}
                         {run.notification_delivery.retry_at && <p>{translateUi("Next delivery attempt: ")}{formatAutomationTime(run.notification_delivery.retry_at, zone, true)}</p>}
                         <p>{run.notification_delivery.attempts}{translateUi(" push ")}{run.notification_delivery.attempts === 1 ? translateUi("attempt") : translateUi("attempts")}{run.notification_delivery.http_status != null ? translateUi(" · Provider HTTP {{value1}}", { value1: run.notification_delivery.http_status }) : ""}</p>
                       </>
@@ -1071,8 +1074,8 @@ function AutomationHistory({
                   title={run.scheduled_at ? translateUi("Scheduled") : translateUi("On demand")}
                   accessory={run.scheduled_at ? formatAutomationTime(run.scheduled_at, zone, true) : "Started by an event or request"}
                 />
-                {run.execution_outcome && <GroupedRow title={translateUi("Task execution")} accessory={run.execution_outcome} />}
-                {run.notification_delivery && <GroupedRow title={translateUi("Mobile push delivery")} accessory={run.notification_delivery.state === "accepted" ? "Accepted by push provider" : run.notification_delivery.state} />}
+                {run.execution_outcome && <GroupedRow title={translateUi("Task execution")} accessory={automationExecutionStatus(run.execution_outcome)} />}
+                {run.notification_delivery && <GroupedRow title={translateUi("Mobile push delivery")} accessory={automationPushStatus(run.notification_delivery)} />}
                 {run.outcome === "waiting" && run.coordinator_deadline && (
                   <GroupedRow
                     title={translateUi("Completion deadline")}
@@ -1172,4 +1175,27 @@ function OverlapSkipDetails({ runId, scheduledAt, hasOlderRuns, retryOlderRuns, 
 function automationPauseReason(reason: string): string {
   if (["insufficient_credits", "wallet_suspended", "plan_entitlement_required", "credential_invalid", "credential_revoked", "model_unavailable", "model_not_configured"].includes(reason)) return storedError(reason);
   return reason.replaceAll("_", " ");
+}
+
+function AutomationPushReadiness() {
+  useUiTranslation();
+  const settings = useNotificationSettings();
+  const devices = usePushDevices();
+  const disabled = settings.data?.push_enabled === false;
+  const noDevices = devices.data?.devices.length === 0;
+  if (!disabled && !noDevices && settings.data && devices.data && !settings.error && !devices.error) return null;
+  return (
+    <GroupedFooter>
+      <div role="status" className="space-y-1 text-warning">
+        {disabled && <p>{automationPushMessage({ state: "failed", reason: "push_disabled", attempts: 0 })}</p>}
+        {noDevices && <p>{automationPushMessage({ state: "failed", reason: "push_no_devices", attempts: 0 })}</p>}
+        {settings.error || devices.error ? (
+          <p>{translateUi("Could not check mobile push setup. Check notification settings before relying on push delivery.")}</p>
+        ) : !settings.data || !devices.data ? (
+          <p>{translateUi("Checking mobile push setup…")}</p>
+        ) : null}
+        <Link className="underline" to="/settings" search={{ tab: "notifications" }}>{translateUi("Notification settings")}</Link>
+      </div>
+    </GroupedFooter>
+  );
 }

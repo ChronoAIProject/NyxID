@@ -26,6 +26,8 @@ const mocks = vi.hoisted(() => ({
   cancelHook: vi.fn(),
   history: vi.fn(),
   older: vi.fn(),
+  notificationSettings: vi.fn(),
+  pushDevices: vi.fn(),
 }));
 vi.mock("@tanstack/react-router", () => ({
   useRouter: () => undefined,
@@ -44,6 +46,10 @@ vi.mock("@tanstack/react-router", () => ({
       {children}
     </a>
   ),
+}));
+vi.mock("@/hooks/use-approvals", () => ({
+  useNotificationSettings: mocks.notificationSettings,
+  usePushDevices: mocks.pushDevices,
 }));
 vi.mock("@/hooks/use-triggers", () => ({
   useCreateTrigger: () => ({ mutateAsync: mocks.create }),
@@ -70,6 +76,7 @@ vi.mock("@/hooks/use-automations", async (importOriginal) => ({
   useCancelAutomationRun: mocks.cancelHook,
 }));
 import { AutomationEditor, AutomationsPage } from "./automations";
+import { appI18n } from "@/i18n";
 import { AutomationPreferences } from "@/components/assistant/automation-preferences";
 import type { TriggerResponse } from "@/schemas/triggers";
 const trigger: TriggerResponse = {
@@ -97,6 +104,8 @@ const trigger: TriggerResponse = {
 };
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.notificationSettings.mockReturnValue({ data: { push_enabled: true } });
+  mocks.pushDevices.mockReturnValue({ data: { devices: [{ id: "phone" }] } });
   mocks.search.mockReturnValue({});
   mocks.setup.mockReturnValue({});
   window.history.replaceState({}, "", "/automations");
@@ -120,7 +129,8 @@ beforeEach(() => {
     delivery_signing_secret: null,
   });
 });
-afterEach(() => {
+afterEach(async () => {
+  await appI18n.changeLanguage("en");
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -753,7 +763,7 @@ it("separates task execution from actionable push failure, retry and acceptance"
   expect(screen.getByText(/Mobile push is disabled/)).toBeInTheDocument();
   expect(screen.queryByText("push disabled")).not.toBeInTheDocument();
   expect(screen.getByText("model unavailable")).toBeInTheDocument();
-  expect(screen.getByText("Accepted by push provider")).toBeInTheDocument();
+  expect(screen.getByText("Push accepted")).toBeInTheDocument();
   expect(screen.getByText(/without running the task again/)).toBeInTheDocument();
   expect(screen.getByText(/Next delivery attempt:/)).toBeInTheDocument();
   expect(screen.getByText(/Provider HTTP 429/)).toBeInTheDocument();
@@ -934,4 +944,91 @@ it.each([401, 403, 404])("hides cached history and owner controls after HTTP %s"
   await act(() => client.refetchQueries({ queryKey: historyKey }));
   expect(await screen.findByText("NyxID is temporarily unavailable. Try again in a moment.")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Cancel run" })).not.toBeInTheDocument();
+});
+
+
+it.each([
+  ["completed", "failed", "failed", "push_disabled", "Task completed · Push disabled"],
+  ["completed", "completed", "accepted", null, "Task completed · Push accepted"],
+  ["failed", "failed", "accepted", null, "Task failed · Push accepted"],
+  ["completed", "started", "retrying", "push_temporarily_refused", "Task completed · Push retrying"],
+  ["completed", "failed", "unknown", "push_delivery_unknown", "Task completed · Push status unknown"],
+  ["completed", "failed", "failed", "push_no_devices", "Task completed · No registered device"],
+] as const)("separates primary list and history states: %s / %s / %s / %s", async (execution, outcome, state, reason, expected) => {
+  const run = {
+    id: "run", execution_outcome: execution, outcome,
+    scheduled_at: trigger.created_at, started_at: null, finished_at: null,
+    reason, duration_ms: null, thread_id: "saved-report",
+    notification_delivery: { state, reason, message: "Server delivery explanation", attempts: 0 },
+  };
+  mocks.triggers.mockReturnValue({ data: { triggers: [{ ...trigger, last_run: run }] } });
+  mocks.history.mockReturnValue({ data: { pages: [{ runs: [run] }] } });
+  render(<AutomationsPage />);
+  const row = screen.getByRole("button", { name: trigger.label });
+  expect(row).toHaveTextContent(`Last run: ${expected}`);
+  expect(row).not.toHaveTextContent("Last run: failed");
+  await userEvent.click(row);
+  const historyRun = screen.getByRole("region", { name: expected });
+  expect(within(historyRun).getByRole("link", { name: "Open thread" })).toHaveAttribute("href", "/assistant?c=saved-report");
+  expect(mocks.run).not.toHaveBeenCalled();
+});
+
+it("preserves legacy overall status when execution metadata is absent", () => {
+  mocks.triggers.mockReturnValue({ data: { triggers: [{ ...trigger, last_run: {
+    id: "legacy", outcome: "failed", scheduled_at: trigger.created_at,
+    started_at: null, finished_at: null, reason: "push_disabled", duration_ms: null, thread_id: null,
+  } }] } });
+  render(<AutomationsPage />);
+  expect(screen.getByRole("button", { name: trigger.label })).toHaveTextContent("Last run: failed");
+});
+
+it.each([
+  [false, [{ id: "phone" }], "Mobile push is disabled."],
+  [true, [], "No mobile device is registered."],
+] as const)("warns about push readiness without changing the saved destination: enabled=%s", async (enabled, devices, warning) => {
+  mocks.notificationSettings.mockReturnValue({ data: { push_enabled: enabled } });
+  mocks.pushDevices.mockReturnValue({ data: { devices } });
+  const user = userEvent.setup();
+  render(<AutomationEditor onClose={vi.fn()} onSecrets={vi.fn()} />);
+  expect(screen.queryByText(new RegExp(warning))).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Label"), { target: { value: "Report" } });
+  chooseOption("Target agent", "nyxbot");
+  fireEvent.change(screen.getByLabelText("Instruction"), { target: { value: "Research" } });
+  chooseOption("Send result to", "Mobile push");
+  expect(screen.getByRole("status")).toHaveTextContent(warning);
+  expect(screen.getByRole("link", { name: "Notification settings" })).toHaveAttribute("href", "/settings?tab=notifications");
+  await user.click(screen.getByRole("button", { name: "Save automation" }));
+  await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({
+    delivery: expect.objectContaining({ deliver_to: { type: "notification" } }),
+  })));
+});
+
+
+it.each([
+  ["zh-CN", "任务已完成 · 推送未启用", "手机推送未启用。请在通知设置中启用推送通知，并允许 NyxID 手机应用发送通知。"],
+  ["zh-TW", "任務已完成 · 推播未啟用", "手機推播未啟用。請在通知設定中啟用推播通知，並允許 NyxID 手機應用程式傳送通知。"],
+])("localizes the primary status and fixed delivery reason in %s", async (language, summary, explanation) => {
+  const run = {
+    id: "push-disabled", execution_outcome: "completed", outcome: "failed",
+    scheduled_at: trigger.created_at, reason: "push_disabled", duration_ms: null,
+    thread_id: "saved-report", notification_delivery: { state: "failed", reason: "push_disabled", message: "Old server English message", attempts: 0 },
+  };
+  mocks.triggers.mockReturnValue({ data: { triggers: [{ ...trigger, last_run: run }] } });
+  mocks.history.mockReturnValue({ data: { pages: [{ runs: [run] }] } });
+  await appI18n.changeLanguage(language);
+  render(<AutomationsPage />);
+  const row = screen.getByRole("button", { name: trigger.label });
+  expect(row).toHaveTextContent(summary);
+  expect(row).toHaveTextContent(explanation);
+  expect(row).not.toHaveTextContent("Old server English message");
+  await userEvent.click(row);
+  expect(within(screen.getByRole("region", { name: summary })).getByText(explanation)).toBeInTheDocument();
+});
+
+it.each(["loading", "error", "ready"])("shows push readiness honestly while %s", (state) => {
+  mocks.notificationSettings.mockReturnValue(state === "loading" ? {} : state === "error" ? { error: new Error("Unavailable") } : { data: { push_enabled: true } });
+  render(<AutomationEditor onClose={vi.fn()} onSecrets={vi.fn()} />);
+  chooseOption("Send result to", "Mobile push");
+  if (state === "ready") expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  else expect(screen.getByRole("status")).toHaveTextContent(state === "loading" ? "Checking mobile push setup…" : "Could not check mobile push setup.");
 });
