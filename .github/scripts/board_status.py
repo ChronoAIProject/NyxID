@@ -21,6 +21,9 @@ DEFAULT_BASE_BRANCH = "dev"
 DEFAULT_MAX_PRS = 100
 
 ELIGIBLE_STATUSES = frozenset({"Todo", "In Progress"})
+# The board's "Item closed" workflow sets Done when a PR merged into the
+# default branch closes its issue, which happens before the staging deploy.
+CLOSED_STATUS = "Done"
 PR_GRAPHQL_BATCH_SIZE = 25
 MAX_PROJECT_PAGES = 100
 SUBPROCESS_TIMEOUT = 30
@@ -81,8 +84,21 @@ query($owner: String!, $number: Int!, $fieldName: String!, $cursor: String) {
             __typename
             ... on Issue {
               number
+              state
               repository {
                 nameWithOwner
+              }
+              timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) {
+                nodes {
+                  ... on ClosedEvent {
+                    closer {
+                      __typename
+                      ... on PullRequest {
+                        number
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -168,6 +184,8 @@ class BoardItem:
     issue_number: int
     status_name: Optional[str]
     status_option_id: Optional[str]
+    # Set only for a closed issue whose most recent close came from a PR.
+    closed_by_pr: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -798,6 +816,24 @@ def lookup_project_field(
     )
 
 
+def closing_pr_number(content: Dict[str, Any]) -> Optional[int]:
+    """Return the PR that made the latest close of a still-closed issue."""
+    if content.get("state") != "CLOSED":
+        return None
+    timeline = content.get("timelineItems")
+    nodes = timeline.get("nodes") if isinstance(timeline, dict) else None
+    if not isinstance(nodes, list) or not nodes:
+        return None
+    last = nodes[-1]
+    closer = last.get("closer") if isinstance(last, dict) else None
+    if not isinstance(closer, dict) or closer.get("__typename") != "PullRequest":
+        return None
+    number = closer.get("number")
+    if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+        return None
+    return number
+
+
 def fetch_project_items(
     client: GitHubClient,
     project_owner: str,
@@ -845,6 +881,7 @@ def fetch_project_items(
                 issue_number=issue_number,
                 status_name=status_name if isinstance(status_name, str) and status_name else None,
                 status_option_id=status_option_id if isinstance(status_option_id, str) and status_option_id else None,
+                closed_by_pr=closing_pr_number(content),
             )
         page_info = connection.get("pageInfo") or {}
         if not page_info.get("hasNextPage"):
@@ -1044,8 +1081,15 @@ def run_update(
         ):
             skipped.append(SkippedIssue(issue_num, pr_nums, f"already {project.target_option_name}"))
             continue
-        if item.status_name is None or item.status_name in ELIGIBLE_STATUSES:
+        closed_in_range = (
+            item.status_name == CLOSED_STATUS
+            and item.closed_by_pr is not None
+            and item.closed_by_pr in pr_nums
+        )
+        if item.status_name is None or item.status_name in ELIGIBLE_STATUSES or closed_in_range:
             previous_label = item.status_name if item.status_name is not None else "(unset)"
+            if closed_in_range:
+                previous_label = f"{CLOSED_STATUS} (closed by #{item.closed_by_pr})"
             if config.dry_run:
                 moved.append(MovedIssue(issue_num, pr_nums, previous_label, project.target_option_name))
             else:

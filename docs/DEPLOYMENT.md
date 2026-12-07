@@ -235,8 +235,12 @@ commit range is empty or unusable. Configure `BOARD_STATUS_TOKEN` with
 organization **Projects** read and write permission and repository read access
 to **Pull requests**, **Issues** and **Contents** (the default `GITHUB_TOKEN`
 cannot write organization projects). The job only moves existing board items
-whose **Status** is **Todo**, **In Progress** or unset; it leaves items in any
-other status untouched, never adds issues to the board, never edits issues, and
+whose **Status** is **Todo**, **In Progress** or unset, or is **Done** on a
+closed issue whose latest close came from one of that issue's closing pull
+requests in the range (`dev` is the default branch, so merging the pull
+request closes the issue and the board's "Item closed" workflow sets **Done**
+before the deploy). It leaves items in any other status untouched, never adds
+issues to the board, never edits, closes or reopens issues, and
 uses `continue-on-error: true` so a board failure does not fail a staging
 deploy.
 
