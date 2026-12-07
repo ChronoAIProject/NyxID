@@ -1830,6 +1830,36 @@ async fn raw_attachment_legacy_arguments_and_exact_descriptors_keep_original_par
     u.f.state.db.drop().await.unwrap();
 }
 
+type ObservedFinds = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<bson::Document>)>>>;
+
+/// A second handle to `db` that records every `find` it sends (collection and
+/// projection). Counting through command monitoring is exact, unlike
+/// `system.profile`, which MongoDB may drop records from under load (#2676).
+async fn monitored_finds(db: &mongodb::Database) -> (mongodb::Database, ObservedFinds) {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    let finds = ObservedFinds::default();
+    let observed = finds.clone();
+    let mut options =
+        mongodb::options::ClientOptions::parse(crate::test_utils::selected_test_database_uri())
+            .await
+            .unwrap();
+    options.command_event_handler = Some(EventHandler::callback(move |event| {
+        if let CommandEvent::Started(event) = event
+            && let Ok(collection) = event.command.get_str("find")
+        {
+            let projection = event.command.get_document("projection").ok().cloned();
+            observed
+                .lock()
+                .unwrap()
+                .push((collection.to_owned(), projection));
+        }
+    }));
+    let db = mongodb::Client::with_options(options)
+        .unwrap()
+        .database(db.name());
+    (db, finds)
+}
+
 #[tokio::test]
 async fn raw_attachment_discovery_batches_reads_ignores_flags_and_lookup_failure_keeps_schemas() {
     let u = setup_raw("raw_discovery_compatibility").await;
@@ -1844,54 +1874,37 @@ async fn raw_attachment_discovery_batches_reads_ignores_flags_and_lookup_failure
         .await
         .unwrap();
     let service = loaded(&u, &auth).await;
-    u.f.state.db.run_command(doc! {"profile":2}).await.unwrap();
+    let (db, finds) = monitored_finds(&u.f.state.db).await;
+    let count = |name: &str| {
+        finds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(collection, _)| collection == name)
+            .count()
+    };
     for (chat, services) in [
         (None, std::slice::from_ref(&service)),
         (auth.chat.as_ref(), &[][..]),
     ] {
         assert!(
-            crate::services::raw_attachment_tool::discovery_schemas(&u.f.state.db, chat, services)
+            crate::services::raw_attachment_tool::discovery_schemas(&db, chat, services)
                 .await
                 .unwrap()
                 .is_empty()
         );
     }
-    assert_eq!(
-        u.f.state
-            .db
-            .collection::<bson::Document>("system.profile")
-            .count_documents(doc! {"command.find":{"$exists":true}})
-            .await
-            .unwrap(),
-        0
-    );
+    assert!(finds.lock().unwrap().is_empty());
     let schemas = crate::services::raw_attachment_tool::discovery_schemas(
-        &u.f.state.db,
+        &db,
         auth.chat.as_ref(),
         std::slice::from_ref(&service),
     )
     .await
     .unwrap();
     assert_eq!(schemas.len(), 2);
-    u.f.state.db.run_command(doc! {"profile":0}).await.unwrap();
-    assert_eq!(
-        u.f.state
-            .db
-            .collection::<bson::Document>("system.profile")
-            .count_documents(doc! {"command.find":"feature_flag_overrides"})
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        u.f.state
-            .db
-            .collection::<bson::Document>("system.profile")
-            .count_documents(doc! {"command.find":service_endpoint::COLLECTION_NAME})
-            .await
-            .unwrap(),
-        1
-    );
+    assert_eq!(count("feature_flag_overrides"), 0);
+    assert_eq!(count(service_endpoint::COLLECTION_NAME), 1);
     // Generic discovery never reads the Lark-only attachment-write flag.
     u.f.state.db.collection::<bson::Document>("feature_flag_overrides")
         .update_one(doc!{"flag_key":crate::services::feature_flag_service::ASSISTANT_ATTACHMENT_WRITES_FLAG_KEY},doc!{"$set":{"enabled":"invalid"}}).await.unwrap();
@@ -2309,27 +2322,7 @@ async fn raw_attachment_invalid_contract_is_clear_and_preparation_validates_once
         .find(|e| e.name == "upload_file")
         .unwrap();
     let args = raw_args(&u.attachment_id);
-    use mongodb::event::{EventHandler, command::CommandEvent};
-    let finds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let observed = finds.clone();
-    let mut options =
-        mongodb::options::ClientOptions::parse(crate::test_utils::selected_test_database_uri())
-            .await
-            .unwrap();
-    options.command_event_handler = Some(EventHandler::callback(move |event| {
-        if let CommandEvent::Started(event) = event
-            && let Ok(collection) = event.command.get_str("find")
-        {
-            let projection = event.command.get_document("projection").ok().cloned();
-            observed
-                .lock()
-                .unwrap()
-                .push((collection.to_owned(), projection));
-        }
-    }));
-    let db = mongodb::Client::with_options(options)
-        .unwrap()
-        .database(u.f.state.db.name());
+    let (db, finds) = monitored_finds(&u.f.state.db).await;
     let count = |name: &str| {
         finds
             .lock()
