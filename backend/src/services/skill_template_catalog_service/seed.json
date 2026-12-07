@@ -748,8 +748,8 @@
       "kind": "skill",
       "skill_id": "2c453e30-3cc3-4274-9e3b-0cf94a20e121",
       "name": "metacortex-team-content-full",
-      "version": "1.39",
-      "sha256": "c2945c948bb67a7100804f1636ccaf54d8d256fe9f40e89d9baf68c6087de3b5"
+      "version": "1.40",
+      "sha256": "8723e7861cd0c9f2b3b92713026e083adecce4ed2288556685d40140aafebe63"
     },
     "unbound_reason": null,
     "curated": {
@@ -824,8 +824,8 @@
       "kind": "skill",
       "skill_id": "9be894db-152e-445a-9cfb-a8d1c007e33f",
       "name": "metacortex-team-content-lite",
-      "version": "1.39",
-      "sha256": "121fe258a7726c42440862487c3da328fba40064eb55aee32ceb81609d511f32"
+      "version": "1.40",
+      "sha256": "fc0505b887557a6dcfdfa1dbf8adb937c90429387bf334e2241630e01b5a54df"
     },
     "unbound_reason": null,
     "curated": {
