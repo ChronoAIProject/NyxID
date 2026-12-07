@@ -324,3 +324,40 @@ it("updates roster, detail, and group caches on profile edits and cancels stale 
   });
   view.unmount();
 });
+
+it("leaves other caches under the agent and group prefixes alone when saving a profile or avatar", async () => {
+  const { row } = rosterFixture();
+  const initial = { ...row, name: "mia", display_name: null as string | null, avatar: null };
+  const listKey = nyxBotQueryKeys.agents("owner");
+  const detailKey = nyxBotQueryKeys.agent("owner", row.id);
+  const machineKey = [...listKey, row.id, "machine-access"];
+  const operationsKey = [...listKey, row.id, "operations"];
+  const tasksKey = [...nyxBotQueryKeys.root("owner"), "groups", "crew", "tasks"];
+  const machineAccess = { machines: [{ id: "machine" }] };
+  const operations = { services: [] };
+  const tasks = { tasks: [{ id: "task" }] };
+  client.setQueryData(listKey, { agents: [initial] });
+  client.setQueryData(detailKey, { agent: initial, memory: [], threads: [] });
+  client.setQueryData(machineKey, machineAccess);
+  client.setQueryData(operationsKey, operations);
+  client.setQueryData(tasksKey, tasks);
+  vi.spyOn(nyxBotApi, "updateAgent").mockResolvedValue();
+
+  const profile = renderHook(useUpdateNyxBotAgent, { wrapper });
+  await act(async () => {
+    await profile.result.current.mutateAsync({ id: row.id, display_name: "小秘书" });
+  });
+  const avatar = defaultAvatar(row.id, row.kind);
+  const appearance = renderHook(useUpdateAgentAvatar, { wrapper });
+  await act(async () => {
+    await appearance.result.current.mutateAsync({ id: row.id, avatar });
+  });
+
+  expect(client.getQueryData(detailKey)).toMatchObject({ agent: { display_name: "小秘书", avatar } });
+  expect(client.getQueryData(listKey)).toMatchObject({ agents: [{ display_name: "小秘书", avatar }] });
+  expect(client.getQueryData(machineKey)).toBe(machineAccess);
+  expect(client.getQueryData(operationsKey)).toBe(operations);
+  expect(client.getQueryData(tasksKey)).toBe(tasks);
+  profile.unmount();
+  appearance.unmount();
+});
