@@ -861,7 +861,13 @@ DMs have kind `private`; guild channels and threads have kind `group`. A thread'
 `thread_id` equals its channel ID. The separate relay validation is retained.
 DMs preserve the relay conversation mapping; group members share one partition
 and each thread remains separate. Human owner verification, guests, `members`
-and `reply_mode` all pass through shared admission.
+and `reply_mode` all pass through shared admission. Sender display names pass
+through from `activity.actor.display_name` (and on guild/thread reads, from the
+authenticated Discord message `author.global_name` falling back to
+`author.username`) into private-chat titles, shared-thread attribution, and
+structured turn context alongside the keyed, bot-scoped opaque `sender.id` (see
+[Channel Bot Relay](./CHANNEL_BOT_RELAY.md#callback-acknowledgment)); legacy
+events without a display name fall back to `Discord user …<last 4>`.
 
 For guild messages NyxID makes bounded authenticated reads of the original
 Discord message and channel, and, when needed, the exact reply reference.

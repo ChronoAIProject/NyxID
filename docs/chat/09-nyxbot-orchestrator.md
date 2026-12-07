@@ -1006,8 +1006,14 @@ misfiled group could have set. A bot's chats are threads of their own: each grou
 one thread its members share, and each other person's private chat is one
 thread. The owner's own private chats are the exception (§12b): they continue
 the agent's own thread. Messages in
-a shared thread start with their sender's name, and the agent is told that
-everyone in the chat sees its reply. Chats are recorded in `nyxbot_threads`
+a shared thread start with their sender's name (falling back to
+`{Platform} user …<last 4>` when no usable name remains after sanitization), and
+the agent is told that everyone in the chat sees its reply. Channel turns also
+carry the stable, keyed, bot-scoped opaque `sender.id` alongside editable display names
+so guests with identical names or matching last four ID digits remain
+distinguishable (see
+[Channel Bot Relay](../CHANNEL_BOT_RELAY.md#callback-acknowledgment)). Chats
+are recorded in `nyxbot_threads`
 (kind, title, platform chat and topic IDs, settings). Private chats keep their
 earlier partitions (the gateway conversation, or the direct chat-and-sender
 digest), so their history continues; a group's thread is `chat_` plus a digest
