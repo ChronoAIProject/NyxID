@@ -882,9 +882,13 @@ HTTP 400, `application/json`, no `X-CMA-Response-ID`, and
 after `d05f1671` settles exactly this refusal as `provider_validation_refused`
 and dispatches the partition's next event; the body is valid JSON of at most
 64 KiB, `error_code` is a number, `message` is a string, and neither `code` nor
-`error.code` selects CMA's preceding `invalid_json` branch. Earlier CMA builds
-and other NyxID refusal shapes leave the head `unknown` without a response ID,
-requiring CMA-side resolution. The routed CMA adapter at `01e30c8e` disables
+`error.code` selects CMA's preceding `invalid_json` branch. Unmatched HTTP 400
+refusal shapes in this classifier leave the head `unknown`; HTTP 400
+`invalid_json` and HTTP 429 `conversation_not_ready` are classified separately
+as definite refusals. Older CMA builds without this HTTP 400 validation
+classifier can also leave the NyxID validation refusal `unknown` without a
+response ID. Historical heads already in `unknown` require CMA-side resolution.
+The routed CMA adapter at `01e30c8e` disables
 exact-body re-POST. During rollout, an old NyxID replica can still refuse a new
 notification. See [CMA's dispatcher](https://github.com/ChronoAIProject/cma/blob/01e30c8e9eb9ad2805ea6ba3d03a9a7070499d00/api/crates/cmaeg/src/turns/routed/dispatcher.rs).
 The refusal persists `gateway_native_delivery = "intake_validation_refused"`
