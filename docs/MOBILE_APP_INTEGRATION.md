@@ -12,9 +12,11 @@ This guide is for mobile app developers building the NyxID iOS/Android app. It c
   - [FCM Setup (Android)](#fcm-setup-android)
   - [APNs Setup (iOS)](#apns-setup-ios)
 - [Authentication](#authentication)
+  - [Registration in the browser](#registration-in-the-browser)
   - [Login](#login)
   - [Token Refresh](#token-refresh)
   - [Logout](#logout)
+- [Organization management](#organization-management)
 - [Push Notification Setup](#push-notification-setup)
   - [Platform Setup (FCM / APNs)](#platform-setup-fcm--apns)
   - [Registering a Device Token](#registering-a-device-token)
@@ -145,6 +147,10 @@ At startup, the backend:
 
 The mobile app uses email/password login to obtain a JWT access token and refresh token in the JSON response. The app should store them securely and send the access token in the `Authorization` header on subsequent requests.
 
+### Registration in the browser
+
+When email registration is enabled, **Create account** opens `/register` on the configured NyxID website. The app shows sign-in guidance when the browser closes on iOS or the app returns to the foreground from the browser on Android. The user signs in from the app to establish a native session.
+
 ### Login
 
 ```
@@ -242,6 +248,12 @@ Authorization: Bearer <access_token>
 **Important:** On logout, first deregister this device's push token with `DELETE /api/v1/notifications/devices/current` (body: `platform` and `token`), while the access token is still valid (see [Removing a Device](#removing-a-device)).
 
 ---
+
+## Organization management
+
+In **Account & security**, users can create an organization, join with an invitation code, or select one of their organizations to open its Members page in the browser. Owners and admins can also open Invitations, Role permissions, Approvals, and Settings for that organization. The website and API enforce access using the signed-in account's current role.
+
+After the browser closes on iOS or the app returns to the foreground from the browser on Android, the app reloads the organization's membership data and refreshes the workspace services, agents, and groups queries. The refreshed membership determines the actions shown for the selected organization.
 
 ## Push Notification Setup
 

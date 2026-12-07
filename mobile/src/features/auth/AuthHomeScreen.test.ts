@@ -105,7 +105,7 @@ function setup({
     "expo-web-browser": {
       openBrowserAsync: async (url: string) => {
         registrationUrls.push(url);
-        return { type: "dismiss" };
+        return { type: platform === "android" ? "opened" : "dismiss" };
       },
       openAuthSessionAsync: async (url: string) => {
         socialUrls.push(url);
@@ -235,6 +235,9 @@ function setup({
       KeyboardScrollView: "KeyboardScrollView",
     },
   });
+  harness.mock("../account/useAccountWebsite", harness.load(
+    fileURLToPath(new URL("../account/useAccountWebsite.ts", import.meta.url)),
+  ));
   const { AuthHomeScreen } = harness.load(
     fileURLToPath(new URL("./AuthHomeScreen.tsx", import.meta.url)),
   ) as { AuthHomeScreen: (props: unknown) => Element };
@@ -301,6 +304,10 @@ function setup({
     },
     background: () => {
       for (const listener of appStateListeners) listener("background");
+      harness.flush();
+    },
+    foreground: () => {
+      for (const listener of appStateListeners) listener("active");
       harness.flush();
     },
   };
@@ -536,7 +543,7 @@ test("Create account opens the configured registration page only when registrati
   );
   assert.match(
     textContent(screen.harness.value()),
-    /Registration is not verified by closing the browser/,
+    /Back from the NyxID website/,
   );
   assert.deepEqual(screen.calls, []);
   screen.setEmailEnabled(false);
@@ -547,6 +554,27 @@ test("Create account opens the configured registration page only when registrati
     1,
     "a stale registration action cannot bypass the config gate",
   );
+});
+
+test("Android registration waits for the user to return and leaves sign-in to the app", async (t) => {
+  const screen = setup({ platform: "android" });
+  t.after(screen.harness.unmount);
+  const registration = elements(screen.harness.value()).find(
+    (element) => element.props.accessibilityLabel === "Create account",
+  );
+  assert.ok(registration);
+  registration.props.onPress();
+  await screen.harness.settle();
+  assert.deepEqual(screen.registrationUrls, ["https://nyxid.example/register"]);
+  screen.foreground();
+  await screen.harness.settle();
+  assert.match(textContent(screen.harness.value()), /Complete registration on the NyxID website/);
+  screen.background();
+  screen.foreground();
+  await screen.harness.settle();
+  assert.match(textContent(screen.harness.value()), /Back from the NyxID website/);
+  assert.deepEqual(screen.sessions, []);
+  assert.deepEqual(screen.calls, []);
 });
 
 test("registration-disabled social sign-in still verifies MFA, supports recovery and keeps legal links", async (t) => {

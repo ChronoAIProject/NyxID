@@ -3,7 +3,6 @@ import { useAppLanguage } from "../../i18n/LanguageProvider";
 import { translateApp } from "../../i18n/appTranslation";
 import { useRef, useState } from "react";
 import { Alert } from "react-native";
-import * as WebBrowser from "expo-web-browser";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { SkeletonRows } from "../../components/Skeleton";
 import { Notice } from "../../components/workspace/WorkspaceUI";
@@ -22,6 +21,7 @@ import {
   type AccountSecurityTicket,
 } from "./useAccountSecurityRefresh";
 import { accountWebUrl, ORGANIZATION_WEB_ACTIONS } from "./accountWebHandoff";
+import { useAccountWebsite } from "./useAccountWebsite";
 
 export function AccountOrganizations({
   accountId,
@@ -32,6 +32,7 @@ export function AccountOrganizations({
 }) {
   useAppLanguage();
   const client = useQueryClient();
+  const openWebsite = useAccountWebsite();
   const { isConnected } = useNetworkStatus();
   const key = ["account", "organizations", accountId];
   const orgs = useQuery({
@@ -115,14 +116,14 @@ export function AccountOrganizations({
     setBusy(true);
     setMessage(null);
     try {
-      await WebBrowser.openBrowserAsync(
+      const returned = await openWebsite(
         accountWebUrl(
           getFrontendUrl(),
           `/orgs/${encodeURIComponent(selected.id)}?tab=${tab}`,
         ),
       );
       // Closing the browser is only a return signal. Read live memberships again.
-      if (current()) {
+      if (returned && current()) {
         const listed = await refresh();
         if (current())
           setMessage(() => ({
