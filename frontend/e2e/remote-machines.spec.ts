@@ -882,6 +882,8 @@ for (const featureMode of ["absent", "off"] as const) {
     ).toBeVisible();
     await expect(page.getByRole("tab", { name: "Managed by NyxID" })).toHaveAttribute("aria-selected", "true");
     await expect(page.getByRole("status").filter({ hasText: "Remote Machines are not enabled for this account." })).toBeVisible();
+    await expect(page.getByText("NyxID creates and runs this machine for you.", { exact: true })).toBeVisible();
+    await expect(page.getByText(/Review the workspace and billing terms below/)).toHaveCount(0);
     for (const name of ["This computer", "Remote VM", "Docker"])
       await expect(page.getByRole("tab", { name })).toBeVisible();
     await expect(

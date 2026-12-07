@@ -381,6 +381,7 @@
   "NyxBot and specialist access uses the existing Agent assignment policy. It remains bound to an owner turn; guests cannot use this machine. A grant does not bypass a paused runtime or funding requirement.": "NyxBot and specialist access uses the existing Agent assignment policy. It remains bound to an owner turn; guests cannot use this machine. A grant does not bypass a paused runtime or funding requirement.",
   "NyxBot has owner machine membership. Its capability policy and the live owner-turn gate still apply.": "NyxBot has owner machine membership. Its capability policy and the live owner-turn gate still apply.",
   "NyxBot whole-JSON argument limit:": "NyxBot whole-JSON argument limit:",
+  "NyxID creates and runs this machine for you.": "NyxID creates and runs this machine for you.",
   "NyxID creates and runs this machine for you. Review the workspace and billing terms below.": "NyxID creates and runs this machine for you. Review the workspace and billing terms below.",
   "NyxID hosted": "NyxID hosted",
   "NyxID hosted machine configuration": "NyxID hosted machine configuration",

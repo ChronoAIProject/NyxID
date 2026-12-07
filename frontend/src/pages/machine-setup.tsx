@@ -2,6 +2,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { isEligibleMachineSpecialist } from "@/lib/machine-agent-eligibility";
 import { useAuthStore } from "@/stores/auth-store";
+import { useRemoteMachineAdmission } from "@/hooks/use-remote-machine-admission";
 import { Label, FieldHelp } from "@/components/ui/label";
 import { RemoteMachineCreate } from "@/components/machines/remote-machine-create";
 import { MachineSeparationSupport } from "@/components/shared/machine-isolation";
@@ -100,6 +101,7 @@ function MachineSetupContent() {
     where?: "hosted" | MachineChoices["where"];
   };
   const navigate = useNavigate();
+  const remoteAdmission = useRemoteMachineAdmission();
   const initialSelfHostedWhere: MachineChoices["where"] | undefined =
     search.where === "this_computer" ||
     search.where === "vm" ||
@@ -278,7 +280,9 @@ function MachineSetupContent() {
       <div className="space-y-1">
         {!hosted && <h2 className="type-card-title">{organizationOwned ? translateUi("Organization connection") : translateUi("Personal connection")}</h2>}
         <p className="text-14 text-muted-foreground">{hosted
-          ? translateUi("NyxID creates and runs this machine for you. Review the workspace and billing terms below.")
+          ? remoteAdmission
+            ? translateUi("NyxID creates and runs this machine for you. Review the workspace and billing terms below.")
+            : translateUi("NyxID creates and runs this machine for you.")
           : {
               this_computer: translateUi("Connect this computer by running the setup command on it."),
               vm: translateUi("Connect a VM you already manage by running the setup command inside it."),

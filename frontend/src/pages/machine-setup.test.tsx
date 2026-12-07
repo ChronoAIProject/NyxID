@@ -339,6 +339,8 @@ it("keeps Managed by NyxID first and selected on a fresh page when hosted creati
   const tabs = screen.getAllByRole("tab");
   expect(tabs[0]).toHaveAccessibleName("Managed by NyxID");
   expect(tabs[0]).toHaveAttribute("data-state", "active");
+  expect(screen.getByText("NyxID creates and runs this machine for you.")).toBeVisible();
+  expect(screen.queryByText(/Review the workspace and billing terms below/)).not.toBeInTheDocument();
   expect(screen.getByRole("status")).toHaveTextContent("Remote Machines are not enabled for this account.");
   expect(mock.quote).not.toHaveBeenCalled();
   expect(mock.createRemote).not.toHaveBeenCalled();
