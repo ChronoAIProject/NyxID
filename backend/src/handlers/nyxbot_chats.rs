@@ -200,7 +200,7 @@ fn without_owner_mark(text: &str) -> String {
 /// kept on one line, so no one can pass for the owner.
 /// A person's name as shared threads show it: one line, without the marks
 /// NyxID uses for attribution (`(owner)`, `Name:`).
-fn plain_name(name: &str) -> Option<String> {
+pub(super) fn plain_name(name: &str) -> Option<String> {
     let name = name
         .chars()
         .map(|c| {

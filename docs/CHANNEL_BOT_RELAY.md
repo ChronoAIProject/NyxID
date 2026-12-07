@@ -1670,9 +1670,19 @@ canonical, `identity.channel_bot_id` is the stable internal Bot identity, and
 `identity.bot_username` is the current platform username/mailbox address when
 available. Usernames remain complete through 1,024 bytes; oversized values are
 omitted with `bot_username_omitted=true`. Editable labels/names are JSON-escaped
-display data bounded to 80 characters before encoding. Conversation kind, follow
-status, verified sender kind/classification and original-message eligibility are
-separate structured fields. This context grants no authority or ACL changes.
+display data bounded to 80 characters before encoding; control characters are
+removed from `display.sender_name` and whitespace is collapsed. On Discord
+(Gateway messages, interactions, and native gateway intake), sender display
+names prefer `global_name` and fall back to `username`; per-guild `member.nick`
+is not used. Conversation kind, follow
+status, verified sender kind/classification, original-message eligibility, and
+optional `sender.id` are separate structured fields. When available,
+`sender.id` is a stable, keyed, bot-scoped opaque value (`sender_<24 hex>`) so
+two senders sharing a display name or the same last four ID digits stay
+distinguishable without exposing raw platform user IDs. Contexts without
+`sender_id` (legacy rows or when the key is unavailable) omit `sender.id` and
+its guidance sentence; Meta async-watch lineage clears `sender_id` alongside
+display labels. This context grants no authority or ACL changes.
 
 An optional `source_message` contains the original native `platform_message_id`
 and `platform_chat_id`, with `platform_thread_id` when a native thread/topic is
