@@ -711,12 +711,23 @@ export const assistantAgentCreatedSchema = z.object({
 });
 
 export const ASSISTANT_AGENT_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
+export const ASSISTANT_AGENT_RESERVED_NAMES: ReadonlySet<string> = new Set([
+  "user",
+  "nyxbot",
+  "nyxid",
+  "owner",
+  "system",
+]);
 const agentName = z
   .string()
   .trim()
   .regex(
     ASSISTANT_AGENT_NAME,
-    "Use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit",
+    "Use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit. Use Display name for other characters or spaces.",
+  )
+  .refine(
+    (value) => !ASSISTANT_AGENT_RESERVED_NAMES.has(value),
+    "That @handle is reserved. Choose another name.",
   );
 const agentDescription = z
   .string()

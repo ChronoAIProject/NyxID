@@ -3,7 +3,7 @@ import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
-import { nyxBotQueryKeys, useConnectNyxBotChannel, useRetryNyxBotChannelGateway, useCreateNyxBotAgent, useNyxBotAgents, useNyxAgentModels, useUpdateAgentAvatar, useUpdateNyxBotSettings, useNyxBotOrgLimits } from "./use-nyxbot-agents";
+import { nyxBotQueryKeys, useConnectNyxBotChannel, useRetryNyxBotChannelGateway, useCreateNyxBotAgent, useNyxBotAgents, useNyxAgentModels, useUpdateAgentAvatar, useUpdateNyxBotAgent, useUpdateNyxBotSettings, useNyxBotOrgLimits } from "./use-nyxbot-agents";
 import { nyxAgentSettingsSchema, type NyxAgentSettings } from "@/schemas/assistant-nyxagent";
 import { useNyxAgentLive } from "./use-nyxagent-live";
 import { resetNyxAgentLiveForTests } from "@/lib/assistant/nyxagent-live";
@@ -281,5 +281,46 @@ it("keeps the prior appearance when a write fails or its response belongs to the
   await act(async()=>{finish();await rejected;});
   expect(client.getQueryData(key)).toEqual(before);
   expect(client.getQueryData(nyxBotQueryKeys.agents("other-owner"))).toBeUndefined();
+  view.unmount();
+});
+
+it("updates roster, detail, and group caches on profile edits and cancels stale reads", async () => {
+  const { row } = rosterFixture();
+  const initial = { ...row, name: "mia", display_name: null as string | null };
+  const listKey = nyxBotQueryKeys.agents("owner");
+  const detailKey = nyxBotQueryKeys.agent("owner", row.id);
+  const groupKey = [...nyxBotQueryKeys.root("owner"), "groups", "list"];
+  const messagesKey = [...nyxBotQueryKeys.root("owner"), "groups", "messages", "crew"];
+  const beforeList = { agents: [initial], destroyed_truncated: false, limits: { max_live_subagents: 8 } };
+  client.setQueryData(listKey, beforeList);
+  client.setQueryData(detailKey, { agent: initial, memory: [], threads: [] });
+  client.setQueryData(groupKey, [{ id: "crew", members: [initial], name: "Team" }]);
+  client.setQueryData(messagesKey, { group: { id: "crew", members: [initial] }, messages: [{ seq: 1, agent: initial }], before_seq: 1 });
+
+  let finishOldRead!: (value: typeof beforeList) => void;
+  const oldRead = client
+    .fetchQuery({
+      queryKey: listKey,
+      queryFn: () => new Promise<typeof beforeList>((resolve) => { finishOldRead = resolve; }),
+    })
+    .catch(() => undefined);
+
+  vi.spyOn(nyxBotApi, "updateAgent").mockResolvedValue();
+  const view = renderHook(useUpdateNyxBotAgent, { wrapper });
+  await act(async () => {
+    await view.result.current.mutateAsync({ id: row.id, name: "mia-2", display_name: "小秘书" });
+  });
+  await act(async () => {
+    finishOldRead(beforeList);
+    await oldRead;
+  });
+
+  expect(client.getQueryData(listKey)).toMatchObject({ agents: [{ id: row.id, name: "mia-2", display_name: "小秘书" }] });
+  expect(client.getQueryData(detailKey)).toMatchObject({ agent: { id: row.id, name: "mia-2", display_name: "小秘书" } });
+  expect(client.getQueryData(groupKey)).toMatchObject([{ members: [{ id: row.id, name: "mia-2", display_name: "小秘书" }] }]);
+  expect(client.getQueryData(messagesKey)).toMatchObject({
+    group: { members: [{ id: row.id, name: "mia-2", display_name: "小秘书" }] },
+    messages: [{ seq: 1, agent: { id: row.id, name: "mia-2", display_name: "小秘书" } }],
+  });
   view.unmount();
 });
