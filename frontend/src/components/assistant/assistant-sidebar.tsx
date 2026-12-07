@@ -759,15 +759,7 @@ function AgentRow({
               agent.status === "destroyed" && "opacity-50",
             )}
           >
-            <span
-              className={cn(
-                // -my-1/py-1 grow the masked box past the avatar, so the fade
-                // never clips the status dot that overhangs it.
-                "-my-1 flex min-w-0 flex-1 items-center gap-2.5 py-1",
-                hasMenu && "[@media(hover:none)]:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))] group-hover:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))]",
-                menuOpen && TITLE_FADE,
-              )}
-            >
+            <span className="-my-1 flex min-w-0 flex-1 items-center gap-2.5 py-1">
               <span className="relative flex shrink-0">
                 <AgentAvatar agent={agent} size="sm" mood={activity} />
                 {nyxbot || (activity && activity !== "idle") ? null : (
@@ -781,6 +773,12 @@ function AgentRow({
                   />
                 )}
               </span>
+              {/* Keep the avatar outside the text fade's compositing layer. */}
+              <span className={cn(
+                "flex min-w-0 flex-1 items-center gap-2.5",
+                hasMenu && "[@media(hover:none)]:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))] group-hover:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))]",
+                menuOpen && TITLE_FADE,
+              )}>
               <span className="flex min-w-0 flex-1 items-center gap-1">
                 <span className="min-w-0 truncate">{name}</span>
                 {!threadsColumn ? <ChevronRight
@@ -806,6 +804,7 @@ function AgentRow({
                   {pending}
                 </span>
               ) : null}
+              </span>
             </span>
           </button>
         </HandleTooltip>

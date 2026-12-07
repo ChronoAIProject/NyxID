@@ -51,6 +51,16 @@ test.describe("assistant sidebar navigation", () => {
         if (avatarNode) expect(await avatarNode.evaluate(node => node.isConnected)).toBe(true);
       }
       await nyxbot.hover();
+      if (avatarNode) {
+        expect(await avatarNode.evaluate(node => {
+          const masks: string[] = [];
+          for (let element: Element | null = node; element && !element.hasAttribute("data-agent-id"); element = element.parentElement) {
+            const mask = getComputedStyle(element).maskImage;
+            if (mask && mask !== "none") masks.push(mask);
+          }
+          return masks;
+        })).toEqual([]);
+      }
       await page.getByRole("button", { name: "Options for NyxBot", exact: true }).click();
       await expect(page.getByRole("menuitem", { name: "New chat", exact: true })).toBeVisible();
       await page.keyboard.press("Escape");
