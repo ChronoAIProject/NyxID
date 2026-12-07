@@ -29,6 +29,8 @@ const liveEventSchema = z.discriminatedUnion("type", [
     parent_id: z.string().nullable(), conversation_id: z.string().nullable() }),
   /** A notification row was created, coalesced or read; identifiers only. */
   z.object({ type: z.literal("notification"), id: z.string() }),
+  /** An approval request affecting this user changed status; metadata only. */
+  z.object({ type: z.literal("approvals") }),
   z.object({ type: z.literal("resync") }),
 ]);
 export type NyxAgentLiveEvent = z.infer<typeof liveEventSchema>;

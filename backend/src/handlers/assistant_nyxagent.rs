@@ -1154,6 +1154,8 @@ pub struct ChatApprovalResponse {
     service_slug: String,
     service_name: String,
     summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presentation: Option<crate::services::approval_presentation::ApprovalPresentation>,
     approval_mode: crate::models::service_approval_config::ApprovalMode,
     agent_key_prefix: String,
     created_at: DateTime<Utc>,
@@ -1169,6 +1171,7 @@ impl From<engine::ChatApproval> for ChatApprovalResponse {
             service_slug: row.service_slug,
             service_name: row.service_name,
             summary: row.summary,
+            presentation: row.presentation,
             approval_mode: row.approval_mode,
             agent_key_prefix: row.agent_key_prefix,
             created_at: row.created_at,
@@ -3110,6 +3113,9 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
                 }
                 Ok(LiveEvent::Notification { id, user_id: owner }) if owner == user_id => {
                     ("notification", json!({"type": "notification", "id": id}))
+                }
+                Ok(LiveEvent::Approvals { user_id: owner }) if owner == user_id => {
+                    ("approvals", json!({"type": "approvals"}))
                 }
                 Ok(LiveEvent::Resync) | Err(broadcast::error::RecvError::Lagged(_)) => {
                     ("resync", json!({"type": "resync"}))

@@ -11,6 +11,7 @@ import { AssistantButton } from "../ui/button";
 import { ASSISTANT_BOX } from "../ui/surfaces";
 import type { ApprovalKind } from "@/lib/assistant/approvals";
 import { cn } from "@/lib/utils";
+import { formatApprovalHeadline } from "@/lib/approval-labels";
 import type {
   ApprovalCardContentBlock,
   ApprovalDecision,
@@ -171,7 +172,7 @@ const DECIDED_STYLE: Record<
 };
 
 function DecidedIcon({ decision }: { readonly decision: ApprovalDecision }) {
-  const className = cn("size-4 shrink-0", DECIDED_STYLE[decision].icon);
+  const className = cn("mt-0.5 size-3.5 shrink-0", DECIDED_STYLE[decision].icon);
   switch (decision) {
     case "approved":
       return <Check aria-hidden className={className} />;
@@ -182,6 +183,43 @@ function DecidedIcon({ decision }: { readonly decision: ApprovalDecision }) {
     case "cancelled":
       return <Ban aria-hidden className={className} />;
   }
+}
+
+function AgentNoteLine({
+  note,
+  className,
+}: {
+  readonly note: string;
+  readonly className?: string;
+}) {
+  const { t: translateUi } = useCardTranslation();
+  return (
+    <p className={className ?? "mt-1.5 type-secondary text-faint"}>
+      <span className="font-medium text-muted-foreground">{translateUi("Agent's note")}</span>
+      {": "}
+      <span className="break-words">{note}</span>
+    </p>
+  );
+}
+
+function RawRequestDetails({
+  rawRequest,
+  className,
+}: {
+  readonly rawRequest: string;
+  readonly className?: string;
+}) {
+  const { t: translateUi } = useCardTranslation();
+  return (
+    <details className={className ?? "mt-2"}>
+      <summary className="inline-flex min-h-6 cursor-pointer select-none items-center gap-1 type-secondary text-faint hover:text-foreground">
+        {translateUi("Details")}
+      </summary>
+      <code className="mt-1 block break-all rounded-lg border border-line bg-overlay px-2.5 py-1.5 font-mono text-12 text-muted-foreground">
+        {rawRequest}
+      </code>
+    </details>
+  );
 }
 
 function ReviewLink({ href }: { readonly href: string }) {
@@ -196,37 +234,76 @@ function ReviewLink({ href }: { readonly href: string }) {
   );
 }
 
-function DecidedCard({ block, onRequestAgain, disabled, variant }: { readonly block: ApprovalCardContentBlock; readonly onRequestAgain?: () => void; readonly disabled?: boolean; readonly variant: ApprovalCardVariant }) {
+function DecidedCard({
+  block,
+  onRequestAgain,
+  disabled,
+  reviewPath,
+}: {
+  readonly block: ApprovalCardContentBlock;
+  readonly onRequestAgain?: () => void;
+  readonly disabled?: boolean;
+  readonly reviewPath?: string;
+}) {
   const { t: translateUi, language } = useCardTranslation();
-  const pinned = usePinnedDecisionCard();
   const decision = block.decision;
   if (decision === null) return null;
   const style = DECIDED_STYLE[decision];
+  const headline = formatApprovalHeadline({
+    serviceName: block.service_name,
+    presentation: block.presentation,
+    fallback: approvalBody(block, translateUi),
+  });
+  const rawRequest = block.presentation?.raw_request?.trim() || null;
+  const agentNote = block.presentation?.agent_note?.trim() || null;
+  const showNothingSent =
+    decision === "denied" ||
+    (decision === "expired" && block.approval_mode === "per_request");
 
   return (
-    <section lang={language} className={pinned ? "p-4" : cardFrame(variant)}>
-      <div className="flex flex-wrap items-center gap-2 type-body-strong text-foreground">
+    <div lang={language} role="status" className="max-w-[560px] space-y-1.5">
+      <p className="flex items-start gap-1.5 type-secondary text-muted-foreground">
         <DecidedIcon decision={decision} />
-        <span>{translateUi(style.title)}</span>
-        {block.decision_channel && (
-          <span className="ml-auto rounded-full bg-overlay-strong px-2 py-0.5 type-badge text-muted-foreground">
-            {translateUi("via {{channel}}", { channel: block.decision_channel })}
-          </span>
-        )}
-      </div>
-      <p className="mt-2 break-words type-body text-muted-foreground">
-        {approvalBody(block, translateUi)}
+        <span className="min-w-0 flex-1 break-words">
+          <span className="font-medium text-foreground">{translateUi(style.title)}</span>
+          {" · "}
+          <span>{headline}</span>
+          {block.decision_channel ? (
+            <>
+              {" · "}
+              <span className="text-faint">
+                {translateUi("via {{channel}}", { channel: block.decision_channel })}
+              </span>
+            </>
+          ) : null}
+          {showNothingSent ? (
+            <>
+              {" · "}
+              <span className="text-faint">{translateUi("Nothing was sent.")}</span>
+            </>
+          ) : null}
+          {reviewPath ? (
+            <>
+              {" · "}
+              <a
+                className="rounded-sm text-violet-deep underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
+                href={reviewPath}
+              >
+                {translateUi("Open Approvals")}
+              </a>
+            </>
+          ) : null}
+        </span>
       </p>
-      {(decision === "denied" || (decision === "expired" && block.approval_mode === "per_request")) && (
-        <p className="mt-1.5 type-secondary text-faint">{translateUi("Nothing was sent.")}</p>
-      )}
-      {decision === "expired" && onRequestAgain && (
-        <div className="mt-3">
+      {agentNote ? <AgentNoteLine note={agentNote} className="pl-5 type-secondary text-faint" /> : null}
+      {rawRequest ? <RawRequestDetails rawRequest={rawRequest} className="pl-5" /> : null}
+      {decision === "expired" && onRequestAgain ? (
+        <div className="pl-5">
           <AssistantButton variant="quiet" disabled={disabled} onClick={onRequestAgain}>
             <RotateCcw aria-hidden />{translateUi("Ask for a new confirmation")}</AssistantButton>
         </div>
-      )}
-    </section>
+      ) : null}
+    </div>
   );
 }
 
@@ -332,14 +409,26 @@ function LegacyApprovalCard({
   }
 
   if (block.decision !== null) {
-    return <div className="space-y-2">
-      <DecidedCard block={block} onRequestAgain={onRequestAgain} disabled={disabled} variant={variant} />
-      {reviewPath ? <ReviewLink href={reviewPath} /> : null}
-    </div>;
+    return (
+      <DecidedCard
+        block={block}
+        onRequestAgain={onRequestAgain}
+        disabled={disabled}
+        reviewPath={reviewPath}
+      />
+    );
   }
   if (block.decision_submission) {
     return <SubmittedCard block={block} variant={variant} />;
   }
+
+  const headline = formatApprovalHeadline({
+    serviceName: block.service_name,
+    presentation: block.presentation,
+    fallback: approvalBody(block, translateUi),
+  });
+  const rawRequest = block.presentation?.raw_request?.trim() || null;
+  const agentNote = block.presentation?.agent_note?.trim() || null;
 
   const remainingMs = new Date(block.expires_at).getTime() - now;
   const expired = remainingMs <= 0;
@@ -365,8 +454,10 @@ function LegacyApprovalCard({
         <TimeLeft label={remainingLabel(translateUi, remainingMs, perRequest)} urgent={urgent} />
       </div>
       <h3 className={cn("break-words text-foreground", page ? "mt-4 type-assistant-request-title" : "mt-2.5 type-assistant-request-title-compact")}>
-        {approvalBody(block, translateUi)}
+        {headline}
       </h3>
+      {agentNote ? <AgentNoteLine note={agentNote} /> : null}
+      {rawRequest ? <RawRequestDetails rawRequest={rawRequest} /> : null}
       <p className={cn("break-words text-muted-foreground", page ? "mt-2 type-chat-message" : "mt-1.5 text-15")}>
         {block.approval_mode === "grant"
           ? translateUi("Approving also allows repeat {{service}} writes for the next {{duration}} without asking again.", {
@@ -374,7 +465,7 @@ function LegacyApprovalCard({
             })
           : translateUi("Per-request approval: this OK covers only this request.")}
       </p>
-      <Facts block={block} serviceName={serviceName} requester={page ? who : null} kind={kind} variant={variant} />
+      <Facts block={block} serviceName={serviceName ?? block.service_name} requester={page ? who : null} kind={kind} variant={variant} />
       {reviewPath ? <div className="mb-3.5"><ReviewLink href={reviewPath} /></div> : null}
   </>;
   const actions = <div className="flex flex-wrap items-center gap-2">
@@ -400,9 +491,9 @@ function LegacyApprovalCard({
           )}{translateUi("Deny")}</AssistantButton>
         {!expired && <span className="type-body text-faint">{translateUi("Nothing happens until you decide.")}</span>}
       </div>;
-  if (pinned && (block.body.length > 160 || block.body.split("\n").length > 3)) {
+  if (pinned && (headline.length > 160 || headline.split("\n").length > 3)) {
     return <DecisionReview title={translateUi("Approval required")} busy={busy || disabled} actions={actions} onDeny={() => void decide(false)}
-      summary={<p className="line-clamp-2 break-words">{block.body}</p>}
+      summary={<p className="line-clamp-2 break-words">{headline}</p>}
     >{content}</DecisionReview>;
   }
   return <section lang={language} aria-label={translateUi("Approval required")} className={pinned ? "p-4" : cardFrame(variant)}>

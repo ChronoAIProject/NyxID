@@ -1202,12 +1202,16 @@ function NyxAgentThreadPage() {
         block={{
           type: "approval_card", block_id: `nyxagent-approval:${approval.id}`,
           approval_request_id: approval.id, execution_proposal: approval.execution_proposal,
-          body: `${approval.service_name}: ${approval.summary}`, service_slug: approval.service_slug,
+          body: `${approval.service_name}: ${approval.summary}`,
+          service_slug: approval.service_slug,
+          service_name: approval.service_name,
+          presentation: approval.presentation ?? undefined,
           agent_key_prefix: approval.agent_key_prefix, approval_mode: approval.approval_mode,
           grant_duration_sec: null, expires_at: approval.expires_at,
           decision: approval.status === "approved" ? "approved" : approval.status === "rejected" ? "denied" : approval.status === "expired" ? "expired" : null,
           decision_channel: null,
         }}
+        serviceName={approval.service_name}
         reviewPath={approval.review_path}
         onRequestAgain={!chat.isStreaming && !destroyed ? () => requestConfirmationAgain(approval.id, "proxy approval") : undefined}
         onDecide={(approved) => chat.decideApproval(approval.id, approved)}
@@ -1550,7 +1554,7 @@ function NyxAgentThreadPage() {
                   (row) => message.id === `nyxagent-approval:${row.id}`,
                 );
                 if (approval) {
-                  return renderDecision({ id: `approval:${approval.id}`, kind: "approval", request: approval });
+                  return <div className="ml-[30px]">{renderDecision({ id: `approval:${approval.id}`, kind: "approval", request: approval })}</div>;
                 }
                 const acknowledgement = chat.acknowledgements.find(
                   (row) => message.id === `nyxagent-acknowledgement:${row.id}`,
