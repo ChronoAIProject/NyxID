@@ -59,8 +59,15 @@ export const machineUpdateSchema = z.object({
 });
 export type MachineNode = z.infer<typeof machineNodeSchema>;
 export type MachineUpdate = z.infer<typeof machineUpdateSchema>;
+export const hostedMachineSummary = z.object({
+  node_id: z.string().min(1),
+  name: z.string().optional(),
+  sandbox_name: z.string().optional(),
+  resource_state: z.string().optional(),
+});
 export type MachineInventory = {
   nodes: MachineNode[];
+  hosted: z.infer<typeof hostedMachineSummary>[];
   updates: MachineUpdate[];
   userId: string;
   features: string[];
@@ -90,6 +97,11 @@ export function machineWebPath(machine?: string, tab?: "logins") {
   if (machine) query.set("machine", machine);
   if (tab) query.set("tab", tab);
   return `/assistant/machines${query.size ? `?${query}` : ""}`;
+}
+
+export function savedLoginWebPath(id?: string) {
+  const path = machineWebPath(undefined, "logins");
+  return id === undefined ? path : `${path}&login=${encodeURIComponent(id)}`;
 }
 
 export const SINGLE_USER_SHELL_WARNING =

@@ -301,7 +301,12 @@ function MachinesContent() {
           </div>
         </TabsContent>
         <TabsContent value="logins" className="mt-6">
-          <SavedLoginsPage />
+          <SavedLoginsPage
+            loginId={search.login}
+            onCloseLinkedLogin={() =>
+              void navigate({ to: "/assistant/machines", search: { tab: "logins" }, replace: true })
+            }
+          />
         </TabsContent>
       </Tabs>
       <Sheet

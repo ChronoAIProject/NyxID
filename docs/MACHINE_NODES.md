@@ -23,6 +23,8 @@ For hosted machines the current profile has 2 vCPU, 2 GiB RAM and a 20 GiB persi
 
 For a new setup from **Add a machine**, **Managed by NyxID** opens first by default when hosted creation is enabled for the account (or **This computer** otherwise) and starts with **Browser** only. Self-hosted options (**This computer**, **Remote VM** and **Docker**) open with all tools off; personal and organization connections require you to select at least one tool before generating the setup command. Enable **Commands**, **Files** or **Computer** when the task requires those permissions. Neither flow assigns a specialist by default. A saved setup or creation retry uses the choices in its original request.
 
+In the mobile app, **Machines** opens Web setup for pairing and, when hosted creation is enabled, for adding a hosted machine. Hosted rows show the latest reported lifecycle state and open the selected machine's Web detail for pause, resume, deletion, operation progress and owner confirmations. The app refreshes inventory after the Web handoff and when it regains focus.
+
 For a self-hosted machine, select **Browser** if the agent will visit websites. Choose **Automatic** or **Require separated workspaces and browsers** to require confirmed host support. **Explicit shared legacy access** requires acknowledging the shared OS user and workspace. Select **Create my setup command** and run the single-use command on the intended host within 15 minutes. When the node connects, use **Open machine settings** or **Review machine separation** in setup progress to open that machine.
 
 ### What you can change after setup
@@ -804,6 +806,7 @@ machine's disk. Owner takeover (D15) stays available for everything else.
   - Secrets are write-only: the API never returns them, only the label,
     origins, a masked username hint and whether a password and TOTP are set.
   - Replacement is atomic.
+  - The mobile Saved logins list opens the Web add flow. A login's native detail opens its exact Web replacement form after checking that the current person can manage it. The native list and detail read metadata again after returning from the browser.
   - Deleting the owner purges the owner's saved logins.
   - Secret-bearing structs have redacted `Debug` and use `Zeroizing`.
 - **Who may use a login.** NyxBot may use all the owner's saved logins.

@@ -21,12 +21,16 @@ function setup(pages: unknown[]) {
   ) as unknown as typeof import("./machinesApi");
   return { ...api, paths };
 }
-test("hosted discovery reads every cursor before returning excluded node IDs", async () => {
+test("hosted discovery follows all pages and returns only inventory metadata", async () => {
   const api = setup([
-    { machines: [{ node_id: "a" }], next_cursor: "next&cursor" },
+    { machines: [{ node_id: "a", name: "reviewed-machine", resource_state: "paused", other: "ignored" }], next_cursor: "next&cursor" },
     { machines: [{ node_id: "b" }], next_cursor: null },
   ]);
-  assert.deepEqual(Array.from(await api.readHostedMachineIds()), ["a", "b"]);
+  const rows = await api.readHostedMachines();
+  assert.deepEqual(Array.from(rows, (row) => row.node_id), ["a", "b"]);
+  assert.equal(rows[0]?.name, "reviewed-machine");
+  assert.equal(rows[0]?.resource_state, "paused");
+  assert.ok(!("other" in rows[0]!));
   assert.ok(api.paths[1]!.includes("cursor=next%26cursor"));
 });
 test("partial or looping hosted discovery cannot expose management controls", async () => {
@@ -37,7 +41,7 @@ test("partial or looping hosted discovery cannot expose management controls", as
       { machines: [], next_cursor: "loop" },
     ],
   ]) {
-    await assert.rejects(setup(pages).readHostedMachineIds());
+    await assert.rejects(setup(pages).readHostedMachines());
   }
 });
 
@@ -52,7 +56,7 @@ test("owner policy writes revalidate ownership and refuse concurrent policy chan
   });
   api.machinesApi.authorizedNode = async () => ({
     node: { ...original, machine_confirm: "all" },
-    inventory: { nodes: [], updates: [], userId: "me", features: [] },
+    inventory: { nodes: [], hosted: [], updates: [], userId: "me", features: [] },
   });
   await assert.rejects(
     api.machinesApi.policy(original, {
@@ -78,7 +82,7 @@ test("an account or route guard changing during authority read prevents dispatch
     current = false;
     return {
       node: original,
-      inventory: { nodes: [], updates: [], userId: "me", features: [] },
+      inventory: { nodes: [], hosted: [], updates: [], userId: "me", features: [] },
     };
   };
   await assert.rejects(
@@ -137,6 +141,7 @@ test("update confirmation cannot silently target a newly offered version", async
     node: original,
     inventory: {
       nodes: [original],
+      hosted: [],
       updates: [update],
       userId: "me",
       features: [],

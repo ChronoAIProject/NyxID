@@ -4,6 +4,7 @@ import { getAuthEpoch } from "../auth/authEpoch";
 
 import {
   machineNodeSchema,
+  hostedMachineSummary,
   machineOrgSchema,
   machineUpdateSchema,
   manageableMachines,
@@ -31,12 +32,12 @@ function writeGuard(current?: () => boolean) {
 }
 
 const hostedPage = z.object({
-  machines: z.array(z.object({ node_id: z.string() })),
+  machines: hostedMachineSummary.array(),
   next_cursor: z.string().nullable(),
 });
 
-export async function readHostedMachineIds(signal?: AbortSignal) {
-  const ids = new Set<string>();
+export async function readHostedMachines(signal?: AbortSignal) {
+  const machines = new Map<string, z.infer<typeof hostedMachineSummary>>();
   const cursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < 100; page++) {
@@ -45,8 +46,8 @@ export async function readHostedMachineIds(signal?: AbortSignal) {
     const result = hostedPage.parse(
       await requestJson(`/remote-machines?${query}`, { signal }),
     );
-    result.machines.forEach((row) => ids.add(row.node_id));
-    if (result.next_cursor === null) return ids;
+    for (const row of result.machines) machines.set(row.node_id, row);
+    if (result.next_cursor === null) return [...machines.values()];
     if (!result.next_cursor || cursors.has(result.next_cursor))
       throw new MachineReviewRequired(
         "Hosted machine discovery is incomplete. Open Machines on the web.",
@@ -189,12 +190,12 @@ export const machinesApi = {
     );
   },
   async inventory(signal?: AbortSignal): Promise<MachineInventory> {
-    const [rawNodes, rawOrgs, rawUser, hostedIds, rawUpdates] =
+    const [rawNodes, rawOrgs, rawUser, hosted, rawUpdates] =
       await Promise.all([
         requestJson("/nodes", { signal }),
         requestJson("/orgs", { signal }),
         requestJson("/users/me", { signal }),
-        readHostedMachineIds(signal),
+        readHostedMachines(signal),
         requestJson("/machines/updates", { signal }),
       ]);
     const nodes = z
@@ -212,7 +213,8 @@ export const machinesApi = {
       })
       .parse(rawUser);
     return {
-      nodes: manageableMachines(nodes, orgs, hostedIds, user.id),
+      nodes: manageableMachines(nodes, orgs, new Set(hosted.map((row) => row.node_id)), user.id),
+      hosted,
       updates: machineUpdateSchema.array().parse(rawUpdates),
       userId: user.id,
       features: user.capabilities?.enabled_features ?? [],

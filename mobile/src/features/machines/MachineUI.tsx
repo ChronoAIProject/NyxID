@@ -4,6 +4,7 @@ import { translateApp } from "../../i18n/appTranslation";
 import { useEffect, useRef, useState } from "react";
 import { Alert, AppState } from "react-native";
 import { useIsFocused } from "@react-navigation/native";
+import { useQueryClient } from "@tanstack/react-query";
 import * as WebBrowser from "expo-web-browser";
 import { z } from "zod";
 import { useNetworkStatus } from "../../hooks/useNetworkStatus";
@@ -14,6 +15,8 @@ import { getFrontendUrl } from "../../lib/env";
 
 export const machineKeys = (epoch: number) =>
   ["workspace", "machines", epoch] as const;
+export const cloudSandboxKey = (epoch: number) =>
+  [...machineKeys(epoch), "cloud-sandboxes"] as const;
 export function machineError(cause: unknown) {
   if (cause instanceof ApiError)
     return (cause.reason ? translateApp("{{message}} (code {{code}}, {{reason}})", { message: cause.message, code: cause.errorCode, reason: cause.reason }) : translateApp("{{message}} (code {{code}})", { message: cause.message, code: cause.errorCode}));
@@ -29,6 +32,30 @@ export async function openMachineWeb(path: string) {
   await WebBrowser.openBrowserAsync(
     `${getFrontendUrl().replace(/\/$/, "")}${path}`,
   );
+}
+
+export function useMachineWebHandoff(runtime: ReturnType<typeof useMachineRuntime>) {
+  const client = useQueryClient();
+  const opening = useRef(false);
+  const [error, setError] = useLocalizedState<string>();
+  async function open(path: string) {
+    if (opening.current || !runtime.current()) return;
+    opening.current = true;
+    setError(undefined);
+    try {
+      await openMachineWeb(path);
+      // iOS resolves on close. On Android, returning to the foreground also
+      // re-enables the stale queries through useMachineRuntime.
+      if (runtime.current()) {
+        await client.invalidateQueries({ queryKey: machineKeys(runtime.epoch) });
+      }
+    } catch (cause) {
+      if (runtime.current()) setError(() => machineError(cause));
+    } finally {
+      opening.current = false;
+    }
+  }
+  return { open, error };
 }
 
 export function useMachineRuntime() {

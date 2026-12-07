@@ -55,3 +55,9 @@ it("allows known setup modes without propagating an arbitrary mode", () => {
     "unknown",
   );
 });
+
+it("keeps only a valid login selection on the saved logins tab", () => {
+  expect(parseMachinesSearch({ tab: "logins", login: "fixture-login" }).login).toBe("fixture-login");
+  expect(parseMachinesSearch({ tab: "logins", login: "../fixture" }).login).toBeUndefined();
+  expect(parseMachinesSearch({ login: "fixture-login" }).login).toBeUndefined();
+});

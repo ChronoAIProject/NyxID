@@ -918,6 +918,7 @@
   "This removes the saved login and its specialist grants.": "这将删除已保存的登录信息及其专属智能体授权。",
   "This removes the stored provider connection from NyxID. Services using it will stop working until you reconnect.": "这将从 NyxID 中移除已保存的提供商连接。使用它的服务将停止工作，直到你重新连接。",
   "This removes your health and readiness settings. An available built-in or discovered health check may take over.": "这会移除你的运行状况和就绪设置。可用的内置或发现的运行状况检查可能会接管。",
+  "This saved login is unavailable in your account.": "你的账户无法访问此保存的登录。",
   "This server does not provide connection billing and caller insights yet.": "此服务器尚未提供连接计费和调用方分析。",
   "This server does not yet report which agent key or application used this exact connection. Configured key access is shown separately; it is not evidence of use.": "此服务器尚未报告哪个智能体密钥或应用使用了这个确切的连接。已配置的密钥访问权限单独显示；它不能作为使用证据。",
   "This service has no provider requirements.": "此服务没有提供商要求。",

@@ -9,12 +9,12 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { SavedLoginsPage } from "./saved-logins";
-const mock = vi.hoisted(() => ({ save: vi.fn(), remove: vi.fn() }));
+const mock = vi.hoisted(() => ({ save: vi.fn(), remove: vi.fn(), linked: vi.fn() }));
 vi.mock("@/components/shared/org-scope-select", () => ({
   OrgScopeSelect: () => <span>Personal account</span>,
 }));
 vi.mock("@/hooks/use-saved-logins", () => ({
-  useSavedLogins: () => ({
+  useSavedLogins: (scope?: string | null) => scope === "all" ? mock.linked() : ({
     data: [
       {
         id: "login",
@@ -33,6 +33,54 @@ vi.mock("@/hooks/use-saved-logins", () => ({
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+});
+
+it("uses the exact editable login only after the available-owner read completes", async () => {
+  const user = userEvent.setup();
+  const onClose = vi.fn();
+  const client = new QueryClient();
+  const linked = {
+    id: "linked-login",
+    owner_id: "managed-org",
+    label: "Organization test login",
+    allowed_origins: ["https://org.example.test"],
+    username_hint: "masked",
+    has_password: true,
+    has_totp: true,
+    confirm_each_sign_in: false,
+  };
+  mock.linked.mockReturnValue({ data: [linked], isFetchedAfterMount: false });
+  const page = (id?: string) => (
+    <QueryClientProvider client={client}>
+      <SavedLoginsPage loginId={id} onCloseLinkedLogin={onClose} />
+    </QueryClientProvider>
+  );
+  const view = render(page(linked.id));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  mock.linked.mockReturnValue({ data: [linked], isFetchedAfterMount: true });
+  view.rerender(page(linked.id));
+  expect(screen.getByRole("dialog", { name: "Replace saved login" })).toBeInTheDocument();
+  expect(screen.getByLabelText("Label")).toHaveValue(linked.label);
+  expect(screen.getByLabelText("Username")).toHaveValue("");
+  await user.type(screen.getByLabelText("Username"), "synthetic-test-user");
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(onClose).toHaveBeenCalledOnce();
+  expect(mock.save).not.toHaveBeenCalled();
+  view.rerender(page());
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  view.rerender(page(linked.id));
+  expect(screen.getByLabelText("Username")).toHaveValue("");
+});
+
+it("does not open an editor for a link excluded by the current owner's permissions", () => {
+  mock.linked.mockReturnValue({ data: [], isFetchedAfterMount: true });
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <SavedLoginsPage loginId="unavailable-org-login" onCloseLinkedLogin={vi.fn()} />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByText("This saved login is unavailable in your account.")).toBeInTheDocument();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 it("shows metadata only, replaces write-only secrets and clears the form after saving", async () => {
   const client = new QueryClient();

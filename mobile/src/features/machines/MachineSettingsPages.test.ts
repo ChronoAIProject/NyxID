@@ -246,6 +246,7 @@ function savedLogin(row: Record<string, unknown>) {
         machineError: String,
         machineKeys: (epoch: number) => ["machines", epoch],
         useMachineRuntime: () => ({ active: true, current: () => true }),
+        useMachineWebHandoff: () => ({}),
         useMachineWrite: () => ({
           busy: false,
           uncertain: false,
@@ -363,6 +364,7 @@ test("machine detail is label/value groups with policy, activity and desktop as 
       "../../components/SegmentControl": { SegmentControl: "Segments" },
       "./SavedLogins": { SavedLogins: "SavedLogins" },
       "./MachineDesktopEntries": { MachineDesktopEntries: "Desktop" },
+      "./CloudMachineSections": { CloudMachineSections: "CloudMachineSections" },
       "./MachinePresentation": {
         machineConnectivity: (n: MachineNode) =>
           n.is_connected ? "Online" : "Offline",

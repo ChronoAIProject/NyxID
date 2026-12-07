@@ -918,6 +918,7 @@
   "This removes the saved login and its specialist grants.": "This removes the saved login and its specialist grants.",
   "This removes the stored provider connection from NyxID. Services using it will stop working until you reconnect.": "This removes the stored provider connection from NyxID. Services using it will stop working until you reconnect.",
   "This removes your health and readiness settings. An available built-in or discovered health check may take over.": "This removes your health and readiness settings. An available built-in or discovered health check may take over.",
+  "This saved login is unavailable in your account.": "This saved login is unavailable in your account.",
   "This server does not provide connection billing and caller insights yet.": "This server does not provide connection billing and caller insights yet.",
   "This server does not yet report which agent key or application used this exact connection. Configured key access is shown separately; it is not evidence of use.": "This server does not yet report which agent key or application used this exact connection. Configured key access is shown separately; it is not evidence of use.",
   "This service has no provider requirements.": "This service has no provider requirements.",

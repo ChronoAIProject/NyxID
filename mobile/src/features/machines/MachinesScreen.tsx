@@ -1,8 +1,7 @@
-import { useLocalizedState } from "../../i18n/useLocalizedState";
 import { useAppLanguage } from "../../i18n/LanguageProvider";
 import { translateApp } from "../../i18n/appTranslation";
-import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ContentScreenProps } from "../../app/navigationTypes";
 import { useWorkspaceBack } from "../../app/WorkspaceHeader";
 import { SegmentControl } from "../../components/SegmentControl";
@@ -14,6 +13,7 @@ import {
 import { Notice, WorkspacePage } from "../../components/workspace/WorkspaceUI";
 import { usePullRefresh } from "../../hooks/usePullRefresh";
 import { SavedLogins } from "./SavedLogins";
+import { CloudMachineSections } from "./CloudMachineSections";
 import { MachineDesktopEntries } from "./MachineDesktopEntries";
 import {
   machineConnectivity,
@@ -32,7 +32,8 @@ import {
 import {
   machineError,
   machineKeys,
-  openMachineWeb,
+  cloudSandboxKey,
+  useMachineWebHandoff,
   useMachineRuntime,
 } from "./MachineUI";
 
@@ -42,10 +43,11 @@ export function MachinesScreen({
 }: ContentScreenProps<"Machines"> | ContentScreenProps<"MachineDetail">) {
   const { t } = useAppLanguage();
   const runtime = useMachineRuntime();
+  const client = useQueryClient();
   const selected =
     route.name === "MachineDetail" ? route.params.machineId : undefined;
   const tab = route.name === "Machines" ? route.params?.tab : undefined;
-  const [handoffError, setHandoffError] = useLocalizedState<string>();
+  const handoff = useMachineWebHandoff(runtime);
   // Preserve the web query URL while detail gets real horizontal Back history.
   useEffect(() => {
     if (route.name === "Machines" && route.params?.machine) {
@@ -93,23 +95,19 @@ export function MachinesScreen({
       ownerId: machine.owner.id,
     });
   }
-  async function handoff(path: string) {
-    try {
-      await openMachineWeb(path);
-    } catch (cause) {
-      if (runtime.current()) setHandoffError(() => (machineError(cause)));
-    }
-  }
   const pull = usePullRefresh(async () => {
-    if (!runtime.active || inventory.isFetching) return;
-    await inventory.refetch();
+    if (!runtime.active) return;
+    await Promise.all([
+      inventory.refetch({ cancelRefetch: false }),
+      client.invalidateQueries({ queryKey: cloudSandboxKey(runtime.epoch) }, { cancelRefetch: false }),
+    ]);
   });
   if (!selected && tab === "logins") {
     return (
       <SavedLogins
         inventory={inventory.data}
-        handoffError={handoffError}
-        onWeb={(path) => void handoff(path)}
+        handoffError={handoff.error}
+        onWeb={(path) => void handoff.open(path)}
         onMachines={() => navigation.setParams({ tab: undefined })}
         onOpen={(login, ownerLabel) =>
           navigation.push("MachineSavedLogin", {
@@ -137,7 +135,7 @@ export function MachinesScreen({
           }}
         />
       )}
-      {handoffError && <Notice tone="error" message={handoffError} />}
+      {handoff.error && <Notice tone="error" message={handoff.error} />}
       {inventory.isPending &&
         (selected ? (
           <SkeletonRows
@@ -198,14 +196,21 @@ export function MachinesScreen({
               )}
             </SettingsGroup>
           )}
-          <SettingsGroup inset={false}>
-            <SettingsRow
-              tone="action"
-              label={translateApp("Hosted Machines and Setup on Web")}
-              accessibilityHint={translateApp("Opens NyxID on the web")}
-              onPress={() => void handoff(machineWebPath())}
-            />
-          </SettingsGroup>
+          <CloudMachineSections
+            inventory={inventory.error ? undefined : inventory.data}
+            runtime={runtime}
+            onWeb={(path) => void handoff.open(path)}
+          />
+          {inventory.error && (
+            <SettingsGroup inset={false}>
+              <SettingsRow
+                tone="action"
+                label={translateApp("Open Machines on Web")}
+                accessibilityHint={translateApp("Opens NyxID on the web")}
+                onPress={() => void handoff.open(machineWebPath())}
+              />
+            </SettingsGroup>
+          )}
         </>
       )}
       {selected && !inventory.isPending && !inventory.error && !node && (
@@ -219,7 +224,7 @@ export function MachinesScreen({
               tone="action"
               label={translateApp("Open This Machine on Web")}
               accessibilityHint={translateApp("Opens NyxID on the web")}
-              onPress={() => void handoff(machineWebPath(selected))}
+              onPress={() => void handoff.open(machineWebPath(selected))}
             />
           </SettingsGroup>
         </>

@@ -56,7 +56,10 @@ function linkedMachine() {
       useState: () => [undefined, () => {}],
     },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
-    "@tanstack/react-query": { useQuery: () => ({ isPending: true }) },
+    "@tanstack/react-query": {
+      useQuery: () => ({ isPending: true }),
+      useQueryClient: () => ({}),
+    },
     "../../app/WorkspaceHeader": { useWorkspaceBack: () => {} },
     "../../components/SegmentControl": { SegmentControl: "Segments" },
     "../../components/Skeleton": { SkeletonRows: "Skeleton" },
@@ -70,6 +73,7 @@ function linkedMachine() {
     },
     "../../hooks/usePullRefresh": { usePullRefresh: () => ({}) },
     "./SavedLogins": { SavedLogins: "SavedLogins" },
+    "./CloudMachineSections": { CloudMachineSections: "CloudMachineSections" },
     "./MachineDesktopEntries": { MachineDesktopEntries: "Desktop" },
     "./MachinePresentation": { machineTabs: [], machinePageContent: {} },
     "../../lib/api/machinesApi": { machinesApi: {} },
@@ -77,6 +81,7 @@ function linkedMachine() {
     "./MachineUI": {
       machineKeys: () => ["machines"],
       useMachineRuntime: () => ({ active: false, epoch: 1 }),
+      useMachineWebHandoff: () => ({}),
     },
   };
   const filename = fileURLToPath(

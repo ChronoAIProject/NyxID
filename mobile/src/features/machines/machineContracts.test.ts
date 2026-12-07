@@ -4,6 +4,7 @@ import {
   machineNodeSchema,
   manageableMachines,
   machineWebPath,
+  savedLoginWebPath,
 } from "./machineContracts";
 
 const node = (id: string, kind = "user", owner = "me", source?: string) =>
@@ -70,6 +71,11 @@ test("canonical machine handoffs encode IDs and select saved logins", () => {
   assert.equal(
     machineWebPath(undefined, "logins"),
     "/assistant/machines?tab=logins",
+  );
+  assert.equal(savedLoginWebPath(), "/assistant/machines?tab=logins");
+  assert.equal(
+    savedLoginWebPath("test&login=other"),
+    "/assistant/machines?tab=logins&login=test%26login%3Dother",
   );
 });
 

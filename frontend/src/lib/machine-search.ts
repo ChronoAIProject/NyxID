@@ -4,6 +4,7 @@ export type MachineDetailSection = "overview" | "access" | "activity" | "setting
 
 export function parseMachinesSearch(search: Record<string, unknown>): {
   tab?: "logins";
+  login?: string;
   machine?: string;
   operation?: string;
   confirmation?: string;
@@ -11,6 +12,11 @@ export function parseMachinesSearch(search: Record<string, unknown>): {
 } {
   return {
     tab: search.tab === "logins" ? ("logins" as const) : undefined,
+    ...(search.tab === "logins" &&
+    typeof search.login === "string" &&
+    /^[a-zA-Z0-9-]{1,128}$/.test(search.login)
+      ? { login: search.login }
+      : {}),
     ...((search.section === "access" || search.section === "activity" || search.section === "settings")
       ? { section: search.section } : {}),
     ...(typeof search.machine === "string" &&

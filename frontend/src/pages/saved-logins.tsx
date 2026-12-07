@@ -41,7 +41,13 @@ import {
   type SavedLoginInput,
 } from "@/schemas/saved-logins";
 
-export function SavedLoginsPage() {
+export function SavedLoginsPage({
+  loginId,
+  onCloseLinkedLogin,
+}: {
+  readonly loginId?: string;
+  readonly onCloseLinkedLogin?: () => void;
+}) {
   useUiTranslation();
   const [owner, setOwner] = useState<string | null>(null);
   const logins = useSavedLogins(owner);
@@ -90,6 +96,9 @@ export function SavedLoginsPage() {
           onClose={() => setEditing(undefined)}
         />
       ) : null}
+      {loginId && onCloseLinkedLogin && !editing && !deleting ? (
+        <LinkedLoginEditor key={loginId} id={loginId} onClose={onCloseLinkedLogin} />
+      ) : null}
       <Dialog
         open={Boolean(deleting)}
         onOpenChange={(open) => {
@@ -120,6 +129,27 @@ export function SavedLoginsPage() {
     </div>
   );
 }
+
+function LinkedLoginEditor({ id, onClose }: {
+  readonly id: string;
+  readonly onClose: () => void;
+}) {
+  const logins = useSavedLogins("all", true, "always");
+  const login = logins.data?.find((row) => row.id === id);
+  if (logins.error) {
+    return (
+      <ErrorBanner message={translateUi("Saved logins could not be loaded.")} onRetry={() => void logins.refetch()} />
+    );
+  }
+  if (!logins.isFetchedAfterMount) {
+    return <p role="status">{translateUi("Loading saved logins…")}</p>;
+  }
+  if (!login) {
+    return <p role="status">{translateUi("This saved login is unavailable in your account.")}</p>;
+  }
+  return <LoginEditor login={login} owner={null} onClose={onClose} />;
+}
+
 function SavedLoginCard({
   login,
   onEdit,

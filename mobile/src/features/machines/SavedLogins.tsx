@@ -16,7 +16,7 @@ import { Notice, WorkspacePage } from "../../components/workspace/WorkspaceUI";
 import { usePullRefresh } from "../../hooks/usePullRefresh";
 import { machinesApi } from "../../lib/api/machinesApi";
 import {
-  machineWebPath,
+  savedLoginWebPath,
   type MachineInventory,
   type SavedLogin,
 } from "./machineContracts";
@@ -24,6 +24,7 @@ import {
   machineError,
   machineKeys,
   useMachineRuntime,
+  useMachineWebHandoff,
   useMachineWrite,
 } from "./MachineUI";
 import {
@@ -136,9 +137,9 @@ export function SavedLogins({
       <SettingsGroup inset={false}>
         <SettingsRow
           tone="action"
-          label={translateApp("Create or Edit Saved Logins on Web")}
+          label={translateApp("Add saved login on web")}
           accessibilityHint={translateApp("Opens NyxID on the web")}
-          onPress={() => onWeb(machineWebPath(undefined, "logins"))}
+          onPress={() => onWeb(savedLoginWebPath())}
         />
       </SettingsGroup>
     </WorkspacePage>
@@ -152,6 +153,7 @@ export function SavedLoginScreen({
 }: ContentScreenProps<"MachineSavedLogin">) {
   useAppLanguage();
   const write = useMachineWrite();
+  const handoff = useMachineWebHandoff(write);
   // A deletion in flight keeps the page so its outcome is never lost.
   useWorkspaceBack({
     active: write.busy,
@@ -239,6 +241,7 @@ export function SavedLoginScreen({
         <Notice tone="error" message={machineError(logins.error)} />
       )}
       {write.error && <Notice tone="error" message={write.error} />}
+      {handoff.error && <Notice tone="error" message={handoff.error} />}
       {refreshError && <Notice tone="error" message={refreshError} />}
       {notice && <Notice tone="success" message={notice} />}
       {logins.data && !login && !notice && (
@@ -307,12 +310,14 @@ export function SavedLoginScreen({
               value={formatMachineDate(login.created_at)}
             />
           </SettingsGroup>
-          <SettingsGroup
-            inset={false}
-            footer={translateApp(
-              "Edit this login's origins, username, password or authenticator on the web.",
-            )}
-          >
+          <SettingsGroup inset={false}>
+            <SettingsRow
+              tone="action"
+              label={translateApp("Edit saved login on web")}
+              accessibilityHint={translateApp("Opens NyxID on the web")}
+              disabled={blocked}
+              onPress={() => void handoff.open(savedLoginWebPath(login.id))}
+            />
             <SettingsRow
               centered
               destructive
