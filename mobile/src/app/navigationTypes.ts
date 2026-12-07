@@ -60,7 +60,7 @@ type SharedEntryParamList = {
   TermsOfService: undefined;
   PrivacyPolicy: undefined;
   OpenSourceNotices: undefined;
-  DeviceLogin: { user_code?: string; start_scanner?: boolean } | undefined;
+  DeviceLogin: { user_code?: string; start_scanner?: boolean; staging_scan?: true } | undefined;
   AgentKeyLogin:
     | { user_code?: string; flow?: "agent-key" | "device"; mint?: boolean }
     | undefined;
@@ -73,7 +73,7 @@ export type WorkspaceContentParamList = Omit<
 > & {
   AssistantContext: AssistantParams | undefined;
   GroupChat: { groupId: string };
-  AssistantDetails: { agentId?: string; conversationId?: string };
+  AssistantDetails: { agentId?: string; conversationId?: string; draftKey?: string; draftEpoch?: number };
   AssistantTitleEdit: { conversationId: string; agentId?: string };
   AssistantHistory: { agentId?: string } | undefined;
   AssistantWorkingContext: { conversationId: string };
@@ -82,6 +82,7 @@ export type WorkspaceContentParamList = Omit<
   AgentCreate: undefined;
   AgentDetail: { agentId: string };
   AgentProfileEdit: { agentId: string; field: AgentProfileField };
+  AgentAvatarEdit: { agentId: string };
   GroupEditor: { groupId?: string } | undefined;
   SshTerminal: {
     /** Catalog service id used by the terminal WebSocket and deep links. */
@@ -92,7 +93,7 @@ export type WorkspaceContentParamList = Omit<
     /** Only Services/Plugins may set this boolean; link parsing never does. */
     autoConnect?: boolean;
   };
-  ServiceSetup: { connectionId?: string; catalogSlug?: string };
+  ServiceSetup: { connectionId?: string; catalogSlug?: string; preferPlatformKey?: boolean };
   AgentSkills: { agentId: string };
   SkillDetail: SkillPageParams;
   SkillVersions: SkillPageParams;
@@ -203,6 +204,7 @@ export const workspaceContentRouteNames: (keyof WorkspaceContentParamList)[] = [
   "AgentCreate",
   "AgentDetail",
   "AgentProfileEdit",
+  "AgentAvatarEdit",
   "GroupEditor",
   "ServiceSetup",
   "AgentSkills",

@@ -30,7 +30,15 @@ const TEMPLATES: &[(&str, &str)] = &[
 ];
 
 /// Fields that would put an OAuth client secret into a file.
-const PROVIDER_SECRET_FIELDS: &[&str] = &["client_id", "client_secret", "clear_client_credentials"];
+const PROVIDER_SECRET_FIELDS: &[&str] = &[
+    "client_signing_key_pem",
+    "apex_api_key",
+    "client_signing_key_encrypted",
+    "apex_api_key_encrypted",
+    "client_id",
+    "client_secret",
+    "clear_client_credentials",
+];
 
 /// Service fields the update route cannot change.
 const SERVICE_CREATE_ONLY: &[&str] = &["service_type", "auth_method", "auth_key_name"];
@@ -106,7 +114,7 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
             let client = if client_required_at_creation(&body) {
                 if client_id_env.is_some()
                     && client_secret_env.is_none()
-                    && body["provider_type"] != "device_code"
+                    && client_needs_secret(&body)
                 {
                     bail!("--client-id-env needs --client-secret-env");
                 }
@@ -117,7 +125,7 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
                 }
                 let (id, secret) = read_client(
                     &text(&body, "slug"),
-                    body["provider_type"] != "device_code",
+                    client_needs_secret(&body),
                     &redirect_uri(&auth)?,
                     client_id_env.as_deref(),
                     client_secret_env.as_deref(),
@@ -169,7 +177,7 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
             let client = if with_client {
                 api.require_credential_transport()?;
                 Some(read_client_values(
-                    current["provider_type"] != "device_code",
+                    client_needs_secret(&effective),
                     client_id_env.as_deref(),
                     client_secret_env.as_deref(),
                 )?)
@@ -222,6 +230,81 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
                 client_secret_env.as_deref(),
             )
             .await?;
+            print_provider(&updated, &auth)?;
+            Ok(())
+        }
+        AdminProviderCommands::SetApex {
+            provider,
+            profile_file,
+            signing_key_file,
+            expected_kid,
+            assertion_audience,
+            assertion_lifetime_secs,
+            client_id_env,
+            api_key_env,
+            rotate_signing_key,
+            retire_previous_keys,
+            auth,
+        } => {
+            let mut api = ApiClient::from_auth_with_credential_transport(&auth)?;
+            let current = find_provider(&mut api, &provider)
+                .await?
+                .ok_or_else(|| anyhow!("Provider not found: {provider}"))?;
+            let id = current["id"]
+                .as_str()
+                .ok_or_else(|| anyhow!("Provider has no ID"))?;
+            let mut body = nyxid_service_adapters::secret_json::SecretJson(json!({}));
+            if let Some(path) = profile_file {
+                let profile = read_document(&path)?;
+                reject_fields(
+                    &profile,
+                    &[
+                        "apex_api_key",
+                        "client_signing_key_encrypted",
+                        "apex_api_key_encrypted",
+                        "client_secret",
+                        "private_key",
+                        "d",
+                    ],
+                    "APEX profile",
+                )?;
+                body["apex_profile"] = profile;
+                body["credential_mode"] = json!("admin");
+                body["supports_pkce"] = json!(true);
+                body["token_endpoint_auth_method"] = json!("private_key_jwt");
+            }
+            if assertion_audience.is_some() || assertion_lifetime_secs.is_some() {
+                body["client_assertion"] = json!({
+                    "audience": assertion_audience.or_else(|| current["client_assertion"]["audience"].as_str().map(str::to_owned)),
+                    "lifetime_secs": assertion_lifetime_secs.or_else(|| current["client_assertion"]["lifetime_secs"].as_i64()).unwrap_or(120)
+                });
+            }
+            if let Some(path) = signing_key_file {
+                let pem = read_signing_key(&path)?;
+                body["client_signing_key_pem"] = json!(pem.as_str());
+                body["expected_signing_kid"] =
+                    json!(expected_kid.ok_or_else(|| anyhow!("--expected-kid is required"))?);
+            } else if expected_kid.is_some() {
+                bail!("--expected-kid requires --signing-key-file");
+            }
+            if let Some(name) = client_id_env {
+                body["client_id"] = json!(env_secret(&name)?.as_str());
+            }
+            if let Some(name) = api_key_env {
+                body["apex_api_key"] = json!(env_secret(&name)?.as_str());
+            }
+            if rotate_signing_key {
+                body["rotate_apex_signing_key"] = json!(true);
+            }
+            if retire_previous_keys {
+                body["retire_apex_previous_keys"] = json!(true);
+            }
+            if body.as_object().is_none_or(|o| o.is_empty()) {
+                bail!(
+                    "Supply an APEX profile, credential environment variable, or signing-key action"
+                );
+            }
+            let updated: Value = api.put(&format!("/providers/{id}"), &body.0).await?;
             print_provider(&updated, &auth)?;
             Ok(())
         }
@@ -437,7 +520,7 @@ pub async fn run_catalog(command: AdminCatalogCommands) -> Result<()> {
             let mut clients = clients_from_env(&manifest)?;
             if let Some(id_env) = client_id_env.as_deref() {
                 let desired = &manifest.providers[0];
-                let needs_secret = desired["provider_type"] != "device_code";
+                let needs_secret = client_needs_secret(desired);
                 if needs_secret && client_secret_env.is_none() {
                     bail!("--client-id-env needs --client-secret-env");
                 }
@@ -1732,7 +1815,7 @@ async fn set_client(
     client_secret_env: Option<&str>,
 ) -> Result<Value> {
     let slug = text(provider, "slug");
-    let needs_secret = provider["provider_type"] != "device_code";
+    let needs_secret = client_needs_secret(provider);
     api.require_credential_transport()?;
     let (client_id, client_secret) = read_client(
         &slug,
@@ -1876,7 +1959,7 @@ fn clients_from_env(manifest: &Manifest) -> Result<Clients> {
                 slug,
                 ClientSource::Environment {
                     id,
-                    secret: (desired["provider_type"] != "device_code").then_some(secret),
+                    secret: client_needs_secret(desired).then_some(secret),
                     prompt_redirect: None,
                 },
             )
@@ -1936,9 +2019,16 @@ fn env_secret(name: &str) -> Result<Zeroizing<String>> {
     Ok(value)
 }
 
+pub(super) fn client_needs_secret(provider: &Value) -> bool {
+    provider["provider_type"] != "device_code"
+        && !(provider["provider_type"] == "oauth2"
+            && provider["token_endpoint_auth_method"] == "none"
+            && provider["supports_pkce"] == true)
+}
+
 fn client_configured(provider: &Value) -> bool {
     provider["has_client_id"] == true
-        && (provider["provider_type"] == "device_code" || provider["has_client_secret"] == true)
+        && (!client_needs_secret(provider) || provider["has_client_secret"] == true)
 }
 
 fn client_status(provider: &Value) -> &'static str {
@@ -2138,7 +2228,7 @@ fn provider_wizard(current: Option<&Value>) -> Result<Value> {
     }
     provider["token_endpoint_auth_method"] = ask_choice(
         "Token endpoint authentication",
-        &["client_secret_post", "client_secret_basic"],
+        &["client_secret_post", "client_secret_basic", "none"],
         had("token_endpoint_auth_method")
             .as_deref()
             .unwrap_or("client_secret_post"),
@@ -2305,6 +2395,20 @@ fn redirect_uri(auth: &AuthArgs) -> Result<String> {
     ))
 }
 
+/// Read at most 8 KiB directly into memory that clears on drop. No document/debug path.
+fn read_signing_key(path: &Path) -> Result<Zeroizing<String>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).context("Unable to open signing-key file")?;
+    let mut pem = Zeroizing::new(String::new());
+    file.take(8193)
+        .read_to_string(&mut pem)
+        .context("Unable to read signing-key PEM")?;
+    if pem.len() > 8192 {
+        bail!("Signing-key PEM exceeds 8 KiB");
+    }
+    Ok(pem)
+}
+
 fn print_provider(provider: &Value, auth: &AuthArgs) -> Result<()> {
     match auth.output {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(provider)?),
@@ -2344,6 +2448,18 @@ fn print_provider(provider: &Value, auth: &AuthArgs) -> Result<()> {
                 yes_no(provider["has_oauth_config"].as_bool())
             );
             eprintln!("Redirect URI:  {}", redirect_uri(auth)?);
+            if let Some(setup) = provider.get("apex_setup").filter(|p| !p.is_null()) {
+                eprintln!("APEX setup: {}", serde_json::to_string_pretty(setup)?);
+                eprintln!(
+                    "APEX JWKS: {}/.well-known/apex/{}/jwks.json",
+                    auth.resolved_base_url()?.trim_end_matches('/'),
+                    text(provider, "id")
+                );
+                eprintln!(
+                    "APEX public keys: {}",
+                    serde_json::to_string(&provider["client_assertion"]["public_jwks"])?
+                );
+            }
         }
     }
     Ok(())
@@ -2369,6 +2485,66 @@ mod tests {
     fn zoho(vars: &[&str]) -> Result<Manifest> {
         let vars: Vec<String> = vars.iter().map(|value| value.to_string()).collect();
         Manifest::from_document(template_document("zoho-mail")?, &vars, false)
+    }
+
+    #[tokio::test]
+    async fn set_apex_import_sends_generated_fake_key_and_expected_kid() {
+        use base64::Engine;
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        use p256::{
+            SecretKey,
+            pkcs8::{EncodePrivateKey, LineEnding},
+        };
+        use sha2::{Digest, Sha256};
+        let key = SecretKey::random(&mut rand::rngs::OsRng);
+        let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let point = key.public_key().to_encoded_point(false);
+        let encode = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let x = encode.encode(&point.as_bytes()[1..33]);
+        let y = encode.encode(&point.as_bytes()[33..65]);
+        let canonical = format!("{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{x}\",\"y\":\"{y}\"}}");
+        let kid = encode.encode(Sha256::digest(canonical.as_bytes()));
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("fake-key.pem");
+        std::fs::write(&key_file, pem.as_bytes()).unwrap();
+        let server = MockServer::start().await;
+        let id = "00000000-0000-4000-8000-000000003169";
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/providers/{id}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id":id,"slug":"fake-apex"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/api/v1/providers/{id}")))
+            .and(body_json(
+                json!({"client_signing_key_pem":pem.as_str(),"expected_signing_kid":kid}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id":id,"apex_setup":{"current_kid":kid}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        run_provider(AdminProviderCommands::SetApex {
+            provider: id.into(),
+            profile_file: None,
+            signing_key_file: Some(key_file.clone()),
+            expected_kid: Some(kid),
+            assertion_audience: None,
+            assertion_lifetime_secs: None,
+            client_id_env: None,
+            api_key_env: None,
+            rotate_signing_key: false,
+            retire_previous_keys: false,
+            auth: mock_auth(server.uri()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&key_file).unwrap(), pem.as_str());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -3048,6 +3224,42 @@ mod tests {
             std::env::remove_var("NYXID_TEST_ZOHO_SECRET");
         }
         result.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn public_oauth_set_credentials_sends_id_without_a_secret() {
+        let _guard = env_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let server = MockServer::start().await;
+        let mut provider = provider_row(false);
+        provider["token_endpoint_auth_method"] = "none".into();
+        provider["supports_pkce"] = true.into();
+        listing(&server, json!([provider.clone()]), json!([])).await;
+        provider["has_client_id"] = true.into();
+        Mock::given(method("PUT"))
+            .and(path(
+                "/api/v1/providers/11111111-1111-4111-8111-111111111111",
+            ))
+            .and(body_json(json!({"client_id": "public-id"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(provider.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        unsafe {
+            std::env::set_var("NYXID_TEST_PUBLIC_ID", "public-id");
+        }
+        let result = run_provider(AdminProviderCommands::SetCredentials {
+            provider: "zoho-mail".into(),
+            client_id_env: Some("NYXID_TEST_PUBLIC_ID".into()),
+            client_secret_env: None,
+            auth: mock_auth(server.uri()),
+        })
+        .await;
+        unsafe {
+            std::env::remove_var("NYXID_TEST_PUBLIC_ID");
+        }
+        result.unwrap();
+        assert!(client_configured(&provider));
     }
 
     #[test]

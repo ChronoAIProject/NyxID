@@ -175,6 +175,14 @@ fn used_after_reclaim() -> bson::Document {
     doc! {"$subtract": ["$used_count", {"$size": reservations_expiring(true)}]}
 }
 
+pub(super) async fn reserve_invite_id(
+    db: &mongodb::Database,
+    invite_id: &str,
+    email: &str,
+) -> AppResult<InviteReservation> {
+    reserve_matching_invite(db, doc! {"_id": invite_id}, email).await
+}
+
 /// Atomically reclaim expired reservations and reserve one available slot.
 /// The happy path remains one command. Server time decides expiry; old usages
 /// and unowned legacy increments are treated as committed capacity.
@@ -183,24 +191,33 @@ pub async fn reserve_invite_code(
     code: &str,
     email: &str,
 ) -> AppResult<InviteReservation> {
-    let normalized = normalize_code(code);
+    reserve_matching_invite(db, doc! {"code": normalize_code(code)}, email).await
+}
+
+async fn reserve_matching_invite(
+    db: &mongodb::Database,
+    selector: bson::Document,
+    email: &str,
+) -> AppResult<InviteReservation> {
     let normalized_email = normalize_email(email);
     let reservation_id = Uuid::new_v4().to_string();
     let live = reservations_expiring(false);
     let collection = db.collection::<InviteCode>(COLLECTION_NAME);
+    let mut filter = selector.clone();
+    filter.extend(doc! {
+        "is_active": true,
+        "usages.email": {"$ne": &normalized_email},
+        "$expr": {"$and": [
+            {"$lt": [used_after_reclaim(), "$max_uses"]},
+            {"$not": [{"$in": [
+                {"$literal": &normalized_email},
+                {"$map": {"input": &live, "as": "r", "in": "$$r.email"}},
+            ]}]},
+        ]},
+    });
     let result = collection
         .find_one_and_update(
-            doc! {
-                "code": &normalized, "is_active": true,
-                "usages.email": {"$ne": &normalized_email},
-                "$expr": {"$and": [
-                    {"$lt": [used_after_reclaim(), "$max_uses"]},
-                    {"$not": [{"$in": [
-                        {"$literal": &normalized_email},
-                        {"$map": {"input": &live, "as": "r", "in": "$$r.email"}},
-                    ]}]},
-                ]},
-            },
+            filter,
             vec![doc! {"$set": {
                 "used_count": {"$add": [used_after_reclaim(), 1]},
                 "reservations": {"$concatArrays": [live, [{
@@ -224,7 +241,7 @@ pub async fn reserve_invite_code(
     // on a rejected request. Preserve deactivated/email/exhausted precedence.
     use futures::TryStreamExt;
     let diagnostic = collection.aggregate([
-        doc! {"$match": {"code": &normalized}},
+        doc! {"$match": selector},
         doc! {"$set": {"used_count": used_after_reclaim(), "reservations": reservations_expiring(false)}},
     ]).await?.try_next().await?;
     let invite: Option<InviteCode> = diagnostic
@@ -296,8 +313,9 @@ async fn commit_signup_in_session(
     }
     db.collection::<crate::models::user::User>(USERS_COLLECTION)
         .insert_one(user)
-        .session(session)
+        .session(&mut *session)
         .await?;
+    super::billing::wallet_setup::record_signup(db, user, session).await?;
     Ok(())
 }
 

@@ -1,9 +1,10 @@
 use axum::{
     Json,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{FromRequestParts, Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use zeroize::Zeroizing;
 // axum-extra's Form/Query decode repeated keys (`resource=a&resource=b`,
 // `allowed_service_ids=...`) into Vec fields via serde_html_form; axum's
 // built-in serde_urlencoded extractors reject them (#1115).
@@ -16,13 +17,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult};
-use crate::handlers::admin_helpers::{extract_ip, extract_user_agent};
+use crate::handlers::admin_helpers::extract_user_agent;
 use crate::models::authorization_code::{ExternalSubjectRef, validate_external_subject_params};
+use crate::mw::rate_limit::AuditIp;
 // Keep both import surfaces: this handler resolves consent-scoped resources and
 // service-account principals in the OAuth endpoints.
 use crate::models::consent::{Consent, IncrementalConsent, ServiceAccessMode};
 use crate::models::service_account::{COLLECTION_NAME as SERVICE_ACCOUNTS, ServiceAccount};
-use crate::models::service_account_token::{COLLECTION_NAME as SA_TOKENS, ServiceAccountToken};
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 use crate::models::user_service::UserService;
 // USER_SERVICES collection const is only referenced from the #[cfg(test)] module
@@ -31,16 +32,16 @@ use crate::models::user_service::UserService;
 use crate::models::user_service::COLLECTION_NAME as USER_SERVICES;
 use crate::mw::auth::{AuthMethod, AuthUser, OptionalAuthUser};
 use crate::services::{
-    audit_service, consent_service, incremental_consent_service, oauth_broker_service,
-    oauth_client_service, oauth_consent_request_service, oauth_resource_service, oauth_service,
-    par_service, service_account_service, social_token_exchange_service, token_exchange_service,
-    user_service_service,
+    audit_service, browser_sso_provider, consent_service, incremental_consent_service,
+    oauth_broker_service, oauth_client_service, oauth_consent_request_service,
+    oauth_resource_service, oauth_service, par_service, service_account_service,
+    social_token_exchange_service, token_exchange_service, user_service_service,
 };
 use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event, hash_short_id};
 
 // --- Request / Response types ---
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AuthorizeQuery {
     #[serde(default)]
     pub response_type: String,
@@ -80,7 +81,7 @@ pub struct AuthorizeQuery {
     pub consent_request_fence: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct ConsentDecisionForm {
     pub response_type: String,
     pub client_id: String,
@@ -129,7 +130,7 @@ fn default_allow_all_services_form() -> bool {
     false
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct AuthorizeResponse {
     pub redirect_url: String,
 }
@@ -137,14 +138,14 @@ pub struct AuthorizeResponse {
 #[derive(Deserialize)]
 pub struct TokenRequest {
     pub grant_type: String,
-    pub code: Option<String>,
+    pub code: Option<Zeroizing<String>>,
     pub redirect_uri: Option<String>,
     pub client_id: Option<String>,
-    pub client_secret: Option<String>,
-    pub code_verifier: Option<String>,
-    pub refresh_token: Option<String>,
+    pub client_secret: Option<Zeroizing<String>>,
+    pub code_verifier: Option<Zeroizing<String>>,
+    pub refresh_token: Option<Zeroizing<String>>,
     /// RFC 8693 Token Exchange: the user's access token
-    pub subject_token: Option<String>,
+    pub subject_token: Option<Zeroizing<String>>,
     /// RFC 8693 Token Exchange: must be "urn:ietf:params:oauth:token-type:access_token"
     pub subject_token_type: Option<String>,
     /// Requested scope (used by token exchange)
@@ -207,10 +208,10 @@ pub struct UserinfoResponse {
 
 #[derive(Deserialize)]
 pub struct IntrospectRequest {
-    pub token: String,
+    pub token: Zeroizing<String>,
     pub token_type_hint: Option<String>,
     pub client_id: Option<String>,
-    pub client_secret: Option<String>,
+    pub client_secret: Option<Zeroizing<String>>,
     /// Catalog service whose registered confidential client verifies an agent key.
     pub service_id: Option<String>,
     #[serde(flatten)]
@@ -252,19 +253,19 @@ pub struct IntrospectResponse {
 
 #[derive(Deserialize)]
 pub struct RevokeRequest {
-    pub token: String,
+    pub token: Zeroizing<String>,
     pub token_type_hint: Option<String>,
     pub client_id: Option<String>,
-    pub client_secret: Option<String>,
+    pub client_secret: Option<Zeroizing<String>>,
 }
 
 #[derive(Deserialize)]
 pub struct GetBindingQuery {
     pub client_id: Option<String>,
-    pub client_secret: Option<String>,
+    pub client_secret: Option<Zeroizing<String>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct GetBindingResponse {
     pub binding_id: String,
     pub client_id: String,
@@ -280,7 +281,7 @@ pub struct GetBindingResponse {
 #[derive(Deserialize)]
 pub struct ListBindingsByExternalSubjectQuery {
     pub client_id: Option<String>,
-    pub client_secret: Option<String>,
+    pub client_secret: Option<Zeroizing<String>>,
     pub external_subject_platform: Option<String>,
     pub external_subject_tenant: Option<String>,
     pub external_subject_external_user_id: Option<String>,
@@ -307,7 +308,7 @@ pub struct ListBindingsResponse {
 pub struct PushedAuthorizationRequestForm {
     pub response_type: String,
     pub client_id: Option<String>,
-    pub client_secret: Option<String>,
+    pub client_secret: Option<Zeroizing<String>>,
     pub redirect_uri: String,
     pub scope: Option<String>,
     pub state: Option<String>,
@@ -329,7 +330,7 @@ pub struct PushedAuthorizationRequestForm {
     pub requested_service_ids: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct PushedAuthorizationRequestResponse {
     pub request_uri: String,
     pub expires_in: i64,
@@ -430,7 +431,9 @@ fn oauth_error_response(err: AppError) -> Response {
     response
 }
 
-fn parse_basic_client_credentials(headers: &HeaderMap) -> AppResult<Option<(String, String)>> {
+fn parse_basic_client_credentials(
+    headers: &HeaderMap,
+) -> AppResult<Option<(String, Zeroizing<String>)>> {
     let Some(value) = headers.get(header::AUTHORIZATION) else {
         return Ok(None);
     };
@@ -444,10 +447,11 @@ fn parse_basic_client_credentials(headers: &HeaderMap) -> AppResult<Option<(Stri
         return Ok(None);
     };
 
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
+    let mut decoded = Zeroizing::new(Vec::new());
+    base64::engine::general_purpose::STANDARD
+        .decode_vec(encoded.trim(), &mut decoded)
         .map_err(|_| AppError::Unauthorized("Invalid client credentials".to_string()))?;
-    let decoded = String::from_utf8(decoded)
+    let decoded = std::str::from_utf8(&decoded)
         .map_err(|_| AppError::Unauthorized("Invalid client credentials".to_string()))?;
     let (client_id, client_secret) = decoded
         .split_once(':')
@@ -456,18 +460,20 @@ fn parse_basic_client_credentials(headers: &HeaderMap) -> AppResult<Option<(Stri
     let client_id = urlencoding::decode(client_id)
         .map_err(|_| AppError::Unauthorized("Invalid client credentials".to_string()))?
         .into_owned();
-    let client_secret = urlencoding::decode(client_secret)
-        .map_err(|_| AppError::Unauthorized("Invalid client credentials".to_string()))?
-        .into_owned();
+    let client_secret = match urlencoding::decode_binary(client_secret.as_bytes()) {
+        std::borrow::Cow::Borrowed(_) => Zeroizing::new(client_secret.to_owned()),
+        std::borrow::Cow::Owned(bytes) => crate::crypto::guarded_utf8(Zeroizing::new(bytes))
+            .map_err(|_| AppError::Unauthorized("Invalid client credentials".to_string()))?,
+    };
 
     Ok(Some((client_id, client_secret)))
 }
 
 fn client_credentials_from_basic_or_params(
-    basic: Option<(String, String)>,
+    basic: Option<(String, Zeroizing<String>)>,
     client_id: Option<String>,
-    client_secret: Option<String>,
-) -> Option<(String, Option<String>)> {
+    client_secret: Option<Zeroizing<String>>,
+) -> Option<(String, Option<Zeroizing<String>>)> {
     match (basic, client_id, client_secret) {
         (Some((id, _)), Some(query_id), _) if query_id != id => None,
         (Some((id, secret)), _, _) => Some((id, Some(secret))),
@@ -793,25 +799,31 @@ pub async fn authorize(
 
     let params = match query_result {
         Ok(Query(p)) => p,
-        Err(rejection) => {
-            if is_browser_mode {
-                let error_url = format!(
-                    "{}/error?code=invalid_request&message={}",
-                    state.config.frontend_url,
-                    urlencoding::encode(&rejection.body_text()),
-                );
-                return Ok(redirect_302(&error_url));
-            }
-            return Err(AppError::BadRequest(rejection.body_text()));
+        Err(_) => {
+            return authorize_query_rejected(&state.config.frontend_url, is_browser_mode);
         }
     };
 
-    if params.request_uri.is_some() && opt_auth.0.is_none() {
+    if browser_sso_provider::is_configured(&state.config, &params.client_id) {
+        return authorize_browser_sso(&state, opt_auth, &params, is_browser_mode).await;
+    }
+
+    if let Some(request_uri) = params.request_uri.as_deref()
+        && opt_auth.0.is_none()
+    {
         if is_browser_mode {
+            if state.config.browser_sso.isolated_cookies
+                && let Some(record) =
+                    par_service::inspect_request(&state.db, request_uri, &params.client_id).await?
+                && parse_prompt(record.prompt.as_deref()).contains("none")
+            {
+                let params = resolve_pushed_authorize_params(&state, params).await?;
+                return authorize_inner(&state, opt_auth, &params, true, None).await;
+            }
             let return_to = build_authorize_url(&state.config.frontend_url, &params);
             let login_url = format!(
                 "{}/login?return_to={}",
-                state.config.frontend_url,
+                state.config.frontend_url.trim_end_matches('/'),
                 urlencoding::encode(&return_to),
             );
             return Ok(redirect_302(&login_url));
@@ -883,6 +895,137 @@ pub async fn authorize(
         }
         Err(err) => Err(err),
     }
+}
+
+fn restricted_authorize_shape(params: &AuthorizeQuery) -> bool {
+    params.response_type == "code"
+        && params.scope.as_deref() == Some("openid")
+        && params.code_challenge_method.as_deref() == Some("S256")
+        && params.code_challenge.as_deref().is_some_and(|challenge| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(challenge)
+                .is_ok_and(|bytes| bytes.len() == 32)
+        })
+        && [params.nonce.as_deref(), params.state.as_deref()]
+            .into_iter()
+            .all(|value| {
+                value.is_some_and(|value| {
+                    (16..=256).contains(&value.len())
+                        && value
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+                })
+            })
+        && params.request_uri.is_none()
+        && params.resource.is_empty()
+        && params.binding_grant_id.is_none()
+        && params.external_subject_platform.is_none()
+        && params.external_subject_tenant.is_none()
+        && params.external_subject_external_user_id.is_none()
+        && params.service_access_mode.is_none()
+        && !params.include_granted_scopes
+        && params.requested_service_ids.is_empty()
+}
+
+async fn authorize_browser_sso(
+    state: &AppState,
+    auth: OptionalAuthUser,
+    params: &AuthorizeQuery,
+    browser: bool,
+) -> AppResult<Response> {
+    let client =
+        browser_sso_provider::registration(&state.db, &state.config, &params.client_id).await?;
+    if client.redirect_uri != params.redirect_uri {
+        return Err(AppError::InvalidRedirectUri);
+    }
+    let prompts = parse_prompt(params.prompt.as_deref());
+    let silent = prompts.contains("none");
+    if !browser
+        || !restricted_authorize_shape(params)
+        || prompts
+            .iter()
+            .any(|prompt| !matches!(*prompt, "none" | "consent"))
+        || (silent && prompts.len() > 1)
+    {
+        return Ok(redirect_302(&build_callback_error_url(
+            params,
+            "invalid_request",
+            "The browser SSO request or prompt is unsupported",
+        )));
+    }
+    let signed_in = auth
+        .0
+        .filter(|auth| auth.auth_method == AuthMethod::Session);
+    let Some(auth) = signed_in else {
+        if silent {
+            return Ok(redirect_302(&build_callback_error_url(
+                params,
+                "login_required",
+                "Sign in required",
+            )));
+        }
+        let mut return_params = params.clone();
+        return_params.prompt = prompts.contains("consent").then(|| "consent".into());
+        let return_to = build_authorize_url(&state.config.frontend_url, &return_params);
+        return Ok(redirect_302(&format!(
+            "{}/login?return_to={}",
+            state.config.frontend_url.trim_end_matches('/'),
+            urlencoding::encode(&return_to)
+        )));
+    };
+    let user_id = auth.user_id.to_string();
+    let consent =
+        consent_service::check_consent(&state.db, &user_id, &params.client_id, "openid").await?;
+    if consent.is_none() || prompts.contains("consent") {
+        if silent {
+            return Ok(redirect_302(&build_callback_error_url(
+                params,
+                "consent_required",
+                "Consent required",
+            )));
+        }
+        let url = build_review_consent_url(
+            state,
+            &user_id,
+            params,
+            browser_sso_provider::DISPLAY_NAME,
+            "openid",
+            &AppDefaultServiceHints::default(),
+        )
+        .await?;
+        return Ok(redirect_302(&url));
+    }
+    let reference = consent_service::ensure_issuance_reference(
+        &state.db,
+        consent.as_ref().ok_or_else(browser_sso_provider::denied)?,
+    )
+    .await?;
+    browser_sso_code_response(state, &auth, params, &client, &reference).await
+}
+
+async fn browser_sso_code_response(
+    state: &AppState,
+    auth: &AuthUser,
+    params: &AuthorizeQuery,
+    client: &browser_sso_provider::Registration,
+    consent: &crate::models::consent::ProtectedConsentRef,
+) -> AppResult<Response> {
+    let code = browser_sso_provider::issue_code(
+        state,
+        client,
+        auth,
+        params
+            .code_challenge
+            .as_deref()
+            .ok_or_else(browser_sso_provider::denied)?,
+        params
+            .nonce
+            .as_deref()
+            .ok_or_else(browser_sso_provider::denied)?,
+        consent,
+    )
+    .await?;
+    Ok(redirect_302(&build_callback_url(params, &code)))
 }
 
 /// POST /oauth/authorize/decision
@@ -1020,7 +1163,7 @@ async fn authorize_decision_inner(
             let return_to = build_authorize_url(&state.config.frontend_url, &params);
             let login_url = format!(
                 "{}/login?return_to={}",
-                state.config.frontend_url,
+                state.config.frontend_url.trim_end_matches('/'),
                 urlencoding::encode(&return_to),
             );
             return Ok(redirect_302(&login_url));
@@ -1043,6 +1186,42 @@ async fn authorize_decision_inner(
     } else {
         verify_consent_request(&state, consent_request, &user_id_str)?
     };
+    if browser_sso_provider::is_configured(&state.config, &params.client_id) {
+        let client =
+            browser_sso_provider::registration(&state.db, &state.config, &params.client_id).await?;
+        if client.redirect_uri != params.redirect_uri
+            || !restricted_authorize_shape(&params)
+            || auth_user.auth_method != AuthMethod::Session
+        {
+            return Err(browser_sso_provider::denied());
+        }
+        if form.decision == "deny" {
+            return Ok(redirect_302(&build_callback_error_url(
+                &params,
+                "access_denied",
+                "Consent declined",
+            )));
+        }
+        if form.decision != "allow" || !form.resource.is_empty() {
+            return Err(AppError::BadRequest(
+                "Invalid browser SSO consent decision".into(),
+            ));
+        }
+        let consent = consent_service::grant_consent_union_with_machine(
+            &state.db,
+            &user_id_str,
+            &params.client_id,
+            "openid",
+            false,
+            Some(Vec::new()),
+            None,
+            params.consent_request_iat,
+            params.consent_request_fence.clone(),
+        )
+        .await?;
+        let reference = consent_service::protected_reference(&consent)?;
+        return browser_sso_code_response(&state, &auth_user, &params, &client, &reference).await;
+    }
     let external_subject = validate_external_subject_params(
         params.external_subject_platform.as_deref(),
         params.external_subject_tenant.as_deref(),
@@ -1309,7 +1488,7 @@ async fn authorize_inner(
                 let return_to = build_authorize_url(&state.config.frontend_url, params);
                 let login_url = format!(
                     "{}/login?return_to={}",
-                    state.config.frontend_url,
+                    state.config.frontend_url.trim_end_matches('/'),
                     urlencoding::encode(&return_to),
                 );
                 tracing::info!(
@@ -1659,7 +1838,7 @@ fn oauth_success_page(redirect_url: &str) -> Response {
 }
 
 /// Returns true when the request explicitly asks for JSON (API / XHR clients).
-fn accepts_json(headers: &HeaderMap) -> bool {
+pub(crate) fn accepts_json(headers: &HeaderMap) -> bool {
     headers
         .get("accept")
         .and_then(|v| v.to_str().ok())
@@ -1744,6 +1923,7 @@ async fn resolve_pushed_authorize_params(
 /// Reconstruct the full authorize URL so it can be used as a `return_to` target
 /// after the user logs in on the frontend.
 fn build_authorize_url(base_url: &str, params: &AuthorizeQuery) -> String {
+    let base_url = base_url.trim_end_matches('/');
     if let Some(request_uri) = params.request_uri.as_deref() {
         return format!(
             "{}/oauth/authorize?client_id={}&request_uri={}",
@@ -1896,13 +2076,72 @@ fn incremental_authorize_error_callback(params: &AuthorizeQuery, error: &AppErro
     ))
 }
 
-fn build_frontend_authorization_error_url(frontend_url: &str, err: &AppError) -> String {
-    let mut url = format!(
+/// Malformed authorize queries get fixed public text in browser and API modes;
+/// query deserialization errors can echo submitted values (CASA 6.2.1).
+fn authorize_query_rejected(
+    frontend_url: &str,
+    is_browser_mode: bool,
+) -> Result<Response, AppError> {
+    tracing::warn!(is_browser_mode, "OAuth authorize query rejected");
+    if is_browser_mode {
+        return Ok(redirect_302(&frontend_error_url(
+            frontend_url,
+            "invalid_request",
+        )));
+    }
+    Err(AppError::BadRequest(
+        "The authorization request parameters are invalid.".into(),
+    ))
+}
+
+fn frontend_error_url(frontend_url: &str, code: &str) -> String {
+    format!(
         "{}/error?code={}&message={}",
         frontend_url.trim_end_matches('/'),
-        urlencoding::encode(err.error_key()),
-        urlencoding::encode(&err.to_string()),
-    );
+        urlencoding::encode(code),
+        urlencoding::encode(public_authorization_description(code)),
+    )
+}
+
+/// Browser redirects carry only the stable code and fixed public text. Error
+/// details stay in access-controlled logs (CASA 6.2.1).
+fn public_authorization_description(code: &str) -> &'static str {
+    match code {
+        "invalid_request" => "The authorization request is invalid.",
+        "bad_request" => "Restart authorization from the application and try again.",
+        "validation_error" => "Verify the authorization parameters and retry from the application.",
+        "unauthorized" => "Sign in and retry authorization.",
+        "authentication_failed" => "Sign in again and restart authorization.",
+        "forbidden" => "Use an account with access to the requested application or service.",
+        "mfa_required" => "Complete multi-factor authentication and restart authorization.",
+        "mfa_step_up_required" => {
+            "Verify this session with your authenticator and retry authorization."
+        }
+        "consent_required" => "Restart authorization and review the requested permissions.",
+        "conflict" => "Your authorization details changed. Start a new authorization request.",
+        "social_auth_deactivated" => {
+            "Contact your administrator to restore account access before retrying."
+        }
+        "invalid_redirect_uri" => {
+            "Contact the application developer to verify its registered redirect URI."
+        }
+        "not_found" => "Confirm you are using the correct application and restart authorization.",
+        "invalid_scope" => "The requested scope is invalid. Contact the application developer.",
+        "invalid_target" => "Verify the requested resource is available to this account and retry.",
+        "pkce_verification_failed" => "PKCE verification failed. Restart authorization.",
+        "required_service_not_connected" => {
+            "Connect the required service, then retry authorization."
+        }
+        "oauth_authority_unavailable" => {
+            "Authorization is temporarily unavailable. Try again shortly."
+        }
+        "rate_limited" => "Wait a moment and retry authorization.",
+        _ => "Authorization could not be completed. Restart authorization.",
+    }
+}
+
+fn build_frontend_authorization_error_url(frontend_url: &str, err: &AppError) -> String {
+    let mut url = frontend_error_url(frontend_url, err.error_key());
 
     if let AppError::RequiredServiceNotConnected {
         service_slug,
@@ -2088,6 +2327,7 @@ fn build_consent_url(
     consent_request: Option<&str>,
     default_service_hints: &AppDefaultServiceHints,
 ) -> String {
+    let frontend_url = frontend_url.trim_end_matches('/');
     let mut url = format!(
         "{}/oauth-consent?response_type={}&client_id={}&client_name={}&redirect_uri={}",
         frontend_url,
@@ -2367,21 +2607,20 @@ pub async fn pushed_authorization_request(
     Form(body): Form<PushedAuthorizationRequestForm>,
 ) -> AppResult<(StatusCode, Json<PushedAuthorizationRequestResponse>)> {
     let basic = parse_basic_client_credentials(&headers)?;
-    let (client_id, client_secret) =
-        match (basic, body.client_id.clone(), body.client_secret.clone()) {
-            (Some((id, _)), Some(form_id), _) if form_id != id => {
-                return Err(AppError::BadRequest(
-                    "client_id does not match authenticated client".to_string(),
-                ));
-            }
-            (Some((id, secret)), _, _) => (id, secret),
-            (None, Some(id), Some(secret)) => (id, secret),
-            _ => {
-                return Err(AppError::Unauthorized(
-                    "Missing client credentials".to_string(),
-                ));
-            }
-        };
+    let (client_id, client_secret) = match (basic, body.client_id, body.client_secret) {
+        (Some((id, _)), Some(form_id), _) if form_id != id => {
+            return Err(AppError::BadRequest(
+                "client_id does not match authenticated client".to_string(),
+            ));
+        }
+        (Some((id, secret)), _, _) => (id, secret),
+        (None, Some(id), Some(secret)) => (id, secret),
+        _ => {
+            return Err(AppError::Unauthorized(
+                "Missing client credentials".to_string(),
+            ));
+        }
+    };
 
     oauth_service::authenticate_client(&state.db, &client_id, Some(&client_secret)).await?;
     let client = oauth_service::validate_client(&state.db, &client_id, &body.redirect_uri).await?;
@@ -2466,15 +2705,69 @@ pub async fn pushed_authorization_request(
 /// instead of the application's internal `ErrorResponse` format, because
 /// standard OAuth/OIDC client libraries depend on the standard error shape.
 pub async fn token(
+    AuditIp(ip): AuditIp,
     State(state): State<AppState>,
     tele: TelemetryContext,
     headers: HeaderMap,
     Form(body): Form<TokenRequest>,
 ) -> Response {
-    match token_inner(&state, &tele, &headers, body).await {
+    if let Some(id) = body.client_id.as_deref()
+        && browser_sso_provider::is_configured(&state.config, id)
+    {
+        let result = redeem_browser_sso(&state, &headers, &body, id).await;
+        let response = match result {
+            Ok(tokens) => Json(tokens).into_response(),
+            Err(error) => oauth_error_response(error),
+        };
+        return crate::mw::browser_cookies::private_response(response);
+    }
+    match token_inner(ip, &state, &tele, &headers, body).await {
         Ok(json) => json.into_response(),
         Err(err) => oauth_error_response(err),
     }
+}
+
+async fn redeem_browser_sso(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &TokenRequest,
+    client_id: &str,
+) -> AppResult<browser_sso_provider::RestrictedTokens> {
+    if body.grant_type != "authorization_code"
+        || !body.resource.is_empty()
+        || body.scope.is_some()
+        || body.subject_token.is_some()
+        || body.subject_token_type.is_some()
+        || body.refresh_token.is_some()
+        || body.provider.is_some()
+        || body.allow_all_services.is_some()
+        || !body.allowed_service_ids.is_empty()
+        || body.allow_all_nodes.is_some()
+        || !body.allowed_node_ids.is_empty()
+        || headers.contains_key(header::AUTHORIZATION)
+        || headers.contains_key("DPoP")
+    {
+        return Err(AppError::BadRequest(
+            "Unsupported browser SSO token request".into(),
+        ));
+    }
+    browser_sso_provider::redeem(
+        state,
+        client_id,
+        body.client_secret
+            .as_deref()
+            .ok_or_else(browser_sso_provider::denied)?,
+        body.code
+            .as_deref()
+            .ok_or_else(browser_sso_provider::invalid_grant)?,
+        body.redirect_uri
+            .as_deref()
+            .ok_or_else(browser_sso_provider::invalid_grant)?,
+        body.code_verifier
+            .as_deref()
+            .ok_or_else(browser_sso_provider::invalid_grant)?,
+    )
+    .await
 }
 
 fn authorization_code_grant_error(error: AppError) -> AppError {
@@ -2512,6 +2805,7 @@ fn refresh_token_grant_error(error: AppError) -> AppError {
 // `urn:ietf:params:oauth:grant-type:token-exchange`) do not emit
 // `OauthTokenIssued` in Part 2. Lift this once §6.5 is resolved.
 async fn token_inner(
+    ip: Option<String>,
     state: &AppState,
     tele: &TelemetryContext,
     headers: &HeaderMap,
@@ -2550,8 +2844,8 @@ async fn token_inner(
                 code,
                 client_id_str,
                 redirect_uri,
-                body.code_verifier.as_deref(),
-                body.client_secret.as_deref(),
+                body.code_verifier.as_ref().map(|s| s.as_str()),
+                body.client_secret.as_ref().map(|s| s.as_str()),
                 Some(oauth_broker_service::BROKER_ACCESS_TTL_SECS),
                 non_empty_resources(&body.resource),
                 dpop_jkt,
@@ -2702,7 +2996,7 @@ async fn token_inner(
                             .as_ref()
                             .map(|external_subject| external_subject.platform.clone()),
                     })),
-                    crate::handlers::admin_helpers::extract_ip(headers),
+                    ip,
                     crate::handlers::admin_helpers::extract_user_agent(headers),
                     None,
                     None,
@@ -2745,7 +3039,7 @@ async fn token_inner(
             let credentials = match (
                 &basic,
                 body.client_id.as_deref(),
-                body.client_secret.as_deref(),
+                body.client_secret.as_ref().map(|s| s.as_str()),
             ) {
                 (Err(_), _, _) => RefreshClient::Invalid("invalid_basic"),
                 (Ok(Some(_)), _, Some(_)) => RefreshClient::Invalid("ambiguous_credentials"),
@@ -2802,11 +3096,12 @@ async fn token_inner(
                         .map(|(client_id, _)| client_id.as_str())
                 })
                 .ok_or_else(|| AppError::BadRequest("Missing client_id".to_string()))?;
-            let client_secret_for_auth = body.client_secret.as_deref().or_else(|| {
-                basic_client_credentials
-                    .as_ref()
-                    .map(|(_, client_secret)| client_secret.as_str())
-            });
+            let client_secret_for_auth =
+                body.client_secret.as_ref().map(|s| s.as_str()).or_else(|| {
+                    basic_client_credentials
+                        .as_ref()
+                        .map(|(_, client_secret)| client_secret.as_str())
+                });
             let subject_token = body
                 .subject_token
                 .as_deref()
@@ -2877,7 +3172,8 @@ async fn token_inner(
                 // Existing: Delegated token exchange (NyxID access token -> delegated token)
                 let client_secret = body
                     .client_secret
-                    .as_deref()
+                    .as_ref()
+                    .map(|s| s.as_str())
                     .or(client_secret_for_auth)
                     .ok_or_else(|| AppError::BadRequest("Missing client_secret".to_string()))?;
 
@@ -2906,7 +3202,7 @@ async fn token_inner(
                         "client_id": client_id,
                         "scope": &result.scope,
                     })),
-                    crate::handlers::admin_helpers::extract_ip(headers),
+                    ip,
                     crate::handlers::admin_helpers::extract_user_agent(headers),
                     None,
                     None,
@@ -2993,7 +3289,7 @@ async fn token_inner(
                             sender_constraint.as_ref(),
                         ),
                     })),
-                    crate::handlers::admin_helpers::extract_ip(headers),
+                    ip,
                     crate::handlers::admin_helpers::extract_user_agent(headers),
                     None,
                     None,
@@ -3026,7 +3322,8 @@ async fn token_inner(
                 .ok_or_else(|| AppError::BadRequest("Missing client_id".to_string()))?;
             let client_secret = body
                 .client_secret
-                .as_deref()
+                .as_ref()
+                .map(|s| s.as_str())
                 .ok_or_else(|| AppError::BadRequest("Missing client_secret".to_string()))?;
 
             let result = service_account_service::authenticate_client_credentials(
@@ -3049,7 +3346,7 @@ async fn token_inner(
                             "client_id": client_id,
                             "scope": &response.scope,
                         })),
-                        extract_ip(headers),
+                        ip,
                         extract_user_agent(headers),
                         None,
                         None,
@@ -3074,7 +3371,7 @@ async fn token_inner(
                         None,
                         "sa.auth_failed".to_string(),
                         Some(serde_json::json!({ "client_id": client_id })),
-                        extract_ip(headers),
+                        ip,
                         extract_user_agent(headers),
                         None,
                         None,
@@ -3092,8 +3389,27 @@ async fn token_inner(
 ///
 /// OpenID Connect UserInfo Endpoint. Returns claims about the authenticated user.
 /// Includes roles/groups/permissions if the token's scope includes those scopes.
-pub async fn userinfo(
-    State(state): State<AppState>,
+pub async fn userinfo(State(state): State<AppState>, request: Request) -> AppResult<Response> {
+    let (mut parts, _) = request.into_parts();
+    if let Some(value) = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+        && let Some((scheme, token)) = value.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
+        && browser_sso_provider::is_userinfo_token(token)
+    {
+        let subject = browser_sso_provider::subject(&state, token).await?;
+        return Ok(crate::mw::browser_cookies::private_response(
+            Json(serde_json::json!({"sub": subject})).into_response(),
+        ));
+    }
+    let auth_user = AuthUser::from_request_parts(&mut parts, &state).await?;
+    Ok(ordinary_userinfo(state, auth_user).await?.into_response())
+}
+
+async fn ordinary_userinfo(
+    state: AppState,
     auth_user: AuthUser,
 ) -> AppResult<Json<UserinfoResponse>> {
     let user_id_str = auth_user.user_id.to_string();
@@ -3205,7 +3521,7 @@ pub async fn introspect(
     let client = match oauth_service::authenticate_client(
         &state.db,
         caller_client_id,
-        body.client_secret.as_deref(),
+        body.client_secret.as_ref().map(|s| s.as_str()),
     )
     .await
     {
@@ -3466,20 +3782,20 @@ pub async fn list_bindings_by_external_subject(
         })
     };
     let basic = parse_basic_client_credentials(&headers).ok().flatten();
-    let (client_id, client_secret) =
-        match (basic, query.client_id.clone(), query.client_secret.clone()) {
-            (Some((id, _)), Some(query_id), _) if query_id != id => return Ok(empty()),
-            (Some((id, secret)), _, _) => (id, secret),
-            (None, Some(id), Some(secret)) => (id, secret),
-            _ => return Ok(empty()),
-        };
+    let (client_id, client_secret) = match (basic, query.client_id, query.client_secret) {
+        (Some((id, _)), Some(query_id), _) if query_id != id => return Ok(empty()),
+        (Some((id, secret)), _, _) => (id, secret),
+        (None, Some(id), Some(secret)) => (id, secret),
+        _ => return Ok(empty()),
+    };
 
-    if oauth_service::authenticate_client(&state.db, &client_id, Some(&client_secret))
-        .await
-        .is_err()
-    {
-        return Ok(empty());
-    }
+    match oauth_service::authenticate_client(&state.db, &client_id, Some(&client_secret)).await {
+        Ok(client) if client.client_type == "confidential" => {}
+        Ok(_) | Err(AppError::Unauthorized(_)) | Err(AppError::AuthenticationFailed(_)) => {
+            return Ok(empty());
+        }
+        Err(error) => return Err(error),
+    };
 
     let external_subject = validate_external_subject_params(
         query.external_subject_platform.as_deref(),
@@ -3542,9 +3858,13 @@ pub async fn get_binding(
         None => return Err(not_found()),
     };
 
-    if oauth_service::authenticate_client(&state.db, &client_id, client_secret.as_deref())
-        .await
-        .is_err()
+    if oauth_service::authenticate_client(
+        &state.db,
+        &client_id,
+        client_secret.as_ref().map(|s| s.as_str()),
+    )
+    .await
+    .is_err()
     {
         return Err(not_found());
     }
@@ -3575,6 +3895,7 @@ pub async fn get_binding(
 /// `/oauth/revoke` (RFC 7009) remains the standards-track alternative.
 /// Mutation storage failures propagate. This endpoint is the REST-style alias.
 pub async fn delete_binding(
+    AuditIp(ip): AuditIp,
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(raw_binding_id): axum::extract::Path<String>,
@@ -3590,9 +3911,13 @@ pub async fn delete_binding(
         None => return Ok(StatusCode::NO_CONTENT),
     };
 
-    if oauth_service::authenticate_client(&state.db, &client_id, client_secret.as_deref())
-        .await
-        .is_err()
+    if oauth_service::authenticate_client(
+        &state.db,
+        &client_id,
+        client_secret.as_ref().map(|s| s.as_str()),
+    )
+    .await
+    .is_err()
     {
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -3602,7 +3927,7 @@ pub async fn delete_binding(
         &client_id,
         &raw_binding_id,
         "client_revoked",
-        crate::handlers::admin_helpers::extract_ip(&headers).as_deref(),
+        ip.as_deref(),
         crate::handlers::admin_helpers::extract_user_agent(&headers).as_deref(),
     )
     .await?;
@@ -3615,6 +3940,7 @@ pub async fn delete_binding(
 /// RFC 7009 Token Revocation. Authenticates the calling client before
 /// revoking the token. Unknown/revoked tokens return 200; broker-binding mutation failures propagate.
 pub async fn revoke(
+    AuditIp(ip): AuditIp,
     State(state): State<AppState>,
     headers: HeaderMap,
     Form(body): Form<RevokeRequest>,
@@ -3622,21 +3948,36 @@ pub async fn revoke(
     // Authenticate the calling client (RFC 7009 requirement).
     // Per the spec, always return 200 even if authentication fails.
     let basic = parse_basic_client_credentials(&headers).ok().flatten();
-    let (caller_client_id, client_secret) = match client_credentials_from_basic_or_params(
-        basic,
-        body.client_id.clone(),
-        body.client_secret.clone(),
-    ) {
-        Some((id, secret)) if !id.is_empty() => (id, secret),
-        _ => return Ok(StatusCode::OK),
-    };
+    let (caller_client_id, client_secret) =
+        match client_credentials_from_basic_or_params(basic, body.client_id, body.client_secret) {
+            Some((id, secret)) if !id.is_empty() => (id, secret),
+            _ => return Ok(StatusCode::OK),
+        };
 
-    if oauth_service::authenticate_client(&state.db, &caller_client_id, client_secret.as_deref())
-        .await
-        .is_err()
+    let revoking_sa = match oauth_service::authenticate_client(
+        &state.db,
+        &caller_client_id,
+        client_secret.as_ref().map(|s| s.as_str()),
+    )
+    .await
     {
-        return Ok(StatusCode::OK);
-    }
+        Ok(_) => None,
+        Err(AppError::Unauthorized(_)) | Err(AppError::AuthenticationFailed(_)) => {
+            let Some(secret) = client_secret.as_deref() else {
+                return Ok(StatusCode::OK);
+            };
+            match service_account_service::authenticate_client(&state.db, &caller_client_id, secret)
+                .await
+            {
+                Ok(sa) => Some(sa),
+                Err(AppError::Unauthorized(_)) | Err(AppError::AuthenticationFailed(_)) => {
+                    return Ok(StatusCode::OK);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
 
     // Broker-binding revocation: detect via the explicit token_type_hint or
     // the `bnd_` prefix as a defensive fallback. RFC 7009 §2.1 makes the
@@ -3652,12 +3993,15 @@ pub async fn revoke(
             .starts_with(crate::models::oauth_broker_binding::BINDING_ID_PREFIX);
 
     if is_broker_binding {
+        if revoking_sa.is_some() {
+            return Ok(StatusCode::OK);
+        }
         oauth_broker_service::revoke_binding_by_client_as(
             &state.db,
             &caller_client_id,
             &body.token,
             "client_revoked",
-            crate::handlers::admin_helpers::extract_ip(&headers).as_deref(),
+            ip.as_deref(),
             crate::handlers::admin_helpers::extract_user_agent(&headers).as_deref(),
         )
         .await?;
@@ -3675,31 +4019,41 @@ pub async fn revoke(
         Err(_) => return Ok(StatusCode::OK),
     };
 
+    if let Some(sa) = revoking_sa {
+        if claims.sa == Some(true) && claims.sub == sa.id {
+            state
+                .db
+                .collection::<crate::models::service_account_token::ServiceAccountToken>(
+                    crate::models::service_account_token::COLLECTION_NAME,
+                )
+                .update_one(
+                    doc! {"jti":&claims.jti,"service_account_id":&sa.id,"revoked":false},
+                    doc! {"$set":{"revoked":true}},
+                )
+                .await?;
+        }
+        return Ok(StatusCode::OK);
+    }
+
     if claims.token_type == "refresh" {
         // Revoke the refresh token in the database
-        let _ = state
+        state
             .db
             .collection::<crate::models::refresh_token::RefreshToken>(
                 crate::models::refresh_token::COLLECTION_NAME,
             )
             .update_one(
-                doc! { "jti": &claims.jti, "revoked": false },
+                doc! { "jti": &claims.jti, "client_id": &caller_client_id, "revoked": false },
                 doc! { "$set": { "revoked": true } },
             )
-            .await;
+            .await?;
         return Ok(StatusCode::OK);
     }
 
     // For service account tokens, revoke via the SA tokens collection
     if claims.sa == Some(true) {
-        let _ = state
-            .db
-            .collection::<ServiceAccountToken>(SA_TOKENS)
-            .update_one(
-                doc! { "jti": &claims.jti, "revoked": false },
-                doc! { "$set": { "revoked": true } },
-            )
-            .await;
+        // SA client authority is managed by its own token lifecycle routes.
+        // An ordinary OAuth client cannot revoke another credential class.
         return Ok(StatusCode::OK);
     }
 
@@ -4200,7 +4554,7 @@ mod wire_decoding_tests {
             .await
             .expect("scalar-only token request must decode");
         assert_eq!(body.grant_type, "authorization_code");
-        assert_eq!(body.code.as_deref(), Some("abc"));
+        assert_eq!(body.code.as_ref().map(|code| code.as_str()), Some("abc"));
         assert!(body.resource.is_empty());
     }
 
@@ -4264,6 +4618,7 @@ mod tests {
     use crate::models::refresh_token::{COLLECTION_NAME as REFRESH_TOKENS, RefreshToken};
     use crate::models::ssh_auth_mode::SshAuthMode;
     use crate::models::user::{COLLECTION_NAME as USERS, UserType};
+    use crate::services::oauth_broker_record_service;
     use crate::services::oauth_broker_service::BROKER_BINDING_SCOPE;
     use crate::test_utils::{
         connect_test_database, test_app_state, test_app_state_with_config, test_membership,
@@ -4311,7 +4666,7 @@ mod tests {
                     "client_id": client_id, "subject_token": subject,
                     "subject_token_type": "urn:ietf:params:oauth:token-type:id_token", "provider": "google"
                 })).unwrap();
-                let response = token_inner(&state, &tele, &HeaderMap::new(), request()).await.unwrap().0;
+                let response = token_inner(None,&state, &tele, &HeaderMap::new(), request()).await.unwrap().0;
                 assert!(!response.access_token.is_empty());
                 let event = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv()).await.unwrap().unwrap();
                 assert_eq!(event["event"], "auth.token_exchanged");
@@ -4336,7 +4691,7 @@ mod tests {
                 assert_eq!(data.get_str("mfa").unwrap(), if mfa {"skipped_mobile_rollout"} else {"not_required"});
                 assert!(data.get_str("session_id").is_ok());
                 // The same successful exchange cannot bypass pre-auth narrowing.
-                let pre_auth = token_inner(&state, &TelemetryContext::pre_auth(&HeaderMap::new()), &HeaderMap::new(), request()).await.unwrap().0;
+                let pre_auth = token_inner(None,&state, &TelemetryContext::pre_auth(&HeaderMap::new()), &HeaderMap::new(), request()).await.unwrap().0;
                 assert!(!pre_auth.access_token.is_empty());
                 assert!(tokio::time::timeout(std::time::Duration::from_millis(50), received.recv()).await.is_err());
             }
@@ -4469,6 +4824,7 @@ mod tests {
             connection_webhook_url: None,
             connection_webhook_secret_encrypted: None,
             connection_webhook_key_id: None,
+            secret_context_versions: Default::default(),
             connection_webhook_enabled: false,
             created_by: Some("test".to_string()),
             created_at: now,
@@ -4536,13 +4892,17 @@ mod tests {
             .expect("insert refresh token");
 
         let binding_hash = hash_binding_id(raw_binding_id);
-        let refresh_token_encrypted = state
-            .encryption_keys
-            .encrypt_with_aad(refresh_jwt.as_bytes(), binding_hash.as_bytes())
-            .await
-            .expect("encrypt binding refresh token");
+        let refresh_token_encrypted = oauth_broker_record_service::encrypt(
+            &state.encryption_keys,
+            &binding_hash,
+            user_id,
+            client_id,
+            refresh_jwt.as_bytes(),
+        )
+        .await
+        .expect("encrypt binding refresh token");
         let binding = OauthBrokerBinding {
-            secret_context_versions: Default::default(),
+            secret_context_versions: oauth_broker_record_service::versions(&state.encryption_keys),
             id: binding_hash,
             client_id: client_id.to_string(),
             user_id: user_id.to_string(),
@@ -5902,6 +6262,7 @@ mod tests {
             }))
             .unwrap();
             token(
+                AuditIp(None),
                 State(self.state.clone()),
                 TelemetryContext::default(),
                 headers,
@@ -6051,12 +6412,13 @@ mod tests {
         insert_authorization_code(&db, code, client_id, &user_id, &scope).await;
 
         let Json(response) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
             TokenRequest {
                 grant_type: "authorization_code".to_string(),
-                code: Some(code.to_string()),
+                code: Some(code.to_string().into()),
                 redirect_uri: Some("http://localhost/callback".to_string()),
                 client_id: Some(client_id.to_string()),
                 client_secret: None,
@@ -6103,6 +6465,7 @@ mod tests {
         assert_eq!(refresh_count, 2);
 
         let Json(refreshed) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6113,7 +6476,7 @@ mod tests {
                 client_id: Some(client_id.into()),
                 client_secret: None,
                 code_verifier: None,
-                refresh_token: Some(refresh_token),
+                refresh_token: Some(refresh_token.into()),
                 subject_token: None,
                 subject_token_type: None,
                 scope: None,
@@ -6133,6 +6496,7 @@ mod tests {
             .expect("rotated refresh_token returned");
 
         let Json(refreshed_again) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6143,7 +6507,7 @@ mod tests {
                 client_id: Some(client_id.into()),
                 client_secret: None,
                 code_verifier: None,
-                refresh_token: Some(rotated_refresh_token),
+                refresh_token: Some(rotated_refresh_token.into()),
                 subject_token: None,
                 subject_token_type: None,
                 scope: None,
@@ -6161,6 +6525,7 @@ mod tests {
         assert!(refreshed_again.refresh_token.is_some());
 
         let Json(binding_exchange) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6172,7 +6537,7 @@ mod tests {
                 client_secret: None,
                 code_verifier: None,
                 refresh_token: None,
-                subject_token: Some(binding_id),
+                subject_token: Some(binding_id.into()),
                 subject_token_type: Some(
                     oauth_broker_service::BROKER_SUBJECT_TOKEN_TYPE.to_string(),
                 ),
@@ -6321,16 +6686,17 @@ mod tests {
             .expect("authorization code");
 
         let Json(code_exchange) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
             TokenRequest {
                 grant_type: "authorization_code".to_string(),
-                code: Some(code),
+                code: Some(code.into()),
                 redirect_uri: Some(redirect_uri.to_string()),
                 client_id: Some(client_id.to_string()),
                 client_secret: None,
-                code_verifier: Some(verifier.to_string()),
+                code_verifier: Some(verifier.to_string().into()),
                 refresh_token: None,
                 subject_token: None,
                 subject_token_type: None,
@@ -6352,6 +6718,7 @@ mod tests {
         let binding_id = code_exchange.binding_id.expect("new binding id");
 
         let Json(binding_exchange) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6363,7 +6730,7 @@ mod tests {
                 client_secret: None,
                 code_verifier: None,
                 refresh_token: None,
-                subject_token: Some(binding_id),
+                subject_token: Some(binding_id.into()),
                 subject_token_type: Some(
                     oauth_broker_service::BROKER_SUBJECT_TOKEN_TYPE.to_string(),
                 ),
@@ -6411,12 +6778,13 @@ mod tests {
         insert_authorization_code(&db, code, client_id, &user_id, &scope).await;
 
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
             TokenRequest {
                 grant_type: "authorization_code".to_string(),
-                code: Some(code.to_string()),
+                code: Some(code.to_string().into()),
                 redirect_uri: Some("http://localhost/callback".to_string()),
                 client_id: Some(client_id.to_string()),
                 client_secret: None,
@@ -6480,12 +6848,13 @@ mod tests {
         headers.insert("dpop", proof.parse().expect("dpop header value"));
 
         let Json(response) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &headers,
             TokenRequest {
                 grant_type: "authorization_code".to_string(),
-                code: Some(code.to_string()),
+                code: Some(code.to_string().into()),
                 redirect_uri: Some("http://localhost/callback".to_string()),
                 client_id: Some(client_id.to_string()),
                 client_secret: None,
@@ -6590,6 +6959,7 @@ mod tests {
         .await;
 
         let Json(response) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6601,7 +6971,7 @@ mod tests {
                 client_secret: None,
                 code_verifier: None,
                 refresh_token: None,
-                subject_token: Some(raw_binding_id),
+                subject_token: Some(raw_binding_id.into()),
                 subject_token_type: Some(
                     oauth_broker_service::BROKER_SUBJECT_TOKEN_TYPE.to_string(),
                 ),
@@ -6663,6 +7033,7 @@ mod tests {
         .await;
 
         let status = delete_binding(
+            AuditIp(None),
             State(state.clone()),
             HeaderMap::new(),
             Path(raw_binding_id.clone()),
@@ -6676,6 +7047,7 @@ mod tests {
         assert!(load_binding(&db, &raw_binding_id).await.revoked);
 
         let wrong_client_status = delete_binding(
+            AuditIp(None),
             State(state),
             HeaderMap::new(),
             Path(other_raw_binding_id.clone()),
@@ -6738,7 +7110,7 @@ mod tests {
         );
         let (client_id, client_secret) = parse_basic_client_credentials(&headers).unwrap().unwrap();
         assert_eq!(client_id, "my_client");
-        assert_eq!(client_secret, "my_secret");
+        assert_eq!(client_secret.as_str(), "my_secret");
     }
 
     #[test]
@@ -6754,14 +7126,14 @@ mod tests {
 
     #[test]
     fn client_credentials_from_basic_or_params_prefers_basic() {
-        let basic = Some(("basic_id".to_string(), "basic_secret".to_string()));
+        let basic = Some(("basic_id".to_string(), "basic_secret".to_string().into()));
         let result = client_credentials_from_basic_or_params(basic, None, None);
         assert_eq!(result.unwrap().0, "basic_id");
     }
 
     #[test]
     fn client_credentials_from_basic_or_params_rejects_conflicting_ids() {
-        let basic = Some(("basic_id".to_string(), "basic_secret".to_string()));
+        let basic = Some(("basic_id".to_string(), "basic_secret".to_string().into()));
         let result =
             client_credentials_from_basic_or_params(basic, Some("different_id".to_string()), None);
         assert!(result.is_none());
@@ -6772,11 +7144,11 @@ mod tests {
         let result = client_credentials_from_basic_or_params(
             None,
             Some("form_id".to_string()),
-            Some("form_secret".to_string()),
+            Some("form_secret".to_string().into()),
         );
         let (id, secret) = result.unwrap();
         assert_eq!(id, "form_id");
-        assert_eq!(secret.unwrap(), "form_secret");
+        assert_eq!(secret.unwrap().as_str(), "form_secret");
     }
 
     #[test]
@@ -6786,12 +7158,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authorization_code_grant_reports_invalid_codes_as_invalid_grant() {
+        let db = connect_test_database("oauth_code_grant_errors")
+            .await
+            .expect("MongoDB required for OAuth token handler tests");
+        let state = test_app_state(db.clone());
+        let client_id = Uuid::new_v4().to_string();
+        insert_public_client(&db, &client_id, "openid").await;
+        let now = Utc::now();
+        for (code, used, expires_at, issuing_client) in [
+            (
+                "expired-code",
+                false,
+                now - Duration::minutes(1),
+                client_id.as_str(),
+            ),
+            (
+                "replayed-code",
+                true,
+                now + Duration::minutes(5),
+                client_id.as_str(),
+            ),
+            (
+                "other-client-code",
+                false,
+                now + Duration::minutes(5),
+                "other-client",
+            ),
+        ] {
+            db.collection::<AuthorizationCode>(AUTH_CODES)
+                .insert_one(AuthorizationCode {
+                    protected_consent: None,
+                    incremental_consent: None,
+                    id: Uuid::new_v4().to_string(),
+                    code_hash: crate::crypto::token::hash_token(code),
+                    client_id: issuing_client.to_string(),
+                    user_id: Uuid::new_v4().to_string(),
+                    redirect_uri: "https://app.example/callback".to_string(),
+                    scope: "openid".to_string(),
+                    code_challenge: None,
+                    code_challenge_method: None,
+                    nonce: None,
+                    external_subject: None,
+                    binding_grant_id: None,
+                    resource_uris: Vec::new(),
+                    allowed_service_ids: Vec::new(),
+                    allow_all_services: false,
+                    expires_at,
+                    used,
+                    created_at: now - Duration::minutes(10),
+                })
+                .await
+                .expect("insert invalid authorization code fixture");
+        }
+
+        for (code, expected_error) in [
+            (Some("unknown-code"), "invalid_grant"),
+            (Some("expired-code"), "invalid_grant"),
+            (Some("replayed-code"), "invalid_grant"),
+            (Some("other-client-code"), "invalid_grant"),
+            (None, "invalid_request"),
+        ] {
+            let request = serde_json::from_value::<TokenRequest>(serde_json::json!({
+                "grant_type": "authorization_code",
+                "client_id": client_id,
+                "redirect_uri": "https://app.example/callback",
+                "code": code,
+            }))
+            .expect("parse token request");
+            let response = token(
+                AuditIp(None),
+                State(state.clone()),
+                TelemetryContext::default(),
+                HeaderMap::new(),
+                Form(request),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .expect("read token error response");
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("token error response is JSON");
+            assert_eq!(body["error"], expected_error);
+        }
+    }
+
+    #[tokio::test]
     async fn token_inner_rejects_missing_code_for_authorization_code() {
         let Some(db) = connect_test_database("oauth_ext_missing_code").await else {
             return;
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6826,6 +7286,7 @@ mod tests {
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6861,7 +7322,7 @@ mod tests {
             client_id: None,
             client_secret: None,
             code_verifier: None,
-            refresh_token: Some(refresh_token.to_string()),
+            refresh_token: Some(refresh_token.to_string().into()),
             subject_token: None,
             subject_token_type: None,
             scope: None,
@@ -6882,6 +7343,7 @@ mod tests {
         let mut request = refresh_grant_request(refresh_token);
         request.client_id = Some(client_id.into());
         let response = token(
+            AuditIp(None),
             State(state.clone()),
             TelemetryContext::default(),
             HeaderMap::new(),
@@ -7049,9 +7511,9 @@ mod tests {
         for secret in [None, Some("different")] {
             let mut request = refresh_grant_request(&refresh);
             request.client_id = Some(client.into());
-            request.client_secret = secret.map(str::to_owned);
+            request.client_secret = secret.map(|s| Zeroizing::new(s.to_owned()));
             assert!(matches!(
-                Box::pin(token_inner(&state, &tele, &headers, request)).await,
+                Box::pin(token_inner(None, &state, &tele, &headers, request)).await,
                 Err(AppError::AuthenticationFailed(_))
             ));
         }
@@ -7067,10 +7529,10 @@ mod tests {
                 );
             } else {
                 request.client_id = Some(client.into());
-                request.client_secret = Some("test-secret".into());
+                request.client_secret = Some("test-secret".to_owned().into());
             }
             assert!(matches!(
-                Box::pin(token_inner(&state, &tele, &headers, request)).await,
+                Box::pin(token_inner(None, &state, &tele, &headers, request)).await,
                 Err(AppError::ExternalTokenInvalid(_))
             ));
         }
@@ -7136,7 +7598,7 @@ mod tests {
                                 request.client_id = Some("untrusted-input".into())
                             }
                             "ambiguous_credentials" => {
-                                request.client_secret = Some("private-form".into());
+                                request.client_secret = Some("private-form".to_owned().into());
                                 headers
                                     .insert(header::AUTHORIZATION, "Basic YTpi".parse().unwrap());
                             }
@@ -7146,11 +7608,11 @@ mod tests {
                             "missing_client_secret" => request.client_id = Some(client.clone()),
                             "invalid_client_secret" => {
                                 request.client_id = Some(client.clone());
-                                request.client_secret = Some("private-form".into());
+                                request.client_secret = Some("private-form".to_owned().into());
                             }
                             _ => {}
                         }
-                        let tokens = Box::pin(token_inner(&state, &tele, &headers, request))
+                        let tokens = Box::pin(token_inner(None, &state, &tele, &headers, request))
                             .await
                             .unwrap();
                         refresh = tokens.0.refresh_token.unwrap();
@@ -7182,6 +7644,7 @@ mod tests {
             .unwrap();
             let headers = HeaderMap::new();
             let missing = Box::pin(token_inner(
+                None,
                 &state,
                 &tele,
                 &headers,
@@ -7192,15 +7655,15 @@ mod tests {
             let mut wrong = refresh_grant_request(&refresh);
             wrong.client_id = Some("untrusted-input".into());
             assert!(matches!(
-                Box::pin(token_inner(&state, &tele, &headers, wrong)).await,
+                Box::pin(token_inner(None, &state, &tele, &headers, wrong)).await,
                 Err(AppError::ExternalTokenInvalid(_))
             ));
             let mut valid = refresh_grant_request(&refresh);
             valid.client_id = Some(client.clone());
             if kind == "confidential" {
-                valid.client_secret = Some("configured-secret".into());
+                valid.client_secret = Some("configured-secret".to_owned().into());
             }
-            let renewed = Box::pin(token_inner(&state, &tele, &headers, valid))
+            let renewed = Box::pin(token_inner(None, &state, &tele, &headers, valid))
                 .await
                 .unwrap();
             assert!(renewed.0.refresh_token.is_some());
@@ -7252,7 +7715,7 @@ mod tests {
         let renew = || {
             let mut request = refresh_grant_request(&issued.refresh_token);
             request.client_id = Some(client.into());
-            token_inner(&state, &tele, &headers, request)
+            token_inner(None, &state, &tele, &headers, request)
         };
         let (first, second) = tokio::join!(Box::pin(renew()), Box::pin(renew()));
         let successor = first.unwrap().0.refresh_token.unwrap();
@@ -7301,7 +7764,7 @@ mod tests {
         ] {
             let mut request = refresh_grant_request(&refresh);
             request.client_id = supplied_id.map(str::to_owned);
-            let outcome = Box::pin(token_inner(&state, &tele, &headers, request)).await;
+            let outcome = Box::pin(token_inner(None, &state, &tele, &headers, request)).await;
             assert!(
                 matches!(outcome, Err(ref error) if error.oauth_error_code() == expected_error)
             );
@@ -7326,7 +7789,7 @@ mod tests {
         let mut request = refresh_grant_request(&refresh);
         request.client_id = Some(client.into());
         assert!(matches!(
-            Box::pin(token_inner(&state, &tele, &headers, request)).await,
+            Box::pin(token_inner(None, &state, &tele, &headers, request)).await,
             Err(AppError::ExternalTokenInvalid(_))
         ));
         assert!(
@@ -7375,6 +7838,7 @@ mod tests {
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -7435,6 +7899,7 @@ mod tests {
                 connection_webhook_url: None,
                 connection_webhook_secret_encrypted: None,
                 connection_webhook_key_id: None,
+                secret_context_versions: Default::default(),
                 connection_webhook_enabled: false,
                 created_by: None,
                 created_at: now,
@@ -7517,6 +7982,7 @@ mod tests {
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -7525,7 +7991,7 @@ mod tests {
                 code: None,
                 redirect_uri: None,
                 client_id: None,
-                client_secret: Some("some-secret".to_string()),
+                client_secret: Some("some-secret".to_string().into()),
                 code_verifier: None,
                 refresh_token: None,
                 subject_token: None,
@@ -7551,6 +8017,7 @@ mod tests {
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -7585,6 +8052,7 @@ mod tests {
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -7621,6 +8089,7 @@ mod tests {
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -7632,7 +8101,7 @@ mod tests {
                 client_secret: None,
                 code_verifier: None,
                 refresh_token: None,
-                subject_token: Some("some-token".to_string()),
+                subject_token: Some("some-token".to_string().into()),
                 subject_token_type: Some("urn:unknown:type".to_string()),
                 scope: None,
                 provider: None,
@@ -7738,6 +8207,188 @@ mod tests {
         let consented = vec!["svc-1".to_string(), "svc-2".to_string()];
 
         assert!(intersect_service_ids(&requested, &consented).is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_subject_binding_listing_requires_confidential_authority() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("public_binding_list_refused")
+                .await;
+        let state = test_app_state(db.clone());
+        insert_public_client(&db, "public-list", "openid").await;
+        let Json(response) = list_bindings_by_external_subject(
+            State(state),
+            HeaderMap::new(),
+            Query(ListBindingsByExternalSubjectQuery {
+                client_id: Some("public-list".into()),
+                client_secret: Some(Zeroizing::new("ignored-public-secret".to_owned())),
+                external_subject_platform: Some("lark".into()),
+                external_subject_tenant: None,
+                external_subject_external_user_id: Some("secret-subject".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(response.bindings.is_empty());
+        db.drop().await.unwrap();
+    }
+
+    async fn revocation_sa(state: &AppState, name: &str) -> (ServiceAccount, String, String) {
+        let owner = Uuid::new_v4().to_string();
+        let (sa, secret) = service_account_service::create_service_account(
+            &state.db,
+            name,
+            None,
+            "proxy:*",
+            &[],
+            None,
+            &owner,
+        )
+        .await
+        .unwrap();
+        let token = service_account_service::authenticate_client_credentials(
+            &state.db,
+            &state.config,
+            &state.jwt_keys,
+            &sa.client_id,
+            &secret,
+            None,
+        )
+        .await
+        .unwrap();
+        (sa, secret, token.access_token)
+    }
+    async fn sa_middleware_accepts(state: &AppState, raw: &str) -> bool {
+        use axum::extract::FromRequestParts;
+        let request = axum::http::Request::builder()
+            .uri("/api/v1/proxy/example/test")
+            .header("Authorization", format!("Bearer {raw}"))
+            .body(())
+            .unwrap();
+        let (mut parts, _) = request.into_parts();
+        crate::mw::auth::AuthUser::from_request_parts(&mut parts, state)
+            .await
+            .is_ok()
+    }
+    #[tokio::test]
+    async fn service_account_can_revoke_its_own_token_without_issuing_a_replacement() {
+        let db = crate::test_utils::connect_transaction_test_database("oauth_sa_self_revoke").await;
+        let state = test_app_state(db.clone());
+        let (sa, secret, raw) = revocation_sa(&state, "self").await;
+        assert!(sa_middleware_accepts(&state, &raw).await);
+        let body: RevokeRequest = serde_json::from_value(
+            serde_json::json!({"token":raw,"client_id":sa.client_id,"client_secret":secret}),
+        )
+        .unwrap();
+        assert_eq!(
+            revoke(
+                AuditIp(None),
+                State(state.clone()),
+                HeaderMap::new(),
+                Form(body)
+            )
+            .await
+            .unwrap(),
+            StatusCode::OK
+        );
+        assert!(!sa_middleware_accepts(&state, &raw).await);
+        assert_eq!(
+            db.collection::<mongodb::bson::Document>(
+                crate::models::service_account_token::COLLECTION_NAME
+            )
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+            1
+        );
+        db.drop().await.unwrap();
+    }
+    #[tokio::test]
+    async fn service_account_and_oauth_clients_cannot_revoke_another_accounts_token() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("oauth_sa_foreign_revoke").await;
+        let state = test_app_state(db.clone());
+        let (owner, secret, raw) = revocation_sa(&state, "owner").await;
+        let (other, other_secret, _) = revocation_sa(&state, "other").await;
+        insert_public_client(&db, "ordinary-client", "openid").await;
+        for (client, credential) in [
+            (other.client_id.as_str(), other_secret.as_str()),
+            ("ordinary-client", ""),
+            (owner.client_id.as_str(), "incorrect-secret"),
+        ] {
+            let body: RevokeRequest = serde_json::from_value(
+                serde_json::json!({"token":raw,"client_id":client,"client_secret":credential}),
+            )
+            .unwrap();
+            assert_eq!(
+                revoke(
+                    AuditIp(None),
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    Form(body)
+                )
+                .await
+                .unwrap(),
+                StatusCode::OK
+            );
+            assert!(sa_middleware_accepts(&state, &raw).await);
+        }
+        let body: RevokeRequest = serde_json::from_value(
+            serde_json::json!({"token":raw,"client_id":owner.client_id,"client_secret":secret}),
+        )
+        .unwrap();
+        revoke(
+            AuditIp(None),
+            State(state.clone()),
+            HeaderMap::new(),
+            Form(body),
+        )
+        .await
+        .unwrap();
+        assert!(!sa_middleware_accepts(&state, &raw).await);
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoke_refresh_is_bound_to_authenticated_client() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("revoke_refresh_client_binding")
+                .await;
+        let state = test_app_state(db.clone());
+        for client in ["client-a", "client-b"] {
+            insert_public_client(&db, client, "openid").await;
+        }
+        let user = Uuid::new_v4();
+        let (raw, jti) =
+            jwt::generate_refresh_token(&state.jwt_keys, &state.config, &user).unwrap();
+        db.collection::<RefreshToken>(REFRESH_TOKENS)
+            .insert_one(stored_refresh_token(&jti, "client-a", &user.to_string()))
+            .await
+            .unwrap();
+        for (client, revoked) in [("client-b", false), ("client-a", true)] {
+            let body: RevokeRequest =
+                serde_json::from_value(serde_json::json!({"token":raw,"client_id":client}))
+                    .unwrap();
+            assert_eq!(
+                revoke(
+                    AuditIp(None),
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    Form(body)
+                )
+                .await
+                .unwrap(),
+                StatusCode::OK
+            );
+            let row = db
+                .collection::<RefreshToken>(REFRESH_TOKENS)
+                .find_one(doc! {"jti":&jti})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.revoked, revoked);
+        }
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]
@@ -7858,6 +8509,7 @@ mod tests {
             connection_webhook_url: None,
             connection_webhook_secret_encrypted: None,
             connection_webhook_key_id: None,
+            secret_context_versions: Default::default(),
             connection_webhook_enabled: false,
             created_by: Some("dev".to_string()),
             created_at: Utc::now(),
@@ -7970,6 +8622,76 @@ mod tests {
             query.get("service_name").map(String::as_str),
             Some("Chrono Public LLM")
         );
+        assert_eq!(
+            query.get("message").map(String::as_str),
+            Some("Connect the required service, then retry authorization.")
+        );
+    }
+
+    #[test]
+    fn frontend_authorization_error_url_never_carries_error_details() {
+        const SENTINEL: &str = "SENTINEL-db-host-10.0.0.7:27017";
+        for err in [
+            AppError::Internal(format!("mongo failure {SENTINEL}")),
+            AppError::BadRequest(format!("bad client metadata {SENTINEL}")),
+            AppError::Forbidden(format!("owner {SENTINEL} lacks access")),
+        ] {
+            let url = build_frontend_authorization_error_url("https://app.example/", &err);
+            assert!(!url.contains("SENTINEL"), "{url}");
+            let parsed = url::Url::parse(&url).expect("parse frontend error URL");
+            let query = parsed
+                .query_pairs()
+                .into_owned()
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(query.get("code").map(String::as_str), Some(err.error_key()));
+            assert_eq!(
+                query.get("message").map(String::as_str),
+                Some(public_authorization_description(err.error_key()))
+            );
+        }
+        let unknown = frontend_error_url("https://app.example", "internal_error");
+        assert!(unknown.ends_with(
+            "message=Authorization%20could%20not%20be%20completed.%20Restart%20authorization."
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_authorize_query_detail_stays_out_of_public_responses() {
+        use axum::extract::FromRequestParts as _;
+        const SENTINEL: &str = "SENTINELvariant";
+        let (mut parts, ()) = axum::http::Request::builder()
+            .uri(format!(
+                "/api/v1/oauth/authorize?client_id=c&service_access_mode={SENTINEL}"
+            ))
+            .body(())
+            .unwrap()
+            .into_parts();
+        let Err(rejection) =
+            axum_extra::extract::Query::<AuthorizeQuery>::from_request_parts(&mut parts, &()).await
+        else {
+            panic!("an unknown service_access_mode must be rejected");
+        };
+        // The real rejection echoes the submitted value; responses must not.
+        assert!(
+            rejection.body_text().contains(SENTINEL),
+            "{}",
+            rejection.body_text()
+        );
+
+        let browser = authorize_query_rejected("https://app.example", true).expect("redirect");
+        let location = browser
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .expect("redirect location");
+        assert!(!location.contains(SENTINEL), "{location}");
+        assert!(location.starts_with("https://app.example/error?code=invalid_request&message="));
+
+        let api = authorize_query_rejected("https://app.example", false).expect_err("API error");
+        assert!(
+            matches!(&api, AppError::BadRequest(message) if !message.contains(SENTINEL)),
+            "{api:?}"
+        );
     }
     include!("oauth_incremental_tests.rs");
     include!("oauth_machine_consent_tests.rs");
@@ -7979,7 +8701,15 @@ mod tests {
 #[path = "oauth_registration_tests.rs"]
 mod registration_tests;
 
-crate::errors::redacted_debug!(TokenRequest, TokenResponse);
+crate::errors::redacted_debug!(
+    TokenRequest,
+    TokenResponse,
+    GetBindingResponse,
+    AuthorizeQuery,
+    ConsentDecisionForm,
+    AuthorizeResponse,
+    PushedAuthorizationRequestResponse
+);
 
 impl std::fmt::Debug for IntrospectRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -8016,6 +8746,89 @@ impl std::fmt::Debug for PushedAuthorizationRequestForm {
 #[cfg(test)]
 mod credential_debug_tests {
     use super::*;
+    #[test]
+    fn binding_response_debug_redacts_the_issued_id_and_preserves_json() {
+        let sentinel = "bnd_test-distinctive-binding-728a";
+        let response = GetBindingResponse {
+            binding_id: sentinel.to_owned(),
+            client_id: "test-client".into(),
+            nyx_subject: "test-subject".into(),
+            external_subject_ref: None,
+            scopes: vec![],
+            created_at: "2026-01-01T00:00:00Z".into(),
+            last_used_at: None,
+            revoked: false,
+        };
+        assert!(!format!("{response:?}").contains(sentinel));
+        assert!(!format!("{response:#?}").contains(sentinel));
+        assert_eq!(
+            serde_json::to_value(response).unwrap()["binding_id"],
+            sentinel
+        );
+    }
+
+    #[test]
+    fn authorization_debug_redacts_codes_and_one_time_handles() {
+        let marker = "test-sensitive-handle-429";
+        let query: AuthorizeQuery = serde_json::from_value(serde_json::json!({
+            "client_id": "fixture", "request_uri": marker,
+        }))
+        .unwrap();
+        let consent: ConsentDecisionForm = serde_json::from_value(serde_json::json!({
+            "response_type": "code", "client_id": "fixture", "redirect_uri": "https://client.test",
+            "decision": "allow", "consent_request": marker,
+        }))
+        .unwrap();
+        let redirect = AuthorizeResponse {
+            redirect_url: format!("https://client.test/?code={marker}"),
+        };
+        let pushed = PushedAuthorizationRequestResponse {
+            request_uri: marker.to_owned(),
+            expires_in: 60,
+        };
+        for value in [&query as &dyn std::fmt::Debug, &consent, &redirect, &pushed] {
+            assert!(!format!("{value:?}").contains(marker));
+            assert!(!format!("{value:#?}").contains(marker));
+        }
+        assert_eq!(
+            serde_json::to_value(&redirect).unwrap()["redirect_url"],
+            redirect.redirect_url
+        );
+        assert_eq!(
+            serde_json::to_value(&pushed).unwrap()["request_uri"],
+            marker
+        );
+    }
+
+    #[test]
+    fn basic_and_form_secrets_keep_their_exact_value_and_errors() {
+        let marker = "dummy+secret:421";
+        let mut headers = HeaderMap::new();
+        let mut set_basic = |value: &str| {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(value);
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Basic {encoded}").parse().unwrap(),
+            );
+            parse_basic_client_credentials(&headers)
+        };
+        let (client, secret) = set_basic("client:dummy%2Bsecret%3A421").unwrap().unwrap();
+        let secret: Zeroizing<String> = secret;
+        assert_eq!(client, "client");
+        assert_eq!(secret.as_str(), marker);
+        let invalid = set_basic("client:dummy+secret:421%FF").unwrap_err();
+        assert!(
+            matches!(&invalid, AppError::Unauthorized(message) if message == "Invalid client credentials")
+        );
+        assert!(!format!("{invalid} {invalid:?}").contains(marker));
+
+        let form: RevokeRequest = serde_urlencoded::from_str(
+            "token=t&client_id=client&client_secret=dummy%2Bsecret%3A421",
+        )
+        .unwrap();
+        assert_eq!(form.client_secret.unwrap().as_str(), marker);
+    }
+
     #[test]
     fn introspection_and_revocation_debug_redact_bearer_and_client_secrets() {
         let secret = "distinctive-oauth-diagnostic-secret-28a4";

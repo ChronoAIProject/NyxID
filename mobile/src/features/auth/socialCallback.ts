@@ -1,11 +1,9 @@
 import { isMfaChallengeToken } from "../../lib/auth/mfaChallenge";
-export type SocialProvider = "google" | "github" | "apple";
+import { isSocialProvider, type SocialProvider } from "../../lib/auth/socialProviders";
 export const SOCIAL_CALLBACK_URL = "nyxid://auth/social/callback";
 type SocialCallback = {
   status: "success" | "error" | "mfa_required";
-  accessToken?: string;
-  refreshToken?: string;
-  expiresIn?: number;
+  code?: string;
   error?: string;
   provider?: SocialProvider;
   mfaToken?: string;
@@ -25,7 +23,7 @@ export function parseSocialCallback(url: string): SocialCallback | null {
     const statusRaw = parsed.searchParams.get("status") ?? fragmentParams.get("status");
     const providerRaw = parsed.searchParams.get("provider") ?? fragmentParams.get("provider");
     const provider: SocialProvider | undefined =
-      providerRaw === "google" || providerRaw === "github" || providerRaw === "apple"
+      isSocialProvider(providerRaw)
         ? providerRaw
         : undefined;
     if (statusRaw === "mfa_required") {
@@ -55,17 +53,12 @@ export function parseSocialCallback(url: string): SocialCallback | null {
       };
     }
 
-    const expiresInRaw = parsed.searchParams.get("expires_in");
-    const expiresInParsed = expiresInRaw ? Number(expiresInRaw) : NaN;
-
-    return {
-      status: "success",
-      accessToken: parsed.searchParams.get("access_token") ?? undefined,
-      refreshToken: parsed.searchParams.get("refresh_token") ?? undefined,
-      expiresIn:
-        Number.isFinite(expiresInParsed) && expiresInParsed > 0 ? expiresInParsed : undefined,
-      provider,
-    };
+    const codes = parsed.searchParams.getAll("code");
+    const [code] = codes;
+    if (codes.length !== 1 || !code || !/^[a-f0-9]{64}$/i.test(code)) {
+      return { status: "error", error: "social_auth_invalid_code", provider };
+    }
+    return { status: "success", code, provider };
   } catch {
     return {
       status: "error",

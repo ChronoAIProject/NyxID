@@ -155,6 +155,23 @@ impl KeyProvider for LocalKeyProvider {
             .map_err(|e| AppError::Internal(format!("DEK unwrap failed: {e}")))
     }
 
+    async fn unwrap_for_observation(
+        &self,
+        wrapped: &WrappedKey,
+    ) -> Result<super::key_provider::Unwrapped, AppError> {
+        use super::record_field::authenticated::{LogicalKey, Slot};
+        let dek = self.unwrap_dek(wrapped).await?;
+        let slot = if wrapped.key_id == self.current_id {
+            Slot::Current
+        } else {
+            Slot::Previous
+        };
+        Ok(super::key_provider::Unwrapped {
+            dek,
+            key: Some((slot, LogicalKey::Local)),
+        })
+    }
+
     fn current_key_id(&self) -> u8 {
         self.current_id
     }
@@ -264,6 +281,7 @@ mod tests {
             crash_reporting: Default::default(),
             port: 3001,
             shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+            admin_setup_secret_hash: None,
             auth_device_eight_char_codes: false,
             resource_request_proof_enabled: false,
             base_url: "http://localhost:3001".to_string(),
@@ -305,6 +323,7 @@ mod tests {
             contextual_record_writes: true,
             rate_limit_per_second: 10,
             rate_limit_burst: 30,
+            cma_creation_outcome_epoch: None,
             platform_service_rate_limit_per_second: 2,
             platform_service_rate_limit_burst: 10,
             trusted_proxy_ips: vec![],
@@ -323,6 +342,7 @@ mod tests {
             telemetry_host: None,
             share_analytics: false,
             cookie_domain: None,
+            browser_sso: Default::default(),
             telegram_bot_token: None,
             telegram_webhook_secret: None,
             telegram_webhook_url: None,
@@ -353,6 +373,8 @@ mod tests {
             instance_name: "test-backend".to_string(),
             automation_continuation_v2_enabled: false,
             security_rollout: Default::default(),
+            admin_mfa_enforcement: Default::default(),
+            auth_verification_legacy_cutoff_at: None,
             internal_bind_addr: "127.0.0.1:3002".to_string(),
             internal_advertise_url: "http://127.0.0.1:3002".to_string(),
             internal_dispatch_hmac_key: None,
@@ -378,6 +400,7 @@ mod tests {
             node_max_ws_connections: 100,
             node_max_stream_duration_secs: 300,
             node_hmac_signing_enabled: true,
+            zoho_lark_transfer_prerelease_drained: false,
             proxy_max_body_size: 100 * 1024 * 1024,
             llm_max_body_size: 10 * 1024 * 1024,
             proxy_stream_idle_timeout_secs: 60,
@@ -413,11 +436,17 @@ mod tests {
             cloud_response_cache_max_entries: 256,
             billing_enabled: false,
             billing_allocations_enabled: false,
+            billing_stripe_purchases: None,
             lago_api_url: None,
+            lago_wallet_transfer_v1: false,
             lago_api_key: None,
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,
             lago_webhook_secret: None,
+            billing_fx_max_age_days: 90,
+            billing_sg_gst_tax_codes: vec!["sg_gst_9".into()],
+            billing_sg_entity_codes: vec![],
+            lago_file_origin_allowlist: vec![],
             billing_reconcile_interval_secs: 300,
             billing_rate_cache_ttl_secs: 900,
             billing_reservation_abandon_secs: 600,

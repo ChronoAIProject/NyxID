@@ -102,8 +102,75 @@ mod public_oauth_headers {
     }
 }
 
+/// Admin-owned managed application contract. No private key material belongs here.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApexEnvironment {
+    Sandbox,
+    Production,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ApexProfile {
+    pub environment: ApexEnvironment,
+    #[serde(default)]
+    pub resource_origin: Option<String>,
+    pub resources: Vec<ApexResource>,
+    #[serde(default)]
+    pub token_lifetime_secs: Option<i64>,
+    #[serde(default)]
+    pub refresh_supported: bool,
+    #[serde(default)]
+    pub revocation_supported: bool,
+}
+
+/// Reusable ES256 client authentication settings. Key metadata and revision are server-owned.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ClientAssertionConfig {
+    #[serde(default)]
+    pub audience: Option<String>,
+    #[serde(default = "client_assertion_lifetime")]
+    pub lifetime_secs: i64,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub public_jwks: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub signing_kid: String,
+}
+impl Default for ClientAssertionConfig {
+    fn default() -> Self {
+        Self {
+            audience: None,
+            lifetime_secs: 120,
+            revision: 0,
+            public_jwks: Vec::new(),
+            signing_kid: String::new(),
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ApexResource {
+    #[serde(default)]
+    pub default_scopes: Vec<String>,
+    pub catalog_service_id: String,
+    pub sandbox_get_paths: Vec<String>,
+    pub allowed_scopes: Vec<String>,
+}
+fn client_assertion_lifetime() -> i64 {
+    120
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apex_profile: Option<ApexProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_assertion: Option<ClientAssertionConfig>,
+    #[serde(default, with = "crate::models::bson_bytes::optional")]
+    pub client_signing_key_encrypted: Option<Vec<u8>>,
+    #[serde(default, with = "crate::models::bson_bytes::optional")]
+    pub apex_api_key_encrypted: Option<Vec<u8>>,
     /// Explicit field storage dispatch. Missing entries use the documented
     /// legacy decoder only while trusted legacy reads remain enabled.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -175,7 +242,8 @@ pub struct ProviderConfig {
     #[serde(default = "default_credential_mode")]
     pub credential_mode: String,
     /// How client credentials are sent to the token endpoint:
-    /// "client_secret_post" (request body, default) | "client_secret_basic" (HTTP Basic Auth)
+    /// "client_secret_post" (default) | "client_secret_basic" | "none"
+    /// (public OAuth2 clients, requires PKCE and no client secret).
     #[serde(default = "default_token_endpoint_auth_method")]
     pub token_endpoint_auth_method: String,
 
@@ -245,6 +313,10 @@ mod tests {
     #[test]
     fn bson_roundtrip_oauth2() {
         let config = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             slug: "google".to_string(),
@@ -305,6 +377,10 @@ mod tests {
     #[test]
     fn bson_roundtrip_api_key() {
         let config = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             slug: "anthropic".to_string(),

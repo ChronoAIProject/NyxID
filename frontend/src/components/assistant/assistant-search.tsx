@@ -1,3 +1,6 @@
+import { ACCOUNT_SETTINGS_SECTIONS, ACCOUNT_SETTINGS_TITLES } from "@/lib/account-settings-sections";
+import { BILLING_SECTIONS, BILLING_SECTION_TITLES } from "@/lib/billing-sections";
+import { accountSettingsSearchTerms, billingSearchTerms } from "@/lib/settings-search";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useState, type ComponentType, type ReactNode } from "react";
@@ -6,6 +9,7 @@ import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { Command } from "cmdk";
 import {
   Bell,
+  BookOpen,
   Bot,
   Box,
   CalendarClock,
@@ -30,7 +34,10 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { SEARCH_SHORTCUT_ARIA, SEARCH_SHORTCUT_KEYS } from "@/hooks/use-assistant-search-shortcut";
 import { useAssistantDrawerDismiss } from "@/components/assistant/assistant-drawer-context";
+import { NYXBOT_SETTINGS_SECTIONS, NYXBOT_SETTINGS_TITLES } from "@/lib/assistant/nyxbot-settings-sections";
+import { nyxBotSettingsSearchTerms } from "@/lib/assistant/nyxbot-settings-search";
 import { useAccountPanel } from "@/hooks/use-account-panel";
+import { useNotificationsEnabled } from "@/hooks/use-assistant-notifications";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { nyxBotQueryKeys, useNyxBotAgents } from "@/hooks/use-nyxbot-agents";
 import { useNyxBotGroups } from "@/hooks/use-nyxbot-groups";
@@ -112,9 +119,16 @@ interface Entry {
 
 function SearchCommand({ onDone }: { readonly onDone: () => void }) {
   useUiTranslation();
+  const notificationsEnabled = useNotificationsEnabled();
+  const systemSkillsEnabled = useFeature(FEATURE_FLAG.SYSTEM_SKILLS);
+  const adaptersEnabled = useFeature(FEATURE_FLAG.NYXBOT_ADAPTERS);
   const cmaEnabled = useFeature(FEATURE_FLAG.ASSISTANT_CMA_SANDBOXES);
+  const orgAgentsEnabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
   const [query, setQuery] = useState("");
   const typing = query.trim().length > 0;
+  const sandboxLabel = translateUi("Sandboxes");
+  // Owners can still find recovery controls when setup stopped before a task opened.
+  const searchingForSandboxes = ["sandbox", "sandboxes", sandboxLabel.toLowerCase()].includes(query.trim().toLowerCase());
   const navigate = useNavigate();
   const mock = useRouterState({
     select: (state) => parseAssistantSearch(state.location.search as Record<string, unknown>).mock,
@@ -153,7 +167,9 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
 
   const agentList = (agents.data?.agents ?? []).filter((agent) => agent.status !== "destroyed");
   const agentNames = new Map(agentList.map((agent) => [agent.id, agentTitle(agent)]));
+  const restricted = new Set(agentList.filter((agent) => agent.can_use === false).map((agent) => agent.id));
   const chats: Entry[] = (recent.data ?? [])
+    .filter((chat) => !chat.agent || !restricted.has(chat.agent.id))
     .slice(0, typing ? RECENT_LIMIT : RECENT_PREVIEW)
     .map((chat) => ({
       id: `chat:${chat.id}`,
@@ -171,7 +187,7 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
           icon: Bot,
           hint: agent.kind === "nyxbot" ? "NyxBot" : "Specialist",
           keywords: [agent.name, "agent"],
-          run: () => go("/assistant", { agent: agent.id }),
+          run: () => go("/assistant", agent.can_use === false ? { agent: agent.id, details: "overview" } : { agent: agent.id }),
         })),
         ...(groups.data ?? []).map((group) => ({
           id: `group:${group.id}`,
@@ -185,38 +201,40 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
     : [];
   const pages: Entry[] = [
     { id: "page:home", label: "Home", icon: House, run: () => go("/assistant") },
+    { id: "page:learn", label: translateUi("Learn"), icon: BookOpen, keywords: ["templates"], run: () => go("/assistant/learn") },
     { id: "page:plugins", label: "Plugins", icon: LayoutGrid, run: () => go("/assistant/plugins") },
     { id: "page:approvals", label: "Approvals", icon: ShieldCheck, run: () => go("/assistant/approvals") },
     { id: "page:automations", label: "Automations", icon: CalendarClock, keywords: ["schedule", "webhook", "trigger"], run: () => go("/assistant/automations") },
     { id: "page:machines", label: "Machines", icon: Monitor, keywords: ["node", "computer"], run: () => go("/assistant/machines") },
-    ...(cmaEnabled ? [{ id: "page:sandboxes", label: "Sandboxes", icon: Box, keywords: ["cma", "cloud", "environment"], run: () => go("/assistant/sandboxes") }] : []),
+    ...(cmaEnabled && searchingForSandboxes
+      ? [{ id: "page:sandboxes", label: sandboxLabel, icon: Box, keywords: ["sandboxes"], run: () => go("/assistant/sandboxes") }]
+      : []),
     { id: "page:logins", label: "Saved logins", icon: KeyRound, keywords: ["password", "machine"], run: () => go("/assistant/machines", { tab: "logins" }) },
   ];
   const settings: Entry[] = [
-    ...([
-      ["profile", "Profile", ["name", "email", "account"]],
-      ["security", "Security", ["password", "mfa", "two-factor", "passkey"]],
-      ["sessions", "Sessions", ["devices", "sign out"]],
-      ["mcp", "MCP", ["claude", "codex", "tools"]],
-      ["display", "Display", ["theme", "width", "text size", "sidebar", "motion"]],
-      ["privacy", "Privacy", ["data", "telemetry", "delete"]],
-    ] as const).map(([tab, label, keywords]) => ({
-      id: `settings:${tab}`,
-      label: `Settings: ${label}`,
-      icon: Settings,
-      keywords,
-      run: () => panel("settings", { panelTab: tab }),
+    { id: "settings", label: translateUi("Account Settings"), icon: Settings, run: () => panel("settings") },
+    ...ACCOUNT_SETTINGS_SECTIONS.map(section => ({
+      id: `settings:${section}`, label: translateUi(ACCOUNT_SETTINGS_TITLES[section]), hint: translateUi("Account Settings"), icon: Settings,
+      keywords: accountSettingsSearchTerms(section), run: () => panel("settings", { panelTab: section }),
     })),
     ...(nyxagentEnabled
-      ? [{ id: "nyxbot", label: "NyxBot settings", icon: Settings2, keywords: ["access mode", "channels", "bots"], run: () => panel("nyxbot") }]
+      ? [{ id: "nyxbot", label: "NyxBot settings", icon: Settings2, keywords: ["access mode", "channels", "bots"], run: () => panel("nyxbot") },
+          ...NYXBOT_SETTINGS_SECTIONS
+            .filter(section => (section !== "channels/adapters" || adaptersEnabled) && (section !== "notifications" || notificationsEnabled) && (section !== "tasks/organizations" || orgAgentsEnabled))
+            .map(section => ({
+              id: `nyxbot-${section}`,
+              label: translateUi(section === "tasks/organizations" ? "Organization agent limits" : NYXBOT_SETTINGS_TITLES[section]),
+              hint: translateUi("NyxBot settings"),
+              icon: Settings2,
+              keywords: ["NyxBot", section, "settings", ...nyxBotSettingsSearchTerms(section, systemSkillsEnabled)],
+              run: () => panel("nyxbot", { panelTab: section }),
+            }))]
       : []),
-    ...(billingAvailable
-      ? [
-          { id: "billing", label: "Billing", icon: WalletCards, keywords: ["credits", "wallet", "top up"], run: () => panel("billing", { panelTab: "billing" }) },
-          { id: "usage", label: "Usage", icon: ChartNoAxesCombined, keywords: ["cost", "tokens"], run: () => panel("billing", { panelTab: "usage" }) },
-        ]
-      : []),
-    { id: "notifications", label: "Notification settings", icon: Bell, hint: "Studio", run: () => go("/approvals/settings") },
+    ...(billingAvailable ? BILLING_SECTIONS.map(section => ({
+      id: `billing:${section}`, label: translateUi(BILLING_SECTION_TITLES[section]), hint: translateUi("Billing & Usage"), icon: section.startsWith("usage") ? ChartNoAxesCombined : WalletCards,
+      keywords: billingSearchTerms(section), run: () => panel("billing", { panelTab: section.startsWith("usage") ? "usage" : "billing", panelSection: section.includes("/") ? section : undefined }),
+    })) : []),
+    { id: "notifications", label: "Notification settings", icon: Bell, keywords: ["approvals", "push", "telegram"], run: () => panel("settings", { panelTab: "notifications" }) },
     { id: "studio", label: "Open Studio", icon: SlidersHorizontal, keywords: ["dashboard"], run: () => go("/dashboard") },
   ];
   const appearance: Entry[] = [

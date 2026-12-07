@@ -364,6 +364,8 @@ async fn mixed(f: &Fixture) -> String {
     issue_grants(
         &f.db,
         IssueCreditGrantInput {
+            allow_org_transfer: false,
+
             amount_credits: 1,
             target_kind: BillingTargetKind::SelectedUsers,
             target_user_ids: vec![f.owner.clone()],
@@ -590,6 +592,25 @@ async fn stuck_request_exit_two_publishers_commit_one_decision() {
     f.db.drop().await.unwrap();
 }
 #[tokio::test]
+async fn stuck_request_exit_cancelled_after_commit_resumes_ordinary_settlement() {
+    let f = Fixture::new().await;
+    let _metered = f.open(true).await;
+    dead(&f, false).await;
+    // The recovery pass deadline can fall after publishing the terminal
+    // quantity and before inline settlement. The next ordinary reconciliation
+    // must finish the committed decision without publishing it again.
+    at(Phase::AfterCommit, recovery::recover(&f.db)).await;
+    let row = f.row().await;
+    assert_eq!(row.quantity, Some(0));
+    assert!(!row.released);
+    recovery::recover(&f.db).await.unwrap();
+    finish(&f).await;
+    finish(&f).await;
+    zero(&f).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn stuck_request_exit_batch_is_bounded_cursor_progresses_and_counts_are_durable() {
     let f = Fixture::new().await;
     for _ in 0..52 {
@@ -617,7 +638,7 @@ async fn stuck_request_exit_batch_is_bounded_cursor_progresses_and_counts_are_du
         recovery::recover(&f.db).await.unwrap();
         if f.db
             .collection::<Document>(METERS)
-            .count_documents(doc! {"released":false})
+            .count_documents(doc! {"released":false,"quantity":bson::Bson::Null})
             .await
             .unwrap()
             == 0
@@ -627,7 +648,7 @@ async fn stuck_request_exit_batch_is_bounded_cursor_progresses_and_counts_are_du
     }
     assert_eq!(
         f.db.collection::<Document>(METERS)
-            .count_documents(doc! {"released":false})
+            .count_documents(doc! {"released":false,"quantity":bson::Bson::Null})
             .await
             .unwrap(),
         0
@@ -638,6 +659,29 @@ async fn stuck_request_exit_batch_is_bounded_cursor_progresses_and_counts_are_du
             .await
             .unwrap(),
         52
+    );
+    // A pass can commit its last quantity immediately before its budget
+    // cancels inline settlement. Production's ordinary reconciliation finishes
+    // that durable decision after any interrupted worker's funding lease
+    // expires. Advancing the retry scan alone does not advance that lease's
+    // independent UTC clock, so model expiry while retaining its claim fence.
+    f.db.collection::<Document>(METERS)
+        .update_many(
+            doc! {"released":false,"quantity":{"$ne":Bson::Null},
+            "funding.settlement_claim_id":{"$type":"string"}},
+            doc! {"$set":{"funding.settlement_claimed_at":bson::DateTime::from_millis(0),
+            "settlement_next_retry_at":bson::DateTime::from_millis(0)}},
+        )
+        .await
+        .unwrap();
+    finish(&f).await;
+    finish(&f).await;
+    assert_eq!(
+        f.db.collection::<Document>(METERS)
+            .count_documents(doc! {"released":false})
+            .await
+            .unwrap(),
+        0
     );
     f.count();
     recovery::recover(&f.db).await.unwrap();
@@ -908,5 +952,42 @@ async fn stuck_request_exit_selects_held_requests_and_preserves_request_wide_fen
     assert_eq!(wallet.reserved_credits, Credits::ZERO);
     assert_eq!(wallet.pending_lago_debits, Credits::ZERO);
     clean(&f).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn credit_holds_task_exit_promotes_checkpoint_that_wins_terminal_race() {
+    let f = Fixture::new().await;
+    crate::services::security_readiness_service::ready_test_replica(&f.db).await;
+    let metered = f.open(true).await;
+    f.db.collection::<Document>(METERS)
+        .update_many(
+            doc! {},
+            vec![doc! {"$set":{"forwarded_owner.exited_at":"$$NOW"}}],
+        )
+        .await
+        .unwrap();
+    let request = &metered.route.as_ref().unwrap().billing_request_id;
+    let gate = Gate::new(Phase::BeforeTerminal);
+    let mut ending = Box::pin(GATE.scope(gate.clone(), super::end_exited_request(&f.db, request)));
+    tokio::select! {
+        _ = &mut ending => panic!("task exit missed the terminal race barrier"),
+        () = gate.entered.notified() => {},
+        _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("terminal barrier timeout"),
+    }
+    let mut checkpoint = f.service.stream_checkpoints(&metered, true);
+    checkpoint.observe_value(None, &serde_json::json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}})).await;
+    assert!(f.row().await.usage_checkpoint.unwrap().final_report);
+    gate.resume.notify_one();
+    ending.await.unwrap();
+    f.charged(5).await;
+    assert_eq!(
+        f.db.collection::<Document>("audit_log")
+            .count_documents(doc! {"event_type":"billing_unknown_request_ended"})
+            .await
+            .unwrap(),
+        0
+    );
+    crate::services::security_readiness_service::stop_test_replica(&f.db).await;
     f.db.drop().await.unwrap();
 }

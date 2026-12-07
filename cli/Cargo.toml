@@ -1,6 +1,6 @@
 [package]
 name = "nyxid-cli"
-version = "0.78.0"
+version = "0.79.0"
 edition = "2024"
 rust-version.workspace = true
 license.workspace = true
@@ -110,6 +110,7 @@ rust-embed = { version = "8", features = ["include-exclude"] }
 constant_time_eq = "=0.4.2"
 
 [dev-dependencies]
+p256 = "0.13"
 rand_10 = { package = "rand", version = "0.10" }
 rcgen = "0.14"
 tokio-rustls = "0.26"

@@ -9,7 +9,7 @@ This increment starts the mobile migration against the existing NyxID Web and ba
 | Workspace   | Chat-first entry, drawer navigation to Chats/Agents & Crews/Plugins/Automations/Approvals plus the account footer, native page stack, themed shared fields/cards/buttons, keyboard and safe-area handling. Existing scan/device/Agent Key/login-code entries remain available.                                                                                                                                                    | [AppNavigator](../src/app/AppNavigator.tsx), [WorkspaceDrawer](../src/components/workspace/WorkspaceDrawer.tsx), [WorkspaceUI](../src/components/workspace/WorkspaceUI.tsx), [existing authentication](../src/features/auth/)                                                                                                                                                                                                      |
 | Assistant   | Persisted conversations and paginated history, text/attachment-only turns with native SSE transport, native multi-file uploads, pending-file removal, authenticated image preview/document saving, Markdown and activity, Stop, explicit failed-work retry, acknowledgement decisions, proxy approval links, rename/delete and permission-mode choice. On foreground return it reads authoritative history and active-turn state. | [AssistantScreen](../src/features/assistant/AssistantScreen.tsx), [useAssistant](../src/features/assistant/useAssistant.ts), [assistantApi](../src/lib/api/assistantApi.ts); `/assistant/nyxagent/{conversations,turns}` and conversation `/stop` / `/acknowledgements/{id}`. Web reference: [NyxAgent schemas](../../frontend/src/schemas/assistant-nyxagent.ts).                                                                 |
 | Services    | Live connection list and catalog, search, details, enabled state, eligible credential replacement, removal confirmation, API-key and declared token-exchange credential fields, platform-key binding, managed OAuth in a non-ephemeral auth session with a connection-specific `key_id`, account-bound ten-minute recovery, and explicit cancellation/denial/failure states. Success requires changed active server authorization. Active certificate-mode SSH connections open a native terminal with an offline xterm renderer.                                                                                                  | [ServicesScreen](../src/features/services/ServicesScreen.tsx), [servicesApi](../src/lib/api/servicesApi.ts); `/keys`, `/catalog`, `/providers/{id}/connect/oauth`. Web reference: [key hooks](../../frontend/src/hooks/use-keys.ts), [connection wizard](../../frontend/src/components/dashboard/add-key-dialog.tsx).                                                                                                              |
-| Plugins     | Native Connectors / Skills, grouped real connections and catalog, direct setup reuse, Overview / Advanced / History, current-agent pins, Ornn catalog/versions/package previews, revision-fenced attachment and removal, skill history and exact-card owner publication decisions. Native skill files are read-only; users ask NyxBot to edit. Advanced/scope/specialized setup use explicit Web handoffs. The general Studio link is omitted on native. Service images and the complete brand glyph/alias registry match the web.                 | [PluginsScreen](../src/features/plugins/PluginsScreen.tsx), [PluginSkills](../src/features/plugins/PluginSkills.tsx); existing `/keys`, `/catalog`, `/assistant/nyxagent/agents/{id}/skills` and `/learning/proposals` contracts.                                                                                                                                                                                                  |
+| Plugins     | Native Connectors / Skills. Connectors searches the signed-in account’s Connected, Models and Browse sections. Native grouped rows show manual personal, organization and platform-bound connections with credential status, count and management. Credential health reflects enabled connections the user may use. The management picker shows the status of each connection, including restricted organization rows. Browse needs both the catalog and connection inventory. Ordinary Browse entries open native Services setup with an editable name, the available platform key preselected, recoverable managed OAuth, and service-specific Web setup for specialized credentials. The model picker needs only a loaded catalog and uses the server’s inference descriptor. Model providers and eligible organization-only services offer personal setup. SSH and custom model configuration open advanced setup. Connection management includes Overview / Advanced / History. Skills supports current-agent pins, Ornn catalog/versions/package previews, revision-fenced attachment and removal, skill history and exact-card owner publication decisions. Native skill files are read-only; users ask NyxBot to edit. Advanced/scope/specialized setup use explicit Web handoffs. The general Studio link is omitted on native. Service images and the complete brand glyph/alias registry match the web.                 | [PluginsScreen](../src/features/plugins/PluginsScreen.tsx), [PluginSkills](../src/features/plugins/PluginSkills.tsx); existing `/keys`, `/catalog`, `/assistant/nyxagent/agents/{id}/skills` and `/learning/proposals` contracts.                                                                                                                                                                                                  |
 | Agents      | Live list/details; personal specialist creation; changed-field profile edits and confirmation-mode override; service and guest access, account-read grant, memory add/forget, thread navigation, destroy and permanent deletion of destroyed specialists. Existing organization agents use their actual maintenance permission and exact service IDs.                                                                             | [AgentsScreen](../src/features/agents/AgentsScreen.tsx), [agentsApi](../src/lib/api/agentsApi.ts); `/assistant/nyxagent/agents`, agent `/grants`, `/memory`, `/destroy`. Web reference: [Agent forms](../../frontend/src/components/assistant/nyxbot-agent-forms.tsx), [Agent details](../../frontend/src/components/assistant/nyxbot-agent-details.tsx).                                                                          |
 | Crews       | Real crew list, personal/organization creation, member and participant selection, crew transcripts with working status and older pages, explicit recipient chips and mentions, shared native uploads/attachment access, pending decisions and exact draft review, rename/membership/lead settings and Leave/Delete with role gates.                                                                                               | [GroupsList](../src/features/groups/GroupsList.tsx), [GroupChatScreen](../src/features/groups/GroupChatScreen.tsx), [GroupEditorScreen](../src/features/groups/GroupEditorScreen.tsx), [groupsApi](../src/lib/api/groupsApi.ts); `/assistant/nyxagent/groups`, crew messages/attachments, existing organization and approval contracts. Web reference: [Crew view](../../frontend/src/components/assistant/nyxbot-group-view.tsx). |
 | Automations | Read-only configured list, schedule/webhook source, agent, enabled/paused status, task/target/confirmation text, last run and cursor-paged history with exact thread links. Creating, running and changing automations belongs to NyxBot by user decision (2026-10-28).                                                                                                                                                           | [AutomationsScreen](../src/features/automations/AutomationsScreen.tsx), [automationsTransport](../src/lib/api/automationsTransport.ts); GET `/triggers`, `/triggers/{id}`, `/triggers/{id}/runs` and saved display timezone. No native writes or authoring routes.                                                                                                                                                                 |
@@ -20,7 +20,13 @@ This increment starts the mobile migration against the existing NyxID Web and ba
 
 Chat ownership and navigation align one-to-one Agent selection with Web: saved thread owner first, explicit Agent second, NyxBot by default. History is Agent-scoped, New chat retains the current Agent, selecting an Agent opens its latest thread, and the side-menu logo/Chats entry opens NyxBot Home after the menu host dismisses. Home is explicit route state: a new NyxBot chat uses the same normal empty-chat screen as a new specialist chat. Header compose, picker New chat and per-agent menu New chat retain the selected agent and start an empty compose session. Text and attachments stay scoped to their original saved thread or compose session, including when visiting Home; account changes clear retained drafts. Workspace sibling selection retains mounted page state without adding native stack history; contextual Agent/Skill chats use separate detail routes and return to their exact caller. Workspace header returns preserve local detail/form history before route history. The Agents & Crews hub follows the approved paired tabs. UI copy calls shared agent conversations Crews; server contracts, identifiers and existing native links retain `groups`. Web still uses `/assistant?g={id}`, so no URL migration is needed. Crew chats and settings use dedicated native detail routes and retain their list tab and calling transcript.
 
-The chat header separates the current title from labeled History/New chat actions, marks the selected history item Current, and replaces the anonymous menu with Details. Details includes the effective permission mode and its permission-only chooser; saved-chat rename/delete retain their existing contracts. Workspace headers show exactly one navigation control on the left: Menu at a top-level destination, Back for local/native details, and Close inside temporary sheets. The header role follows page hierarchy rather than global stack history. Controls retain 44-point targets and critical navigation-disabled guards. Android Back consumes local detail state first, then native detail history; top-level sibling visits do not create Back history.
+The chat header keeps the current title separate from its New chat/More capsule.
+More animates that same measured capsule into an anchored options bubble and back,
+with Chat details, available Notifications, Settings and active-call preferences.
+Crew options use the same motion and retain their Settings route. Outside tap,
+Back and accessibility escape dismiss; reduced motion skips travel, focus enters
+and restores appropriately, and destination actions wait for dismissal. The
+corner status-column controls keep their direct Details/crew-settings actions. Details includes the effective permission mode and its permission-only chooser; saved-chat rename/delete retain their existing contracts. Workspace headers show exactly one navigation control on the left: Menu at a top-level destination, Back for local/native details, and Close inside temporary sheets. The header role follows page hierarchy rather than global stack history. Controls retain 44-point targets and critical navigation-disabled guards. Android Back consumes local detail state first, then native detail history; top-level sibling visits do not create Back history.
 
 Backend contracts remain in [NyxAgent handlers](../../backend/src/handlers/assistant_nyxagent.rs), [Agent management handlers](../../backend/src/handlers/assistant_team.rs), [key handlers](../../backend/src/handlers/keys.rs), [catalog handlers](../../backend/src/handlers/catalog.rs), [provider authorization handlers](../../backend/src/handlers/user_tokens.rs), and [auth/MFA handlers](../../backend/src/handlers/auth.rs). Service OAuth adds an optional `app_return_uri` and preserves old-client redirects. Existing SSH terminal and push protocols are reused; association files share a native path manifest.
 
@@ -80,9 +86,12 @@ accessibility descendants are hidden while management is open.
 
 Private user bubbles and compact crew/private headers follow the native
 reference while preserving real speaker attribution. Private, contextual and
-crew chats share one ChatGPT-style composer: a filled pill with full-width text
-above a toolbar containing "+" for attachments, optional mentions, dictation and a
-trailing send/stop circle. "+" offers Camera, Photos (the system photo library) and Files
+crew chats share one ChatGPT-style composer: an idle pill keeps attachments,
+the input, dictation and send/stop on one line. Focus or a draft whose trimmed
+length is positive expands the text above the toolbar, revealing optional
+mentions, permissions and crew recipients. Blurring an empty or whitespace-only
+draft restores the single line without remounting the native input.
+"+" offers Camera, Photos (the system photo library) and Files
 (the document browser). Camera permission is requested at use; denied access links
 to Settings, and unavailable cameras report a recoverable message. Captures reuse
 the same conversion, attachment limits and upload session. Unsupported photo formats such as HEIC are converted to
@@ -92,6 +101,18 @@ above the text. Private, contextual and crew transcript viewports span the safe-
 width, including wide windows, so scroll indicators stay at the window edge.
 Their centered content containers carry the 12pt horizontal padding and column
 maximum; the composer's own margins and the 4pt page bottom padding remain.
+Selected attachments use one horizontal strip constrained to the composer's actual
+width, showing about three equal square tiles. Image and local first-page PDF
+previews hide filenames; other files and failed previews show concise type and
+filename. All upload states retain the square frame, with accessible names/errors,
+a separate 44pt circular remove target and the existing bottom progress bar.
+Overflow alone adds stronger directional fades and a localized visible range below
+the strip; swipes, resize and selection changes update and clamp it. Local metadata
+validation previews later selections without waiting for an earlier upload, while
+byte reads and uploads remain serialized. PDF thumbnails use the local
+`nyx-pdf-thumbnail` Expo module (native rebuild required); older binaries show a
+file fallback. Renderer checks confine PDFs to app cache and 20 MiB, and discard
+work for detached/recycled views.
 The side-navigation footer combines its bottom padding with
 the safe-area clearance instead of stacking both. iOS sizes
 the multiline input to its text under the shared cap; Android applies the
@@ -181,8 +202,22 @@ parameters retain the addressed conversation underneath. Cold nested Back opens
 Settings, and Close returns to that chat. The native `/account/usage` route also
 accepts period/ownerId; the screen verifies owner eligibility. Web purchase,
 service and tab parameters are not forwarded as native actions. This navigation
-adds no wallet/provisioning/checkout request. Wallet availability and API support
-remain the read-only screen's responsibility.
+adds no provisioning or checkout request. Usage & credits reads personal setup
+metadata from `/billing/wallet/readiness` and balances only from the unchanged
+nullable `/billing/wallet/view`. It discards the readiness response's web wallet
+payload. The [billing wallet contract](../../docs/BILLING_UI_GLOSSARY.md#3-wallet-card)
+defines the states and backend recovery responsibility. Genuine pending and
+retryable failures refresh with server-advised 5–60 second bounded backoff for
+up to two minutes per screen activation or manual retry. Navigation away,
+backgrounding, offline state and account changes cancel reads and timers;
+entry, foreground and reconnect refresh the current person's observations.
+After the automatic budget ends, a status and manual Retry remain available.
+Ready, disabled, ineligible, unsupported and non-retryable states stop setup
+polling. Old servers retain supported read-only wallet information; a null
+wallet never triggers provisioning or implies pending setup. Grants, free
+allowances and optional usage history load independently of wallet readiness.
+Unavailable wallet data never becomes a zero balance. Native billing stays
+GET-only with no purchase actions or web purchase prompts.
 
 Native NyxAgent turns retain tool failures, activity bounds, saved live-reply
 checkpoints, queued/capacity timing, continuation and retry notices, delivery
@@ -284,7 +319,9 @@ animation `none`, then waits for the new page to paint. The new content fades
 in (180ms) while the slab closes (300ms). Reduced motion skips both. Settings
 and quick actions preserve the expanded sidebar behind their animated sheet.
 Sheet owners wait for native dismissal before unmounting; the shell exposes
-sidebar accessibility only at its settled open endpoint.
+sidebar accessibility only at its settled open endpoint. On iOS, opening
+Notifications preserves the current content stack. Its Back button and native
+left-edge swipe return to the page that opened the inbox.
 
 Native reply layout uses 16pt between receipts/activity and prose, 12pt between
 ordinary Markdown blocks, 20pt before h1 and 16pt before other headings, and 8pt

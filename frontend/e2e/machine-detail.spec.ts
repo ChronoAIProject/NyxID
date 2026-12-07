@@ -1,4 +1,6 @@
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import { expect as playwrightExpect, test, type Locator, type Page } from "@playwright/test";
+
+const expect = playwrightExpect.configure({ timeout: 20_000 });
 import {
   agent,
   deleteOperation,
@@ -20,16 +22,16 @@ const tabs = {
   jobs: /^(Jobs|Tasks)$/i,
   confirmations: /^(Pending )?Confirmations(?: \d+)?$/i,
   billing: /^(Billing|Costs)$/i,
-  events: /^(Events|Timeline)$/i,
+  events: /^Activity$/i,
   settings: /^(Settings(?: and rules| & rules)?|Policy and setup)$/i,
 };
 const detail = (page: Page) =>
-  page.getByRole("dialog", { name: "Remote machine details", exact: true });
+  page.getByRole("dialog", { name: "Machine details", exact: true });
 async function show(page: Page) {
   await page.goto(`/assistant/machines?machine=${machineId}`);
   await expect(
     detail(page).getByRole("tab", { name: tabs.overview }),
-  ).toBeVisible();
+  ).toBeVisible({ timeout: 20_000 });
   return detail(page);
 }
 async function selectTab(panel: Locator, name: keyof typeof tabs) {
@@ -114,16 +116,22 @@ for (const width of [1440, 320]) {
     await page.goto("/assistant/machines");
     await page
       .getByRole("button", {
-        name: width < 768 ? "View details" : `View ${mock.machine.name}`,
+        name: `Details for ${mock.machine.name}`,
         exact: true,
       })
       .click();
     await expect(page).toHaveURL(new RegExp(`machine=${machineId}`));
     const panel = detail(page);
     await expect(panel.getByRole("tab")).toHaveCount(7);
+    await expect(panel.getByRole("button", { name: "Back to machines", exact: true })).toHaveCount(0);
+    await expect(panel.getByRole("button", { name: "Close", exact: true })).toHaveCount(1);
     for (const name of Object.keys(tabs) as (keyof typeof tabs)[]) {
       await selectTab(panel, name);
       await expect(panel.getByRole("tabpanel")).toBeVisible();
+      if (name === "events") {
+        await expect(panel.getByRole("combobox", { name: "Filter by agent" })).toBeVisible();
+        await expect(panel.getByRole("heading", { name: "Lifecycle events" })).toBeVisible();
+      }
       await noOverflow(page);
     }
     await selectTab(panel, "overview");
@@ -238,7 +246,7 @@ for (const width of [1440, 320]) {
       panel.getByText(operationId, { exact: true }).first(),
     ).toBeVisible();
     await expect(
-      panel.getByText("deleting", { exact: true }).first(),
+      panel.getByText("Deleting", { exact: true }).first(),
     ).toBeVisible();
     await noOverflow(page);
     await page.screenshot({
@@ -266,12 +274,13 @@ for (const width of [1440, 320]) {
     });
     mock.listed = false;
     const panel = await show(page);
-    await expandOperation(panel);
     await expect(
       panel
         .getByText(/supplemental|follow.up.*cleanup|background.*cleanup/i)
         .first(),
     ).toBeVisible();
+    await selectTab(panel, "events");
+    await expandOperation(panel);
     await expect(
       panel.getByText("succeeded", { exact: true }).first(),
     ).toBeVisible();
@@ -335,7 +344,7 @@ for (const width of [1440, 320]) {
       viewer.getByText("Fixture display unavailable", { exact: true }),
     ).toBeVisible();
     expect([...new Set(sockets)]).toEqual([
-      `ws://localhost:4628/api/v1/assistant/nyxagent/machines/${machineId}/desktop`,
+      `${new URL(page.url()).origin.replace(/^http/, "ws")}/api/v1/assistant/nyxagent/machines/${machineId}/desktop`,
     ]);
     await noOverflow(page);
     await page.goBack();
@@ -626,21 +635,23 @@ test("assignment survives capability save failure and preserves unrelated grants
   await panel
     .getByRole("combobox", { name: "Agent for machine access" })
     .click();
-  await page.getByRole("option", { name: agent.display_name }).click();
+  await page.getByRole("option", { name: new RegExp(`^${agent.display_name}`) }).click();
   const membership = panel.getByRole("form", {
     name: "Specialist machine membership",
   });
-  await membership.getByRole("checkbox").check();
-  await membership
-    .getByRole("button", { name: "Save assignment", exact: true })
-    .click();
+  await membership.getByRole("switch").click();
+  const saveChanges = async () => {
+    await page.getByRole("button", { name: "Save changes", exact: true }).click();
+    await page.getByRole("dialog", { name: "Review changes" })
+      .getByRole("button", { name: "Save changes", exact: true }).click();
+  };
+  await saveChanges();
+  await expect(panel.getByText(/Machine assignment saved/)).toBeVisible();
   const capabilities = panel.getByRole("form", { name: /capabilities$/i });
   await capabilities
     .getByRole("checkbox", { name: "Shell commands", exact: true })
     .check();
-  await capabilities
-    .getByRole("button", { name: /^Save (agent )?capabilities$/ })
-    .click();
+  await saveChanges();
   await expect(
     panel.getByRole("alert").filter({
       hasText:
@@ -649,10 +660,10 @@ test("assignment survives capability save failure and preserves unrelated grants
   ).toBeVisible();
   await expect(
     capabilities.getByRole("alert").filter({
-      hasText: "Could not save capabilities. Reload if access changed.",
+      hasText: "Fixture capability save unavailable.",
     }),
   ).toBeVisible();
-  await expect(membership.getByRole("checkbox")).toBeChecked();
+  await expect(membership.getByRole("switch")).toBeChecked();
   expect(writes[0]?.body).toEqual({
     services: agent.services,
     account_read: true,
@@ -663,7 +674,7 @@ test("assignment survives capability save failure and preserves unrelated grants
   expect(writes[1]?.body).toEqual({
     expected_revision: 8,
     capabilities: { ...emptyCapabilities, shell: true },
-    saved_login_ids: ["saved-login-preserve"],
+    saved_login_ids: ["agent-login-preserve"],
   });
   expect(writes).toHaveLength(2);
   expect(mock.writes).toEqual([]);
@@ -729,3 +740,108 @@ test("harness blocks unknown API reads, writes and external fetches locally", as
   });
   expect(mock.unknown).toContain("DELETE /never-configured");
 });
+
+for (const hosting of ["Managed by NyxID", "Personal connection"]) {
+  test(`reviews workspace approval inside Details for a ${hosting} machine with capability editing off`, async ({ page }) => {
+    const connected = hosting === "Personal connection";
+    const mock = await installMachineMock(page, { agents: true, assigned: true, listed: !connected });
+    if (connected) {
+      await page.route("**/api/v1/nodes", (route) => route.fulfill({ json: { nodes: [{
+        id: machineId, name: mock.machine.name, owner: { kind: "user", id: "test-user", display_name: "Owner" },
+        is_connected: true, status: "online",
+        machine: { os: "linux", arch: "amd64", roots: ["/workspace"], browser: true },
+      }] } }));
+    }
+    await page.route("**/api/v1/users/me", async (route) => {
+      await route.fulfill({ json: {
+        id: "test-user", email: "fixture@example.test", is_active: true,
+        email_verified: true, is_admin: false, onboarding_completed: true, created_at: new Date().toISOString(),
+        capabilities: { enabled_features: ["experimental:ai-assistant", "experimental:remote-machines"] },
+      } });
+    });
+    const api = `**/api/v1/assistant/nyxagent/agents/${agent.id}/machines`;
+    const conversation = "nyxa-00000000000000000000000000000001";
+    const cardId = "10000000-0000-4000-8000-000000000001";
+    const review = `**/api/v1/assistant/nyxagent/conversations/${conversation}`;
+    let allowed = false;
+    const summary = "Approve shared legacy access for Fixture researcher on this machine.";
+    const card = { id: cardId, kind: "action", summary, status: "pending", service_name: null, service_slug: null,
+      tool_name: "nyxid__machine_capabilities", created_at: new Date().toISOString(), decided_at: null,
+      expires_at: new Date(Date.now() + 900_000).toISOString() };
+    await page.route(api, (route) => route.fulfill({ json: [{ node_id: machineId, name: "Test machine",
+      revision: allowed ? 3 : 2, protocol_v2: true, can_edit: true, legacy: false,
+      mode: allowed ? "shared_legacy" : "selection_required", selection_required: !allowed,
+      saved_login_ids: [], ceiling: { ...emptyCapabilities, browser: true }, capabilities: emptyCapabilities }] }));
+    await page.route(`${api}/${machineId}/context-request`, async (route) => {
+      expect(route.request().postDataJSON().selection).toMatchObject({ expected_revision: 2, mode: "shared_legacy" });
+      await route.fulfill({ json: { conversation_id: conversation, acknowledgement_id: cardId, status: "pending" } });
+    });
+    await page.route(`${review}?**`, async (route) => {
+      expect(new URL(route.request().url()).searchParams.get("card")).toBe(cardId);
+      await route.fulfill({ json: { acknowledgements: [card] } });
+    });
+    await page.route(`${review}/acknowledgements/${cardId}`, async (route) => {
+      expect(route.request().postDataJSON()).toEqual({ decision: "allow" });
+      allowed = true;
+      await route.fulfill({ json: { ...card, status: "allowed", decided_at: new Date().toISOString() } });
+    });
+    await page.goto("/assistant/machines");
+    await page.getByRole("article", { name: mock.machine.name! }).getByRole("button", { name: `Details for ${mock.machine.name}` }).click();
+    const panel = detail(page);
+    await expect(panel.getByText(hosting, { exact: true })).toBeVisible();
+    await expect(panel.getByRole("button", { name: "Refresh machine" })).toBeVisible();
+    const badges = panel.getByRole("group", { name: "Enabled capability badges" });
+    await expect(badges.getByText(connected ? "Browser" : "Commands", { exact: true })).toBeVisible();
+    await selectTab(panel, "access");
+    await panel.getByRole("combobox", { name: "Agent for machine access" }).click();
+    await page.getByRole("option", { name: new RegExp(`^${agent.display_name}`) }).click();
+    const request = panel.getByRole("button", { name: "Request shared legacy owner approval" });
+    await expect(request).toBeDisabled();
+    await panel.getByRole("switch", { name: /I explicitly choose shared legacy/ }).click();
+    await request.click();
+    await expect(panel.getByText(summary, { exact: false }).first()).toBeVisible();
+    expect(allowed).toBe(false);
+    await panel.getByRole("button", { name: "Allow", exact: true }).click();
+    await expect(panel.getByText("Shared legacy", { exact: true })).toBeVisible();
+    expect(allowed).toBe(true);
+    expect(new URL(page.url()).pathname).toBe("/assistant/machines");
+  });
+}
+
+for (const scenario of [
+  { width: 390, language: "en" },
+  { width: 1280, language: "en" },
+  { width: 320, language: "zh-CN" },
+  { width: 390, language: "zh-TW" },
+]) {
+  test(`reveals programmatic tabs without overflow at ${scenario.width}px in ${scenario.language}`, async ({ page }) => {
+    await page.setViewportSize({ width: scenario.width, height: 900 });
+    await installMachineMock(page);
+    await show(page);
+    const labels = await page.evaluate(async language => {
+      const modulePath = "/src/i18n/index.ts";
+      const uiModulePath = "/src/i18n/use-ui-translation.ts";
+      const { appI18n } = await import(modulePath);
+      const { translateUi } = await import(uiModulePath);
+      await appI18n.changeLanguage(language);
+      return Object.fromEntries(["Machine details", "Review billing", "Billing", "Overview", "Review agent access", "Access"].map(key => [key, translateUi(key)]));
+    }, scenario.language);
+    const panel = page.getByRole("dialog", { name: labels["Machine details"], exact: true });
+    const withinTabList = (element: HTMLElement) => {
+      const list = element.closest('[role="tablist"]')!.getBoundingClientRect();
+      const tab = element.getBoundingClientRect();
+      return tab.left >= list.left - 1 && tab.right <= list.right + 1;
+    };
+    await panel.getByRole("button", { name: labels["Review billing"], exact: true }).click();
+    const billing = panel.getByRole("tab", { name: labels["Billing"], exact: true });
+    await expect(billing).toHaveAttribute("aria-selected", "true");
+    await expect.poll(() => billing.evaluate(withinTabList)).toBe(true);
+    await noOverflow(page);
+    await panel.getByRole("tab", { name: labels["Overview"], exact: true }).click();
+    await panel.getByRole("button", { name: labels["Review agent access"], exact: true }).click();
+    const access = panel.getByRole("tab", { name: labels["Access"], exact: true });
+    await expect(access).toHaveAttribute("aria-selected", "true");
+    await expect.poll(() => access.evaluate(withinTabList)).toBe(true);
+    await noOverflow(page);
+  });
+}

@@ -123,6 +123,8 @@ pub async fn publish(
             "updated_at":bson::DateTime::from_chrono(reply.created_at)}},
     ).return_document(ReturnDocument::After).session(&mut *tx).await? else {return Ok(());};
     let public = GroupMessage {
+        owner_task_source: false,
+        task_proposal: None,
         collaboration: None,
         activities: super::super::machine_activity_service::group_activities(
             reply.activities.clone(),
@@ -246,7 +248,7 @@ async fn handoffs(
         db.collection::<AssistantGroup>(GROUPS)
             .update_one(
                 doc! {"_id":&group.id,"user_id":&row.user_id},
-                doc! {"$addToSet":{"pending_agent_ids":{"$each":addressed}}},
+                groups::address_update(&row.user_id, &addressed, &members),
             )
             .session(tx)
             .await?;

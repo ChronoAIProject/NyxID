@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use mongodb::bson::{self, doc};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -21,14 +21,18 @@ fn validate_new_password(password: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// Replace an existing human credential, retaining completed sessions and
-/// cancelling pending first factors.
+/// Replace an existing human credential and, in the same transaction, end
+/// every other completed session with its refresh tokens and cancel pending
+/// first factors (CASA 2.2.2). The identified current session stays signed in;
+/// without one, all sessions end as on password reset. Returns the number of
+/// completed sessions revoked.
 pub async fn change_password(
     db: &mongodb::Database,
     user_id: &str,
+    current_session_id: Option<&str>,
     current_password: Zeroizing<String>,
     new_password: Zeroizing<String>,
-) -> AppResult<()> {
+) -> AppResult<u64> {
     if current_password.is_empty() || current_password.len() > MAX_PASSWORD_LENGTH {
         return Err(AppError::ValidationError(
             "Current password must be between 1 and 128 UTF-8 bytes".into(),
@@ -59,20 +63,21 @@ pub async fn change_password(
     })
     .await
     .map_err(|_| AppError::Internal("Password hashing task failed".into()))??;
-    replace_verified_password(db, user_id, &old_hash, &new_hash).await
+    replace_verified_password(db, user_id, current_session_id, &old_hash, &new_hash).await
 }
 
 async fn replace_verified_password(
     db: &mongodb::Database,
     user_id: &str,
+    current_session_id: Option<&str>,
     old_hash: &str,
     new_hash: &str,
-) -> AppResult<()> {
-    let context = (db, user_id, old_hash, new_hash);
+) -> AppResult<u64> {
+    let context = (db, user_id, current_session_id, old_hash, new_hash);
     super::transaction_service::run_db_only(
         db,
         &context,
-        |transaction, &(db, user_id, old_hash, new_hash)| {
+        |transaction, &(db, user_id, current_session_id, old_hash, new_hash)| {
             Box::pin(async move {
                 let result = db
                     .collection::<User>(USERS)
@@ -95,9 +100,28 @@ async fn replace_verified_password(
                     ));
                 }
                 // Password proof creation/completion also fences this user document.
-                // Completed sessions retain their authority; old first factors do not.
-                super::session_authority::revoke_pending(db, user_id, transaction).await?;
-                Ok(())
+                // Old first factors and every other completed session end here;
+                // revoke_all also cancels pending first factors.
+                match current_session_id {
+                    Some(current) => {
+                        super::session_authority::revoke_pending(db, user_id, transaction).await?;
+                        super::session_authority::revoke_other_sessions_in_transaction(
+                            db,
+                            user_id,
+                            Some(current),
+                            transaction,
+                        )
+                        .await
+                    }
+                    None => {
+                        super::session_authority::revoke_all_in_transaction(
+                            db,
+                            user_id,
+                            transaction,
+                        )
+                        .await
+                    }
+                }
             })
         },
     )
@@ -132,6 +156,24 @@ pub struct RegisterResult {
     /// protection. Callers that hold a reserved invite code must use this to
     /// know whether to release the reservation. Redemption commits with insertion.
     pub actually_created: bool,
+}
+
+/// Account creation owns the user insert; billing contributes only its durable
+/// setup obligation to the same DB-only transaction. Provider work is external.
+pub(super) async fn insert_user_with_wallet_setup(
+    db: &mongodb::Database,
+    user: &User,
+) -> AppResult<()> {
+    super::transaction_service::run_db_only(db, &(db, user), |tx, &(db, user)| {
+        Box::pin(async move {
+            db.collection::<User>(USERS)
+                .insert_one(user)
+                .session(&mut *tx)
+                .await?;
+            super::billing::wallet_setup::record_signup(db, user, tx).await
+        })
+    })
+    .await
 }
 
 /// Register a new user with email and password.
@@ -212,6 +254,7 @@ pub async fn register_user(
         } else {
             Some(verification_token_hash)
         },
+        email_verification_expires_at: (!auto_verify_email).then_some(now + Duration::hours(24)),
         password_reset_token: None,
         password_reset_expires_at: None,
         is_active: true,
@@ -234,7 +277,7 @@ pub async fn register_user(
     if let Some(reservation) = invite_reservation {
         super::invite_code_service::commit_signup(db, reservation, &new_user).await?;
     } else {
-        db.collection::<User>(USERS).insert_one(&new_user).await?;
+        Box::pin(insert_user_with_wallet_setup(db, &new_user)).await?;
     }
     super::billing::schedules::eligibility::after_user_created(db, &user_id, now).await;
 
@@ -248,10 +291,61 @@ pub async fn register_user(
     })
 }
 
+/// Failed password verifications admitted per normalized account email in each
+/// fixed one-hour window, shared across replicas. Two adjacent fixed windows can
+/// both fill, so 50 keeps any rolling hour at or below 100 failures (CASA 1.1.1).
+pub(crate) const PASSWORD_FAILURE_BUDGET: u64 = 50;
+const PASSWORD_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+const PASSWORD_FAILURE_NAMESPACE: &str = "password_login_account";
+
 /// Authenticate a user with email and password.
+///
+/// Every password login, login-approval and MFA re-authentication attempt
+/// reserves a slot in the account's shared failure budget before the account
+/// is read, so unknown and known emails are throttled alike. A successful
+/// verification returns its slot; failures keep it. An exhausted budget returns
+/// `RateLimitedWithRetry` until the window resets.
 ///
 /// Returns the user model on success, or an authentication error.
 pub async fn authenticate_user(
+    db: &mongodb::Database,
+    email: &str,
+    password_raw: &str,
+) -> AppResult<User> {
+    use super::coordination_service::RateWindowStore;
+    let account = email.to_lowercase();
+    let admission = RateWindowStore::admit(
+        db,
+        PASSWORD_FAILURE_NAMESPACE,
+        &account,
+        PASSWORD_FAILURE_BUDGET,
+        PASSWORD_FAILURE_WINDOW,
+    )
+    .await?;
+    if !admission.allowed {
+        let retry_after = admission
+            .reset_at
+            .signed_duration_since(Utc::now())
+            .num_seconds()
+            .max(1) as u64;
+        return Err(AppError::RateLimitedWithRetry { retry_after });
+    }
+    let user = verify_password_login(db, email, password_raw).await?;
+    if let Err(error) = RateWindowStore::refund(
+        db,
+        PASSWORD_FAILURE_NAMESPACE,
+        &account,
+        admission.reset_at,
+        PASSWORD_FAILURE_WINDOW,
+    )
+    .await
+    {
+        tracing::warn!(error = %error, "Password failure budget refund failed");
+    }
+    Ok(user)
+}
+
+async fn verify_password_login(
     db: &mongodb::Database,
     email: &str,
     password_raw: &str,
@@ -313,32 +407,43 @@ pub async fn authenticate_user(
 /// Verify a user's email with the verification token.
 ///
 /// Hashes the incoming token and compares against stored hash.
-pub async fn verify_email(db: &mongodb::Database, token: &str) -> AppResult<String> {
+pub async fn verify_email(
+    db: &mongodb::Database,
+    token: &str,
+    legacy_cutoff: Option<DateTime<Utc>>,
+) -> AppResult<String> {
     let token_hash = hash_token(token);
-
-    let user = db
-        .collection::<User>(USERS)
-        .find_one(doc! { "email_verification_token": &token_hash })
-        .await?
-        .ok_or_else(|| AppError::BadRequest("Invalid or expired verification token".to_string()))?;
-
-    ensure_person_user(&user)?;
-
-    if user.email_verified {
-        return Err(AppError::BadRequest("Email already verified".to_string()));
+    let mut legacy = doc! { "email_verification_expires_at": null };
+    if let Some(cutoff) = legacy_cutoff {
+        legacy.insert(
+            "$expr",
+            doc! { "$lt": ["$$NOW", bson::DateTime::from_chrono(cutoff)] },
+        );
     }
-
-    let now = Utc::now();
-    db.collection::<User>(USERS)
-        .update_one(
-            doc! { "_id": &user.id },
-            doc! { "$set": {
-                "email_verified": true,
-                "email_verification_token": null,
-                "updated_at": bson::DateTime::from_chrono(now),
-            }},
+    let user = super::transaction_service::durable_database(db)
+        .collection::<User>(USERS)
+        .find_one_and_update(
+            doc! {
+                "email_verification_token": &token_hash,
+                "email_verified": false,
+                "platform_personal_deleting": { "$ne": true },
+                "$and": [
+                    { "$or": [{ "user_type": "person" }, { "user_type": { "$exists": false } }] },
+                    { "$or": [
+                        { "email_verification_expires_at": { "$type": "date" },
+                          "$expr": { "$gt": ["$email_verification_expires_at", "$$NOW"] } },
+                        legacy,
+                    ] },
+                ],
+            },
+            doc! {
+                "$set": { "email_verified": true, "email_verification_token": null },
+                "$unset": { "email_verification_expires_at": "" },
+                "$currentDate": { "updated_at": true },
+            },
         )
-        .await?;
+        .await?
+        .ok_or_else(|| AppError::BadRequest("Invalid or expired verification token".into()))?;
 
     tracing::info!(user_id = %user.id, "Email verified");
 
@@ -596,6 +701,7 @@ mod tests {
             avatar_url: None,
             email_verified: true,
             email_verification_token: None,
+            email_verification_expires_at: None,
             password_reset_token: None,
             password_reset_expires_at: None,
             is_active: true,
@@ -819,6 +925,145 @@ mod tests {
         assert!(matches!(err, AppError::AuthenticationFailed(_)));
     }
 
+    /// Over-length passwords fail before Argon2 yet still spend the budget,
+    /// keeping these regressions fast.
+    fn rejected_password() -> String {
+        "x".repeat(MAX_PASSWORD_LENGTH + 1)
+    }
+
+    /// Runtime test credential; never a fixed password.
+    fn test_password() -> String {
+        crate::crypto::token::generate_random_token()
+    }
+
+    #[tokio::test]
+    async fn authenticate_user_enforces_shared_account_failure_budget() {
+        let db = crate::test_utils::connect_test_database("auth_pw_budget")
+            .await
+            .expect("CASA 1.1.1 regression requires MongoDB");
+        crate::services::role_service::seed_system_roles(&db)
+            .await
+            .unwrap();
+        let target_password = test_password();
+        let bystander_password = test_password();
+        register_user(
+            &db,
+            "target@example.com",
+            &target_password,
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("register target");
+        register_user(
+            &db,
+            "bystander@example.com",
+            &bystander_password,
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("register bystander");
+
+        // Case variants share one normalized account budget.
+        for attempt in 0..PASSWORD_FAILURE_BUDGET {
+            let email = if attempt % 2 == 0 {
+                "Target@Example.com"
+            } else {
+                "target@example.com"
+            };
+            let err = authenticate_user(&db, email, &rejected_password())
+                .await
+                .expect_err("failed attempt");
+            assert!(
+                matches!(err, AppError::AuthenticationFailed(_)),
+                "{attempt}: {err:?}"
+            );
+        }
+        // Once exhausted, even the correct password is throttled with retry guidance.
+        let err = authenticate_user(&db, "target@example.com", &target_password)
+            .await
+            .expect_err("budget exhausted");
+        let AppError::RateLimitedWithRetry { retry_after } = err else {
+            panic!("expected RateLimitedWithRetry, got {err:?}");
+        };
+        assert!((1..=3600).contains(&retry_after), "{retry_after}");
+        // Other accounts are unaffected.
+        authenticate_user(&db, "bystander@example.com", &bystander_password)
+            .await
+            .expect("bystander login");
+
+        // Unknown emails get the same budget and response, so throttling does
+        // not reveal whether an account exists.
+        let unknown_password = test_password();
+        for _ in 0..PASSWORD_FAILURE_BUDGET {
+            let err = authenticate_user(&db, "nobody@example.com", &unknown_password)
+                .await
+                .expect_err("unknown account");
+            assert!(matches!(err, AppError::AuthenticationFailed(_)));
+        }
+        assert!(matches!(
+            authenticate_user(&db, "nobody@example.com", &unknown_password).await,
+            Err(AppError::RateLimitedWithRetry { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn authenticate_user_success_returns_its_budget_slot() {
+        let db = crate::test_utils::connect_test_database("auth_pw_budget_refund")
+            .await
+            .expect("CASA 1.1.1 regression requires MongoDB");
+        crate::services::role_service::seed_system_roles(&db)
+            .await
+            .unwrap();
+        let password = test_password();
+        register_user(&db, "refund@example.com", &password, None, None, true)
+            .await
+            .expect("register");
+        for _ in 0..PASSWORD_FAILURE_BUDGET - 1 {
+            assert!(
+                authenticate_user(&db, "refund@example.com", &rejected_password())
+                    .await
+                    .is_err()
+            );
+        }
+        authenticate_user(&db, "refund@example.com", &password)
+            .await
+            .expect("success within budget");
+        // The success refunded its slot, so exactly one failure remains.
+        assert!(matches!(
+            authenticate_user(&db, "refund@example.com", &rejected_password()).await,
+            Err(AppError::AuthenticationFailed(_))
+        ));
+        assert!(matches!(
+            authenticate_user(&db, "refund@example.com", &rejected_password()).await,
+            Err(AppError::RateLimitedWithRetry { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn authenticate_user_failure_budget_is_atomic_under_concurrency() {
+        let db = crate::test_utils::connect_test_database("auth_pw_budget_race")
+            .await
+            .expect("CASA 1.1.1 regression requires MongoDB");
+        let password = rejected_password();
+        let attempts = (0..PASSWORD_FAILURE_BUDGET + 10)
+            .map(|_| authenticate_user(&db, "race@example.com", &password));
+        let results = futures::future::join_all(attempts).await;
+        let failed = results
+            .iter()
+            .filter(|r| matches!(r, Err(AppError::AuthenticationFailed(_))))
+            .count();
+        let throttled = results
+            .iter()
+            .filter(|r| matches!(r, Err(AppError::RateLimitedWithRetry { .. })))
+            .count();
+        assert_eq!(failed as u64, PASSWORD_FAILURE_BUDGET);
+        assert_eq!(throttled, 10);
+    }
+
     #[tokio::test]
     async fn authenticate_user_inactive_user() {
         let Some(db) = crate::test_utils::connect_test_database("auth_inactive").await else {
@@ -923,7 +1168,7 @@ mod tests {
             return;
         };
 
-        let err = verify_email(&db, "invalid-token-value")
+        let err = verify_email(&db, "invalid-token-value", None)
             .await
             .expect_err("invalid token");
         assert!(matches!(err, AppError::BadRequest(_)));
@@ -943,14 +1188,73 @@ mod tests {
             .await
             .expect("register");
 
-        verify_email(&db, &reg.email_verification_token)
+        verify_email(&db, &reg.email_verification_token, None)
             .await
             .expect("first verify");
 
-        let err = verify_email(&db, &reg.email_verification_token)
+        let err = verify_email(&db, &reg.email_verification_token, None)
             .await
             .expect_err("already verified");
         assert!(matches!(err, AppError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn verify_email_enforces_fresh_expiry_and_legacy_cutoff_atomically() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("email_verification_expiry").await;
+        role_service::seed_system_roles(&db).await.unwrap();
+        let password = Zeroizing::new(generate_random_token());
+        let reg = register_user(
+            &db,
+            "verify-expiry@example.test",
+            &password,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let users = db.collection::<User>(USERS);
+        let filter = doc! { "_id": &reg.user_id };
+        let saved = users.find_one(filter.clone()).await.unwrap().unwrap();
+        assert_eq!(
+            saved.email_verification_expires_at.unwrap() - saved.created_at,
+            Duration::hours(24),
+        );
+
+        let past = Utc::now() - Duration::minutes(1);
+        users
+            .update_one(
+                filter.clone(),
+                doc! { "$set": {
+                    "email_verification_expires_at": bson::DateTime::from_chrono(past),
+                }},
+            )
+            .await
+            .unwrap();
+        assert!(
+            verify_email(&db, &reg.email_verification_token, None)
+                .await
+                .is_err()
+        );
+
+        users
+            .update_one(
+                filter,
+                doc! { "$unset": { "email_verification_expires_at": "" } },
+            )
+            .await
+            .unwrap();
+        assert!(
+            verify_email(&db, &reg.email_verification_token, Some(past))
+                .await
+                .is_err()
+        );
+        let (a, b) = tokio::join!(
+            verify_email(&db, &reg.email_verification_token, None),
+            verify_email(&db, &reg.email_verification_token, None),
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
     }
 
     #[tokio::test]
@@ -968,7 +1272,7 @@ mod tests {
             .expect("register");
         assert!(reg.actually_created);
 
-        let user_id = verify_email(&db, &reg.email_verification_token)
+        let user_id = verify_email(&db, &reg.email_verification_token, None)
             .await
             .expect("verify");
         assert_eq!(user_id, reg.user_id);

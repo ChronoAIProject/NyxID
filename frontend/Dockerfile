@@ -30,6 +30,8 @@ ARG CRASH_ARTIFACT_ID
 ENV CRASH_ARTIFACT_ID=${CRASH_ARTIFACT_ID}
 ARG SOURCE_DATE_EPOCH
 ARG VITE_MOBILE_APP_URL
+ARG VITE_WEBSITE_TEMPLATE_APP_ORIGIN
+ARG VITE_WEBSITE_TEMPLATE_API_ORIGIN
 ENV SOURCE_COMMIT=${NYXID_GIT_HASH}
 ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
 
@@ -44,6 +46,9 @@ FROM nginxinc/nginx-unprivileged:1.27-alpine
 
 # Copy the built SPA
 COPY --from=builder /build/frontend/dist /usr/share/nginx/html
+COPY --from=builder /build/frontend/dist/public-routing-maps.conf /etc/nginx/public-routing-maps.conf
+COPY --from=builder /build/frontend/dist/public-routing.conf /etc/nginx/public-routing.conf
+
 COPY --from=builder /build/frontend/dist/legal-cache.conf /etc/nginx/legal-cache.conf
 
 # The renderer validates origin-only inputs and emits complete nginx 1.27

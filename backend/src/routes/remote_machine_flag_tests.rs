@@ -166,6 +166,7 @@ async fn fixture(label: &str) -> Fixture {
     let config = crate::config::AppConfig {
         billing_enabled: true,
         billing_allocations_enabled: false,
+        billing_stripe_purchases: None,
         ..test_utils::test_app_config()
     };
     let lago = Arc::new(LocalLago {
@@ -322,14 +323,24 @@ async fn current(f: &Fixture, id: &str) -> ManagedMachine {
 }
 
 #[tokio::test]
-async fn flag_absent_and_explicit_off_block_all_mounted_admission_before_effects_for_users_and_admins()
+async fn flag_global_and_personal_off_block_all_mounted_admission_before_effects_for_users_and_admins()
  {
     let f = fixture("flag_mounted_denial").await;
     for role in ["user", "admin"] {
-        let (owner, token) = actor(&f, role).await;
-        for enabled in [None, Some(false)] {
-            if let Some(enabled) = enabled {
-                set_enabled(&f.db, &owner, enabled).await;
+        for scope in ["global", "personal"] {
+            let (owner, token) = actor(&f, role).await;
+            if scope == "global" {
+                feature_flag_service::set_platform_override(
+                    &f.db,
+                    FLAG,
+                    &FlagTarget::Global,
+                    false,
+                    &owner,
+                )
+                .await
+                .unwrap();
+            } else {
+                set_enabled(&f.db, &owner, false).await;
             }
             let before = durable(&f).await;
             let calls = f.lago.calls.load(Ordering::SeqCst);
@@ -378,13 +389,18 @@ async fn flag_absent_and_explicit_off_block_all_mounted_admission_before_effects
             assert_eq!(
                 durable(&f).await,
                 before,
-                "{role}/{enabled:?} denial mutated admission/funding state"
+                "{role}/{scope} denial mutated admission/funding state"
             );
             assert_eq!(
                 f.lago.calls.load(Ordering::SeqCst),
                 calls,
                 "flag denial reached provider"
             );
+            if scope == "global" {
+                feature_flag_service::clear_platform_override(&f.db, FLAG, &FlagTarget::Global)
+                    .await
+                    .unwrap();
+            }
         }
     }
     f.db.drop().await.unwrap();
@@ -420,8 +436,28 @@ async fn flag_on_personal_users_and_admins_accept_free_paid_create_resume_and_cu
         for free in [true, false] {
             let (owner, token) = actor(&f, role).await;
             let (_, other_token) = actor(&f, "user").await;
+            // Default rollout is enabled for personal actors without any override row.
+            let (default_status, _) = request(
+                &f,
+                "POST",
+                "/api/v1/remote-machine-quotes",
+                &token,
+                json!({"free_slot":true}),
+                "default-on-check",
+            )
+            .await;
+            assert_eq!(default_status, StatusCode::OK);
+            // Under a global kill switch, an enabled person does not opt another account in.
+            feature_flag_service::set_platform_override(
+                &f.db,
+                FLAG,
+                &FlagTarget::Global,
+                false,
+                &owner,
+            )
+            .await
+            .unwrap();
             set_enabled(&f.db, &owner, true).await;
-            // An enabled person does not opt another authenticated account in.
             assert_flag_denied(
                 request(
                     &f,
@@ -433,6 +469,9 @@ async fn flag_on_personal_users_and_admins_accept_free_paid_create_resume_and_cu
                 )
                 .await,
             );
+            feature_flag_service::clear_platform_override(&f.db, FLAG, &FlagTarget::Global)
+                .await
+                .unwrap();
             let (status, quote) = request(
                 &f,
                 "POST",
@@ -645,9 +684,19 @@ async fn flag_runtime_rate_writes_require_human_admin_and_personal_enable_while_
         format!("/api/v1/admin/billing/runtime/rates/{}/resync", f.rate),
         format!("/api/v1/admin/billing/runtime/rates/{}/retire", f.rate),
     ];
-    for enabled in [None, Some(false)] {
-        if let Some(enabled) = enabled {
-            set_enabled(&f.db, &admin, enabled).await;
+    for scope in ["global", "personal"] {
+        if scope == "global" {
+            feature_flag_service::set_platform_override(
+                &f.db,
+                FLAG,
+                &FlagTarget::Global,
+                false,
+                &admin,
+            )
+            .await
+            .unwrap();
+        } else {
+            set_enabled(&f.db, &admin, false).await;
         }
         let before = durable(&f).await;
         let calls = f.lago.calls.load(Ordering::SeqCst);
@@ -672,6 +721,11 @@ async fn flag_runtime_rate_writes_require_human_admin_and_personal_enable_while_
             .await;
             assert_eq!(status, StatusCode::OK, "{view}");
             assert_eq!(view["rates"].as_array().unwrap().len(), 1);
+        }
+        if scope == "global" {
+            feature_flag_service::clear_platform_override(&f.db, FLAG, &FlagTarget::Global)
+                .await
+                .unwrap();
         }
     }
     for person in [&admin, &operator, &user] {
@@ -702,6 +756,7 @@ async fn flag_runtime_rate_writes_require_human_admin_and_personal_enable_while_
         connection_webhook_url: None,
         connection_webhook_secret_encrypted: None,
         connection_webhook_key_id: None,
+        secret_context_versions: Default::default(),
         connection_webhook_enabled: false,
         created_by: None,
         created_at: now,
@@ -1083,5 +1138,653 @@ async fn flag_off_after_running_preserves_mounted_owner_reads_pause_delete_and_o
             crate::models::remote_machine::ResourceState::Deleting
         );
     }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn create_recovery_retry_and_cancel_share_original_paid_identity() {
+    use crate::models::remote_machine_operation::COLLECTION_NAME as OPERATIONS;
+    let f = fixture("create_recovery_owner_routes").await;
+    let (owner, token) = actor(&f, "user").await;
+    let (other, foreign) = actor(&f, "user").await;
+    for id in [&owner, &other] {
+        set_enabled(&f.db, id, true).await;
+    }
+    let (_, quote) = request(
+        &f,
+        "POST",
+        "/api/v1/remote-machine-quotes",
+        &token,
+        json!({"free_slot":false}),
+        "quote",
+    )
+    .await;
+    let (status, created) = request(
+        &f,
+        "POST",
+        "/api/v1/remote-machines",
+        &token,
+        create_body(false, quote["quote_id"].as_str()),
+        "original",
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let id = created["operation"]["id"].as_str().unwrap();
+    let path = format!("/api/v1/remote-machine-operations/{id}");
+    let retry = format!("{path}/retry-create");
+    let cancel = format!("{path}/cancel-create");
+    let body = json!({"expected_retry_count":2});
+    let ops = f.db.collection::<Document>(OPERATIONS);
+    ops.update_one(doc!{"_id":id}, doc!{"$set":{"retry_count":2_i64,
+        "next_attempt_at":bson::DateTime::from_chrono(chrono::Utc::now()+chrono::Duration::minutes(1))}}).await.unwrap();
+    let before = durable(&f).await;
+    for endpoint in [&retry, &cancel] {
+        assert_eq!(
+            request(&f, "POST", endpoint, &foreign, body.clone(), "other")
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    for _ in 0..2 {
+        let (status, result) = request(&f, "POST", &retry, &token, body.clone(), "repeat").await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["operation"]["id"], id);
+        assert_eq!(result["operation"]["retry_count"], 2);
+        assert_eq!(result["operation"]["create_retry_limit"], 10);
+        assert_eq!(
+            result["operation"]["machine_id"],
+            created["machine"]["node_id"]
+        );
+    }
+    let after = durable(&f).await;
+    for ((name, original), (_, actual)) in before.iter().zip(&after) {
+        if name == OPERATIONS {
+            assert_eq!(actual.len(), 1);
+            assert!(
+                actual[0].get_datetime("next_attempt_at").unwrap()
+                    < original[0].get_datetime("next_attempt_at").unwrap()
+            );
+        } else {
+            assert_eq!(original, actual, "{name}");
+        }
+    }
+    set_enabled(&f.db, &owner, false).await;
+    assert_flag_denied(request(&f, "POST", &retry, &token, body, "off").await);
+    let mut first = None;
+    for _ in 0..2 {
+        let (status, result) = request(&f, "POST", &cancel, &token, Value::Null, "cancel").await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["operation"]["id"], id);
+        assert_eq!(result["operation"]["state"], "failed");
+        assert_eq!(result["operation"]["error_code"], "create_cancelled");
+        let state = durable(&f).await;
+        if let Some(original) = &first {
+            assert_eq!(original, &state);
+        }
+        first = Some(state);
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn create_recovery_owner_read_settles_overdue_create_without_manager_io() {
+    use crate::models::remote_machine_operation::COLLECTION_NAME as OPERATIONS;
+    let f = fixture("create_recovery_overdue_read").await;
+    let (owner, token) = actor(&f, "user").await;
+    set_enabled(&f.db, &owner, true).await;
+    let (status, created) = request(
+        &f,
+        "POST",
+        "/api/v1/remote-machines",
+        &token,
+        create_body(true, None),
+        "create",
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let id = created["operation"]["id"].as_str().unwrap();
+    f.db.collection::<Document>(OPERATIONS).update_one(doc!{"_id":id},doc!{"$set":{"created_at":bson::DateTime::from_chrono(chrono::Utc::now()-chrono::Duration::minutes(16))}}).await.unwrap();
+    let (status, result) = request(
+        &f,
+        "GET",
+        &format!("/api/v1/remote-machine-operations/{id}"),
+        &token,
+        Value::Null,
+        "read",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["operation"]["state"], "failed");
+    assert_eq!(
+        result["operation"]["error_code"],
+        "expansion_deadline_exceeded"
+    );
+    assert!(result["operation"]["terminal_at"].is_string());
+    assert!(result["operation"]["next_attempt_at"].is_null());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_refused_create_deletes_from_stopping_after_live_absence() {
+    use crate::models::remote_machine_outbox::{COLLECTION_NAME as OUTBOX, MachineEffectOutbox};
+    use crate::services::remote_machine_manager::Manager;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let f = fixture("review_refused_direct_delete").await;
+    for free in [true, false] {
+        let (_, token) = actor(&f, "user").await;
+        let (_, quote) = request(
+            &f,
+            "POST",
+            "/api/v1/remote-machine-quotes",
+            &token,
+            json!({"free_slot":free}),
+            "quote",
+        )
+        .await;
+        let (status, created) = request(
+            &f,
+            "POST",
+            "/api/v1/remote-machines",
+            &token,
+            create_body(free, quote["quote_id"].as_str()),
+            "create",
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+        let id = created["machine"]["node_id"].as_str().unwrap();
+        let machine = current(&f, id).await;
+        let effect =
+            f.db.collection::<MachineEffectOutbox>(OUTBOX)
+                .find_one(doc! {"operation_id":&machine.active_operation_id})
+                .await
+                .unwrap()
+                .unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET")).and(path("/apis/storage.k8s.io/v1/storageclasses/fixture"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"kind":"StorageClass","apiVersion":"storage.k8s.io/v1","metadata":{"name":"fixture","uid":"class"},"provisioner":"fixture.csi"})))
+            .with_priority(1).mount(&server).await;
+        Mock::given(method("PATCH")).respond_with(ResponseTemplate::new(403).set_body_json(json!({"kind":"Status","apiVersion":"v1","status":"Failure","code":403,"reason":"QuotaExceeded",
+            "details":{"group":"agents.x-k8s.io","kind":"sandboxes","name":machine.sandbox_name},"message":"exceeded quota: fixture"}))).expect(1).mount(&server).await;
+        let manager = Manager {
+            db: f.db.clone(),
+            billing: Some(f.state.billing.clone()),
+            api: nyxid_machine_updater::sandbox::SandboxApi::new(
+                server.uri().parse().unwrap(),
+                None,
+            )
+            .unwrap(),
+            storage_class: Some("fixture".into()),
+            namespace: "nyxid-machine".into(),
+            bootstrap_base_url: "https://nyxid.test".into(),
+        };
+        assert!(manager.apply_effect(&effect).await.is_err());
+        let stopping = current(&f, id).await;
+        assert_eq!(stopping.resource_state.as_str(), "stopping");
+        assert!(stopping.runtime_submission_started_at.is_some());
+        let mut body = action_body("delete", stopping.revision, None);
+        body["acknowledge_data_loss"] = json!(true);
+        let (status, accepted) = request(
+            &f,
+            "POST",
+            &format!("/api/v1/remote-machines/{id}/actions"),
+            &token,
+            body,
+            "delete",
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        server.reset().await;
+        assert!(
+            lifecycle::finalize_unallocated_delete(&f.db, id)
+                .await
+                .unwrap()
+                .is_none(),
+            "local deletion cannot infer submitted-request absence"
+        );
+        // A later row proves the local safety pass continues past this refusal.
+        let (_, other_token) = actor(&f, "user").await;
+        let (status, other) = request(
+            &f,
+            "POST",
+            "/api/v1/remote-machines",
+            &other_token,
+            create_body(true, None),
+            "other-create",
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{other}");
+        let other_id = other["machine"]["node_id"].as_str().unwrap();
+        f.db.collection::<Document>(MACHINES)
+            .update_one(
+                doc! {"_id":id},
+                doc! {"$set":{"local_safety_checked_at":bson::DateTime::from_millis(0)}},
+            )
+            .await
+            .unwrap();
+        f.db.collection::<Document>(MACHINES)
+            .update_one(
+                doc! {"_id":other_id},
+                doc! {"$set":{"local_safety_checked_at":bson::DateTime::now()}},
+            )
+            .await
+            .unwrap();
+        f.db.collection::<Document>(crate::models::remote_machine_operation::COLLECTION_NAME).update_one(doc! {"_id":other["operation"]["id"].as_str().unwrap()},doc! {"$set":{"deadline_at":bson::DateTime::from_chrono(chrono::Utc::now()-chrono::Duration::seconds(1))}}).await.unwrap();
+        runtime::maintain_local_safety(&f.db, f.state.billing.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            current(&f, other_id).await.resource_state.as_str(),
+            "paused"
+        );
+        assert_eq!(current(&f, id).await.resource_state.as_str(), "deleting");
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "local safety performs no Kubernetes reads"
+        );
+        let endpoint = format!(
+            "/apis/agents.x-k8s.io/v1beta1/namespaces/{}/sandboxes/{}",
+            machine.sandbox_namespace, machine.sandbox_name
+        );
+        if free {
+            Mock::given(method("GET"))
+                .and(path(&endpoint))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            let snapshot = current(&f, id).await;
+            assert!(
+                manager
+                    .api
+                    .get(&snapshot.sandbox_namespace, &snapshot.sandbox_name)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            f.db.collection::<Document>(MACHINES)
+                .update_one(doc! {"_id":id}, doc! {"$inc":{"revision":1_i64}})
+                .await
+                .unwrap();
+            assert!(
+                lifecycle::finalize_unallocated_delete_after_absence(&f.db, &snapshot)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "an absence read cannot authorize a newer revision"
+            );
+            server.reset().await;
+        }
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        crate::services::remote_machine_delete_recovery::advance(&manager, &current(&f, id).await)
+            .await
+            .unwrap();
+        let deleted = current(&f, id).await;
+        assert_eq!(deleted.resource_state.as_str(), "deleted");
+        if free {
+            let slot =
+                f.db.collection::<Document>(crate::models::machine_free_slot::COLLECTION_NAME)
+                    .find_one(doc! {"machine_id":id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(slot.get_str("state").unwrap(), "released");
+        } else {
+            let run =
+                f.db.collection::<Document>(RUN_COLLECTION)
+                    .find_one(doc! {"_id":&deleted.runtime_run_id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(run.get_str("state").unwrap(), "closed");
+            assert_eq!(run.get_i64("cumulative_seconds").unwrap(), 0);
+            assert!(run.get_i64("stop_ns").is_ok());
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.method.as_str() == "GET")
+        );
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_refused_free_and_paid_create_quote_resume_and_delete() {
+    use crate::models::remote_machine_outbox::{COLLECTION_NAME as OUTBOX, MachineEffectOutbox};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let f = fixture("pause_refused_routes").await;
+    for free in [true, false] {
+        for resume in [true, false] {
+            let (_, token) = actor(&f, "user").await;
+            let (status, quote) = request(
+                &f,
+                "POST",
+                "/api/v1/remote-machine-quotes",
+                &token,
+                json!({"free_slot":free}),
+                "initial-quote",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{quote}");
+            let (status, created) = request(
+                &f,
+                "POST",
+                "/api/v1/remote-machines",
+                &token,
+                create_body(free, quote["quote_id"].as_str()),
+                "create",
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+            let id = created["machine"]["node_id"].as_str().unwrap();
+            let machine = current(&f, id).await;
+            let effect =
+                f.db.collection::<MachineEffectOutbox>(OUTBOX)
+                    .find_one(doc! {"operation_id":&machine.active_operation_id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET")).and(path("/apis/storage.k8s.io/v1/storageclasses/fixture"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"kind":"StorageClass","apiVersion":"storage.k8s.io/v1","metadata":{"name":"fixture","uid":"class"},"provisioner":"fixture.csi"})))
+                .with_priority(1).mount(&server).await;
+            let (status, reason, code) = if resume {
+                (403, "QuotaExceeded", "create_quota_exceeded")
+            } else {
+                (503, "CapacityUnavailable", "create_capacity_unavailable")
+            };
+            Mock::given(method("PATCH")).respond_with(ResponseTemplate::new(status).set_body_json(json!({"kind":"Status","apiVersion":"v1","status":"Failure","code":status,"reason":reason,
+                "details":{"group":"agents.x-k8s.io","kind":"sandboxes","name":machine.sandbox_name},"message":"exceeded quota: private-refusal-detail"}))).expect(1).mount(&server).await;
+            let manager = crate::services::remote_machine_manager::Manager {
+                db: f.db.clone(),
+                billing: Some(f.state.billing.clone()),
+                api: nyxid_machine_updater::sandbox::SandboxApi::new(
+                    server.uri().parse().unwrap(),
+                    None,
+                )
+                .unwrap(),
+                storage_class: Some("fixture".into()),
+                namespace: "nyxid-machine".into(),
+                bootstrap_base_url: "https://nyxid.test".into(),
+            };
+            assert!(manager.apply_effect(&effect).await.is_err());
+            let dispatched =
+                f.db.collection::<MachineEffectOutbox>(OUTBOX)
+                    .find_one(doc! {"_id":&effect.id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let dispatches = dispatched.submission.unwrap().dispatches;
+            assert_eq!(dispatches.len(), 1);
+            assert!(!dispatches[0].cancelled_before_dispatch);
+            assert!(dispatches[0].completed_at.is_some());
+            assert_eq!(dispatches[0].refused_code.as_deref(), Some(code));
+            let stopping = current(&f, id).await;
+            let stop =
+                f.db.collection::<MachineEffectOutbox>(OUTBOX)
+                    .find_one(doc! {"operation_id":&stopping.active_operation_id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+            manager.apply_effect(&stop).await.unwrap();
+            let paused = current(&f, id).await;
+            assert_eq!(paused.resource_state.as_str(), "paused");
+            assert_eq!(
+                paused.last_runtime_evidence.as_ref().unwrap().source,
+                "kubernetes-create-refused"
+            );
+            manager.observe(&paused).await.unwrap();
+            if !free {
+                let run =
+                    f.db.collection::<Document>(RUN_COLLECTION)
+                        .find_one(doc! {"_id":&paused.runtime_run_id})
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(run.get_str("state").unwrap(), "closed");
+                assert_eq!(
+                    run.get_i64("cumulative_seconds").unwrap(),
+                    0,
+                    "unused runtime must settle zero seconds"
+                );
+                assert!(run.get("ready_ns").is_none_or(|v| v == &bson::Bson::Null));
+            }
+            let (status, quote) = request(
+                &f,
+                "POST",
+                "/api/v1/remote-machine-quotes",
+                &token,
+                json!({"free_slot":free,"machine_id":id}),
+                "resume-quote",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{free}: {quote}");
+            assert_eq!(quote["quota"]["operation"], "create");
+            if resume {
+                let (status, accepted) = request(
+                    &f,
+                    "POST",
+                    &format!("/api/v1/remote-machines/{id}/actions"),
+                    &token,
+                    action_body("resume", paused.revision, quote["quote_id"].as_str()),
+                    "resume",
+                )
+                .await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{free}: {accepted}");
+            } else {
+                let mut body = action_body("delete", paused.revision, None);
+                body["acknowledge_data_loss"] = json!(true);
+                let (status, accepted) = request(
+                    &f,
+                    "POST",
+                    &format!("/api/v1/remote-machines/{id}/actions"),
+                    &token,
+                    body,
+                    "delete",
+                )
+                .await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+                let deleted = lifecycle::finalize_unallocated_delete(&f.db, id)
+                    .await
+                    .unwrap()
+                    .expect("refused runtime can be deleted");
+                assert_eq!(deleted.resource_state.as_str(), "deleted");
+                if free {
+                    let slot = f
+                        .db
+                        .collection::<Document>(crate::models::machine_free_slot::COLLECTION_NAME)
+                        .find_one(doc! {"machine_id":id})
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(slot.get_str("state").unwrap(), "released");
+                }
+            }
+            assert_eq!(
+                server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.method.as_str() == "PATCH")
+                    .count(),
+                1,
+                "Pause must never create a Suspended Sandbox"
+            );
+        }
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_paid_pending_pod_stops_at_zero_and_resumes_on_its_initial_workspace() {
+    use crate::models::remote_machine_outbox::{COLLECTION_NAME as OUTBOX, MachineEffectOutbox};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let f = fixture("pause_paid_pending_route").await;
+    let (_, token) = actor(&f, "user").await;
+    let (_, quote) = request(
+        &f,
+        "POST",
+        "/api/v1/remote-machine-quotes",
+        &token,
+        json!({"free_slot":false}),
+        "quote",
+    )
+    .await;
+    let (status, created) = request(
+        &f,
+        "POST",
+        "/api/v1/remote-machines",
+        &token,
+        create_body(false, quote["quote_id"].as_str()),
+        "create",
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let id = created["machine"]["node_id"].as_str().unwrap();
+    let server = MockServer::start().await;
+    let saved = Arc::new(Mutex::new(None::<Value>));
+    let state = saved.clone();
+    Mock::given(wiremock::matchers::any()).respond_with(move |req:&wiremock::Request| {
+        let mut state=state.lock().unwrap();let path=req.url.path();
+        if req.method.as_str()=="PATCH" {
+            let mut body:Value=serde_json::from_slice(&req.body).unwrap();
+            let generation=state.as_ref().map_or(1,|s|s["metadata"]["generation"].as_i64().unwrap()+1);
+            body["metadata"]["uid"]=json!("sandbox-uid");body["metadata"]["resourceVersion"]=json!(generation.to_string());body["metadata"]["generation"]=json!(generation);
+            let suspended=body["spec"]["operatingMode"]=="Suspended";
+            body["status"]=json!({"conditions":[{"type":"Ready","status":"False","reason":"DependenciesNotReady","message":"fixture","lastTransitionTime":chrono::Utc::now().to_rfc3339(),"observedGeneration":generation},
+                {"type":"Suspended","status":if suspended {"True"} else {"False"},"reason":if suspended {"PodTerminated"} else {"NotSuspended"},"message":"fixture","lastTransitionTime":chrono::Utc::now().to_rfc3339(),"observedGeneration":generation}]});
+            *state=Some(body.clone());return ResponseTemplate::new(200).set_body_json(body);
+        }
+        if path.ends_with("/storageclasses/fixture") {return ResponseTemplate::new(200).set_body_json(json!({"kind":"StorageClass","apiVersion":"storage.k8s.io/v1","metadata":{"name":"fixture","uid":"class"},"provisioner":"fixture.csi"}));}
+        let Some(sandbox)=state.as_ref() else {return ResponseTemplate::new(404);};
+        if path.contains("/sandboxes/") {return ResponseTemplate::new(200).set_body_json(sandbox);}
+        let generation=sandbox["metadata"]["labels"]["nyxid.dev/runtime-generation"].as_str().unwrap();
+        let scheduled=generation=="2";
+        let owner=json!([{"apiVersion":"agents.x-k8s.io/v1beta1","kind":"Sandbox","name":sandbox["metadata"]["name"],"uid":"sandbox-uid","controller":true}]);
+        let mut pvc=sandbox["spec"]["volumeClaimTemplates"][0].clone();pvc["kind"]=json!("PersistentVolumeClaim");pvc["apiVersion"]=json!("v1");
+        pvc["metadata"]["namespace"]=json!("nyxid-machine");pvc["metadata"]["uid"]=json!("pvc-uid");pvc["metadata"]["resourceVersion"]=json!("1");pvc["metadata"]["ownerReferences"]=owner.clone();
+        pvc["status"]=json!({"phase":if scheduled {"Bound"} else {"Pending"}});
+        if scheduled {pvc["spec"]["volumeName"]=json!("workspace-pv");}
+        let mut pod=json!({"kind":"Pod","apiVersion":"v1","metadata":sandbox["spec"]["podTemplate"]["metadata"],"spec":sandbox["spec"]["podTemplate"]["spec"],"status":{"phase":if scheduled {"Running"} else {"Pending"}}});
+        pod["metadata"]["name"]=json!(format!("pod-{generation}"));pod["metadata"]["namespace"]=json!("nyxid-machine");pod["metadata"]["uid"]=json!(format!("pod-uid-{generation}"));pod["metadata"]["resourceVersion"]=json!("1");pod["metadata"]["ownerReferences"]=owner;
+        pod["spec"]["nodeName"]=json!(if scheduled {Some("new-node")} else {None});
+        pod["spec"]["volumes"].as_array_mut().unwrap().push(json!({"name":"workspace","persistentVolumeClaim":{"claimName":pvc["metadata"]["name"]}}));
+        if path.ends_with("/pods") {return ResponseTemplate::new(200).set_body_json(json!({"kind":"PodList","apiVersion":"v1","metadata":{"resourceVersion":"1"},"items":if sandbox["spec"]["operatingMode"]=="Suspended" {vec![]} else {vec![pod]}}));}
+        if path.contains("/pods/") {return ResponseTemplate::new(404);}
+        if path.ends_with("/persistentvolumeclaims") {return ResponseTemplate::new(200).set_body_json(json!({"kind":"PersistentVolumeClaimList","apiVersion":"v1","metadata":{"resourceVersion":"1"},"items":[pvc]}));}
+        if path.contains("/persistentvolumeclaims/") {return ResponseTemplate::new(200).set_body_json(pvc);}
+        if path=="/api/v1/nodes/new-node" {return ResponseTemplate::new(200).set_body_json(json!({"kind":"Node","apiVersion":"v1","metadata":{"name":"new-node","uid":"node-uid","resourceVersion":"1"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}));}
+        if path.contains("/leases/") {return ResponseTemplate::new(200).set_body_json(json!({"kind":"Lease","apiVersion":"coordination.k8s.io/v1","metadata":{"name":"new-node","namespace":"kube-node-lease","uid":"lease-uid","resourceVersion":"1","ownerReferences":[{"apiVersion":"v1","kind":"Node","name":"new-node","uid":"node-uid"}]},"spec":{"holderIdentity":"new-node","renewTime":chrono::Utc::now().to_rfc3339(),"leaseDurationSeconds":40}}));}
+        if path.contains("/persistentvolumes/") {return ResponseTemplate::new(200).set_body_json(json!({"metadata":{"name":"workspace-pv","uid":"pv-uid","resourceVersion":"1"},"spec":{"claimRef":{"uid":"pvc-uid","name":pvc["metadata"]["name"],"namespace":"nyxid-machine"},"persistentVolumeReclaimPolicy":"Delete"},"status":{"phase":"Bound"}}));}
+        ResponseTemplate::new(404)
+    }).mount(&server).await;
+    let manager = crate::services::remote_machine_manager::Manager {
+        db: f.db.clone(),
+        billing: Some(f.state.billing.clone()),
+        api: nyxid_machine_updater::sandbox::SandboxApi::new(server.uri().parse().unwrap(), None)
+            .unwrap(),
+        storage_class: Some("fixture".into()),
+        namespace: "nyxid-machine".into(),
+        bootstrap_base_url: "https://nyxid.test".into(),
+    };
+    let effect =
+        f.db.collection::<MachineEffectOutbox>(OUTBOX)
+            .find_one(doc! {"operation_id":&current(&f,id).await.active_operation_id})
+            .await
+            .unwrap()
+            .unwrap();
+    manager.apply_effect(&effect).await.unwrap();
+    let pending = current(&f, id).await;
+    assert!(pending.pod_uid.is_some());
+    assert!(pending.native_node_name.is_none());
+    assert!(!pending.writer_admitted);
+    runtime::safety_pause(
+        &f.db,
+        Some(f.state.billing.clone()),
+        &pending,
+        "expansion_deadline_exceeded",
+    )
+    .await
+    .unwrap();
+    let stop =
+        f.db.collection::<MachineEffectOutbox>(OUTBOX)
+            .find_one(doc! {"operation_id":&current(&f,id).await.active_operation_id})
+            .await
+            .unwrap()
+            .unwrap();
+    manager.apply_effect(&stop).await.unwrap();
+    manager.observe(&current(&f, id).await).await.unwrap();
+    let paused = current(&f, id).await;
+    assert_eq!(paused.resource_state.as_str(), "paused");
+    assert_eq!(paused.native_stop_unscheduled_generation, Some(1));
+    let run =
+        f.db.collection::<Document>(RUN_COLLECTION)
+            .find_one(doc! {"_id":&paused.runtime_run_id})
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.get_str("state").unwrap(), "closed");
+    assert_eq!(
+        run.get_i64("cumulative_seconds").unwrap(),
+        0,
+        "unused runtime must settle zero seconds"
+    );
+    assert!(run.get("ready_ns").is_none_or(|v| v == &bson::Bson::Null));
+    let (status, quote) = request(
+        &f,
+        "POST",
+        "/api/v1/remote-machine-quotes",
+        &token,
+        json!({"free_slot":false,"machine_id":id}),
+        "resume-quote",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{quote}");
+    let (status, resumed) = request(
+        &f,
+        "POST",
+        &format!("/api/v1/remote-machines/{id}/actions"),
+        &token,
+        action_body("resume", paused.revision, quote["quote_id"].as_str()),
+        "resume",
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{resumed}");
+    let effect =
+        f.db.collection::<MachineEffectOutbox>(OUTBOX)
+            .find_one(doc! {"operation_id":&current(&f,id).await.active_operation_id})
+            .await
+            .unwrap()
+            .unwrap();
+    manager.apply_effect(&effect).await.unwrap();
+    manager.observe(&current(&f, id).await).await.unwrap();
+    let running = current(&f, id).await;
+    assert!(running.writer_admitted);
+    assert_eq!(running.runtime_generation, 2);
+    assert_eq!(running.pvc_uid, paused.pvc_uid);
+    assert!(running.native_uncertainty.is_none());
     f.db.drop().await.unwrap();
 }

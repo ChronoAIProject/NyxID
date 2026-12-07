@@ -1,3 +1,5 @@
+use super::org_service_approvers as approvers;
+use crate::models::service_approval_config::OrgPolicyStamp;
 use chrono::{Duration, Utc};
 use futures::TryStreamExt;
 use mongodb::bson::{self, Document, doc};
@@ -70,7 +72,10 @@ async fn resolve_approval_mode(
         .session(session)
         .await?;
 
-    Ok(per_service.map(|c| c.approval_mode).unwrap_or_default())
+    Ok(per_service
+        .filter(|c| !c.disabled)
+        .map(|c| c.approval_mode)
+        .unwrap_or_default())
 }
 
 /// Resolve the explicit preference without materializing lazy notification settings.
@@ -85,6 +90,7 @@ pub async fn user_approval_mode(
 
 /// Notification delivery never authorizes an otherwise gated effect. The
 /// unset preference allows reads and requires approval for writes/destruction.
+#[cfg(test)]
 pub async fn user_requires_approval(
     db: &Database,
     user_id: &str,
@@ -119,6 +125,11 @@ pub async fn user_requires_approval(
 /// the owner has not configured one.
 #[derive(Debug, Clone)]
 pub struct ApprovalResolution {
+    /// The selected global mode when no service rule applied.
+    pub global_mode: Option<approval_policy::GlobalApprovalMode>,
+    pub fresh_decision: bool,
+    pub org_config: Option<Box<ServiceApprovalConfig>>,
+    pub connection_id: Option<String>,
     pub required: bool,
     pub mode: ApprovalMode,
     pub effect: ApprovalEffect,
@@ -130,6 +141,14 @@ pub struct ApprovalResolution {
     /// than the actor's settings. The proxy handler uses this to populate
     /// `notify_user_ids` with the org's admin list instead of `[actor]`.
     pub from_org_policy: bool,
+}
+
+impl ApprovalResolution {
+    pub(crate) fn policy_stamp(&self) -> Option<OrgPolicyStamp> {
+        self.org_config
+            .as_ref()
+            .map(|cfg| approvers::stamp(cfg, self.connection_id.as_deref()))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +173,8 @@ pub enum ApprovalOutcome {
 /// `actor_user_id` is the human/API key making the call. `service_owner_user_id`
 /// is the user_id that owns the resolved `UserService` -- the actor for
 /// personal services, the org for org-shared ones.
+/// `api_key_id` explicitly identifies the calling NyxID key, or is `None`
+/// when the caller has no key. Org policy evaluation retains its existing semantics.
 pub async fn resolve_org_aware_approval(
     db: &Database,
     actor_user_id: &str,
@@ -161,6 +182,28 @@ pub async fn resolve_org_aware_approval(
     service_id: &str,
     descriptor: &OperationDescriptor,
     is_auto_connected: bool,
+    api_key_id: Option<&str>,
+) -> AppResult<ApprovalResolution> {
+    resolve_policy(
+        db,
+        actor_user_id,
+        service_owner_user_id,
+        service_id,
+        descriptor,
+        is_auto_connected,
+        api_key_id,
+    )
+    .await
+}
+
+async fn resolve_policy(
+    db: &Database,
+    actor_user_id: &str,
+    service_owner_user_id: &str,
+    service_id: &str,
+    descriptor: &OperationDescriptor,
+    suppress_global_fallback: bool,
+    api_key_id: Option<&str>,
 ) -> AppResult<ApprovalResolution> {
     // Step 1: if the resolved service is org-owned and the org has a
     // policy, use it. We detect "org-owned" by looking up the owner's
@@ -180,17 +223,30 @@ pub async fn resolve_org_aware_approval(
             .find_one(doc! {
                 "user_id": service_owner_user_id,
                 "service_id": service_id,
+                "disabled": {"$ne":true},
             })
             .await?
     {
-        let decision = approval_policy::evaluate(&org_config, descriptor);
+        // Org rules retain the keyless cascade in this phase. The caller key
+        // selects only actor rules until the separate org-policy rollout (P1b).
+        let decision = approval_policy::evaluate(&org_config, descriptor, None).unwrap_or(
+            approval_policy::ApprovalPolicyDecision {
+                effect: ApprovalEffect::AutoAllow,
+                mode: org_config.approval_mode.clone(),
+                grant_scope: None,
+            },
+        );
         return Ok(ApprovalResolution {
+            global_mode: None,
+            fresh_decision: false,
             required: decision.effect == ApprovalEffect::RequireApproval,
             mode: decision.mode,
             effect: decision.effect,
             grant_scope: decision.grant_scope,
             primary_owner_user_id: service_owner_user_id.to_string(),
             from_org_policy: true,
+            org_config: Some(Box::new(org_config)),
+            connection_id: None,
         });
     }
 
@@ -200,8 +256,11 @@ pub async fn resolve_org_aware_approval(
         .find_one(doc! { "user_id": actor_user_id, "service_id": service_id })
         .await?;
 
-    let (required, mode, effect, grant_scope) = if let Some(cfg) = actor_config {
-        let decision = approval_policy::evaluate(&cfg, descriptor);
+    let actor_decision = actor_config
+        .as_ref()
+        .and_then(|cfg| approval_policy::evaluate(cfg, descriptor, api_key_id));
+    let mut global_mode = None;
+    let (required, mode, effect, grant_scope) = if let Some(decision) = actor_decision {
         (
             decision.effect == ApprovalEffect::RequireApproval,
             decision.mode,
@@ -214,10 +273,12 @@ pub async fn resolve_org_aware_approval(
         // fallback, so it must not turn these services into approval gates.
         // Explicit actor/org ServiceApprovalConfig rows are handled above and
         // still apply verbatim.
-        let required = if is_auto_connected {
+        let required = if suppress_global_fallback {
             false
         } else {
-            user_requires_approval(db, actor_user_id, &descriptor.verb).await?
+            let mode = user_approval_mode(db, actor_user_id).await?;
+            global_mode = Some(mode);
+            mode.requires(&descriptor.verb)
         };
         (
             required,
@@ -232,13 +293,60 @@ pub async fn resolve_org_aware_approval(
     };
 
     Ok(ApprovalResolution {
+        global_mode,
+        fresh_decision: actor_config.as_ref().is_some_and(|cfg| {
+            approval_policy::key_requires_fresh_decision(cfg, descriptor, api_key_id)
+        }),
         required,
         mode,
         effect,
         grant_scope,
         primary_owner_user_id: actor_user_id.to_string(),
         from_org_policy: false,
+        org_config: None,
+        connection_id: None,
     })
+}
+
+/// The attachment's exact standing approval covers the implicit global read
+/// requirement only. Explicit service policy and grant matching still apply.
+pub(crate) async fn evaluate_channel_skill_read(
+    db: &Database,
+    maintainer: &str,
+    owner: &str,
+    catalog: &str,
+    descriptor: &OperationDescriptor,
+    bot_id: &str,
+    standing_approval: bool,
+) -> AppResult<ApprovalOutcome> {
+    if descriptor.method.as_deref() != Some("GET")
+        || descriptor.verb != crate::models::service_approval_config::ApprovalVerb::Read
+    {
+        return Ok(ApprovalOutcome::Denied);
+    }
+    let resolution = resolve_policy(
+        db,
+        maintainer,
+        owner,
+        catalog,
+        descriptor,
+        standing_approval,
+        None,
+    )
+    .await?;
+    check_resolved_approval(
+        db,
+        catalog,
+        descriptor,
+        Some("api_key"),
+        bot_id,
+        false,
+        ApprovalOptions::NO_REQUEST,
+        resolution,
+        None,
+        None,
+    )
+    .await
 }
 
 pub async fn evaluate_deny_only(
@@ -248,6 +356,7 @@ pub async fn evaluate_deny_only(
     service_id: &str,
     descriptor: &OperationDescriptor,
     is_auto_connected: bool,
+    api_key_id: Option<&str>,
 ) -> AppResult<bool> {
     let resolution = resolve_org_aware_approval(
         db,
@@ -256,12 +365,23 @@ pub async fn evaluate_deny_only(
         service_id,
         descriptor,
         is_auto_connected,
+        api_key_id,
     )
     .await?;
+    let mut resolution = resolution;
+    super::assistant_model_observer::exempt_personal_requirement(
+        actor_user_id,
+        service_id,
+        &mut resolution,
+    );
+    if resolution.required && resolution.fresh_decision {
+        return Err(AppError::ApprovalUnsupported);
+    }
     Ok(resolution.effect == ApprovalEffect::Deny)
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub async fn evaluate_and_check(
     db: &Database,
     actor_user_id: &str,
@@ -272,6 +392,7 @@ pub async fn evaluate_and_check(
     requester_id: &str,
     bypass_approval_flow: bool,
     is_auto_connected: bool,
+    api_key_id: Option<&str>,
 ) -> AppResult<ApprovalOutcome> {
     evaluate_and_check_with_options(
         db,
@@ -284,11 +405,13 @@ pub async fn evaluate_and_check(
         bypass_approval_flow,
         is_auto_connected,
         ApprovalOptions::default(),
+        api_key_id,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub async fn evaluate_and_check_with_options(
     db: &Database,
     actor_user_id: &str,
@@ -300,6 +423,41 @@ pub async fn evaluate_and_check_with_options(
     bypass_approval_flow: bool,
     is_auto_connected: bool,
     options: ApprovalOptions,
+    api_key_id: Option<&str>,
+) -> AppResult<ApprovalOutcome> {
+    evaluate_service(
+        db,
+        actor_user_id,
+        service_owner_user_id,
+        service_id,
+        descriptor,
+        requester_type,
+        requester_id,
+        bypass_approval_flow,
+        is_auto_connected,
+        options,
+        None,
+        None,
+        api_key_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn evaluate_service(
+    db: &Database,
+    actor_user_id: &str,
+    service_owner_user_id: &str,
+    service_id: &str,
+    descriptor: &OperationDescriptor,
+    requester_type: Option<&str>,
+    requester_id: &str,
+    bypass_approval_flow: bool,
+    is_auto_connected: bool,
+    options: ApprovalOptions,
+    connection: Option<&str>,
+    group_actor: Option<&str>,
+    api_key_id: Option<&str>,
 ) -> AppResult<ApprovalOutcome> {
     let mut resolution = resolve_org_aware_approval(
         db,
@@ -308,6 +466,7 @@ pub async fn evaluate_and_check_with_options(
         service_id,
         descriptor,
         is_auto_connected,
+        api_key_id,
     )
     .await?;
 
@@ -329,17 +488,63 @@ pub async fn evaluate_and_check_with_options(
         &mut resolution,
     );
 
+    check_resolved_approval(
+        db,
+        service_id,
+        descriptor,
+        requester_type,
+        requester_id,
+        bypass_approval_flow,
+        options,
+        resolution,
+        connection,
+        group_actor,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_resolved_approval(
+    db: &Database,
+    service_id: &str,
+    descriptor: &OperationDescriptor,
+    requester_type: Option<&str>,
+    requester_id: &str,
+    bypass_approval_flow: bool,
+    options: ApprovalOptions,
+    mut resolution: ApprovalResolution,
+    connection: Option<&str>,
+    group_actor: Option<&str>,
+) -> AppResult<ApprovalOutcome> {
+    if resolution.effect == ApprovalEffect::Deny {
+        return Ok(ApprovalOutcome::Denied);
+    }
+
+    let named = resolution
+        .org_config
+        .as_ref()
+        .is_some_and(|c| c.approvers.approver_user_ids.is_some());
     if !resolution.required || bypass_approval_flow {
         return Ok(ApprovalOutcome::Allowed {
             required: resolution.required,
         });
     }
 
+    resolution.connection_id = connection.map(str::to_owned);
+    if named && let Some(cfg) = &resolution.org_config {
+        let mut session = db.client().start_session().await?;
+        if approvers::eligible(db, cfg, connection, group_actor, false, &mut session)
+            .await?
+            .is_empty()
+        {
+            return Err(approvers::no_admin());
+        }
+    }
     let requester_type = requester_type
         .ok_or_else(|| AppError::Forbidden("Session auth does not require approval".to_string()))?;
     let primary_owner_user_id = resolution.primary_owner_user_id.clone();
     let has_grant = if resolution.mode == ApprovalMode::Grant {
-        check_approval(
+        check_grant(
             db,
             &primary_owner_user_id,
             service_id,
@@ -347,6 +552,8 @@ pub async fn evaluate_and_check_with_options(
             requester_id,
             resolution.from_org_policy,
             descriptor,
+            resolution.org_config.as_deref(),
+            connection,
         )
         .await?
     } else {
@@ -370,6 +577,7 @@ pub async fn evaluate_and_check_with_options(
 
 /// An assistant approval bypass is returned to the dispatcher so its receipt
 /// is written only after successful execution. Explicit deny rules still win.
+/// Every caller explicitly supplies its NyxID key, or `None` when none exists.
 #[allow(clippy::too_many_arguments)]
 pub async fn evaluate_for_chat(
     db: &Database,
@@ -381,7 +589,9 @@ pub async fn evaluate_for_chat(
     requester_id: &str,
     bypass: bool,
     auto_connected: bool,
+    connection: Option<&str>,
     chat: Option<&super::assistant_acknowledgement_service::ChatAuthority>,
+    api_key_id: Option<&str>,
 ) -> AppResult<(
     ApprovalOutcome,
     Option<super::assistant_acknowledgement_service::AutoAllowed>,
@@ -400,6 +610,7 @@ pub async fn evaluate_for_chat(
             service_id,
             descriptor,
             auto_connected,
+            api_key_id,
         )
         .await?;
         if owner_policy.required || owner_policy.effect == ApprovalEffect::Deny {
@@ -408,7 +619,7 @@ pub async fn evaluate_for_chat(
             ));
         }
     }
-    let outcome = evaluate_and_check_with_options(
+    let outcome = evaluate_service(
         db,
         actor,
         service_owner,
@@ -419,10 +630,14 @@ pub async fn evaluate_for_chat(
         bypass,
         auto_connected,
         chat.map_or_else(ApprovalOptions::default, |chat| chat.approval_options()),
+        connection,
+        chat.and_then(|c| c.execution_group_id.as_ref().map(|_| actor)),
+        api_key_id,
     )
     .await?;
     super::assistant_model_observer::evaluated_policy(actor, service_id, &outcome).await?;
     if let ApprovalOutcome::NeedsApproval(ref pending) = outcome
+        && !pending.resolution.fresh_decision
         && let Some(chat) = chat.filter(|chat| !chat.guest)
         && acks::effective_access_mode(db, chat).await?
             == crate::models::assistant_settings::AccessMode::Autopilot
@@ -482,14 +697,23 @@ pub async fn approval_notification_recipients(
         return Ok(vec![approval_owner_user_id.to_string()]);
     }
 
-    let primary_owner = &pending.primary_owner_user_id;
-    let mut admins = crate::services::org_service::list_admin_user_ids(db, primary_owner).await?;
-    admins.sort();
-    admins.dedup();
+    let cfg = pending
+        .resolution
+        .org_config
+        .as_ref()
+        .ok_or_else(approvers::no_admin)?;
+    let mut session = db.client().start_session().await?;
+    let admins = approvers::eligible(
+        db,
+        cfg,
+        pending.resolution.connection_id.as_deref(),
+        None,
+        false,
+        &mut session,
+    )
+    .await?;
     if admins.is_empty() {
-        return Err(AppError::OrgApprovalNoAdmin(format!(
-            "Org {primary_owner} has an approval policy on this service but no active admins to decide. Add an admin to the org and retry."
-        )));
+        return Err(approvers::no_admin());
     }
     Ok(admins)
 }
@@ -528,6 +752,7 @@ fn resolve_approval_requirement(per_service: Option<bool>, global: Option<bool>)
 /// When `org_scoped` is `false` the lookup keeps the per-requester behavior
 /// for personal grants and excludes `org_scoped: true` rows so the two
 /// classes stay disjoint.
+#[cfg(test)]
 pub async fn check_approval(
     db: &Database,
     user_id: &str,
@@ -536,6 +761,38 @@ pub async fn check_approval(
     requester_id: &str,
     org_scoped: bool,
     descriptor: &OperationDescriptor,
+) -> AppResult<bool> {
+    let cfg = if org_scoped {
+        let mut session = db.client().start_session().await?;
+        approvers::config(db, user_id, service_id, &mut session).await?
+    } else {
+        None
+    };
+    check_grant(
+        db,
+        user_id,
+        service_id,
+        requester_type,
+        requester_id,
+        org_scoped,
+        descriptor,
+        cfg.as_ref(),
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_grant(
+    db: &Database,
+    user_id: &str,
+    service_id: &str,
+    requester_type: &str,
+    requester_id: &str,
+    org_scoped: bool,
+    descriptor: &OperationDescriptor,
+    cfg: Option<&ServiceApprovalConfig>,
+    connection: Option<&str>,
 ) -> AppResult<bool> {
     let now = bson::DateTime::from_chrono(Utc::now());
 
@@ -577,9 +834,36 @@ pub async fn check_approval(
         .try_collect()
         .await?;
 
-    Ok(grants
-        .iter()
-        .any(|grant| approval_policy::grant_scope_covers(grant.scope.as_deref(), descriptor)))
+    for grant in grants {
+        if grant.execution.is_some()
+            || !approval_policy::grant_scope_covers(grant.scope.as_deref(), descriptor)
+        {
+            continue;
+        }
+        if let Some(cfg) = cfg {
+            let origin = if cfg.approvers.min_grant_revision > 0 && grant.org_policy.is_none() {
+                db.collection::<ApprovalRequest>(REQUESTS)
+                    .find_one(doc! {"_id":&grant.approval_request_id, "user_id":user_id,"service_id":service_id,"from_org_policy":true,"status":"approved","requester_type":&grant.requester_type,"requester_id":&grant.requester_id}).await?
+            } else {
+                None
+            };
+            let binding = grant
+                .org_policy
+                .as_ref()
+                .or_else(|| origin.as_ref().and_then(|r| r.org_policy.as_ref()));
+            if !approvers::revision_live(cfg, binding, false)
+                || binding
+                    .and_then(|s| s.connection_id.as_deref())
+                    .is_some_and(|id| Some(id) != connection)
+            {
+                continue;
+            }
+        } else if grant.org_policy.is_some() {
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Create an approval request.
@@ -597,8 +881,7 @@ pub async fn check_approval(
 /// `[user_id]`. For org-policy approvals (where the org owns the resource
 /// and has set a per-service approval config) this is the org's admin
 /// user_ids resolved at request creation time. The list is persisted on
-/// the request so the decide endpoint can authorize without re-resolving
-/// org membership at decision time.
+/// the request for delivery. Decisions recheck the live policy and membership.
 ///
 /// If `notify_user_ids` is empty the function defaults to `[user_id]` --
 /// preserves the existing single-recipient semantic for callers that
@@ -608,6 +891,10 @@ pub async fn check_approval(
 /// mint an org-scoped grant on approval (see ChronoAIProject/NyxID#364).
 #[derive(Clone, Debug)]
 pub struct ApprovalRequestOperation {
+    pub fresh_decision: bool,
+    pub caller_api_key_id: Option<String>,
+    pub protocol: Option<String>,
+    pub org_policy: Option<OrgPolicyStamp>,
     pub(super) connected_request_id: Option<String>,
     pub(super) connected_deadline: Option<chrono::DateTime<Utc>>,
     pub approval: ApprovalOptions,
@@ -624,6 +911,10 @@ pub struct ApprovalRequestOperation {
 impl ApprovalRequestOperation {
     pub fn from_descriptor(descriptor: &OperationDescriptor, grant_scope: Option<String>) -> Self {
         Self {
+            fresh_decision: false,
+            caller_api_key_id: None,
+            protocol: Some(descriptor.protocol.summary_prefix().into()),
+            org_policy: None,
             connected_request_id: None,
             connected_deadline: None,
             approval: ApprovalOptions::default(),
@@ -635,6 +926,15 @@ impl ApprovalRequestOperation {
             verb: Some(descriptor.verb.as_str().to_string()),
             grant_scope,
             exact_service: None,
+        }
+    }
+
+    pub(crate) fn apply_connected_budget(&mut self, timeout_secs: u32) {
+        if let Some(deadline) = connected_budget_deadline(timeout_secs) {
+            self.connected_deadline = Some(
+                self.connected_deadline
+                    .map_or(deadline, |existing| existing.min(deadline)),
+            );
         }
     }
 
@@ -666,6 +966,9 @@ pub async fn create_approval_request(
 ) -> AppResult<ApprovalRequest> {
     operation.approval.require_request_support()?;
     let notify_user_ids = if let Some(group) = &operation.assistant_group {
+        if from_org_policy && !notify_user_ids.contains(&group.actor_user_id) {
+            return Err(approvers::no_admin());
+        }
         vec![group.actor_user_id.clone()]
     } else if notify_user_ids.is_empty() {
         vec![user_id.to_string()]
@@ -688,12 +991,43 @@ pub async fn create_approval_request(
                 from_org_policy,
             )
         });
+    // An explicit wait budget must not shorten another caller's grant prompt.
+    if approval_mode == ApprovalMode::Grant
+        && CONNECTED_WAIT_BUDGET.try_with(|_| ()).is_ok()
+        && let Some(deadline) = operation.connected_deadline
+    {
+        idempotency_key = format!("{idempotency_key}:until:{}", deadline.timestamp_millis());
+    }
     if let Some(group) = &operation.assistant_group {
         // A card from another chain or private thread can never be coalesced.
         idempotency_key = format!(
             "{idempotency_key}:{}:{}",
             group.conversation_id, group.request_id
         );
+    }
+    // Callers coalesce exactly as before unless the owner's own policy for this
+    // service has key-limited rules, where each key needs its own decision.
+    if let Some(key) = &operation.caller_api_key_id
+        && !from_org_policy
+        && personal_policy_is_key_limited(db, user_id, service_id).await?
+    {
+        idempotency_key = format!("{idempotency_key}:key:{key}");
+    }
+    if let Some(policy) = &operation.org_policy
+        && operation.exact_service.is_none()
+    {
+        idempotency_key = format!(
+            "{idempotency_key}:{}:{}:{}",
+            policy.config_id,
+            policy.revision,
+            policy.connection_id.as_deref().unwrap_or("")
+        );
+    }
+    if from_org_policy
+        && approval_mode == ApprovalMode::Grant
+        && let Some(scope) = &operation.grant_scope
+    {
+        idempotency_key = format!("{idempotency_key}:scope:{scope}");
     }
     let mut inserted_request: Option<ApprovalRequest> = None;
     for _attempt in 0..2 {
@@ -706,6 +1040,7 @@ pub async fn create_approval_request(
                 .exact_service
                 .as_ref()
                 .is_some_and(|existing| same_exact_service_authority(existing, binding))
+                && existing.assistant_group == operation.assistant_group
                 && existing.requester_type == requester_type
                 && existing.requester_id == requester_id
             {
@@ -740,6 +1075,11 @@ pub async fn create_approval_request(
             })
             .await?
         {
+            if existing.from_org_policy && !approvers::request_live(db, &existing).await? {
+                return Err(AppError::Conflict(
+                    "Organization approval policy changed".into(),
+                ));
+            }
             return Ok(existing);
         }
 
@@ -748,7 +1088,31 @@ pub async fn create_approval_request(
             .connected_deadline
             .unwrap_or_else(|| now + Duration::seconds(i64::from(timeout_secs)));
 
+        let grant_expiry_days_snapshot = if approval_mode == ApprovalMode::Grant {
+            let policy = get_config(db, user_id, service_id)
+                .await?
+                .filter(|cfg| !cfg.disabled)
+                .and_then(|cfg| cfg.grant_expiry_days);
+            Some(crate::models::approval_request::GrantExpiryDefault {
+                policy_override: policy.is_some(),
+                days: match policy {
+                    Some(days) => days,
+                    None => {
+                        notification_service::get_or_create_channel(db, user_id)
+                            .await?
+                            .grant_expiry_days
+                    }
+                },
+            })
+        } else {
+            None
+        };
         let request = ApprovalRequest {
+            fresh_decision: operation.fresh_decision,
+            caller_api_key_id: operation.caller_api_key_id.clone(),
+            approval_protocol: operation.protocol.clone(),
+            grant_expiry_days_snapshot,
+            org_policy: operation.org_policy.clone(),
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
@@ -790,17 +1154,24 @@ pub async fn create_approval_request(
             created_at: now,
         };
 
-        match collection.insert_one(&request).await {
+        let insertion = if request.from_org_policy {
+            approvers::insert_request(db, &request).await
+        } else {
+            super::erasure_admission::insert_owned(db, REQUESTS, user_id, &request)
+                .await
+                .map(|_| ())
+        };
+        match insertion {
             Ok(_) => {
                 inserted_request = Some(request);
                 break;
             }
-            Err(e) if is_duplicate_key_error(&e) => {
+            Err(AppError::DatabaseError(e)) if is_duplicate_key_error(&e) => {
                 // Concurrent insert race: another request inserted/processed first.
                 // Retry once to read the pending row or create a new row if no longer pending.
                 continue;
             }
-            Err(e) => return Err(AppError::DatabaseError(e)),
+            Err(error) => return Err(error),
         }
     }
 
@@ -883,7 +1254,14 @@ async fn notify_service_approval(
     let mut delivered_to_anyone = false;
     let mut last_err: Option<AppError> = None;
 
-    for recipient in notify_user_ids {
+    let live;
+    let recipients = if request.from_org_policy {
+        live = approvers::recipients(db, request).await?;
+        live.as_slice()
+    } else {
+        notify_user_ids
+    };
+    for recipient in recipients {
         match notification_service::send_approval_notification(
             db,
             config,
@@ -1024,6 +1402,11 @@ pub async fn create_tool_approval_request(
     let action_description = tool_arguments.map(|args| format!("{tool_name}({args})"));
 
     let request = ApprovalRequest {
+        fresh_decision: false,
+        caller_api_key_id: None,
+        approval_protocol: None,
+        grant_expiry_days_snapshot: None,
+        org_policy: None,
         activity_outcome: None,
         activity_execution: None,
         execution_proposal: None,
@@ -1065,10 +1448,7 @@ pub async fn create_tool_approval_request(
         created_at: now,
     };
 
-    collection
-        .insert_one(&request)
-        .await
-        .map_err(AppError::DatabaseError)?;
+    super::erasure_admission::insert_owned(db, REQUESTS, user_id, &request).await?;
 
     // Send notification through existing pipeline. Tool approvals are
     // always personal (see `from_org_policy: false` above), so no org
@@ -1114,14 +1494,24 @@ pub async fn create_tool_approval_request(
 
 pub(crate) enum DecisionSource {
     Web(AuditActor),
-    Telegram,
+    Telegram(i64),
 }
 
+enum DecisionActor {
+    Web(String),
+    Telegram(i64),
+}
 impl DecisionSource {
+    fn actor_identity(&self) -> DecisionActor {
+        match self {
+            Self::Web(a) => DecisionActor::Web(a.user_id.clone()),
+            Self::Telegram(id) => DecisionActor::Telegram(*id),
+        }
+    }
     fn channel(&self) -> &'static str {
         match self {
             Self::Web(_) => "web",
-            Self::Telegram => "telegram",
+            Self::Telegram(_) => "telegram",
         }
     }
 
@@ -1135,7 +1525,7 @@ impl DecisionSource {
         let owner;
         let actor = match self {
             Self::Web(actor) => actor,
-            Self::Telegram => {
+            Self::Telegram(_) => {
                 owner = AuditActor {
                     user_id: owner_id.to_string(),
                     ip_address: None,
@@ -1174,7 +1564,7 @@ pub async fn process_decision(
 ) -> AppResult<ApprovalRequest> {
     let current = read_decision_request(db, request_id).await?;
     let source = if decision_channel == "telegram" {
-        DecisionSource::Telegram
+        DecisionSource::Telegram(0)
     } else {
         DecisionSource::Web(AuditActor {
             user_id: current.request.user_id.clone(),
@@ -1263,7 +1653,14 @@ pub(crate) async fn process_decision_with_access(
     } else {
         filter.insert("assistant_group", bson::Bson::Null);
     }
+    if let Some(stamp) = &current.org_policy {
+        filter.insert("org_policy.config_id", &stamp.config_id);
+        filter.insert("org_policy.revision", stamp.revision);
+    }
     let decision = DecisionMutation {
+        authority: current
+            .from_org_policy
+            .then(|| (current.clone(), source.actor_identity())),
         filter,
         update,
         collaboration,
@@ -1329,6 +1726,7 @@ enum DecisionOutcome {
 }
 
 struct DecisionMutation {
+    authority: Option<(ApprovalRequest, DecisionActor)>,
     filter: Document,
     update: Document,
     collaboration: Option<crate::models::approval_request::GroupApprovalBinding>,
@@ -1381,6 +1779,46 @@ impl DecisionMutation {
         use crate::models::assistant_conversation::{
             AssistantConversation, COLLECTION_NAME as CONVERSATIONS,
         };
+        let mut intent = self.intent.clone();
+        let mut stamp = None;
+        if let Some((request, source)) = &self.authority {
+            let actor = match source {
+                DecisionActor::Web(id) => id.clone(),
+                DecisionActor::Telegram(sender) => {
+                    approvers::telegram_actor(db, *sender, session).await?
+                }
+            };
+            let cfg = approvers::authorize(db, request, &actor, session).await?;
+            if self.collaboration.is_none()
+                && let Some(group) = &request.assistant_group
+            {
+                let group_fence = db.collection::<Document>(crate::models::assistant_group::COLLECTION_NAME).update_one(
+                    doc! {"_id":&group.group_id,"participant_user_ids":&actor,"collaboration":null},
+                    doc! {"$inc":{"approval_decision_fence":1_i64}}).session(&mut *session).await?;
+                let thread_fence = db.collection::<Document>(CONVERSATIONS).update_one(
+                    doc! {"_id":&group.conversation_id,"user_id":&actor,"group_id":&group.group_id,"group_request_id":&group.request_id},
+                    doc! {"$inc":{"approval_decision_fence":1_i64}}).session(&mut *session).await?;
+                if group_fence.matched_count != 1 || thread_fence.matched_count != 1 {
+                    return Err(approvers::refused());
+                }
+            }
+            if self.approved && request.approval_mode == ApprovalMode::Grant {
+                let mut bound = approvers::connection(request);
+                if bound.is_some()
+                    && !approvers::eligible(db, &cfg, None, Some(&actor), false, session)
+                        .await?
+                        .is_empty()
+                {
+                    bound = None;
+                }
+                stamp = Some(approvers::stamp(&cfg, bound));
+            }
+            if let crate::models::security_effect_intent::SecurityEffect::Audit { event } =
+                &mut intent.effect
+            {
+                event.user_id = Some(actor);
+            }
+        }
         let mut filter = self.filter.clone();
         let conversation = if let Some(binding) = &self.collaboration {
             let row = db
@@ -1430,12 +1868,12 @@ impl DecisionMutation {
             return Ok(DecisionOutcome::ModeConflict);
         }
         if self.approved && updated.approval_mode == ApprovalMode::Grant {
-            self.create_grant(db, &updated, session).await?;
+            self.create_grant(db, &updated, stamp, session).await?;
         }
         super::security_effect_service::enqueue_in_session(
             db,
             session,
-            std::slice::from_ref(&self.intent),
+            std::slice::from_ref(&intent),
         )
         .await?;
         Ok(DecisionOutcome::Applied(Box::new(updated)))
@@ -1445,6 +1883,7 @@ impl DecisionMutation {
         &self,
         db: &Database,
         updated: &ApprovalRequest,
+        stamp: Option<OrgPolicyStamp>,
         session: &mut ClientSession,
     ) -> AppResult<()> {
         let channels = db.collection::<NotificationChannel>(CHANNELS);
@@ -1470,9 +1909,35 @@ impl DecisionMutation {
                 channel
             }
         };
-        let grant_expiry =
-            resolve_grant_expiry(self.now, self.duration_sec, channel.grant_expiry_days);
+        // The protection's own duration wins over the account-wide default.
+        let policy_days = db
+            .collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
+            .find_one(doc! {"user_id":&updated.user_id,"service_id":&updated.service_id})
+            .session(&mut *session)
+            .await?
+            .filter(|config| !config.disabled)
+            .and_then(|config| config.grant_expiry_days);
+        let snapshot = updated.grant_expiry_days_snapshot.as_ref();
+        let default_days = snapshot
+            .map(|s| s.days)
+            .or(policy_days)
+            .unwrap_or(channel.grant_expiry_days);
+        let policy_cap = snapshot
+            .filter(|s| s.policy_override)
+            .map(|s| s.days)
+            .or_else(|| {
+                if snapshot.is_none() {
+                    policy_days
+                } else {
+                    None
+                }
+            });
+        let duration = self
+            .duration_sec
+            .map(|seconds| policy_cap.map_or(seconds, |days| seconds.min(i64::from(days) * 86400)));
+        let grant_expiry = resolve_grant_expiry(self.now, duration, default_days);
         let grant = ApprovalGrant {
+            org_policy: stamp,
             execution_review: None,
             execution_last_used_at: None,
             execution_use: None,
@@ -1554,8 +2019,9 @@ pub async fn expire_pending_requests(
 ) -> AppResult<u64> {
     let sweep_time = bson::DateTime::from_chrono(Utc::now());
     let sweep_marker = format!("expiry:{}", uuid::Uuid::new_v4());
+    approvers::retire_grants(db).await?;
 
-    let expired: Vec<ApprovalRequest> = db
+    let mut expired: Vec<ApprovalRequest> = db
         .collection::<ApprovalRequest>(REQUESTS)
         .find(doc! {
             "status": "pending",
@@ -1572,6 +2038,9 @@ pub async fn expire_pending_requests(
         .try_collect()
         .await?;
 
+    if expired.len() < 100 {
+        expired.extend(approvers::stale_pending(db, sweep_time, 100 - expired.len()).await?);
+    }
     if expired.is_empty() {
         return Ok(0);
     }
@@ -1633,10 +2102,10 @@ pub async fn expire_pending_requests(
         let mut data = std::collections::HashMap::new();
         data.insert("type".to_string(), "approval_expired".to_string());
         data.insert("request_id".to_string(), req.id.clone());
-        let recipients: Vec<String> = if req.notify_user_ids.is_empty() {
-            vec![req.user_id.clone()]
+        let recipients = if req.notify_user_ids.is_empty() {
+            std::slice::from_ref(&req.user_id)
         } else {
-            req.notify_user_ids.clone()
+            &req.notify_user_ids
         };
         for recipient in recipients {
             let _ = notification_service::send_silent_push_to_user(
@@ -1645,7 +2114,7 @@ pub async fn expire_pending_requests(
                 http_client,
                 fcm_auth,
                 apns_auth,
-                &recipient,
+                recipient,
                 &data,
             )
             .await;
@@ -1708,7 +2177,7 @@ pub(super) async fn retire_full_access_chat_requests(
         assistant_agent_credential::{AssistantAgentCredential, COLLECTION_NAME as CREDENTIALS},
         assistant_conversation::{AssistantConversation, COLLECTION_NAME as CONVERSATIONS},
     };
-    let mut filter = doc! {"execution_proposal": null, "status": "pending", "requester_type": "user",
+    let mut filter = doc! {"execution_proposal": null, "fresh_decision":{"$ne":true}, "status": "pending", "requester_type": "user",
     "requester_label": {"$ne": bson::Bson::Null}, "created_at": {"$lte": sweep_time}};
     if let Some(user) = user {
         filter.insert("requester_id", user);
@@ -1821,7 +2290,21 @@ fn retain_requests_with_ids(
         .collect()
 }
 
+pub(crate) struct WaitBudget {
+    pub received_at: chrono::DateTime<Utc>,
+    pub seconds: u32,
+}
+
+pub(crate) fn connected_budget_deadline(timeout_secs: u32) -> Option<chrono::DateTime<Utc>> {
+    CONNECTED_WAIT_BUDGET
+        .try_with(|budget| {
+            budget.received_at + Duration::seconds(i64::from(budget.seconds.min(timeout_secs)))
+        })
+        .ok()
+}
+
 tokio::task_local! {
+    pub(crate) static CONNECTED_WAIT_BUDGET: WaitBudget;
     pub(crate) static CALLBACK_INGRESS: chrono::DateTime<Utc>;
 }
 
@@ -1926,6 +2409,7 @@ impl ConnectedWait {
                 );
             }
         }
+        operation.apply_connected_budget(timeout_secs);
         Ok(Self::new(db, mode, operation))
     }
 
@@ -1938,8 +2422,10 @@ impl ConnectedWait {
         let result = tokio::select! {
             biased;
             () = cancellation.cancelled() => Err(AppError::ClientDisconnected),
-            () = wait_until_expiry(request.expires_at) => Err(AppError::Forbidden("Approval request expired".into())),
-            result = wait_for_decision(&self.db, &request.id, timeout_secs) => result,
+            () = wait_until_expiry(request.expires_at) => Err(AppError::Forbidden(
+                if connected_budget_deadline(timeout_secs).is_some() { "Approval request timed out" } else { "Approval request expired" }.into()
+            )),
+            result = poll_for_decision(&self.db, &request.id, timeout_secs) => result,
         };
         if result.is_err()
             && let Some(id) = self.occurrence.as_deref()
@@ -1994,6 +2480,19 @@ pub async fn wait_for_decision(
     request_id: &str,
     timeout_secs: u32,
 ) -> AppResult<()> {
+    let poll = poll_for_decision(db, request_id, timeout_secs);
+    if let Some(deadline) = connected_budget_deadline(timeout_secs) {
+        tokio::select! {
+            biased;
+            () = wait_until_expiry(deadline) => Err(AppError::Forbidden("Approval request timed out".into())),
+            result = poll => result,
+        }
+    } else {
+        poll.await
+    }
+}
+
+async fn poll_for_decision(db: &Database, request_id: &str, timeout_secs: u32) -> AppResult<()> {
     let poll_interval = std::time::Duration::from_millis(1000);
     let deadline = approval_now() + Duration::seconds(i64::from(timeout_secs));
 
@@ -2003,6 +2502,9 @@ pub async fn wait_for_decision(
         let request = get_request(db, request_id).await?;
         super::execution_permission_dispatch::proposals::legacy_refusal(&request)?;
 
+        if request.from_org_policy && !approvers::request_live(db, &request).await? {
+            return Err(AppError::Forbidden("Approval request expired".into()));
+        }
         match request.status.as_str() {
             "approved" => return Ok(()),
             "rejected" => {
@@ -2195,20 +2697,27 @@ pub async fn list_requests(
     page: u64,
     per_page: u64,
 ) -> AppResult<(Vec<ApprovalRequest>, u64)> {
-    list_requests_with_proposals(db, user_id, admin_branches, statuses, page, per_page, false).await
+    list_requests_with_proposals(
+        db,
+        user_id,
+        statuses,
+        page,
+        per_page,
+        false,
+        doc! {"$and":[build_requests_filter(user_id,admin_branches),{"from_org_policy":{"$ne":true}}]},
+    )
+    .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn list_requests_with_proposals(
     db: &Database,
     user_id: &str,
-    admin_branches: &[OrgFilterBranch],
     statuses: &[&str],
     page: u64,
     per_page: u64,
     human: bool,
+    mut filter: Document,
 ) -> AppResult<(Vec<ApprovalRequest>, u64)> {
-    let mut filter = build_requests_filter(user_id, admin_branches);
     // Org group cards have an explicit participant ACL and are projected by
     // the group transcript, not the organization-wide approvals inbox.
     if human {
@@ -2289,6 +2798,8 @@ async fn read_request(
 }
 
 fn service_config_supports_grants(config: &ServiceApprovalConfig) -> bool {
+    // Inventory keeps remembered approvals manageable while a policy is disabled.
+    // Execution independently resolves the active policy before grant reuse.
     config.approval_mode == ApprovalMode::Grant
         || config.rules.iter().any(|rule| {
             rule.effect == ApprovalEffect::RequireApproval && rule.mode == ApprovalMode::Grant
@@ -2406,12 +2917,23 @@ fn build_grants_filter(
 /// (`service_id_scope`) intersected against that org's own grant-mode
 /// configs in the Mongo filter. Callers that don't opt in pass
 /// `&[]`.
+#[cfg(test)]
 pub async fn list_grants(
     db: &Database,
     user_id: &str,
     admin_branches: &[OrgFilterBranch],
     page: u64,
     per_page: u64,
+) -> AppResult<(Vec<ApprovalGrant>, u64)> {
+    list_visible_grants(db, user_id, admin_branches, page, per_page, None).await
+}
+pub async fn list_visible_grants(
+    db: &Database,
+    user_id: &str,
+    admin_branches: &[OrgFilterBranch],
+    page: u64,
+    per_page: u64,
+    access: Option<&approvers::HistoryAccess>,
 ) -> AppResult<(Vec<ApprovalGrant>, u64)> {
     let now = bson::DateTime::from_chrono(Utc::now());
 
@@ -2432,19 +2954,29 @@ pub async fn list_grants(
     // Load the owners' complete configs and resolve grant capability in Rust.
     // Filtering on raw BSON `approval_mode` would miss both legacy documents
     // where the field is absent and rule-level grant modes.
-    let configs: Vec<ServiceApprovalConfig> = db
-        .collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
-        .find(doc! { "user_id": { "$in": ids_bson } })
-        .await?
-        .try_collect()
-        .await?;
+    let loaded;
+    let configs = if let Some(access) = access {
+        access.configs.as_slice()
+    } else {
+        loaded = db
+            .collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
+            .find(doc! {"user_id":{"$in":ids_bson}})
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        loaded.as_slice()
+    };
     let mut grant_mode_by_owner: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
-    for c in configs.into_iter().filter(service_config_supports_grants) {
+    let narrowed: Vec<_> = configs
+        .iter()
+        .filter(|c| c.approvers.min_grant_revision > 0)
+        .collect();
+    for c in configs.iter().filter(|c| service_config_supports_grants(c)) {
         grant_mode_by_owner
-            .entry(c.user_id)
+            .entry(c.user_id.clone())
             .or_default()
-            .push(c.service_id);
+            .push(c.service_id.clone());
     }
     // De-dupe per owner.
     for v in grant_mode_by_owner.values_mut() {
@@ -2468,12 +3000,23 @@ pub async fn list_grants(
         "expires_at": {"$gt": now}, "$or": execution_owners,
     }]};
 
+    let offset = page.saturating_sub(1).saturating_mul(per_page);
+    if !narrowed.is_empty() || access.is_some() {
+        return approvers::list_policy_grants(
+            db,
+            filter,
+            access.map(|a| a.filter.clone()).unwrap_or_default(),
+            &narrowed,
+            offset,
+            per_page,
+        )
+        .await;
+    }
     let total = db
         .collection::<ApprovalGrant>(GRANTS)
         .count_documents(filter.clone())
         .await?;
 
-    let offset = (page.saturating_sub(1)) * per_page;
     let grants: Vec<ApprovalGrant> = db
         .collection::<ApprovalGrant>(GRANTS)
         .find(filter)
@@ -2664,6 +3207,11 @@ pub(crate) async fn set_service_approval_config(
     rules: Option<&[ApprovalRule]>,
     default_effect: Option<&ApprovalEffect>,
 ) -> AppResult<ServiceApprovalConfig> {
+    // These component fixtures exercise policy semantics on a supporting fleet.
+    // Mixed-version tests use the real handler/options API and seed their own evidence.
+    if rules.is_some_and(|rules| rules.iter().any(|rule| !rule.api_key_ids.is_empty())) {
+        super::security_readiness_service::ready_test_replica(db).await;
+    }
     set_config(
         db,
         user_id,
@@ -2690,10 +3238,258 @@ pub(crate) async fn set_config(
     default_effect: Option<&ApprovalEffect>,
     audit: ConfigAudit,
 ) -> AppResult<ServiceApprovalConfig> {
+    set_config_with_options(
+        db,
+        user_id,
+        service_id,
+        service_name,
+        approval_required,
+        approval_mode,
+        rules,
+        default_effect,
+        audit,
+        ConfigWriteOptions::default(),
+    )
+    .await
+}
+
+pub const RULES_READINESS: &str = "approvals:personal-rules-v1";
+
+#[derive(Clone, Default)]
+pub(crate) struct ConfigWriteOptions {
+    pub grant_expiry_days: Option<Option<u32>>,
+    pub default_effect: Option<Option<ApprovalEffect>>,
+    pub disabled: Option<bool>,
+    /// Empty means the editor observed no policy.
+    pub expected_revision: Option<String>,
+    #[cfg(test)]
+    pub collision_hook: Option<super::api_key_mutation_service::TransactionCollisionHook>,
+}
+
+pub fn config_revision(config: &ServiceApprovalConfig) -> AppResult<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = bson::to_vec(config)
+        .map_err(|_| AppError::Internal("Could not read policy revision".into()))?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+/// Carry only personal rule membership across the committed key lineage.
+/// Rotation has already taken the owner's write fence when inserting the
+/// successor, so even a policy being created concurrently is serialized.
+pub(crate) async fn rotate_personal_rule_memberships_in_session(
+    db: &Database,
+    owner: &str,
+    actor: &str,
+    predecessor: &str,
+    successor: &str,
+    session: &mut ClientSession,
+) -> AppResult<()> {
+    let configs = db.collection::<Document>(SERVICE_APPROVAL_CONFIGS);
+    let filter = doc! {"user_id": owner, "rules.api_key_ids": predecessor};
+    let mut cursor = configs
+        .find(filter.clone())
+        .projection(doc! {"_id": 1, "service_id": 1, "rules": 1})
+        .sort(doc! {"_id": 1})
+        .session(&mut *session)
+        .await?;
+    let rows: Vec<Document> = cursor.stream(&mut *session).try_collect().await?;
+    if rows.is_empty()
+        || db
+            .collection::<User>(USERS)
+            .find_one(doc! {"_id": owner})
+            .session(&mut *session)
+            .await?
+            .is_some_and(|user| user.user_type.is_org())
+    {
+        return Ok(());
+    }
+    let ids: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| {
+            row.get_str("_id")
+                .and_then(|id| row.get_str("service_id").map(|service| (id, service)))
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|_| AppError::Internal("Invalid approval policy identity".into()))?;
+    // Operate on BSON so absent legacy and unrelated rule fields stay intact.
+    for (row, (id, _)) in rows.iter().zip(&ids) {
+        let mut rules = row
+            .get_array("rules")
+            .map_err(|_| AppError::Internal("Invalid approval rules".into()))?
+            .clone();
+        for rule in &mut rules {
+            let rule = rule
+                .as_document_mut()
+                .ok_or_else(|| AppError::Internal("Invalid approval rule".into()))?;
+            let Ok(members) = rule.get_array_mut("api_key_ids") else {
+                continue;
+            };
+            if !members
+                .iter()
+                .any(|member| member.as_str() == Some(predecessor))
+            {
+                continue;
+            }
+            let mut successor_seen = false;
+            members.retain_mut(|member| {
+                if member.as_str() == Some(predecessor) {
+                    *member = successor.into();
+                }
+                if member.as_str() == Some(successor) {
+                    return !std::mem::replace(&mut successor_seen, true);
+                }
+                true
+            });
+        }
+        let result = configs
+            .update_one(
+                doc! {"_id": *id, "user_id": owner},
+                doc! {"$set": {"rules": rules, "updated_at": bson::DateTime::now()}},
+            )
+            .session(&mut *session)
+            .await?;
+        if result.matched_count != 1 {
+            return Err(AppError::Conflict(
+                "Approval policy changed during key rotation".into(),
+            ));
+        }
+    }
+    let mut metadata = required::identifier_pairs("policies", ["policy_id", "service_id"], &ids);
+    metadata.insert("policy_count".into(), ids.len().into());
+    for (field, id) in [
+        ("policy_owner_user_id", owner),
+        ("predecessor_key_id", predecessor),
+        ("successor_key_id", successor),
+    ] {
+        metadata.insert(
+            field.into(),
+            required::text(required::TextField::Identifier, id).into(),
+        );
+    }
+    let audit = AuditActor {
+        user_id: actor.into(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    };
+    let intent = required::intent_preserving_actor(
+        &audit,
+        "service_approval_config_key_rotated",
+        Some(metadata.into()),
+    )?;
+    super::security_effect_service::enqueue_in_session(db, session, &[intent]).await
+}
+
+/// Guard both newly selected and retained IDs against a concurrent rotation.
+/// The owner fence is also written by key insertion in the rotation transaction.
+async fn fence_rule_memberships_in_session(
+    db: &Database,
+    owner: &str,
+    service_id: &str,
+    ids: &[&str],
+    session: &mut ClientSession,
+    #[cfg(test)] collision_hook: Option<&super::api_key_mutation_service::TransactionCollisionHook>,
+) -> AppResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if let Some(hook) = collision_hook {
+        hook.begin_attempt();
+    }
+    let current = db
+        .collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
+        .find_one(doc! {"user_id": owner, "service_id": service_id})
+        .session(&mut *session)
+        .await?;
+    #[cfg(test)]
+    if let Some(hook) = collision_hook {
+        hook.after_reads().await;
+    }
+    super::erasure_admission::fence_in_session(db, owner, session).await?;
+    let keys = db.collection::<Document>(crate::models::api_key::COLLECTION_NAME);
+    if keys
+        .find_one(doc! {"user_id": owner, "rotation_predecessor_id": {"$in": ids}})
+        .session(&mut *session)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Conflict(
+            "An approval rule API key was rotated; reload before saving".into(),
+        ));
+    }
+    let previous: HashSet<&str> = current
+        .iter()
+        .flat_map(|cfg| &cfg.rules)
+        .flat_map(|rule| rule.api_key_ids.iter().map(String::as_str))
+        .collect();
+    let new_ids: Vec<&str> = ids
+        .iter()
+        .copied()
+        .filter(|id| !previous.contains(id))
+        .collect();
+    if !new_ids.is_empty() {
+        let count = keys
+            .count_documents(
+                doc! {"_id": {"$in": &new_ids}, "user_id": owner, "is_active": true,
+                "purpose": {"$nin": ["public_nyxbot", "shared_entry_transport"]},
+                "$or": [{"expires_at": null}, {"expires_at": {"$gt": bson::DateTime::now()}}]},
+            )
+            .session(&mut *session)
+            .await?;
+        if count != new_ids.len() as u64 {
+            return Err(AppError::ValidationError(
+                "Approval rules can only be limited to your own active API keys".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn set_config_with_options(
+    db: &Database,
+    user_id: &str,
+    service_id: &str,
+    service_name: &str,
+    approval_required: Option<bool>,
+    approval_mode: Option<&ApprovalMode>,
+    rules: Option<&[ApprovalRule]>,
+    default_effect: Option<&ApprovalEffect>,
+    audit: ConfigAudit,
+    options: ConfigWriteOptions,
+) -> AppResult<ServiceApprovalConfig> {
     let now = bson::DateTime::from_chrono(Utc::now());
-    let collection = db.collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS);
     let filter = doc! { "user_id": user_id, "service_id": service_id };
-    let existing = collection.find_one(filter.clone()).await?;
+    let existing_document = db
+        .collection::<Document>(SERVICE_APPROVAL_CONFIGS)
+        .find_one(filter.clone())
+        .await?;
+    let existing: Option<ServiceApprovalConfig> = existing_document
+        .clone()
+        .map(bson::from_document)
+        .transpose()
+        .map_err(|_| AppError::Internal("Could not read policy".into()))?;
+    if let Some(days) = options.grant_expiry_days.flatten()
+        && !(MIN_GRANT_EXPIRY_DAYS..=MAX_GRANT_EXPIRY_DAYS).contains(&days)
+    {
+        return Err(AppError::ValidationError(
+            "grant_expiry_days must be between 1 and 365".into(),
+        ));
+    }
+    if let Some(expected) = &options.expected_revision {
+        let actual = existing
+            .as_ref()
+            .map(config_revision)
+            .transpose()?
+            .unwrap_or_default();
+        if expected != &actual {
+            return Err(AppError::Conflict(
+                "Approval policy changed; reload before saving".into(),
+            ));
+        }
+    }
     let (approval_required, approval_mode, rules, default_effect) = resolve_service_config_update(
         existing.as_ref(),
         approval_required,
@@ -2702,7 +3498,38 @@ pub(crate) async fn set_config(
         default_effect,
     )?;
 
-    let intent = audit.set_intent(
+    let default_effect = options.default_effect.clone().unwrap_or(default_effect);
+    let days = options
+        .grant_expiry_days
+        .unwrap_or_else(|| existing.as_ref().and_then(|cfg| cfg.grant_expiry_days));
+    let disabled = options
+        .disabled
+        .unwrap_or_else(|| existing.as_ref().is_some_and(|cfg| cfg.disabled));
+    // Callers without a reviewed revision keep the original contract: every
+    // save is written, audited and reconciled, and the last write wins.
+    let legacy = options.expected_revision.is_none();
+    if !legacy
+        && let Some(existing) = &existing
+        && existing.approval_required == approval_required
+        && existing.approval_mode == approval_mode
+        && existing.rules == rules
+        && existing.default_effect == default_effect
+        && existing.grant_expiry_days == days
+        && existing.disabled == disabled
+    {
+        return Ok(existing.clone());
+    }
+    if disabled || days.is_some() || rules.iter().any(|r| !r.api_key_ids.is_empty()) {
+        super::security_readiness_service::require_serving(db, RULES_READINESS).await?;
+    }
+    let reconcile = legacy
+        || existing.as_ref().is_none_or(|old| {
+            old.approval_required != approval_required
+                || old.approval_mode != approval_mode
+                || old.rules != rules
+                || old.default_effect != default_effect
+        });
+    let mut intent = audit.set_intent(
         user_id,
         service_id,
         service_name,
@@ -2711,69 +3538,188 @@ pub(crate) async fn set_config(
         rules.len(),
         default_effect.as_ref(),
     )?;
+    if let crate::models::security_effect_intent::SecurityEffect::Audit { event } =
+        &mut intent.effect
+        && let Some(data) = event.event_data.as_mut()
+    {
+        if options.grant_expiry_days.is_some() {
+            data["grant_expiry_days"] = serde_json::json!(days);
+        }
+        if options.disabled.is_some() {
+            data["disabled"] = serde_json::json!(disabled);
+        }
+    }
     let rules_bson = bson::to_bson(&rules)
         .map_err(|e| AppError::Internal(format!("Failed to serialize approval rules: {e}")))?;
     let effect_bson = bson::to_bson(&default_effect).map_err(|e| {
         AppError::Internal(format!("Failed to serialize approval default effect: {e}"))
     })?;
     let config_id = uuid::Uuid::new_v4().to_string();
-    let update = doc! {
-        "$set": {
-            "approval_required": approval_required,
-            "approval_mode": approval_mode.as_str(),
-            "rules": rules_bson,
-            "default_effect": effect_bson,
-            "service_name": service_name,
-            "updated_at": now,
-        },
-        "$setOnInsert": {
-            "_id": &config_id,
-            "user_id": user_id,
-            "service_id": service_id,
-            "created_at": now,
-        }
+    let mut set = doc! {
+        "approval_required": approval_required,
+        "approval_mode": approval_mode.as_str(),
+        "rules": rules_bson,
+        "default_effect": effect_bson,
+        "service_name": service_name,
+        "updated_at": now,
     };
+    let mut set_on_insert = doc! {
+        "_id": &config_id,
+        "user_id": user_id,
+        "service_id": service_id,
+        "created_at": now,
+    };
+    // A legacy writer cannot see the newer fields, so it never rewrites them.
+    let newer = doc! { "disabled": disabled, "grant_expiry_days": days.map(i64::from) };
+    if legacy {
+        set_on_insert.extend(newer);
+    } else {
+        set.extend(newer);
+    }
+    let update = doc! { "$set": set, "$setOnInsert": set_on_insert };
+    let ids: HashSet<&str> = rules
+        .iter()
+        .flat_map(|rule| rule.api_key_ids.iter().map(String::as_str))
+        .collect();
+    let ids: Vec<&str> = ids.into_iter().collect();
     let mut write_filter = filter.clone();
     // Two audited creators that observed absence must contend for the unique
     // owner/service key even if a transaction body is retried after a conflict.
-    if existing.is_none() {
+    if legacy && existing.is_some() {
+        // Last write wins for callers without a reviewed revision.
+    } else if existing.is_some() {
+        // Compare the complete observed policy, including same-millisecond
+        // edits, so retrying a transaction cannot overwrite another editor.
+        let observed = existing_document
+            .as_ref()
+            .expect("existing policy document");
+        for (field, value) in observed {
+            write_filter.insert(field, value.clone());
+        }
+        for field in [
+            "disabled",
+            "grant_expiry_days",
+            "rules",
+            "default_effect",
+            "approval_mode",
+        ] {
+            if !observed.contains_key(field) {
+                write_filter.insert(field, doc! {"$exists":false});
+            }
+        }
+    } else {
         write_filter.insert("_id", &config_id);
     }
     for _attempt in 0..2 {
-        let mut session = db.client().start_session().await?;
-        let (source_db, upsert_filter, update, intent) = (
-            db.clone(),
-            write_filter.clone(),
-            update.clone(),
-            intent.clone(),
+        let context = (
+            db,
+            &write_filter,
+            &update,
+            &intent,
+            existing.is_none(),
+            reconcile,
+            legacy,
+            user_id,
+            service_id,
+            &ids,
+            &options,
         );
-        let result = session
-            .start_transaction()
-            .write_concern(mongodb::options::WriteConcern::majority())
-            .and_run2(async move |session| {
-                let row = upsert_config(&source_db, &upsert_filter, &update, session).await?;
-                transaction_result(
-                    super::security_effect_service::enqueue_in_session(
-                        &source_db,
-                        session,
-                        std::slice::from_ref(&intent),
-                    )
-                    .await,
-                )?;
-                Ok(row)
-            })
-            .await;
+        let result = super::service_history::transaction::run_send(
+            db,
+            &context,
+            |session,
+             &(
+                source_db,
+                upsert_filter,
+                update,
+                intent,
+                create,
+                reconcile,
+                legacy,
+                owner,
+                service_id,
+                ids,
+                _options,
+            )| {
+                Box::pin(async move {
+                    transaction_result(
+                        fence_rule_memberships_in_session(
+                            source_db,
+                            owner,
+                            service_id,
+                            ids,
+                            session,
+                            #[cfg(test)]
+                            _options.collision_hook.as_ref(),
+                        )
+                        .await,
+                    )?;
+                    let row =
+                        upsert_config(source_db, upsert_filter, update, create, session).await?;
+                    if reconcile && legacy {
+                        transaction_result(
+                            legacy_reconcile_grant_state_in_session(source_db, &row, session).await,
+                        )?;
+                    } else if reconcile {
+                        transaction_result(
+                            reconcile_grant_state_in_session(source_db, &row, session).await,
+                        )?;
+                    }
+                    transaction_result(
+                        super::security_effect_service::enqueue_in_session(
+                            source_db,
+                            session,
+                            std::slice::from_ref(intent),
+                        )
+                        .await,
+                    )?;
+                    Ok(row)
+                })
+            },
+        )
+        .await;
         let cfg = match result {
             Ok(cfg) => cfg,
             Err(error) if error.get_custom::<ConfigCreationRace>().is_some() => {
-                let Some(winner) = collection.find_one(filter.clone()).await? else {
+                if options.expected_revision.is_some() || existing.is_some() {
+                    return Err(AppError::Conflict(
+                        "Approval policy changed; reload before saving".into(),
+                    ));
+                }
+                // A legacy caller has no reviewed revision. Preserve its
+                // creation-race contract by returning the current winner and
+                // reconciling that policy, including a winner written by an
+                // older replica. The losing proposal produces no audit event.
+                let context = (db, &filter);
+                let winner = super::service_history::transaction::run_send(
+                    db,
+                    &context,
+                    |session, &(db, filter)| {
+                        Box::pin(async move {
+                            let winner = db
+                                .collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
+                                .find_one(filter.clone())
+                                .session(&mut *session)
+                                .await?;
+                            if let Some(winner) = &winner {
+                                transaction_result(
+                                    legacy_reconcile_grant_state_in_session(db, winner, session)
+                                        .await,
+                                )?;
+                            }
+                            Ok(winner)
+                        })
+                    },
+                )
+                .await
+                .map_err(map_transaction_error)?;
+                let Some(winner) = winner else {
                     continue;
                 };
                 winner
             }
             Err(error) => return Err(map_transaction_error(error)),
         };
-        reconcile_grant_state_for_config(db, user_id, service_id, &cfg).await?;
         return Ok(cfg);
     }
     Err(AppError::Conflict(
@@ -2788,12 +3734,13 @@ async fn upsert_config(
     db: &Database,
     filter: &Document,
     update: &Document,
+    create: bool,
     session: &mut ClientSession,
 ) -> mongodb::error::Result<ServiceApprovalConfig> {
     let collection = db.collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS);
     collection
         .find_one_and_update(filter.clone(), update.clone())
-        .upsert(true)
+        .upsert(create)
         .return_document(ReturnDocument::After)
         .session(session)
         .await
@@ -2805,68 +3752,157 @@ async fn upsert_config(
             }
         })?
         .ok_or_else(|| {
-            super::api_key_mutation_service::abort_transaction(AppError::Internal(
-                "Upsert returned no document".into(),
+            super::api_key_mutation_service::abort_transaction(AppError::Conflict(
+                "Approval policy changed; reload before saving".into(),
             ))
         })
 }
 
+pub const MIN_GRANT_EXPIRY_DAYS: u32 = 1;
+pub const MAX_GRANT_EXPIRY_DAYS: u32 = 365;
+
 /// Delete a per-service approval config (revert to global default).
 /// Because the global default mode is `PerRequest`, deleting any override
-/// effectively switches the service to `per_request`. Active grants are
-/// revoked unconditionally so they don't linger (see #146). The revoke is
-/// idempotent, so retries after partial failure still clean up.
+/// effectively switches the service to `per_request`. Legacy service grants,
+/// pending requests and the audit intent change atomically with the policy.
+#[cfg(test)]
 pub(crate) async fn delete_service_approval_config(
     db: &Database,
     user_id: &str,
     service_id: &str,
     audit: ConfigAudit,
+    org_owned: bool,
+) -> AppResult<()> {
+    delete_config_with_revision(db, user_id, service_id, audit, org_owned, None).await
+}
+
+pub(crate) async fn delete_config_with_revision(
+    db: &Database,
+    user_id: &str,
+    service_id: &str,
+    audit: ConfigAudit,
+    org_owned: bool,
+    expected_revision: Option<&str>,
 ) -> AppResult<()> {
     let intent = audit.delete_intent(user_id, service_id)?;
     let filter = doc! {"user_id":user_id,"service_id":service_id};
-    let deleted = {
-        let db = db.clone();
-        let mut session = db.client().start_session().await?;
-        session
-            .start_transaction()
-            .write_concern(mongodb::options::WriteConcern::majority())
-            .and_run2(async move |session| {
-                let count = db
-                    .collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
-                    .delete_one(filter.clone())
-                    .session(&mut *session)
-                    .await?
-                    .deleted_count;
+    let context = (
+        db,
+        &filter,
+        &intent,
+        expected_revision,
+        user_id,
+        service_id,
+        org_owned,
+    );
+    let deleted = super::service_history::transaction::run_send(
+        db,
+        &context,
+        |session, &(db, filter, intent, expected_revision, user_id, service_id, org_owned)| {
+            Box::pin(async move {
+                if let Some(expected) = expected_revision {
+                    let current = db.collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
+                        .find_one(filter.clone())
+                        .session(&mut *session)
+                        .await?;
+                    if let Some(current) = current {
+                        let actual = transaction_result(config_revision(&current))?;
+                        if expected != actual {
+                            return transaction_result(Err(AppError::Conflict(
+                                "Approval policy changed; reload before removing".into(),
+                            )));
+                        }
+                    }
+                }
+                let count = if org_owned {
+                    approvers::delete_config_in_session(db, filter, session).await?
+                } else {
+                    db.collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
+                        .delete_one(filter.clone())
+                        .session(&mut *session)
+                        .await?
+                        .deleted_count
+                };
+                // Legacy DELETE stays a full revocation: every active grant for
+                // the service (including execution permissions) and pending
+                // grant-mode requests, even when a retry finds the policy gone.
+                // It now commits with the deletion instead of after it.
+                if !org_owned && expected_revision.is_none() {
+                    db.collection::<ApprovalGrant>(GRANTS)
+                        .update_many(
+                            doc! {"user_id": user_id, "service_id": service_id, "revoked": false},
+                            revoke_grant_update(Utc::now()),
+                        )
+                        .session(&mut *session)
+                        .await?;
+                    db.collection::<ApprovalRequest>(REQUESTS)
+                        .update_many(
+                            doc! {
+                                "user_id": user_id, "service_id": service_id, "status": "pending",
+                                "approval_mode": {"$in": ["grant", null]},
+                            },
+                            doc! {"$set": {"status": "expired", "decided_at": bson::DateTime::now()}},
+                        )
+                        .session(&mut *session)
+                        .await?;
+                } else if !org_owned && count == 1 {
+                    // Revision-aware removal preserves execution permissions
+                    // and proposals.
+                    db.collection::<ApprovalGrant>(GRANTS)
+                        .update_many(
+                            doc! {"user_id": user_id, "service_id": service_id, "revoked": false, "execution": null},
+                            doc! {"$set": {"revoked": true}},
+                        )
+                        .session(&mut *session)
+                        .await?;
+                    db.collection::<ApprovalRequest>(REQUESTS)
+                        .update_many(
+                            doc! {"user_id": user_id, "service_id": service_id, "status": "pending", "execution_proposal": null},
+                            doc! {"$set": {"status": "expired", "decided_at": bson::DateTime::now()}},
+                        )
+                        .session(&mut *session)
+                        .await?;
+                }
                 if count == 1 {
                     transaction_result(
                         super::security_effect_service::enqueue_in_session(
-                            &db,
-                            session,
-                            std::slice::from_ref(&intent),
-                        )
-                        .await,
+                            db, session, std::slice::from_ref(intent),
+                        ).await,
                     )?;
                 }
                 Ok(count)
             })
-            .await
-            .map_err(map_transaction_error)?
-    };
+        },
+    )
+    .await
+    .map_err(map_transaction_error)?;
 
-    // Always revoke grants and cancel pending grant-mode requests regardless
-    // of deleted_count. If a previous attempt deleted the config but failed on
-    // cleanup, this retry still cleans up. Both operations are no-ops when
-    // nothing matches.
-    revoke_grants_for_service(db, user_id, service_id, false).await?;
-    cancel_pending_grant_requests(db, user_id, service_id, false).await?;
-
-    if deleted == 0 {
+    if deleted == 0 && (org_owned || expected_revision.is_none()) {
         return Err(AppError::NotFound(
             "Per-service approval config not found".to_string(),
         ));
     }
 
     Ok(())
+}
+
+/// Whether an enabled personal policy limits any rule to specific API keys.
+async fn personal_policy_is_key_limited(
+    db: &Database,
+    user_id: &str,
+    service_id: &str,
+) -> AppResult<bool> {
+    Ok(db
+        .collection::<Document>(SERVICE_APPROVAL_CONFIGS)
+        .count_documents(doc! {
+            "user_id": user_id,
+            "service_id": service_id,
+            "disabled": {"$ne": true},
+            "rules.api_key_ids.0": {"$exists": true},
+        })
+        .limit(1)
+        .await?
+        > 0)
 }
 
 fn compute_idempotency_key(
@@ -2953,8 +3989,19 @@ fn resolve_service_config_update(
         .map(<[ApprovalRule]>::to_vec)
         .or_else(|| existing.map(|config| config.rules.clone()))
         .unwrap_or_default();
-    approval_policy::validate_rules(&resolved_rules).map_err(AppError::ValidationError)?;
+    if existing.is_none_or(|config| config.rules != resolved_rules) {
+        if resolved_rules.len() > approval_policy::MAX_APPROVAL_RULES {
+            return Err(AppError::ValidationError("Too many approval rules".into()));
+        }
+        let changed: Vec<_> = resolved_rules
+            .iter()
+            .filter(|rule| existing.is_none_or(|cfg| !cfg.rules.contains(rule)))
+            .cloned()
+            .collect();
+        approval_policy::validate_rules(&changed).map_err(AppError::ValidationError)?;
+    }
 
+    // Omission always preserves the stored default. Explicit null clears it.
     let resolved_default_effect = default_effect
         .cloned()
         .or_else(|| existing.and_then(|config| config.default_effect.clone()));
@@ -2967,71 +4014,7 @@ fn resolve_service_config_update(
     ))
 }
 
-/// Reconcile persisted grants and pending grant-mode requests after a policy
-/// update. Top-level grant mode retains service-wide and scoped state. With a
-/// rule-only grant capability, service-wide legacy state is invalid but scoped
-/// state remains eligible for the current evaluator to check operation by
-/// operation. `evaluate_and_check` consults a stored grant only after the live
-/// policy selects `Grant` for that operation, so a retained scope cannot bypass
-/// a newly selected `PerRequest` rule. The trade-off is stale scoped rows: when
-/// one grant rule remains, scopes created by removed or narrowed grant rules
-/// stay stored and visible until expiry or explicit revocation. Comparing two
-/// wildcard scope languages is not expressible through `grant_scope_covers`,
-/// which checks one concrete operation. When no grant capability remains, all
-/// grant state is invalid.
-async fn reconcile_grant_state_for_config(
-    db: &Database,
-    user_id: &str,
-    service_id: &str,
-    config: &ServiceApprovalConfig,
-) -> AppResult<()> {
-    if config.approval_mode == ApprovalMode::Grant {
-        return Ok(());
-    }
-
-    let unscoped_only = service_config_supports_grants(config);
-    revoke_grants_for_service(db, user_id, service_id, unscoped_only).await?;
-    cancel_pending_grant_requests(db, user_id, service_id, unscoped_only).await?;
-    Ok(())
-}
-
-/// Cancel pending grant-mode approval requests for a (user, service) pair.
-/// When `unscoped_only` is true, scoped requests remain eligible for live
-/// rule-level evaluation and only service-wide legacy requests are cancelled.
-///
-/// Uses `$in: ["grant", null]` to also catch legacy requests that pre-date the
-/// `approval_mode` field -- those deserialize as `Grant` via
-/// `legacy_approval_mode_default` but have no stored value in MongoDB.
-async fn cancel_pending_grant_requests(
-    db: &Database,
-    user_id: &str,
-    service_id: &str,
-    unscoped_only: bool,
-) -> AppResult<()> {
-    let now = bson::DateTime::from_chrono(Utc::now());
-    let mut filter = doc! {
-        "user_id": user_id,
-        "service_id": service_id,
-        "status": "pending",
-        "approval_mode": { "$in": ["grant", null] },
-    };
-    if unscoped_only {
-        // `{ field: null }` matches both explicit null and a missing field,
-        // which covers every service-wide legacy request representation.
-        filter.insert("grant_scope", bson::Bson::Null);
-    }
-    db.collection::<ApprovalRequest>(REQUESTS)
-        .update_many(
-            filter,
-            doc! { "$set": { "status": "expired", "decided_at": now } },
-        )
-        .await?;
-    Ok(())
-}
-
-/// Revoke active grants for a (user, service) pair. When `unscoped_only` is
-/// true, scoped grants remain eligible for live rule-level evaluation and only
-/// service-wide legacy grants are revoked.
+#[cfg(test)]
 async fn revoke_grants_for_service(
     db: &Database,
     user_id: &str,
@@ -3099,7 +4082,7 @@ mod tests {
                 DecisionSource::Web(actor)
                     .intent(&raw, &raw, &raw, true)
                     .unwrap(),
-                DecisionSource::Telegram
+                DecisionSource::Telegram(0)
                     .intent(&raw, &raw, &raw, true)
                     .unwrap(),
                 audit
@@ -3202,12 +4185,21 @@ mod tests {
         specialist.role = crate::models::assistant_conversation::AgentRole::Subagent;
         let deadline = |mode: ApprovalMode, descriptor: OperationDescriptor, chat| {
             let db = &f.state.db;
+            let caller_key = &f.chat.api_key_id;
             async move {
                 let mut operation = ApprovalRequestOperation::from_descriptor(&descriptor, None);
+                operation.fresh_decision = true;
+                operation.caller_api_key_id = Some(caller_key.clone());
+                let expected_key = operation.caller_api_key_id.clone();
+                let expected_protocol = operation.protocol.clone();
                 let mut waiter =
                     ConnectedWait::for_service(db, &mode, &mut operation, &descriptor, chat, 300)
                         .await
                         .unwrap();
+                assert!(operation.fresh_decision);
+                assert_eq!(operation.caller_api_key_id, expected_key);
+                assert_eq!(operation.protocol, expected_protocol);
+                assert_eq!(operation.connected_request_id, waiter.occurrence);
                 // This policy check created no row to clean up.
                 waiter.occurrence = None;
                 operation.connected_deadline
@@ -3254,6 +4246,60 @@ mod tests {
                 );
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn approval_wait_2874_grant_requests_share_a_prompt_unless_the_caller_sets_a_budget() {
+        let db = crate::test_utils::connect_test_database("approval_grant_wait_budget")
+            .await
+            .expect("configured Mongo required");
+        let state = crate::test_utils::test_app_state(db.clone());
+        let owner = Uuid::new_v4().to_string();
+        let create = |deadline| {
+            let mut operation = ApprovalRequestOperation::from_descriptor(&test_operation(), None);
+            operation.connected_deadline = Some(deadline);
+            create_approval_request(
+                &db,
+                &state.config,
+                &state.http_client,
+                None,
+                None,
+                &owner,
+                "test-service",
+                "Test service",
+                "test-service",
+                "api_key",
+                "agent",
+                None,
+                operation,
+                ApprovalMode::Grant,
+                300,
+                vec![],
+                false,
+            )
+        };
+
+        let ingress = Utc::now();
+        let deadline = ingress + Duration::seconds(i64::from(NYXBOT_CONNECTED_WRITE_SECS));
+        let shared = create(deadline).await.unwrap();
+        let later = create(deadline + Duration::seconds(1)).await.unwrap();
+        assert_eq!(later.id, shared.id);
+        assert_eq!(later.status, "pending");
+        assert_eq!(
+            shared.idempotency_key,
+            compute_idempotency_key(&owner, "test-service", "api_key", "agent")
+        );
+
+        let budget = WaitBudget {
+            received_at: ingress,
+            seconds: NYXBOT_CONNECTED_WRITE_SECS,
+        };
+        let budgeted = CONNECTED_WAIT_BUDGET
+            .scope(budget, create(deadline))
+            .await
+            .unwrap();
+        assert_ne!(budgeted.id, shared.id);
+        assert_eq!(budgeted.status, "pending");
     }
 
     #[tokio::test]
@@ -3348,6 +4394,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_approval_requests_respect_account_erasure_at_persistence() {
+        use crate::models::user::UserType;
+        use crate::test_utils::{connect_transaction_test_database, test_app_state, test_user};
+        let db = connect_transaction_test_database("approval_erasure_admission").await;
+        let state = test_app_state(db.clone());
+        let owner = Uuid::new_v4().to_string();
+        db.collection(USERS)
+            .insert_one(test_user(&owner, UserType::Person))
+            .await
+            .unwrap();
+        super::super::personal_erasure_service::ensure_indexes(&db)
+            .await
+            .unwrap();
+
+        let service_request = |requester| {
+            create_approval_request(
+                &db,
+                &state.config,
+                &state.http_client,
+                None,
+                None,
+                &owner,
+                "test-service",
+                "Test service",
+                "test-service",
+                "api_key",
+                requester,
+                None,
+                ApprovalRequestOperation::from_descriptor(&test_operation(), None),
+                ApprovalMode::PerRequest,
+                300,
+                vec![owner.clone()],
+                false,
+            )
+        };
+        let tool_request = |requester| {
+            create_tool_approval_request(
+                &db,
+                &state.config,
+                &state.http_client,
+                None,
+                None,
+                &owner,
+                "test_tool",
+                None,
+                None,
+                false,
+                "api_key",
+                requester,
+                None,
+                ApprovalOptions::default(),
+            )
+        };
+        assert_eq!(
+            service_request("before-erasure").await.unwrap().status,
+            "pending"
+        );
+        assert_eq!(
+            tool_request("before-erasure").await.unwrap().status,
+            "pending"
+        );
+        super::super::personal_erasure_service::accept(&db, &owner, &owner, None)
+            .await
+            .unwrap();
+        let filter = doc! {"user_id": &owner};
+        let requests = db.collection::<Document>(REQUESTS);
+        let channels = db.collection::<Document>(CHANNELS);
+        let before = requests.count_documents(filter.clone()).await.unwrap();
+        channels.delete_many(filter.clone()).await.unwrap();
+
+        assert!(matches!(
+            service_request("after-erasure").await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(matches!(
+            tool_request("after-erasure").await,
+            Err(AppError::Conflict(_))
+        ));
+        assert_eq!(
+            requests.count_documents(filter.clone()).await.unwrap(),
+            before
+        );
+        assert_eq!(channels.count_documents(filter).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn noninteractive_policy_retains_denials_and_existing_grants() {
         let db = crate::test_utils::connect_test_database("approval_no_request_policy")
             .await
@@ -3375,6 +4507,7 @@ mod tests {
                 false,
                 false,
                 ApprovalOptions::NO_REQUEST,
+                None,
             )
             .await
             .unwrap(),
@@ -3405,6 +4538,7 @@ mod tests {
                 false,
                 false,
                 ApprovalOptions::NO_REQUEST,
+                None,
             )
         };
         let ApprovalOutcome::NeedsApproval(pending) = evaluate().await.unwrap() else {
@@ -3426,6 +4560,7 @@ mod tests {
                 true,
                 false,
                 ApprovalOptions::NO_REQUEST,
+                None,
             )
             .await
             .unwrap(),
@@ -3465,6 +4600,7 @@ mod tests {
                 true,
                 false,
                 ApprovalOptions::NO_REQUEST,
+                None,
             )
             .await
             .unwrap(),
@@ -3644,7 +4780,8 @@ mod tests {
                         Some("api_key"),
                         "agent",
                         false,
-                        false
+                        false,
+                        None,
                     )
                     .await
                     .unwrap(),
@@ -3798,6 +4935,7 @@ mod tests {
                 "guest",
                 false,
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -3920,6 +5058,7 @@ mod tests {
             "agent",
             false,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -3928,7 +5067,7 @@ mod tests {
         );
         assert!(matches!(
             evaluate_and_check(
-                &db, &owner, &org, &service, &read, None, "session", true, false
+                &db, &owner, &org, &service, &read, None, "session", true, false, None,
             )
             .await
             .unwrap(),
@@ -3948,7 +5087,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             evaluate_and_check(
-                &db, &owner, &org, &service, &read, None, "session", true, true
+                &db, &owner, &org, &service, &read, None, "session", true, true, None,
             )
             .await
             .unwrap(),
@@ -3963,6 +5102,11 @@ mod tests {
     fn make_request(id: &str, status: &str) -> ApprovalRequest {
         let now = Utc::now();
         ApprovalRequest {
+            fresh_decision: false,
+            caller_api_key_id: None,
+            approval_protocol: None,
+            grant_expiry_days_snapshot: None,
+            org_policy: None,
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
@@ -4379,8 +5523,58 @@ mod tests {
     }
 
     #[test]
+    fn resolve_service_config_update_handles_defaults_for_key_limited_rules() {
+        let keyed = ApprovalRule {
+            mandatory_review: false,
+            methods: vec![],
+            resource_pattern: "*".to_string(),
+            verbs: vec![],
+            effect: ApprovalEffect::Deny,
+            mode: ApprovalMode::PerRequest,
+            api_key_ids: vec!["key-a".to_string()],
+        };
+        let existing = ServiceApprovalConfig {
+            approvers: Default::default(),
+            disabled: false,
+            grant_expiry_days: None,
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: "user1".to_string(),
+            service_id: "svc1".to_string(),
+            service_name: "OpenAI".to_string(),
+            approval_required: true,
+            approval_mode: ApprovalMode::PerRequest,
+            rules: vec![],
+            default_effect: Some(ApprovalEffect::RequireApproval),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let rules = [keyed];
+
+        // Partial clients omit the default to preserve its existing meaning.
+        // The HTTP tri-state options support an explicit null to clear it.
+        let (_, _, _, preserved) =
+            resolve_service_config_update(Some(&existing), None, None, Some(&rules), None)
+                .expect("ok");
+        assert_eq!(preserved, Some(ApprovalEffect::RequireApproval));
+
+        // Key rules plus a default for everyone else is a valid combined policy.
+        let (_, _, _, combined) = resolve_service_config_update(
+            Some(&existing),
+            None,
+            None,
+            Some(&rules),
+            Some(&ApprovalEffect::AutoAllow),
+        )
+        .expect("ok");
+        assert_eq!(combined, Some(ApprovalEffect::AutoAllow));
+    }
+
+    #[test]
     fn resolve_service_config_update_preserves_existing_mode_when_omitted() {
         let existing = ServiceApprovalConfig {
+            disabled: false,
+            grant_expiry_days: None,
+            approvers: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             user_id: "user1".to_string(),
             service_id: "svc1".to_string(),
@@ -4456,7 +5650,8 @@ mod tests {
             ("pending", "pending", false),
             ("lazy-expired", "pending", true),
             ("denied", "rejected", false),
-            ("allowed", "approved", false),
+            ("allowed", "approved", true),
+            ("expired", "expired", true),
         ] {
             let mut row = make_request(id, status);
             row.user_id = f.owner.clone();
@@ -4484,15 +5679,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(history.len(), 4);
-        assert_eq!(
-            history
-                .iter()
-                .find(|r| r.id == "lazy-expired")
-                .unwrap()
-                .status,
-            "expired"
-        );
+        assert_eq!(history.len(), 5);
+        for (id, status) in [
+            ("lazy-expired", "pending"),
+            ("allowed", "approved"),
+            ("expired", "expired"),
+        ] {
+            assert_eq!(history.iter().find(|r| r.id == id).unwrap().status, status);
+        }
         assert!(
             history
                 .iter()
@@ -4693,6 +5887,9 @@ mod tests {
     #[test]
     fn service_config_grant_capability_includes_rule_level_grant_mode() {
         let mut config = ServiceApprovalConfig {
+            disabled: false,
+            grant_expiry_days: None,
+            approvers: Default::default(),
             id: "cfg-1".to_string(),
             user_id: "user-1".to_string(),
             service_id: "svc-1".to_string(),
@@ -4711,6 +5908,7 @@ mod tests {
             verbs: vec![],
             effect: ApprovalEffect::RequireApproval,
             mode: ApprovalMode::Grant,
+            api_key_ids: vec![],
         });
 
         assert!(service_config_supports_grants(&config));
@@ -4788,11 +5986,13 @@ mod tests {
         let mut requests = Vec::new();
         for (id, label, status) in [
             ("full", full_key.name.as_str(), "pending"),
+            ("fresh", full_key.name.as_str(), "pending"),
             ("auto", auto_key.name.as_str(), "pending"),
             ("general", general.name.as_str(), "pending"),
             ("decided", full_key.name.as_str(), "approved"),
         ] {
             let mut request = make_request(id, status);
+            request.fresh_decision = id == "fresh";
             request.user_id = f.owner.clone();
             request.requester_id = f.owner.clone();
             request.requester_type = "user".into();
@@ -4816,8 +6016,8 @@ mod tests {
             .await
             .unwrap()
             .len(),
-            1,
-            "reads do not retire pre-upgrade asks"
+            2,
+            "reads retain legacy and fresh asks"
         );
         acks::retire_full_access_confirmations(&f.state.db, None, None)
             .await
@@ -4840,7 +6040,7 @@ mod tests {
             full.decision_idempotency_key,
             again.decision_idempotency_key
         );
-        for id in ["auto", "general"] {
+        for id in ["auto", "general", "fresh"] {
             let kept = get_request(&f.state.db, id).await.unwrap();
             assert_eq!(kept.status, "pending");
             assert!(kept.decided_at.is_none());
@@ -4884,6 +6084,10 @@ mod tests {
         );
         assert_eq!(
             get_request(&f.state.db, "general").await.unwrap().status,
+            "pending"
+        );
+        assert_eq!(
+            get_request(&f.state.db, "fresh").await.unwrap().status,
             "pending"
         );
         f.state.db.drop().await.unwrap();
@@ -4950,7 +6154,9 @@ mod tests {
             &f.owner,
             false,
             false,
+            None,
             Some(&f.chat),
+            None,
         )
         .await
         .unwrap();
@@ -4969,6 +6175,40 @@ mod tests {
             1
         );
         assert_eq!(queries.iter().filter(|q| q.as_str() == GRANTS).count(), 1);
+        db.collection::<Document>(SERVICE_APPROVAL_CONFIGS).update_one(
+            doc! {"service_id": &service}, doc! {"$set": {"rules": [{"resource_pattern": "*", "effect": "require_approval", "mode": "per_request", "api_key_ids": [&f.chat.api_key_id]}]}},
+        ).await.unwrap();
+        for key in [f.chat.api_key_id.as_str(), "another-key"] {
+            let (outcome, receipt) = evaluate_for_chat(
+                &db,
+                &f.owner,
+                &f.owner,
+                &service,
+                &descriptor,
+                Some("api_key"),
+                &f.owner,
+                false,
+                false,
+                None,
+                Some(&f.chat),
+                Some(key),
+            )
+            .await
+            .unwrap();
+            if key == f.chat.api_key_id {
+                assert!(
+                    matches!(outcome, ApprovalOutcome::NeedsApproval(pending) if pending.resolution.fresh_decision)
+                );
+                assert!(receipt.is_none());
+            } else {
+                assert!(matches!(outcome, ApprovalOutcome::Allowed { .. }));
+            }
+        }
+        db.collection::<Document>(SERVICE_APPROVAL_CONFIGS)
+            .update_one(doc! {"service_id": &service}, doc! {"$set": {"rules": []}})
+            .await
+            .unwrap();
+
         crate::services::assistant_settings_service::update(
             &db,
             &f.owner,
@@ -4989,7 +6229,9 @@ mod tests {
             &f.owner,
             false,
             false,
+            None,
             Some(&f.chat),
+            None,
         )
         .await
         .unwrap();
@@ -5022,7 +6264,9 @@ mod tests {
             &f.owner,
             false,
             false,
+            None,
             Some(&f.chat),
+            None,
         )
         .await
         .unwrap();
@@ -5092,6 +6336,9 @@ mod tests {
     ) -> ServiceApprovalConfig {
         let now = Utc::now();
         ServiceApprovalConfig {
+            disabled: false,
+            grant_expiry_days: None,
+            approvers: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             user_id: user_id.to_string(),
             service_id: service_id.to_string(),
@@ -5115,6 +6362,7 @@ mod tests {
     ) -> ApprovalGrant {
         let now = Utc::now();
         ApprovalGrant {
+            org_policy: None,
             execution_review: None,
             execution_last_used_at: None,
             execution_use: None,
@@ -5142,6 +6390,11 @@ mod tests {
     ) -> ApprovalRequest {
         let now = Utc::now();
         ApprovalRequest {
+            fresh_decision: false,
+            caller_api_key_id: None,
+            approval_protocol: None,
+            grant_expiry_days_snapshot: None,
+            org_policy: None,
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
@@ -5299,6 +6552,7 @@ mod tests {
             "agent-1",
             false,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -5334,6 +6588,7 @@ mod tests {
             "agent-1",
             false,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -5899,6 +7154,7 @@ mod tests {
             verbs: vec![],
             effect: ApprovalEffect::RequireApproval,
             mode: ApprovalMode::Grant,
+            api_key_ids: vec![],
         };
         set_service_approval_config(
             &db,
@@ -5976,6 +7232,7 @@ mod tests {
                 verbs: vec![],
                 effect: ApprovalEffect::RequireApproval,
                 mode: ApprovalMode::PerRequest,
+                api_key_ids: vec![],
             },
             ApprovalRule {
                 mandatory_review: false,
@@ -5984,6 +7241,7 @@ mod tests {
                 verbs: vec![],
                 effect: ApprovalEffect::RequireApproval,
                 mode: ApprovalMode::Grant,
+                api_key_ids: vec![],
             },
         ];
         set_service_approval_config(
@@ -6022,6 +7280,7 @@ mod tests {
             requester_id,
             false,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -6046,9 +7305,15 @@ mod tests {
         let config = make_service_config(&user_id, &service_id, true, ApprovalMode::Grant);
         insert_config(&db, &config).await;
 
-        delete_service_approval_config(&db, &user_id, &service_id, test_config_audit(&user_id))
-            .await
-            .unwrap();
+        delete_service_approval_config(
+            &db,
+            &user_id,
+            &service_id,
+            test_config_audit(&user_id),
+            false,
+        )
+        .await
+        .unwrap();
 
         // Verify it's gone
         let configs = list_service_approval_configs(&db, &user_id).await.unwrap();
@@ -6067,6 +7332,7 @@ mod tests {
             "user-1",
             "nonexistent-svc",
             test_config_audit("user-1"),
+            false,
         )
         .await;
         assert!(matches!(result, Err(AppError::NotFound(_))));
@@ -6087,9 +7353,15 @@ mod tests {
         let grant = make_grant(&user_id, &service_id, "sa", "req-1", false, 30);
         insert_grant(&db, &grant).await;
 
-        delete_service_approval_config(&db, &user_id, &service_id, test_config_audit(&user_id))
-            .await
-            .unwrap();
+        delete_service_approval_config(
+            &db,
+            &user_id,
+            &service_id,
+            test_config_audit(&user_id),
+            false,
+        )
+        .await
+        .unwrap();
 
         let still_valid = check_approval(
             &db,
@@ -6136,6 +7408,7 @@ mod tests {
             &service_id,
             &operation,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -6174,6 +7447,7 @@ mod tests {
             &service_id,
             &operation,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -6204,10 +7478,17 @@ mod tests {
         insert_channel(&db, &channel).await;
 
         let operation = test_operation();
-        let resolution =
-            resolve_org_aware_approval(&db, &actor_id, &actor_id, &service_id, &operation, false)
-                .await
-                .unwrap();
+        let resolution = resolve_org_aware_approval(
+            &db,
+            &actor_id,
+            &actor_id,
+            &service_id,
+            &operation,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(resolution.required);
         assert_eq!(resolution.mode, ApprovalMode::default());
         assert_eq!(resolution.primary_owner_user_id, actor_id);
@@ -6231,6 +7512,7 @@ mod tests {
             &service_id,
             &test_operation(),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -6248,6 +7530,7 @@ mod tests {
             "agent-1",
             false,
             true,
+            None,
         )
         .await
         .unwrap();
@@ -6305,6 +7588,7 @@ mod tests {
                 &service_id,
                 &test_operation(),
                 true,
+                None,
             )
             .await
             .unwrap();
@@ -6340,6 +7624,7 @@ mod tests {
             &service_id,
             &test_operation(),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -6416,6 +7701,7 @@ mod tests {
             verbs: vec![],
             effect: ApprovalEffect::RequireApproval,
             mode: ApprovalMode::Grant,
+            api_key_ids: vec![],
         });
         insert_config(&db, &config).await;
 
@@ -6513,4 +7799,1351 @@ mod tests {
         let still_pending = get_request(&db, &req2.id).await.unwrap();
         assert_eq!(still_pending.status, "pending");
     }
+    #[tokio::test]
+    async fn caller_key_reaches_all_evaluation_layers_without_changing_bypass_or_fallback() {
+        let db = crate::test_utils::connect_test_database("approval_caller_key")
+            .await
+            .unwrap();
+        let owner = Uuid::new_v4().to_string();
+        let service = Uuid::new_v4().to_string();
+        db.collection(USERS)
+            .insert_one(crate::test_utils::test_user(
+                &owner,
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        crate::test_utils::set_test_approval_preference(&db, &owner, false).await;
+        db.collection::<Document>(crate::models::api_key::COLLECTION_NAME)
+            .insert_one(doc! {"_id": "key-a", "user_id": &owner, "is_active": true})
+            .await
+            .unwrap();
+        let operation = test_operation();
+        for effect in [ApprovalEffect::Deny, ApprovalEffect::RequireApproval] {
+            let mut rule: ApprovalRule = serde_json::from_value(serde_json::json!({"resource_pattern":"*","effect":effect,"mode":"per_request","api_key_ids":["key-a"]})).unwrap();
+            for limited in [true, false] {
+                if !limited {
+                    rule.api_key_ids.clear();
+                }
+                set_service_approval_config(
+                    &db,
+                    &owner,
+                    &service,
+                    "Caller key",
+                    Some(true),
+                    Some(&ApprovalMode::PerRequest),
+                    Some(&[rule.clone()]),
+                    None,
+                )
+                .await
+                .unwrap();
+                for key in [Some("key-a"), Some("key-b"), None] {
+                    let applies = !limited || key == Some("key-a");
+                    let resolution = resolve_org_aware_approval(
+                        &db, &owner, &owner, &service, &operation, false, key,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        resolution.effect,
+                        if applies {
+                            effect.clone()
+                        } else {
+                            ApprovalEffect::AutoAllow
+                        }
+                    );
+                    let deny_only =
+                        evaluate_deny_only(&db, &owner, &owner, &service, &operation, false, key)
+                            .await;
+                    if limited && applies && effect == ApprovalEffect::RequireApproval {
+                        assert!(
+                            matches!(deny_only, Err(AppError::ApprovalUnsupported)),
+                            "a key-specific Ask cannot be silently satisfied on a noninteractive path"
+                        );
+                    } else {
+                        assert_eq!(
+                            deny_only.unwrap(),
+                            applies && effect == ApprovalEffect::Deny
+                        );
+                    }
+                    for bypass in [false, true] {
+                        let (outcome, _) = evaluate_for_chat(
+                            &db,
+                            &owner,
+                            &owner,
+                            &service,
+                            &operation,
+                            Some("api_key"),
+                            "requester-is-independent",
+                            bypass,
+                            false,
+                            None,
+                            None,
+                            key,
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(
+                            matches!(outcome, ApprovalOutcome::Denied),
+                            applies && effect == ApprovalEffect::Deny
+                        );
+                        assert_eq!(
+                            matches!(outcome, ApprovalOutcome::NeedsApproval(_)),
+                            applies && effect == ApprovalEffect::RequireApproval && !bypass
+                        );
+                    }
+                }
+            }
+        }
+        // A key-only policy must not suppress the existing implicit global floor.
+        let rule = serde_json::from_value(
+            serde_json::json!({"resource_pattern":"*","effect":"deny","api_key_ids":["key-a"]}),
+        )
+        .unwrap();
+        set_service_approval_config(
+            &db,
+            &owner,
+            &service,
+            "Caller key",
+            None,
+            None,
+            Some(&[rule]),
+            None,
+        )
+        .await
+        .unwrap();
+        crate::test_utils::set_test_approval_preference(&db, &owner, true).await;
+        for key in [Some("key-b"), None] {
+            assert!(
+                resolve_org_aware_approval(&db, &owner, &owner, &service, &operation, false, key)
+                    .await
+                    .unwrap()
+                    .required
+            );
+            assert!(
+                !resolve_org_aware_approval(&db, &owner, &owner, &service, &operation, true, key)
+                    .await
+                    .unwrap()
+                    .required
+            );
+        }
+        crate::test_utils::drop_test_database(&db).await;
+    }
+}
+
+pub(crate) async fn get_config(
+    db: &Database,
+    owner: &str,
+    service: &str,
+) -> AppResult<Option<ServiceApprovalConfig>> {
+    Ok(db
+        .collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
+        .find_one(doc! {"user_id":owner,"service_id":service})
+        .await?)
+}
+
+/// The original policy-save reconciliation for callers without a reviewed
+/// revision: a non-grant policy revokes every active service grant (scoped
+/// grants survive when rules can still grant) and expires pending grant-mode
+/// requests in the same scope.
+async fn legacy_reconcile_grant_state_in_session(
+    db: &Database,
+    config: &ServiceApprovalConfig,
+    session: &mut ClientSession,
+) -> AppResult<()> {
+    if config.disabled || config.approval_mode == ApprovalMode::Grant {
+        return Ok(());
+    }
+    let unscoped_only = service_config_supports_grants(config);
+    let mut grants = doc! {
+        "user_id": &config.user_id, "service_id": &config.service_id, "revoked": false,
+    };
+    let mut requests = doc! {
+        "user_id": &config.user_id, "service_id": &config.service_id,
+        "status": "pending", "approval_mode": { "$in": ["grant", null] },
+    };
+    if unscoped_only {
+        grants.insert("scope", bson::Bson::Null);
+        requests.insert("grant_scope", bson::Bson::Null);
+    }
+    db.collection::<ApprovalGrant>(GRANTS)
+        .update_many(grants, revoke_grant_update(Utc::now()))
+        .session(&mut *session)
+        .await?;
+    db.collection::<ApprovalRequest>(REQUESTS)
+        .update_many(
+            requests,
+            doc! { "$set": { "status": "expired", "decided_at": bson::DateTime::now() } },
+        )
+        .session(&mut *session)
+        .await?;
+    Ok(())
+}
+
+/// Policy, pending-request invalidation and grant reconciliation commit once.
+/// Key-only changes retain unrelated grants and explicit execution permissions;
+/// every use still evaluates the live operation policy before consulting a grant.
+async fn reconcile_grant_state_in_session(
+    db: &Database,
+    config: &ServiceApprovalConfig,
+    session: &mut ClientSession,
+) -> AppResult<()> {
+    if config.disabled {
+        return Ok(());
+    }
+    let key_only = !config.rules.is_empty()
+        && config.rules.iter().all(|r| !r.api_key_ids.is_empty())
+        && config.default_effect.is_none();
+    if !key_only && config.approval_mode != ApprovalMode::Grant {
+        let mut filter = doc! {"user_id":&config.user_id,"service_id":&config.service_id,"revoked":false,"execution":null};
+        if service_config_supports_grants(config) {
+            filter.insert("scope", bson::Bson::Null);
+        }
+        db.collection::<ApprovalGrant>(GRANTS)
+            .update_many(filter, doc! {"$set":{"revoked":true}})
+            .session(&mut *session)
+            .await?;
+    }
+    let mut cursor = db.collection::<ApprovalRequest>(REQUESTS).find(doc! {"user_id":&config.user_id,"service_id":&config.service_id,"status":"pending","execution_proposal":null}).session(&mut *session).await?;
+    let pending: Vec<ApprovalRequest> = cursor.stream(&mut *session).try_collect().await?;
+    for request in pending {
+        let has_key_rules = config.rules.iter().any(|rule| !rule.api_key_ids.is_empty());
+        let Some(protocol) = request.approval_protocol.as_deref() else {
+            // Older requests do not record the authenticated key or protocol.
+            // Retain them; the admitted caller's live-policy recheck governs use.
+            if !has_key_rules
+                && request.approval_mode == ApprovalMode::Grant
+                && !service_config_supports_grants(config)
+            {
+                db.collection::<ApprovalRequest>(REQUESTS)
+                    .update_one(
+                        doc! {"_id":&request.id,"status":"pending"},
+                        doc! {"$set":{"status":"expired","decided_at":bson::DateTime::now()}},
+                    )
+                    .session(&mut *session)
+                    .await?;
+            }
+            continue;
+        };
+        let protocol = match protocol {
+            "proxy" => super::operation_descriptor::Protocol::Http,
+            "mcp" => super::operation_descriptor::Protocol::Mcp,
+            "ssh" => super::operation_descriptor::Protocol::Ssh,
+            "llm" => super::operation_descriptor::Protocol::Llm,
+            _ => continue,
+        };
+        let verb = match request.verb.as_deref() {
+            Some("read") => crate::models::service_approval_config::ApprovalVerb::Read,
+            Some("write") => crate::models::service_approval_config::ApprovalVerb::Write,
+            Some("destructive") => {
+                crate::models::service_approval_config::ApprovalVerb::Destructive
+            }
+            _ => continue,
+        };
+        let descriptor = OperationDescriptor {
+            protocol,
+            verb,
+            method: request.http_method.clone(),
+            resource: request.resource.clone(),
+            summary: request.operation_summary.clone(),
+        };
+        let key = request.caller_api_key_id.as_deref();
+        if let Some(decision) = approval_policy::evaluate(config, &descriptor, key)
+            && (decision.effect != ApprovalEffect::RequireApproval
+                || decision.mode != request.approval_mode)
+        {
+            db.collection::<ApprovalRequest>(REQUESTS)
+                .update_one(
+                    doc! {"_id":&request.id,"status":"pending"},
+                    doc! {"$set":{"status":"expired","decided_at":bson::DateTime::now()}},
+                )
+                .session(&mut *session)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod policy_durability_tests {
+    use super::*;
+    use crate::models::service_approval_config::ApprovalVerb;
+    use crate::{handlers::approvals, test_utils::*};
+    use axum::{
+        Json,
+        extract::{Path, Query, State},
+    };
+    use uuid::Uuid;
+
+    async fn fixture(name: &str) -> (crate::AppState, String, String) {
+        let db = connect_transaction_test_database(name).await;
+        super::super::security_readiness_service::ready_test_replica(&db).await;
+        let owner = uuid::Uuid::new_v4().to_string();
+        let service = uuid::Uuid::new_v4().to_string();
+        db.collection::<crate::models::user::User>(crate::models::user::COLLECTION_NAME)
+            .insert_one(test_user(&owner, crate::models::user::UserType::Person))
+            .await
+            .unwrap();
+        db.collection::<crate::models::user_service::UserService>(
+            crate::models::user_service::COLLECTION_NAME,
+        )
+        .insert_one(test_user_service(
+            &service, &owner, "fixture", "endpoint", None, None,
+        ))
+        .await
+        .unwrap();
+        let now = bson::DateTime::now();
+        db.collection::<Document>(SERVICE_APPROVAL_CONFIGS)
+            .insert_one(doc! {
+                "_id": uuid::Uuid::new_v4().to_string(),
+                "user_id": &owner,
+                "service_id": &service,
+                "service_name": "fixture",
+                "approval_required": true,
+                "approval_mode": "grant",
+                "default_effect": "deny",
+                "rules": [
+                    {
+                        "methods": ["EXEC"],
+                        "resource_pattern": "git *",
+                        "verbs": ["write"],
+                        "effect": "require_approval",
+                        "mode": "grant"
+                    },
+                    {
+                        "methods": ["GET"],
+                        "resource_pattern": "/status",
+                        "verbs": [],
+                        "effect": "deny",
+                        "mode": "per_request"
+                    },
+                    {
+                        "methods": ["GET"],
+                        "resource_pattern": "/**",
+                        "verbs": [],
+                        "effect": "auto_allow",
+                        "mode": "per_request"
+                    }
+                ],
+                "created_at": now,
+                "updated_at": now
+            })
+            .await
+            .unwrap();
+        db.collection::<Document>(GRANTS)
+            .insert_one(doc! {
+                "_id": "legacy-grant",
+                "user_id": &owner,
+                "service_id": &service,
+                "requester_type": "user",
+                "requester_id": &owner,
+                "scope": null,
+                "revoked": false,
+                "expires_at": bson::DateTime::from_chrono(Utc::now()+Duration::days(7))
+            })
+            .await
+            .unwrap();
+        (test_app_state(db), owner, service)
+    }
+
+    async fn put(
+        state: &crate::AppState,
+        owner: &str,
+        service: &str,
+        body: serde_json::Value,
+    ) -> AppResult<axum::Json<approvals::ServiceApprovalConfigItem>> {
+        approvals::set_service_config(
+            State(state.clone()),
+            test_auth_user(owner),
+            Default::default(),
+            Path(service.into()),
+            Query(Default::default()),
+            Json(serde_json::from_value(body).unwrap()),
+        )
+        .await
+    }
+
+    async fn rotation_key(db: &Database, owner: &str) -> String {
+        super::super::key_service::create_api_key(
+            db,
+            owner,
+            "rotation fixture",
+            "proxy",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    #[tokio::test]
+    async fn rotation_carries_ordered_personal_rules_without_moving_approval_identities() {
+        use super::super::key_service::{self, ApiKeyRotationOutcome};
+        let (state, owner, service) = fixture("policy_rotation_identity").await;
+        let db = &state.db;
+        let predecessor = rotation_key(db, &owner).await;
+        let sibling = rotation_key(db, &owner).await;
+        let successor = Uuid::new_v4().to_string();
+        let configs = db.collection::<Document>(SERVICE_APPROVAL_CONFIGS);
+        let original = get_config(db, &owner, &service).await.unwrap().unwrap();
+        let rules = doc! {"rules": [
+            {"methods": ["POST"], "resource_pattern": "/ask", "effect": "require_approval", "mode": "per_request", "api_key_ids": [&predecessor]},
+            {"methods": ["POST"], "resource_pattern": "/deny", "effect": "deny", "api_key_ids": [&sibling, &predecessor]},
+            {"methods": ["POST"], "resource_pattern": "/allow", "effect": "auto_allow", "api_key_ids": [&predecessor]},
+            {"methods": ["GET"], "resource_pattern": "*", "effect": "auto_allow"}
+        ], "default_effect": null, "grant_expiry_days": null, "disabled": false};
+        configs
+            .update_one(doc! {"_id": &original.id}, doc! {"$set": rules})
+            .await
+            .unwrap();
+        let mut disabled = configs
+            .find_one(doc! {"_id": &original.id})
+            .await
+            .unwrap()
+            .unwrap();
+        disabled.insert("_id", "disabled-policy");
+        disabled.insert("service_id", "disabled-service");
+        disabled.insert("disabled", true);
+        disabled.insert("grant_expiry_days", 11);
+        disabled.insert(
+            "rules",
+            vec![doc! {"effect": "deny", "api_key_ids": [&predecessor, &sibling, &successor]}],
+        );
+        configs.insert_one(&disabled).await.unwrap();
+        let mut other = disabled.clone();
+        other.insert("_id", "other-owner-policy");
+        other.insert("user_id", Uuid::new_v4().to_string());
+        configs.insert_one(&other).await.unwrap();
+        let before = configs
+            .find_one(doc! {"_id": &original.id})
+            .await
+            .unwrap()
+            .unwrap();
+        let reviewed = get_config(db, &owner, &service).await.unwrap().unwrap();
+        let reviewed_revision = config_revision(&reviewed).unwrap();
+        let now = bson::DateTime::now();
+        let grant = doc! {"_id": "predecessor-grant", "user_id": &owner, "service_id": &service,
+        "service_name": "fixture", "requester_type": "api_key", "requester_id": &predecessor,
+        "requester_label": null, "approval_request_id": "predecessor-request", "scope": null,
+        "granted_at": now, "expires_at": bson::DateTime::from_chrono(Utc::now()+Duration::days(1)), "revoked": false};
+        db.collection::<Document>(GRANTS)
+            .insert_one(&grant)
+            .await
+            .unwrap();
+        let pending = doc! {"_id": "predecessor-request", "user_id": &owner, "service_id": &service,
+        "requester_id": &predecessor, "caller_api_key_id": &predecessor, "status": "pending", "fresh_decision": true};
+        db.collection::<Document>(REQUESTS)
+            .insert_one(&pending)
+            .await
+            .unwrap();
+        let intents =
+            db.collection::<Document>(crate::models::security_effect_intent::COLLECTION_NAME);
+        let rotation_audit = doc! {"event.event_type": "service_approval_config_key_rotated"};
+        // Failure after the rule writes must roll back the entire rotation.
+        db.create_collection(crate::models::security_effect_intent::COLLECTION_NAME)
+            .await
+            .unwrap();
+        db.run_command(
+            doc! {"collMod": crate::models::security_effect_intent::COLLECTION_NAME,
+            "validator": {"fixture_required": {"$exists": true}}},
+        )
+        .await
+        .unwrap();
+        let rotate = || {
+            key_service::rotate_api_key_with_scope_authorization_and_id(
+                db,
+                &state.encryption_keys,
+                &owner,
+                Some(&owner),
+                &predecessor,
+                &successor,
+            )
+        };
+        assert!(rotate().await.is_err());
+        assert!(
+            key_service::get_api_key(db, &owner, &predecessor)
+                .await
+                .is_ok()
+        );
+        assert!(
+            key_service::get_api_key(db, &owner, &successor)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            configs
+                .find_one(doc! {"_id": &original.id})
+                .await
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        assert_eq!(
+            configs
+                .find_one(doc! {"_id": "disabled-policy"})
+                .await
+                .unwrap()
+                .unwrap(),
+            disabled
+        );
+        assert_eq!(
+            intents
+                .count_documents(rotation_audit.clone())
+                .await
+                .unwrap(),
+            0
+        );
+        db.run_command(doc! {"collMod": crate::models::security_effect_intent::COLLECTION_NAME, "validator": {}}).await.unwrap();
+        assert!(matches!(
+            rotate().await.unwrap(),
+            ApiKeyRotationOutcome::Created(_)
+        ));
+        assert!(
+            key_service::get_api_key(db, &owner, &predecessor)
+                .await
+                .is_err()
+        );
+        let carried = get_config(db, &owner, &service).await.unwrap().unwrap();
+        let mut expected = reviewed.clone();
+        for rule in &mut expected.rules {
+            for member in &mut rule.api_key_ids {
+                if member == &predecessor {
+                    *member = successor.clone();
+                }
+            }
+        }
+        expected.updated_at = carried.updated_at;
+        assert_eq!(
+            bson::to_document(&carried).unwrap(),
+            bson::to_document(&expected).unwrap()
+        );
+        assert_ne!(config_revision(&carried).unwrap(), reviewed_revision);
+        let disabled_after = configs
+            .find_one(doc! {"_id": "disabled-policy"})
+            .await
+            .unwrap()
+            .unwrap();
+        disabled.insert(
+            "rules",
+            vec![doc! {"effect": "deny", "api_key_ids": [&successor, &sibling]}],
+        );
+        disabled.insert(
+            "updated_at",
+            disabled_after
+                .get_datetime("updated_at")
+                .unwrap()
+                .to_owned(),
+        );
+        assert_eq!(disabled_after, disabled);
+        assert_eq!(
+            configs
+                .find_one(doc! {"_id": "other-owner-policy"})
+                .await
+                .unwrap()
+                .unwrap(),
+            other
+        );
+        assert_eq!(
+            db.collection::<Document>(GRANTS)
+                .find_one(doc! {"_id": "predecessor-grant"})
+                .await
+                .unwrap()
+                .unwrap(),
+            grant
+        );
+        assert_eq!(
+            db.collection::<Document>(REQUESTS)
+                .find_one(doc! {"_id": "predecessor-request"})
+                .await
+                .unwrap()
+                .unwrap(),
+            pending
+        );
+        let ask = super::super::operation_descriptor::build_http_descriptor("POST", "/ask", None);
+        let deny = super::super::operation_descriptor::build_http_descriptor("POST", "/deny", None);
+        let allow =
+            super::super::operation_descriptor::build_http_descriptor("POST", "/allow", None);
+        crate::test_utils::set_test_approval_preference(db, &owner, true).await;
+        for (operation, key, effect) in [
+            (&ask, &successor, ApprovalEffect::RequireApproval),
+            (&deny, &successor, ApprovalEffect::Deny),
+            (&allow, &successor, ApprovalEffect::AutoAllow),
+            (&deny, &sibling, ApprovalEffect::Deny),
+            (&ask, &sibling, ApprovalEffect::AutoAllow),
+        ] {
+            let resolution = resolve_org_aware_approval(
+                db,
+                &owner,
+                &owner,
+                &service,
+                operation,
+                false,
+                Some(key),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resolution.effect, effect);
+        }
+        assert!(
+            check_approval(db, &owner, &service, "api_key", &predecessor, false, &ask)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !check_approval(db, &owner, &service, "api_key", &successor, false, &ask)
+                .await
+                .unwrap()
+        );
+        let outcome = evaluate_and_check_with_options(
+            db,
+            &owner,
+            &owner,
+            &service,
+            &ask,
+            Some("api_key"),
+            &successor,
+            false,
+            false,
+            ApprovalOptions::default(),
+            Some(&successor),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, ApprovalOutcome::NeedsApproval(_)));
+        assert!(matches!(
+            put(
+                &state,
+                &owner,
+                &service,
+                serde_json::json!({"expected_revision": reviewed_revision, "rules": reviewed.rules})
+            )
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(matches!(
+            rotate().await.unwrap(),
+            ApiKeyRotationOutcome::AlreadyCommitted(_)
+        ));
+        assert_eq!(
+            intents
+                .count_documents(rotation_audit.clone())
+                .await
+                .unwrap(),
+            1
+        );
+        let audit = intents
+            .find_one(rotation_audit.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let metadata = audit
+            .get_document("event")
+            .unwrap()
+            .get_document("event_data")
+            .unwrap();
+        assert_eq!(
+            metadata.get_str("predecessor_key_id"),
+            Ok(predecessor.as_str())
+        );
+        assert_eq!(metadata.get_str("successor_key_id"), Ok(successor.as_str()));
+        assert_eq!(metadata.get_array("policies").unwrap().len(), 2);
+        let new_key = rotation_key(db, &owner).await;
+        assert!(
+            !carried
+                .rules
+                .iter()
+                .any(|rule| rule.api_key_ids.contains(&new_key))
+        );
+        key_service::rotate_api_key(db, &state.encryption_keys, &owner, &new_key)
+            .await
+            .unwrap();
+        let raw_carried = configs
+            .find_one(doc! {"_id": &original.id})
+            .await
+            .unwrap()
+            .unwrap();
+        key_service::delete_api_key(db, &owner, &successor)
+            .await
+            .unwrap();
+        assert_eq!(
+            configs
+                .find_one(doc! {"_id": &original.id})
+                .await
+                .unwrap()
+                .unwrap(),
+            raw_carried
+        );
+        assert_eq!(intents.count_documents(rotation_audit).await.unwrap(), 1);
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rotation_and_keyed_policy_writes_serialize_for_first_membership_and_legacy_saves() {
+        use super::super::{
+            api_key_mutation_service::TransactionCollisionHook,
+            key_service::{self, ApiKeyRotationOutcome},
+        };
+        for (create, legacy, omit_rules) in [
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let (state, owner, service) = fixture("policy_rotation_race").await;
+            let db = &state.db;
+            let predecessor = rotation_key(db, &owner).await;
+            let successor = Uuid::new_v4().to_string();
+            let configs = db.collection::<Document>(SERVICE_APPROVAL_CONFIGS);
+            let rules: Vec<ApprovalRule> = serde_json::from_value(
+                serde_json::json!([{"effect": "deny", "api_key_ids": [&predecessor]}]),
+            )
+            .unwrap();
+            if create {
+                configs
+                    .delete_one(doc! {"user_id": &owner, "service_id": &service})
+                    .await
+                    .unwrap();
+            } else if legacy {
+                configs
+                    .update_one(
+                        doc! {"user_id": &owner, "service_id": &service},
+                        doc! {"$set": {"rules": bson::to_bson(&rules).unwrap()}},
+                    )
+                    .await
+                    .unwrap();
+            }
+            let current = get_config(db, &owner, &service).await.unwrap();
+            let expected_revision = (!legacy).then(|| {
+                current
+                    .as_ref()
+                    .map(|cfg| config_revision(cfg).unwrap())
+                    .unwrap_or_default()
+            });
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let save_hook = TransactionCollisionHook::new(barrier.clone());
+            let rotation_hook = TransactionCollisionHook::new(barrier);
+            let (save, rotation) = tokio::join!(
+                set_config_with_options(
+                    db,
+                    &owner,
+                    &service,
+                    "fixture",
+                    Some(false),
+                    None,
+                    (!omit_rules).then_some(rules.as_slice()),
+                    None,
+                    test_config_audit(&owner),
+                    ConfigWriteOptions {
+                        expected_revision,
+                        collision_hook: Some(save_hook.clone()),
+                        ..Default::default()
+                    }
+                ),
+                key_service::rotate_api_key_with_scope_authorization_and_id_with_collision_hook(
+                    db,
+                    &state.encryption_keys,
+                    &owner,
+                    Some(&owner),
+                    &predecessor,
+                    &successor,
+                    rotation_hook.clone()
+                )
+            );
+            assert!(matches!(
+                rotation.unwrap(),
+                ApiKeyRotationOutcome::Created(_)
+            ));
+            assert!(save_hook.attempts() > 1 || rotation_hook.attempts() > 1);
+            let after = get_config(db, &owner, &service).await.unwrap();
+            if save.is_ok() || (!create && legacy) {
+                assert_eq!(
+                    after.as_ref().unwrap().rules[0].api_key_ids,
+                    vec![successor.clone()]
+                );
+            } else {
+                assert!(matches!(
+                    save,
+                    Err(AppError::Conflict(_)) | Err(AppError::ValidationError(_))
+                ));
+            }
+            assert!(after.iter().all(|cfg| {
+                cfg.rules
+                    .iter()
+                    .all(|r| !r.api_key_ids.contains(&predecessor))
+            }));
+            // The old client cannot restore the inactive predecessor even without a revision.
+            assert!(matches!(
+                set_config_with_options(
+                    db,
+                    &owner,
+                    &service,
+                    "fixture",
+                    Some(false),
+                    None,
+                    Some(&rules),
+                    None,
+                    test_config_audit(&owner),
+                    ConfigWriteOptions::default()
+                )
+                .await,
+                Err(AppError::Conflict(_))
+            ));
+            db.drop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_does_not_change_organization_policy_rows() {
+        use super::super::key_service;
+        let (state, owner, service) = fixture("policy_org_rotation").await;
+        let db = &state.db;
+        let predecessor = rotation_key(db, &owner).await;
+        // Seed a deliberately invalid historic row. Even such an org row is
+        // outside the personal rule carry, and org authoring is still keyless.
+        db.collection::<Document>(USERS)
+            .update_one(doc! {"_id": &owner}, doc! {"$set": {"user_type": "org"}})
+            .await
+            .unwrap();
+        let configs = db.collection::<Document>(SERVICE_APPROVAL_CONFIGS);
+        let filter = doc! {"user_id": &owner, "service_id": &service};
+        configs
+            .update_one(
+                filter.clone(),
+                doc! {"$set": {"rules": [{"effect": "deny", "api_key_ids": [&predecessor]}]}},
+            )
+            .await
+            .unwrap();
+        let before = configs.find_one(filter.clone()).await.unwrap().unwrap();
+        key_service::rotate_api_key(db, &state.encryption_keys, &owner, &predecessor)
+            .await
+            .unwrap();
+        assert_eq!(configs.find_one(filter).await.unwrap().unwrap(), before);
+        assert_eq!(
+            db.collection::<Document>(crate::models::security_effect_intent::COLLECTION_NAME)
+                .count_documents(doc! {"event.event_type": "service_approval_config_key_rotated"})
+                .await
+                .unwrap(),
+            0
+        );
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_no_op_preserves_legacy_policy_grant_and_pending_bytes() {
+        let (state, owner, service) = fixture("policy_exact_noop").await;
+        let configs = state.db.collection::<Document>(SERVICE_APPROVAL_CONFIGS);
+        let before = configs
+            .find_one(doc! {"service_id": &service})
+            .await
+            .unwrap()
+            .unwrap();
+        let cfg = get_config(&state.db, &owner, &service)
+            .await
+            .unwrap()
+            .unwrap();
+        let grant = state
+            .db
+            .collection::<Document>(GRANTS)
+            .find_one(doc! {"_id": "legacy-grant"})
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = put(
+            &state,
+            &owner,
+            &service,
+            serde_json::json!({
+                "approval_required": cfg.approval_required,
+                "approval_mode": cfg.approval_mode,
+                "rules": cfg.rules,
+                "default_effect": cfg.default_effect,
+                "grant_expiry_days": null,
+                "disabled": false,
+                "expected_revision": config_revision(&cfg).unwrap()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            before,
+            configs
+                .find_one(doc! {"service_id": &service})
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(
+            grant,
+            state
+                .db
+                .collection::<Document>(GRANTS)
+                .find_one(doc! {"_id": "legacy-grant"})
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(
+            state
+                .db
+                .collection::<Document>(crate::models::security_effect_intent::COLLECTION_NAME)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            0
+        );
+        state.db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_days_handler_leaves_policy_and_grants_unchanged() {
+        let (state, owner, service) = fixture("policy_invalid_days").await;
+        let before = get_config(&state.db, &owner, &service)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(put(&state,&owner,&service,serde_json::json!({"approval_mode": "per_request","rules": [],"default_effect": "deny","grant_expiry_days": 366})).await.is_err());
+        assert_eq!(
+            config_revision(&before).unwrap(),
+            config_revision(
+                &get_config(&state.db, &owner, &service)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap()
+        );
+        let grant = state
+            .db
+            .collection::<Document>(GRANTS)
+            .find_one(doc! {"_id": "legacy-grant"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.get_bool("revoked"), Ok(false));
+        state.db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_edits_never_mix_rules_and_days_and_stale_save_cannot_resurrect() {
+        let (state, owner, service) = fixture("policy_concurrent_days").await;
+        let cfg = get_config(&state.db, &owner, &service)
+            .await
+            .unwrap()
+            .unwrap();
+        let revision = config_revision(&cfg).unwrap();
+        let (a, b) = tokio::join!(
+            put(
+                &state,
+                &owner,
+                &service,
+                serde_json::json!({"rules": [],"default_effect": "deny","grant_expiry_days": 1,"expected_revision": revision})
+            ),
+            put(
+                &state,
+                &owner,
+                &service,
+                serde_json::json!({"rules": [],"default_effect": "auto_allow","grant_expiry_days": 9,"expected_revision": revision})
+            )
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let cfg = get_config(&state.db, &owner, &service)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            (cfg.default_effect.as_ref(), cfg.grant_expiry_days),
+            (Some(ApprovalEffect::Deny), Some(1)) | (Some(ApprovalEffect::AutoAllow), Some(9))
+        ));
+        let current = config_revision(&cfg).unwrap();
+        delete_config_with_revision(
+            &state.db,
+            &owner,
+            &service,
+            test_config_audit(&owner),
+            false,
+            Some(&current),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(put(&state,&owner,&service,serde_json::json!({"rules": cfg.rules,"approval_required": true,"expected_revision": current})).await,Err(AppError::Conflict(_))));
+        assert!(
+            get_config(&state.db, &owner, &service)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        state.db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabled_policy_restores_global_default_without_rewriting_rules() {
+        let (state, owner, service) = fixture("policy_disabled").await;
+        let cfg = get_config(&state.db, &owner, &service)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = put(
+            &state,
+            &owner,
+            &service,
+            serde_json::json!({"disabled": true,"expected_revision": config_revision(&cfg).unwrap()}),
+        )
+        .await
+        .unwrap();
+        let disabled = get_config(&state.db, &owner, &service)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.rules, disabled.rules);
+        assert_eq!(cfg.default_effect, disabled.default_effect);
+        let read =
+            crate::services::operation_descriptor::build_http_descriptor("GET", "/status", None);
+        let result =
+            resolve_org_aware_approval(&state.db, &owner, &owner, &service, &read, false, None)
+                .await
+                .unwrap();
+        assert_eq!(result.effect, ApprovalEffect::AutoAllow);
+        assert!(!approval_policy::has_policy_for_key(&disabled, None));
+        state.db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn issued_duration_defaults_are_frozen_and_explicit_shorter_decisions_survive() {
+        let (state, owner, service) = fixture("policy_frozen_expiry").await;
+        state
+            .db
+            .collection::<Document>(SERVICE_APPROVAL_CONFIGS)
+            .update_one(
+                doc! {"service_id": &service},
+                doc! {"$set": {"grant_expiry_days": 2}},
+            )
+            .await
+            .unwrap();
+        let descriptor =
+            crate::services::operation_descriptor::build_http_descriptor("POST", "/write", None);
+        for custom in [Some(30_i64 * 86400), Some(3600)] {
+            let requester = uuid::Uuid::new_v4().to_string();
+            let request = create_approval_request(
+                &state.db,
+                &state.config,
+                &state.http_client,
+                None,
+                None,
+                &owner,
+                &service,
+                "Fixture",
+                "fixture",
+                "user",
+                &requester,
+                None,
+                ApprovalRequestOperation::from_descriptor(&descriptor, None),
+                ApprovalMode::Grant,
+                300,
+                vec![owner.clone()],
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(request.grant_expiry_days_snapshot.as_ref().unwrap().days, 2);
+            state
+                .db
+                .collection::<Document>(SERVICE_APPROVAL_CONFIGS)
+                .update_one(
+                    doc! {"service_id": &service},
+                    doc! {"$set": {"grant_expiry_days": 9}},
+                )
+                .await
+                .unwrap();
+            process_decision(
+                &state.db,
+                &state.config,
+                &state.http_client,
+                None,
+                None,
+                &request.id,
+                true,
+                custom,
+                None,
+                "mobile",
+            )
+            .await
+            .unwrap();
+            let grant = state
+                .db
+                .collection::<ApprovalGrant>(GRANTS)
+                .find_one(doc! {"approval_request_id": &request.id})
+                .await
+                .unwrap()
+                .unwrap();
+            let expected = custom.unwrap().min(2 * 86400);
+            assert!(((grant.expires_at - grant.granted_at).num_seconds() - expected).abs() <= 1);
+            state
+                .db
+                .collection::<Document>(SERVICE_APPROVAL_CONFIGS)
+                .update_one(
+                    doc! {"service_id": &service},
+                    doc! {"$set": {"grant_expiry_days": 2}},
+                )
+                .await
+                .unwrap();
+        }
+        state.db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mixed_fleet_refuses_new_rule_authoring_without_partial_mutation() {
+        let (state, owner, service) = fixture("policy_mixed_fleet").await;
+        let before = get_config(&state.db, &owner, &service)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::services::security_readiness_service::stop_test_replica(&state.db).await;
+        state
+            .db
+            .collection::<Document>(crate::models::security_replica::COLLECTION_NAME)
+            .update_many(doc! {}, doc! {"$pull": {"capabilities": RULES_READINESS}})
+            .await
+            .unwrap();
+        assert!(matches!(
+            put(
+                &state,
+                &owner,
+                &service,
+                serde_json::json!({"grant_expiry_days": 3,"default_effect": "auto_allow"})
+            )
+            .await,
+            Err(AppError::SecurityReadinessUnavailable)
+        ));
+        assert_eq!(
+            config_revision(&before).unwrap(),
+            config_revision(
+                &get_config(&state.db, &owner, &service)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap()
+        );
+        state.db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_reconciliation_uses_exact_key_and_ssh_evidence() {
+        let (state, owner, service) = fixture("policy_pending_evidence").await;
+        state
+            .db
+            .collection::<Document>(crate::models::api_key::COLLECTION_NAME)
+            .insert_one(doc! {"_id": "key-a", "user_id": &owner, "is_active": true})
+            .await
+            .unwrap();
+        let now = bson::DateTime::now();
+        for (id, key, protocol) in [
+            ("a", Some("key-a"), Some("ssh")),
+            ("b", Some("key-b"), Some("ssh")),
+            ("legacy", None, None),
+        ] {
+            state.db.collection::<Document>(REQUESTS).insert_one(doc! {
+                "_id": id,"user_id": &owner,"service_id": &service,"service_name": "Fixture","service_slug": "fixture",
+                "requester_type": "user","requester_id": &owner,"caller_api_key_id": key,"approval_protocol": protocol,
+                "operation_summary": "ssh:EXEC rm file","http_method": "EXEC","resource": "rm file","verb": "write",
+                "idempotency_key": id,"status": "pending","approval_mode": "grant","created_at": now,
+                "expires_at": bson::DateTime::from_chrono(Utc::now()+Duration::minutes(10))
+            }).await.unwrap();
+        }
+        let rules:Vec<ApprovalRule>=serde_json::from_value(serde_json::json!([
+            {"methods": ["EXEC"],"resource_pattern": "rm *","verbs": ["write"],"effect": "deny","api_key_ids": ["key-a"]},
+            {"methods": [],"resource_pattern": "*","verbs": [],"effect": "require_approval","mode": "grant"}
+        ])).unwrap();
+        set_config_with_options(
+            &state.db,
+            &owner,
+            &service,
+            "Fixture",
+            Some(true),
+            Some(&ApprovalMode::Grant),
+            Some(&rules),
+            Some(&ApprovalEffect::RequireApproval),
+            test_config_audit(&owner),
+            // A revision-aware editor saving the reviewed policy; callers
+            // without a revision keep the legacy reconciliation contract.
+            ConfigWriteOptions {
+                expected_revision: Some(
+                    config_revision(
+                        &get_config(&state.db, &owner, &service)
+                            .await
+                            .unwrap()
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for (id, status) in [("a", "expired"), ("b", "pending"), ("legacy", "pending")] {
+            assert_eq!(get_request(&state.db, id).await.unwrap().status, status);
+        }
+        let descriptor = OperationDescriptor {
+            protocol: super::super::operation_descriptor::Protocol::Ssh,
+            verb: ApprovalVerb::Write,
+            method: Some("EXEC".into()),
+            resource: Some("rm file".into()),
+            summary: "Remove file".into(),
+        };
+        assert!(
+            recheck_after_decision(
+                &state.db,
+                &owner,
+                &owner,
+                &service,
+                &descriptor,
+                false,
+                Some("key-a"),
+                &ApprovalMode::Grant
+            )
+            .await
+            .is_err()
+        );
+        recheck_after_decision(
+            &state.db,
+            &owner,
+            &owner,
+            &service,
+            &descriptor,
+            false,
+            Some("key-b"),
+            &ApprovalMode::Grant,
+        )
+        .await
+        .unwrap();
+        state.db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hidden_expired_keys_and_org_auth_cannot_author_personal_scopes() {
+        let (state, owner, service) = fixture("policy_key_ownership").await;
+        for (id, purpose, expiry) in [
+            ("public", "public_nyxbot", None),
+            ("shared", "shared_entry_transport", None),
+            (
+                "expired",
+                "agent",
+                Some(bson::DateTime::from_chrono(
+                    Utc::now() - Duration::minutes(1),
+                )),
+            ),
+        ] {
+            state.db.collection::<Document>(crate::models::api_key::COLLECTION_NAME).insert_one(doc! {"_id": id,"user_id": &owner,"is_active": true,"purpose": purpose,"expires_at": expiry}).await.unwrap();
+            assert!(matches!(
+                put(
+                    &state,
+                    &owner,
+                    &service,
+                    serde_json::json!({"rules": [{"effect": "deny","api_key_ids": [id]}]})
+                )
+                .await,
+                Err(AppError::ValidationError(_))
+            ));
+        }
+        state
+            .db
+            .collection::<Document>(crate::models::user::COLLECTION_NAME)
+            .update_one(doc! {"_id": &owner}, doc! {"$set": {"user_type": "org"}})
+            .await
+            .unwrap();
+        for body in [
+            serde_json::json!({"disabled": true}),
+            serde_json::json!({"rules": [{"effect": "auto_allow","api_key_ids": ["org-key"]}]}),
+        ] {
+            assert!(matches!(
+                put(&state, &owner, &service, body).await,
+                Err(AppError::ValidationError(_))
+            ));
+        }
+        state.db.drop().await.unwrap();
+    }
+
+    #[test]
+    fn scoped_ask_is_fresh_but_ordinary_ask_keeps_legacy_behavior() {
+        let mut cfg = bson::from_document::<ServiceApprovalConfig>(doc! {
+            "_id": "policy",
+            "user_id": "owner",
+            "service_id": "service",
+            "service_name": "Service",
+            "approval_required": true,
+            "created_at": bson::DateTime::now(),
+            "updated_at": bson::DateTime::now()
+        })
+        .unwrap();
+        let operation =
+            crate::services::operation_descriptor::build_http_descriptor("POST", "/write", None);
+        cfg.rules = vec![ApprovalRule {
+            mandatory_review: false,
+            methods: vec![],
+            resource_pattern: "*".into(),
+            verbs: vec![ApprovalVerb::Write],
+            effect: ApprovalEffect::RequireApproval,
+            mode: ApprovalMode::PerRequest,
+            api_key_ids: vec!["key-a".into()],
+        }];
+        assert!(approval_policy::key_requires_fresh_decision(
+            &cfg,
+            &operation,
+            Some("key-a")
+        ));
+        assert!(!approval_policy::key_requires_fresh_decision(
+            &cfg,
+            &operation,
+            Some("key-b")
+        ));
+        cfg.rules[0].api_key_ids.clear();
+        assert!(!approval_policy::key_requires_fresh_decision(
+            &cfg,
+            &operation,
+            Some("key-a")
+        ));
+        cfg.disabled = true;
+        assert!(approval_policy::evaluate(&cfg, &operation, None).is_none());
+    }
+}
+
+/// Waiters retain their authenticated caller and prepared descriptor. Recheck
+/// those live inputs after a decision so even a pre-snapshot pending record
+/// cannot resume through a subsequently added Deny or fresh per-request floor.
+#[allow(clippy::too_many_arguments)]
+pub async fn recheck_after_decision(
+    db: &Database,
+    actor: &str,
+    owner: &str,
+    service: &str,
+    descriptor: &OperationDescriptor,
+    auto_connected: bool,
+    key: Option<&str>,
+    issued_mode: &ApprovalMode,
+) -> AppResult<()> {
+    let current =
+        resolve_org_aware_approval(db, actor, owner, service, descriptor, auto_connected, key)
+            .await?;
+    if current.effect == ApprovalEffect::Deny
+        || (current.required
+            && current.mode == ApprovalMode::PerRequest
+            && *issued_mode == ApprovalMode::Grant)
+    {
+        return Err(AppError::Forbidden(
+            "Approval policy changed; request approval again".into(),
+        ));
+    }
+    Ok(())
 }

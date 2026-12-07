@@ -9,10 +9,14 @@ use crate::{
         nyxbot_channel::{GatewaySource, NyxbotChannel},
     },
 };
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 pub const READINESS: &str = "nyxbot:native-gateway-v1";
 pub const DISCORD_INTENTS: u64 = 37_377;
+pub(crate) const MESSAGE_CONTENT_REQUIRED: &str = "discord_message_content_required";
+pub(crate) const MESSAGE_CONTENT_SETUP: &str = "For bot chat, open Discord Developer Portal > Bot > Privileged Gateway Intents, enable Message Content Intent and save your changes. Verified apps need Discord approval.";
+
 pub fn verified_bot_id(source: Option<&GatewaySource>) -> Option<&str> {
     match source {
         Some(GatewaySource::Discord { bot_id }) => Some(bot_id),
@@ -111,9 +115,7 @@ pub async fn select(
             "gateway_native_unavailable".into(),
         ));
     }
-    let token = zeroize::Zeroizing::new(
-        super::channel_bot_service::decrypt_bot_token(&state.encryption_keys, bot).await?,
-    );
+    let token = super::channel_bot_service::decrypt_bot_token(&state.encryption_keys, bot).await?;
     let identity = discord_read(bot, &token, "/users/@me").await?;
     if identity["id"].as_str() != Some(&bot.platform_bot_id)
         || identity["bot"] != true
@@ -121,16 +123,21 @@ pub async fn select(
     {
         return Err(AppError::Forbidden("gateway_bot_identity_mismatch".into()));
     }
+    if !message_content_enabled(&bot.id, &bot.platform_bot_id, &token).await? {
+        return Err(AppError::ValidationError(MESSAGE_CONTENT_REQUIRED.into()));
+    }
     Ok(Some(GatewaySource::Discord {
         bot_id: bot.platform_bot_id.clone(),
     }))
 }
 /// Local release fencing is not a refusal from the native gateway.
 pub(crate) fn selection_error_code(error: AppError) -> &'static str {
-    if matches!(error, AppError::Conflict(ref code) if code == "gateway_native_draining") {
-        "gateway_native_draining"
-    } else {
-        "gateway_native_unavailable"
+    match error {
+        AppError::Conflict(code) if code == "gateway_native_draining" => "gateway_native_draining",
+        AppError::ValidationError(code) if code == MESSAGE_CONTENT_REQUIRED => {
+            MESSAGE_CONTENT_REQUIRED
+        }
+        _ => "gateway_native_unavailable",
     }
 }
 
@@ -201,9 +208,8 @@ pub async fn credentials(
             if bot_id != &bot.platform_bot_id {
                 return Err(AppError::Forbidden("gateway_bot_identity_mismatch".into()));
             }
-            let token = zeroize::Zeroizing::new(
-                super::channel_bot_service::decrypt_bot_token(&state.encryption_keys, bot).await?,
-            );
+            let token =
+                super::channel_bot_service::decrypt_bot_token(&state.encryption_keys, bot).await?;
             Ok(json!({"agent_key":agent,"discord_bot_token":token.as_str()}))
         }
         Some(GatewaySource::WhatsApp {
@@ -230,21 +236,18 @@ pub async fn credentials(
                     "native_whatsapp_identity_mismatch".into(),
                 ));
             }
-            let app_secret = state
-                .encryption_keys
-                .decrypt(
-                    bot.app_secret_encrypted
-                        .as_deref()
-                        .ok_or_else(|| AppError::OAuthAuthorityUnavailable)?,
-                )
-                .await
+            let app_secret = super::channel_registration::open_secret(
+                &state.encryption_keys,
+                bot,
+                "app_secret_encrypted",
+            )
+            .await
+            .map_err(|_| AppError::OAuthAuthorityUnavailable)?
+            .ok_or_else(|| AppError::OAuthAuthorityUnavailable)?;
+            let app_secret = crate::crypto::guarded_utf8(app_secret)
                 .map_err(|_| AppError::OAuthAuthorityUnavailable)?;
-            let app_secret = zeroize::Zeroizing::new(
-                String::from_utf8(app_secret).map_err(|_| AppError::OAuthAuthorityUnavailable)?,
-            );
-            let token = zeroize::Zeroizing::new(
-                super::channel_bot_service::decrypt_bot_token(&state.encryption_keys, bot).await?,
-            );
+            let token =
+                super::channel_bot_service::decrypt_bot_token(&state.encryption_keys, bot).await?;
             // The relay Verify Token is hash-only. Native management receives a
             // separate, envelope-encrypted token generated on its first
             // management request; it is never returned by the settings API.
@@ -275,10 +278,29 @@ pub(crate) static TEST_DISCORD_BASES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, String>>,
 > = std::sync::LazyLock::new(Default::default);
 pub(crate) async fn discord_read(bot: &ChannelBot, token: &str, path: &str) -> AppResult<Value> {
-    let _ = bot;
+    discord_bot_read(&bot.id, token, path).await
+}
+
+pub(crate) async fn message_content_enabled(
+    bot_id: &str,
+    discord_id: &str,
+    token: &str,
+) -> AppResult<bool> {
+    let application = discord_bot_read(bot_id, token, "/applications/@me").await?;
+    if application["id"].as_str() != Some(discord_id) {
+        return Err(AppError::OAuthAuthorityUnavailable);
+    }
+    let flags = application["flags"]
+        .as_u64()
+        .ok_or(AppError::OAuthAuthorityUnavailable)?;
+    // Discord application flags GATEWAY_MESSAGE_CONTENT and GATEWAY_MESSAGE_CONTENT_LIMITED.
+    Ok(flags & ((1 << 18) | (1 << 19)) != 0)
+}
+
+async fn discord_bot_read(_bot_id: &str, token: &str, path: &str) -> AppResult<Value> {
     #[cfg(test)]
     {
-        let base = TEST_DISCORD_BASES.lock().unwrap().get(&bot.id).cloned();
+        let base = TEST_DISCORD_BASES.lock().unwrap().get(_bot_id).cloned();
         if let Some(base) = base {
             return discord_read_at(&base, token, path).await;
         }
@@ -581,6 +603,255 @@ pub(crate) async fn record_activation(
         bson::doc! {"$set":{"gateway_native_activation":status,"gateway_native_activation_detail":bson::Bson::Null,"gateway_native_activation_operation":bson::Bson::Null,"delivery_checked_at":bson::DateTime::now()}}).await?;
     Ok(())
 }
+
+fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value.as_str()?)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+}
+
+/// Parse the authoritative connection projection returned by CMA. A future
+/// retry remains inconclusive, while a null or already-due retry makes a
+/// not-ready report conclusive. Stale projections are authoritative down
+/// evidence even when CMA masks the booleans.
+fn discord_connection_state(connection: &Value) -> Option<(DateTime<Utc>, bool)> {
+    if connection["scope"] != "serving_instance" || connection["lease"] != "acquired" {
+        return None;
+    }
+    let observed_at = timestamp(&connection["observed_at"])?;
+    let stale = connection["stale"].as_bool()?;
+    let retry_at = connection.get("retry_at")?;
+    let retry_at = if retry_at.is_null() {
+        None
+    } else {
+        Some(timestamp(retry_at)?)
+    };
+    if stale {
+        if ["connected", "authenticated", "ready"].iter().any(|key| {
+            !connection
+                .get(*key)
+                .is_some_and(|value| value.is_null() || value.is_boolean())
+        }) {
+            return None;
+        }
+        return Some((observed_at, true));
+    }
+    let connected = connection["connected"].as_bool()?;
+    let authenticated = connection["authenticated"].as_bool()?;
+    let ready = connection["ready"].as_bool()?;
+    if connected && authenticated && ready {
+        return Some((observed_at, false));
+    }
+    match retry_at {
+        None => Some((observed_at, true)),
+        Some(retry_at) if retry_at <= observed_at => Some((observed_at, true)),
+        Some(_) => None,
+    }
+}
+
+fn discord_attempt_failure(connection: &Value) -> Option<(&str, DateTime<Utc>)> {
+    if connection["scope"] != "serving_instance"
+        || connection["stale"] != false
+        || !match connection["outcome"].as_str() {
+            Some("blocked") => connection.get("retry_at") == Some(&Value::Null),
+            Some("retrying") => timestamp(&connection["retry_at"]).is_some(),
+            _ => false,
+        }
+        || !matches!(
+            connection["lease"].as_str(),
+            Some("acquired" | "released" | "lost" | "unknown")
+        )
+        || ["connected", "authenticated", "ready"]
+            .iter()
+            .any(|key| connection[*key] != false)
+    {
+        return None;
+    }
+    let code = connection["last_failure_code"].as_str()?;
+    // Public CMA failure codes. A contending replica expects another worker to serve.
+    if !matches!(
+        code,
+        "disallowed_intents"
+            | "missing_message_content_intent"
+            | "authentication_failed"
+            | "discovery_unauthorized"
+            | "bot_identity_mismatch"
+            | "invalid_configuration"
+            | "invalid_intents"
+            | "sharding_required"
+            | "sharding_unsupported"
+            | "unsupported_version"
+            | "protocol"
+            | "hello_invalid"
+            | "hello_timeout"
+            | "unavailable"
+            | "authority_refused"
+            | "rate_limited"
+            | "session_limit_invalid"
+            | "lease_owner_mismatch"
+            | "lease_source_mismatch"
+            | "lease_invalid"
+            | "identify_budget_exhausted"
+            | "identify_bucket_wait"
+            | "backpressure"
+            | "commit_unavailable"
+            | "heartbeat_lost"
+            | "renew_failed"
+            | "renew_timeout"
+            | "authority_revoked"
+            | "invalid_session"
+            | "reconnect"
+            | "transport"
+    ) {
+        return None;
+    }
+    let failed_at = timestamp(&connection["last_failure_at"])?;
+    (failed_at <= timestamp(&connection["observed_at"])?).then_some((code, failed_at))
+}
+
+fn response_matches_discord_identity(row: &NyxbotChannel, body: &Value, bot_id: &str) -> bool {
+    if body
+        .get("channel_id")
+        .is_some_and(|id| id.as_str() != row.gateway_channel_id.as_deref())
+        || body["provider"]
+            .get("binding_id")
+            .is_some_and(|id| id.as_str() != row.binding_id.as_deref())
+    {
+        return false;
+    }
+    body["definition"].get("sources").is_none_or(|sources| {
+        sources.as_array().is_some_and(|sources| {
+            sources.len() == 1
+                && sources[0]["type"] == "discord"
+                && sources[0]["bot_id"].as_str() == Some(bot_id)
+        })
+    })
+}
+
+/// Persist one authoritative Discord status observation with binding, remote
+/// channel and provider identity fences. Down wins an equal observed_at tie.
+pub(crate) async fn record_discord_connection(
+    db: &mongodb::Database,
+    row: &NyxbotChannel,
+    body: &Value,
+) -> AppResult<()> {
+    let (Some(binding_id), Some(gateway_channel_id), Some(GatewaySource::Discord { bot_id })) = (
+        &row.binding_id,
+        &row.gateway_channel_id,
+        &row.gateway_source,
+    ) else {
+        return Ok(());
+    };
+    if !ready(row) || !response_matches_discord_identity(row, body, bot_id) {
+        return Ok(());
+    }
+    let mut fence = bson::doc! {
+        "_id": &row.id,
+        "user_id": &row.user_id,
+        "channel_bot_id": &row.channel_bot_id,
+        "bot_owner_id": &row.bot_owner_id,
+        "binding_id": binding_id,
+        "gateway_channel_id": gateway_channel_id,
+        "gateway_record_id": &row.gateway_record_id,
+        "gateway_version": &row.gateway_version,
+        "gateway_source.type": "discord",
+        "gateway_source.bot_id": bot_id,
+        "status": "active",
+        "transport": "gateway",
+        "gateway_native_phase": "ready",
+        "gateway_setup_release_id": null,
+        "pending_agent_api_key_id": null,
+    };
+    let connection = &body["native_discord_activation"]["connection"];
+    let state = discord_connection_state(connection);
+    let attempt = match state {
+        Some((at, false)) => Some((at, None)),
+        _ => discord_attempt_failure(connection).map(|(code, at)| (at, Some(code))),
+    };
+    if let Some((at, failure_code)) = attempt {
+        // A released lease can report a failed attempt without proving a current
+        // outage. Keep a READY watermark so later polls cannot revive old advice.
+        let at = bson::DateTime::from_chrono(at);
+        let mut newer = vec![
+            bson::doc! {"gateway_discord_attempt.binding_id":{"$ne":binding_id}},
+            bson::doc! {"gateway_discord_attempt.gateway_channel_id":{"$ne":gateway_channel_id}},
+            bson::doc! {"gateway_discord_attempt.bot_id":{"$ne":bot_id}},
+            bson::doc! {"gateway_discord_attempt.at":{"$lt":at}},
+        ];
+        if failure_code.is_none() {
+            newer.push(bson::doc! {"gateway_discord_attempt.at":at, "gateway_discord_attempt.failure_code":{"$type":"string"}});
+        }
+        let mut attempt_fence = fence.clone();
+        attempt_fence.insert("$or", newer);
+        db.collection::<NyxbotChannel>(crate::models::nyxbot_channel::COLLECTION_NAME)
+            .update_one(
+                attempt_fence,
+                bson::doc! {"$set":{"gateway_discord_attempt":{
+                "binding_id":binding_id, "gateway_channel_id":gateway_channel_id,
+                "bot_id":bot_id,"failure_code":failure_code,"at":at}}},
+            )
+            .await?;
+    }
+    let Some((observed_at, down)) = state else {
+        return Ok(());
+    };
+    let observation = crate::models::nyxbot_channel::DiscordConnectionObservation {
+        binding_id: binding_id.clone(),
+        gateway_channel_id: gateway_channel_id.clone(),
+        bot_id: bot_id.clone(),
+        observed_at,
+        down,
+    };
+    let observed_at = bson::DateTime::from_chrono(observed_at);
+    let mut newer = vec![
+        bson::doc! {"gateway_discord_connection.binding_id": {"$ne": binding_id}},
+        bson::doc! {"gateway_discord_connection.gateway_channel_id": {"$ne": gateway_channel_id}},
+        bson::doc! {"gateway_discord_connection.bot_id": {"$ne": bot_id}},
+        bson::doc! {"gateway_discord_connection.observed_at": {"$lt": observed_at}},
+    ];
+    if down {
+        newer.push(bson::doc! {
+            "gateway_discord_connection.observed_at": observed_at,
+            "gateway_discord_connection.down": false,
+        });
+    }
+    fence.insert("$or", newer);
+    let before = db
+        .collection::<NyxbotChannel>(crate::models::nyxbot_channel::COLLECTION_NAME)
+        .find_one_and_update(
+            fence,
+            bson::doc! {"$set": {"gateway_discord_connection": bson::to_document(&observation).map_err(|error| AppError::Internal(error.to_string()))?}},
+        )
+        .await?;
+    if down
+        && let Some(mut before) = before
+        && !before
+            .gateway_discord_connection
+            .as_ref()
+            .is_some_and(|saved| {
+                saved.binding_id == *binding_id
+                    && saved.gateway_channel_id == *gateway_channel_id
+                    && saved.bot_id == *bot_id
+                    && saved.down
+            })
+    {
+        let bot = super::channel_bot_service::get_bot(db, &row.channel_bot_id).await?;
+        if bot.is_active
+            && bot.platform == "discord"
+            && bot.platform_bot_id == *bot_id
+            && bot.user_id == row.bot_owner_id.as_ref().unwrap_or(&row.user_id).as_str()
+        {
+            before.gateway_discord_connection = Some(observation);
+            let intake =
+                super::channel_bot_health::discord::project(&bot, Some(&before), None, false);
+            let recommendation = super::channel_bot_health::discord::advice(&intake)
+                .expect("native connection down recommendation");
+            super::channel_bot_health::notify_failure(db, &bot, &recommendation);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn check_status(state: &AppState, row: &NyxbotChannel) -> AppResult<()> {
     let Some(channel) = row.gateway_channel_id.as_deref() else {
         return Ok(());
@@ -593,6 +864,13 @@ pub(crate) async fn check_status(state: &AppState, row: &NyxbotChannel) -> AppRe
     let result =
         gateway::gateway_call(state, reqwest::Method::GET, &path, &creator, None, None).await?;
     record_activation(&state.db, row, &result.body).await?;
+    if matches!(
+        row.gateway_source.as_ref(),
+        Some(GatewaySource::Discord { .. })
+    ) && (200..300).contains(&result.status)
+    {
+        record_discord_connection(&state.db, row, &result.body).await?;
+    }
     if matches!(
         row.gateway_source.as_ref(),
         Some(GatewaySource::WhatsApp { .. })
@@ -702,6 +980,89 @@ pub(crate) fn validate_created(row: &NyxbotChannel, body: &Value) -> AppResult<(
 mod tests {
     use super::*;
     use mongodb::bson::{self, doc};
+    use serde_json::json;
+
+    #[test]
+    fn discord_native_connection_parser_preserves_authority_and_retry_rules() {
+        let observed = "2026-11-26T00:00:00Z";
+        let before = "2026-11-25T23:59:00Z";
+        let future = "2026-11-26T00:05:00Z";
+        let cases = [
+            (
+                json!({
+                    "scope":"serving_instance", "lease":"acquired", "stale":false,
+                    "connected":false, "authenticated":false, "ready":false,
+                    "observed_at":observed, "retry_at":null
+                }),
+                Some(true),
+            ),
+            (
+                json!({
+                    "scope":"serving_instance", "lease":"acquired", "stale":false,
+                    "connected":false, "authenticated":false, "ready":false,
+                    "observed_at":observed, "retry_at":before
+                }),
+                Some(true),
+            ),
+            (
+                json!({
+                    "scope":"serving_instance", "lease":"acquired", "stale":false,
+                    "connected":false, "authenticated":false, "ready":false,
+                    "observed_at":observed, "retry_at":future
+                }),
+                None,
+            ),
+            (
+                json!({
+                    "scope":"serving_instance", "lease":"acquired", "stale":false,
+                    "connected":true, "authenticated":true, "ready":true,
+                    "observed_at":observed, "retry_at":future
+                }),
+                Some(false),
+            ),
+            (
+                json!({
+                    "scope":"serving_instance", "lease":"acquired", "stale":true,
+                    "connected":null, "authenticated":null, "ready":null,
+                    "observed_at":observed, "valid_until":"2026-11-25T00:00:00Z",
+                    "retry_at":null
+                }),
+                Some(true),
+            ),
+            (
+                json!({
+                    "scope":"serving_instance", "lease":"unknown", "stale":false,
+                    "connected":false, "authenticated":false, "ready":false,
+                    "observed_at":observed, "retry_at":future
+                }),
+                None,
+            ),
+            (
+                json!({
+                    "scope":"serving_instance", "lease":"released", "stale":false,
+                    "connected":false, "authenticated":false, "ready":false,
+                    "observed_at":observed, "retry_at":null
+                }),
+                None,
+            ),
+            (json!({}), None),
+            (
+                json!({
+                    "scope":"serving_instance", "lease":"acquired", "stale":false,
+                    "connected":false, "authenticated":false, "ready":"false",
+                    "observed_at":observed, "retry_at":null
+                }),
+                None,
+            ),
+        ];
+        for (connection, expected) in cases {
+            assert_eq!(
+                discord_connection_state(&connection).map(|(_, down)| down),
+                expected,
+                "{connection}"
+            );
+        }
+    }
 
     fn row() -> NyxbotChannel {
         bson::from_document(doc! {

@@ -92,6 +92,8 @@ without rerunning the Sandbox. See [generated files and rollout](docs/chat/10-up
 
 ## What NyxID Does
 
+- **Continue specialist setup with NyxBot** — [setup handoffs](docs/chat/05-frontend-ui.md#specialist-setup-handoffs) and [in-app setup](docs/chat/05-frontend-ui.md#platform-setup-and-navigation-over-chat) keep supported account setup journeys connected to chat.
+
 - **Track delegated automation work** — optional coordinator completion keeps scheduled and webhook assistant runs waiting for specialist assignments and group handoffs, resumes the coordinator with results, and shows a completion deadline and Cancel action in run history. Enrollment is disabled by default and requires fleet readiness. See [NyxBot schedules](docs/NYXBOT_SCHEDULES.md).
 
 - **Allocate repeatable credits** — admin Credits supports exact one-time or recurring allocations, optional shared-total service ceilings, and reclaim of each allocation's unspent remainder. Existing free-unit allowances stay separate. New policy authoring is off until all billing writers are upgraded; see [credit allocation accounting and rollout](docs/BILLING_EXACT_ACCOUNTING.md#allocation-local-service-ceilings-and-reclaim).
@@ -216,7 +218,7 @@ After the CLI is installed, choose where it should log in:
 
 Start using NyxID in under a minute — no Docker, no setup.
 
-1. Open **[nyx.chrono-ai.fun/register](https://nyx.chrono-ai.fun/register)** in a new tab (Cmd/Ctrl-click, or right-click → Open Link in New Tab) so you can keep this checklist open.
+1. Open **[nyxid.ai/register](https://nyxid.ai/register)** in a new tab (Cmd/Ctrl-click, or right-click → Open Link in New Tab) so you can keep this checklist open.
 2. Sign up with Google, GitHub, or Apple
 3. Open `AI Services`, add and connect your first external service, and run the API Usage verification curl
 4. After the service is verified, wire your AI tool to NyxID's MCP endpoint

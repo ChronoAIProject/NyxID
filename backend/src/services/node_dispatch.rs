@@ -1,3 +1,4 @@
+use crate::crypto::secret_json::to_secret_string;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -349,6 +350,18 @@ impl NodeDispatch {
         signing_secret: Option<&[u8]>,
         permit: BillingEgressPermit,
     ) -> Result<ProxyResponseType, NodeProxyFailure> {
+        self.send_proxy_request_classified_guarded(node_id, request, signing_secret, permit, None)
+            .await
+    }
+
+    pub(crate) async fn send_proxy_request_classified_guarded(
+        &self,
+        node_id: &str,
+        request: NodeProxyRequest,
+        signing_secret: Option<&[u8]>,
+        permit: BillingEgressPermit,
+        guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
+    ) -> Result<ProxyResponseType, NodeProxyFailure> {
         let signature = signing_secret.map(|secret| sign_proxy_request(secret, &request));
         let target = self.owner_target(node_id).await.map_err(|error| {
             NodeHandover::for_failure(NodeProxyFailure::before_dispatch(error), None)
@@ -357,17 +370,19 @@ impl NodeDispatch {
         match target {
             OwnerTarget::Local { fence } => {
                 self.manager
-                    .send_proxy_request_classified_prepared(
+                    .send_proxy_request_classified_prepared_guarded(
                         node_id,
                         request,
                         signature,
                         Some(&fence.connection_id),
                         permit,
+                        guard,
                     )
                     .await
             }
             OwnerTarget::Remote { fence, base_url } => {
-                self.remote_proxy(base_url, fence, request, signature).await
+                self.remote_proxy(base_url, fence, request, signature, guard)
+                    .await
             }
         }
         .map_err(|failure| NodeHandover::for_failure(failure, Some(previous)))
@@ -379,6 +394,7 @@ impl NodeDispatch {
         fence: NodeOwnerFence,
         request: NodeProxyRequest,
         signature: Option<NodeRequestSignature>,
+        guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
     ) -> Result<ProxyResponseType, NodeProxyFailure> {
         if request.target_id.is_some() {
             self.await_capability_resolution(&fence.node_id, Duration::from_millis(500))
@@ -398,7 +414,7 @@ impl NodeDispatch {
         let node_id = fence.node_id.clone();
         let request_id = request.request_id.clone();
         let path = internal_path(&node_id, "proxy");
-        let body = serde_json::to_vec(&ProxyEnvelope {
+        let body = to_secret_string(&ProxyEnvelope {
             fence: fence.clone(),
             request,
             signature,
@@ -408,6 +424,7 @@ impl NodeDispatch {
                 "Failed to encode internal node proxy request: {error}"
             )))
         })?;
+        let body = Bytes::from_owner(body);
         let headers = self.auth.signed_headers("POST", &path, &body);
         let url = join_internal_url(&base_url, &path).map_err(NodeProxyFailure::before_dispatch)?;
         let cancel_path = internal_path(&node_id, "proxy-cancel");
@@ -422,6 +439,21 @@ impl NodeDispatch {
         })?;
         let cancel_url = join_internal_url(&base_url, &cancel_path)
             .map_err(NodeProxyFailure::before_dispatch)?;
+        let request = self
+            .http_client
+            .post(url)
+            .headers(headers)
+            .body(body)
+            .build()
+            .map_err(|error| {
+                NodeProxyFailure::before_dispatch(AppError::Internal(error.to_string()))
+            })?;
+        if let Some(guard) = guard {
+            guard
+                .begin_zoho_lark_dispatch()
+                .await
+                .map_err(NodeProxyFailure::before_dispatch)?;
+        }
         let mut cancellation = RemoteProxyCancellationGuard {
             request: Some(
                 self.http_client
@@ -432,10 +464,7 @@ impl NodeDispatch {
         };
         let response = self
             .http_client
-            .post(url)
-            .headers(headers)
-            .body(body)
-            .send()
+            .execute(request)
             .await
             .map_err(transport_failure)?;
         cancellation.disarm();
@@ -525,7 +554,7 @@ impl NodeDispatch {
 
     pub(crate) async fn proxy_upload(
         &self,
-        request: nyxid_machine::Request,
+        request: nyxid_machine::Request<nyxid_service_adapters::secret_json::WireJson>,
         body: Body,
     ) -> Result<ProxyResponseType, NodeProxyFailure> {
         let node_id = request.node_id.clone();
@@ -543,21 +572,23 @@ impl NodeDispatch {
             OwnerTarget::Remote { fence, base_url } => {
                 let path = internal_path(&node_id, "proxy-upload");
                 let envelope =
-                    serde_json::to_vec(&MachineEnvelope { fence, request }).map_err(|_| {
+                    to_secret_string(&MachineEnvelope { fence, request }).map_err(|_| {
                         NodeProxyFailure::before_dispatch(AppError::Internal(
                             "Upload envelope encoding failed".into(),
                         ))
                     })?;
+                let encoded = zeroize::Zeroizing::new(
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(envelope.as_bytes()),
+                );
+                let mut header = HeaderValue::from_str(&encoded).expect("base64 header");
+                header.set_sensitive(true);
                 let url = join_internal_url(&base_url, &path)
                     .map_err(NodeProxyFailure::before_dispatch)?;
                 let response = self
                     .http_client
                     .post(url)
-                    .headers(self.auth.signed_headers("POST", &path, &envelope))
-                    .header(
-                        "x-nyxid-upload-open",
-                        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&envelope),
-                    )
+                    .headers(self.auth.signed_headers("POST", &path, envelope.as_bytes()))
+                    .header("x-nyxid-upload-open", header)
                     .body(reqwest::Body::wrap_stream(body.into_data_stream()))
                     .send()
                     .await
@@ -1041,9 +1072,10 @@ impl NodeDispatch {
     > {
         let machine_desktop = matches!(&operation, DuplexOpen::MachineDesktop { .. });
         let path = internal_path(node_id, "duplex");
-        let body = serde_json::to_vec(&DuplexEnvelope { fence, operation }).map_err(|error| {
+        let body = to_secret_string(&DuplexEnvelope { fence, operation }).map_err(|error| {
             AppError::Internal(format!("Failed to encode node duplex request: {error}"))
         })?;
+        let body = Bytes::from_owner(body);
         let mut url = join_internal_url(&base_url, &path)?;
         url.set_scheme(if base_url.scheme() == "https" {
             "wss"
@@ -1071,9 +1103,7 @@ impl NodeDispatch {
                 })?;
         socket
             .send(TungsteniteMessage::Text(
-                String::from_utf8(body)
-                    .expect("serialized JSON is UTF-8")
-                    .into(),
+                body.try_into().expect("serialized JSON is UTF-8"),
             ))
             .await
             .map_err(|_| AppError::NodeOffline("Node owner replica is unavailable".to_string()))?;
@@ -1352,9 +1382,10 @@ impl NodeDispatch {
             OwnerTarget::Remote { fence, base_url } => {
                 let path = internal_path(node_id, "command");
                 let body =
-                    serde_json::to_vec(&CommandEnvelope { fence, command }).map_err(|error| {
+                    to_secret_string(&CommandEnvelope { fence, command }).map_err(|error| {
                         AppError::Internal(format!("Failed to encode node command: {error}"))
                     })?;
+                let body = Bytes::from_owner(body);
                 let response = self
                     .http_client
                     .post(join_internal_url(&base_url, &path)?)
@@ -1489,9 +1520,9 @@ struct ProxyEnvelope {
 }
 
 #[derive(Serialize, Deserialize)]
-struct MachineEnvelope {
+struct MachineEnvelope<P = serde_json::Value> {
     fence: NodeOwnerFence,
-    request: nyxid_machine::Request,
+    request: nyxid_machine::Request<P>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2145,7 +2176,11 @@ async fn internal_proxy_upload(
     if encoded.len() > 64 * 1024 {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Ok(envelope) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded) else {
+    let mut envelope = zeroize::Zeroizing::new(Vec::new());
+    if base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode_vec(encoded, &mut envelope)
+        .is_err()
+    {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let path = internal_path(&node_id, "proxy-upload");
@@ -2156,7 +2191,9 @@ async fn internal_proxy_upload(
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Ok(envelope) = serde_json::from_slice::<MachineEnvelope>(&envelope) else {
+    let Ok(envelope) = serde_json::from_slice::<
+        MachineEnvelope<nyxid_service_adapters::secret_json::WireJson>,
+    >(&envelope) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     if envelope.request.node_id != node_id
@@ -2170,7 +2207,7 @@ async fn internal_proxy_upload(
     {
         return fence_refusal();
     }
-    let limit = envelope.request.parameters["max_bytes"]
+    let limit = envelope.request.parameters.0["max_bytes"]
         .as_u64()
         .unwrap_or(0)
         .min(crate::services::machine_gateway_service::GIT_MAX_BYTES as u64)
@@ -2611,6 +2648,9 @@ fn encode_wire_failure(error: &AppError, dispatched: bool) -> WireFailure {
     let (code, max_bytes, error_code) = match error {
         AppError::NodeOffline(_) => (WireErrorCode::NodeOffline, None, None),
         AppError::NodeProxyTimeout => (WireErrorCode::NodeProxyTimeout, None, None),
+        AppError::NodeCredentialDestinationMismatch => {
+            (WireErrorCode::Internal, None, Some(error.error_code()))
+        }
         AppError::NodeHttpSignatureUnsupported => {
             (WireErrorCode::NodeHttpSignatureUnsupported, None, None)
         }
@@ -2641,6 +2681,9 @@ fn decode_wire_failure(failure: WireFailure) -> AppError {
     match failure.code {
         WireErrorCode::NodeOffline => AppError::NodeOffline("Node is unavailable".to_string()),
         WireErrorCode::NodeProxyTimeout => AppError::NodeProxyTimeout,
+        WireErrorCode::Internal if failure.error_code == Some(8014) => {
+            AppError::NodeCredentialDestinationMismatch
+        }
         WireErrorCode::NodeHttpSignatureUnsupported => AppError::NodeHttpSignatureUnsupported,
         WireErrorCode::NodeCredentialMissing => {
             AppError::NodeCredentialMissing("Node credential is unavailable".to_string())
@@ -2831,6 +2874,44 @@ mod tests {
     use super::*;
     use crate::models::node::NodeConnectionOwner;
     use chrono::{Duration, Utc};
+
+    #[tokio::test]
+    async fn older_node_owner_relays_location_headers() {
+        let headers = vec![
+            (
+                "Location".to_owned(),
+                "https://files.example/export".to_owned(),
+            ),
+            ("Operation-Location".into(), "/jobs/1".into()),
+            ("Content-Location".into(), "result".into()),
+            ("etag".into(), "version".into()),
+        ];
+        for kind in ["complete", "streaming"] {
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(serde_json::to_vec(&headers).unwrap());
+            let envelope = axum::http::Response::builder()
+                .header(INTERNAL_PROXY_KIND, kind)
+                .header(INTERNAL_PROXY_STATUS, "302")
+                .header(INTERNAL_PROXY_HEADERS, encoded)
+                .body(reqwest::Body::from(""))
+                .unwrap();
+            let result = NodeDispatch::decode_proxy_response(envelope.into(), "request".into())
+                .await
+                .unwrap();
+            match result {
+                ProxyResponseType::Complete(response) => assert_eq!(response.headers, headers),
+                ProxyResponseType::Streaming(mut rx) => {
+                    let Some(StreamChunk::Start {
+                        headers: received, ..
+                    }) = rx.recv().await
+                    else {
+                        panic!("expected stream headers")
+                    };
+                    assert_eq!(received, headers);
+                }
+            }
+        }
+    }
 
     fn owner(instance_name: &str, generation_id: &str) -> NodeConnectionOwner {
         let now = Utc::now();

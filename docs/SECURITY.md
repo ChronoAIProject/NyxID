@@ -121,7 +121,7 @@ The generic v2 parser minimum is 33 bytes; local-provider envelopes have 92 byte
 | OAuth broker refresh tokens | `oauth_broker_bindings` | `refresh_token_encrypted` (existing context-bound format) |
 | OAuth state secrets                 | `oauth_states`           | `code_verifier`, `device_code_encrypted`, `user_code_encrypted` |
 
-This table is a subsystem overview. The [encrypted-field inventory](security/ENCRYPTED_FIELD_INVENTORY.md) and `encrypted_record_migration::REGISTRY` include platform credentials, delivery payloads, transport credentials, trigger secrets, assistant learning fields and SSH material. Pending adapters remain implementation blockers. Configured catalog/instance default-header values use encrypted v4 adapter storage over contextual v3 envelopes; `sensitive` controls management masking. Header writes require contextual writer activation; legacy plaintext headers are accepted only by staged legacy readers until migrated. Masked edits preserve the live value, and changing a sensitive header to public requires an explicit replacement.
+This table is a subsystem overview. The [encrypted-field inventory](security/ENCRYPTED_FIELD_INVENTORY.md) and `encrypted_record_migration::REGISTRY` include platform credentials, delivery payloads, transport credentials, trigger secrets, assistant learning fields and SSH material. Configured catalog/instance default-header values use encrypted v4 adapter storage over contextual v3 envelopes; `sensitive` controls management masking. Header writes require contextual writer activation; legacy plaintext headers are accepted only by staged legacy readers until migrated. Masked edits preserve the live value, and changing a sensitive header to public requires an explicit replacement.
 
 ### Key Management
 
@@ -149,7 +149,7 @@ NyxID supports zero-downtime key rotation via the `ENCRYPTION_KEY_PREVIOUS` envi
 4. Activate new writes: set `ENCRYPTION_KEY` to the new key and `ENCRYPTION_KEY_PREVIOUS` to the old key, then roll that configuration across the prepared replicas. Both configurations can read both keys. A one-by-one new-active rollout against old-only readers is unsafe.
 5. Verify the service is healthy: `curl /health`
 6. New writes use the new key and the configured compatible/contextual format. Existing data requires its explicit legacy or current-field decoder and retained provider/key. A failed contextual authentication never retries an unbound legacy decoder.
-7. Retain the previous key and follow [Encrypted Record Migration](#encrypted-record-migration). The runner migrates converted families explicitly; pending adapters block complete readiness.
+7. Retain the previous key and follow [Encrypted Record Migration](#encrypted-record-migration). Run a fresh verification generation after every serving replica upgrades.
 8. Review authenticated per-field findings and the complete encrypted-field inventory. Exact-source CAS protects concurrent replacements; unresolved findings require repair and another pass. Zero old-key traffic counters do not prove dormant records migrated.
 9. Remove the previous key only after all inventory/readiness blockers and retained-backup dependencies have an explicit disposition. The runner never destroys keys. Until then, do not start a second rotation.
 
@@ -163,9 +163,13 @@ Prepare the [independent HMAC keyset](security/KEY_LIFECYCLE.md) before changing
 2. Set `CONTEXTUAL_RECORD_WRITERS_DRAINED=true` and `CONTEXTUAL_RECORD_WRITES=true` on the prepared fleet. The acknowledgement is an operator assertion; startup does not discover or stop other binaries. New contextual records cannot be read by older releases.
 3. Use `POST /api/v1/admin/encrypted-records` with `{"mode":"verify"}` or `{"mode":"migrate"}`. Both require contextual writes to be active. Save the returned generation; advance bounded batches with `POST /api/v1/admin/encrypted-records/{generation}/advance`. No migration runs automatically at startup.
 4. Inspect `GET /api/v1/admin/encrypted-records` and `/api/v1/admin/encrypted-records/findings`. Admins start/advance walks; admins/operators read status/findings. Admin-only `POST /api/v1/admin/encrypted-records/findings/{finding_id}/lookup` provides bounded record diagnostics and optional storage rewrap. Leases, cursors and exact-source CAS allow resume without overwriting a concurrent refresh, replacement or transfer. Resolve malformed, missing-key and binding failures rather than skipping them.
-5. Pending registry families prevent complete readiness. After every family has an authenticated disposition and old writers are drained, set `ALLOW_LEGACY_RECORD_READS=false`. Startup rejects strict readers with compatible writers. Retain old keys for backups and rollback readers; cloud-internal key versions require separate operator evidence even if the configured KMS resource still decrypts them.
+5. After every family has an authenticated disposition and old writers are drained, set `ALLOW_LEGACY_RECORD_READS=false`. Startup rejects strict readers with compatible writers. Retain old keys for backups and rollback readers; cloud-internal key versions require separate operator evidence even if the configured KMS resource still decrypts them.
 
-Readiness is observation evidence about the registered fields, not proof that every retained backup is independent of an old key. There is no automatic key-destruction action or universal lazy rewrap. See [ENV.md](ENV.md#contextual-encryption-writer-cutover) for the mode matrix and [the field inventory](security/ENCRYPTED_FIELD_INVENTORY.md) for coverage. Remaining field-family conversion and restriction of raw crypto entry points are tracked in #1933 and #1934.
+Readiness is observation evidence about the registered fields, not proof that every retained backup is independent of an old key. There is no automatic key-destruction action or universal lazy rewrap. See [ENV.md](ENV.md#contextual-encryption-writer-cutover) for the mode matrix and [the field inventory](security/ENCRYPTED_FIELD_INVENTORY.md) for coverage. Field-family conversion is tracked in #1933.
+
+The raw AES guard runs its source scan in PR lint and checks compiler-resolved receivers during dev Clippy. The non-blocking cache warmer checks the all-features server and test targets with AWS and GCP KMS enabled. Nightly and manual runs on the dev source read the dedicated KMS cache and run the full inventory, including the normal and test privacy probes. [Guard implementation](../scripts/raw-aes/check.py) · [Inventory workflow](../.github/workflows/raw-aes.yml)
+
+A full admin can run a dated census with contextual application writes enabled or disabled. The runner scans a snapshot, reconciles changes through a witnessed database marker and publishes authenticated family counts and findings as of that marker. Full admins and operators can read the report. A retirement decision requires a scoped, passing isolated-rig load result. A shared-host result leaves certification disabled. Retirement requires current full-admin evidence recorded after the baseline for old writer withdrawal, obsolete credentials and sessions, withdrawal of independently usable catalog privileges and sessions, restore continuity, and backup, PITR and rollback dependencies. NyxID cannot independently prove that an unannounced restore or import did not occur. See [Running a dated census](security/KEY_LIFECYCLE.md#running-a-dated-census).
 
 ### Key Rotation Rollback
 
@@ -203,10 +207,9 @@ NyxID enforces PKCE on two distinct OAuth flows:
 
 ### OAuth State / CSRF Protection
 
-- Each OAuth initiation creates an `oauth_states` record with a unique UUID
-- The state parameter maps to this record
-- State records expire (short TTL) and are consumed atomically via `find_one_and_delete`
-- The callback verifies the session user matches the state's `user_id` to prevent cross-user attacks
+- Each provider OAuth initiation creates a one-time `oauth_states` record and a per-attempt browser launch proof. NyxID stores the proof hash and sends its value in an HttpOnly cookie scoped to the provider callback. Configure `COOKIE_DOMAIN` for split frontend and callback subdomains that share a cookie domain.
+- The callback atomically claims the state before exchange and checks the initiating account against any active callback session. Retaining the claimed row during exchange preserves credential reconciliation.
+- A callback without a matching launch cookie stages the provider code under envelope encryption for up to five minutes within the state lifetime. Only the initiating first-party human account can view and confirm it. Confirmation consumes the staged callback once.
 
 ### Token Exchange Security
 
@@ -905,6 +908,9 @@ Production global, per-IP and per-agent enforcement includes MongoDB-backed shar
 
 ## Security Controls Reference
 
+The [file intake inventory](security/FILE_INTAKE.md) lists where the application
+receives file content and how each surface handles storage and retrieval.
+
 Summary of security controls by identifier (from the architecture plan):
 
 | ID     | Control                                    | Implementation                              |
@@ -919,3 +925,100 @@ Summary of security controls by identifier (from the architecture plan):
 | DA-2   | Chained exchange prevention                | `delegated == Some(true)` check in `exchange_token()` |
 | DA-3   | Consent-gated delegation                   | `consent_service::check_consent()` before token issuance |
 | DA-4   | MCP injection opt-in                       | `inject_delegation_token` defaults to `false` per service |
+
+### Credential lifetime configuration and explicit client logout
+
+Absent, empty and whitespace-only lifetime variables use their defaults; numeric
+values are trimmed. Startup rejects non-integer, nonpositive or greater-than-86,400-second access,
+relay reply/callback/access, legacy assistant-forward and service-account JWT
+lifetimes. Stateful refresh has a positive, representable lifetime and retains
+its seven-day default. ID, delegated, broker and NyxBot issuers retain their
+fixed short lifetimes. Node registration and pending-enrollment credentials are
+stateful, hashed or encrypted in MongoDB, expire through database predicates and
+are revocable through enrollment/node lifecycle operations. Their configuration
+accepts positive, representable integer seconds with the same blank/default policy.
+Effective deployed values still require capture from the
+serving environment.
+
+Mobile explicit sign-out first commits its local credential tombstone, then
+finishes captured push cleanup and attempts server logout. If access has
+expired, a bounded refresh followed by logout revokes that captured session's
+refresh family. The rotated pair is never published to local storage. CLI
+logout uses the same refresh-then-logout protocol under its profile refresh
+lock, verifies the captured login generation and preserves a replacement login.
+Both clients clear local credentials when remote revocation is unavailable.
+CLI distinguishes confirmed revocation, already-invalid server authority and
+unconfirmed revocation. Mobile retains local sign-out and uses a fixed
+diagnostic in development builds.
+
+NyxID session revocation covers NyxID's own online session and refresh authority.
+A relying party's independently maintained local session, an upstream social
+provider session and offline signature verification have their own boundaries.
+Evidence for those clients must document their logout integration and expiry
+behavior separately.
+
+### Object authorization and public tool failures
+
+Catalog proxy discovery applies the catalog read policy before totals and
+pagination. Requirement, endpoint, documentation and specification reads share
+that policy. Node binding creation checks catalog read authority before writing
+or returning the service name. Organization group deletion requires management
+authority before any member-thread, asynchronous-operation or machine cleanup.
+Scoped administrators' endpoint and pool-candidate listings intersect their
+concrete service scope with any credential restriction.
+
+Provider connection initiation resolves an exact owned key or service, applies
+write authority and the same backing-service restriction, and propagates database
+failures. A supplied missing or forbidden placeholder cannot silently fall back
+to a provider-wide credential write. Legacy provider-wide listing, refresh and
+disconnect require an unscoped organization administrator.
+
+Explicit proxy selectors check owner/organization authority before route-identity
+diagnostics. MCP initialized notifications validate session ownership before
+extending idle expiry. External-subject broker binding lookup requires a
+confidential OAuth client. OAuth refresh revocation matches the original client;
+ordinary OAuth clients cannot revoke a service-account credential class.
+A service account authenticates with its own active client credentials to revoke
+its own JTI; revocation issues no replacement token.
+
+User-visible MCP error strings use the HTTP error projection, which hides
+internal and database diagnostics. JWT key/algorithm failures have one public
+invalid-token result. DPoP crypto/header failures share one proof error, while
+method, target and replay checks keep their protocol outcomes. External ID-token
+verification failures use fixed copy. Detailed server diagnostics require
+access-controlled log custody and a separate deployed evidence capture.
+
+
+### Generic cryptographic rejection messages
+
+HTTP and MCP responses project internal failures through `AppError::public_message`.
+External identity-token failures use one message for Google and Apple, including
+malformed JWTs, algorithm/key/signature/claim rejection and provider key failures.
+Device-poll signatures use one error class and message for malformed encoding,
+wrong length, invalid key and invalid signature. Channel webhook verification
+uses one public message; detailed validation diagnostics remain in operator logs.
+Expired or invalid TOTP steps return `Invalid MFA code`. Protocol outcomes such
+as an expired challenge, DPoP target/method mismatch and replay retain their
+fixed actionable messages. No failure grants authentication or authorization.
+
+
+GCP service-account credential creation validates each requested existing service
+rebinding against its exact owner, organization membership and credential scope
+before contacting Google's token endpoint or storing a credential. An authorized
+administrator can create an unbound credential; this grants no service access.
+
+
+### Browser SSO credential and logout boundaries
+
+The browser-SSO provider issues a userinfo bearer token and signed ID assertion
+for 120 seconds. Userinfo validates the live grant in MongoDB. The relying-party
+login transaction expires after 300 seconds and is bound to its browser state,
+PKCE verifier and exact enrolled client. The grant record expires at the source
+session lifetime plus 600 seconds; it is a server record, not a bearer credential.
+
+Explicit NyxID logout revokes its session and refresh family, so the provider
+cannot issue a new downstream sign-in from that session. A previously issued
+userinfo token remains usable for at most its 120-second lifetime. Password
+change/reset and refresh replay additionally revoke source grants. Tenant apps'
+independent local sessions and upstream social-provider sessions have their own
+logout/expiry controls and require separate integration evidence.

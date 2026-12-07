@@ -17,7 +17,6 @@ import {
   ShieldCheck,
   Bug,
   Layers,
-  Bell,
   WalletCards,
   Coins,
   ReceiptText,
@@ -73,7 +72,6 @@ export const MAIN_NAV = [
 ] as const;
 
 export const APPROVALS_NAV = [
-  { to: "/approvals/settings", icon: Bell, label: "Notifications" },
   { to: "/approvals/history", icon: ClipboardList, label: "Approval History" },
   { to: "/approvals/grants", icon: Lock, label: "Active Grants" },
 ] as const;
@@ -93,6 +91,8 @@ export const ADMIN_NAV = [
   { to: "/admin/users", icon: Users, label: "Users" },
   { to: "/admin/invite-codes", icon: Ticket, label: "Invite Codes" },
   { to: "/admin/feature-flags", icon: Flag, label: "Feature Flags" },
+  { to: "/admin/assistant/system-skills", icon: Bot, label: "Built-in skills" },
+  { to: "/admin/assistant/skill-templates", icon: Bot, label: "Learn catalog" },
   { to: "/admin/upload-retention", icon: HardDrive, label: "Upload retention" },
   {
     to: "/admin/platform-credentials",
@@ -150,6 +150,8 @@ export function getVisibleAdminNav(
         "/admin/ownership",
         "/admin/tools",
         "/admin/upload-retention",
+        "/admin/assistant/system-skills",
+        "/admin/assistant/skill-templates",
       ].includes(item.to) ||
       canAdminWrite(user) ||
       (item.to === "/admin/tools" && canManageTools(user)),

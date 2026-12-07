@@ -1,49 +1,18 @@
-import { expect, test, type Page, type Locator } from "@playwright/test";
 import { mockDashboard } from "./managed-onboarding-fixtures";
+import { billingSection } from "./settings-clarity-fixtures";
+import { expect, test, type Page, type Locator } from "@playwright/test";
 import {
+  billingAgentUsage,
   billingAllowance,
+  billingBenefitPreview,
   billingCatalog,
   billingGrant,
   billingRow,
   billingUsage,
-  billingWallet,
-  billingAgentUsage,
+  billingWallet, billingReadiness,
   billingExpandedAllowances,
   billingExpandedRows,
 } from "../src/test/billing-fixture";
-
-function benefitPreview(
-  allowances = [
-    "input_tokens",
-    "output_tokens",
-    "cache_read_tokens",
-    "cache_write_tokens",
-    "images",
-  ].map((metric) =>
-    billingAllowance(metric as Parameters<typeof billingAllowance>[0]),
-  ),
-  page = 1,
-) {
-  return {
-    summary: {
-      remaining: "2",
-      unreserved: "1.5",
-      held: "0.5",
-      pending_activation: "0",
-      pending_reclaim: "0",
-      expired_awaiting_cleanup: "0",
-      restricted: "0",
-      generated_at: "2026-10-01T00:00:00Z",
-    },
-    grants: [
-      { ...billingGrant({ expires_at: null }), available: "1.5", held: "0.5" },
-    ],
-    allowances,
-    total_grants: 1,
-    page,
-    per_page: 50,
-  };
-}
 
 async function billingApi(page: Page) {
   await mockDashboard(page);
@@ -74,11 +43,11 @@ async function billingApi(page: Page) {
       },
     }),
   );
-  await page.route("**/api/v1/billing/wallet", (route) =>
-    route.fulfill({ json: billingWallet() }),
+  await page.route("**/api/v1/billing/wallet/readiness", (route) =>
+    route.fulfill({ json: billingReadiness(billingWallet()) }),
   );
   await page.route("**/api/v1/billing/benefits?**", (route) =>
-    route.fulfill({ json: benefitPreview() }),
+    route.fulfill({ json: billingBenefitPreview() }),
   );
   await page.route("**/api/v1/billing/grants", (route) =>
     route.fulfill({
@@ -162,6 +131,19 @@ async function selectMetrics(page: Page, scope: Locator, names: RegExp[]) {
   await picker.getByRole("button", { name: "Done", exact: true }).click();
 }
 
+test("restores an existing session without a presentation hint before entering Billing", async ({ page }) => {
+  await billingApi(page);
+  expect((await page.context().cookies()).some(cookie => cookie.name === "nyxid_app_hint")).toBe(false);
+  await page.route("**/api/v1/users/me", async route => {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await route.fallback();
+  });
+  await page.goto("/billing");
+  await expect(page.getByRole("tab", { name: "Billing", exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/\/billing$/);
+  await expect(page.getByRole("button", { name: "Add credits", exact: true })).toBeVisible();
+});
+
 for (const width of [1440, 768, 390, 320]) {
   test(`expanded allowances and quantities stay compact at ${width}px`, async ({
     page,
@@ -175,7 +157,7 @@ for (const width of [1440, 768, 390, 320]) {
       route.fulfill({ json: billingUsage(billingExpandedRows()) }),
     );
     await page.route("**/api/v1/billing/benefits?**", (route) =>
-      route.fulfill({ json: benefitPreview(billingExpandedAllowances()) }),
+      route.fulfill({ json: billingBenefitPreview(billingExpandedAllowances()) }),
     );
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
@@ -186,9 +168,7 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(
       page.getByRole("tab", { name: "Billing", exact: true }),
     ).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-    await page
-      .getByRole("button", { name: "View breakdown", exact: true })
-      .click();
+    await billingSection(page, "billing/benefits");
     const allowance = page.locator(".benefit-disclosure").filter({
       has: page.locator(".compact-benefit-label > strong", {
         hasText: "Example LLM",
@@ -247,13 +227,13 @@ for (const width of [1440, 768, 390, 320]) {
     await page.setViewportSize({ width, height: 2200 });
     await page.mouse.move(0, 0);
     await allowance.screenshot({
-      path: `test-results/billing-allowances-expanded-${width}.png`,
+      path: `/tmp/settings-clarity-billing-billing-allowances-expanded-${width}.png`,
       animations: "disabled",
     });
     if (width === 1440) {
       await page.getByRole("button", { name: "Switch to dark mode" }).click();
       await allowance.screenshot({
-        path: "test-results/billing-allowances-expanded-dark.png",
+        path: "/tmp/settings-clarity-billing-billing-allowances-expanded-dark.png",
         animations: "disabled",
       });
       await page.getByRole("button", { name: "Switch to light mode" }).click();
@@ -265,16 +245,12 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(
       page.getByRole("tab", { name: "Usage", exact: true }),
     ).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-    await expect(page.locator(".usage-group-disclosure")).not.toHaveAttribute(
-      "open",
-    );
+    await billingSection(page, "usage/charts");
     await expect(
       page.locator(".usage-explorer .usage-quantity-chart").first(),
     ).toBeVisible();
     await expect(page.locator(".usage-explorer table")).toHaveCount(0);
-    await page
-      .getByText("Explore by service, model or agent", { exact: true })
-      .click();
+    await billingSection(page, "usage/explorer");
     const service = page.locator(".expandable-service").filter({
       has: page.locator(".expandable-name > strong", {
         hasText: "Example LLM",
@@ -300,7 +276,7 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(graph.locator(".recharts-line-curve")).toHaveCount(2);
     if (width === 1440) {
       await picker.screenshot({
-        path: "test-results/billing-metric-picker-light.png",
+        path: "/tmp/settings-clarity-billing-billing-metric-picker-light.png",
         animations: "disabled",
       });
     }
@@ -343,7 +319,7 @@ for (const width of [1440, 768, 390, 320]) {
     ).toBe(true);
     await page.mouse.move(0, 0);
     await service.screenshot({
-      path: `test-results/billing-quantities-expanded-${width}.png`,
+      path: `/tmp/settings-clarity-billing-billing-quantities-expanded-${width}.png`,
       animations: "disabled",
     });
     await tokens.getByRole("button", { name: "Next categories" }).click();
@@ -403,13 +379,13 @@ for (const width of [1440, 768, 390, 320]) {
     ).toBe(true);
     await page.mouse.move(0, 0);
     await graph.screenshot({
-      path: `test-results/billing-quantity-empty-${width}.png`,
+      path: `/tmp/settings-clarity-billing-billing-quantity-empty-${width}.png`,
       animations: "disabled",
     });
     if (width === 1440) {
       await page.getByRole("button", { name: "Switch to dark mode" }).click();
       await graph.screenshot({
-        path: "test-results/billing-quantity-empty-dark.png",
+        path: "/tmp/settings-clarity-billing-billing-quantity-empty-dark.png",
         animations: "disabled",
       });
       await page.getByRole("button", { name: "Switch to light mode" }).click();
@@ -457,12 +433,12 @@ for (const width of [1440, 768, 390, 320]) {
       await page.getByRole("button", { name: "Switch to dark mode" }).click();
       await page.mouse.move(0, 0);
       await service.screenshot({
-        path: "test-results/billing-quantities-expanded-dark.png",
+        path: "/tmp/settings-clarity-billing-billing-quantities-expanded-dark.png",
         animations: "disabled",
       });
       await graph.getByRole("button", { name: "Filter metrics" }).click();
       await page.getByRole("dialog").screenshot({
-        path: "test-results/billing-metric-picker-dark.png",
+        path: "/tmp/settings-clarity-billing-billing-metric-picker-dark.png",
         animations: "disabled",
       });
       await page
@@ -487,7 +463,7 @@ for (const width of [1440, 768, 390, 320]) {
       /Funding: Credit grants:/,
     );
     await service.screenshot({
-      path: `test-results/billing-visual-expanded-${width}.png`,
+      path: `/tmp/settings-clarity-billing-billing-visual-expanded-${width}.png`,
       animations: "disabled",
     });
     expect(
@@ -517,9 +493,7 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(
       page.getByRole("tab", { name: "Billing", exact: true }),
     ).toHaveAttribute("data-state", "active");
-    const benefits = page.getByLabel("Current available benefits", {
-      exact: true,
-    });
+    const benefits = page.getByLabel("Current available benefits", { exact: true }).filter({ visible: true });
     await expect(benefits.locator('p[title="96.5"]')).toBeVisible();
     expect((await benefits.boundingBox())!.height).toBeLessThan(170);
     await expect(benefits.getByText("Individual grants")).not.toBeVisible();
@@ -529,13 +503,12 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(
       benefits.getByRole("button", { name: "Add credits", exact: true }),
     ).toBeVisible();
-    await benefits
-      .getByRole("button", { name: "View breakdown", exact: true })
-      .click();
+    await billingSection(page, "billing/benefits");
     await expect(benefits.getByText("Individual grants")).toBeVisible();
     await expect(
       benefits.getByText(/Available: 1.5 credits · Held:/),
     ).toBeVisible();
+    await billingSection(page, "billing/benefits");
     // #1673 replaced the image with a focusable stacked meter. Keyboard
     // focus exposes the full allowance breakdown for every viewport.
     await page
@@ -568,7 +541,8 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(page.getByRole("tooltip")).toHaveCount(0);
     await page.getByRole("tab", { name: "Usage", exact: true }).click();
     await expect(benefits).toContainText("96.5 credits");
-    await expect(benefits.getByText("Individual grants")).toBeVisible();
+    await expect(benefits.getByText("Individual grants")).toHaveCount(0);
+    await billingSection(page, "billing/activity");
     await expect(
       page.locator(".billing-activity .recharts-line-curve"),
     ).toHaveCount(2);
@@ -580,15 +554,14 @@ for (const width of [1440, 768, 390, 320]) {
     ).toBeVisible();
     await page
       .locator(".billing-activity")
-      .screenshot({ path: `test-results/billing-activity-${width}.png` });
+      .screenshot({ path: `/tmp/settings-clarity-billing-billing-activity-${width}.png` });
+    await billingSection(page, "usage/explorer");
     if (width < 480) await page.setViewportSize({ width, height: 1800 });
     await page
       .locator(".usage-explorer")
-      .screenshot({ path: `test-results/billing-usage-${width}.png` });
+      .screenshot({ path: `/tmp/settings-clarity-billing-billing-usage-${width}.png` });
     if (width < 480) await page.setViewportSize({ width, height: 1100 });
-    await page
-      .getByText("Explore by service, model or agent", { exact: true })
-      .click();
+    await billingSection(page, "usage/explorer");
     if (width === 1440) {
       await page.getByRole("button", { name: "Switch to dark mode" }).click();
       const foreground = await page
@@ -598,12 +571,12 @@ for (const width of [1440, 768, 390, 320]) {
         "color",
         foreground,
       );
-      await page
-        .locator(".billing-activity")
-        .screenshot({ path: "test-results/billing-activity-dark.png" });
+      await billingSection(page, "billing/activity");
+      await page.locator(".billing-activity").screenshot({ path: "/tmp/settings-clarity-billing-billing-activity-dark.png" });
+      await billingSection(page, "usage/explorer");
       await page
         .locator(".usage-explorer")
-        .screenshot({ path: "test-results/billing-usage-dark.png" });
+        .screenshot({ path: "/tmp/settings-clarity-billing-billing-usage-dark.png" });
       await page.getByRole("button", { name: "Switch to light mode" }).click();
     }
     const serviceSummary = page
@@ -666,7 +639,7 @@ for (const width of [1440, 768, 390, 320]) {
     ).toBeVisible();
     if (width === 1440) {
       await page.getByRole("dialog").screenshot({
-        path: "test-results/billing-services-picker-light.png",
+        path: "/tmp/settings-clarity-billing-billing-services-picker-light.png",
         animations: "disabled",
       });
     }
@@ -708,7 +681,7 @@ for (const width of [1440, 768, 390, 320]) {
   });
 }
 
-test("top-up and receipt buttons use the real API actions", async ({
+test("top-up and receipt buttons use the billing API", async ({
   page,
   context,
 }) => {
@@ -719,13 +692,14 @@ test("top-up and receipt buttons use the real API actions", async ({
   const checkouts: Record<string, unknown>[] = [];
   await page.route("**/api/v1/billing/topup", async (route) => {
     expect(route.request().method()).toBe("POST");
-    checkouts.push(route.request().postDataJSON());
+    const request = route.request().postDataJSON();
+    checkouts.push(request);
     await route.fulfill({
       json: {
         owner_id: "test-user",
         checkout_url: "https://billing.example.test/checkout",
-        amount_credits: 100,
-        idempotency_key: checkouts[0]!.idempotency_key,
+        amount_credits: request.amount_credits,
+        idempotency_key: request.idempotency_key,
         reused: false,
         status: "checkout_created",
       },
@@ -737,17 +711,112 @@ test("top-up and receipt buttons use the real API actions", async ({
     }),
   );
   await page.goto("/billing");
+  await billingSection(page, "billing/topup");
   const popupPromise = page.waitForEvent("popup");
   await page.getByRole("button", { name: "Download receipt" }).click();
   const receipt = await popupPromise;
   await expect(receipt).toHaveURL("https://billing.example.test/receipt");
   await receipt.close();
   await page.getByRole("button", { name: "Add credits" }).click();
-  await page.getByRole("button", { name: "Continue to payment" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add credits" });
+  const input = dialog.getByRole("spinbutton");
+  const continueButton = dialog.getByRole("button", { name: "Continue to payment" });
+  await expect(input).toHaveValue("20");
+  await expect(dialog.getByRole("button", { name: "US$20", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(dialog.locator("#topup-total")).toHaveText("20 credits · Subtotal: USD 20.00");
+  await input.fill("19");
+  await expect(dialog.locator("#topup-total")).toHaveText("19 credits · Subtotal: USD 19.00");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: "Add credits" }).click();
+  await expect(input).toHaveValue("20");
+  await expect(dialog.getByRole("button", { name: "US$20", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(dialog.locator("#topup-total")).toHaveText("20 credits · Subtotal: USD 20.00");
+  const presets = dialog.getByRole("button", { name: /^US\$(20|50|100|500)$/ });
+  await expect(presets).toHaveText(["US$20", "US$50", "US$100", "US$500"]);
+  for (const amount of ["20", "50", "100", "500"]) {
+    await presets.filter({ hasText: new RegExp(`^US\\$${amount}$`) }).click();
+    await expect(input).toHaveValue(amount);
+  }
+  await input.fill("9");
+  await expect(continueButton).toBeDisabled();
+  await input.fill("10");
+  await expect(continueButton).toBeEnabled();
+  await input.fill("37");
+  await expect(continueButton).toBeEnabled();
+  await expect(dialog.locator("#topup-total")).toHaveText("37 credits · Subtotal: USD 37.00");
+  await input.fill("10000000");
+  await expect(continueButton).toBeEnabled();
+  await input.fill("10000001");
+  await expect(continueButton).toBeDisabled();
+  await input.fill("9223372036854775808");
+  await expect(continueButton).toBeDisabled();
+  await input.fill("20");
+  await continueButton.click();
   await expect(page).toHaveURL("https://billing.example.test/checkout");
   expect(checkouts).toHaveLength(1);
-  expect(checkouts[0]).toMatchObject({ amount_credits: 100 });
+  expect(checkouts[0]).toMatchObject({ amount_credits: 20 });
   expect(checkouts[0]!.idempotency_key).toMatch(/^[\da-f-]{36}$/);
+});
+
+test("Stripe purchases display credits, payment totals, and the hosted document independently", async ({
+  page,
+  context,
+}) => {
+  await billingApi(page);
+  await page.route("**/api/v1/billing/wallet/readiness", (route) => route.fulfill({
+    json: billingReadiness(billingWallet({
+      stripe_funded: true,
+      stripe_purchase_offer: { unit_amount_minor: 80, minimum_credits: 13, maximum_credits: 500 },
+    })),
+  }));
+  await page.route("**/api/v1/billing/topups?**", (route) => route.fulfill({
+    json: {
+      owner_id: "test-user", total: 2, page: 1, per_page: 10,
+      topups: [{
+        id: "stripe-purchase", amount_credits: 100, status: "credits_available",
+        created_at: "2026-09-25T00:00:00Z", receipt_available: false,
+        stripe: { currency: "usd", subtotal_minor: 10000,
+          total_minor: 10000, document_available: true },
+      }, {
+        id: "adjusted-purchase", amount_credits: 100, status: "payment_reversed",
+        created_at: "2026-09-24T00:00:00Z", receipt_available: false,
+        stripe: { currency: "usd", subtotal_minor: 10000,
+          total_minor: 10000, refunded_minor: 1000, document_available: true,
+          reversals: [{ kind: "refund", provider_status: "succeeded", resolution_status: "applied",
+            amount_minor: 1000, returned_credits: 10 }] },
+      }],
+    },
+  }));
+  await page.route("**/api/v1/billing/topups/stripe-purchase/document", (route) =>
+    route.fulfill({ json: { file_url: "https://invoice.stripe.com/i/purchase-fixture" } }),
+  );
+  await context.route("https://invoice.stripe.com/**", (route) => route.fulfill({ body: "Fixture document" }));
+  await page.goto("/billing");
+  await billingSection(page, "billing/topup");
+  await expect(page.getByRole("button", { name: "Manage payment methods" })).toBeVisible();
+  await expect(page.getByText("Billing & invoice details", { exact: true })).toBeVisible();
+  const purchase = page.getByRole("row").filter({ hasText: "Credits available" });
+  await expect(purchase.getByRole("cell", { name: "100", exact: true })).toBeVisible();
+  await expect(purchase.getByRole("cell", { name: "$100.00", exact: true })).toBeVisible();
+  await expect(purchase.getByText(/Includes .* tax/)).toHaveCount(0);
+  const adjusted = page.getByRole("row").filter({ hasText: "Payment adjustment" });
+  await expect(adjusted.getByText("Refunded $10.00")).toBeVisible();
+  await expect(adjusted.getByText("Credits reversed: 10")).toBeVisible();
+
+  await page.getByRole("button", { name: "Add credits" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add credits" });
+  await expect(dialog.getByRole("spinbutton")).toHaveValue("25");
+  await expect(dialog.getByText("25 credits · Subtotal: USD 20.00", { exact: true })).toBeVisible();
+  await expect(dialog.getByText(/Purchased credits expire one year after payment/)).toBeVisible();
+  await dialog.getByRole("button", { name: "US$50", exact: true }).click();
+  await expect(dialog.getByText("62 credits · Subtotal: USD 49.60", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  const popup = page.waitForEvent("popup");
+  await purchase.getByRole("button", { name: "View purchase document" }).click();
+  const document = await popup;
+  await expect(document).toHaveURL("https://invoice.stripe.com/i/purchase-fixture");
+  await document.close();
 });
 
 test("top-up history pages on the server and resumes a pending payment", async ({
@@ -783,7 +852,7 @@ test("top-up history pages on the server and resumes a pending payment", async (
   await page.route("https://billing.example.test/resume", (route) =>
     route.fulfill({ body: "Payment provider response" }),
   );
-  await page.goto("/billing?period=90d");
+  await page.goto("/billing?period=90d&section=billing%2Ftopup");
   await page.getByRole("button", { name: "Next", exact: true }).click();
   await expect(page.getByText("Page 2 of 2")).toBeVisible();
   await expect(
@@ -815,7 +884,7 @@ for (const width of [1440, 390]) {
       const pageNumber = Number(
         new URL(route.request().url()).searchParams.get("page"),
       );
-      const data = benefitPreview();
+      const data = billingBenefitPreview();
       data.total_grants = 51;
       data.page = pageNumber;
       data.grants[0]!.id = `grant-${pageNumber}`;
@@ -823,26 +892,24 @@ for (const width of [1440, 390]) {
       return route.fulfill({ json: data });
     });
     await page.goto("/billing");
-    const benefits = page.getByLabel("Current available benefits", {
-      exact: true,
-    });
+    const benefits = page.getByLabel("Current available benefits", { exact: true }).filter({ visible: true });
     await expect(benefits).toContainText("96.5 credits");
-    await benefits
-      .getByRole("button", { name: "View breakdown", exact: true })
-      .click();
+    await billingSection(page, "billing/benefits");
     await benefits.getByRole("button", { name: "Next grants" }).click();
     await expect(benefits).toContainText("51 grants · page 2");
     await expect(benefits.getByText("Individual grants")).toBeVisible();
     await page.getByRole("tab", { name: "Usage", exact: true }).click();
     await expect(benefits).toContainText("96.5 credits");
+    await billingSection(page, "billing/benefits");
     await expect(benefits.getByText("Individual grants")).toBeVisible();
+    await expect(benefits).toContainText("51 grants · page 2");
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
       ),
     ).toBe(true);
     await benefits.screenshot({
-      path: `test-results/available-benefits-${width}.png`,
+      path: `/tmp/settings-clarity-billing-available-benefits-${width}.png`,
       animations: "disabled",
     });
   });
@@ -852,10 +919,10 @@ test("singular benefit amounts and grant history read correctly on mobile", asyn
 }) => {
   await page.setViewportSize({ width: 390, height: 1000 });
   await billingApi(page);
-  await page.route("**/api/v1/billing/wallet", (route) =>
-    route.fulfill({ json: { ...billingWallet(), available: "0" } }),
+  await page.route("**/api/v1/billing/wallet/readiness", (route) =>
+    route.fulfill({ json: billingReadiness(billingWallet({ available: "0" })) }),
   );
-  const data = benefitPreview();
+  const data = billingBenefitPreview();
   data.summary.unreserved = "1";
   data.grants[0]!.available = "1";
   data.grants[0]!.amount = "1";
@@ -863,13 +930,9 @@ test("singular benefit amounts and grant history read correctly on mobile", asyn
     route.fulfill({ json: data }),
   );
   await page.goto("/billing");
-  const benefits = page.getByLabel("Current available benefits", {
-    exact: true,
-  });
+  const benefits = page.getByLabel("Current available benefits", { exact: true }).filter({ visible: true });
   await expect(benefits.locator('p[title="1"]')).toHaveText("1 credit");
-  await benefits
-    .getByRole("button", { name: "View breakdown", exact: true })
-    .click();
+  await billingSection(page, "billing/benefits");
   await expect(benefits).toContainText("1 grant · page 1.");
   await expect(benefits).toContainText("Granted 1 credit ·");
   await page.getByRole("tab", { name: "Usage", exact: true }).click();
@@ -880,13 +943,11 @@ test("suspended grants remain visible but cannot appear spendable on either tab"
   page,
 }) => {
   await billingApi(page);
-  await page.route("**/api/v1/billing/wallet", (route) =>
-    route.fulfill({ json: { ...billingWallet(), suspended: true } }),
+  await page.route("**/api/v1/billing/wallet/readiness", (route) =>
+    route.fulfill({ json: billingReadiness(billingWallet({ suspended: true })) }),
   );
   await page.goto("/billing");
-  const benefits = page.getByLabel("Current available benefits", {
-    exact: true,
-  });
+  const benefits = page.getByLabel("Current available benefits", { exact: true }).filter({ visible: true });
   await expect(benefits.getByRole("alert")).toContainText("Usage is suspended");
   await expect(benefits.locator('p[title="0"]')).toHaveText("0 credits");
   await page.getByRole("tab", { name: "Usage", exact: true }).click();
@@ -910,33 +971,22 @@ for (const theme of ["light", "dark"] as const) {
         ),
       theme,
     );
-    await page.route("**/api/v1/billing/wallet", (route) =>
+    await page.route("**/api/v1/billing/wallet/readiness", (route) =>
       route.fulfill({
-        json: { ...billingWallet(), available: "123456789.123456789123" },
+        json: billingReadiness(billingWallet({ available: "123456789.123456789123" })),
       }),
     );
     await page.route("**/api/v1/billing/benefits?**", (route) =>
-      route.fulfill({ json: benefitPreview(billingExpandedAllowances()) }),
+      route.fulfill({ json: billingBenefitPreview(billingExpandedAllowances()) }),
     );
     await page.goto("/billing");
-    const benefits = page.getByLabel("Current available benefits", {
-      exact: true,
-    });
+    const benefits = page.getByLabel("Current available benefits", { exact: true }).filter({ visible: true });
     await expect(
       benefits.locator('p[title="123456790.623456789123"]'),
     ).toBeVisible();
-    const disclosure = benefits.getByRole("button", {
-      name: "View breakdown",
-      exact: true,
-    });
-    await disclosure.focus();
-    await page.keyboard.press("Enter");
-    await expect(
-      benefits.getByRole("button", { name: "Hide breakdown", exact: true }),
-    ).toHaveAttribute("aria-expanded", "true");
-    await expect(
-      benefits.getByText("123,456,789.123457 credits", { exact: true }),
-    ).toBeVisible();
+    await billingSection(page, "billing/benefits");
+    await expect(benefits.getByText("123,456,789.123457 credits", { exact: true })).toBeVisible();
+    await billingSection(page, "billing/benefits");
     const allowance = benefits
       .locator(".benefit-disclosure")
       .filter({

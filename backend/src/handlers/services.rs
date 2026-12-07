@@ -1104,7 +1104,9 @@ pub async fn list_services(
             .ok_or_else(|| AppError::Forbidden("Account required".into()))?;
         let role = crate::services::role_service::resolve_platform_role(&state.db, &user).await?;
         filter.remove("is_active");
-        if !role.is_admin() {
+        if role.is_admin() {
+            super::admin_helpers::require_privileged_session(&state, &auth_user, &user).await?;
+        } else {
             let tools =
                 crate::services::role_service::can_manage_tools(&state.db, &user, role).await?;
             let catalog =
@@ -1114,6 +1116,7 @@ pub async fn list_services(
                     "Catalog or Tools Manager authority required".into(),
                 ));
             }
+            super::admin_helpers::require_privileged_session(&state, &auth_user, &user).await?;
             let mut visible = vec![doc! {"is_active": true}];
             if tools {
                 visible.push(doc! {"offering_kind": "tool"});
@@ -2172,6 +2175,7 @@ pub async fn delete_service(
         actor: audit_service::AuditActor::from_auth_user(&auth_user),
         first_party_human: super::login_client_context::require_first_party_human(&auth_user)
             .is_ok(),
+        privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(&state, &auth_user),
         admin_required: service.offering_kind
             == crate::models::downstream_service::OfferingKind::Tool
             || super::services_helpers::is_admin(&state, &auth_user).await?,
@@ -3554,6 +3558,7 @@ pub(crate) async fn update_service_at_revision(
         actor: audit_service::AuditActor::from_auth_user(&auth_user),
         first_party_human: super::login_client_context::require_first_party_human(&auth_user)
             .is_ok(),
+        privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(&state, &auth_user),
         admin_required: ingress_admin
             || body.approve_caller_token_destination.is_some()
             || (!tools_manager
@@ -3909,6 +3914,7 @@ pub async fn resync_service_identity(
             actor: audit_service::AuditActor::from_auth_user(&auth_user),
             first_party_human: super::login_client_context::require_first_party_human(&auth_user)
                 .is_ok(),
+            privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(&state, &auth_user),
             admin_required: admin,
         },
         &service,
@@ -4035,7 +4041,6 @@ pub async fn get_oidc_credentials(
     // CR-7: redirect_uris is now Vec<String> on the model, no deserialization needed
     let redirect_uris = oauth_client.redirect_uris;
 
-    // Build OIDC discovery endpoints from config base_url
     let base = state.config.base_url.trim_end_matches('/');
 
     tracing::info!(
@@ -4060,7 +4065,7 @@ pub async fn get_oidc_credentials(
         delegation_scopes: oauth_client.delegation_scopes,
         broker_capability_enabled: oauth_client.broker_capability_enabled,
         issuer: state.config.jwt_issuer.clone(),
-        authorization_endpoint: format!("{base}/oauth/authorize"),
+        authorization_endpoint: crate::mw::browser_cookies::authorize_url(&state.config),
         token_endpoint: format!("{base}/oauth/token"),
         userinfo_endpoint: format!("{base}/oauth/userinfo"),
         jwks_uri: format!("{base}/.well-known/jwks.json"),
@@ -4142,6 +4147,7 @@ pub async fn update_redirect_uris(
             actor: audit_service::AuditActor::from_auth_user(&auth_user),
             first_party_human: super::login_client_context::require_first_party_human(&auth_user)
                 .is_ok(),
+            privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(&state, &auth_user),
             admin_required: super::services_helpers::is_admin(&state, &auth_user).await?,
         },
         &doc! {"redirect_uris": &body.redirect_uris, "updated_at":now},
@@ -4214,6 +4220,7 @@ pub async fn regenerate_oidc_secret(
             catalog_base_url: state.config.base_url.clone(),
             actor: audit_service::AuditActor::from_auth_user(&auth_user),
             first_party_human: super::login_client_context::require_first_party_human(&auth_user).is_ok(),
+            privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(&state, &auth_user),
             admin_required: super::services_helpers::is_admin(&state, &auth_user).await?,
         },
         &doc! {"client_secret_hash":&new_hash,"updated_at":now},
@@ -4242,6 +4249,9 @@ mod tests {
         validate_master_credential_shape,
     };
     use crate::errors::{AppError, AppResult};
+    use crate::handlers::credential_record_fixtures::{
+        LEGACY_EMPTY_CATALOG, LEGACY_PRIVATE_MASTER, set_catalog_credential,
+    };
     use crate::models::audit_log::COLLECTION_NAME as AUDIT_LOGS;
     use crate::models::billing_rate_cache::BillingRateCache;
     use crate::models::catalog_identity_reconciliation::{
@@ -4568,7 +4578,7 @@ mod tests {
             legacy.service_category = "internal".into();
             legacy.provider_config_id = None;
             legacy.platform_key = None;
-            legacy.credential_encrypted = state.encryption_keys.encrypt(b"").await.unwrap();
+            legacy.credential_encrypted = hex::decode(LEGACY_EMPTY_CATALOG).unwrap();
             db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
                 .insert_one(&legacy)
                 .await
@@ -4630,11 +4640,7 @@ mod tests {
         legacy_private.platform_key = None;
         legacy_private.auth_method = "bearer".into();
         legacy_private.requires_user_credential = false;
-        legacy_private.credential_encrypted = state
-            .encryption_keys
-            .encrypt(b"private-fixture")
-            .await
-            .unwrap();
+        legacy_private.credential_encrypted = hex::decode(LEGACY_PRIVATE_MASTER).unwrap();
         db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
             .insert_one(&legacy_private)
             .await
@@ -6542,11 +6548,7 @@ mod tests {
         service.auth_method = nyxid_service_adapters::ifttt::AUTH_METHOD.into();
         service.base_url = "https://maker.ifttt.com".into();
         service.service_category = "internal".into();
-        service.credential_encrypted = state
-            .encryption_keys
-            .encrypt(b"original-fixture")
-            .await
-            .unwrap();
+        set_catalog_credential(&state.encryption_keys, &mut service, b"original-fixture").await;
         db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
             .insert_one(&service)
             .await
@@ -6652,7 +6654,7 @@ mod tests {
         service.auth_method = "bearer".into();
         service.service_category = "internal".into();
         service.requires_user_credential = false;
-        service.credential_encrypted = state.encryption_keys.encrypt(b"original").await.unwrap();
+        set_catalog_credential(&state.encryption_keys, &mut service, b"original").await;
         db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
             .insert_one(&service)
             .await

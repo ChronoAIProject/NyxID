@@ -120,6 +120,13 @@ impl BillingService {
             return Err(conflict("Sandbox billing account changed"));
         }
         self.verify_sandbox_admission_provider(&quote).await?;
+        if wallet.stripe_enrollment.is_some() {
+            let lago = self
+                .lago
+                .as_deref()
+                .ok_or_else(|| unavailable("Lago is unavailable"))?;
+            super::super::purchases::ensure_usage_period(&self.db, lago, &wallet).await?;
+        }
         if let Some(lago) = self.lago.as_deref() {
             let _ = super::super::taxes::ensure_fresh(
                 &self.db,

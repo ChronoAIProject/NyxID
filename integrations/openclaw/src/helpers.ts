@@ -4,7 +4,7 @@ import type { NyxIdApiError, NyxIdPluginConfig, TokenProfile, ToolContext } from
 
 const DEFAULT_SCOPE = "openid profile email";
 const DEFAULT_DELEGATION_SCOPE = "proxy:*";
-const DEFAULT_BASE_URL = "https://nyx-api.chrono-ai.fun";
+const DEFAULT_BASE_URL = "https://api.nyxid.ai";
 const EXPIRY_SKEW_SECONDS = 30;
 
 export function normalizeBaseUrl(input: string): string {
@@ -13,7 +13,7 @@ export function normalizeBaseUrl(input: string): string {
 
 export function normalizeConfig(input: Partial<NyxIdPluginConfig> | undefined): NyxIdPluginConfig {
   return {
-    baseUrl: normalizeBaseUrl(input?.baseUrl?.trim() || DEFAULT_BASE_URL),
+    baseUrl: normalizeBaseUrl(input?.baseUrl?.trim() || process.env.NYXID_BASE_URL?.trim() || DEFAULT_BASE_URL),
     clientId: input?.clientId?.trim() || undefined,
     clientSecret: input?.clientSecret?.trim() || undefined,
     defaultScopes: input?.defaultScopes?.trim() || DEFAULT_SCOPE,
@@ -41,10 +41,14 @@ export function createOpaqueState(): string {
 export function buildAuthorizeUrl(
   config: NyxIdPluginConfig,
   input: { redirectUri: string; state: string; challenge: string; scope?: string },
+  frontendUrl: string = config.baseUrl,
 ): string {
   requireOAuthClient(config);
 
-  const url = new URL("/oauth/authorize", config.baseUrl);
+  const url = new URL("/oauth/authorize", frontendUrl);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && new URL(config.baseUrl).protocol === "http:")) {
+    throw new Error("Invalid NyxID browser origin.");
+  }
   url.searchParams.set("response_type", "code");
   url.searchParams.set("client_id", config.clientId);
   url.searchParams.set("redirect_uri", input.redirectUri);

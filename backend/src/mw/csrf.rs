@@ -10,7 +10,8 @@ use axum::{
 use url::Url;
 
 use crate::errors::AppError;
-use crate::mw::auth::{ACCESS_TOKEN_COOKIE_NAME, AuthMethod, SESSION_COOKIE_NAME};
+use crate::mw::auth::{ACCESS_TOKEN_COOKIE_NAME, AccessScheme, AuthMethod, SESSION_COOKIE_NAME};
+use crate::mw::browser_cookies::SESSION_COOKIE as ISOLATED_SESSION_COOKIE;
 use crate::{AppState, config::AppConfig};
 
 fn is_unsafe_method(method: &Method) -> bool {
@@ -20,8 +21,9 @@ fn is_unsafe_method(method: &Method) -> bool {
     )
 }
 
-fn is_social_callback_path(path: &str) -> bool {
-    path.starts_with("/api/v1/auth/social/") && path.ends_with("/callback")
+fn is_provider_callback_path(path: &str) -> bool {
+    path == "/api/v1/providers/callback"
+        || (path.starts_with("/api/v1/auth/social/") && path.ends_with("/callback"))
 }
 
 fn looks_like_browser_request(headers: &HeaderMap) -> bool {
@@ -32,18 +34,24 @@ fn looks_like_browser_request(headers: &HeaderMap) -> bool {
         || headers.contains_key("sec-fetch-dest")
 }
 
-fn has_browser_auth_cookie(headers: &HeaderMap) -> bool {
-    let cookie_header = headers
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-
-    cookie_header.split(';').any(|pair| {
-        let Some((key, _value)) = pair.trim().split_once('=') else {
-            return false;
-        };
-        matches!(key.trim(), SESSION_COOKIE_NAME | ACCESS_TOKEN_COOKIE_NAME)
-    })
+fn has_browser_auth_cookie(headers: &HeaderMap, isolated: bool) -> bool {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .any(|pair| {
+            let Some((key, _value)) = pair.trim().split_once('=') else {
+                return false;
+            };
+            let key = key.trim();
+            if isolated {
+                matches!(key, ISOLATED_SESSION_COOKIE | "__Host-nyx_mfa_challenge")
+                    || key.starts_with("__Host-nyx_approval_")
+            } else {
+                matches!(key, SESSION_COOKIE_NAME | ACCESS_TOKEN_COOKIE_NAME)
+            }
+        })
 }
 
 fn extract_request_origin(headers: &HeaderMap) -> Option<String> {
@@ -78,6 +86,9 @@ fn allowed_origins(
 }
 
 fn trusted_browser_origins(config: &AppConfig) -> BTreeSet<String> {
+    if config.browser_sso.isolated_cookies {
+        return parse_origin(&config.frontend_url).into_iter().collect();
+    }
     let mut allowed = allowed_origins(
         &config.frontend_url,
         &config.base_url,
@@ -123,10 +134,11 @@ pub(crate) fn check_proxy_navigation(
             })
         })
     } else {
-        headers
-            .get_all("sec-fetch-site")
-            .iter()
-            .all(|value| matches!(value.as_bytes(), b"none" | b"same-site" | b"same-origin"))
+        (!config.browser_sso.isolated_cookies || headers.contains_key("sec-fetch-site"))
+            && headers.get_all("sec-fetch-site").iter().all(|value| {
+                matches!(value.as_bytes(), b"none" | b"same-origin")
+                    || (!config.browser_sso.isolated_cookies && value == "same-site")
+            })
     };
     if trusted {
         Ok(())
@@ -140,7 +152,10 @@ pub async fn browser_csrf_middleware(
     request: Request<Body>,
     next: Next,
 ) -> Result<Response, AppError> {
-    if !is_unsafe_method(request.method()) || is_social_callback_path(request.uri().path()) {
+    let upgrade = request.headers().contains_key(header::UPGRADE);
+    if (!is_unsafe_method(request.method()) && !upgrade)
+        || (!upgrade && is_provider_callback_path(request.uri().path()))
+    {
         return Ok(next.run(request).await);
     }
 
@@ -149,17 +164,69 @@ pub async fn browser_csrf_middleware(
     // so cross-origin requests that rely solely on explicit Authorization
     // headers carry no CSRF risk. This allows third-party SPAs (e.g. OAuth
     // clients on different domains) to call the proxy with Bearer tokens.
-    if !has_browser_auth_cookie(request.headers()) {
+    if !has_browser_auth_cookie(request.headers(), state.config.browser_sso.isolated_cookies) {
         return Ok(next.run(request).await);
     }
 
-    if !looks_like_browser_request(request.headers()) {
+    if upgrade {
+        // AuthUser resolves recognized Authorization schemes before cookies,
+        // and rejects invalid tokens without falling back to the cookie jar.
+        // Native WebSocket clients can carry incidental shared-storage cookies.
+        if request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(AccessScheme::parse)
+            .is_some_and(|(_, token)| !token.is_empty())
+        {
+            return Ok(next.run(request).await);
+        }
+        let mut origins = request.headers().get_all(header::ORIGIN).iter();
+        let allowed = trusted_browser_origins(&state.config);
+        if !origins
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|origin| allowed.contains(origin))
+            || origins.next().is_some()
+        {
+            return Err(AppError::Forbidden("Cross-site request blocked".into()));
+        }
+    }
+
+    if !state.config.browser_sso.isolated_cookies && !looks_like_browser_request(request.headers())
+    {
         return Ok(next.run(request).await);
     }
 
     let Some(request_origin) = extract_request_origin(request.headers()) else {
+        // The consent document intentionally uses no-referrer. A browser can
+        // send Origin: null on its normal form submission. Fetch Metadata
+        // still distinguishes this origin from same-site sibling origins.
+        let headers = request.headers();
+        if state.config.browser_sso.isolated_cookies
+            && request.method() == Method::POST
+            && (matches!(
+                request.uri().path(),
+                "/oauth/authorize/decision" | "/oauth/authorize/incremental/decision"
+            ) || (request
+                .uri()
+                .path()
+                .starts_with("/api/v1/providers/callback/continuation/")
+                && request.uri().path().ends_with("/confirm")))
+            && headers
+                .get("sec-fetch-site")
+                .is_some_and(|value| value == "same-origin")
+            && headers
+                .get("sec-fetch-mode")
+                .is_some_and(|value| value == "navigate")
+            && headers
+                .get("sec-fetch-dest")
+                .is_some_and(|value| value == "document")
+        {
+            return Ok(next.run(request).await);
+        }
         tracing::warn!(
-            path = %request.uri().path(),
+            path = %crate::mw::request_trace::route_label(request.extensions()),
             "Blocked unsafe browser request without Origin or Referer"
         );
         return Err(AppError::Forbidden(
@@ -167,13 +234,22 @@ pub async fn browser_csrf_middleware(
         ));
     };
 
+    if state.config.browser_sso.isolated_cookies {
+        if Url::parse(&state.config.frontend_url)
+            .is_ok_and(|url| url.origin().ascii_serialization() == request_origin)
+        {
+            return Ok(next.run(request).await);
+        }
+        return Err(AppError::Forbidden("Cross-site request blocked".into()));
+    }
+
     let allowed = trusted_browser_origins(&state.config);
     if allowed.contains(&request_origin) {
         return Ok(next.run(request).await);
     }
 
     tracing::warn!(
-        path = %request.uri().path(),
+        path = %crate::mw::request_trace::route_label(request.extensions()),
         origin = %request_origin,
         allowed_origins = ?allowed,
         "Blocked unsafe browser request with disallowed origin"
@@ -184,9 +260,293 @@ pub async fn browser_csrf_middleware(
     ))
 }
 
+/// Session-authenticated upgrades also enforce Origin at the handler boundary.
+pub(crate) fn check_websocket_origin(
+    config: &AppConfig,
+    auth_method: &AuthMethod,
+    headers: &HeaderMap,
+) -> Result<(), AppError> {
+    if *auth_method != AuthMethod::Session {
+        return Ok(());
+    }
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if origins
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|origin| config.frontend_origin_allowed(origin))
+        && origins.next().is_none()
+    {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden("Cross-site request blocked".into()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn explicit_authorization_upgrades_ignore_incidental_cookies_in_both_modes() {
+        use axum::{Router, http::StatusCode, middleware, routing::get};
+        use tower::ServiceExt;
+
+        for isolated in [false, true] {
+            let mut state = crate::test_utils::test_app_state_no_db().await;
+            state.config.browser_sso.isolated_cookies = isolated;
+            state.config.frontend_url = "https://browser.example.test".into();
+            let app = Router::new()
+                .route("/ws", get(|| async { StatusCode::NO_CONTENT }))
+                .layer(middleware::from_fn_with_state(
+                    state,
+                    browser_csrf_middleware,
+                ));
+            let cookie = if isolated {
+                "__Host-nyx_session=incidental-cookie"
+            } else {
+                "nyx_session=incidental-cookie"
+            };
+            for origin in [
+                None,
+                Some("https://tenant.example.test"),
+                Some("https://browser.example.test"),
+            ] {
+                for authorization in [
+                    None,
+                    Some("Bearer native-token"),
+                    Some("DPoP native-token"),
+                    Some("Basic ignored"),
+                    Some("Bearer "),
+                ] {
+                    let mut request = Request::builder()
+                        .uri("/ws")
+                        .header(header::UPGRADE, "websocket")
+                        .header(header::COOKIE, cookie)
+                        // X-API-Key follows cookies in AuthUser and must not
+                        // disable cookie-origin protection on its own.
+                        .header("x-api-key", "explicit-key");
+                    if let Some(origin) = origin {
+                        request = request.header(header::ORIGIN, origin);
+                    }
+                    if let Some(authorization) = authorization {
+                        request = request.header(header::AUTHORIZATION, authorization);
+                    }
+                    let response = app
+                        .clone()
+                        .oneshot(request.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    let explicit = matches!(
+                        authorization,
+                        Some("Bearer native-token" | "DPoP native-token")
+                    );
+                    assert_eq!(
+                        response.status(),
+                        if explicit || origin == Some("https://browser.example.test") {
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::FORBIDDEN
+                        },
+                        "isolated={isolated}, origin={origin:?}, authorization={authorization:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn authorization_upgrade_never_falls_back_to_incidental_session_cookie() {
+        use axum::{Router, http::StatusCode, middleware, routing::get};
+        use mongodb::bson::doc;
+        use tower::ServiceExt;
+
+        let db =
+            crate::test_utils::connect_transaction_test_database("csrf_native_cookie_jar").await;
+        let user = uuid::Uuid::new_v4().to_string();
+        db.collection::<crate::models::user::User>(crate::models::user::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_user(
+                &user,
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        for isolated in [false, true] {
+            let mut state = crate::test_utils::test_app_state(db.clone());
+            state.config.browser_sso.isolated_cookies = isolated;
+            state.config.frontend_url = "https://browser.example.test".into();
+            let tokens = crate::services::token_service::create_session_and_issue_tokens(
+                &db,
+                &state.config,
+                &state.jwt_keys,
+                &user,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let cookie_token = crate::crypto::token::generate_random_token();
+            db.collection::<mongodb::bson::Document>(crate::models::session::COLLECTION_NAME)
+                .update_one(doc! {"_id": &tokens.session_id}, doc! {"$set": {
+                    "token_hash": crate::services::token_service::browser_session_hash(&cookie_token, isolated)
+                }}).await.unwrap();
+            let cookie = format!(
+                "{}={cookie_token}",
+                if isolated {
+                    ISOLATED_SESSION_COOKIE
+                } else {
+                    SESSION_COOKIE_NAME
+                }
+            );
+            let bearer = format!("Bearer {}", tokens.access_token);
+            let app = Router::new()
+                .route(
+                    "/ws",
+                    get(|auth: crate::mw::auth::AuthUser| async move {
+                        if auth.auth_method == AuthMethod::AccessToken {
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::OK
+                        }
+                    }),
+                )
+                .with_state(state.clone())
+                .layer(middleware::from_fn_with_state(
+                    state,
+                    browser_csrf_middleware,
+                ));
+            for trusted_origin in [false, true] {
+                for authorization in [
+                    None,
+                    Some(bearer.as_str()),
+                    Some("Bearer invalid-token"),
+                    Some("Basic ignored"),
+                ] {
+                    let mut request = Request::builder()
+                        .uri("/ws")
+                        .header(header::UPGRADE, "websocket")
+                        .header(header::COOKIE, &cookie);
+                    if trusted_origin {
+                        request = request.header(header::ORIGIN, "https://browser.example.test");
+                    }
+                    if let Some(authorization) = authorization {
+                        request = request.header(header::AUTHORIZATION, authorization);
+                    }
+                    let response = app
+                        .clone()
+                        .oneshot(request.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    let expected = match authorization {
+                        Some("Bearer invalid-token") => StatusCode::UNAUTHORIZED,
+                        Some(value) if value == bearer => StatusCode::NO_CONTENT,
+                        _ if trusted_origin => StatusCode::OK,
+                        _ => StatusCode::FORBIDDEN,
+                    };
+                    assert_eq!(
+                        response.status(),
+                        expected,
+                        "isolated={isolated}, trusted_origin={trusted_origin}"
+                    );
+                }
+            }
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn isolated_upgrades_and_continuation_forms_enforce_exact_browser_origin() {
+        use tower::ServiceExt;
+        let mut state = crate::test_utils::test_app_state_no_db().await;
+        state.config.browser_sso.isolated_cookies = true;
+        state.config.frontend_url = "https://nyxid.example".into();
+        state.config.csrf_trusted_origins = vec!["https://tenant.nyxid.example".into()];
+        let path = "/api/v1/providers/callback/continuation/id/confirm";
+        let app = axum::Router::new()
+            .route("/ws", axum::routing::get(|| async {}))
+            .route(path, axum::routing::post(|| async {}))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                browser_csrf_middleware,
+            ));
+        for origin in [
+            None,
+            Some("https://tenant.nyxid.example"),
+            Some("https://nyxid.example"),
+        ] {
+            let mut request = Request::builder()
+                .uri("/ws")
+                .header(header::UPGRADE, "websocket")
+                .header(header::COOKIE, "__Host-nyx_session=proof");
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status().is_success(),
+                origin == Some("https://nyxid.example")
+            );
+        }
+        for site in ["same-origin", "same-site", "cross-site"] {
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::COOKIE, "__Host-nyx_session=proof")
+                .header(header::ORIGIN, "null")
+                .header("sec-fetch-site", site)
+                .header("sec-fetch-mode", "navigate")
+                .header("sec-fetch-dest", "document")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone()
+                    .oneshot(request)
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success(),
+                site == "same-origin"
+            );
+        }
+        for origin in [
+            None,
+            Some("https://tenant.nyxid.example"),
+            Some("https://nyxid.example"),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(origin) = origin {
+                headers.insert(header::ORIGIN, origin.parse().unwrap());
+            }
+            assert_eq!(
+                check_websocket_origin(&state.config, &AuthMethod::Session, &headers).is_ok(),
+                origin == Some("https://nyxid.example")
+            );
+            assert!(check_websocket_origin(&state.config, &AuthMethod::ApiKey, &headers).is_ok());
+        }
+        for (name, value) in [
+            ("origin", "https://tenant.nyxid.example"),
+            ("referer", "https://tenant.nyxid.example/home"),
+            ("sec-fetch-site", "same-site"),
+        ] {
+            let request = Request::builder()
+                .header(name, value)
+                .body(Body::empty())
+                .unwrap();
+            assert!(check_proxy_navigation(&state.config, &AuthMethod::Session, &request).is_err());
+        }
+        let request = Request::new(Body::empty());
+        assert!(check_proxy_navigation(&state.config, &AuthMethod::Session, &request).is_err());
+        for site in ["none", "same-origin"] {
+            let request = Request::builder()
+                .header("sec-fetch-site", site)
+                .body(Body::empty())
+                .unwrap();
+            assert!(check_proxy_navigation(&state.config, &AuthMethod::Session, &request).is_ok());
+        }
+    }
 
     #[tokio::test]
     async fn domain_alias_csrf_only_trusts_explicit_browser_origins() {
@@ -309,22 +669,30 @@ mod tests {
     }
 
     #[test]
+    fn connector_csrf_exemption_is_limited_to_the_external_callback() {
+        assert!(is_provider_callback_path("/api/v1/providers/callback"));
+        assert!(!is_provider_callback_path(
+            "/api/v1/providers/callback/continuation/id/confirm"
+        ));
+    }
+
+    #[test]
     fn social_callback_path_is_exempt() {
-        assert!(is_social_callback_path(
+        assert!(is_provider_callback_path(
             "/api/v1/auth/social/apple/callback"
         ));
-        assert!(is_social_callback_path(
+        assert!(is_provider_callback_path(
             "/api/v1/auth/social/google/callback"
         ));
-        assert!(!is_social_callback_path("/api/v1/auth/social/google"));
+        assert!(!is_provider_callback_path("/api/v1/auth/social/google"));
     }
 
     #[test]
     fn social_callback_exemption_requires_exact_prefix_and_suffix_shape() {
-        assert!(!is_social_callback_path(
+        assert!(!is_provider_callback_path(
             "/api/v1/auth/social/google/callback/extra"
         ));
-        assert!(!is_social_callback_path("/auth/social/google/callback"));
+        assert!(!is_provider_callback_path("/auth/social/google/callback"));
     }
 
     #[test]
@@ -334,14 +702,14 @@ mod tests {
             header::COOKIE,
             "theme=dark; nyx_session=abc123".parse().unwrap(),
         );
-        assert!(has_browser_auth_cookie(&headers));
+        assert!(has_browser_auth_cookie(&headers, false));
 
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
             "nyx_access_token=jwt; other=value".parse().unwrap(),
         );
-        assert!(has_browser_auth_cookie(&headers));
+        assert!(has_browser_auth_cookie(&headers, false));
     }
 
     #[test]
@@ -351,7 +719,7 @@ mod tests {
             header::COOKIE,
             "nyx_session_extra=abc; flag; other=value".parse().unwrap(),
         );
-        assert!(!has_browser_auth_cookie(&headers));
+        assert!(!has_browser_auth_cookie(&headers, false));
     }
 
     #[test]
@@ -360,7 +728,7 @@ mod tests {
         headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
 
         assert!(!looks_like_browser_request(&headers));
-        assert!(!has_browser_auth_cookie(&headers));
+        assert!(!has_browser_auth_cookie(&headers, false));
     }
 
     #[test]
@@ -375,7 +743,7 @@ mod tests {
         headers.insert(header::AUTHORIZATION, "Bearer oauth-token".parse().unwrap());
 
         assert!(looks_like_browser_request(&headers));
-        assert!(!has_browser_auth_cookie(&headers));
+        assert!(!has_browser_auth_cookie(&headers, false));
         // No auth cookies → CSRF middleware skips → request proceeds
     }
 
@@ -385,7 +753,7 @@ mod tests {
         headers.insert("x-api-key", "nyx_k_test".parse().unwrap());
 
         assert!(!looks_like_browser_request(&headers));
-        assert!(!has_browser_auth_cookie(&headers));
+        assert!(!has_browser_auth_cookie(&headers, false));
     }
 
     #[test]

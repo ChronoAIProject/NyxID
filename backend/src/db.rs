@@ -1,4 +1,7 @@
 mod pool_monitor;
+mod session_cursor;
+
+pub(crate) use session_cursor::{next_document, read_documents};
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -71,9 +74,16 @@ pub type DbHandle = Database;
 /// Parses the connection string, configures the connection pool, verifies
 /// connectivity and transaction support without writing application data.
 pub async fn create_connection(config: &AppConfig) -> Result<DbHandle, mongodb::error::Error> {
-    let mut client_options = ClientOptions::parse(&config.database_url).await?;
+    create_connection_with_url(&config.database_url, config.database_max_connections).await
+}
 
-    client_options.max_pool_size = Some(config.database_max_connections);
+pub(crate) async fn create_connection_with_url(
+    database_url: &str,
+    max_pool_size: u32,
+) -> Result<DbHandle, mongodb::error::Error> {
+    let mut client_options = ClientOptions::parse(database_url).await?;
+
+    client_options.max_pool_size = Some(max_pool_size);
     client_options.min_pool_size = Some(2);
     client_options.connect_timeout = Some(Duration::from_secs(10));
     client_options.server_selection_timeout = Some(Duration::from_secs(10));
@@ -221,6 +231,7 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> 
         .create_indexes(crate::services::assistant_cma_slot_audit::indexes())
         .await?;
     crate::services::crash_report_service::ensure_indexes(db).await?;
+    crate::services::channel_guest_access::ensure_indexes(db).await?;
     db.collection::<bson::Document>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
         .create_indexes(crate::services::assistant_cma_sandbox_service::indexes())
         .await?;
@@ -238,6 +249,8 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> 
         )
         .await?;
     ensure_lark_base_write_indexes(db).await?;
+    ensure_zoho_lark_transfer_indexes(db).await?;
+    ensure_image_publication_indexes(db).await?;
     db.collection::<crate::models::assistant_skill_draft_attempt::AssistantSkillDraftAttempt>(
         crate::models::assistant_skill_draft_attempt::COLLECTION_NAME,
     )
@@ -301,6 +314,62 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> 
     Ok(())
 }
 
+pub(crate) async fn ensure_image_publication_indexes(
+    db: &Database,
+) -> Result<(), mongodb::error::Error> {
+    let indexes = [
+        IndexModel::builder()
+            .keys(doc! {"key": 1})
+            .options(IndexOptions::builder().unique(true).build())
+            .build(),
+        IndexModel::builder()
+            .keys(doc! {"user_id": 1, "conversation_id": 1})
+            .build(),
+        IndexModel::builder()
+            .keys(doc! {"state": 1, "lease_until": 1})
+            .build(),
+    ];
+    db.collection::<Document>(crate::models::image_publication::COLLECTION_NAME)
+        .create_indexes(indexes)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn ensure_zoho_lark_transfer_indexes(
+    db: &Database,
+) -> Result<(), mongodb::error::Error> {
+    db.collection::<Document>(crate::models::zoho_lark_transfer::COLLECTION_NAME)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"user_id":1, "scope_key":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    let rows = db.collection::<Document>(crate::models::zoho_lark_transfer::COLLECTION_NAME);
+    rows.create_index(
+        IndexModel::builder()
+            .keys(doc! {"user_id":1,"resource_key":1})
+            .options(
+                IndexOptions::builder()
+                    .unique(true)
+                    .partial_filter_expression(doc! {"resource_key":{"$type":"string"}})
+                    .build(),
+            )
+            .build(),
+    )
+    .await?;
+    // Non-unique raw lookup: distinct proven provider realms may share IDs.
+    rows.create_index(
+        IndexModel::builder()
+            .keys(doc! {"user_id":1,"scope.account_id":1,"scope.message_id":1,
+            "scope.attachment_id":1,"scope.destination_folder_token":1})
+            .build(),
+    )
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn ensure_lark_base_write_indexes(
     db: &Database,
 ) -> Result<(), mongodb::error::Error> {
@@ -358,12 +427,23 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
             IndexModel::builder().keys(doc! {"kind":1,"status":1,"until":1}).build(),
         ]).await?;
     db.collection::<Document>(crate::models::nyxbot_channel::EVENTS_COLLECTION_NAME)
-        .create_index(
+        .create_indexes([
             IndexModel::builder()
                 .keys(doc! {"guest_setup_deadline":1})
                 .options(IndexOptions::builder().sparse(true).build())
                 .build(),
-        )
+            IndexModel::builder()
+                .keys(doc! { "accepted_answer.due": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .name("nyxbot_events_accepted_answer_due_v1".to_owned())
+                        .partial_filter_expression(
+                            doc! { "accepted_answer.due": { "$type": "date" } },
+                        )
+                        .build(),
+                )
+                .build(),
+        ])
         .await?;
     db.collection::<Document>("assistant_conversations")
         .create_index(
@@ -406,14 +486,7 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
                 .build(),
         )
         .await?;
-    db.collection::<Document>("assistant_attachments")
-        .create_index(
-            IndexModel::builder()
-                .keys(doc! {"parent_attachment_id": 1, "chunk_index": 1})
-                .options(IndexOptions::builder().unique(true).sparse(true).build())
-                .build(),
-        )
-        .await?;
+    crate::services::assistant_upload_service::pdf_vision::ensure_indexes(db).await?;
     Box::pin(crate::services::assistant_upload_retention::ensure_indexes(
         db,
     ))
@@ -424,6 +497,7 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
     crate::services::security_effect_service::ensure_indexes(db).await?;
     crate::services::node_credential_delivery::ensure_indexes(db).await?;
     crate::services::catalog_skill_service::ensure_indexes(db).await?;
+    crate::services::skill_template_catalog_service::ensure_indexes(db).await?;
     crate::services::assistant_nyxagent::ensure_indexes(db).await?;
     crate::services::assistant_notification_service::ensure_indexes(db).await?;
     crate::services::cma_session_origin::ensure_indexes(db).await?;
@@ -754,6 +828,18 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
                 .build(),
         )
         .build();
+    let invite_flows = db.collection::<crate::models::social_invite_flow::SocialInviteFlow>(
+        crate::models::social_invite_flow::COLLECTION_NAME,
+    );
+    invite_flows.create_index(expiry.clone()).await?;
+    invite_flows
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"state_hash": 1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
     mobile_flows.create_index(expiry.clone()).await?;
     mobile_deliveries.create_index(expiry).await?;
     mobile_flows
@@ -1748,6 +1834,10 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
                 .build(),
         )
         .await?;
+    crate::services::execution_permission_dispatch::proposals::ensure_owner_continuation_indexes(
+        db,
+    )
+    .await?;
     // ── approval_grants ──
     let approval_grants = db.collection::<mongodb::bson::Document>("approval_grants");
     approval_grants
@@ -1800,6 +1890,18 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
     .await?;
     sac.create_index(IndexModel::builder().keys(doc! { "user_id": 1 }).build())
         .await?;
+
+    sac.create_index(
+        IndexModel::builder()
+            .keys(doc! {"approver_grants_pending": 1})
+            .options(
+                IndexOptions::builder()
+                    .partial_filter_expression(doc! {"approver_grants_pending": true})
+                    .build(),
+            )
+            .build(),
+    )
+    .await?;
 
     // ── user_provider_credentials ──
     let user_creds = db.collection::<mongodb::bson::Document>("user_provider_credentials");
@@ -2996,9 +3098,52 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         )
         .await?;
 
+    crate::services::openclaw_channel_service::ensure_mapping_index(db).await?;
+
     // ── channel_bots ──
+    db.collection::<mongodb::bson::Document>(crate::models::channel_guest_policy::COLLECTION_NAME)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"bot_id": 1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    db.collection::<mongodb::bson::Document>(
+        crate::models::channel_guest_setup::GuestSetup::COLLECTION_NAME,
+    )
+    .create_index(IndexModel::builder().keys(doc! {"owner_id": 1}).build())
+    .await?;
     crate::services::telegram_new_service::ensure_indexes(db).await?;
     let channel_bots = db.collection::<mongodb::bson::Document>("channel_bots");
+    channel_bots
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"channel_guest_purge_before_ownership":1,"_id":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(
+                            doc! {"channel_guest_purge_before_ownership":{"$gt":0_i64}},
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    channel_bots
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"is_active":1,"channel_guest_data_present":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(
+                            doc! {"is_active":false,"channel_guest_data_present":true},
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
     crate::services::channel_adapters::aurinko::ensure_indexes(db).await?;
 
     channel_bots
@@ -3020,6 +3165,15 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         .create_index(
             IndexModel::builder()
                 .keys(doc! { "platform": 1, "is_active": 1, "status": 1, "last_polled_at": 1 })
+                .build(),
+        )
+        .await?;
+
+    // Shared signing migrations traverse all dependent bots, including inactive ones.
+    channel_bots
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"platform":1,"credential_source":1,"_id":1})
                 .build(),
         )
         .await?;
@@ -3182,6 +3336,7 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         .await?;
 
     crate::services::channel_reply_delivery::ensure_indexes(db).await?;
+    crate::services::channel_meta_service::ensure_indexes(db).await?;
     crate::services::channel_text_delivery::ensure_indexes(db).await?;
 
     // ── reply_token_uses ──
@@ -3319,6 +3474,42 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
     crate::services::shared_agent_service::ensure_indexes(db).await?;
     crate::services::org_channel_service::ensure_indexes(db).await?;
 
+    let transfers =
+        db.collection::<Document>(crate::models::ownership_transfer::PENDING_COLLECTION_NAME);
+    for field in [
+        "actor_user_id",
+        "previous_owner_user_id",
+        "new_owner_user_id",
+    ] {
+        transfers
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field: 1, "expires_at":1})
+                    .build(),
+            )
+            .await?;
+    }
+    transfers
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"invitation_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    transfers
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"expires_at":1})
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(std::time::Duration::ZERO)
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+
     // ── org_invites ──
     let org_invites = db.collection::<Document>("org_invites");
     org_invites
@@ -3353,6 +3544,34 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         .create_index(
             IndexModel::builder()
                 .keys(doc! {"org_user_id":1, "created_by":1, "redeemed_at":1, "expires_at":1})
+                .build(),
+        )
+        .await?;
+
+    for field in [
+        "targeted.recipient.user_id",
+        "targeted.recipient.verified_email",
+        "targeted.issuer_id",
+    ] {
+        org_invites
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field: 1, "redeemed_at": 1, "expires_at": 1})
+                    .build(),
+            )
+            .await?;
+    }
+    org_invites
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"expires_at": 1})
+                .options(
+                    IndexOptions::builder()
+                        .name("targeted_invite_expiry".to_owned())
+                        .expire_after(std::time::Duration::ZERO)
+                        .partial_filter_expression(doc! {"targeted": {"$exists": true}})
+                        .build(),
+                )
                 .build(),
         )
         .await?;
@@ -3648,6 +3867,54 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         )
         .await?;
 
+    db.collection::<Document>(crate::models::billing_profile::COLLECTION_NAME)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"owner_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(crate::models::billing_fx::RATES)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"base_currency":1,"quote_currency":1,"effective_date":1})
+                .options(
+                    IndexOptions::builder()
+                        .unique(true)
+                        .partial_filter_expression(doc! {"automatic":true})
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(crate::models::billing_fx::SNAPSHOTS)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"lago_invoice_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(crate::models::billing_fx::SNAPSHOTS)
+        .create_index(IndexModel::builder().keys(doc! {"owner_id":1}).build())
+        .await?;
+    let setups = db.collection::<Document>(crate::models::billing_wallet_setup::COLLECTION_NAME);
+    setups
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"owner_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    setups
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"next_attempt_at":1,"_id":1})
+                .build(),
+        )
+        .await?;
     // ── billing_wallet ──
     let billing_wallet = db.collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME);
     billing_wallet
@@ -3678,6 +3945,29 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         )
         .await?;
 
+    billing_wallet.create_index(
+        IndexModel::builder()
+            .keys(doc! {"stripe_enrollment.stripe_account_id": 1, "stripe_enrollment.last_verification_attempt": 1, "_id": 1})
+            .options(IndexOptions::builder()
+                .partial_filter_expression(doc! {"stripe_enrollment.stripe_account_id": {"$type": "string"}})
+                .build())
+            .build(),
+    ).await?;
+    billing_wallet
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"stripe_enrollment.plan_code": 1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(
+                            doc! {"stripe_enrollment.plan_code": {"$type": "string"}},
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+
     // ── billing_topup_sessions ──
     let billing_topup_sessions = db.collection::<Document>(BILLING_TOPUP_SESSIONS);
     billing_topup_sessions
@@ -3703,6 +3993,40 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         .create_index(
             IndexModel::builder()
                 .keys(doc! { "owner_id": 1, "created_at": -1 })
+                .build(),
+        )
+        .await?;
+
+    for field in [
+        "stripe_purchase.checkout_session_id",
+        "stripe_purchase.payment_intent_id",
+        "stripe_purchase.used_reversal_decision_ids",
+    ] {
+        billing_topup_sessions
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field: 1})
+                    .options(
+                        IndexOptions::builder()
+                            .unique(true)
+                            .partial_filter_expression(doc! {field: {"$type": "string"}})
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+    }
+    billing_topup_sessions
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"stripe_purchase.account_id": 1, "updated_at": 1, "_id": 1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(
+                            doc! {"stripe_purchase.account_id": {"$type": "string"}},
+                        )
+                        .build(),
+                )
                 .build(),
         )
         .await?;
@@ -3785,6 +4109,90 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
                 )
                 .build(),
         )
+        .await?;
+
+    credit_grants
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"transfer_origin.source_grant_id":1})
+                .options(IndexOptions::builder().sparse(true).build())
+                .build(),
+        )
+        .await?;
+    let transfers =
+        db.collection::<Document>(crate::models::billing_credit_transfer::COLLECTION_NAME);
+    transfers
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"actor_user_id":1,"idempotency_key":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"source_owner_id":1,"created_at":-1,"_id":-1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"destination_owner_id":1,"created_at":-1,"_id":-1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"status":1,"lease_until":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"funding_link_id":1,"created_at":-1})
+                .build(),
+        ])
+        .await?;
+
+    db.collection::<Document>(crate::models::billing_transferred_purchase_lot::COLLECTION_NAME)
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"owner_id":1,"expires_at":1,"_id":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"source_owner_id":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"dest_lago_txn_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder().keys(doc! {"transfer_id":1}).build(),
+            IndexModel::builder()
+                .keys(doc! {"expiry_blocked_at":1})
+                .build(),
+        ])
+        .await?;
+
+    db.collection::<Document>(crate::models::billing_funding_link::COLLECTION_NAME)
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"org_id":1,"updated_at":-1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"org_id":1})
+                .options(
+                    IndexOptions::builder()
+                        .unique(true)
+                        .partial_filter_expression(doc! {"status":{"$in":["active","paused"]}})
+                        .build(),
+                )
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"org_id":1,"donor_user_id":1})
+                .options(
+                    IndexOptions::builder()
+                        .unique(true)
+                        .partial_filter_expression(
+                            doc! {"status":{"$in":["pending_org_approval","active","paused"]}},
+                        )
+                        .build(),
+                )
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"donor_user_id":1,"updated_at":-1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"status":1,"last_attempt_at":1})
+                .build(),
+        ])
         .await?;
 
     // ── credit_schedules / credit_schedule_periods ──
@@ -4417,7 +4825,7 @@ fn is_duplicate_key_error_including_commands(error: &mongodb::error::Error) -> b
 
 /// Name of the `schema_migrations` collection used to track one-off
 /// data migrations that are too expensive to replay on every boot.
-const SCHEMA_MIGRATIONS: &str = "schema_migrations";
+pub(crate) const SCHEMA_MIGRATIONS: &str = "schema_migrations";
 
 /// Migration marker id for `purge_legacy_channel_message_content`.
 const PURGE_CHANNEL_MESSAGE_CONTENT_MIGRATION: &str = "purge_channel_message_content_v1";

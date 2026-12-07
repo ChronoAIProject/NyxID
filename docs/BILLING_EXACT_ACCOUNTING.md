@@ -64,6 +64,10 @@ reconcile pass, one hour between attempts); the final quantity is preserved.
 Provider-delivery dead letters whose money settlement has completed are separate.
 
 Ordinary forwarding records the API process generation in its existing write.
+Fresh ordinary proxy, LLM gateway/provider, MCP and SSH-exec requests carry a
+shared in-process hold lease. Its last owner records database-time
+`forwarded_owner.exited_at`, fenced to that generation, when forwarded work ends
+without a durable final outcome. Every stream task retains its lease clone.
 The registry records database-time registration before serving and retains that
 time across heartbeats. Integrity classifies forwarded unfinished requests by
 ownership, final evidence and recovery protocol, with bounded row/request counts
@@ -84,12 +88,19 @@ provides a conservative hold-less lower bound. Overlapping funding and returned
 holds can undercount it. No payloads are read for that count.
 
 
-Ordinary unknown forwarded work with a positive reservation is ended only after its owning process generation
-is absent beyond the registry window and margin. Legacy work additionally predates
+Ordinary unknown forwarded work with a positive reservation is ended after its
+owning task records exit, or after its owning process generation is absent beyond
+the registry window and margin. Eligible ingresses include proxy, LLM gateway/provider,
+MCP, SSH exec, SSH tunnel and SSH web terminal. Tunnel/terminal sessions use only
+generation-death recovery; they do not arm the task lease. Legacy work additionally predates
 every live registration by an hour. Final quantities, final checkpoints and durable
-intents recover first; tagged pool/Realtime, managed/certified execution, runtime
-retain their own exits. A terminal transaction competes with the real
-finalizer and records a chained metadata audit; ordinary settlement then returns
+intents recover first; tagged pool/Realtime, managed/certified execution, runtime,
+voice and channel lifecycles retain their dedicated exits. The task-exit path
+promotes a final checkpoint immediately before considering unknown usage; an
+unresolved final checkpoint is never waived. A final checkpoint that wins the
+terminal race is promoted without the stale cutoff. A terminal transaction competes with the real
+finalizer and records a chained metadata audit with `exit_cause` equal to
+`owner_task_exited` or `owner_generation_absent`; ordinary settlement then returns
 unused holds. `stuck_requests::policy::unknown_consumption_policy` is the single
 charging choice: the default final zero waives genuinely unknown consumption.
 The owner chose this rule on 2026-11-15: settle recorded final usage, charge nothing
@@ -122,9 +133,12 @@ quantity, or an exactly recoverable old reservation, and leaves ambiguous old
 estimates unresolved. A paused owner
 that resumes after losing the terminal race cannot charge again; its unrecorded
 consumption may be waived. Healthy streams retain ownership without a new lifetime
-limit. Old replicas ignore the additive ownership/estimate fields and respect the
-existing terminal status; rollback needs no data conversion or operator step.
+limit. Task exit competes through the same terminal fence. Old replicas ignore
+the additive ownership/estimate fields, wait for generation death and respect the
+existing terminal status; rollback needs no migration, data conversion or operator
+step.
 
+The task-exit path publishes immediately; the sweep is its durable backstop.
 The sweep rotates wallet, grant and allowance candidate indexes, at most 100 rows
 and 50 requests in five seconds per pass, with a durable cursor per source.
 Once a held request is selected, its existing terminal transaction closes all
@@ -182,6 +196,19 @@ retry either observes the entire committed split or recomputes both together.
 A worker that outlives its claim returns the committed wallet share together
 with its committed Lago quantity, never its stale computed share.
 
+### Owner usage windows and exact group totals
+
+Owner usage groups sum the same exact credit values as the billing rows.
+`credits` is the known subtotal and `unpriced_rows` counts detail rows with an
+unknown price. Model requests, input, cached input, output and tool calls use
+the primary platform event. Every settled component, resale and orchestration
+row still contributes its own charge. The raw owner and creation-time index
+bounds explicit reads. New detailed requests accept up to 10,000 grouped raw
+rows and return a range error above the cap. Historical explicit windows read full UTC hours from permanent totals and
+partial boundary hours from retained meters. When part of a boundary hour has
+expired, the server requests an hour-aligned boundary. A permanent row has no turn
+or schedule association. The existing relative periods remain available.
+
 ### Allocation-local service ceilings and reclaim
 
 An allocation remains one `CreditGrant` and one journal account. Optional disjoint `service_limits` contain server-resolved catalog IDs, compatibility slugs, a stable key, and exact `limit`, `consumed`, and `reserved` Decimal128 credit counters. A shared total of 10,000 with Twitter up to 500 and OpenAI+Anthropic up to 300 does not earmark 800 credits: unspecified eligible services may use the shared total. Other allocations and purchased credits fund excess independently. Canonical IDs take precedence over slugs; a historical user-connection ID is not treated as a catalog identity. Missing policy fields mean uncapped, not pending reclaim.
@@ -190,7 +217,25 @@ Ordinary and durable public/pool/managed admission commit total/rule holds, allo
 
 `revoke_requested_at` immediately fences new holds and unreserved extra usage. Existing holds and acquired durable locks finish. Finalization requires zero reservations and no resource lock, atomically captures exact remaining value as `terminal_amount`, and confirms the existing balanced `grant-revoked:{id}` journal movement once. Release, settlement and reconciliation retry it. Reclaim never debits another allocation or wallet. Expiry uses its own terminal movement and remains distinct from reclaim. Effective `held` includes unapplied extra lock commitments; raw `reserved` fields remain unchanged, including per-rule responses.
 
-Resource lock acquisition checks durable operation history and writes the usage row under its immutable invocation claim in the same transaction. Takeover drains locks for the usage, including exhausted resources, before recomputing coverage. Allowance and grant coverage comes from recorded histories, so a competing consumer reducing an extra operation cannot reduce wallet funding incorrectly. New admissions cannot create a hold without recoverable usage intent. Never-forwarded cancellation and abandonment commit the terminal meter transition and exact tax-inclusive wallet hold release in one transaction; benefit release then resumes through its existing operation locks and history. Old binaries retain the separate-write release gap during rollout or rollback. The account runner also compares reservation counters with live meter holds; it returns a persistent, unlocked wallet excess after two unchanged scheduled observations as described below.
+Resource lock acquisition checks durable operation history and writes the usage row under its immutable invocation claim in the same transaction. Takeover drains locks for the usage, including exhausted resources, before recomputing coverage. Allowance and grant coverage comes from recorded histories, so a competing consumer reducing an extra operation cannot reduce wallet funding incorrectly. New admissions cannot create a hold without recoverable usage intent. Dropping the last request owner before forwarding releases its hold immediately;
+the abandonment sweep remains the backstop. Never-forwarded cancellation and abandonment commit the terminal meter transition and exact tax-inclusive wallet hold release in one transaction; benefit release then resumes through its existing operation locks and history. Old binaries retain the separate-write release gap during rollout or rollback. The account runner also compares reservation counters with live meter holds; it returns a persistent, unlocked wallet excess after two unchanged scheduled observations as described below.
+
+Within one process, a fair queue sequences admission and wallet posting for the
+same wallet; different wallets and benefit settlement proceed independently. Queued callers hold no new
+financial claim, cancellation removes their participation, and the last
+participant removes the in-memory slot. Persisted resource locks and invocation
+fences remain authoritative across replicas and all other balance writers.
+
+After local queue admission, wallet, grant and allowance settlement-lock contention use a bounded
+1.5-second wait budget starting at the first contention result, with at
+most 16 attempts and jittered 5..80 ms backoff, helping existing operations before
+retrying. Active wallet locks continue to exclude other balance writers.
+Successful wallet helpers retry acquisition immediately within the same limits.
+Aborted-snapshot retries inside the driver also back off before reading again;
+successful first attempts add no sleep or database command. In-flight operations
+finish under their existing database timeouts. Expected
+recovery waits do not consume settlement attempts or cause dead-letter status; exhausted
+admission contention retains its existing retryable 409 response.
 
 Optional actor-scoped UUID submission keys freeze exact payloads and recipient/policy snapshots. Deterministic per-recipient IDs resume partial/concurrent retries without resetting spent, held or reclaimed state; a changed payload conflicts. Schedule periods preserve their existing deterministic identities, recipient cutoffs and frozen policies; every issuance gets fresh counters. Sparse pause/note edits do not re-resolve unchanged rules after catalog retirement.
 
@@ -899,3 +944,72 @@ retention and are never discarded while unsettled. Every executing replica must
 support the typed lane before exposure is enabled; its observed-support
 readiness converges automatically without roster/drain declarations. Independent
 billing migration and rollback requirements above remain unchanged.
+support the typed lane before exposure is enabled; use the existing security
+readiness roster and drain controls, not a new environment variable.
+
+## Organization credit funding
+
+Personal account holders who actively belong to an organization may contribute
+eligible unheld credits. Grant transfers use a single MongoDB majority
+transaction for both grant accounts, the receipt, the exact journal posting,
+and account checkpoints. Issuers explicitly opt in through
+`allow_org_transfer`, with a legacy default of false. Organization-member
+grants may only fund one of the issuing target organizations. Recurring grants
+freeze the policy at period creation. Full transfers of grants with service
+ceilings rebase remaining rule capacity, preserving exhausted rules. Original
+expiration and issuer reclaim cascade to transferred children, including when
+the parent has no remaining balance.
+
+Purchased transfers require the versioned Lago atomic wallet transfer and
+targeted expiry extension. An unavailable or unsupported atomic capability
+returns HTTP 501, `credit_transfer_unsupported` (code `13600`).
+The immutable operation is held in both NyxID
+wallets before dispatch. Source availability subtracts the transfer hold.
+Completion posts a balanced wallet-to-wallet journal movement and preserves
+each purchase fragment's settlement date. Provider snapshots are fenced while
+transfer locks are present and refreshed after completion. Received purchased
+funds remain wallet-funded for usage taxation. The provider rejects a
+wallet-wide expiry, untraceable purchase histories, and fractional amounts
+that cannot round-trip through the cent boundary.
+
+A linked personal funding policy records donor consent and organization
+administrator acceptance. Automatic replenishment contributes through the
+same financial operations, bounded by exact per-contribution, lifetime and
+optional UTC period limits. Consent changes require renewed acceptance.
+Membership or account authority loss closes future contributions.
+
+See [the provider extension runbook](../integrations/lago-wallet-transfer/README.md)
+and [the implementation contract](plans/org-credit-funding.md).
+
+Multiple members may propose linked funding. Each donor may have one non-revoked link for an organization, and each organization may have only one active or paused sponsor. Administrators must disconnect that sponsor before accepting another donor.
+
+### Organization credit contributions in Billing
+
+An org administrator selects the organization in **Billing & Usage** (including
+the Assistant billing panel) to inspect its wallet, available funding and
+incoming contribution receipts. **Add credits** offers the existing hosted
+payment checkout, a transfer from eligible personal credits, and linked
+funding when organization credit funding is enabled. Existing hosted card and
+crypto payment paths retain their ordinary checkout behavior.
+
+Members can use **Contribute credits** and **Link my credits** on the
+organization detail page. They can review their own receipts and funding offers
+without access to the organization’s financial history or other donors’ offers.
+Viewers have neither contribution entry. An administrator must accept a member
+offer at its current consent revision before any automatic contributions can
+occur. Personal Billing shows outgoing receipts and linked organizations.
+
+The main feature is default-off (`experimental:org-credit-funding`). Purchased
+wallet credits require the pinned atomic extension deployed to Lago, and
+`LAGO_WALLET_TRANSFER_CAPABILITY=v1`. The service otherwise refuses purchased
+transfers and wallet-backed sponsorship. Transferable issuer grants require
+explicit issuer opt-in and serving readiness. Completed contributions belong
+to the organization.
+
+CLI users can inspect eligible sources with
+`nyxid billing transfer-sources --org <org>`, contribute via
+`nyxid billing transfer --to-org <org> --source grant --grant-id <id> --amount <exact>`,
+and list personal or authorized organization receipts with
+`nyxid billing transfers`. Funding offers are managed under
+`nyxid billing funding-link`; the acceptance command requires the donor's
+current consent revision.

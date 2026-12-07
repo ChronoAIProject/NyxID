@@ -2939,3 +2939,185 @@ async fn durable_wake_review_destroyed_during_admission_retires_member_request()
     server.abort();
     state.db.drop().await.unwrap();
 }
+
+/// Group members and the speaking agent of each message carry the stored
+/// avatar (or null, so clients derive the default).
+#[tokio::test]
+async fn group_members_and_messages_project_avatars() {
+    let (state, _, server) = setup("group_avatars").await;
+    let nyxbot = team::ensure_nyxbot(&state.db, OWNER).await.unwrap();
+    let researcher = researcher(&state).await;
+    state
+        .db
+        .collection::<mongodb::bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &researcher.id},
+            doc! {"$set": {"avatar": {"template":"face-v1","choices":{"head":"block","eyes":"happy","palette":"core-ocean"}}}},
+        )
+        .await
+        .unwrap();
+    let (_, Json(group)) = create_group(
+        State(state.clone()),
+        test_auth_user(OWNER),
+        Json(CreateGroupRequest {
+            collaboration: false,
+            org: None,
+            participant_user_ids: Vec::new(),
+            name: "avatars".into(),
+            member_agent_ids: vec![nyxbot.id.clone(), researcher.id.clone()],
+        }),
+    )
+    .await
+    .unwrap();
+    let Json(listed) = list_groups(State(state.clone()), test_auth_user(OWNER))
+        .await
+        .unwrap();
+    let members = listed["groups"][0]["members"].as_array().unwrap().clone();
+    let member = |id: &str| members.iter().find(|m| m["id"] == id).unwrap().clone();
+    assert_eq!(member(&researcher.id)["avatar"]["choices"]["head"], "block");
+    assert!(member(&nyxbot.id)["avatar"].is_null());
+    post(&state, OWNER, &group.id, "@researcher hi", None)
+        .await
+        .unwrap();
+    // The creation notice, the owner's message and the researcher's reply.
+    settled(&state, &group.id, 3).await;
+    let Json(page) = list_messages(
+        State(state.clone()),
+        test_auth_user(OWNER),
+        Path(group.id.clone()),
+        Query(MessagesQuery::default()),
+    )
+    .await
+    .unwrap();
+    let reply = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["agent"]["id"] == researcher.id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(reply["agent"]["avatar"]["choices"]["eyes"], "happy");
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn participant_delete_refuses_before_loading_or_cancelling_member_threads() {
+    use crate::models::org_membership::{COLLECTION_NAME as MEMBERS, OrgMembership, OrgRole};
+    use crate::models::user::User;
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let thread_reads = Arc::new(AtomicUsize::new(0));
+    let observed = thread_reads.clone();
+    let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+        "casa_group_delete_gate",
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Started(event) = event
+                && event.command.get_str("find").ok()
+                    == Some(crate::models::assistant_conversation::COLLECTION_NAME)
+                && event
+                    .command
+                    .get_document("filter")
+                    .is_ok_and(|filter| filter.contains_key("group_id"))
+            {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+        }),
+    )
+    .await;
+    let state = test_app_state(db.clone());
+    let org = Uuid::new_v4().to_string();
+    let participant = Uuid::new_v4().to_string();
+    db.collection::<User>(USERS)
+        .insert_many([
+            test_user(OWNER, UserType::Person),
+            test_user(&org, UserType::Org),
+            test_user(&participant, UserType::Person),
+        ])
+        .await
+        .unwrap();
+    for (id, role) in [
+        (OWNER, OrgRole::Admin),
+        (participant.as_str(), OrgRole::Member),
+    ] {
+        db.collection::<OrgMembership>(MEMBERS)
+            .insert_one(crate::test_utils::test_membership(&org, id, role, None))
+            .await
+            .unwrap();
+    }
+    crate::services::security_readiness_service::ready_test_replica(&db).await;
+    crate::services::feature_flag_service::set_platform_override(
+        &db,
+        "assistant:org-agents",
+        &crate::services::feature_flag_service::FlagTarget::Global,
+        true,
+        OWNER,
+    )
+    .await
+    .unwrap();
+    let agent = team::ensure_nyxbot(&db, OWNER).await.unwrap();
+    let group = groups::create(&db, OWNER, "Deletion gate", &[agent.id], "user")
+        .await
+        .unwrap();
+    db.collection::<AssistantGroup>(crate::models::assistant_group::COLLECTION_NAME).update_one(doc!{"_id":&group.id},doc!{"$set":{"user_id":&org,"created_by_user_id":OWNER,"participant_user_ids":[OWNER,&participant]}}).await.unwrap();
+    let access = crate::services::org_group_service::get(&db, &participant, &group.id, None)
+        .await
+        .unwrap();
+    assert_eq!(access.role(), "participant");
+    thread_reads.store(0, Ordering::SeqCst);
+    assert!(
+        delete_group(
+            State(state.clone()),
+            test_auth_user(&participant),
+            Path(group.id.clone())
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        thread_reads.load(Ordering::SeqCst),
+        0,
+        "no thread/async/machine cleanup may begin before manage authorization"
+    );
+    // Exercise the actual NyxBot dispatcher with the participant's personal key.
+    let participant_bot = team::ensure_nyxbot(&db, &participant).await.unwrap();
+    let thread = team::home_thread(&db, &state.encryption_keys, &participant_bot)
+        .await
+        .unwrap();
+    let chat = acks::for_key(&db, &participant, Some(&thread.credential_api_key_id))
+        .await
+        .unwrap()
+        .unwrap();
+    thread_reads.store(0, Ordering::SeqCst);
+    let (result, error) = super::super::assistant_team::execute_tool(
+        &state,
+        &chat,
+        "nyxid__delete_group",
+        &json!({"group":&group.id,"org":&org}),
+    )
+    .await;
+    assert!(error, "{result}");
+    assert_eq!(
+        thread_reads.load(Ordering::SeqCst),
+        0,
+        "tool cannot begin cleanup without manage authority"
+    );
+    assert!(
+        crate::services::org_group_service::get(&db, OWNER, &group.id, None)
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        delete_group(State(state), test_auth_user(OWNER), Path(group.id.clone()))
+            .await
+            .unwrap(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        db.collection::<AssistantGroup>(crate::models::assistant_group::COLLECTION_NAME)
+            .find_one(doc! {"_id":group.id})
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

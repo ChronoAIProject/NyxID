@@ -157,6 +157,11 @@ pub async fn set_my_credentials(
         .client_secret
         .as_deref()
         .filter(|value| !value.is_empty());
+    if crate::services::oauth_flow::is_public_oauth_client(&provider) && client_secret.is_some() {
+        return Err(AppError::ValidationError(
+            "Public OAuth clients cannot use a client secret".into(),
+        ));
+    }
 
     let cred = user_credentials_service::upsert_user_credentials(
         &state.db,
@@ -239,6 +244,10 @@ mod tests {
     fn test_provider(provider_id: &str, credential_mode: &str, is_active: bool) -> ProviderConfig {
         let now = chrono::Utc::now();
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: provider_id.to_string(),
             slug: format!("test-{}", &provider_id[..8]),

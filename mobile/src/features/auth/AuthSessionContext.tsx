@@ -20,7 +20,7 @@ import {
   capturePushLogout,
 } from "../../lib/notifications/pushNotifications";
 import { clearPendingApprovalRefreshSignal } from "../../lib/notifications/approvalRefreshSignal";
-import { getCurrentUserProfileRequest, refreshAccessTokenIfNeeded, setSessionInvalidationListener } from "../../lib/api/http";
+import { getCurrentUserProfileRequest, refreshAccessTokenIfNeeded, revokeSessionAfterLogout, setSessionInvalidationListener } from "../../lib/api/http";
 import { isEmailAllowed, ALLOWED_EMAILS } from "../../lib/env";
 import {
   identify as telemetryIdentify,
@@ -85,7 +85,8 @@ export function AuthSessionProvider({ children }: PropsWithChildren) {
       const push = await captureSignOutPush(session?.accessToken);
       // Rotation may finish during the bounded registration read. Use the
       // latest coordinator-owned pair, not the restore/sign-in snapshot.
-      push.accessToken = (peekStoredAuthSession() ?? session)?.accessToken;
+      const logoutSession = peekStoredAuthSession() ?? session;
+      push.accessToken = logoutSession?.accessToken;
       if (authSessionGeneration() !== expectedGeneration)
         throw Object.assign(new Error("auth_session_changed"), { name: "AbortError" });
       await clearStoredAuthSession();
@@ -102,8 +103,20 @@ export function AuthSessionProvider({ children }: PropsWithChildren) {
       setIsRestoring(false);
       // The durable tombstone owns success. Pending-unbind recovery and native
       // cleanup are independent and use the captured, old account credentials.
-      void deactivatePushOnLogout(push).catch((error) => {
-        if (__DEV__) console.warn("[push] post-sign-out cleanup failed", error);
+      void (async () => {
+        try {
+          await deactivatePushOnLogout(push);
+        } catch {
+          if (__DEV__) console.warn("[push] post-sign-out cleanup failed");
+        } finally {
+          // Push unbinding uses the captured old account first. Remote failure
+          // never restores local credentials or affects a replacement login.
+          if (logoutSession && !await revokeSessionAfterLogout(logoutSession)) {
+            if (__DEV__) console.warn("[auth] server sign-out could not be confirmed");
+          }
+        }
+      })().catch(() => {
+        if (__DEV__) console.warn("[auth] server sign-out could not be confirmed");
       });
     })();
     const flight = run.finally(() => { if (signOutFlight.current === flight) signOutFlight.current = null; });

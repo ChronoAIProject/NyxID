@@ -19,6 +19,7 @@ fn schedule_and_frozen_period_dtos_round_trip_target_provenance() {
         );
         let now = Utc::now();
         let schedule = CreditSchedule {
+            allow_org_transfer: false,
             service_limits: vec![],
             id: "schedule".into(),
             amount_credits: 10,
@@ -44,6 +45,7 @@ fn schedule_and_frozen_period_dtos_round_trip_target_provenance() {
             skipped_periods: 0,
         };
         let period = CreditSchedulePeriod {
+            allow_org_transfer: false,
             service_limits: Vec::new(),
             id: "period".into(),
             schedule_id: schedule.id.clone(),

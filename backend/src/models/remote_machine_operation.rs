@@ -113,6 +113,10 @@ pub struct MachineOperation {
     pub retry_count: i64,
     #[serde(default)]
     pub delete_retry: Option<DeleteRetryState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_refusal: Option<String>,
+    #[serde(default, with = "bson_datetime::optional")]
+    pub create_observation_until: Option<DateTime<Utc>>,
     #[serde(default, with = "bson_datetime::optional")]
     pub next_attempt_at: Option<DateTime<Utc>>,
     #[serde(default, with = "bson_datetime::optional")]
@@ -133,6 +137,8 @@ pub struct SafeMachineOperationView {
     pub state: OperationState,
     pub cleanup_state: CleanupState,
     pub retry_count: i64,
+    #[serde(default)]
+    pub create_retry_limit: Option<i64>,
     pub delete_retry_attempts: Option<i64>,
     pub delete_retry_limit: Option<i64>,
     pub delete_retry_stopped: bool,

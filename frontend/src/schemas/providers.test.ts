@@ -9,6 +9,52 @@ import {
   CREDENTIAL_MODES,
 } from "./providers";
 
+describe("public OAuth app configuration", () => {
+  const publicApp = {
+    name: "Xero",
+    slug: "xero",
+    provider_type: "oauth2",
+    credential_mode: "admin",
+    authorization_url: "https://login.xero.com/identity/connect/authorize",
+    token_url: "https://identity.xero.com/connect/token",
+    client_id: "public-client",
+    supports_pkce: true,
+    token_endpoint_auth_method: "none",
+  };
+
+  it("saves a PKCE app with its client ID and no secret", () => {
+    expect(createProviderSchema.safeParse(publicApp).success).toBe(true);
+    expect(updateProviderSchema.safeParse(publicApp).success).toBe(true);
+  });
+
+  it("accepts Admin or User public PKCE and keeps user-only configuration restricted", () => {
+    const both = { ...publicApp, credential_mode: "both" };
+    expect(createProviderSchema.safeParse(both).success).toBe(true);
+    expect(updateProviderSchema.safeParse(both).success).toBe(true);
+    expect(createProviderSchema.safeParse({ ...both, client_id: undefined }).success).toBe(true);
+    expect(updateProviderSchema.safeParse({ ...both, credential_mode: "user" }).success).toBe(false);
+    expect(updateProviderSchema.safeParse({ ...both, client_secret: "secret" }).success).toBe(false);
+    expect(updateProviderSchema.safeParse({ ...both, supports_pkce: false }).success).toBe(false);
+  });
+
+  it("preserves confidential-client validation and rejects a public-client secret or missing PKCE", () => {
+    expect(
+      createProviderSchema.safeParse({
+        ...publicApp,
+        token_endpoint_auth_method: "client_secret_basic",
+      }).success,
+    ).toBe(false);
+    expect(
+      createProviderSchema.safeParse({ ...publicApp, client_secret: "secret" })
+        .success,
+    ).toBe(false);
+    expect(
+      updateProviderSchema.safeParse({ ...publicApp, supports_pkce: false })
+        .success,
+    ).toBe(false);
+  });
+});
+
 describe("PROVIDER_TYPES", () => {
   it("contains expected types", () => {
     expect(PROVIDER_TYPES).toEqual([

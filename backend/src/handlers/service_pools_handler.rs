@@ -627,8 +627,24 @@ async fn inspect_pool_candidates(
     query: PoolCandidatesQuery,
     members_only: bool,
 ) -> AppResult<Json<PoolCandidatesResponse>> {
-    let allowed =
-        (!auth.allow_all_services).then(|| auth.allowed_service_ids.iter().cloned().collect());
+    let access =
+        org_service::resolve_owner_access(&state.db, &auth.user_id.to_string(), owner).await?;
+    if !access.can_read() {
+        return Err(AppError::NotFound("Service owner not found".into()));
+    }
+    let allowed = if !auth.allow_all_services {
+        Some(
+            auth.allowed_service_ids
+                .iter()
+                .filter(|id| access.allows_resource(id))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        access
+            .service_scope()
+            .map(|ids| ids.iter().cloned().collect())
+    };
     let nodes = (!auth.allow_all_nodes).then(|| auth.allowed_node_ids.iter().cloned().collect());
     let check_operation = query.check_operation.unwrap_or(true);
     let method = query.method.as_deref().unwrap_or("POST");

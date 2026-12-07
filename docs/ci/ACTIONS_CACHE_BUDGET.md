@@ -156,18 +156,22 @@ job conclusions. This returns roughly 37 GiB on the measured runner while
 preserving the compile-time 40 GiB swap capacity and runner-owned swap. A failed
 swap release leaves the active file intact and fails the non-blocking warm job.
 
-The warm workflow runs on main changes to Rust workspace sources, manifests,
-embedded inputs, build scripts, toolchain/configuration and CI workflows/actions,
-including backend-only pushes, and supports manual dispatch. It is non-blocking
-and cancels older warm runs on the same ref. Manual branch measurements do not
-cancel main warming.
-It covers ten separate lanes: ordinary and instrumented backend archives,
-clippy, three KMS feature variants, CLI tests (also used by wizard freshness),
-CLI coverage, permissions and backend image inputs. No lanes are combined. Saved graphs exclude compilation units not selected
-by the successful build; no test selection or compiled proof is removed. Tests compare runner, toolchain, cache-prefix
-mode, hashed environment inputs, and incremental save/restore keys for every
-reader/writer pair. Feature flags are resolved from a static mapping inside the
-build step, after cache restoration, so their environment does not change keys.
+The non-blocking warm workflow runs on matching pushes to `main` and `dev`
+and supports manual dispatch. A push to `dev` lets its running warmer finish.
+Concurrency is scoped to each ref.
+
+The warmer has separate lanes for the ordinary and instrumented backend archives,
+the two Clippy jobs, the three linked KMS variants, the raw AES KMS inventory,
+CLI tests (also used by wizard freshness), CLI coverage, permissions and backend
+image inputs. The `raw-aes-kms` lane runs the compiler inventory with two Cargo
+jobs. Its 65-minute budget includes cache restore, the check and cache saves.
+The nightly and manually dispatched full inventories read this lane. GitHub
+looks up caches in the run's ref and the default branch even when the job
+checks out `dev`.
+
+Tests compare the runner, toolchain, cache prefix, hashed environment and
+incremental save/restore keys for each reader and writer. Linked feature builds
+select their feature flags after cache restoration.
 
 Ordinary Rust checks are now event-insensitive and eligible for exact-tree gate
 reuse only after every expected job succeeds. Feature job names use the simple
@@ -184,10 +188,10 @@ still determine publication time even when Rust checks are reusable.
 Bounded incremental archives use the new `v1-rust-graph` prefix. Old
 `v0-rust-incremental` archives have no size bound and contain accumulated
 obsolete graphs; readers must not restore them under the new disk budget.
-Eight lanes retain graphs on dev: full and dev Clippy, three KMS variants, CLI tests, CLI coverage
-and permissions. Their dependency/workspace prefix stays `v1-rust-incremental`: native rustc paths
-and compiler flags are unchanged. Old main maintenance leaves the unknown new
-graph prefix alone but can still remove branch dependency entries until the
+Nine lanes retain graphs on dev, covering full and dev Clippy, the three linked
+KMS variants, the raw AES KMS inventory, CLI tests, CLI coverage and permissions.
+Their dependency/workspace caches use the `v1-rust-incremental` prefix.
+Old main maintenance leaves the unknown new graph prefix alone but can still remove branch dependency entries until the
 48-hour grace rule merges. There is no graph fallback to the old prefix.
 Obsolete graph generations are left to GitHub's seven-day unused eviction.
 Both backend archive lanes now compile without incremental and save only
@@ -221,7 +225,7 @@ Graph readers build with `CARGO_INCREMENTAL=0` on a miss or disk-guard skip.
 Policy logs include `reason=hit`, `miss`, `disk-guard` or `not-requested`.
 A disk-guard rejection fails a warm producer job before compilation, with an
 error annotation; warm jobs remain non-blocking for merges/releases. PR jobs
-continue without the graph. The seven graph producers keep incremental enabled
+continue without the graph. Graph producers keep incremental enabled
 on ordinary misses; the two archive jobs
 keep it disabled and do not produce unused graphs. A compiler OOM/kill or
 stale graph triggers one retry with the graphs removed and incremental off.

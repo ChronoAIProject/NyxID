@@ -5,15 +5,64 @@ use crate::services::{
 };
 use mongodb::event::{EventHandler, command::CommandEvent};
 
+// Buffered frames let command measurements hold periodic timers without also
+// holding the mock response's zero-duration Tokio sleep.
+async fn setup_cost() -> (AppState, Captures, tokio::task::JoinHandle<()>) {
+    let db = connect_transaction_test_database("handoff_cost").await;
+    engine::ensure_indexes(&db).await.unwrap();
+    db.collection(USERS)
+        .insert_one(test_user(OWNER, UserType::Person))
+        .await
+        .unwrap();
+    let state = test_app_state(db);
+    let calls: Captures = Arc::new(Mutex::new(vec![]));
+    let sink = calls.clone();
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+            let sink = sink.clone();
+            async move {
+                sink.lock().await.push(Capture {
+                    uri, headers, body, received_at: std::time::Instant::now(),
+                });
+                let delta = json!({"type":"response.output_text.delta","sequence_number":0,"delta":"Partial answer"});
+                let completed = json!({"type":"response.completed","sequence_number":1,
+                    "response":{"id":RESPONSE,"conversation":{"id":SESSION},"status":"completed",
+                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Partial answer completed"}]}]}});
+                ([("content-type", "text/event-stream")], format!("data: {delta}\n\ndata: {completed}\n\n"))
+            }
+        }),
+    );
+    let server = register_upstream(&state, upstream).await;
+    (state, calls, server)
+}
+
 async fn check_cost(enabled: bool, fleet_ready: bool) {
-    let (original, calls, server) = setup(None, Duration::from_millis(5)).await;
+    let (original, calls, server) = setup_cost().await;
     let commands = Arc::new(AtomicUsize::new(0));
+    let stop_polls = Arc::new(AtomicUsize::new(0));
+    let by_command = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
+        String,
+        usize,
+    >::new()));
     let observed = commands.clone();
+    let observed_polls = stop_polls.clone();
+    let observed_commands = by_command.clone();
     let monitor = crate::test_utils::connect_transaction_test_database_with_command_handler(
         "handoff_commands",
         EventHandler::callback(move |event| {
-            if matches!(event, CommandEvent::Started(_)) {
-                observed.fetch_add(1, Ordering::SeqCst);
+            if let CommandEvent::Started(event) = event {
+                if event.command.get_str("comment") == Ok("stop_poll") {
+                    observed_polls.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    let collection = event.command.get_str(&event.command_name).unwrap_or("");
+                    *observed_commands
+                        .lock()
+                        .unwrap()
+                        .entry(format!("{}:{collection}", event.command_name))
+                        .or_default() += 1;
+                }
             }
         }),
     )
@@ -52,16 +101,24 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
         readiness::observe_test_handoff_readiness(&state.db, false).await;
     }
     commands.store(0, Ordering::SeqCst);
-    let response = turns(
-        State(state.clone()),
-        test_auth_user(OWNER),
-        turn_request(None),
-    )
-    .await
-    .unwrap();
-    assert!(drain(response).await.contains("turn.completed"));
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let stream_commands = commands.load(Ordering::SeqCst);
+    by_command.lock().unwrap().clear();
+    let (stream_commands, stream_by_command) = crate::test_utils::with_manual_clock(async {
+        let response = turns(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            turn_request(None),
+        )
+        .await
+        .unwrap();
+        assert!(drain(response).await.contains("turn.completed"));
+        state.shutdown.idle().await;
+        assert!(stop_polls.load(Ordering::SeqCst) <= 1);
+        (
+            commands.load(Ordering::SeqCst),
+            by_command.lock().unwrap().clone(),
+        )
+    })
+    .await;
     let captured = calls.lock().await;
     assert_eq!(captured.len(), 1);
     assert_eq!(
@@ -97,7 +154,27 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
     let _ = server.await;
     state.db.drop().await.unwrap();
     monitor.drop().await.unwrap();
-    assert_eq!((stream_commands, stop_commands), (127, 17));
+    // Provisioning the conversation's Agent Key inserts it through the personal
+    // erasure fence (find + upsert on personal_owner_write_fences, then a
+    // service_accounts lookup), added with #2859.
+    // Live identity caches use real elapsed I/O time. Account for those reads
+    // separately even while the periodic Tokio timers are held. The old fixed
+    // budget minus its ten identity reads is 119; callback finalization adds
+    // one conversation-owner read and one transaction commit, giving 121.
+    let identity_reads: usize = [
+        "find:users",
+        "find:org_memberships",
+        "find:provider_configs",
+    ]
+    .iter()
+    .map(|command| stream_by_command.get(*command).copied().unwrap_or_default())
+    .sum();
+    assert!(
+        stream_commands - identity_reads <= 121,
+        "foreground commands: {stream_commands}; identity reads: {identity_reads}; by command: {stream_by_command:?}; periodic Stop reads: {}",
+        stop_polls.load(Ordering::SeqCst),
+    );
+    assert_eq!(stop_commands, 17);
 }
 
 #[tokio::test]

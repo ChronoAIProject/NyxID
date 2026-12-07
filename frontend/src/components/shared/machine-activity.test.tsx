@@ -13,6 +13,7 @@ import { MachineActivity } from "./machine-activity";
 import { MachineSharingBadge } from "./machine-isolation";
 import { OverlayLayer } from "@/components/ui/overlay-layer";
 import { api } from "@/lib/api-client";
+import { useAuthStore } from "@/stores/auth-store";
 vi.mock("@/lib/api-client", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/api-client")>(),
   api: { get: vi.fn() },
@@ -45,8 +46,10 @@ const page = {
   ],
   next_cursor: "next",
 };
+const auth = useAuthStore.getState();
 const clients: QueryClient[] = [];
 function mount() {
+  useAuthStore.setState({ user: { ...auth.user!, id: "owner" } });
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -61,6 +64,7 @@ function mount() {
 }
 afterEach(() => {
   cleanup();
+  useAuthStore.setState(auth);
   clients.splice(0).forEach((c) => c.clear());
   vi.clearAllMocks();
 });

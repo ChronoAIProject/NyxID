@@ -15,6 +15,7 @@ import {
   router,
 } from "./router";
 import { isPublicPath } from "./lib/public-paths";
+import { claimSkillSetup, clearPendingSkillSetup, createSkillSetup } from "./lib/assistant/skill-template-handoff";
 
 it.each(["/cli-auth?port=1e2", "/CLI-AUTH?port=%2080"])(
   "validates the original CLI port in %s before search coercion",
@@ -27,6 +28,15 @@ it.each(["/cli-auth?port=1e2", "/CLI-AUTH?port=%2080"])(
     expect(isolated.latestLocation.search).not.toHaveProperty("port");
   },
 );
+
+it("registers the skill gallery as a public route", () => {
+  expect(router.getMatchedRoutes("/testing").foundRoute?.fullPath).toBe("/testing");
+  expect(isPublicPath("/testing")).toBe(true);
+  expect(router.getMatchedRoutes("/testing/welcome").foundRoute?.fullPath).toBe("/testing/welcome");
+  expect(isPublicPath("/testing/welcome")).toBe(true);
+  expect(isPublicPath("/testing/private")).toBe(false);
+  expect(isPublicPath("/assistant")).toBe(false);
+});
 
 it("captures a caught assistant route-loading error and deduplicates its rendering fallback", async () => {
   const route = Object.values(router.routesById).find((r) => r.fullPath === "/assistant");
@@ -159,6 +169,47 @@ import type { User } from "./types/api";
 
 const initialAuth = useAuthStore.getState();
 afterEach(() => useAuthStore.setState(initialAuth));
+
+describe.each([
+  ["/dashboard", "/billing", "?tab=usage"],
+  ["/assistant", "/assistant", "?panel=billing"],
+] as const)("Protected route transition %s", (id, pathname, searchStr) => {
+  it("redirects inside the router so sign-out HTTP can finish", async () => {
+    const route = Object.values(router.routesById).find(entry => entry.id === id);
+    if (!route?.options.beforeLoad) throw new Error("Protected route guard missing");
+    useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: false });
+    const assign = vi.spyOn(window.location, "assign").mockImplementation(() => {});
+    try {
+      await expect(Promise.resolve().then(() => route.options.beforeLoad!({ location: { pathname, searchStr } } as never))).rejects.toMatchObject({
+        options: { to: "/login", search: { return_to: `${window.location.origin}${pathname}${searchStr}` } },
+      });
+      expect(assign).not.toHaveBeenCalled();
+    } finally { assign.mockRestore(); }
+  });
+  it("waits while the existing session is still being restored", async () => {
+    const route = Object.values(router.routesById).find(entry => entry.id === id);
+    if (!route?.options.beforeLoad) throw new Error("Protected route guard missing");
+    useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: true });
+    await expect(Promise.resolve().then(() => route.options.beforeLoad!({ location: { pathname, searchStr } } as never))).resolves.toBeUndefined();
+  });
+});
+
+it.each([false, true])("keeps direct sign-in accessible and handles pending skill intent (matching return: %s)", (matchingReturn) => {
+  const auth = Object.values(router.routesById).find(route => route.id === "/auth");
+  if (!auth?.options.beforeLoad) throw new Error("Auth guard missing");
+  useAuthStore.setState({ isAuthenticated: true, isLoading: false });
+  const setup = createSkillSetup("research-paper-writing-rigor");
+  const search = new URLSearchParams({ direct: "true" });
+  if (matchingReturn) {
+    search.set("return_to", `/assistant?skill=${setup.skill}&skillSetup=${setup.skillSetup}`);
+  }
+  try {
+    expect(auth.options.beforeLoad({ location: { pathname: "/login", searchStr: `?${search}` } } as never)).toBeUndefined();
+    expect(claimSkillSetup(setup, "direct-login-user")).toBe(matchingReturn);
+  } finally {
+    clearPendingSkillSetup();
+  }
+});
 
 const catalogUser: User = {
   id: "catalog-user",
@@ -346,4 +397,23 @@ describe("Feature flag admin route boundary", () => {
       ),
     ).rejects.toMatchObject({ options: { to: "/dashboard" } });
   });
+});
+
+it("keeps the existing authenticated homepage redirect and leaves public visitors on the website", () => {
+  const home = Object.values(router.routesById).find(route => route.id === "/");
+  if (!home?.options.beforeLoad) throw new Error("Homepage guard missing");
+  useAuthStore.setState({ isAuthenticated: true, isLoading: false });
+  expect(() => home.options.beforeLoad!({} as never)).toThrowError(
+    expect.objectContaining({ options: expect.objectContaining({ to: "/assistant" }) }),
+  );
+  useAuthStore.setState({ isAuthenticated: false, isLoading: false });
+  expect(home.options.beforeLoad({} as never)).toBeUndefined();
+  useAuthStore.setState({ isAuthenticated: true, isLoading: true });
+  expect(home.options.beforeLoad({} as never)).toBeUndefined();
+});
+
+it("registers the website and solution pages without replacing the auth or docs routes", () => {
+  for (const path of ["/nyxbot", "/solutions", "/solutions/$slug", "/how-it-works", "/security", "/agents", "/integrations", "/pricing", "/contact", "/login", "/register", "/nyxbot/onboarding", "/docs/$"]) {
+    expect(Object.values(router.routesById).some(route => route.fullPath === path)).toBe(true);
+  }
 });

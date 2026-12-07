@@ -43,10 +43,10 @@ impl CatalogAuthority {
 }
 
 /// Resolve the caller's catalog write authority, or `None` when they have none.
-pub async fn catalog_authority(
+async fn catalog_authority(
     state: &AppState,
     auth_user: &AuthUser,
-) -> AppResult<Option<CatalogAuthority>> {
+) -> AppResult<Result<Option<CatalogAuthority>, AppError>> {
     let user_id = auth_user.user_id.to_string();
     let user = state
         .db
@@ -55,13 +55,17 @@ pub async fn catalog_authority(
         .await?
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
     let platform_role = role_service::resolve_platform_role(&state.db, &user).await?;
-    if platform_role.is_admin() {
-        return Ok(Some(CatalogAuthority::Admin));
+    let authority = if platform_role.is_admin() {
+        CatalogAuthority::Admin
+    } else if role_service::can_manage_catalog(&state.db, &user, platform_role).await? {
+        CatalogAuthority::CatalogManager
+    } else {
+        return Ok(Ok(None));
+    };
+    match super::admin_helpers::privileged_session_denial(state, auth_user, &user).await {
+        Some(error) => Ok(Err(error)),
+        None => Ok(Ok(Some(authority))),
     }
-    if role_service::can_manage_catalog(&state.db, &user, platform_role).await? {
-        return Ok(Some(CatalogAuthority::CatalogManager));
-    }
-    Ok(None)
 }
 
 pub async fn require_catalog_writer(
@@ -70,7 +74,7 @@ pub async fn require_catalog_writer(
 ) -> AppResult<CatalogAuthority> {
     super::login_client_context::require_first_party_human(auth_user)?;
     catalog_authority(state, auth_user)
-        .await?
+        .await??
         .ok_or_else(|| AppError::Forbidden("Admin or Catalog Manager access required".to_string()))
 }
 
@@ -106,7 +110,16 @@ pub async fn require_catalog_row_writer(
         super::services_helpers::require_admin(state, auth_user).await?;
         return Ok(Some(CatalogAuthority::Admin));
     }
-    let authority = catalog_authority(state, auth_user).await?;
+    let authority = match catalog_authority(state, auth_user).await? {
+        Ok(authority) => authority,
+        Err(_)
+            if service.created_by == auth_user.user_id.to_string()
+                && !(service.catalog_manager_created && service.visibility != "private") =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
+    };
     match authority {
         Some(CatalogAuthority::Admin) => return Ok(authority),
         Some(CatalogAuthority::CatalogManager)
@@ -192,6 +205,11 @@ fn forbid_fields(action: &str, fields: Vec<&'static str>) -> AppResult<()> {
 
 /// Catalog Managers may create OAuth, device-code and API-key providers.
 pub fn check_provider_create(body: &CreateProviderRequest) -> AppResult<()> {
+    if body.token_endpoint_auth_method.as_deref() == Some("none") {
+        return Err(AppError::Forbidden(
+            "Public OAuth clients require an Admin".into(),
+        ));
+    }
     if matches!(
         body.provider_type.as_str(),
         "oauth2" | "device_code" | "api_key"
@@ -219,6 +237,40 @@ pub async fn check_provider_update(
     provider: &ProviderConfig,
     body: &UpdateProviderRequest,
 ) -> AppResult<()> {
+    if body.client_assertion.is_some()
+        || body.client_signing_key_pem.is_some()
+        || body.expected_signing_kid.is_some()
+        || body.apex_profile.is_some()
+        || body.apex_api_key.is_some()
+        || body.rotate_apex_signing_key.is_some()
+        || body.retire_apex_previous_keys.is_some()
+    {
+        return Err(AppError::Forbidden(
+            "Managed APEX application configuration requires a platform Admin".into(),
+        ));
+    }
+    if provider.apex_profile.is_some() {
+        let fields = provider_update_fields(body);
+        if !fields.admin_only.is_empty()
+            || !fields.client_bound.is_empty()
+            || body.client_id.is_some()
+            || body.client_secret.is_some()
+            || body.default_scopes.is_some()
+            || body.supports_oauth_scopes.is_some()
+        {
+            return Err(AppError::Forbidden(
+                "Managed APEX authentication configuration requires a platform Admin".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if body.token_endpoint_auth_method.as_deref() == Some("none")
+        || provider.token_endpoint_auth_method == "none"
+    {
+        return Err(AppError::Forbidden(
+            "Public OAuth clients require an Admin".into(),
+        ));
+    }
     if provider.created_by == caller_id {
         return Ok(());
     }
@@ -337,6 +389,13 @@ struct ProviderUpdateFields {
 
 fn provider_update_fields(body: &UpdateProviderRequest) -> ProviderUpdateFields {
     let UpdateProviderRequest {
+        client_assertion,
+        client_signing_key_pem,
+        expected_signing_kid,
+        apex_profile,
+        apex_api_key,
+        rotate_apex_signing_key,
+        retire_apex_previous_keys,
         name: _,
         description: _,
         is_active,
@@ -368,6 +427,17 @@ fn provider_update_fields(body: &UpdateProviderRequest) -> ProviderUpdateFields 
         clear_client_credentials,
     } = body;
     let admin_only = [
+        client_assertion.as_ref().map(|_| "client_assertion"),
+        client_signing_key_pem
+            .as_ref()
+            .map(|_| "client_signing_key_pem"),
+        expected_signing_kid
+            .as_ref()
+            .map(|_| "expected_signing_kid"),
+        apex_profile.as_ref().map(|_| "apex_profile"),
+        apex_api_key.as_ref().map(|_| "apex_api_key"),
+        rotate_apex_signing_key.map(|_| "rotate_apex_signing_key"),
+        retire_apex_previous_keys.map(|_| "retire_apex_previous_keys"),
         is_active.map(|_| "is_active"),
         clear_client_credentials.map(|_| "clear_client_credentials"),
     ]
@@ -737,6 +807,7 @@ pub async fn require_tool_writer(
         .ok_or_else(|| AppError::Forbidden("Tool management requires a human account".into()))?;
     let role = role_service::resolve_platform_role(&state.db, &user).await?;
     if role.is_admin() {
+        super::admin_helpers::require_privileged_session(state, auth, &user).await?;
         return Ok(CatalogAuthority::Admin);
     }
     let eligible_owner = if let Some(s) = service {
@@ -755,6 +826,7 @@ pub async fn require_tool_writer(
             "Admin or owning Tools Manager access required".into(),
         ));
     }
+    super::admin_helpers::require_privileged_session(state, auth, &user).await?;
     Ok(CatalogAuthority::ToolsManager)
 }
 
@@ -903,10 +975,13 @@ mod authorization_nonce_tests {
             "_id": "provider", "slug": "provider", "name": "Provider", "provider_type": "oauth2",
             "is_active": true, "created_by": "admin", "created_at": mongodb::bson::DateTime::now(), "updated_at": mongodb::bson::DateTime::now(),
         }).unwrap();
-        provider.client_id_encrypted =
-            Some(state.encryption_keys.encrypt(b"client").await.unwrap());
-        provider.client_secret_encrypted =
-            Some(state.encryption_keys.encrypt(b"secret").await.unwrap());
+        crate::handlers::credential_record_fixtures::set_provider_client(
+            &state.encryption_keys,
+            &mut provider,
+            "client",
+            Some("secret"),
+        )
+        .await;
         for required in [true, false] {
             let mut request: UpdateProviderRequest = serde_json::from_value(
                 serde_json::json!({"authorization_nonce_required":required}),

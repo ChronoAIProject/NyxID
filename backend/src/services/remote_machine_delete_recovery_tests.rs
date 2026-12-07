@@ -1891,7 +1891,9 @@ async fn private_paid_delete_consumer_preserves_uncertainty_and_first_stop_upper
     let config = crate::config::AppConfig {
         billing_enabled: true,
         billing_allocations_enabled: false,
+        billing_stripe_purchases: None,
         lago_api_url: None,
+        lago_wallet_transfer_v1: false,
         lago_api_key: None,
         ..crate::test_utils::test_app_config()
     };
@@ -3119,7 +3121,9 @@ async fn initially_absent_paid_unready_workload_closes_zero_usage_from_real_quer
     let config = crate::config::AppConfig {
         billing_enabled: true,
         billing_allocations_enabled: false,
+        billing_stripe_purchases: None,
         lago_api_url: None,
+        lago_wallet_transfer_v1: false,
         lago_api_key: None,
         ..crate::test_utils::test_app_config()
     };
@@ -3218,6 +3222,7 @@ async fn finalized_absence_stop_survives_new_unresolved_original_creation_work_a
     // journaled. This retains the original request and full runtime tuple;
     // it grants no authority to submit new work after deletion.
     let unresolved = MachineSubmissionDispatch {
+        refused_code: None,
         id: dispatch_id.clone(),
         started_at: submission.started_at,
         completed_at: None,

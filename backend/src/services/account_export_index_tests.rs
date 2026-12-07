@@ -333,16 +333,6 @@ mod export_index_coverage {
             ]
         ),
         resource!(
-            "assistant_voice_announcements",
-            "user_id",
-            "voice::announcements stores one announcement per call/request id and expires it 24 hours after the call deadline.",
-            "voice/announcements.rs",
-            [
-                "id: format!(\"{}:{request}\", call.id)",
-                "expires_at: bson::DateTime::from_chrono(call.deadline + Duration::hours(24))"
-            ]
-        ),
-        resource!(
             "assistant_voice_windows",
             "user_id",
             "assistant_voice::ensure_indexes uniquely fences billing_request_id; billing::voice reserves deterministic call/window funding records, not audio frames.",
@@ -505,7 +495,9 @@ mod export_index_coverage {
                 "pub async fn upsert_mapping(",
                 "\"channel\": channel,",
                 "\"channel_user_id\": channel_user_id,",
-                "if let Some(existing) = existing"
+                "\"prepareUnique\": true",
+                "\"nyxid_user_id\": nyxid_user_id",
+                ".upsert(true)"
             ]
         ),
         resource!(
@@ -527,7 +519,8 @@ mod export_index_coverage {
             [
                 "pub(crate) async fn lane(",
                 "\"actor_id\":actor",
-                "let result=rows.update_one(filter.clone()",
+                "let mut writable = filter.clone();",
+                "rows.update_one(writable,",
                 ").upsert(true).await"
             ]
         ),

@@ -1,3 +1,4 @@
+import type { BillingSection } from "@/lib/billing-sections";
 import "@/i18n";
 import { consumeBillingCheckoutReturn } from "@/lib/billing-checkout-return";
 import { withAccountPanelSearch } from "@/lib/assistant/account-panel-search";
@@ -12,19 +13,22 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { billingSearchSchema } from "@/schemas/billing";
+import { billingSearchSchema, type BillingWalletReadiness } from "@/schemas/billing";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApiError } from "@/lib/api-client";
 import {
   billingCatalog,
   billingRow as row,
   billingUsage as usage,
-  billingWallet,
+  billingWallet, billingReadiness,
   billingAgentUsage,
 } from "@/test/billing-fixture";
 import { BillingPage } from "./billing";
 
 const mocks = vi.hoisted(() => ({
+  profile: vi.fn(),
+  updateProfile: vi.fn(),
+  syncProfile: vi.fn(),
   orgs: vi.fn(),
   wallet: vi.fn(),
   usage: vi.fn(),
@@ -36,6 +40,7 @@ const mocks = vi.hoisted(() => ({
   provision: vi.fn(),
   topup: vi.fn(),
   receipt: vi.fn(),
+  portal: vi.fn(),
   benefits: vi.fn(),
   openExternal: vi.fn(),
 }));
@@ -45,13 +50,16 @@ const MEMBER_ORG = "33333333-3333-4333-8333-333333333333";
 vi.mock("@/hooks/use-orgs", () => ({ useOrgs: mocks.orgs }));
 vi.mock("@/stores/auth-store", () => ({
   useAuthStore: Object.assign(
-    (select: (state: { user: { id: string } }) => unknown) =>
-      select({ user: { id: ACTOR } }),
+    (select: (state: { user: { id: string; capabilities: { billing_available: boolean } } }) => unknown) =>
+      select({ user: { id: ACTOR, capabilities: { billing_available: true } } }),
     { getState: () => ({ user: { id: ACTOR } }) },
   ),
 }));
 vi.mock("@/hooks/use-billing", () => ({
   BILLING_INVOICES_PAGE_SIZE: 10,
+  useBillingProfile: mocks.profile,
+  useUpdateBillingProfile: () => ({ mutateAsync: mocks.updateProfile }),
+  useSyncBillingProfile: () => ({ mutateAsync: mocks.syncProfile }),
   useCurrentBill: () => ({ isLoading: false, isError: false, data: undefined }),
   useBillingInvoices: () => ({
     isLoading: false,
@@ -64,6 +72,9 @@ vi.mock("@/hooks/use-billing", () => ({
   useProvisionBillingWallet: () => ({ mutateAsync: mocks.provision }),
   useTopUpBilling: () => ({ mutateAsync: mocks.topup }),
   openInvoiceReceipt: mocks.receipt,
+  downloadUsageInvoice: mocks.receipt,
+  openStripePurchaseDocument: vi.fn(),
+  createStripePortal: mocks.portal,
 }));
 vi.mock("@/hooks/use-billing-benefits", () => ({
   useBillingBenefits: mocks.benefits,
@@ -83,11 +94,14 @@ const query = (data: unknown, error: unknown = null) => ({
   isFetching: false,
   isError: Boolean(error),
   refetch: vi.fn(),
+  readiness: (data && typeof data === "object" && "plan_kind" in data ? { status: "ready", reason: null, retryable: false, retry_after_seconds: null, wallet: data } : undefined) as BillingWalletReadiness | undefined,
 });
 let user: ReturnType<typeof userEvent.setup>;
 const PAGE_ROUTES = ["/billing", "/assistant"] as const;
 let pageRoute: (typeof PAGE_ROUTES)[number] = "/billing";
-async function renderPage(url = "/billing?tab=usage", exploreGroups = true) {
+let visitBilling: (section: BillingSection) => Promise<void>;
+
+async function renderPage(url = "/billing?tab=usage", exploreGroups = true, from?: string) {
   if (pageRoute === "/assistant") {
     const old = new URL(url, "https://nyxid.test");
     const params = new URLSearchParams({
@@ -117,9 +131,9 @@ async function renderPage(url = "/billing?tab=usage", exploreGroups = true) {
         <BillingPage presentation="panel" />
       ),
   });
-  const history = createMemoryHistory({ initialEntries: [url] });
+  const history = createMemoryHistory({ initialEntries: from ? [from, url] : [url] });
   const router = createRouter({
-    routeTree: root.addChildren([route]),
+    routeTree: root.addChildren([route, createRoute({ getParentRoute: () => root, path: "/dashboard", component: () => <p>Before billing</p> })]),
     history,
   });
   render(
@@ -132,10 +146,11 @@ async function renderPage(url = "/billing?tab=usage", exploreGroups = true) {
   if (pageRoute === "/assistant")
     expect(router.state.location.search).toMatchObject({ c: "chat", mock: 1 });
   expect(history.location.pathname).toBe(pageRoute);
-  if (exploreGroups) {
-    const disclosure = screen.queryByText("Explore by service, model or agent");
-    if (disclosure) await user.click(disclosure);
-  }
+  visitBilling = async section => {
+    const tab = section.split("/")[0] as "billing" | "usage";
+    await act(() => router.navigate({ to: pageRoute, search: previous => ({ ...previous, ...(pageRoute === "/assistant" ? { panelTab: tab, panelSection: section.includes("/") ? section : undefined } : { tab, section: section.includes("/") ? section : undefined }) }), replace: true }));
+  };
+  if (exploreGroups && !new URL(url, "https://nyxid.test").searchParams.has(pageRoute === "/assistant" ? "panelAction" : "action") && new URL(url, "https://nyxid.test").searchParams.get(pageRoute === "/assistant" ? "panelTab" : "tab") === "usage") await visitBilling("usage/explorer");
   return { history, router };
 }
 async function select(label: string, option: string) {
@@ -197,6 +212,7 @@ beforeEach(() => {
       per_page: 50,
     }),
   );
+  mocks.profile.mockReturnValue(query({ owner_id: ACTOR, version: 0, customer_type: "individual", legal_name: null, registration_number: null, tax_id: null, address: null, source: "user_profile", updated_at: null, lago_sync_status: "not_provisioned", lago_synced_version: 0, lago_synced_at: null }));
   sessionStorage.clear();
   mocks.orgs.mockReturnValue(
     query([
@@ -227,6 +243,40 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
   beforeEach(() => {
     pageRoute = route;
   });
+  it("pushes tabs and periods while drill-ins and parent Back replace", async () => {
+    const { history } = await renderPage("/billing", false, "/dashboard");
+    expect(history.length).toBe(2);
+    await user.click(screen.getByRole("button", { name: /^Benefits & allowances/ }));
+    expect(history.length).toBe(2);
+    await user.click(screen.getByRole("button", { name: "Billing" }));
+    expect(history.length).toBe(2);
+    await user.click(screen.getByRole("button", { name: /^Benefits & allowances/ }));
+    await user.click(screen.getByRole("tab", { name: "Usage" }));
+    expect(history.length).toBe(3);
+    await user.click(screen.getByRole("button", { name: "Usage charts" }));
+    expect(history.length).toBe(3);
+    await select("Time range", "Last 7 days");
+    expect(history.length).toBe(4);
+    await act(() => history.back());
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Time range" })).toHaveTextContent("Last 30 days"));
+    await act(() => history.back());
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Billing" })).toHaveAttribute("data-state", "active"));
+    expect(screen.getByRole("heading", { name: "Benefits & allowances" })).toBeVisible();
+    await act(() => history.forward());
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Usage" })).toHaveAttribute("data-state", "active"));
+    expect(screen.getByRole("heading", { name: "Usage charts" })).toBeVisible();
+    await act(() => history.forward());
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Time range" })).toHaveTextContent("Last 7 days"));
+  });
+  it("returns to the prior route after opening and replacing sections", async () => {
+    const { history } = await renderPage("/billing", false, "/dashboard");
+    await user.click(screen.getByRole("button", { name: /^Benefits & allowances/ }));
+    expect(history.length).toBe(2);
+    await act(() => history.back());
+    expect(await screen.findByText("Before billing")).toBeVisible();
+    await act(() => history.forward());
+    expect(await screen.findByRole("heading", { name: "Benefits & allowances" })).toBeVisible();
+  });
   it("selects only administered owners and scopes every view with URL history", async () => {
     const { history } = await renderPage("/billing");
     await user.click(screen.getByRole("combobox", { name: "Billing owner" }));
@@ -241,6 +291,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     );
     await waitFor(() => expect(mocks.wallet).toHaveBeenLastCalledWith(ORG));
     expect(mocks.usage).toHaveBeenLastCalledWith("30d", undefined, ORG);
+    await visitBilling("billing/topup");
     expect(mocks.history).toHaveBeenLastCalledWith(1, 10, "30d", ORG);
     expect(mocks.benefits).toHaveBeenLastCalledWith(1, ORG);
     const key = route === "/assistant" ? "panelOwnerId" : "ownerId";
@@ -259,6 +310,38 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     expect(screen.getByRole("alert")).toHaveTextContent("only to its admins");
     expect(mocks.wallet).not.toHaveBeenCalled();
     expect(mocks.usage).not.toHaveBeenCalled();
+  });
+  it("opens personal billing on Stripe's return URL for the signed-in payer", async () => {
+    await renderPage(`/billing?ownerId=${ACTOR}`);
+    expect(screen.getByRole("combobox", { name: "Billing owner" })).toHaveTextContent("Personal");
+    expect(mocks.wallet).toHaveBeenLastCalledWith(undefined);
+    expect(mocks.history).not.toHaveBeenCalled();
+    await visitBilling("billing/topup");
+    expect(mocks.history).toHaveBeenLastCalledWith(1, 10, "30d", undefined);
+  });
+  it("keeps the Stripe offer and owner-linked Portal in the top-up section", async () => {
+    mocks.wallet.mockReturnValue(query({
+      ...billingWallet(),
+      lago_subscription_id: "subscription",
+      stripe_funded: true,
+      stripe_purchase_offer: { unit_amount_minor: 80, minimum_credits: 13, maximum_credits: 500 },
+    }));
+    mocks.portal.mockResolvedValue("https://billing.stripe.com/p/session-fixture");
+    await renderPage(`/billing?ownerId=${ORG}`);
+    expect(screen.queryByRole("button", { name: "Manage payment methods" })).not.toBeInTheDocument();
+    await visitBilling("billing/topup");
+    await user.click(screen.getByRole("button", { name: "Add credits" }));
+    expect(screen.getByText("25 credits · Subtotal: USD 20.00")).toBeVisible();
+    expect(screen.queryByText(/Includes .* tax/)).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Manage payment methods" }));
+    await waitFor(() => expect(mocks.portal).toHaveBeenCalledWith(ORG));
+    expect(mocks.openExternal).toHaveBeenCalledWith("https://billing.stripe.com/p/session-fixture");
+    expect(consumeBillingCheckoutReturn(ACTOR, {})).toEqual(
+      route === "/assistant"
+        ? { to: "/assistant", search: { panel: "billing", panelOwnerId: ORG } }
+        : { to: "/billing", search: { ownerId: ORG } },
+    );
   });
   it("requires explicit org provisioning and submits the selected owner", async () => {
     mocks.wallet.mockReturnValue(query(null));
@@ -297,7 +380,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     );
     await waitFor(() =>
       expect(mocks.topup).toHaveBeenCalledWith(
-        expect.objectContaining({ owner_id: ORG }),
+        expect.objectContaining({ owner_id: ORG, amount_credits: 20 }),
       ),
     );
     expect(mocks.openExternal).toHaveBeenCalledWith(
@@ -308,6 +391,24 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
         ? { to: "/assistant", search: { panel: "billing", panelOwnerId: ORG } }
         : { to: "/billing", search: { ownerId: ORG } },
     );
+  });
+  it("keeps a failed checkout amount editable and submits the corrected quantity", async () => {
+    mocks.topup.mockRejectedValueOnce(new Error("Minimum credit purchase is 10 credits"));
+    mocks.topup.mockResolvedValue({ checkout_url: "https://pay.example/checkout" });
+    await renderPage("/billing?tab=billing&action=topup");
+    const input = await screen.findByRole("spinbutton", { name: "Or enter credits" });
+    await user.clear(input);
+    await user.type(input, "37");
+    await user.click(screen.getByRole("button", { name: "Continue to payment" }));
+    await waitFor(() => expect(mocks.topup).toHaveBeenCalledTimes(1));
+    expect(input).toHaveValue(37);
+    expect(input).toBeEnabled();
+    expect(mocks.openExternal).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "US$50" }));
+    await user.click(screen.getByRole("button", { name: "Continue to payment" }));
+    await waitFor(() => expect(mocks.topup).toHaveBeenLastCalledWith(
+      expect.objectContaining({ amount_credits: 50 }),
+    ));
   });
   it("resumes an org top-up with the same checkout return context", async () => {
     mocks.history.mockReturnValue(
@@ -325,6 +426,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
       }),
     );
     await renderPage(`/billing?ownerId=${ORG}`);
+    await visitBilling("billing/topup");
     await user.click(
       screen.getAllByRole("button", { name: "Resume payment" })[0]!,
     );
@@ -354,26 +456,18 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     await waitFor(() => expect(mocks.topup).toHaveBeenCalled());
     expect(mocks.topup.mock.calls[0]![0]).not.toHaveProperty("owner_id");
   });
-  it("opens on visual quantities and funding with the grouped list collapsed", async () => {
-    await renderPage("/billing?tab=usage", false);
-    expect(screen.getByText("Usage overview", { exact: true })).toBeVisible();
-    expect(
-      screen.getByRole("region", { name: "Funding composition" }),
-    ).toBeVisible();
-    expect(
-      screen.getByRole("combobox", { name: "Compare quantities by" }),
-    ).toHaveTextContent("Service");
-    expect(
-      document.querySelector(".usage-group-disclosure"),
-    ).not.toHaveAttribute("open");
-    expect(
-      document.querySelector(".expandable-service > summary"),
-    ).not.toBeVisible();
+  it("keeps usage overview concise and puts quantities, funding and tables on focused pages", async () => {
+    const { history } = await renderPage("/billing?tab=usage", false);
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
-    await user.click(screen.getByText("Explore by service, model or agent"));
-    expect(
-      document.querySelector(".expandable-service > summary"),
-    ).toBeVisible();
+    expect(document.querySelector(".tab-usage-summary")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Funding composition" })).not.toBeInTheDocument();
+    await visitBilling("usage/charts");
+    expect(screen.getByRole("combobox", { name: "Compare quantities by" })).toHaveTextContent("Service");
+    expect(screen.getByRole("region", { name: "Funding composition" })).toBeVisible();
+    await visitBilling("usage/explorer");
+    expect(screen.getByText("Usage overview", { exact: true })).toBeVisible();
+    expect(document.querySelector(".expandable-service > summary")).toBeVisible();
+    expect(history.length).toBe(1);
   });
   it("defaults to Billing and preserves the wallet and top-up history actions", async () => {
     await renderPage("/billing");
@@ -383,11 +477,13 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     );
     expect(screen.getByTitle("95")).toBeVisible();
     expect(screen.queryByText("Usage overview")).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "View breakdown" }));
+    await visitBilling("billing/benefits");
     expect(screen.getByText("100 credits")).toBeVisible();
+    await visitBilling("billing/topup");
+    expect(screen.getAllByText("Top-up history", { exact: true })).toHaveLength(1);
+    expect(screen.getByText("Top-up history", { exact: true })).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Add credits" }));
     expect(screen.getByRole("dialog")).toBeVisible();
-    expect(screen.getAllByText("Top-up history")).toHaveLength(1);
   });
   it("preserves exact fractional funding and independent allowance quantities in disclosures", async () => {
     mocks.usage.mockReturnValue(
@@ -406,6 +502,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     expect(
       screen.getAllByText("0.00244", { exact: false }).length,
     ).toBeGreaterThan(0);
+    await visitBilling("usage/explorer");
     await user.click(screen.getByText("All metrics & funding"));
     const funding = screen.getByText("Funding breakdown").parentElement!;
     expect(within(funding).getByText("0.001 credits")).toBeVisible();
@@ -604,9 +701,27 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     await waitFor(() => expect(servicesParam(history)).toBeUndefined());
     expect(screen.getByText("No usage in this period.")).toBeVisible();
     await user.click(screen.getByRole("tab", { name: "Billing" }));
+    await visitBilling("billing/topup");
     expect(
       screen.getByRole("combobox", { name: "Top-up history period" }),
     ).toHaveTextContent("Last 30 days");
+  });
+  it("does not replay a consumed checkout after leaving and returning to the shell", async () => {
+    const { history, router } = await renderPage("/billing?tab=billing&action=topup", false, "/dashboard");
+    expect(await screen.findByRole("dialog", { name: "Add credits" })).toBeVisible();
+    await waitFor(() => expect(history.location.search).not.toMatch(/(?:action|panelAction)=/));
+    expect(history.length).toBe(2);
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await act(() => router.navigate({ to: "/dashboard" }));
+    await act(() => history.back());
+    expect(await screen.findByText("Billing owner")).toBeVisible();
+    expect(history.location.search).not.toMatch(/(?:action|panelAction)=/);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await act(() => history.forward());
+    expect(await screen.findByText("Before billing")).toBeVisible();
+    await act(() => history.back());
+    expect(await screen.findByText("Billing owner")).toBeVisible();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
   it("opens Add credits once from action=topup and clears the param", async () => {
     const { history } = await renderPage("/billing?tab=billing&action=topup");
@@ -628,9 +743,8 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     "keeps the top-up deep link through filter cleanup when usage settles before the wallet (%s)",
     async (url) => {
       let wallet: ReturnType<typeof query> = {
-        ...query(undefined),
-        isLoading: true,
-        isSuccess: false,
+        ...query(null),
+        readiness: billingReadiness(null),
       };
       const listeners = new Set<() => void>();
       mocks.wallet.mockImplementation(() =>
@@ -717,6 +831,9 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await act(() => history.forward());
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Usage" })).toHaveAttribute("data-state", "active"));
+    expect(history.location.search).not.toMatch(/(?:action|panelAction)=/);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await act(() => history.back());
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -762,10 +879,12 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
       ),
     );
     await renderPage();
+    await visitBilling("usage");
     const spend = screen.getByRole("heading", { name: "Spend" }).parentElement!;
     expect(
       within(spend).getByText("0.72", { selector: "strong", exact: false }),
     ).toBeVisible();
+    await visitBilling("usage/explorer");
     await user.click(screen.getByText("All metrics & funding"));
     const quantities = screen.getByRole("heading", {
       name: "Requests & other units",
@@ -792,6 +911,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
       ),
     );
     await renderPage();
+    await visitBilling("usage");
     const spend = screen.getByRole("heading", { name: "Spend" }).parentElement!;
     expect(
       within(spend).getByText("≥ 0.00244", { exact: false }),
@@ -802,6 +922,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
       ),
     ).toBeVisible();
     expect(within(spend).queryByText("Unavailable")).not.toBeInTheDocument();
+    await visitBilling("usage/explorer");
     expect(
       screen.getByText("≥ 0.00244", { selector: ".row-credit", exact: false }),
     ).toBeVisible();
@@ -827,7 +948,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
       screen.getByText("Acknowledged", { selector: ".usage-status" }),
     ).toBeVisible();
     expect(
-      within(screen.getByRole("tabpanel", { name: "Usage" })).queryByText(
+      within(document.querySelector('[data-grouped-detail]:not([hidden])[aria-label="Usage explorer"]') as HTMLElement).queryByText(
         "Pending",
         { exact: true },
       ),
@@ -889,6 +1010,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
       ]),
     );
     await renderPage();
+    await visitBilling("billing/activity");
     expect(
       screen.getByRole("img", {
         name: "Daily activity: 58 requests and 4 errors across 7 UTC days",
@@ -930,6 +1052,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
       ),
     );
     await renderPage();
+    await visitBilling("usage");
     const spend = screen.getByRole("heading", { name: "Spend" }).parentElement!;
     expect(spend.querySelector("strong")).toHaveTextContent(
       "Unavailable credits",
@@ -949,12 +1072,34 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     ).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(mocks.usage().refetch).toHaveBeenCalled();
-    await user.click(screen.getByRole("tab", { name: "Billing" }));
+    await visitBilling("billing/topup");
     expect(screen.getByText("Failed to load top-up history.")).toBeVisible();
     expect(screen.queryByText("No top-ups yet.")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Add credits" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add credits" })).toBeEnabled();
   });
-  it("keeps wallet provisioning connected to its real mutation", async () => {
+  it("shows a single inline sync refusal without navigation or duplicate error toast", async () => {
+    const { toast } = await import("sonner");
+    const errorToast = vi.spyOn(toast, "error");
+    mocks.topup.mockRejectedValue(new ApiError(409, { error: "billing_profile_sync_pending", error_code: 11309, message: "Sync pending" }));
+    await renderPage("/billing?tab=billing&action=topup");
+    await user.click(screen.getByRole("button", { name: "Continue to payment" }));
+    expect(mocks.topup).toHaveBeenCalledOnce();
+    expect(mocks.openExternal).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent("Retry syncing before continuing");
+    expect(mocks.profile().refetch).toHaveBeenCalledOnce();
+    expect(errorToast).not.toHaveBeenCalled();
+    errorToast.mockRestore();
+  });
+  it("directs invoice edits to canonical details beside payment-method management", async () => {
+    mocks.wallet.mockReturnValue(query(billingWallet({ stripe_funded: true, stripe_purchase_offer: { unit_amount_minor: 100, minimum_credits: 10, maximum_credits: 10000 } })));
+    await renderPage("/billing");
+    await visitBilling("billing/topup");
+    expect(screen.getByRole("button", { name: "Manage payment methods" })).toBeEnabled();
+    expect(screen.getByText("Billing & invoice details")).toBeVisible();
+    expect(screen.getByText(/For company, address and tax details, use Billing & invoice details below/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Manage billing details" })).not.toBeInTheDocument();
+  });
+  it("does not offer personal provisioning after an unavailable read", async () => {
     mocks.wallet.mockReturnValue(
       query(
         undefined,
@@ -966,7 +1111,8 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
       ),
     );
     await renderPage("/billing");
-    await user.click(screen.getByRole("button", { name: "Provision Wallet" }));
-    expect(mocks.provision).toHaveBeenCalledWith({});
+    expect(screen.queryByRole("button", { name: "Provision Wallet" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Check again" })).toBeVisible();
+    expect(mocks.provision).not.toHaveBeenCalled();
   });
 });

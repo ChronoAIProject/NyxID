@@ -208,7 +208,10 @@ pub(crate) fn record_reply<'a>(
             "status":{"$in":["running","resuming"]},
         };
         let Some((kind, selected, text)) = notice else {
-            let update = doc! {"$set": fields, "$unset": {"event_context_ciphertext": ""}};
+            let update = doc! {"$set": fields, "$unset": {
+                "event_context_ciphertext": "",
+                "event_context_version": "",
+            }};
             let changed = db
                 .collection::<Document>(EVENTS)
                 .update_one(filter, update)
@@ -272,7 +275,7 @@ pub(crate) fn record_reply<'a>(
                             filter.clone(),
                             vec![
                                 doc! {"$set":set.clone()},
-                                doc! {"$unset":"event_context_ciphertext"},
+                                doc! {"$unset":["event_context_ciphertext","event_context_version"]},
                             ],
                         )
                         .session(&mut *tx)
@@ -333,7 +336,8 @@ pub struct View {
     pub terminal: bool,
     pub admitted: bool,
     pub retryable: bool,
-    pub reply_ciphertext: Option<Vec<u8>>,
+    pub reply: Option<(String, ReplyPayload)>,
+    pub primary_event: Option<Box<NyxbotEvent>>,
     pub notice_digest: Option<String>,
 }
 
@@ -512,6 +516,15 @@ async fn view_mode(
                 "completed" | "failed" | "refused" | "cancelled" | "interrupted" | "silent"
             )
         };
+    let terminal = terminal
+        && !(event
+            .accepted_answer
+            .as_ref()
+            .is_some_and(|a| a.answer.response_id == id)
+            && event
+                .delivery
+                .as_ref()
+                .is_some_and(|d| d.state == "waiting" && d.stream_deadline > Utc::now()));
     let mut payload = Payload::new(id, &mapping.conversation_id, command.metadata.clone());
     if mapping.thread_reply == Some(true) {
         payload.frames[0]["response"]["thread_reply"] = serde_json::json!(true);
@@ -536,25 +549,40 @@ async fn view_mode(
         payload.finish(None, false);
         recovery::suppress_output(&mut payload);
     }
-    let reply_ciphertext =
-        if !suppress && event.turn_id.is_none() && terminal && raw.contains_key("response_reply") {
-            let reply: ReplyPayload =
-                bson::from_bson(raw.get("response_reply").cloned().expect("checked reply"))
-                    .map_err(|_| AppError::Internal("Response reply unavailable".into()))?;
-            if reply.version != 1 {
-                return Err(AppError::Internal("Response reply unavailable".into()));
-            }
-            (reply.response_id == id).then_some(reply.ciphertext)
-        } else {
-            None
-        };
+    let primary = event.turn_id.is_some()
+        && event.accepted_answer.as_ref().is_some_and(|a| {
+            a.answer.response_id == id
+                && a.answer.event_id == event.event_id
+                && a.matches_channel(channel)
+                && a.expires_at > Utc::now()
+        })
+        && event
+            .delivery
+            .as_ref()
+            .is_some_and(|d| d.state == "streamed");
+    let selected_reply = if !suppress
+        && terminal
+        && raw.contains_key("response_reply")
+        && (event.turn_id.is_none() || primary)
+    {
+        let reply: ReplyPayload =
+            bson::from_bson(raw.get("response_reply").cloned().expect("checked reply"))
+                .map_err(|_| AppError::Internal("Response reply unavailable".into()))?;
+        if reply.version != 1 {
+            return Err(AppError::Internal("Response reply unavailable".into()));
+        }
+        (reply.response_id == id).then_some((event.id.clone(), reply))
+    } else {
+        None
+    };
     Ok(Some(View {
         payload,
         terminal,
         admitted: mapping.thread_reply.is_some()
             && (event.turn_id.is_some() || event.status == "queued" || terminal),
         retryable: event.status == "retryable",
-        reply_ciphertext,
+        primary_event: primary.then(|| Box::new(event)),
+        reply: selected_reply,
         notice_digest: notice.map(|n| n.text_sha256),
     }))
 }

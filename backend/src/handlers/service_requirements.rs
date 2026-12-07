@@ -119,6 +119,7 @@ fn requirement_authority(
         catalog_base_url: state.config.base_url.clone(),
         actor: audit_service::AuditActor::from_auth_user(auth),
         first_party_human: super::login_client_context::require_first_party_human(auth).is_ok(),
+        privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(state, auth),
         admin_required: true,
     }
 }
@@ -128,11 +129,11 @@ fn requirement_authority(
 /// GET /api/v1/services/{service_id}/requirements
 pub async fn list_requirements(
     State(state): State<AppState>,
-    _auth_user: AuthUser,
+    auth_user: AuthUser,
     Path(service_id): Path<String>,
 ) -> AppResult<Json<RequirementListResponse>> {
-    // Verify service exists
-    let _service = fetch_service(&state, &service_id).await?;
+    let service = fetch_service(&state, &service_id).await?;
+    super::services_helpers::require_catalog_row_read(&state, &auth_user, &service).await?;
 
     let requirements: Vec<ServiceProviderRequirement> = state
         .db

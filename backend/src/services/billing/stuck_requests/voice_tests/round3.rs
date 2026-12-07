@@ -50,6 +50,8 @@ async fn voice_r3_failed_window_does_not_abort_real_billing_pass() {
     let grants = grants::issue_grants(
         &f.db,
         grants::IssueCreditGrantInput {
+            allow_org_transfer: false,
+
             amount_credits: 1,
             target_kind: crate::models::billing_target::BillingTargetKind::SelectedUsers,
             target_user_ids: vec![f.owner.clone()],

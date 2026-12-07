@@ -10,7 +10,7 @@
     "properties": {
       "baseUrl": {
         "type": "string",
-        "default": "https://nyx-api.chrono-ai.fun",
+        "default": "https://api.nyxid.ai",
         "description": "NyxID instance URL."
       },
       "clientId": {

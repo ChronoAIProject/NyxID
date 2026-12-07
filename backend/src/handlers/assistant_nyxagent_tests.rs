@@ -202,6 +202,7 @@ async fn new_user_nyxagent_chat_transport_completes_without_approval_preferences
             Some("new-user-turn"),
             None,
             Some(SERVER_TURN_POLICY),
+            None,
         )
         .await
         .unwrap();
@@ -248,6 +249,7 @@ async fn pinned_nyxagent_request_refuses_a_changed_destination_before_forwarding
             Some("pinned-window"),
             Some(NyxAgentDestination::for_service(&service.id, url)),
             Some(SERVER_TURN_POLICY),
+            None,
         )
         .await;
         if succeeds {
@@ -393,11 +395,11 @@ async fn setup_options_with_tool_gate(
                     if matches!(failure, Some("invalid_stream" | "invalid_stream_confirmed")) {
                         return (StatusCode::OK, "not an event stream").into_response();
                     }
-                    if matches!(failure, Some("held_success" | "held_budget")) {
+                    if matches!(failure, Some("held_success" | "held_budget" | "held_pdf_rejected")) {
                         let stream = futures::stream::pending::<Result<axum::body::Bytes, Infallible>>();
                         return ([("content-type", "text/event-stream")], Body::from_stream(stream)).into_response();
                     }
-                    if matches!(failure, Some("lookup_budget" | "lookup_success")) {
+                    if matches!(failure, Some("lookup_budget" | "lookup_success" | "lookup_pdf_rejected")) {
                         return ([("content-type","text/event-stream")], "data: {\"type\":\"error\",\"error\":{\"code\":\"subscriber_expired\"}}\n\n").into_response();
                     }
                     if matches!(failure, Some("http_credential" | "http_slow_credential" | "http_credential_confirmed_absent")) {
@@ -514,11 +516,13 @@ async fn setup_options_with_tool_gate(
             if script.get(index) == Some(&"http_budget_absent") {
                 return Json(json!({"status":"not_found","response_id":null,"conversation_id":null,"last_sequence_number":null,"response":null})).into_response();
             }
-            let Some(kind @ ("lookup_budget" | "lookup_success" | "held_success" | "held_budget")) = script.get(index).copied() else {return StatusCode::NOT_FOUND.into_response()};
+            let Some(kind @ ("lookup_budget" | "lookup_success" | "held_success" | "held_budget" | "lookup_pdf_rejected" | "held_pdf_rejected")) = script.get(index).copied() else {return StatusCode::NOT_FOUND.into_response()};
             let budget = matches!(kind, "lookup_budget" | "held_budget");
             let status = if budget {"failed"}else{"completed"};
+            let notices = matches!(kind, "lookup_pdf_rejected" | "held_pdf_rejected")
+                .then(|| json!([{"code":"image_input_unsupported"}]));
             let id = format!("resp_{}_{index:032x}",&SESSION[5..]);
-            Json(json!({"status":status,"response_id":id,"conversation_id":SESSION,"last_sequence_number":2,"response":{"id":id,"conversation":{"id":SESSION},"status":status,"error":budget.then(||json!({"code":"tool_budget_exhausted"})),"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":format!("window {index}")}]}]}})).into_response()
+            Json(json!({"status":status,"response_id":id,"conversation_id":SESSION,"last_sequence_number":2,"response":{"id":id,"conversation":{"id":SESSION},"status":status,"nyxagent_notices":notices,"error":budget.then(||json!({"code":"tool_budget_exhausted"})),"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":format!("window {index}")}]}]}})).into_response()
         }
     }));
     let upstream = upstream.route(
@@ -765,6 +769,52 @@ async fn discarded_attempt_replaces_browser_block_before_retry_and_settlement() 
     assert_eq!(messages.last().unwrap().text, RETRIED_ANSWER);
     server.abort();
     let _ = server.await;
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn citation_markers_are_removed_from_the_settled_reply_and_checkpoint() {
+    let text = "答案 \u{e200}cite\u{e202}turn652437view1\u{e202}turn652437view2\u{e201}。";
+    let terminal = json!({"type":"response.completed", "sequence_number":1, "response":{
+        "id":RESPONSE, "conversation":{"id":SESSION}, "status":"completed",
+        "output":[{"type":"message","role":"assistant","phase":"final_answer",
+            "content":[{"type":"output_text","text":text,"annotations":[]}]}]
+    }});
+    let (state, _, server) = setup_stream(
+        "nyxa_citations",
+        Duration::ZERO,
+        vec![Frame::Created, Frame::Data(terminal)],
+    )
+    .await;
+    let reply = turns(
+        State(state.clone()),
+        test_auth_user(OWNER),
+        turn_request(None),
+    )
+    .await
+    .unwrap();
+    let events = drain(reply).await;
+    let block = events
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str::<Value>(data).unwrap())
+        .find(|event| event["event"] == "block.completed")
+        .unwrap();
+    assert_eq!(block["block"]["text"], "答案。");
+
+    let row = settled(&state).await;
+    let messages = engine::messages(&state.db, OWNER, &row.id, 10, None)
+        .await
+        .unwrap();
+    let reply = messages.last().unwrap();
+    assert_eq!(reply.status, "completed");
+    assert_eq!(reply.text, "答案。");
+    let checkpoint = engine::checkpoint(&state.db, OWNER, &row.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint.output.as_deref(), Some("答案。"));
+    server.abort();
     state.db.drop().await.unwrap();
 }
 
@@ -1785,6 +1835,11 @@ async fn all_routes_are_human_only_flag_gated_and_owner_scoped() {
         ("POST", "turns".into()),
         ("GET", "models".into()),
         ("GET", format!("agents/{id}/guest-readiness")),
+        ("GET", format!("agents/{id}/guest-conversations")),
+        (
+            "GET",
+            "guest-conversations/org-guest-11111111111111111111111111111111".into(),
+        ),
     ];
     assert!(routes.iter().any(|(_, path)| path.ends_with("/context")));
     assert!(
@@ -1851,6 +1906,84 @@ async fn all_routes_are_human_only_flag_gated_and_owner_scoped() {
         .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn hosted_guest_conversations_are_private_to_the_channel() {
+    let (state, _, server) = setup(None, Duration::ZERO).await;
+    let ordinary = engine::begin_turn(
+        &state.db,
+        OWNER,
+        &engine::TurnRequest {
+            acknowledgement_id: None,
+            retry_of: None,
+            attachment_ids: Vec::new(),
+            agent_id: None,
+            conversation_id: None,
+            text: "Ordinary message".into(),
+            model: None,
+            access_mode: None,
+        },
+        &state.encryption_keys,
+    )
+    .await
+    .unwrap();
+    let mut hosted = ordinary.clone();
+    hosted.id = "nyxag-11111111111111111111111111111111".into();
+    hosted.active_turn = None;
+    state
+        .db
+        .collection::<AssistantConversation>(crate::models::assistant_conversation::COLLECTION_NAME)
+        .insert_one(&hosted)
+        .await
+        .unwrap();
+
+    assert!(engine::get(&state.db, OWNER, &hosted.id).await.is_ok());
+    let auth = test_auth_user(OWNER);
+    let Json(index) = list(
+        State(state.clone()),
+        auth.clone(),
+        Query(PageQuery::default()),
+    )
+    .await
+    .unwrap();
+    assert!(index.conversations.iter().any(|row| row.id == ordinary.id));
+    assert!(index.conversations.iter().all(|row| row.id != hosted.id));
+
+    let Json(page) = history(
+        State(state.clone()),
+        auth.clone(),
+        Path(ordinary.id.clone()),
+        Query(HistoryQuery::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.conversation.id, ordinary.id);
+    assert_eq!(page.messages.len(), 1);
+    assert!(matches!(
+        history(
+            State(state.clone()),
+            auth.clone(),
+            Path(hosted.id.clone()),
+            Query(HistoryQuery::default()),
+        )
+        .await,
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        context(State(state.clone()), auth.clone(), Path(hosted.id.clone())).await,
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        attachment(
+            State(state),
+            auth,
+            Path((hosted.id, Uuid::new_v4().to_string())),
+        )
+        .await,
+        Err(AppError::NotFound(_))
+    ));
+    server.abort();
 }
 
 #[tokio::test]
@@ -1969,7 +2102,7 @@ async fn panicking_turn_execution_settles_without_sweep_and_keeps_diagnostics_co
                 })
                 .await
                 .unwrap_err();
-                assert_eq!((error.code, error.stage), ("internal_error", "panic"));
+                assert_eq!((error.code, error.stage.as_str()), ("internal_error", "panic"));
                 assert!(error.upstream_code.is_none());
                 let result = TurnResult {
                     text: String::new(),
@@ -1986,6 +2119,7 @@ async fn panicking_turn_execution_settles_without_sweep_and_keeps_diagnostics_co
                     &result,
                     permit,
                     Events {
+                        inflight: None,
                         checkpoint: None,
                         sender,
                         cursor: 0,
@@ -2140,6 +2274,7 @@ async fn settlement_recovers_the_actual_saved_reply_after_an_ambiguous_finish() 
         &result,
         permit,
         Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,
@@ -2150,7 +2285,7 @@ async fn settlement_recovers_the_actual_saved_reply_after_an_ambiguous_finish() 
     )
     .await;
     assert!(
-        matches!(settled, SettledExecution::Saved { message_id, error: None } if message_id == saved_id)
+        matches!(settled, SettledExecution::Saved { message_id, error: None, .. } if message_id == saved_id)
     );
     server.abort();
     state.db.drop().await.unwrap();
@@ -2198,6 +2333,7 @@ async fn settlement_failure_is_bounded_emits_terminal_error_and_releases_permit(
             &result,
             permit,
             Events {
+                inflight: None,
                 checkpoint: None,
                 sender,
                 cursor: 0,
@@ -2241,6 +2377,7 @@ async fn lagged_browser_subscription_keeps_full_text_and_terminal_event() {
     let (sender, receiver) = broadcast::channel(256);
     let response = subscribe_events(receiver);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -2940,6 +3077,11 @@ async fn approval_wait_2705_history_surfaces_every_linked_proxy_card() {
             .await
             .unwrap();
     let request = |label: &str, status: &str, minutes: i64| ApprovalRequest {
+        fresh_decision: false,
+        caller_api_key_id: None,
+        approval_protocol: None,
+        grant_expiry_days_snapshot: None,
+        org_policy: None,
         activity_outcome: None,
         activity_execution: None,
         execution_proposal: None,
@@ -2978,13 +3120,14 @@ async fn approval_wait_2705_history_surfaces_every_linked_proxy_card() {
         created_at: Utc::now(),
     };
     let mine = request(&key.name, "pending", 5);
+    let elapsed = request(&key.name, "pending", -1);
     state
         .db
         .collection::<ApprovalRequest>(APPROVALS)
         .insert_many([
             mine.clone(),
             request(&key.name, "approved", 5),
-            request(&key.name, "pending", -1),
+            elapsed.clone(),
             request("Some other agent", "pending", 5),
         ])
         .await
@@ -3025,6 +3168,11 @@ async fn approval_wait_2705_history_surfaces_every_linked_proxy_card() {
     )
     .await
     .unwrap();
+    assert!(
+        page.approval_history
+            .iter()
+            .any(|row| row.id == elapsed.id && row.status == "pending")
+    );
     let approvals = serde_json::to_value(&page.approvals).unwrap();
     assert_eq!(approvals.as_array().unwrap().len(), 13, "{approvals}");
     assert!(
@@ -3068,6 +3216,11 @@ async fn cards_decided_during_a_turn_are_reported_to_the_next_turn_exactly_once(
         .unwrap()
         .unwrap();
     let ack = |kind: &str, status: &str, decided: Option<DateTime<Utc>>| AssistantAcknowledgement {
+        meta_contexts: Vec::new(),
+        eligibility_revision: 0,
+        target_eligibility_revisions: Default::default(),
+        org_maintenance_targets: Default::default(),
+        org_maintain_revision: 0,
         activity_execution: None,
         automation_work: None,
         execution_task: None,
@@ -3696,6 +3849,7 @@ async fn channel_thread_execution_rechecks_orphaned_binding_before_upstream() {
     let auth = test_auth_user(OWNER);
     let (sender, _receiver) = broadcast::channel(256);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -3820,6 +3974,7 @@ async fn resumed_image_input_keeps_marked_context_and_image_parts() {
 fn instruction_refresh_and_upstream_recovery_emit_only_one_reset_notice() {
     let (sender, mut receiver) = broadcast::channel(8);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -4067,6 +4222,7 @@ async fn attachment_expiring_after_admission_is_announced_in_input() {
             .unwrap();
     let (sender, _receiver) = broadcast::channel(256);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -4421,11 +4577,12 @@ async fn optional_image_preparation_read_failure_does_not_start_a_round() {
         !images
             .prepare(
                 &state,
-                http_egress(state.clone(), test_auth_user(OWNER)).as_ref(),
+                turn_http_egress(&row, state.clone(), test_auth_user(OWNER)).as_ref(),
                 &crate::services::assistant_nyxagent_runtime::owner_context(&row).unwrap(),
                 &row,
                 &credential,
-                None
+                None,
+                None,
             )
             .await
             .unwrap()
@@ -4875,17 +5032,22 @@ fn activity_response_failure_contract_omits_absent_http_status() {
         ("internal", None),
     ] {
         let response: ActivityResponse = TurnActivity {
+            memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             digest: None,
             machine: None,
             id: "activity".into(),
             label: "tool".into(),
             status: "error".into(),
-            failure: Some(ToolFailure {
-                reason: None,
-                kind: kind.into(),
-                status,
+            failure: Some(crate::models::assistant_conversation::ActivityFailure {
+                classification: ToolFailure {
+                    reason: None,
+                    kind: kind.into(),
+                    status,
+                },
+                provider_detail: None,
             }),
             started_at: Utc::now(),
             ended_at: None,
@@ -5301,6 +5463,7 @@ async fn slow_preparation_does_not_consume_first_request_admission_window() {
             .unwrap();
     let (sender, _receiver) = broadcast::channel(256);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -5557,6 +5720,7 @@ async fn capacity_retry_after_never_extends_trigger_grace_deadline() {
                 .unwrap();
         let (sender, _receiver) = broadcast::channel(256);
         let mut events = Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,
@@ -5770,6 +5934,7 @@ async fn expired_or_nearly_expired_run_grace_preserves_dispatch_and_response_bou
                 .unwrap();
         let (sender, _receiver) = broadcast::channel(256);
         let mut events = Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,
@@ -6475,7 +6640,10 @@ async fn a_queued_turn_gives_up_at_its_deadline_without_resetting_context() {
     )
     .await
     .unwrap_err();
-    assert_eq!((error.code, error.stage), ("queue_timeout", "queue"));
+    assert_eq!(
+        (error.code, error.stage.as_str()),
+        ("queue_timeout", "queue")
+    );
     assert!(error.preserves_session());
     // Settlement keeps the turn, but its queue place is already free.
     assert!(!permit.is_queued());

@@ -191,6 +191,14 @@ async fn channel_guest_media_first_message_setup_wait_image_owner_view_and_exact
     assert!(settled.nyxagent_session_id.is_none());
     assert!(settled.nyxagent_last_response_id.is_none());
     let captured = calls.lock().await.last().unwrap().clone();
+    let contexts = super::super::turn_context_tests::contexts(&captured);
+    assert_eq!(contexts.len(), 1);
+    assert_eq!(
+        contexts[0]["source_message"],
+        json!({
+            "platform_message_id":"guest-image","platform_chat_id":"oc_visitor"
+        })
+    );
     assert!(captured.to_string().contains("input_image"), "{captured}");
     assert!(
         captured.to_string().contains(guest::INPUT_NOTE),
@@ -483,6 +491,16 @@ async fn channel_guest_media_shared_group_excludes_owner_and_previous_guest_imag
         gate.release.notify_one();
         done(completion).await;
         let captured_body = calls.lock().await.last().unwrap().clone();
+        let contexts = super::super::turn_context_tests::contexts(&captured_body);
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(
+            contexts[0]["source_message"],
+            json!({
+                "platform_message_id":id,"platform_chat_id":"oc_group"
+            })
+        );
+        assert_eq!(contexts[0]["sender"]["classification"], "guest");
+        assert!(!super::captured_text(&captured_body).contains("Message attachments ("));
         assert!(
             captured_body["conversation"].is_null(),
             "previous guest media must not persist in the upstream session"

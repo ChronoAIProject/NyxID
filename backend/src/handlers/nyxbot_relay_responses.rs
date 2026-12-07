@@ -42,15 +42,7 @@ pub(super) async fn prepare(
         return Ok(Prepared::default());
     };
     let activity = &request["event_context"]["activity"];
-    if metadata["cmaeg.event"] != event.event_id
-        || Some(metadata["cmaeg.actor"].as_str()) != activity["actor"]["id"].as_str()
-        || metadata["cmaeg.channel"]
-            != sha256_hex(row.gateway_channel_id.as_deref().unwrap_or_default())[..16]
-        || metadata["cmaeg.partition"].len() != 16
-        || !metadata["cmaeg.partition"]
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
-    {
+    if !matches_command(&metadata, row, activity, &event.event_id) {
         return Err(AppError::ValidationError(
             "Invalid recovery command identity".into(),
         ));
@@ -71,19 +63,16 @@ pub(super) async fn prepare(
     }
     let base = gateway::gateway_base(state).await?;
     let creator = gateway::creator_bearer(state, &row.user_id)?;
-    if !advertised(&base, &creator).await {
+    if !advertised(&base, &creator).await.recovery {
         return Ok(Prepared {
             discovery: Some(false),
             ..Prepared::default()
         });
     }
     let binding = row.binding_id.as_deref().expect("checked binding");
-    let identity = format!(
-        "nyxbot_{}",
-        &sha256_hex(format!("{}:{binding}:{}", row.id, event.partition))[..32]
-    );
+    let identity = recovery::conversation_identity(&row.id, binding, &event.partition);
     let payload = recovery::Payload::new(response_id, &identity, metadata);
-    let stored = GatewayResponse {
+    let mut stored = GatewayResponse {
         id: Uuid::new_v4().to_string(),
         response_id: response_id.into(),
         user_id: row.user_id.clone(),
@@ -96,10 +85,12 @@ pub(super) async fn prepare(
         terminal: false,
         answer_delivery: None,
         revision: 0,
-        payload_ciphertext: payload.seal(&state.encryption_keys).await?,
+        payload_context_version: None,
+        payload_ciphertext: Vec::new(),
         created_at: event.created_at,
         expires_at: event.created_at + ChronoDuration::hours(recovery::RETENTION_HOURS),
     };
+    recovery::storage::install(&state.encryption_keys, &mut stored, &payload).await?;
     let db = state.db.clone();
     let admitted = stored.clone();
     let mut session = db.client().start_session().await?;
@@ -148,15 +139,12 @@ pub(super) async fn accepts_prefix(
         return false;
     };
     let activity = &request["event_context"]["activity"];
-    if Some(metadata["cmaeg.event"].as_str()) != activity["event_id"].as_str()
-        || Some(metadata["cmaeg.actor"].as_str()) != activity["actor"]["id"].as_str()
-        || metadata["cmaeg.channel"]
-            != sha256_hex(row.gateway_channel_id.as_deref().unwrap_or_default())[..16]
-        || metadata["cmaeg.partition"].len() != 16
-        || !metadata["cmaeg.partition"]
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
-    {
+    if !matches_command(
+        &metadata,
+        row,
+        activity,
+        activity["event_id"].as_str().unwrap_or_default(),
+    ) {
         return false;
     }
     if let Some(known) = discovery {
@@ -168,7 +156,65 @@ pub(super) async fn accepts_prefix(
     let Ok(creator) = gateway::creator_bearer(state, &row.user_id) else {
         return false;
     };
-    advertised(&base, &creator).await
+    advertised(&base, &creator).await.recovery
+}
+
+pub(super) fn matches_command(
+    metadata: &std::collections::BTreeMap<String, String>,
+    row: &NyxbotChannel,
+    activity: &Value,
+    event: &str,
+) -> bool {
+    metadata["cmaeg.event"] == event
+        && Some(metadata["cmaeg.actor"].as_str()) == activity["actor"]["id"].as_str()
+        && metadata["cmaeg.channel"]
+            == sha256_hex(row.gateway_channel_id.as_deref().unwrap_or_default())[..16]
+        && metadata["cmaeg.partition"].len() == 16
+        && metadata["cmaeg.partition"]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+}
+
+pub(super) async fn accepted_answer(
+    state: &AppState,
+    row: &NyxbotChannel,
+    request: &Value,
+    response_id: &str,
+    event_id: &str,
+    admitted_at: chrono::DateTime<Utc>,
+) -> Option<crate::models::accepted_answer::AcceptedAnswer> {
+    use crate::models::accepted_answer::{AcceptedAnswer, AnswerIdentity};
+    let channel_id = row.gateway_channel_id.as_ref()?;
+    let binding_id = row.binding_id.as_ref()?;
+    let agent_key_id = row.agent_api_key_id.clone()?;
+    let metadata = recovery::metadata(&request["metadata"]).ok()?;
+    let activity = &request["event_context"]["activity"];
+    if row.transport != "gateway"
+        || row.status != "active"
+        || row.pending_agent_api_key_id.is_some()
+        || row.gateway_setup_release_id.is_some()
+        || !matches_command(&metadata, row, activity, event_id)
+        || !crate::services::security_readiness_service::accepted_answer_enrollment_ready()
+    {
+        return None;
+    }
+    let base = gateway::gateway_base(state).await.ok()?;
+    let bearer = gateway::creator_bearer(state, &row.user_id).ok()?;
+    let caps = advertised(&base, &bearer).await;
+    if !caps.receipts {
+        return None;
+    }
+    Some(AcceptedAnswer {
+        answer: AnswerIdentity {
+            channel_id: channel_id.clone(),
+            binding_id: binding_id.clone(),
+            event_id: event_id.into(),
+            response_id: response_id.into(),
+            item_id: format!("msg_{response_id}"),
+        },
+        agent_key_id,
+        expires_at: admitted_at + ChronoDuration::hours(recovery::RETENTION_HOURS),
+    })
 }
 
 pub(super) fn capable(caps: &Value) -> bool {
@@ -177,7 +223,13 @@ pub(super) fn capable(caps: &Value) -> bool {
         .is_some_and(|providers| providers.iter().any(|p| p == "nyxbot"))
 }
 
-async fn advertised(base: &str, bearer: &str) -> bool {
+#[derive(Clone, Copy, Default)]
+struct Capabilities {
+    recovery: bool,
+    receipts: bool,
+}
+
+async fn advertised(base: &str, bearer: &str) -> Capabilities {
     CAPABILITIES.advertised(base, bearer).await
 }
 
@@ -189,14 +241,14 @@ struct CapabilityCache {
 struct CapabilityEntry {
     used: tokio::time::Instant,
     // Only the public capability result is cached; never the creator bearer.
-    flight: Arc<tokio::sync::Mutex<Option<(tokio::time::Instant, bool)>>>,
+    flight: Arc<tokio::sync::Mutex<Option<(tokio::time::Instant, Capabilities)>>>,
 }
 
 static CAPABILITIES: std::sync::LazyLock<CapabilityCache> =
     std::sync::LazyLock::new(CapabilityCache::default);
 
 impl CapabilityCache {
-    async fn advertised(&self, base: &str, bearer: &str) -> bool {
+    async fn advertised(&self, base: &str, bearer: &str) -> Capabilities {
         let flight = {
             let mut entries = self.entries.lock().expect("capability cache");
             if !entries.contains_key(base)
@@ -240,11 +292,23 @@ impl CapabilityCache {
         {
             Ok(Ok(caps)) if caps.status == 200 => {
                 let supported = capable(&caps.body);
-                (supported, if supported { 300 } else { 30 })
+                (
+                    Capabilities {
+                        recovery: supported,
+                        receipts: caps.body["source_features"]
+                            .as_array()
+                            .is_some_and(|features| {
+                                features
+                                    .iter()
+                                    .any(|f| f == "accepted_answer_delivery_receipts_v1")
+                            }),
+                    },
+                    if supported { 300 } else { 30 },
+                )
             }
             // A short error backoff coalesces concurrent misses without
             // treating an unavailable or unauthorized probe as a negative TTL.
-            _ => (false, 1),
+            _ => (Capabilities::default(), 1),
         };
         *cached = Some((
             tokio::time::Instant::now() + Duration::from_secs(seconds),
@@ -475,6 +539,7 @@ mod tests {
             !CapabilityCache::default()
                 .advertised(&gateway.uri(), "test")
                 .await
+                .recovery
         );
     }
 
@@ -500,8 +565,8 @@ mod tests {
                 .await;
             let values =
                 futures::future::join_all((0..8).map(|_| cache.advertised(&base, "test"))).await;
-            assert!(values.into_iter().all(|value| value == supported));
-            assert_eq!(cache.advertised(&base, "test").await, supported);
+            assert!(values.into_iter().all(|value| value.recovery == supported));
+            assert_eq!(cache.advertised(&base, "test").await.recovery, supported);
             gateway.verify().await;
         }
         let gateway = MockServer::start().await;
@@ -511,8 +576,8 @@ mod tests {
             .expect(1)
             .mount(&gateway)
             .await;
-        assert!(!cache.advertised(&gateway.uri(), "test").await);
-        assert!(!cache.advertised(&gateway.uri(), "test").await);
+        assert!(!cache.advertised(&gateway.uri(), "test").await.recovery);
+        assert!(!cache.advertised(&gateway.uri(), "test").await.recovery);
         gateway.verify().await;
         gateway.reset().await;
         Mock::given(path("/channel-capabilities"))
@@ -523,7 +588,7 @@ mod tests {
             .mount(&gateway)
             .await;
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(cache.advertised(&gateway.uri(), "test").await);
+        assert!(cache.advertised(&gateway.uri(), "test").await.recovery);
         gateway.verify().await;
     }
 }

@@ -283,7 +283,7 @@ async fn pm_f4_channel_and_event_activity_share_one_home_row_and_unlink_follows_
     assert_eq!(rows[0].count, 2);
     assert_eq!(rows[0].kind, NotificationKind::AgentUpdate);
     assert!(rows[0].source.channel_id.is_none());
-    assert_eq!(summary(db, &f.owner).await.unwrap().unread_count, 1);
+    assert_eq!(summary(db, &f.owner, false).await.unwrap().unread_count, 1);
     assert_eq!(
         list(&f.state, &f.owner, &page(50))
             .await
@@ -304,7 +304,7 @@ async fn pm_f4_channel_and_event_activity_share_one_home_row_and_unlink_follows_
     );
     assert_eq!(retained[0].id, rows[0].id);
     assert_eq!(retained[0].count, 2);
-    assert_eq!(summary(db, &f.owner).await.unwrap().unread_count, 1);
+    assert_eq!(summary(db, &f.owner, false).await.unwrap().unread_count, 1);
     {
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
@@ -508,7 +508,7 @@ async fn pm_f6_list_and_summary_share_the_same_live_visibility_matrix() {
             row.card_expires_at = Some(expires);
         }
         insert_row(&f, &row).await;
-        let before = summary(db, &f.owner).await.unwrap().unread_count;
+        let before = summary(db, &f.owner, false).await.unwrap().unread_count;
         let listed = list(
             &f.state,
             &f.owner,
@@ -520,7 +520,7 @@ async fn pm_f6_list_and_summary_share_the_same_live_visibility_matrix() {
         )
         .await
         .unwrap();
-        let after = summary(db, &f.owner).await.unwrap().unread_count;
+        let after = summary(db, &f.owner, false).await.unwrap().unread_count;
         let want = i64::from(expected);
         if before != want || listed.items.len() as i64 != want || after != want {
             differences.push(format!("{case}: expected {want}, summary before={before}, unread list={}, summary after={after}", listed.items.len()));
@@ -708,7 +708,7 @@ async fn pm_g1_retirement_racing_another_chats_settlement_rejects_the_stale_stam
         stale[0].source.channel_binding_id.as_deref(),
         Some("bnd_original")
     );
-    assert_eq!(summary(db, &f.owner).await.unwrap().unread_count, 0);
+    assert_eq!(summary(db, &f.owner, false).await.unwrap().unread_count, 0);
     assert!(
         list(&f.state, &f.owner, &page(50))
             .await
@@ -901,7 +901,7 @@ async fn pm_f4_a_chat_source_stays_hidden_when_its_push_was_created_as_an_agent_
     let push = retained[0].push.as_ref().unwrap();
     assert_eq!(push.state, "skipped");
     assert_eq!(push.code.as_deref(), Some("source_unavailable"));
-    assert_eq!(summary(db, &f.owner).await.unwrap().unread_count, 0);
+    assert_eq!(summary(db, &f.owner, false).await.unwrap().unread_count, 0);
     assert!(
         list(&f.state, &f.owner, &page(50))
             .await
@@ -921,7 +921,7 @@ async fn pm_f4_a_chat_source_stays_hidden_when_its_push_was_created_as_an_agent_
             .len(),
         1
     );
-    assert_eq!(summary(db, &f.owner).await.unwrap().unread_count, 1);
+    assert_eq!(summary(db, &f.owner, false).await.unwrap().unread_count, 1);
     sweep_capturing(&f, &sent, || Ok(automation::Outcome::Accepted)).await;
     assert!(
         sent.lock().unwrap().is_empty(),

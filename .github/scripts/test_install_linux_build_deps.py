@@ -30,10 +30,24 @@ dpkg() {
   printf '%s\\n' "$TEST_ARCH"
 }
 sudo() {
-  [[ "$1" == -n && "$2" == env && "$3" == DEBIAN_FRONTEND=noninteractive && "$4" == apt-get ]] || return 99
-  shift 4
+  [[ "$1" == -n && "$2" == env && "$3" == DEBIAN_FRONTEND=noninteractive && "$4" == bash ]] || return 99
+  shift 3
+  "$@"
+}
+timeout() {
+  [[ "$1" == --kill-after=5s ]] || return 99
+  printf '%s\\n' "$2" >> "$TEST_TIMEOUTS"
+  shift
+  local budget="$1"
+  shift
+  if [[ "$TEST_FAIL" == primary-timeout && "$budget" == 60s ]]; then
+    return 124
+  fi
+  "$@"
+}
+apt-get() {
   printf '%s\\n' "$@" >> "$TEST_ARGUMENTS"
-  local operation arg
+  local operation arg attempt
   for arg in "$@"; do
     case "$arg" in
       update|install) operation="$arg";;
@@ -42,22 +56,33 @@ sudo() {
         [[ -r "$sources" ]] || return 98
         cat "$sources" >> "$TEST_SOURCES"
         printf '%s\\n' "$sources" >> "$TEST_SOURCES_PATH"
+        case "$sources" in
+          */primary/*) attempt=primary;;
+          */fallback/*) attempt=fallback;;
+        esac
         ;;
     esac
   done
+  if [[ " $* " == *' --download-only '* ]]; then
+    operation=download
+  elif [[ "$operation" == install && " $* " != *' --no-download '* ]]; then
+    return 97
+  fi
   printf '%s\\n' "$operation" >> "$TEST_CALLS"
-  if [[ "$operation" == "$TEST_FAIL" ]]; then
+  printf '%s %s\\n' "$attempt" "$operation" >> "$TEST_ATTEMPTS"
+  if [[ "$operation" == "$TEST_FAIL" || "$attempt-$operation" == "$TEST_FAIL" ]]; then
     return 17
   fi
 }
 ''')
 
-    def invoke(self, failure="", distro="ubuntu", codename="noble", arch="amd64"):
+    def invoke(self, failure="", distro="ubuntu", codename="noble", arch="amd64", script=SCRIPT, args=()):
         return subprocess.run(
-            ["bash", str(SCRIPT)], env={**os.environ, "BASH_ENV": str(self.harness),
+            ["bash", str(script), *args], env={**os.environ, "BASH_ENV": str(self.harness),
                 "TEST_CALLS": str(self.calls), "TEST_ARGUMENTS": str(self.arguments), "TEST_FAIL": failure,
                 "TEST_DISTRO": distro, "TEST_CODENAME": codename, "TEST_ARCH": arch,
                 "TEST_SOURCES": str(self.sources), "TEST_SOURCES_PATH": str(self.sources_path),
+                "TEST_ATTEMPTS": str(self.root / "attempts"), "TEST_TIMEOUTS": str(self.root / "timeouts"),
                 "NYXID_CI_SKIP_DNS_FALLBACK": "1"},
             capture_output=True, text=True, timeout=10,
         )
@@ -65,7 +90,7 @@ sudo() {
     def test_success_requires_update_and_install(self):
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.calls.read_text().splitlines(), ["update", "install"])
+        self.assertEqual(self.calls.read_text().splitlines(), ["update", "download", "install"])
 
     def test_install_includes_backend_boundary_scanner(self):
         result = self.invoke()
@@ -76,23 +101,26 @@ sudo() {
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
         sources = self.sources.read_text()
-        self.assertEqual(sources.count("URIs: https://archive.ubuntu.com/ubuntu\n"), 2)
-        self.assertEqual(sources.count("URIs: https://security.ubuntu.com/ubuntu\n"), 2)
+        self.assertEqual(sources.count("URIs: https://archive.ubuntu.com/ubuntu\n"), 3)
+        self.assertEqual(sources.count("URIs: https://security.ubuntu.com/ubuntu\n"), 3)
         self.assertIn("Suites: noble noble-updates noble-backports\n", sources)
         self.assertIn("Suites: noble-security\n", sources)
-        self.assertEqual(sources.count("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"), 4)
+        self.assertEqual(sources.count("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"), 6)
         arguments = self.arguments.read_text().splitlines()
-        self.assertEqual(arguments.count("Dir::Etc::sourceparts=-"), 2)
-        self.assertEqual(arguments.count("APT::Update::Error-Mode=any"), 2)
-        self.assertEqual(arguments.count("Acquire::http::Timeout=20"), 2)
-        self.assertEqual(arguments.count("Acquire::https::Timeout=20"), 2)
+        self.assertEqual(arguments.count("Dir::Etc::sourceparts=-"), 3)
+        self.assertEqual(arguments.count("APT::Update::Error-Mode=any"), 3)
+        self.assertEqual(arguments.count("Acquire::http::Timeout=20"), 3)
+        self.assertEqual(arguments.count("Acquire::https::Timeout=20"), 3)
+        self.assertEqual(arguments.count("Acquire::Languages=none"), 3)
+        self.assertEqual(arguments.count("Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false"), 3)
+        self.assertEqual(arguments.count("Acquire::IndexTargets::deb::CNF::DefaultEnabled=false"), 3)
         self.assertNotIn("mirror+file:", sources)
 
     def test_ubuntu_ports_use_direct_signed_repositories(self):
         result = self.invoke(codename="jammy", arch="arm64")
         self.assertEqual(result.returncode, 0, result.stderr)
         sources = self.sources.read_text()
-        self.assertEqual(sources.count("URIs: https://ports.ubuntu.com/ubuntu-ports\n"), 4)
+        self.assertEqual(sources.count("URIs: https://ports.ubuntu.com/ubuntu-ports\n"), 6)
         self.assertIn("Suites: jammy-security\n", sources)
 
     def test_unsupported_os_fails_before_any_package_operation(self):
@@ -113,12 +141,12 @@ sudo() {
     def test_update_failure_stops_before_install(self):
         result = self.invoke("update")
         self.assertEqual(result.returncode, 17, result.stderr)
-        self.assertEqual(self.calls.read_text().splitlines(), ["update"])
+        self.assertEqual(self.calls.read_text().splitlines(), ["update", "update"])
 
     def test_install_failure_is_not_ignored(self):
         result = self.invoke("install")
         self.assertEqual(result.returncode, 17, result.stderr)
-        self.assertEqual(self.calls.read_text().splitlines(), ["update", "install"])
+        self.assertEqual(self.calls.read_text().splitlines(), ["update", "download", "install"])
 
 
 if __name__ == "__main__":

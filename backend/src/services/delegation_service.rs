@@ -167,7 +167,7 @@ pub(crate) async fn materialize_optional_auto_provision_snapshot(
                 provider_slug: binding.provider_slug.clone(),
                 injection_method: binding.injection_method.clone(),
                 injection_key: binding.injection_key.clone(),
-                credential: credential.into(),
+                credential,
             });
         }
     }
@@ -503,7 +503,7 @@ async fn materialize_provider_requirements(
             provider_slug: provider.slug.clone(),
             injection_method,
             injection_key,
-            credential: credential.into(),
+            credential,
         });
     }
 
@@ -512,6 +512,7 @@ async fn materialize_provider_requirements(
 
 #[cfg(test)]
 mod tests {
+    use crate::services::credential_record_service::fixtures;
     use chrono::Utc;
 
     use super::{normalize_delegated_injection, resolve_delegated_credentials};
@@ -620,6 +621,10 @@ mod tests {
         let service_id = uuid::Uuid::new_v4().to_string();
 
         let provider = ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: provider_id.clone(),
             slug: "github".to_string(),
@@ -679,16 +684,23 @@ mod tests {
             .await
             .unwrap();
 
+        let token_id = uuid::Uuid::new_v4().to_string();
         let token = UserProviderToken {
             secret_context_versions: Default::default(),
-            id: uuid::Uuid::new_v4().to_string(),
+            id: token_id.clone(),
             user_id: org_user_id.clone(),
             provider_config_id: provider_id,
             connection_id: None,
             credential_user_id: None,
             token_type: "oauth2".to_string(),
             access_token_encrypted: Some(
-                encryption_keys.encrypt(b"org-access-token").await.unwrap(),
+                fixtures::token(
+                    &token_id,
+                    &org_user_id,
+                    "access_token_encrypted",
+                    b"org-access-token",
+                )
+                .await,
             ),
             refresh_token_encrypted: None,
             token_scopes: Some("repo".to_string()),

@@ -430,6 +430,7 @@ async fn collaboration_guest_worker_obeys_image_modality_capability_and_expiry()
                 Some(crate::handlers::assistant_nyxagent::SERVER_TURN_POLICY),
                 permit,
                 svc::assistant_nyxagent_runtime::Events {
+                    inflight: None,
                     checkpoint: None,
                     sender,
                     cursor: 0,

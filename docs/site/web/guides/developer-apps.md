@@ -53,7 +53,7 @@ CODE_CHALLENGE=$(echo -n "$CODE_VERIFIER" | openssl dgst -sha256 -binary | opens
 ### 2. Redirect the user
 
 ```
-GET https://nyx.chrono-ai.fun/oauth/authorize
+GET https://nyxid.ai/oauth/authorize
   ?response_type=code
   &client_id=YOUR_CLIENT_ID
   &redirect_uri=https://app.example.com/callback
@@ -69,7 +69,7 @@ The user authenticates on NyxID's login page. NyxID redirects to your `redirect_
 ### 3. Exchange code for tokens
 
 ```bash
-curl -X POST https://nyx.chrono-ai.fun/oauth/token \
+curl -X POST https://api.nyxid.ai/oauth/token \
   -H "Content-Type: application/x-www-form-urlencoded" \
   -d "grant_type=authorization_code" \
   -d "code=AUTH_CODE" \
@@ -99,7 +99,7 @@ The `id_token` is an RS256-signed JWT containing user claims (`sub`, `email`, `n
 All tokens are RS256-signed. Fetch the public keys from:
 
 ```
-GET https://nyx.chrono-ai.fun/.well-known/jwks.json
+GET https://api.nyxid.ai/.well-known/jwks.json
 ```
 
 Match the `kid` in the token header to a key in the response, then verify the RS256 signature. Most OIDC libraries do this automatically when you provide the issuer URL.
@@ -109,7 +109,7 @@ Match the `kid` in the token header to a key in the response, then verify the RS
 When a signed-in user has already approved your app, start a new Authorization Code + PKCE request to add a scope or a NyxID service. Use the same registered client and redirect URI, with a fresh PKCE challenge and unpredictable `state` for each request. The new scope must be in the app's **Allowed scopes** selection.
 
 ```text
-GET https://nyx.chrono-ai.fun/oauth/authorize
+GET https://nyxid.ai/oauth/authorize
   ?response_type=code
   &client_id=YOUR_CLIENT_ID
   &redirect_uri=REGISTERED_CALLBACK
@@ -130,10 +130,10 @@ On return, validate `state` even if the callback contains an OAuth error. Exchan
 NyxID publishes a standard OIDC discovery document. Most OIDC libraries only need the issuer URL:
 
 ```
-https://nyx.chrono-ai.fun
+$NYXID_ISSUER
 ```
 
-The library fetches `/.well-known/openid-configuration` and discovers all endpoints automatically.
+Set `NYXID_ISSUER` to the issuer configured for your deployment. The library fetches `/.well-known/openid-configuration` and discovers all endpoints automatically.
 
 ## Redirect URI types
 
@@ -156,7 +156,7 @@ export default NextAuth({
       id: "nyxid",
       name: "NyxID",
       type: "oidc",
-      issuer: process.env.NYXID_ISSUER, // https://nyx.chrono-ai.fun
+      issuer: process.env.NYXID_ISSUER,
       clientId: process.env.NYXID_CLIENT_ID,
       clientSecret: process.env.NYXID_CLIENT_SECRET,
     },
@@ -169,7 +169,7 @@ export default NextAuth({
 ```javascript
 import { Issuer } from "openid-client";
 
-const nyxid = await Issuer.discover("https://nyx.chrono-ai.fun");
+const nyxid = await Issuer.discover(process.env.NYXID_ISSUER);
 const client = new nyxid.Client({
   client_id: process.env.NYXID_CLIENT_ID,
   client_secret: process.env.NYXID_CLIENT_SECRET,

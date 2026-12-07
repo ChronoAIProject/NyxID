@@ -117,6 +117,7 @@ async fn fixture() -> Fixture {
         .unwrap()
         .insert(row.channel_bot_id.clone(), discord.uri());
     let identity = native_tests::NativeDiscordFixtureGuard(row.channel_bot_id.clone());
+    native_tests::discord_application(&discord, 1 << 19).await;
     Mock::given(path("/users/@me"))
         .and(header("authorization", "Bot test-discord-token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100","bot":true})))

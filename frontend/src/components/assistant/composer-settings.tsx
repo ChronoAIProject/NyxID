@@ -1,3 +1,5 @@
+import { NyxBotPricing } from "./nyxbot-pricing";
+import { Dialog, DialogBody, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -58,6 +60,7 @@ export function ComposerSettings({
   readonly onVoiceSettings?: () => void;
 }) {
   useUiTranslation();
+  const [pricingOpen, setPricingOpen] = useState(false);
   const advancedControls = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_CONTROLS);
   const thinking = model === "nyxagent/research";
   const nextThinkingModel = thinking ? "nyxagent/chat" : "nyxagent/research";
@@ -99,10 +102,12 @@ export function ComposerSettings({
   }
 
   return (
+    <>
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <button
           type="button"
+          data-composer-settings-trigger=""
           disabled={disabled}
           aria-label={translateUi("{{menuLabel}}: {{triggerLabel}}{{value}}", { menuLabel: menuLabel, triggerLabel: triggerLabel, value: advancedControls && mode ? `, ${accessLabel}` : "" })}
           className="flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-lg px-2 text-14 text-muted-foreground transition-colors hover:bg-overlay hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
@@ -232,12 +237,21 @@ export function ComposerSettings({
             <DropdownMenuItem onSelect={() => void settings.refetch()}>{translateUi("Retry loading permissions")}</DropdownMenuItem>
           )}
         </SettingsSection>
+        <DropdownMenuSeparator className="my-0.5" />
+        <DropdownMenuItem onSelect={() => setPricingOpen(true)}>{translateUi("NyxBot pricing")}</DropdownMenuItem>
         {onVoiceSettings && <>
           <DropdownMenuSeparator className="my-0.5" />
           <DropdownMenuItem onSelect={onVoiceSettings}>{translateUi("Voice settings")}</DropdownMenuItem>
         </>}
       </DropdownMenuContent>
     </DropdownMenu>
+    <Dialog open={pricingOpen} onOpenChange={setPricingOpen}>
+      <DialogContent scrollMode="body">
+        <DialogHeader><DialogTitle>{translateUi("NyxBot pricing")}</DialogTitle><DialogDescription>{translateUi("Retail prices")}</DialogDescription></DialogHeader>
+        <DialogBody>{pricingOpen && <NyxBotPricing modelId={model} expanded />}</DialogBody>
+      </DialogContent>
+    </Dialog>
+    </>
   );
 }
 

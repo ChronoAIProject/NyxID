@@ -1,5 +1,6 @@
 use super::agent_operation_scope_service::*;
 use crate::models::{agent_operation_scope::*, downstream_service::ProxyOperationRule};
+use crate::services::credential_record_service as key_record;
 use crate::services::proxy_authorization::CanonicalPath;
 
 fn scope() -> AgentOperationScope {
@@ -769,7 +770,7 @@ async fn agent_key_operation_scopes_save_fence_revisions_and_reach_auth() {
 
     // A stale writer cannot overwrite the newer selection.
     let stale = set_key(&db, &owner, &key.id, &service, &selection(0, vec![])).await;
-    assert!(matches!(stale, Err(crate::errors::AppError::Conflict(_))));
+    assert!(matches!(stale, Err(ref error) if error.error_key() == "conflict"));
 
     // Stored scopes still bind actual authentication and transport checks after
     // configuration is disabled. Disabling the editor cannot widen a key.
@@ -838,7 +839,7 @@ async fn agent_key_operation_scopes_save_fence_revisions_and_reach_auth() {
     // saw revision 0 cannot overwrite the newer state.
     assert!(matches!(
         set_key(&db, &owner, &key.id, &service, &selection(0, vec![])).await,
-        Err(crate::errors::AppError::Conflict(_))
+        Err(ref error) if error.error_key() == "conflict"
     ));
     let listed = key_options(&db, &owner, &key.id).await.unwrap();
     assert_eq!((listed[0].revision, listed[0].all_operations), (2, true));
@@ -868,7 +869,7 @@ async fn agent_key_operation_scopes_refuse_strangers_digests_and_other_key_kinds
     };
     assert!(matches!(
         set_key(&db, &owner, &key.id, &service, &reviewed).await,
-        Err(crate::errors::AppError::Conflict(_))
+        Err(ref error) if error.error_key() == "conflict"
     ));
     // Unknown services and conversation or permission-bound keys are refused.
     assert!(
@@ -964,7 +965,9 @@ async fn unscoped_services_keep_guest_and_webhook_limits_on_raw_routes() {
     let guest = as_chat(
         crate::services::assistant_acknowledgement_service::ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
+            channel_guest: None,
             platform_model_context: None,
             automation_work: None,
             execution_group_id: None,
@@ -1018,7 +1021,9 @@ async fn unscoped_services_keep_guest_and_webhook_limits_on_raw_routes() {
     let webhook = as_chat(
         crate::services::assistant_acknowledgement_service::ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
+            channel_guest: None,
             platform_model_context: None,
             automation_work: None,
             execution_group_id: None,
@@ -1255,7 +1260,7 @@ async fn receipt_bot_recipe_saves_real_lark_operations_and_checks_final_inputs()
     );
     assert!(matches!(
         set(db, &f.owner, &f.chat.agent_id, &service, &invalid, false).await,
-        Err(AppError::ValidationError(_))
+        Err(ref error) if error.error_key() == "validation_error"
     ));
     let saved = set(db, &f.owner, &f.chat.agent_id, &service, &selection, false)
         .await
@@ -1264,7 +1269,7 @@ async fn receipt_bot_recipe_saves_real_lark_operations_and_checks_final_inputs()
     assert_eq!(saved.operation_scopes[&service].operations.len(), 2);
     assert!(matches!(
         set(db, &f.owner, &f.chat.agent_id, &service, &selection, false).await,
-        Err(AppError::Conflict(_))
+        Err(ref error) if error.error_key() == "conflict"
     ));
     let key = key_service::get_api_key(db, &f.owner, &f.chat.api_key_id)
         .await
@@ -1485,15 +1490,26 @@ async fn receipt_bot_recipe_saves_real_lark_operations_and_checks_final_inputs()
     // Real catalog-backed Lark callers carry an owner credential. Keep the
     // specialist, live turn, flag and saved operation/input scopes unchanged.
     let credential = uuid::Uuid::new_v4().to_string();
-    let encrypted = f
-        .state
-        .encryption_keys
-        .encrypt(b"receipt-owner-oauth-test-token")
-        .await
-        .unwrap();
+    let encrypted = key_record::encrypt(
+        &f.state.encryption_keys,
+        crate::models::user_api_key::COLLECTION_NAME,
+        &credential,
+        &f.owner,
+        "access_token_encrypted",
+        b"receipt-owner-oauth-test-token",
+    )
+    .await
+    .unwrap();
+    let mut versions = Default::default();
+    key_record::mark_version(
+        &mut versions,
+        &f.state.encryption_keys,
+        "access_token_encrypted",
+    );
     db.collection::<bson::Document>("user_api_keys")
         .insert_one(doc! {
             "_id": &credential, "user_id": &f.owner, "label": "Receipt account",
+            "secret_context_versions": bson::to_bson(&versions).unwrap(),
             "credential_type": "oauth2", "status": "active",
             "access_token_encrypted": bson::Binary {
                 subtype: bson::spec::BinarySubtype::Generic, bytes: encrypted,

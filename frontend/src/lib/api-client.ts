@@ -1,6 +1,7 @@
 import { ApiError, apiErrorBody, responseApiError, networkApiError } from "./api-error";
 import type { ApiErrorResponse } from "@/types/api";
 import { useAuthStore } from "@/stores/auth-store";
+import { getAuthRevision } from "@/lib/auth-revision";
 import { isTelemetryActive } from "@/lib/telemetry";
 import {
   currentCreditsActor,
@@ -159,6 +160,7 @@ export async function apiFetch(
   options: RequestOptions = {},
 ): Promise<Response> {
   const userAtRequest = useAuthStore.getState().user;
+  const authRevision = getAuthRevision();
   const actorId = options.creditsDenial ? currentCreditsActor() : null;
   options.authorityGuard?.();
   const response = await fetch(
@@ -181,15 +183,17 @@ export async function apiFetch(
     // The identity endpoint is authoritative and can clear immediately. A
     // downstream/provider endpoint gets one debounced, single-flight session
     // check so an unrelated 401 cannot make the SPA appear logged out.
-    if (endpoint === "/users/me") {
+    if (endpoint === "/users/me" && authRevision === getAuthRevision()
+      && useAuthStore.getState().user === userAtRequest) {
       useAuthStore.getState().setUser(null);
-    } else {
+    } else if (endpoint !== "/users/me") {
       const sessionStillValid = await confirmSessionStillValid();
       // The original request may have crossed an account switch while the
       // identity check was in flight. Re-run the caller's fence immediately
       // before mutating global auth state.
       options.authorityGuard?.();
-      if (!sessionStillValid && useAuthStore.getState().user === userAtRequest) {
+      if (!sessionStillValid && authRevision === getAuthRevision()
+        && useAuthStore.getState().user === userAtRequest) {
         useAuthStore.getState().setUser(null);
       }
     }
@@ -226,13 +230,13 @@ export async function apiBlobClient(
 export const api = {
   get<T>(
     endpoint: string,
-    options?: Pick<RequestOptions, "authorityGuard">,
+    options?: Pick<RequestOptions, "authorityGuard" | "signal" | "preserveSessionOn401">,
   ): Promise<T> {
     return apiClient<T>(endpoint, options);
   },
 
-  post<T>(endpoint: string, body?: unknown): Promise<T> {
-    return apiClient<T>(endpoint, { method: "POST", body });
+  post<T>(endpoint: string, body?: unknown, options?: Pick<RequestOptions, "authorityGuard">): Promise<T> {
+    return apiClient<T>(endpoint, { ...options, method: "POST", body });
   },
 
   put<T>(

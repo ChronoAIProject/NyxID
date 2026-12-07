@@ -267,11 +267,13 @@ const RECOVERY_BUDGET: Duration = Duration::from_secs(3);
 const RECOVERY_COOLDOWN_SECONDS: i64 = 5;
 // CMA's generic command cache expires at 24 hours. Lifecycle creation has a
 // separate permanent ledger; generic allocations need a conservative bound.
-const GENERIC_CREATION_REPLAY_HOURS: i64 = 23;
+pub(super) const GENERIC_CREATION_REPLAY_HOURS: i64 = 23;
 
 // Admission-only selector from the human recovery gateway; never forwarded.
 // It narrows ordinary admission to an existing submission and grants no authority.
 pub(super) const RECOVERY_SUBMISSION_HEADER: &str = "x-nyxid-cma-recovery-submission";
+const CREATE_ATTEMPT_HEADER: &str = "cma-create-attempt";
+const CREATE_ATTEMPT_NOT_ADMITTED: &str = "not-admitted-v1";
 pub(super) fn recovery_submission(creation: &AssistantCmaCreation) -> String {
     format!(
         "{}:{}:{}",
@@ -288,7 +290,7 @@ pub struct CmaDispatchPermit {
     operation: Operation,
     method: String,
     path: String,
-    query: Option<String>,
+    wire_url: url::Url,
     body_hash: String,
     key: Option<String>,
     sandbox: Option<AssistantCmaSandbox>,
@@ -338,6 +340,9 @@ fn creation_filter(row: &AssistantCmaCreation) -> bson::Document {
     "deployment_fingerprint":&row.deployment_fingerprint,"method":&row.method,"path":&row.path,
     "idempotency_key":&row.idempotency_key,"request_hash":&row.request_hash,
         "sandbox_ref_id":&row.sandbox_ref_id,"sandbox_generation":row.sandbox_generation};
+    if let Some(covered_key) = &row.covered_key {
+        filter.insert("covered_key", covered_key);
+    }
     filter.insert(
         "submission_generation",
         if row.submission_generation == 0 {
@@ -416,10 +421,15 @@ async fn store_creation(
             if let Some(previous) = collection.find_one(doc! {"user_id":&candidate.user_id,"idempotency_key":&candidate.idempotency_key}).session(&mut *tx).await? {
                 same_request(&previous, candidate)?;
                 if previous.submission_state == "confirmed_not_created" {
+                    // Only publish the candidate envelope under the ID used to seal it.
+                    if candidate.id != previous.id || previous.covered_key.is_some() {
+                        return Err(drift());
+                    }
                     let mut next = previous.clone();
                     next.sandbox_generation = candidate.sandbox_generation;
                     next.submission_generation = previous.submission_generation.checked_add(1).ok_or_else(drift)?;
                     next.submission_state = "pending".into();
+                    next.released_by_inventory = false;
                     next.request_ciphertext = candidate.request_ciphertext.clone();
                     next.request_context_version = candidate.request_context_version;
                     next.recovery_checked_at = None;
@@ -455,11 +465,21 @@ enum CreationReceipt {
     Sandbox(String),
     Agent(String),
 }
+#[derive(Clone, Copy)]
+enum RefusalEvidence {
+    KeyedOutcome,
+    ThisAttempt,
+}
+
 #[derive(Clone)]
 enum CreationChange {
     Dispatch,
     Receipt(CreationReceipt),
     NoResource,
+    Refused {
+        evidence: RefusalEvidence,
+        status: u16,
+    },
     Confirm {
         sandbox_id: String,
         agent_id: Option<String>,
@@ -586,7 +606,7 @@ fn apply_creation_change(
                 parent.updated_at = Utc::now();
             }
         }
-        CreationChange::NoResource => {
+        CreationChange::NoResource | CreationChange::Refused { .. } => {
             if row.submission_state == "confirmed"
                 || row.operation_id.is_some()
                 || row.cma_agent_id.is_some()
@@ -645,13 +665,28 @@ async fn change_creation(
                 .session(&mut *tx)
                 .await?
                 .ok_or_else(drift)?;
+            // A refusal before CMA consults its key ledger proves only this HTTP attempt.
+            // Each dispatch increments revision in this same transaction protocol.
+            if matches!(change, CreationChange::Refused { evidence: RefusalEvidence::ThisAttempt, .. })
+                && !(expected.submission_state == "pending"
+                    && expected.first_dispatched_at.is_none()
+                    && expected.revision.checked_add(1) == Some(current.revision)
+                    && current.submission_state == "unknown")
+            {
+                return Ok(current);
+            }
             let parent = fence_parent(db, &current, tx).await?;
+            if matches!(change, CreationChange::Refused { evidence: RefusalEvidence::ThisAttempt, .. })
+                && parent.operation_id.is_some()
+            {
+                return Err(drift());
+            }
             let mut next = current.clone();
             let mut next_parent = parent.clone();
             apply_creation_change(&mut next, &mut next_parent, change)?;
             if matches!(
                 change,
-                CreationChange::Dispatch | CreationChange::Receipt(_) | CreationChange::NoResource
+                CreationChange::Dispatch | CreationChange::Receipt(_) | CreationChange::NoResource | CreationChange::Refused { .. }
             ) && current.creates_sandbox
             {
                 let mut set = sandboxes::observation_set(&next_parent)?;
@@ -667,6 +702,16 @@ async fn change_creation(
                     return Err(drift());
                 }
             }
+            if let CreationChange::Refused { status, .. } = change
+                && current.creates_sandbox && parent.occupies_account_slot
+            {
+                super::audit_service::log_actor_event_in_transaction(db, tx,
+                    &super::audit_service::AuditActor { user_id: parent.user_id.clone(),
+                        ip_address: None, user_agent: None, api_key_id: None, api_key_name: None },
+                    "cma_sandbox_creation_refused", serde_json::json!({
+                        "owner_id": parent.user_id, "reservation_id": parent.id, "upstream_status": status,
+                    })).await?;
+            }
             collection
                 .find_one_and_replace(revision_filter(&current), next)
                 .return_document(ReturnDocument::After)
@@ -678,8 +723,10 @@ async fn change_creation(
     .await
 }
 
+#[path = "assistant_cma_creation_outcome.rs"]
+pub(super) mod creation_outcome;
 #[path = "assistant_cma_reservation_admission.rs"]
-pub(super) mod reservation_admin;
+pub(crate) mod reservation_admin;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn admit(
@@ -691,7 +738,7 @@ pub async fn admit(
     personal: bool,
     target: &ProxyTarget,
     method: &str,
-    path: &str,
+    wire_path: &str,
     query: Option<&str>,
     body: &[u8],
     headers: &[(String, String)],
@@ -704,7 +751,17 @@ pub async fn admit(
     {
         return Err(unsupported());
     }
+    let policy_path =
+        super::proxy_authorization::CanonicalPath::from_mcp_built(wire_path)?.as_policy_path();
+    let path = policy_path.as_str();
     let operation = classify(method, path, body)?;
+    let mut wire_url = url::Url::parse(&format!(
+        "{}/{}",
+        target.base_url.trim_end_matches('/'),
+        wire_path.trim_start_matches('/')
+    ))
+    .map_err(|_| drift())?;
+    wire_url.set_query(query);
     let gateway = CatalogCmaGateway::from_parts(db, jwt, config, &target.service.id);
     let deployment_fingerprint = gateway
         .deployment_fingerprint_for_target(owner, &target.service.id, &target.base_url)
@@ -738,7 +795,7 @@ pub async fn admit(
         operation: operation.clone(),
         method: method.into(),
         path: path.into(),
-        query: query.map(str::to_owned),
+        wire_url,
         body_hash: wire_hash(body),
         key,
         sandbox: None,
@@ -758,6 +815,18 @@ pub async fn admit(
                 workspace: None
             }
     );
+    if creates_sandbox {
+        let media = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .and_then(|(_, value)| value.parse::<mime::Mime>().ok());
+        if !media.is_some_and(|m| {
+            m.type_() == mime::APPLICATION
+                && (m.subtype() == mime::JSON || m.suffix() == Some(mime::JSON))
+        }) {
+            return Err(AppError::CmaJsonContentTypeRequired);
+        }
+    }
     let creates_agent = matches!(
         &operation,
         Operation::CreateAgent { .. } | Operation::WorkspaceAgent { .. }
@@ -809,6 +878,11 @@ pub async fn admit(
             if previous.submission_state == "confirmed" {
                 return Err(completed());
             }
+            if previous.covered_key.is_some()
+                && previous.submission_state == "confirmed_not_created"
+            {
+                return Err(sandboxes::covered_creation_settled());
+            }
         }
         Ok(())
     })();
@@ -835,66 +909,78 @@ pub async fn admit(
         permit.creation = Some(previous.clone());
         return Ok(permit);
     }
-    let sandbox = if creates_sandbox {
-        sandboxes::begin_creation(
-            &db,
-            keys,
-            &permit.gateway,
-            owner,
-            permit.key.as_deref().ok_or_else(invalid)?,
-            body,
-        )
-        .await?
+    let existing_parent = if creates_sandbox {
+        None
     } else {
         let Some(parent) = resolve_proxy_parent(&permit, true).await? else {
             return Ok(permit);
         };
-        parent
+        if creates_agent
+            || matches!(
+                &operation,
+                Operation::Sandbox {
+                    admission: true,
+                    ..
+                } | Operation::Agent {
+                    admission: true,
+                    ..
+                }
+            )
+        {
+            require_available_parent(&parent)?;
+        }
+        Some(parent)
     };
-    let admits_work = creates_agent
-        || matches!(
-            &operation,
-            Operation::Sandbox {
-                admission: true,
-                ..
-            } | Operation::Agent {
-                admission: true,
-                ..
-            }
-        );
-    if admits_work {
-        require_available_parent(&sandbox)?;
-    }
-    if creates_sandbox && (sandbox.cma_sandbox_id.is_some() || !sandbox.occupies_account_slot) {
-        return Err(drift());
-    }
     if creates_sandbox || creates_agent {
         let normalized = sandboxes::prepare_creation_request(body)?;
+        let covered_key = if let Some(previous) = &pending_creation {
+            previous.covered_key.clone()
+        } else if creates_sandbox {
+            config
+                .cma_creation_outcome_epoch
+                .as_deref()
+                .map(|epoch| {
+                    creation_outcome::new_key(
+                        epoch,
+                        owner,
+                        &deployment_fingerprint,
+                        path,
+                        &normalized.hash,
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let id = pending_creation
             .as_ref()
             .map(|row| row.id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let context = RecordContext::new(COLLECTION_NAME, &id, owner, &["request_ciphertext"])?;
         let request_ciphertext =
-            super::record_field_service::encrypt_context(keys, &context, body).await?;
+            crate::crypto::record_field::encrypt_context(keys, &context, body).await?;
         let expected_workspace_id = match &operation {
             Operation::CreateAgent { workspace, .. } => workspace.clone(),
             Operation::WorkspaceAgent { id } => Some(id.clone()),
             _ => None,
         };
-        let candidate = AssistantCmaCreation {
-            id,
+        let idempotency_key = permit.key.as_deref().ok_or_else(invalid)?;
+        let new_covered_intent = pending_creation.is_none() && covered_key.is_some();
+        let journal_for = |sandbox: &AssistantCmaSandbox| AssistantCmaCreation {
+            id: id.clone(),
             user_id: owner.into(),
             cma_service_id: target.service.id.clone(),
-            deployment_fingerprint,
+            deployment_fingerprint: deployment_fingerprint.clone(),
             method: method.into(),
             path: path.into(),
-            idempotency_key: permit.key.clone().ok_or_else(invalid)?,
-            request_hash: normalized.hash,
+            idempotency_key: idempotency_key.into(),
+            covered_key: covered_key.clone(),
+            request_hash: normalized.hash.clone(),
             sandbox_ref_id: sandbox.id.clone(),
             sandbox_generation: sandbox.generation,
             creates_sandbox,
-            expected_workspace_id,
+            expected_workspace_id: expected_workspace_id.clone(),
+            released_by_inventory: false,
             submission_state: "pending".into(),
             operation_id: None,
             cma_agent_id: None,
@@ -905,7 +991,7 @@ pub async fn admit(
                 .map_or(0, |row| row.submission_generation),
             recovery_checked_at: None,
             first_dispatched_at: None,
-            request_ciphertext: Some(request_ciphertext),
+            request_ciphertext: Some(request_ciphertext.clone()),
             request_context_version: keys.contextual_record_writes().then_some(3),
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -913,9 +999,53 @@ pub async fn admit(
         db.collection::<AssistantCmaCreation>(COLLECTION_NAME)
             .create_indexes(indexes())
             .await?;
-        permit.creation = Some(store_creation(&db, &candidate).await?);
+        let sandbox = match existing_parent {
+            Some(parent) => parent,
+            None if new_covered_intent => {
+                sandboxes::begin_creation_with_journal(
+                    &db,
+                    keys,
+                    &permit.gateway,
+                    owner,
+                    idempotency_key,
+                    body,
+                    Some(&journal_for),
+                )
+                .await?
+            }
+            None => {
+                sandboxes::begin_creation(&db, keys, &permit.gateway, owner, idempotency_key, body)
+                    .await?
+            }
+        };
+        if creates_sandbox {
+            require_available_parent(&sandbox)?;
+            if sandbox.cma_sandbox_id.is_some() || !sandbox.occupies_account_slot {
+                return Err(drift());
+            }
+        }
+        let mut candidate = journal_for(&sandbox);
+        let creation = if new_covered_intent {
+            if let Some(saved) = reservation_admin::creation_for_sandbox(&db, &sandbox).await? {
+                same_request(&saved, &candidate)?;
+                saved
+            } else {
+                // A parent left pending by the legacy two-write path keeps
+                // the caller's original upstream key when explicitly retried.
+                if sandbox.submission_state != "pending" {
+                    return Err(drift());
+                }
+                candidate.covered_key = None;
+                store_creation(&db, &candidate).await?
+            }
+        } else {
+            store_creation(&db, &candidate).await?
+        };
+        permit.creation = Some(creation);
+        permit.sandbox = Some(sandbox);
+    } else {
+        permit.sandbox = existing_parent;
     }
-    permit.sandbox = Some(sandbox);
     Ok(permit)
 }
 
@@ -1105,8 +1235,83 @@ fn creation_refusal_confirms_no_resource(path: &str, status: u16, value: &Value)
         }
 }
 
+/// CMA caches the Sandbox body verdict and owner limit under the exact key and
+/// wire digest. Authentication, budget and buffering failures can precede that
+/// ledger. The Agent lifecycle also decodes the body before consulting its ledger.
+fn creation_refusal(
+    creation: &AssistantCmaCreation,
+    status: u16,
+    response_headers: &http::HeaderMap,
+    body: &[u8],
+) -> Option<CreationChange> {
+    // Covered keys otherwise settle only from CMA's durable outcome lookup.
+    let value = if status == 503 {
+        let mut markers = response_headers.get_all(CREATE_ATTEMPT_HEADER).iter();
+        if markers.next()?.as_bytes() != CREATE_ATTEMPT_NOT_ADMITTED.as_bytes()
+            || markers.next().is_some()
+            || creation.method != "POST"
+        {
+            return None;
+        }
+        crate::unique_json::from_slice(body).ok()?
+    } else {
+        if creation.covered_key.is_some() {
+            return None;
+        }
+        serde_json::from_slice(body).ok()?
+    };
+    let path = creation.path.as_str();
+    if creation_refusal_confirms_no_resource(path, status, &value) {
+        return Some(CreationChange::NoResource);
+    }
+    if !creation.creates_sandbox
+        || !matches!(path, "/api/v1/sandboxes" | "/api/v1/agents")
+        || value.get("status")?.as_u64()? != u64::from(status)
+        || ["id", "operation_id", "agent_id", "sandbox_id"]
+            .iter()
+            .any(|field| value.get(field).is_some_and(|v| !v.is_null()))
+    {
+        return None;
+    }
+    let kind = value
+        .get("type")?
+        .as_str()?
+        .strip_prefix("https://spec.chrono-ai.fun/cma/1.0/problems/")?;
+    let code = value.get("code")?.as_str()?;
+    let sandbox = path == "/api/v1/sandboxes";
+    let evidence = match (status, kind, code) {
+        (503, "store-failed", "store_failed") => RefusalEvidence::ThisAttempt,
+        (415, "json_content_type_required", "json_content_type_required")
+        | (422, "invalid_json", "invalid_json")
+            if sandbox =>
+        {
+            RefusalEvidence::KeyedOutcome
+        }
+        (429, "resource-limit-reached", "sandbox_limit_reached") if sandbox => {
+            RefusalEvidence::KeyedOutcome
+        }
+        (415, "json_content_type_required", "json_content_type_required")
+        | (422 | 400, "invalid_json", "invalid_json") => RefusalEvidence::ThisAttempt,
+        (401, "not-authenticated", "not_authenticated")
+        | (403, "forbidden", "forbidden")
+        | (429, "rate-limited", "rate_limited")
+            if sandbox =>
+        {
+            RefusalEvidence::ThisAttempt
+        }
+        _ => return None,
+    };
+    Some(CreationChange::Refused { evidence, status })
+}
+
 #[async_trait::async_trait]
 impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
+    fn requires_single_attempt(&self) -> bool {
+        self.creation
+            .as_ref()
+            .is_some_and(|row| row.creates_sandbox)
+    }
+
     /// Called after all header/body rewriting, directly before network dispatch.
     async fn before_send(&self, request: &reqwest::Request) -> AppResult<()> {
         self.gateway
@@ -1116,15 +1321,8 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
             .body()
             .and_then(reqwest::Body::as_bytes)
             .unwrap_or_default();
-        let expected = format!(
-            "{}/{}",
-            self.target.base_url.trim_end_matches('/'),
-            self.path.trim_start_matches('/')
-        );
-        let mut expected = url::Url::parse(&expected).map_err(|_| drift())?;
-        expected.set_query(self.query.as_deref());
         if request.method().as_str() != self.method
-            || request.url() != &expected
+            || request.url() != &self.wire_url
             || wire_hash(body) != self.body_hash
         {
             return Err(drift());
@@ -1167,6 +1365,20 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
         }
         Ok(())
     }
+    async fn prepare_request(&self, request: &mut reqwest::Request) -> AppResult<()> {
+        self.before_send(request).await?;
+        if let Some(key) = self
+            .creation
+            .as_ref()
+            .and_then(|row| row.covered_key.as_ref())
+        {
+            request.headers_mut().insert(
+                "idempotency-key",
+                reqwest::header::HeaderValue::from_str(key).map_err(|_| drift())?,
+            );
+        }
+        Ok(())
+    }
     async fn observe_response(&self, response: reqwest::Response) -> AppResult<reqwest::Response> {
         let observes_creation =
             self.creation.is_some() || self.path.starts_with("/api/v1/agent-lifecycle/");
@@ -1175,6 +1387,7 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
         }
         let status = response.status();
         let headers = response.headers().clone();
+        let same_destination = response.url() == &self.wire_url;
         let version = response.version();
         let mut response = response;
         let mut bytes = Vec::new();
@@ -1189,64 +1402,56 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
         })
         .await
         .map_err(|_| AppError::Conflict("cma_creation_result_unknown".into()))??;
-        let parsed = serde_json::from_slice::<Value>(&bytes);
-        // Keep dispatched creations uncertain when a successful receipt cannot be decoded.
-        if self.creation.is_some() && status.is_success() && parsed.is_err() {
-            return Err(AppError::Conflict("cma_creation_result_unknown".into()));
-        }
-        if let Ok(value) = parsed {
-            if let Some(creation) = &self.creation {
-                if status.is_success() {
-                    let receipt = receipt_for(&self.operation, &value)?;
-                    let creation = change_creation(
-                        &self.db,
-                        creation,
-                        CreationChange::Receipt(receipt.clone()),
-                    )
-                    .await?;
-                    let observed = match receipt {
-                        CreationReceipt::Lifecycle(operation) => {
-                            record_creation_observation(
-                                &self.db,
-                                &self.gateway,
-                                &self.owner,
-                                &self.target.id,
-                                &operation,
-                                &value,
-                            )
-                            .await
-                        }
-                        CreationReceipt::Sandbox(id) => {
-                            finish_sandbox(&self.db, &self.gateway, &creation, &id).await
-                        }
-                        CreationReceipt::Agent(id) => {
-                            finish_agent(&self.db, &self.gateway, &creation, &id).await
-                        }
-                    };
-                    if let Err(error) = observed
-                        && !observation_unavailable(&error)
-                    {
-                        return Err(error);
+        if let Some(creation) = &self.creation {
+            if status.is_success() {
+                let value = serde_json::from_slice(&bytes)
+                    .map_err(|_| AppError::Conflict("cma_creation_result_unknown".into()))?;
+                let receipt = receipt_for(&self.operation, &value)?;
+                let creation =
+                    change_creation(&self.db, creation, CreationChange::Receipt(receipt.clone()))
+                        .await?;
+                let observed = match receipt {
+                    CreationReceipt::Lifecycle(operation) => {
+                        record_creation_observation(
+                            &self.db,
+                            &self.gateway,
+                            &self.owner,
+                            &self.target.id,
+                            &operation,
+                            &value,
+                        )
+                        .await
                     }
-                } else if creation_refusal_confirms_no_resource(&self.path, status.as_u16(), &value)
+                    CreationReceipt::Sandbox(id) => {
+                        finish_sandbox(&self.db, &self.gateway, &creation, &id).await
+                    }
+                    CreationReceipt::Agent(id) => {
+                        finish_agent(&self.db, &self.gateway, &creation, &id).await
+                    }
+                };
+                if let Err(error) = observed
+                    && !observation_unavailable(&error)
                 {
-                    // This exact pre-provisioning refusal is authoritative. A
-                    // late refusal cannot erase an already recorded receipt.
-                    change_creation(&self.db, creation, CreationChange::NoResource).await?;
+                    return Err(error);
                 }
-            } else if status.is_success()
-                && let Some(operation) = self.path.strip_prefix("/api/v1/agent-lifecycle/")
+            } else if (status != http::StatusCode::SERVICE_UNAVAILABLE || same_destination)
+                && let Some(change) = creation_refusal(creation, status.as_u16(), &headers, &bytes)
             {
-                record_creation_observation(
-                    &self.db,
-                    &self.gateway,
-                    &self.owner,
-                    &self.target.id,
-                    operation,
-                    &value,
-                )
-                .await?;
+                change_creation(&self.db, creation, change).await?;
             }
+        } else if status.is_success()
+            && let Some(operation) = self.path.strip_prefix("/api/v1/agent-lifecycle/")
+            && let Ok(value) = serde_json::from_slice(&bytes)
+        {
+            record_creation_observation(
+                &self.db,
+                &self.gateway,
+                &self.owner,
+                &self.target.id,
+                operation,
+                &value,
+            )
+            .await?;
         }
         let mut rebuilt = http::Response::builder()
             .status(status)
@@ -1453,6 +1658,17 @@ fn recover_occupied_sandbox<'a>(
         {
             return Ok(());
         }
+        if let Some(covered) = reservation_admin::creation_for_sandbox(db, &parent)
+            .await?
+            .filter(|row| row.covered_key.is_some())
+        {
+            let _ = reservation_admin::recover_covered(db, gateway, &parent, &covered).await;
+            let current = sandboxes::get_owned(db, owner, &parent.id).await?;
+            if current.occupies_account_slot {
+                return Err(sandboxes::occupied(db, &current, RECOVERY_SLOT_OCCUPIED).await);
+            }
+            return Ok(());
+        }
         let recoverable = db
             .collection::<AssistantCmaCreation>(COLLECTION_NAME)
             .find_one(
@@ -1467,8 +1683,7 @@ fn recover_occupied_sandbox<'a>(
         let recoverable = match recoverable {
             Ok(value) => value,
             Err(_) => {
-                let _ = sandboxes::audit_occupied_slot(db, &parent).await;
-                return Err(recovery_slot_occupied());
+                return Err(sandboxes::occupied(db, &parent, RECOVERY_SLOT_OCCUPIED).await);
             }
         };
         if recoverable.is_some() {
@@ -1483,19 +1698,14 @@ fn recover_occupied_sandbox<'a>(
             )
             .await;
             if result.is_err() {
-                let _ = sandboxes::audit_occupied_slot(db, &parent).await;
-                return Err(recovery_slot_occupied());
+                return Err(sandboxes::occupied(db, &parent, RECOVERY_SLOT_OCCUPIED).await);
             }
         }
         Ok(())
     })
 }
 
-fn recovery_slot_occupied() -> AppError {
-    AppError::Conflict(
-        "cma_sandbox_account_slot_occupied: the earlier creation is not confirmed absent; retry later to recheck its original request; do not delete or reconnect".into(),
-    )
-}
+const RECOVERY_SLOT_OCCUPIED: &str = "cma_sandbox_account_slot_occupied: the earlier creation is not confirmed absent; retry later to recheck its original request; do not delete or reconnect";
 
 /// Only management recovery requires the optional NyxBot management feature.
 /// Admission recovery can only re-observe a previously dispatched owner intent.
@@ -1554,6 +1764,19 @@ async fn recover_creation_core(
         .ok_or_else(|| AppError::Conflict("cma_creation_recovery_unavailable".into()))?;
     require_parent(&creation, &parent)?;
     verify_creation(gateway, &creation).await?;
+    if creation.covered_key.is_some()
+        && !matches!(
+            creation.submission_state.as_str(),
+            "confirmed" | "confirmed_not_created"
+        )
+    {
+        reservation_admin::recover_covered(db, gateway, &parent, &creation).await?;
+        let parent = sandboxes::get_owned(db, owner, id).await?;
+        return Ok(sandboxes::SandboxCommandDto {
+            pending: parent.occupies_account_slot && parent.cma_sandbox_id.is_none(),
+            sandbox: sandboxes::owner_dto(db, &parent).await?,
+        });
+    }
     if !matches!(
         creation.submission_state.as_str(),
         "confirmed" | "confirmed_not_created"
@@ -1577,6 +1800,23 @@ async fn recover_creation_core(
             require_recovery_current(db, &creation).await?;
             let body = sandboxes::recover_creation_request(db, keys, owner, id, generation).await?;
             if sandboxes::prepare_creation_request(&body)?.hash != creation.request_hash {
+                return Err(drift());
+            }
+            let context = RecordContext::new(
+                COLLECTION_NAME,
+                &creation.id,
+                &creation.user_id,
+                &["request_ciphertext"],
+            )?;
+            let retained = super::assistant_cma_request_record::open(
+                keys,
+                &context,
+                creation.request_context_version,
+                creation.request_ciphertext.as_deref(),
+                Some(&creation.request_hash),
+            )
+            .await?;
+            if *body != *retained {
                 return Err(drift());
             }
             if let Err(error) = gateway
@@ -1605,7 +1845,7 @@ async fn recover_creation_core(
     let parent = sandboxes::get_owned(db, owner, id).await?;
     require_parent(&current, &parent)?;
     Ok(sandboxes::SandboxCommandDto {
-        sandbox: sandboxes::SandboxDto::from(&parent),
+        sandbox: sandboxes::dto_with_creation(&parent, &current),
         pending: !matches!(
             current.submission_state.as_str(),
             "confirmed" | "confirmed_not_created"
@@ -1709,6 +1949,15 @@ mod tests {
         mod admin_reservations {
             use super::*;
             include!("assistant_cma_reservation_tests.rs");
+
+            mod inventory_release {
+                use super::*;
+                include!("assistant_cma_inventory_release_tests.rs");
+            }
+        }
+
+        mod mixed_requests {
+            include!("assistant_cma_mixed_requests_tests.rs");
         }
 
         mod writer_cutover {
@@ -1886,11 +2135,13 @@ mod tests {
             method: "POST".into(),
             path: "/api/v1/agents".into(),
             idempotency_key: "original-key".into(),
+            covered_key: None,
             request_hash: "original-hash".into(),
             sandbox_ref_id: "slot".into(),
             sandbox_generation: 1,
             creates_sandbox: true,
             expected_workspace_id: None,
+            released_by_inventory: false,
             submission_state: "pending".into(),
             operation_id: None,
             cma_agent_id: None,

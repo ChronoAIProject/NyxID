@@ -85,9 +85,17 @@ pub(crate) fn owner_auth(owner: &str) -> AppResult<AuthUser> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Pool<'a> {
     /// The owner's specialist and event turns, sized by the owner's setting.
-    Team { owner: &'a str, limit: u32 },
+    Team {
+        owner: &'a str,
+        limit: u32,
+    },
     /// Channel turns for one owner.
-    Channel { owner: &'a str },
+    Channel {
+        owner: &'a str,
+    },
+    ChannelGuest {
+        owner: &'a str,
+    },
 }
 
 pub(crate) enum Started {
@@ -110,6 +118,16 @@ pub(crate) async fn acquire(
             state
                 .direct_chat_limiter
                 .try_acquire_pool("assistant_team", owner, limit)
+                .await
+        }
+        Pool::ChannelGuest { owner } => {
+            state
+                .direct_chat_limiter
+                .try_acquire_pool(
+                    "assistant_channel_guest",
+                    owner,
+                    team::CHANNEL_TURNS_PER_OWNER,
+                )
                 .await
         }
         Pool::Channel { owner } => {
@@ -208,7 +226,7 @@ fn event_turn(conversation_id: &str) -> TurnStart {
 /// Start an event turn draining a thread's queue when it is idle. Loop
 /// guards: a NyxBot thread stops after `MAX_EVENT_STREAK` consecutive event
 /// turns without a user message or bound desktop decision, and an owner runs at most
-/// `EVENT_TURNS_PER_HOUR` event turns per hour. Events stay queued otherwise
+/// `EVENT_TURNS_PER_HOUR` autonomous event turns per hour. Events stay queued otherwise
 /// and reach the agent with its next turn.
 pub(crate) async fn wake(state: &AppState, owner: &str, id: &str) {
     let Some(_claim) = state.shutdown.background() else {
@@ -225,10 +243,12 @@ pub(crate) async fn wake(state: &AppState, owner: &str, id: &str) {
             }
             Err(error) => return Err(error),
         };
+        let gallery = crate::services::assistant_skill_templates::queued_opening(&row);
         let automation =
             crate::services::trigger_schedule::continuation::event_can_resume(&state.db, &row)
                 .await?;
         if !automation
+            && !gallery
             && crate::services::coordination_service::RateWindowStore::is_exhausted(
                 &state.db,
                 "assistant_event_turns",
@@ -250,6 +270,9 @@ pub(crate) async fn wake(state: &AppState, owner: &str, id: &str) {
         }
         if row.pending_events.is_empty() || live_turn(&row, Utc::now()).is_some() {
             return Ok(());
+        }
+        if gallery {
+            engine::require_enabled(&state.db, owner).await?;
         }
         if row.pending_events.iter().all(|e| {
             e.kind != crate::services::async_service_operation::EVENT_KIND
@@ -341,7 +364,16 @@ pub(crate) async fn nyxbot_home(state: &AppState, owner: &str) -> AppResult<Assi
 }
 
 /// Queue events on a thread and wake it.
-pub(crate) async fn notify(
+pub(crate) fn notify<'a>(
+    state: &'a AppState,
+    owner: &'a str,
+    conversation_id: &'a str,
+    events: Vec<crate::models::assistant_conversation::AgentEvent>,
+) -> futures::future::BoxFuture<'a, ()> {
+    Box::pin(notify_inner(state, owner, conversation_id, events))
+}
+
+async fn notify_inner(
     state: &AppState,
     owner: &str,
     conversation_id: &str,
@@ -361,31 +393,12 @@ pub(crate) async fn owner_denial_decided(
     owner: &str,
     row: &crate::models::assistant_acknowledgement::AssistantAcknowledgement,
 ) {
-    if row.automation_work.is_some() {
-        return;
+    if matches!(
+        acks::source::publish_owner_denial(&state.db, owner, &row.id, &row.conversation_id).await,
+        Ok(true)
+    ) {
+        Box::pin(wake(state, owner, &row.conversation_id)).await;
     }
-    if row.decider != "user"
-        || row.status != "denied"
-        || row.trigger_run_id.is_some()
-        || row.voice_request_id.is_some()
-        || row.invocation_id.is_some()
-    {
-        return;
-    }
-    let mut event = crate::models::assistant_acknowledgement::bind_continuation(
-        row.routing.as_ref(),
-        team::event(
-            "action_denied",
-            format!(
-                "The owner denied: {}. Do not execute or retry this action. Explain plainly what you skipped. {}",
-                engine::excerpt(&row.summary, 2000),
-                acks::decision_narration(false)
-            ),
-            None,
-        ),
-    );
-    event.execution_task = row.execution_task.clone();
-    notify(state, owner, &row.conversation_id, vec![event]).await;
 }
 
 /// Type-erased settlement hook. `run_turn` awaits this so the detached turn's
@@ -450,13 +463,116 @@ impl crate::services::assistant_nyxagent_runtime::OwnerTurnSettledHook for Owner
     }
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static OWNER_AFTER_TURN_FACTS: tokio::sync::mpsc::UnboundedSender<(String,String,Option<(String,String)>)>; }
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static OWNER_AFTER_TURN: tokio::sync::mpsc::UnboundedSender<(String, String, String)>; }
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static AFTER_TURN_ROUTING: tokio::sync::mpsc::UnboundedSender<(String,bool,Vec<(crate::models::assistant_conversation::ChannelOrigin,serde_json::Value)>)>; }
+
+#[cfg(test)]
+fn observe_after_turn_routing(
+    turn: &crate::models::assistant_conversation::ActiveTurn,
+    dedicated: bool,
+    destinations: Vec<crate::models::assistant_conversation::ChannelOrigin>,
+) {
+    if let Ok(witness) = AFTER_TURN_ROUTING.try_with(Clone::clone) {
+        let selected = destinations
+            .into_iter()
+            .map(|origin| {
+                let source = crate::services::channel_supplemental_delivery::ResultSource::capture(
+                    turn, &origin,
+                );
+                (
+                    origin,
+                    serde_json::to_value(source).expect("source metadata"),
+                )
+            })
+            .collect();
+        let _ = witness.send((turn.turn_id.clone(), dedicated, selected));
+    }
+}
+
 pub(crate) fn after_turn_boxed(
     state: AppState,
     row: AssistantConversation,
     text: String,
     error: Option<TurnError>,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-    Box::pin(async move { after_turn(&state, &row, &text, error.as_ref()).await })
+    Box::pin(async move {
+        if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {
+            if let Some(turn) = &row.active_turn {
+                run_pending_completion(&state, &row.user_id, &row.id, &turn.turn_id).await;
+            }
+            return;
+        }
+        after_turn(&state, &row, &text, error.as_ref()).await;
+    })
+}
+
+// The durable receipt supplies canonical output and only the routing view
+// captured by settlement. Retrying the hook uses existing per-source/turn
+// delivery identities; it never reopens provider or model execution.
+async fn run_pending_completion(state: &AppState, owner: &str, conversation: &str, turn: &str) {
+    use crate::services::assistant_completion_handoff as handoff;
+    let pending = match handoff::claim(&state.db, owner, conversation, turn).await {
+        Ok(Some(pending)) => pending,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(error_code = error.error_code(), "Post-turn claim deferred");
+            return;
+        }
+    };
+    #[cfg(test)]
+    crate::services::execution_permission_dispatch::proposals::resume_boundary(
+        &state.db,
+        &pending.row,
+        "after_completion_handoff_claim",
+    )
+    .await;
+    if !matches!(handoff::renew(&state.db, &pending).await, Ok(true)) {
+        return;
+    }
+    let error = handoff::canonical_error(&pending.message);
+    let work = after_turn(state, &pending.row, &pending.message.text, error.as_ref());
+    tokio::pin!(work);
+    let mut renewal = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(20),
+        Duration::from_secs(20),
+    );
+    loop {
+        tokio::select! {
+            biased;
+            _=renewal.tick()=> {
+                if !matches!(handoff::renew(&state.db,&pending).await,Ok(true)) {return;}
+            }
+            ()=&mut work=>break,
+        }
+    }
+    if let Err(error) = handoff::done(&state.db, &pending).await {
+        tracing::warn!(
+            error_code = error.error_code(),
+            "Post-turn receipt acknowledgement deferred"
+        );
+        if let Err(error) = handoff::defer(&state.db, &pending).await {
+            tracing::warn!(
+                error_code = error.error_code(),
+                "Post-turn claim deferral unavailable"
+            );
+        }
+    }
+}
+
+pub(crate) async fn recover_completion_handoffs(state: &AppState) -> AppResult<()> {
+    for (owner, conversation, turn) in
+        crate::services::assistant_completion_handoff::pending(&state.db).await?
+    {
+        run_pending_completion(state, &owner, &conversation, &turn).await;
+        crate::services::job_health::checkpoint(true);
+    }
+    Ok(())
 }
 
 /// Runs after a turn's reply is durable: report NyxBot-assigned specialist
@@ -468,6 +584,24 @@ pub(crate) async fn after_turn(
     text: &str,
     error: Option<&TurnError>,
 ) {
+    #[cfg(test)]
+    if let (Ok(witness), Some(turn)) = (
+        OWNER_AFTER_TURN.try_with(Clone::clone),
+        row.active_turn.as_ref(),
+    ) {
+        let _ = witness.send((row.id.clone(), turn.turn_id.clone(), text.to_owned()));
+    }
+    #[cfg(test)]
+    if let (Ok(witness), Some(turn)) = (
+        OWNER_AFTER_TURN_FACTS.try_with(Clone::clone),
+        row.active_turn.as_ref(),
+    ) {
+        let _ = witness.send((
+            row.id.clone(),
+            turn.turn_id.clone(),
+            error.map(|error| (error.code.to_owned(), error.stage.clone())),
+        ));
+    }
     if row.guest_model_setup {
         return;
     }
@@ -514,39 +648,12 @@ pub(crate) async fn after_turn(
             .as_ref()
             .is_some_and(|w| matches!(w.role.as_str(), "direct" | "group"))
         && !row.guest_turn
-        && let Some(report) = match settled_report_target(state, row, turn).await {
-            Ok(target) => target,
-            Err(_) => return,
-        }
+        && let Err(error) = wake_settled_report(state, row, turn, text, error).await
     {
-        let target = report.target;
-        let agent = match team::agent_for_conversation(&state.db, row).await {
-            Ok(agent) => agent,
-            Err(_) => return,
-        };
-        let queued = if report.published {
-            // The exact assignment result was queued in the settlement transaction.
-            Ok(None)
-        } else {
-            let (text, code, created_at) = report.reply.as_ref().map_or_else(
-                || (text, error.map(|error| error.code), chrono::Utc::now()),
-                |(text, code, created_at)| (text.as_str(), code.as_deref(), *created_at),
-            );
-            let completion_event =
-                team::specialist_settled_event(&agent, turn, text, code, created_at);
-            engine::push_events(&state.db, owner, &target, vec![completion_event]).await
-        };
-        if queued.is_err() {
-            if turn.delegated_images.assignment.is_some() {
-                tracing::warn!(target: "nyxid::assistant_delegated_images",
-                    actor_id = owner, source_agent_id = %agent.id,
-                    source_conversation_id = %row.id, source_turn_id = %turn.turn_id,
-                    recipient_conversation_id = %target, code = "text_fallback_unavailable",
-                    "Delegated text-only settlement notice could not be queued");
-            }
-            return;
-        }
-        Box::pin(wake(state, owner, &target)).await;
+        tracing::debug!(
+            error_code = error.error_code(),
+            "Specialist report wake deferred"
+        );
     }
     // Wake whoever has queued work now that a slot is free.
     wake(state, owner, &row.id).await;
@@ -555,23 +662,16 @@ pub(crate) async fn after_turn(
             wake(state, owner, &other.id).await;
         }
     }
-    // Chats that asked the same question while it was being answered get the
-    // answer too (taken once, whatever the outcome).
     let managed_delivery =
         crate::services::channel_supplemental_delivery::managed_source(turn).is_some();
-    let also = if !managed_delivery {
-        engine::take_deliveries(&state.db, owner, &row.id)
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
     if turn
         .execution_task
         .as_ref()
         .and_then(|task| task.channel_source.as_ref())
         .is_some_and(|source| source.original_turn_id != turn.turn_id)
     {
+        #[cfg(test)]
+        observe_after_turn_routing(turn, true, Vec::new());
         // This settled continuation has its own fenced occurrence. Never send
         // it through a mutable home-thread target or the original stream claim.
         if crate::services::execution_permission_channel::deliveries::owns_result(row, turn) {
@@ -582,29 +682,66 @@ pub(crate) async fn after_turn(
     }
     if managed_delivery {
         if let Some(admission) = &turn.restart_admission
-            && super::nyxbot::handoff_delivery::deliver(state, &admission.reply_id)
-                .await
-                .is_err()
+            && Box::pin(super::nyxbot::handoff_delivery::after_turn(
+                state,
+                owner,
+                &row.id,
+                &turn.turn_id,
+                &admission.reply_id,
+            ))
+            .await
+            .is_err()
         {
             tracing::warn!(turn_id = %turn.turn_id, "Saved channel reply delivery deferred");
         }
         let _ = crate::services::assistant_invocation_service::hooks_done(&state.db, row).await;
         return;
     }
-    if error.is_some() {
+    Box::pin(deliver_settled_channel_result(state, row, turn)).await;
+    let _ = crate::services::assistant_invocation_service::hooks_done(&state.db, row).await;
+}
+
+async fn deliver_settled_channel_result(
+    state: &AppState,
+    row: &AssistantConversation,
+    turn: &crate::models::assistant_conversation::ActiveTurn,
+) {
+    use super::nyxbot::supplemental::{Decision, Purpose, Reason};
+    let owner = row.user_id.as_str();
+    let primary = engine::answer_routing(row, turn).primary;
+    let reply = engine::post_turn_reply(&state.db, owner, &row.id, &turn.turn_id).await;
+    let Ok(Some(reply)) = reply else {
+        if let engine::PrimaryDestination::ChatUpdate { origins } = primary {
+            for origin in origins {
+                let mut decision = Decision::new(Purpose::TeamResult);
+                decision.event =
+                    crate::services::channel_supplemental_delivery::ResultSource::capture(
+                        turn, &origin,
+                    )
+                    .event_id
+                    .or(origin.native_event_id);
+                decision.skip(Reason::SourceUnavailable);
+                decision
+                    .record_ids(state, owner, &row.id, Some(&turn.turn_id))
+                    .await;
+            }
+        }
+        return;
+    };
+    if reply.status != "completed" {
         // They were told an answer would come: say it did not.
-        for origin in &also {
-            super::nyxbot::deliver_to_for(
+        for origin in &reply.post_turn_deliver_also {
+            super::nyxbot::deliver_to_for_turn(
                 state,
                 row,
                 origin,
                 "I couldn't finish answering that question. Please ask again.",
                 None,
-                super::nyxbot::supplemental::Purpose::TeamAdditionalResult,
+                Purpose::TeamAdditionalResult,
+                Some(turn),
             )
             .await;
         }
-        let _ = crate::services::assistant_invocation_service::hooks_done(&state.db, row).await;
         return;
     }
     let plan =
@@ -614,36 +751,80 @@ pub(crate) async fn after_turn(
                 attachments: Vec::new(),
                 delegated: Vec::new(),
             });
+    #[cfg(test)]
+    {
+        // Observe the actual destinations consumed below, after reading the
+        // committed receipt, rather than an in-memory routing approximation.
+        let mut destinations = match &primary {
+            engine::PrimaryDestination::ChatUpdate { origins } => origins.clone(),
+            _ => Vec::new(),
+        };
+        destinations.extend(reply.post_turn_deliver_also.iter().cloned());
+        observe_after_turn_routing(turn, false, destinations);
+    }
     // Keep the answer destination in lockstep with the model note and image
     // delivery. Channel turns answer their admitted event; event turns wake
     // their bound chats (or the configured home chat).
-    match engine::answer_routing(row, turn).primary {
-        engine::PrimaryDestination::ChatUpdate { origins } => {
-            if origins.len() == 1 && origins[0].thread.is_none() {
-                super::nyxbot::deliver_update(state, row, text, Some(&plan)).await;
-            } else {
-                for origin in origins {
-                    super::nyxbot::deliver_to(state, row, &origin, text, Some(&plan)).await;
-                }
-            }
+    if let engine::PrimaryDestination::ChatUpdate { origins } = primary {
+        for origin in origins {
+            super::nyxbot::deliver_to_for_turn(
+                state,
+                row,
+                &origin,
+                &reply.text,
+                Some(&plan),
+                Purpose::TeamResult,
+                Some(turn),
+            )
+            .await;
         }
-        engine::PrimaryDestination::ChannelEvent { .. }
-        | engine::PrimaryDestination::App
-        | engine::PrimaryDestination::Group { .. }
-        | engine::PrimaryDestination::Trigger { .. } => {}
     }
-    for origin in &also {
-        super::nyxbot::deliver_to_for(
+    for origin in &reply.post_turn_deliver_also {
+        super::nyxbot::deliver_to_for_turn(
             state,
             row,
             origin,
-            text,
+            &reply.text,
             Some(&plan),
-            super::nyxbot::supplemental::Purpose::TeamAdditionalResult,
+            Purpose::TeamAdditionalResult,
+            Some(turn),
         )
         .await;
     }
-    let _ = crate::services::assistant_invocation_service::hooks_done(&state.db, row).await;
+}
+
+async fn wake_settled_report(
+    state: &AppState,
+    row: &AssistantConversation,
+    turn: &crate::models::assistant_conversation::ActiveTurn,
+    text: &str,
+    error: Option<&TurnError>,
+) -> AppResult<()> {
+    let Some(report) = settled_report_target(state, row, turn).await? else {
+        return Ok(());
+    };
+    if !report.published {
+        let agent = team::agent_for_conversation(&state.db, row).await?;
+        let (text, code, created_at) = report.reply.as_ref().map_or_else(
+            || (text, error.map(|error| error.code), chrono::Utc::now()),
+            |(text, code, created_at)| (text.as_str(), code.as_deref(), *created_at),
+        );
+        let event = team::specialist_settled_event(row, &agent, turn, text, code, created_at);
+        if let Err(error) =
+            engine::push_events(&state.db, &row.user_id, &report.target, vec![event]).await
+        {
+            if turn.delegated_images.assignment.is_some() {
+                tracing::warn!(target: "nyxid::assistant_delegated_images",
+                    actor_id = %row.user_id, source_agent_id = %agent.id,
+                    source_conversation_id = %row.id, source_turn_id = %turn.turn_id,
+                    recipient_conversation_id = %report.target, code = "text_fallback_unavailable",
+                    "Delegated text-only settlement notice could not be queued");
+            }
+            return Err(error);
+        }
+    }
+    Box::pin(wake(state, &row.user_id, &report.target)).await;
+    Ok(())
 }
 
 struct SpecialistReport {
@@ -1199,6 +1380,7 @@ async fn channel_connect_preview(
         Box::pin(crate::services::org_channel_service::preview::load(
             &state.db,
             &state.encryption_keys,
+            &state.config.base_url,
             owner,
             &bot_id,
             &agent.id,
@@ -1360,6 +1542,20 @@ pub(crate) async fn execute_tool(
         let reason = crate::errors::memory_write::MemoryWriteReason::MemoryUnauthorized;
         value["details"] = json!({"reason": reason, "category": reason.category()});
     }
+    if matches!(
+        tool_name,
+        "nyxid__set_agent_operations" | "nyxid__request_agent_operations"
+    ) && error
+        && value["error"] == "conflict"
+        && value["details"]["current_revision"].is_i64()
+    {
+        let mut read = json!({"subagent":args["subagent"],"service_id":args["service_id"]});
+        if let Some(org) = args.get("org") {
+            read["org"] = org.clone();
+        }
+        value["retry_tool"] = json!("nyxid__get_agent_operations");
+        value["retry_arguments"] = read;
+    }
     (value, error)
 }
 
@@ -1372,6 +1568,16 @@ async fn execute_tool_inner(
     let name = tool_name.strip_prefix("nyxid__").unwrap_or_default();
     if chat.guest {
         return (acks::guest_refusal(), true);
+    }
+    if name == "skillset_read"
+        && !crate::services::agent_skillset_service::visible(&state.db, chat)
+            .await
+            .unwrap_or(false)
+    {
+        return refusal(
+            "skill_not_bound",
+            "Skillsets are available only to their live owner's attached agent.",
+        );
     }
     if chat.collaboration_thread && !matches!(name, "get_agent_skills" | "skill_read") {
         return refusal(
@@ -1429,7 +1635,11 @@ async fn execute_authorized_tool_impl(
     tool_name: &str,
     args: &Value,
 ) -> (Value, bool) {
+    use crate::services::assistant_memory_recovery as memory_recovery;
+
     let name = tool_name.strip_prefix("nyxid__").unwrap_or_default();
+    let mut settings_noop = false;
+    let mut memory_arguments = None;
     let result = async {
         // Outline arguments are valid only where discovery advertised them:
         // owner chats with `assistant:skill-runs` on. Ordinary calls skip the
@@ -1449,6 +1659,14 @@ async fn execute_authorized_tool_impl(
         } else {
             assistant_team_tools::validate(name, args)?;
         }
+        let recovery = if name == "remember" && args.get("recovery").is_some() {
+            let Some(part) = memory_recovery::part(args) else {
+                return Ok(memory_recovery::unavailable());
+            };
+            Some(part)
+        } else {
+            None
+        };
         let (caller_agent, access) = Box::pin(
             crate::services::org_agent_service::chat_agent_with_access(&state.db, chat),
         )
@@ -1486,7 +1704,20 @@ async fn execute_authorized_tool_impl(
                 }
             }
         }
+        if name == "remember" {
+            Box::pin(team::normalize_memory_agent(&state.db, chat, &mut normalized)).await?;
+            memory_arguments = Some(normalized.clone());
+        }
         let args = &normalized;
+        if name == "update_settings" {
+            engine::require_enabled(&state.db, &chat.user_id).await?;
+            let before = settings::get(&state.db, &chat.user_id).await?;
+            let patch = settings_patch(args)?;
+            if let Some(outcome) = patch.preflight(before) {
+                settings_noop = matches!(outcome, settings::PanelOutcome::Unchanged(_));
+                return settings_preflight_response(state, outcome);
+            }
+        }
         if matches!(
             name,
             "channel_bot_setup_link"
@@ -1512,6 +1743,7 @@ async fn execute_authorized_tool_impl(
         let channel_preview = Box::pin(channel_connect_preview(state, &chat.user_id, name, args)).await?;
         let mut auto_allowed = None;
         let mut delegation_approved = false;
+        let mut approved_memory = false;
         let sharing_preview = if name == "set_agent_sharing" {
             let target =
                 team::specialist(&state.db, &chat.user_id, text_arg(args, "agent")).await?;
@@ -1544,6 +1776,8 @@ async fn execute_authorized_tool_impl(
                 | "machine_capabilities"
                 | "request_agent_operations"
                 | "request_agent_skills"
+                | "record_group_task_receipt"
+                | "propose_group_task"
         ) {
             let class = acks::classify_owner_action(tool_name, args);
             let facts = if group_delegation || sharing_preview
@@ -1569,6 +1803,12 @@ async fn execute_authorized_tool_impl(
                 Some(facts)
             } else { None };
             if let Some(need) = gate.ask() {
+                if let Some(part) = &recovery
+                    && args.get("acknowledgement_id").is_none()
+                    && !Box::pin(memory_recovery::eligible(state, chat, args, part)).await
+                {
+                    return Ok(memory_recovery::unavailable());
+                }
                 if (group_delegation || sharing_preview
                     .as_ref()
                     .is_some_and(|preview| preview.widening))
@@ -1594,12 +1834,45 @@ async fn execute_authorized_tool_impl(
                     }
                     return Ok((refusal, true));
                 }
+                if recovery.is_some() {
+                    // Reaching here consumed the exact action confirmation.
+                    approved_memory = args["acknowledgement_id"].is_string();
+                }
+            } else if recovery.is_some()
+                && let Some(id) = args["acknowledgement_id"].as_str()
+            {
+                // An allowed card can resume after the access mode changes.
+                // Honor the same exact receipt for the independent-save path.
+                approved_memory = Box::pin(acks::consume_action(
+                    &state.db, chat, id, tool_name, args,
+                )).await?;
             }
         }
         engine::require_enabled(&state.db, &chat.user_id).await?;
-        let mut outcome = dispatch(state, chat, name, args, delegation_approved).await?;
+        let mut outcome = if let Some(part) = recovery {
+            Box::pin(memory_recovery::run(
+                state, chat, args, part, approved_memory,
+                || async {
+                    match dispatch(state, chat, name, args, delegation_approved).await {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            let tool = crate::services::assistant_account_tools::memory_error_result_for(
+                                error, Some(chat), &state.config.frontend_url,
+                            );
+                            (tool.value, true)
+                        }
+                    }
+                },
+            )).await
+        } else {
+            dispatch(state, chat, name, args, delegation_approved).await?
+        };
         if let Some(preview) = &channel_preview { outcome.0["channel_preview"] = json!(preview); }
+        settings_noop = name == "update_settings"
+            && !outcome.1
+            && outcome.0["changed_sections"].as_array().is_some_and(Vec::is_empty);
         if !outcome.1
+            && !settings_noop
             && let Some(auto) = auto_allowed
         {
             acks::record_auto_allowed(
@@ -1615,7 +1888,7 @@ async fn execute_authorized_tool_impl(
         Ok(outcome)
     }
     .await;
-    let outcome = match result {
+    let mut outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => {
             let project_error = if name == "remember" {
@@ -1627,6 +1900,16 @@ async fn execute_authorized_tool_impl(
             (tool.value, true)
         }
     };
+    if name == "remember" && outcome.1 {
+        Box::pin(memory_recovery::record_rejection(
+            state,
+            chat,
+            args,
+            memory_arguments.as_ref(),
+            &mut outcome.0,
+        ))
+        .await;
+    }
     let outcome = (
         crate::services::assistant_access_policy::with_frontend(
             outcome.0,
@@ -1634,7 +1917,8 @@ async fn execute_authorized_tool_impl(
         ),
         outcome.1,
     );
-    let _ = crate::services::audit_service::log_actor_event(
+    if !settings_noop {
+        let _ = crate::services::audit_service::log_actor_event(
         state.db.clone(),
         &crate::services::audit_service::AuditActor {
             user_id: chat.user_id.clone(),
@@ -1649,12 +1933,13 @@ async fn execute_authorized_tool_impl(
             "agent_id": chat.agent_id,
             "tool_name": tool_name,
             "outcome": if outcome.1 {"refused"} else {"success"},
-            "reason": if name == "remember" { outcome.0["details"]["reason"].clone() } else { Value::Null },
+            "reason": if matches!(name, "remember" | "set_agent_operations" | "request_agent_operations") { outcome.0["details"]["reason"].clone() } else { Value::Null },
             "note_chars": if name == "remember" { args["text"].as_str().map(|s| s.chars().count()) } else { None },
             "replace_requested": if name == "remember" { Some(args["replace_id"].is_string()) } else { None },
         })),
     )
     .await;
+    }
     outcome
 }
 
@@ -1669,11 +1954,36 @@ fn dispatch<'a>(
     delegation_approved: bool,
 ) -> futures::future::BoxFuture<'a, AppResult<(Value, bool)>> {
     match name {
+        "propose_group_task" => Box::pin(async move {
+            let input = serde_json::from_value(args.clone())
+                .map_err(|_| AppError::ValidationError("Invalid group task proposal".into()))?;
+            let proposal =
+                crate::services::assistant_group_task::proposal::propose(&state.db, chat, input)
+                    .await?;
+            Ok((
+                json!({"proposal_id":proposal.id,"status":proposal.status,"task_id":proposal.task_id,
+                "instructions":"The complete proposal is visible in this group. Wait for the owner to click Approve and start or Dismiss. Proposed work has not started; no task or deadline is scheduled while pending."}),
+                false,
+            ))
+        }),
         "list_notifications" => Box::pin(async move {
             Ok((
                 super::assistant_notifications::list_for_tool(state, &chat.user_id, args).await?,
                 false,
             ))
+        }),
+        "record_group_task_receipt" => Box::pin(async move {
+            let mut fields = args.as_object().cloned().unwrap_or_default();
+            let task_id = fields
+                .remove("task_id")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .ok_or_else(|| AppError::ValidationError("Use the exact task ID".into()))?;
+            let receipt = serde_json::from_value(Value::Object(fields))
+                .map_err(|_| AppError::ValidationError("Invalid group task receipt".into()))?;
+            let id =
+                crate::services::assistant_group_task::receipt(&state.db, chat, &task_id, receipt)
+                    .await?;
+            Ok((json!({"task_id": task_id, "receipt_message_id": id}), false))
         }),
         "task_status" => Box::pin(async move {
             Ok((
@@ -1707,6 +2017,7 @@ fn dispatch<'a>(
         | "set_agent_skills"
         | "request_agent_skills"
         | "skill_read"
+        | "skillset_read"
         | "learning_status"
         | "learning_list_proposals"
         | "draft_agent_skill"
@@ -1736,7 +2047,9 @@ fn dispatch<'a>(
         "create_group" | "list_groups" | "post_to_group" | "update_group" | "delete_group" => {
             Box::pin(dispatch_groups(state, chat, name, args))
         }
-        "update_settings" | "settings_link" => Box::pin(dispatch_settings(state, chat, name, args)),
+        "get_settings" | "update_settings" | "settings_link" => {
+            Box::pin(dispatch_settings(state, chat, name, args))
+        }
         "channel_setup_guide"
         | "channel_bot_setup_link"
         | "connect_channel_bot"
@@ -1881,10 +2194,10 @@ async fn dispatch_specialists(
             ))
             .await?
             {
-                Err(TeamRefusal::LimitReached { limit }) => (
-                    json!({"error": "limit_reached", "limit": limit,
-                        "instructions": "Reuse or destroy a specialist first, or tell the user \
-                            they can raise the limit in NyxBot settings."}),
+                Err(TeamRefusal::LimitReached { limit, live }) => (
+                    limit_reached(state, owner, resource_owner, limit, live)
+                        .await?
+                        .0,
                     true,
                 ),
                 Err(TeamRefusal::NameTaken) => refusal(
@@ -2150,9 +2463,26 @@ async fn dispatch_operation_scopes(
         "set_agent_operations" => {
             let agent = team::live_specialist(db, owner, text_arg(args, "subagent")).await?;
             let service = text_arg(args, "service_id");
+            let mut payload = args["selection"].clone();
+            let read_only = payload
+                .as_object_mut()
+                .and_then(|fields| fields.remove("read_only"))
+                .is_some();
+            if read_only
+                && ["all_operations", "endpoint_ids", "rules", "inputs"]
+                    .iter()
+                    .any(|field| payload.get(*field).is_some())
+            {
+                return Err(crate::errors::operation_scope::ScopeReason::SelectionMixed
+                    .invalid("Use read_only with expected_revision and no explicit selection."));
+            }
             let selection: crate::models::agent_operation_scope::OperationSelection =
-                serde_json::from_value(args["selection"].clone())
+                serde_json::from_value(payload)
                     .map_err(|_| AppError::ValidationError("Invalid operation selection".into()))?;
+            let edit = crate::services::agent_operation_scope_service::SpecialistSelection {
+                input: &selection,
+                read_only,
+            };
             let confirmed = if let Some(id) = args["acknowledgement_id"].as_str() {
                 // A widening card binds the compiled contract the owner saw.
                 if selection.contract_digest.is_none() {
@@ -2163,7 +2493,10 @@ async fn dispatch_operation_scopes(
                     ));
                 }
                 if !acks::consume_action(db, chat, id, "nyxid__set_agent_operations", args).await? {
-                    return Ok((json!({"error":"acknowledgement_invalid"}), true));
+                    return Ok((
+                        json!({"error":"acknowledgement_invalid","instructions":"Use the approved card’s exact retry_arguments plus its unused acknowledgement_id."}),
+                        true,
+                    ));
                 }
                 true
             } else {
@@ -2184,7 +2517,7 @@ async fn dispatch_operation_scopes(
             if webhook_gate.ask().is_some() {
                 let digest = Box::pin(
                     crate::services::agent_operation_scope_service::preview_digest(
-                        db, owner, &agent.id, service, &selection,
+                        db, owner, &agent.id, service, edit,
                     ),
                 )
                 .await?;
@@ -2195,7 +2528,7 @@ async fn dispatch_operation_scopes(
                         owner,
                         &agent.id,
                         service,
-                        &selection,
+                        edit,
                     ),
                 )
                 .await?;
@@ -2221,7 +2554,7 @@ async fn dispatch_operation_scopes(
                 owner,
                 &agent.id,
                 service,
-                &selection,
+                edit,
                 confirmed || webhook_gate.auto_allowed().is_some(),
             ))
             .await
@@ -2235,7 +2568,7 @@ async fn dispatch_operation_scopes(
                                 owner,
                                 &agent.id,
                                 service,
-                                &selection,
+                                edit,
                             ),
                         )
                         .await?;
@@ -2254,14 +2587,13 @@ async fn dispatch_operation_scopes(
                         false,
                     )
                 }
-                Err(error)
-                    if error.is_forbidden()
-                        && !confirmed
-                        && webhook_gate.auto_allowed().is_none() =>
-                {
+                Err(AppError::OperationScope {
+                    reason: crate::errors::operation_scope::ScopeReason::Widening,
+                    ..
+                }) if !confirmed && webhook_gate.auto_allowed().is_none() => {
                     let digest = Box::pin(
                         crate::services::agent_operation_scope_service::preview_digest(
-                            db, owner, &agent.id, service, &selection,
+                            db, owner, &agent.id, service, edit,
                         ),
                     )
                     .await?;
@@ -2272,7 +2604,7 @@ async fn dispatch_operation_scopes(
                             owner,
                             &agent.id,
                             service,
-                            &selection,
+                            edit,
                         ),
                     )
                     .await?;
@@ -2292,7 +2624,7 @@ async fn dispatch_operation_scopes(
                     if let Some(auto) = gate.auto_allowed() {
                         let updated =
                             Box::pin(crate::services::agent_operation_scope_service::set(
-                                db, owner, &agent.id, service, &selection, true,
+                                db, owner, &agent.id, service, edit, true,
                             ))
                             .await?;
                         acks::record_auto_allowed(
@@ -2493,37 +2825,33 @@ async fn dispatch_agent_settings(
                 )
                 .await?;
             }
-            let mut agent = team::update_agent(
+            let agent = team::patch_agent(
                 db,
-                owner,
+                &crate::services::audit_service::AuditActor {
+                    user_id: owner.into(),
+                    ip_address: None,
+                    user_agent: None,
+                    api_key_id: Some(chat.api_key_id.clone()),
+                    api_key_name: None,
+                },
                 &agent.id,
-                args["name"].as_str(),
-                args["description"].as_str(),
-                team::AgentStyle {
-                    display_name: args["display_name"].as_str(),
-                    persona: args["persona"].as_str(),
-                    voice_instructions: None,
+                team::AgentPatch {
+                    name: args["name"].as_str(),
+                    description: args["description"].as_str(),
+                    style: team::AgentStyle {
+                        display_name: args["display_name"].as_str(),
+                        persona: args["persona"].as_str(),
+                        voice_instructions: None,
+                        avatar: None,
+                    },
+                    policy: team::AgentPolicy {
+                        model: args["model"].as_str(),
+                        access_mode_override: None,
+                    },
+                    checking_notice: None,
                 },
             )
             .await?;
-            if let Some(model) = args["model"].as_str() {
-                agent = team::set_agent_policy(
-                    db,
-                    &crate::services::audit_service::AuditActor {
-                        user_id: owner.into(),
-                        ip_address: None,
-                        user_agent: None,
-                        api_key_id: Some(chat.api_key_id.clone()),
-                        api_key_name: None,
-                    },
-                    &agent.id,
-                    team::AgentPolicy {
-                        model: Some(model),
-                        access_mode_override: None,
-                    },
-                )
-                .await?;
-            }
             (
                 json!({"agent": agent.name, "id": agent.id, "model": agent.model,
                     "display_name": agent.display_name, "persona": agent.persona}),
@@ -2631,18 +2959,7 @@ async fn dispatch_permission_decisions(
                 }
                 Err(error) => return Err(error),
             };
-            acks::audit_decision(
-                db,
-                &crate::services::audit_service::AuditActor {
-                    user_id: owner.into(),
-                    ip_address: None,
-                    user_agent: None,
-                    api_key_id: Some(chat.api_key_id.clone()),
-                    api_key_name: None,
-                },
-                &row,
-            )
-            .await;
+            acks::audit_decision(db, &team_audit_actor(chat), &row).await;
             if let Some(auto) = gate.auto_allowed() {
                 acks::record_auto_allowed(
                     db,
@@ -2937,6 +3254,164 @@ async fn dispatch_org_groups(
     )))
 }
 
+fn team_audit_actor(chat: &ChatAuthority) -> crate::services::audit_service::AuditActor {
+    crate::services::audit_service::AuditActor {
+        user_id: chat.user_id.clone(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: Some(chat.api_key_id.clone()),
+        api_key_name: None,
+    }
+}
+
+fn settings_patch(args: &Value) -> AppResult<settings::PanelUpdate> {
+    let mut patch = args.clone();
+    if let Some(object) = patch.as_object_mut() {
+        object.remove("acknowledgement_id");
+    }
+    serde_json::from_value(patch)
+        .map_err(|_| AppError::ValidationError("Invalid settings patch".into()))
+}
+fn settings_preflight_response(
+    state: &AppState,
+    outcome: settings::PanelOutcome,
+) -> AppResult<(Value, bool)> {
+    match outcome {
+        settings::PanelOutcome::Refused(sections) => Ok(settings_refusal(state, &sections)),
+        settings::PanelOutcome::Unchanged(row) => {
+            Ok((settings_tool_response(state, row, &[])?, false))
+        }
+        settings::PanelOutcome::Changed {
+            after, sections, ..
+        } => Ok((settings_tool_response(state, *after, &sections)?, false)),
+    }
+}
+#[derive(Clone, Serialize)]
+struct SettingsSectionLink {
+    section: String,
+    url: String,
+}
+fn settings_section_link(state: &AppState, section: &str) -> SettingsSectionLink {
+    SettingsSectionLink {
+        section: section.into(),
+        url: crate::services::assistant_links::AssistantPage::NyxBotSettings {
+            section: Some(section),
+        }
+        .url(&state.config.frontend_url),
+    }
+}
+fn settings_refusal(state: &AppState, sections: &[&str]) -> (Value, bool) {
+    let pages: Vec<_> = sections
+        .iter()
+        .map(|section| settings_section_link(state, section))
+        .collect();
+    let url = pages.first().map(|page| page.url.as_str());
+    (
+        json!({
+            "error": "settings_authority_widening",
+            "message": "NyxBot never relaxes its own approvals. Change these permissions yourself in NyxID.",
+            "url": url,
+            "sections": pages,
+        }),
+        true,
+    )
+}
+
+/// Explicit owner-panel projection: new REST fields do not expand this tool.
+#[derive(Serialize)]
+struct ToolSettingsResponse {
+    max_auto_continuations: i32,
+    max_live_subagents: i32,
+    max_concurrent_subagent_turns: i32,
+    max_group_handoffs: i32,
+    max_group_handoffs_per_hour: i32,
+    timezone: Option<String>,
+    schedule_minimum_minutes: i32,
+    trigger_runs_per_hour: i32,
+    trigger_runs_per_day: i32,
+    access_mode: crate::models::assistant_settings::AccessMode,
+    specialist_access_requests: crate::models::assistant_settings::SpecialistAccessRequests,
+    notifications: ToolNotificationPreferences,
+    limits: std::collections::BTreeMap<String, Value>,
+    sections: Vec<SettingsSectionLink>,
+    changed_sections: Vec<SettingsSectionLink>,
+}
+#[derive(Serialize)]
+struct ToolNotificationPreferences {
+    push: ToolNotificationPushPreferences,
+}
+#[derive(Serialize)]
+struct ToolNotificationPushPreferences {
+    automation_result: bool,
+    automation_problem: bool,
+    needs_decision: bool,
+    agent_update: bool,
+    chat_update: bool,
+    group_mention: bool,
+}
+impl From<crate::models::assistant_settings::NotificationPreferences>
+    for ToolNotificationPreferences
+{
+    fn from(row: crate::models::assistant_settings::NotificationPreferences) -> Self {
+        Self {
+            push: ToolNotificationPushPreferences {
+                automation_result: row.push.automation_result,
+                automation_problem: row.push.automation_problem,
+                needs_decision: row.push.needs_decision,
+                agent_update: row.push.agent_update,
+                chat_update: row.push.chat_update,
+                group_mention: row.push.group_mention,
+            },
+        }
+    }
+}
+fn settings_tool_response(
+    state: &AppState,
+    row: crate::models::assistant_settings::AssistantSettings,
+    changed: &[&str],
+) -> AppResult<Value> {
+    let sections: Vec<_> = crate::services::assistant_links::NYXBOT_SETTINGS_SECTIONS
+        .iter()
+        .map(|section| settings_section_link(state, section))
+        .collect();
+    let schema = assistant_team_tools::schema("update_settings");
+    let limits = schema["properties"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, spec)| spec["type"] == "integer")
+        .map(|(name, spec)| {
+            (
+                name.clone(),
+                json!({"minimum": spec["minimum"], "maximum": spec["maximum"]}),
+            )
+        })
+        .collect();
+    let changed_sections = sections
+        .iter()
+        .filter(|page| changed.contains(&page.section.as_str()))
+        .cloned()
+        .collect();
+    serde_json::to_value(ToolSettingsResponse {
+        max_auto_continuations: row.max_auto_continuations,
+        max_live_subagents: row.max_live_subagents,
+        max_concurrent_subagent_turns: row.max_concurrent_subagent_turns,
+        max_group_handoffs: row.max_group_handoffs,
+        max_group_handoffs_per_hour: row.max_group_handoffs_per_hour,
+        timezone: row.timezone,
+        schedule_minimum_minutes: row.schedule_minimum_minutes,
+        trigger_runs_per_hour: row.trigger_runs_per_hour,
+        trigger_runs_per_day: row.trigger_runs_per_day,
+        access_mode: row.access_mode,
+        specialist_access_requests: row.specialist_access_requests,
+        notifications: row.notifications.into(),
+        limits,
+        sections,
+        changed_sections,
+    })
+    .map_err(|_| AppError::Internal("Settings response failed".into()))
+}
+
 async fn dispatch_settings(
     state: &AppState,
     chat: &ChatAuthority,
@@ -2946,32 +3421,82 @@ async fn dispatch_settings(
     let owner = chat.user_id.as_str();
     let caller = chat.conversation_id.as_str();
     Ok(match name {
+        "get_settings" => (
+            settings_tool_response(state, settings::get(&state.db, owner).await?, &[])?,
+            false,
+        ),
         "update_settings" => {
-            let before = settings::get(&state.db, &chat.user_id).await?;
-            let maximum = args["max_auto_continuations"]
-                .as_i64()
-                .and_then(|v| i32::try_from(v).ok())
-                .unwrap_or(before.max_auto_continuations);
-            // The access mode is changed only by the owner in NyxID; NyxBot
-            // never relaxes its own approvals.
-            let after = settings::update(
-                &state.db,
-                &chat.user_id,
-                settings::Update {
-                    max_auto_continuations: Some(maximum),
-                    ..Default::default()
-                },
-            )
-            .await?;
-            settings::audit(&state.db, &chat.user_id, &before, &after).await;
-            (
-                serde_json::to_value(SettingsResponse::from(after))
-                    .map_err(|_| AppError::Internal("Settings response failed".into()))?,
-                false,
-            )
+            let patch = settings_patch(args)?;
+            let changes_mode = patch.access_mode.is_some();
+            match settings::apply_panel(&state.db, owner, patch).await? {
+                settings::PanelOutcome::Changed {
+                    before,
+                    after,
+                    sections,
+                } => {
+                    settings::audit(&state.db, owner, &before, &after).await;
+                    if changes_mode {
+                        settings::audit_access_mode(
+                            &state.db,
+                            &team_audit_actor(chat),
+                            None,
+                            Some(before.access_mode),
+                            Some(after.access_mode),
+                        )
+                        .await;
+                    }
+                    (settings_tool_response(state, *after, &sections)?, false)
+                }
+                other => return settings_preflight_response(state, other),
+            }
         }
         "settings_link" => {
             let area = text_arg(args, "area");
+            if area == "agent_details" || args.get("section").is_some() {
+                let section = args.get("section").and_then(Value::as_str);
+                if args.get("section").is_some()
+                    && !section.is_some_and(|section| {
+                        crate::services::assistant_team_tools::settings_section_allowed(
+                            area, section,
+                        )
+                    })
+                {
+                    return Err(AppError::ValidationError(
+                        "Unknown section for settings area".into(),
+                    ));
+                }
+                let page = match area {
+                    "agent_details" => {
+                        let agent =
+                            Box::pin(target_agent(state, owner, args["agent"].as_str())).await?;
+                        let path = crate::services::assistant_links::AssistantPage::AgentDetails {
+                            agent: &agent.id,
+                            tab: section.unwrap_or("overview"),
+                        }
+                        .url(&state.config.frontend_url);
+                        return Ok((
+                            json!({"area": area, "url": path, "note": "Open this agent details page in NyxID; changes remain owner actions."}),
+                            false,
+                        ));
+                    }
+                    "nyxbot_settings" => {
+                        crate::services::assistant_links::AssistantPage::NyxBotSettings { section }
+                    }
+                    "billing" | "usage" => {
+                        crate::services::assistant_links::AssistantPage::Billing {
+                            tab: area,
+                            section,
+                        }
+                    }
+                    _ => crate::services::assistant_links::AssistantPage::Settings {
+                        tab: section.unwrap_or(area),
+                    },
+                };
+                return Ok((
+                    json!({"area": area, "url": page.url(&state.config.frontend_url), "note": "Open this settings page in NyxID; sign-in-only changes happen on the page."}),
+                    false,
+                ));
+            }
             if matches!(area, "triggers" | "automations") && args.get("instruction").is_some() {
                 let agent = target_agent(state, owner, args["agent"].as_str()).await?;
                 return Ok((
@@ -3305,7 +3830,7 @@ async fn wait_for(state: &AppState, chat: &ChatAuthority, args: &Value) -> AppRe
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
     loop {
         let running = team::running_agents(db, owner).await?;
-        let busy = targets.iter().any(|id| running.contains(id));
+        let busy = targets.iter().any(|id| running.contains_key(id));
         let requests = team::pending_requests(db, owner).await?;
         let stopped = match own_turn.as_deref() {
             Some(turn_id) => engine::stop_requested(db, owner, caller, turn_id).await?,
@@ -3368,11 +3893,24 @@ pub struct ChannelLinkResponse {
 
 #[derive(Serialize)]
 pub struct AgentResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    guest_approval_refusals: Vec<GuestApprovalRefusalResponse>,
     guest_readiness: Option<crate::services::assistant_service_execution::GuestReadiness>,
     #[serde(flatten)]
     summary: team::AgentSummary,
+    activity: Vec<crate::services::assistant_activity::ThreadActivity>,
     pending_acknowledgements: usize,
     channels: Vec<ChannelLinkResponse>,
+}
+
+#[derive(Serialize)]
+struct GuestApprovalRefusalResponse {
+    service_id: String,
+    service_name: String,
+    method: String,
+    path_template: Option<String>,
+    reason: String,
+    last_refused_at: chrono::DateTime<Utc>,
 }
 
 async fn agent_responses(
@@ -3382,19 +3920,36 @@ async fn agent_responses(
     requested: Option<&crate::models::assistant_agent::AssistantAgent>,
 ) -> AppResult<(Vec<AgentResponse>, bool)> {
     let nyxbot = team::ensure_nyxbot(&state.db, owner).await?;
-    let (mut summaries, destroyed_truncated) =
-        team::summaries_with_archive(&state.db, owner, true, include_destroyed, 300).await?;
-    summaries.extend(crate::services::shared_agent_service::summaries(&state.db, owner).await?);
+    let snapshot = team::roster_activity_snapshot(&state.db, owner).await?;
+    let (mut summaries, destroyed_truncated) = team::summaries_with_archive(
+        &state.db,
+        owner,
+        true,
+        include_destroyed,
+        300,
+        Some(&snapshot),
+    )
+    .await?;
+    summaries.extend(
+        crate::services::shared_agent_service::summaries_with_activity(
+            &state.db,
+            owner,
+            Some(&snapshot),
+        )
+        .await?,
+    );
     if let Some(agent) = requested
         && agent.destroyed_at.is_some()
         && !summaries.iter().any(|summary| summary.id == agent.id)
     {
-        summaries
-            .extend(team::summaries_for_agents(&state.db, owner, vec![agent.clone()], 300).await?);
+        summaries.extend(
+            team::summaries_for_agents(&state.db, owner, vec![agent.clone()], 300, Some(&snapshot))
+                .await?,
+        );
     }
     let channels = super::nyxbot::list(state, owner).await?;
     let mut responses = Vec::new();
-    for summary in summaries {
+    for mut summary in summaries {
         let linked = channels
             .iter()
             .filter(|channel| {
@@ -3409,9 +3964,11 @@ async fn agent_responses(
             })
             .collect();
         responses.push(AgentResponse {
+            guest_approval_refusals: Vec::new(),
             guest_readiness: None,
             pending_acknowledgements: summary.pending_requests.len(),
             channels: linked,
+            activity: std::mem::take(&mut summary.activity),
             summary,
         });
     }
@@ -3432,18 +3989,49 @@ pub async fn list_agents(
 ) -> AppResult<Json<Value>> {
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
-    let (agents, destroyed_truncated) = agent_responses(
+    let (mut agents, destroyed_truncated) = agent_responses(
         &state,
         &owner,
         query.include_destroyed.unwrap_or(false),
         None,
     )
     .await?;
+    if super::login_client_context::require_first_party_human(&auth).is_err() {
+        for agent in &mut agents {
+            agent.summary.can_govern = false;
+        }
+    }
     Ok(Json(json!({
         "agents": agents,
         "destroyed_truncated": destroyed_truncated,
-        "limits": SettingsResponse::from(settings::get(&state.db, &owner).await?),
+        "limits": SettingsResponse::for_person(&state.db, &owner, settings::get(&state.db, &owner).await?).await?,
     })))
+}
+
+#[derive(Serialize)]
+pub struct AgentActivityResponse {
+    agents: Vec<AgentActivityEntry>,
+}
+
+#[derive(Serialize)]
+struct AgentActivityEntry {
+    agent_id: String,
+    threads: Vec<crate::services::assistant_activity::ThreadActivity>,
+}
+
+pub async fn list_agent_activity(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> AppResult<Json<AgentActivityResponse>> {
+    super::login_client_context::require_first_party_human(&auth)?;
+    let owner = auth.user_id.to_string();
+    engine::require_enabled(&state.db, &owner).await?;
+    let agents = team::live_agent_activity(&state.db, &owner)
+        .await?
+        .into_iter()
+        .map(|(agent_id, threads)| AgentActivityEntry { agent_id, threads })
+        .collect();
+    Ok(Json(AgentActivityResponse { agents }))
 }
 
 #[derive(Deserialize)]
@@ -3612,6 +4200,54 @@ pub async fn grant_services(
     Ok(Json(json!({"services":services})))
 }
 
+/// Both creation surfaces derive scope from the resource owner, never the actor's settings.
+async fn limit_reached(
+    state: &AppState,
+    actor: &str,
+    owner: &str,
+    limit: i32,
+    live: u64,
+) -> AppResult<(Value, String)> {
+    use crate::services::{
+        assistant_links::AssistantPage, assistant_org_settings_service::limit_organization,
+    };
+    let org = limit_organization(&state.db, actor, owner).await?;
+    let can_change = org.as_ref().is_none_or(|org| org.can_edit);
+    let organization = org.map(|org| json!({"id":org.id,"name":org.name}));
+    let page = if organization.is_some() {
+        AssistantPage::OrganizationAgentLimits
+    } else {
+        AssistantPage::NyxBotSettings { section: None }
+    };
+    let url = page.url(&state.config.frontend_url);
+    let message = if let Some(org) = &organization {
+        format!(
+            "{} has reached its limit of live specialists ({limit}). An organization admin can raise it in NyxBot settings, or destroy a specialist.",
+            org["name"].as_str().unwrap_or(owner)
+        )
+    } else {
+        format!(
+            "You've reached your limit of live specialists ({limit}). Destroy a specialist, or raise your limit in NyxBot settings."
+        )
+    };
+    let instructions = match (organization.is_some(), can_change) {
+        (true, false) => {
+            "Reuse or destroy a specialist first, or give the user settings_url and ask them to have an organization Admin change the limit there."
+        }
+        (true, true) => {
+            "Reuse or destroy a specialist first, or give the user settings_url; an organization Admin changes the organization's limit there."
+        }
+        (false, _) => {
+            "Reuse or destroy a specialist first, or give the user settings_url to raise their personal limit in NyxBot settings."
+        }
+    };
+    let mut payload = json!({"error":"limit_reached","limit":limit,"live":live,"scope":if organization.is_some() {"organization"} else {"personal"},"can_change_limit":can_change,"settings_url":url,"instructions":instructions});
+    if let Some(org) = organization {
+        payload["organization"] = org;
+    }
+    Ok((payload, message))
+}
+
 /// The owner creates a specialist directly.
 pub async fn create_agent(
     State(state): State<AppState>,
@@ -3656,9 +4292,11 @@ pub async fn create_agent(
     ))
     .await?
     {
-        Err(TeamRefusal::LimitReached { limit }) => Err(AppError::Conflict(format!(
-            "You already have {limit} live agents; destroy one or raise the limit in settings"
-        ))),
+        Err(TeamRefusal::LimitReached { limit, live }) => Err(AppError::Conflict(
+            limit_reached(&state, &owner, &resource_owner, limit, live)
+                .await?
+                .1,
+        )),
         Err(TeamRefusal::NameTaken) => Err(AppError::Conflict(
             "A live agent already uses that name".into(),
         )),
@@ -3705,6 +4343,71 @@ pub async fn guest_readiness(
     ))
 }
 
+#[derive(Serialize)]
+pub struct OrgAccessResponse {
+    maintainers: Option<Vec<String>>,
+    users: Option<Vec<String>>,
+    revision: i64,
+    authoring_available: bool,
+}
+
+impl OrgAccessResponse {
+    fn from_agent(agent: AssistantAgent, authoring_available: bool) -> Self {
+        Self {
+            maintainers: agent.org_maintainer_user_ids,
+            users: agent.org_user_ids,
+            revision: agent.org_access_revision,
+            authoring_available,
+        }
+    }
+}
+
+async fn governed_policy(
+    state: &AppState,
+    auth: &AuthUser,
+    id: &str,
+) -> AppResult<(AssistantAgent, bool)> {
+    use crate::services::org_agent_service::{authoring, governed_agent};
+    super::login_client_context::require_first_party_human(auth)?;
+    let actor = auth.user_id.to_string();
+    engine::require_enabled(&state.db, &actor).await?;
+    let agent = governed_agent(&state.db, &actor, id).await?;
+    let available = agent.destroyed_at.is_none()
+        && authoring::available(&state.db, &actor, &agent.user_id).await?;
+    Ok((agent, available))
+}
+
+pub async fn get_org_access(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<OrgAccessResponse>> {
+    let (agent, available) = governed_policy(&state, &auth, &id).await?;
+    Ok(Json(OrgAccessResponse::from_agent(agent, available)))
+}
+
+pub async fn put_org_access(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    body: Result<
+        Json<crate::services::org_agent_service::authoring::Replacement>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> AppResult<Json<OrgAccessResponse>> {
+    use crate::services::{audit_service::AuditActor, org_agent_service::authoring};
+    let (agent, available) = governed_policy(&state, &auth, &id).await?;
+    if !available {
+        return Err(AppError::OrgAgentAccessAuthoringUnavailable);
+    }
+    let Json(policy) = body.map_err(|_| {
+        AppError::ValidationError("Expected maintainers, users and expected_revision".into())
+    })?;
+    let saved =
+        authoring::replace(&state.db, AuditActor::from_auth_user(&auth), agent, policy).await?;
+    Ok(Json(OrgAccessResponse::from_agent(saved, true)))
+}
+
 /// One agent with its memory, threads and pending requests.
 pub async fn get_agent(
     State(state): State<AppState>,
@@ -3714,7 +4417,7 @@ pub async fn get_agent(
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
     let agent = team::agent(&state.db, &owner, &id).await?;
-    let response = agent_responses(&state, &owner, true, Some(&agent))
+    let mut response = agent_responses(&state, &owner, true, Some(&agent))
         .await?
         .0
         .into_iter()
@@ -3729,12 +4432,39 @@ pub async fn get_agent(
     let threads: Vec<Value> = threads
         .into_iter()
         .map(|row| {
-            let running = live_turn(&row, now).is_some();
+            let state = crate::services::assistant_activity::thread_state(&row, now);
+            let activity = if response.summary.destroyed_at.is_some() {
+                None
+            } else {
+                state
+            };
             json!({"id": row.id, "title": row.title, "last_message_at": row.updated_at,
                 "channel": row.channel.map(|channel| json!({"platform": channel.platform})),
-                "running": running})
+                "running": state.is_some(), "activity": activity})
         })
         .collect();
+    let human = super::login_client_context::require_first_party_human(&auth).is_ok();
+    response.summary.can_govern &= human;
+    if (response.summary.can_govern || (agent.user_id == owner && human))
+        && agent.destroyed_at.is_none()
+    {
+        response.guest_approval_refusals = agent
+            .guest_approval_refusals
+            .into_iter()
+            .filter(|(id, _)| {
+                agent.grants.service_ids.contains(id)
+                    || agent.grants.platform_service_ids.contains(id)
+            })
+            .map(|(service_id, row)| GuestApprovalRefusalResponse {
+                service_id,
+                service_name: row.service_name,
+                method: row.method,
+                path_template: row.path_template,
+                reason: row.reason,
+                last_refused_at: row.last_refused_at.to_chrono(),
+            })
+            .collect();
+    }
     let can_maintain = response.summary.can_maintain;
     let memory: Vec<MemoryNoteResponse> = agent
         .memory
@@ -3752,9 +4482,28 @@ pub async fn get_agent(
     ))
 }
 
+/// Compact catalogue choices. The server validates ids and agent-kind constraints.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AvatarRequest {
+    template: String,
+    choices: std::collections::BTreeMap<String, String>,
+}
+impl From<AvatarRequest> for crate::models::assistant_avatar::Avatar {
+    fn from(request: AvatarRequest) -> Self {
+        Self {
+            template: request.template,
+            choices: request.choices,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateAgentRequest {
+    /// An object sets the avatar, `null` clears it, omitted leaves it.
+    #[serde(default, deserialize_with = "present")]
+    avatar: Option<Option<AvatarRequest>>,
     name: Option<String>,
     description: Option<String>,
     #[serde(default)]
@@ -3804,37 +4553,33 @@ pub async fn update_agent(
     if let Some(model) = body.model.as_deref() {
         super::assistant_nyxagent::require_available_model(&state, &auth, model).await?;
     }
-    let mut agent = team::update_agent(
+    let avatar = body
+        .avatar
+        .map(|value| value.map(crate::models::assistant_avatar::Avatar::from));
+    let agent = team::patch_agent(
         &state.db,
-        &owner,
+        &crate::services::audit_service::AuditActor::from_auth_user(&auth),
         &id,
-        body.name.as_deref(),
-        body.description.as_deref(),
-        team::AgentStyle {
-            display_name: body.display_name.as_deref(),
-            persona: body.persona.as_deref(),
-            voice_instructions: body.voice_instructions.as_deref(),
-        },
-    )
-    .await?;
-    if body.model.is_some() || body.access_mode_override.is_some() {
-        agent = team::set_agent_policy(
-            &state.db,
-            &crate::services::audit_service::AuditActor::from_auth_user(&auth),
-            &agent.id,
-            team::AgentPolicy {
+        team::AgentPatch {
+            name: body.name.as_deref(),
+            description: body.description.as_deref(),
+            style: team::AgentStyle {
+                display_name: body.display_name.as_deref(),
+                persona: body.persona.as_deref(),
+                voice_instructions: body.voice_instructions.as_deref(),
+                avatar: avatar.as_ref().map(Option::as_ref),
+            },
+            policy: team::AgentPolicy {
                 model: body.model.as_deref(),
                 access_mode_override: body.access_mode_override,
             },
-        )
-        .await?;
-    }
-    if let Some(enabled) = body.channel_checking_notice {
-        agent = team::set_channel_checking_notice(&state.db, &owner, &agent.id, enabled).await?;
-    }
+            checking_notice: body.channel_checking_notice,
+        },
+    )
+    .await?;
     Ok(Json(json!({"id": agent.id, "name": agent.name,
         "description": agent.description, "display_name": agent.display_name,
-        "persona": agent.persona, "voice_instructions": agent.voice_instructions, "model": agent.model,
+        "persona": agent.persona, "avatar": crate::services::assistant_avatar_service::view(agent.avatar.as_ref()), "voice_instructions": agent.voice_instructions, "model": agent.model,
         "access_mode_override": agent.access_mode_override,
         "channel_checking_notice": agent.channel_checking_notice})))
 }
@@ -3984,9 +4729,15 @@ pub async fn delete_memory(
 
 #[derive(Serialize)]
 pub struct SettingsResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_skills_for_specialists:
+        Option<crate::models::assistant_settings::SystemSkillsForSpecialists>,
     voice: Option<super::assistant_voice::Preferences>,
     max_auto_continuations: i32,
     max_auto_continuations_limit: i32,
+    schedule_minimum_minutes_limit: i32,
+    trigger_runs_per_hour_limit: i32,
+    trigger_runs_per_day_limit: i32,
     trigger_runs_per_day: i32,
     trigger_runs_per_hour: i32,
     schedule_minimum_minutes: i32,
@@ -4004,8 +4755,18 @@ pub struct SettingsResponse {
     specialist_access_requests: crate::models::assistant_settings::SpecialistAccessRequests,
     notifications: crate::models::assistant_settings::NotificationPreferences,
 }
-impl From<crate::models::assistant_settings::AssistantSettings> for SettingsResponse {
-    fn from(row: crate::models::assistant_settings::AssistantSettings) -> Self {
+impl SettingsResponse {
+    async fn for_person(
+        db: &mongodb::Database,
+        person: &str,
+        row: crate::models::assistant_settings::AssistantSettings,
+    ) -> AppResult<Self> {
+        let eligible =
+            crate::services::assistant_system_skills_service::enabled(db, person).await?;
+        Ok(Self::new(row, eligible))
+    }
+
+    fn new(row: crate::models::assistant_settings::AssistantSettings, eligible: bool) -> Self {
         Self {
             voice: row.voice.map(Into::into),
             max_auto_continuations: row.max_auto_continuations,
@@ -4013,6 +4774,12 @@ impl From<crate::models::assistant_settings::AssistantSettings> for SettingsResp
             timezone: row.timezone,
             schedule_minimum_minutes: row.schedule_minimum_minutes,
             trigger_runs_per_hour: row.trigger_runs_per_hour,
+            schedule_minimum_minutes_limit:
+                crate::models::assistant_settings::SCHEDULE_MINIMUM_MINUTES_LIMIT,
+            trigger_runs_per_hour_limit:
+                crate::models::assistant_settings::TRIGGER_RUNS_PER_HOUR_LIMIT,
+            trigger_runs_per_day_limit:
+                crate::models::assistant_settings::TRIGGER_RUNS_PER_DAY_LIMIT,
             trigger_runs_per_day: row.trigger_runs_per_day,
             skip_destructive_confirmation: row.skip_destructive_confirmation,
             access_mode: row.access_mode,
@@ -4028,8 +4795,81 @@ impl From<crate::models::assistant_settings::AssistantSettings> for SettingsResp
                 crate::models::assistant_settings::MAX_GROUP_HANDOFFS_PER_HOUR_LIMIT,
             specialist_access_requests: row.specialist_access_requests,
             notifications: row.notifications,
+            system_skills_for_specialists: eligible.then_some(row.system_skills_for_specialists),
         }
     }
+}
+
+#[derive(Serialize)]
+pub struct OrganizationLimitResponse {
+    org_id: String,
+    name: String,
+    slug: String,
+    role: &'static str,
+    can_edit: bool,
+    live_specialists: u64,
+    max_live_subagents: i32,
+}
+impl From<crate::services::assistant_org_settings_service::OrganizationLimit>
+    for OrganizationLimitResponse
+{
+    fn from(value: crate::services::assistant_org_settings_service::OrganizationLimit) -> Self {
+        Self {
+            org_id: value.org_id,
+            name: value.name,
+            slug: value.slug,
+            role: value.role,
+            can_edit: value.can_edit,
+            live_specialists: value.live_specialists,
+            max_live_subagents: value.max_live_subagents,
+        }
+    }
+}
+#[derive(Serialize)]
+pub struct OrganizationLimitsResponse {
+    organizations: Vec<OrganizationLimitResponse>,
+    max_live_subagents_limit: i32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationLimitRequest {
+    max_live_subagents: i32,
+}
+
+async fn require_org_settings(state: &AppState, auth: &AuthUser) -> AppResult<String> {
+    super::login_client_context::require_first_party_human(auth)?;
+    let actor = auth.user_id.to_string();
+    engine::require_enabled(&state.db, &actor).await?;
+    crate::services::org_agent_service::require_creation_enabled(&state.db, &actor).await?;
+    Ok(actor)
+}
+pub async fn get_organization_limits(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> AppResult<Json<OrganizationLimitsResponse>> {
+    let actor = require_org_settings(&state, &auth).await?;
+    let organizations =
+        crate::services::assistant_org_settings_service::list(&state.db, &actor).await?;
+    Ok(Json(OrganizationLimitsResponse {
+        organizations: organizations.into_iter().map(Into::into).collect(),
+        max_live_subagents_limit: crate::models::assistant_settings::MAX_LIVE_SUBAGENTS_LIMIT,
+    }))
+}
+pub async fn update_organization_limit(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(org_id): Path<String>,
+    Json(body): Json<OrganizationLimitRequest>,
+) -> AppResult<Json<OrganizationLimitResponse>> {
+    require_org_settings(&state, &auth).await?;
+    let entry = crate::services::assistant_org_settings_service::update(
+        &state.db,
+        &crate::services::audit_service::AuditActor::from_auth_user(&auth),
+        &org_id,
+        body.max_live_subagents,
+    )
+    .await?;
+    Ok(Json(entry.into()))
 }
 
 pub async fn get_settings(
@@ -4039,12 +4879,17 @@ pub async fn get_settings(
     super::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
-    Ok(Json(settings::get(&state.db, &owner).await?.into()))
+    Ok(Json(
+        SettingsResponse::for_person(&state.db, &owner, settings::get(&state.db, &owner).await?)
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsRequest {
+    system_skills_for_specialists:
+        Option<crate::models::assistant_settings::SystemSkillsForSpecialists>,
     #[serde(default, deserialize_with = "super::assistant_voice::preference_patch")]
     voice: Option<Option<super::assistant_voice::Preferences>>,
     max_auto_continuations: Option<i32>,
@@ -4074,6 +4919,13 @@ pub async fn update_settings(
     super::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
+    let system_skills_enabled =
+        crate::services::assistant_system_skills_service::enabled(&state.db, &owner).await?;
+    if body.system_skills_for_specialists.is_some() && !system_skills_enabled {
+        return Err(AppError::Forbidden(
+            "System skills are not enabled for this rollout".into(),
+        ));
+    }
     if body.voice.is_some() {
         crate::services::assistant_voice::require_enabled(&state.db, &owner).await?;
     }
@@ -4082,6 +4934,8 @@ pub async fn update_settings(
         &state.db,
         &owner,
         settings::Update {
+            snapshot: None,
+            notification_push: None,
             voice: body.voice.map(|v| v.map(Into::into)),
             max_auto_continuations: body.max_auto_continuations,
             timezone: body.timezone,
@@ -4096,6 +4950,7 @@ pub async fn update_settings(
             max_group_handoffs_per_hour: body.max_group_handoffs_per_hour,
             specialist_access_requests: body.specialist_access_requests,
             notifications: body.notifications,
+            system_skills_for_specialists: body.system_skills_for_specialists,
         },
     )
     .await?;
@@ -4108,7 +4963,7 @@ pub async fn update_settings(
         Some(after.access_mode),
     )
     .await;
-    Ok(Json(after.into()))
+    Ok(Json(SettingsResponse::new(after, system_skills_enabled)))
 }
 
 // ---------------------------------------------------------------------------
@@ -4218,29 +5073,77 @@ fn spawn_orphan_turn_sweep(state: AppState) {
     });
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static ORPHAN_AFTER_TURN: tokio::sync::mpsc::UnboundedSender<String>; }
+
+#[cfg(test)]
+pub(crate) async fn sweep_orphans_for_test(state: &AppState) -> AppResult<()> {
+    sweep_orphan_turns(state).await
+}
+
 async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
-    for row in crate::services::assistant_nyxagent::sweep_orphaned_turn_rows(&state.db).await? {
-        let stopped = row
-            .active_turn
-            .as_ref()
-            .is_some_and(|turn| turn.stop_requested);
-        if stopped {
-            super::assistant_nyxagent::survivor::cancel(state, &row).await;
+    let result = crate::services::assistant_nyxagent::sweep_orphaned_turn_rows_with(
+        &state.db,
+        |settled| async move {
+            let row = settled.row;
+            let stopped = row
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.stop_requested);
+            if stopped {
+                super::assistant_nyxagent::survivor::cancel(state, &row).await;
+            }
+            if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {
+                // Cancellation uses the actual committed snapshot. Only its
+                // pending post-turn hook is delegated to the independent pass.
+                return;
+            }
+            #[cfg(test)]
+            let swept_id = row.id.clone();
+            after_turn_boxed(
+                state.clone(),
+                row,
+                settled.text,
+                settled.error.or_else(|| {
+                    Some(if stopped {
+                        TurnError::internal("cancelled", "stop")
+                    } else {
+                        TurnError::internal("turn_lost", "sweep")
+                    })
+                }),
+            )
+            .await;
+            #[cfg(test)]
+            if let Ok(witness) = ORPHAN_AFTER_TURN.try_with(Clone::clone) {
+                let _ = witness.send(swept_id);
+            }
+            crate::services::job_health::checkpoint(true);
+        },
+    )
+    .await;
+    // Ordinary rows have reached their hooks before the cursor advances.
+    // Retained receipts remain durable for the independent recovery worker.
+    result.map(|_| ())
+}
+
+// Receipt recovery has its own worker so scan failures and slow retained hooks
+// cannot hold the ordinary orphan scheduler or its post-commit hooks.
+fn spawn_completion_handoff_sweep(state: AppState) {
+    state.shutdown.clone().spawn_worker(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(SWEEP_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let Some(_work) = state.shutdown.tick(&mut interval).await else {
+                break;
+            };
+            if let Err(error) = recover_completion_handoffs(&state).await {
+                tracing::warn!(
+                    error_code = error.error_code(),
+                    "Retained handoff recovery deferred"
+                );
+            }
         }
-        after_turn_boxed(
-            state.clone(),
-            row,
-            String::new(),
-            Some(if stopped {
-                TurnError::internal("cancelled", "stop")
-            } else {
-                TurnError::internal("turn_lost", "sweep")
-            }),
-        )
-        .await;
-        crate::services::job_health::checkpoint(true);
-    }
-    Ok(())
+    });
 }
 
 /// Background task: resolve watches (bots created from setup links, finished
@@ -4249,6 +5152,7 @@ async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
 /// is destroyed automatically.
 pub fn spawn_sweeps(state: AppState) {
     spawn_orphan_turn_sweep(state.clone());
+    spawn_completion_handoff_sweep(state.clone());
     super::assistant_nyxagent::survivor::spawn(state.clone());
     crate::services::assistant_cma_reservation_recovery::spawn_worker(state.clone());
     crate::services::assistant_notification_service::spawn_worker(state.clone());
@@ -4506,6 +5410,10 @@ mod grant_services_tests;
 #[path = "assistant_team_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "assistant_agent_activity_tests.rs"]
+mod activity_tests;
+
 pub async fn guest_operations(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -4576,3 +5484,7 @@ mod future_size_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "assistant_org_settings_tests.rs"]
+mod organization_limits_tests;

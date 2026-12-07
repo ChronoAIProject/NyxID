@@ -297,3 +297,10 @@ describe("service detail identity resync", () => {
     },
   );
 });
+
+ it("shows service prices in the non-admin tool viewer", () => {
+  hooks.service.data = makeService({ offering_kind: "tool", billing: { platform_billable: true } });
+  render(<ServiceDetailPage />);
+  expect(screen.getByRole("heading", { name: "Service Pricing" })).toBeInTheDocument();
+  expect(screen.getByText(/Current rate unavailable/)).toBeInTheDocument();
+});

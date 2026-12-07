@@ -258,6 +258,8 @@ async fn credential(db: &mongodb::Database, id: &str) -> AppResult<DownstreamSer
 }
 
 pub(crate) struct Context<'a> {
+    pub assistant_chat:
+        Option<&'a crate::services::assistant_acknowledgement_service::ChatAuthority>,
     pub db: &'a mongodb::Database,
     pub keys: &'a EncryptionKeys,
     pub billing: &'a BillingService,
@@ -385,7 +387,7 @@ pub(crate) async fn dispatch(
                 return Err(registry::unavailable());
             }
             let id = uuid::Uuid::new_v4().to_string();
-            let route_ctx = BillingRouteContext::new(
+            let mut route_ctx = BillingRouteContext::new(
                 BillingIngress::LlmGateway,
                 id.clone(),
                 ctx.actor.into(),
@@ -401,7 +403,14 @@ pub(crate) async fn dispatch(
                 plan.offering.billing.as_ref(),
                 false,
             )
-            .with_model_tariff(plan.tariff.clone())?;
+            .with_model_tariff(plan.tariff.clone())?
+            .with_model_invocation_bound()
+            .with_assistant_provenance(ctx.assistant_chat.is_some(), false, true);
+            route_ctx
+                .set_requested_model(request.body.get("model").and_then(|model| model.as_str()));
+            if let Some(chat) = ctx.assistant_chat.filter(|c| c.user_id == ctx.actor) {
+                route_ctx.turn_usage.clone_from(&chat.turn_usage);
+            }
             let metered = ctx.billing.open(&route_ctx).await?;
             let preflight = async {
                 ctx.authority.check(plan).await?;

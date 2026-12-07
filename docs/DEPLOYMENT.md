@@ -357,7 +357,8 @@ The **frontend Dockerfile** (`frontend/Dockerfile`) uses a two-stage build:
 2. Unprivileged nginx 1.27 runtime with a validating Python origin/policy renderer
 
 The frontend nginx config (`frontend/nginx.conf.template`) handles:
-- SPA fallback (`try_files $uri /index.html`)
+- Generated public routes serve prerendered HTML; explicit app routes serve the
+  internal `app.html` shell. Unknown routes and raw `/index.html` return 404.
 - Reverse proxy for `/api`, `/oauth`, `/.well-known`, `/health` to the backend
 - Gzip compression and cache headers for hashed assets
 - Response-specific enforcing CSP and complete security headers on every location
@@ -374,7 +375,8 @@ background check within that ten-minute window.
 Frontend metadata is authoritative because frontend and backend images can roll
 independently. Two consecutive observations of a different frontend build stage
 its initial JavaScript and CSS in the browser cache, without executing scripts,
-attaching styles, or remounting the running application. The served `index.html`
+attaching styles, or remounting the running application. The application shell
+served at `/assistant`
 must also identify that build before it is considered ready.
 
 Confirmed updates are saved in a Zustand store persisted to local storage, with
@@ -829,7 +831,7 @@ db.audit_log.aggregate([
 | `JWT_PRIVATE_KEY_PATH` | `keys/private.pem` | `/etc/nyxid/keys/private.pem`     |
 | `JWT_PUBLIC_KEY_PATH`  | `keys/public.pem`  | `/etc/nyxid/keys/public.pem`      |
 | `JWT_ISSUER`           | Same as `BASE_URL` | Leave unset (uses `BASE_URL`)     |
-| `JWT_ACCESS_TTL_SECS`  | `900` (15 min)     | `900` or lower                    |
+| `JWT_ACCESS_TTL_SECS`  | `900` (15 min)     | `1`–`900`; startup maximum `86400` |
 | `JWT_REFRESH_TTL_SECS` | `604800` (7 days)  | `604800` or lower                 |
 
 ### Rate Limiting
@@ -1204,6 +1206,68 @@ readinessProbe:
   periodSeconds: 5
 ```
 
+### Private worker metrics
+
+The backend serves the five worker observations on a dedicated, optional
+listener. The example below belongs under the backend Deployment's
+`spec.template`. Keep the discovery label out of the immutable Deployment
+selector. Apply the network boundary before enabling the listener.
+
+```yaml
+metadata:
+  labels:
+    chrono-cd.chrono-ai.fun/metrics: "true"
+  annotations:
+    chrono-cd.chrono-ai.fun/metrics-port: "9091"
+    chrono-cd.chrono-ai.fun/metrics-path: /metrics
+spec:
+  containers:
+    - name: backend
+      env:
+        - name: METRICS_BIND_ADDR
+          value: "0.0.0.0:9091"
+      ports:
+        - name: metrics
+          containerPort: 9091
+          protocol: TCP
+```
+
+The collector connects to each `PodIP:9091/metrics`. Loopback only supports
+same-pod clients. Keep the port private to the pod network and omit it from
+public Services, LoadBalancers, NodePorts, HTTPRoutes, ingress and NyxID
+proxy routes. This listener has no HTTP authentication. Restrict TCP 9091
+with an ingress NetworkPolicy allowing only the collector pods in the
+monitoring namespace. Check other additive allow rules on the backend pods.
+The collector needs no access to the separate internal dispatch port.
+
+The chrono-cd backend app owner sets the pod template and network policy for
+the backend app identified by each environment's `NYXID_DEPLOY_TARGET`.
+The platform monitoring owner selects the actual staging and production
+namespaces in vmagent's Kubernetes pod discovery. Retain cluster, namespace,
+pod, instance (pod IP and port), environment and service identity. Select
+each pod/metrics-port pair once across discovery jobs. Configure a 10–15
+second scrape interval and at most a three-second timeout. Metrics errors are
+logged separately from application serving. Scrapes can observe the drain
+flag while admitted work finishes and do not extend the drain wait.
+
+For platform acceptance under #3147 and the #2279 notification drill, save
+the following evidence with the rollout record in each environment:
+
+1. Record the effective namespace selector, target relabeling, interval,
+   timeout, NetworkPolicy and public routing configuration. From a collector
+   pod, fetch each backend pod's metrics. From a pod outside the allowed
+   namespace, verify that TCP 9091 is denied. Verify that the public backend
+   returns 404 for `/metrics` and exposes only its business port.
+2. With at least two staging replicas, compare vmagent's active target list
+   with the backend pod inventory. Save the distinct pod/instance pairs,
+   last successful scrapes and a sample for all five jobs on each pair.
+   Inspect all discovery jobs for duplicate targets before storage deduplication.
+3. During rollout, observe a new pod become a target and the old target
+   disappear. Compare with independent pod inventory. Exercise a scrape
+   failure and a missing worker series against the coverage queries. Save
+   query results and times so notification delivery can be timed separately
+   under #2279. See [worker metrics and alert queries](SERVICE_MONITORING.md#background-worker-health).
+
 ### Logging
 
 NyxID uses structured logging via `tracing`. Configure log levels with `RUST_LOG`:
@@ -1375,10 +1439,11 @@ NyxID ships without a default admin account. You must create the first admin usi
 
 ### Option 1: Bootstrap Endpoint (Recommended for First Deploy)
 
-When the database is empty (zero users), NyxID exposes a one-time setup endpoint:
+Before starting the server, configure a random `NYXID_ADMIN_SETUP_SECRET` on each replica. On an empty deployment, route setup traffic only to upgraded replicas. Earlier releases accept setup without this credential. Export the same value in the operator shell for the request below.
 
 ```bash
 curl -X POST http://localhost:3001/api/v1/auth/setup \
+  -H "Authorization: Bearer ${NYXID_ADMIN_SETUP_SECRET}" \
   -H "Content-Type: application/json" \
   -d '{
     "email": "admin@example.com",

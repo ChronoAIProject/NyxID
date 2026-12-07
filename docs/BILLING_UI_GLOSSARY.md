@@ -2,7 +2,7 @@
 
 What every term on `/billing` actually means, where the number comes from, and how it is grouped, and which details are expandable.
 
-**Scope:** the logged-in Billing page (https://nyx.chrono-ai.fun/billing). Source of truth is the
+**Scope:** the logged-in Billing page (https://nyxid.ai/billing). Source of truth is the
 code in this worktree — `frontend/src/pages/billing.tsx` + `backend/src/handlers/billing.rs`.
 The usage descriptions include personal platform-key billing, free meters, and exact funding costs.
 
@@ -20,7 +20,7 @@ Where the ADR's intent and the shipped code disagree, this doc describes **the c
 
 | Term                              | Meaning                                                                                                                                                                                                                                                                                                               |
 | --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Credit**                        | The billing unit. **1 credit = 1 USD.** NyxID creates every Lago wallet in USD with `rate_amount: "1"`, so credits are 1:1 with the wallet currency. Wallet amounts retain up to twelve decimal places. Top-up inputs remain whole credits.                                                                           |
+| **Credit**                        | The unit used for service usage. Lago wallets use USD internally with `rate_amount: "1"`. Each Stripe offer sets its own purchase price per whole credit. Wallet accounting supports up to twelve decimal places.                                                                           |
 | **Exact credits / credit micros** | Money uses decimal-credit strings and BigInt picocredits. Legacy integer micros remain display compatibility fields (one millionth of a credit), truncated after aggregation. Wallet debit equals its exact funded share. Normal display uses six decimals; a smaller nonzero value displays `<0.000001`, never zero. |
 | **Layer**                         | Which of two independent charges produced a usage row. One request can produce several platform component rows and one resale row.                                                                                                                                                                                    |
 
@@ -193,6 +193,51 @@ Older servers return 404 for `/wallet/view`; clients must show an unavailable
 state and never fall back to the provisioning GET. A supported `null` response
 means "No billing account yet."
 
+New personal web/native clients observe `GET /api/v1/billing/wallet/readiness`.
+The route uses the same first-party Person credential policy as `/wallet/view`,
+loads the authoritative active personal owner and rejects any `owner_id` query
+with 400. It never resolves organization management authority. Every supported
+observation returns 200 with `Cache-Control: private, no-store` and all five keys:
+`status`, nullable `reason`, `retryable`, nullable integer `retry_after_seconds`,
+and nullable `wallet`. Only `ready` contains the existing `BillingWalletResponse`
+with `created:false`; web retains its authorized exact balances, collection/plan
+and explicit payment controls. Native consumes only readiness metadata and keeps
+balances in the minimal `/wallet/view` projection; provider IDs and purchase offers
+are not stored/rendered in native billing state. Neither GET calls a provider,
+writes financial state, enqueues setup nor requests a refresh.
+
+| status | reason | retryable | retry_after_seconds | wallet |
+| --- | --- | --- | --- | --- |
+| `ready` | null | false | null | existing wallet DTO |
+| `provisioning` | `setup_pending` | true | 5 | null |
+| `provisioning` | `accounting_not_ready` | true | 5 | null |
+| `failed` | `provider_unavailable` or `setup_failed` | true | 5–60 | null |
+| `disabled` | `billing_disabled`, `provider_not_configured` or `rollout_disabled` | false | null | null |
+| `not_eligible` | `account_ineligible` | false | null | null |
+
+Gate order is credential/authoritative owner, global billing/provider configuration,
+personal rollout, exact-accounting readiness, committed wallet, then setup metadata.
+Ready means a stored committed wallet, including a real zero balance, and does not
+claim live provider health, payment enrollment or spending entitlement. A missing
+setup row is pending only because this server's durable active-user discovery
+worker owns recovery. Observation failures retain sanitized HTTP errors and never
+become ready/zero. Backend-owned creation, retries, billing enablement and crash
+recovery follow [the lifecycle contract](USAGE_BILLING_LAGO_SPEC.md#7-lagoclient-stateless-io--provisioning--reconcile-p2).
+
+Clients refetch pending or retryable failures using server advice clamped to 5–60
+seconds, while focused, foreground and online, for a finite 120-second automatic
+window per activation. Budget exhaustion preserves useful pending/retry guidance
+and manual refresh; focus/reconnect may start another bounded window. Stop on
+ready, disabled, not eligible or a terminal `failed` with `retryable:false`.
+Unknown states/reasons are unavailable. HTTP/transport failures use the same finite
+budget. A 404/405 readiness route is an unsupported server, never evidence of
+pending setup; native may retain independently returned read-only wallet data.
+New personal display never falls back to provisioning GET/POST. Grants,
+allowances and usage remain independently readable when wallet state is unknown
+or absent. Organization administration/setup and explicit payment actions retain
+their separate routes and permissions. Deploy this compatible backend before
+migrating clients.
+
 For mixed billing lanes, the allowance unit selector follows [the metering and allowance rules](USAGE_BILLING_LAGO_SPEC.md#40-metadata-only-route-context-r1).
 
 ### Administrator credit allocations
@@ -283,8 +328,10 @@ Billing and Usage, including the embedded account panel, share a prominent curre
 `GET /api/v1/billing/benefits` summary's exact `unreserved` grant credits with
 picocredit arithmetic. A negative wallet remains visible separately; it does not
 reduce grants that can independently fund usage. Overdraft is excluded. Suspension
-or a missing wallet makes the spendable headline zero and explains the restriction;
-pre-restriction balances remain visible in the breakdown. The default compact
+makes its wallet share unavailable and explains the restriction; pre-restriction
+balances remain visible in the breakdown. A missing or unknown wallet does not
+fabricate a zero wallet or complete aggregate headline. Independently returned
+grant credits, free allowances and usage remain inspectable. The default compact
 view shows the total, a subdued credit unit, wallet action and a chevron
 **View breakdown** button with expanded state and controlled-region semantics.
 Wallet/grant subtotals and allowances are below that disclosure. Allowances
@@ -306,8 +353,10 @@ Each selected metric/window shows independent frozen-period limits, consumed,
 effectively held and remaining units, plus reset/expiry. Patterned holds remain
 distinct from consumption; at most five allowances appear per group page.
 
-Wallet and benefit queries are scoped to the signed-in identity and selected
-billing owner and refresh every 30 seconds while the page is visible. Switching
+Queries are scoped to the signed-in identity and selected billing owner. Benefit
+and organization wallet reads refresh every 30 seconds while the page is visible.
+Personal readiness uses the bounded setup checks and ordinary focus/reconnect,
+manual and payment invalidations defined above. Switching
 between Personal and an administered organization resets the grant page and
 prevents the previous account's balances from carrying over. Incomplete reads show Unavailable, not a
 partial total. Failed refreshes label retained balances stale and expose Retry;
@@ -316,6 +365,15 @@ of historical usage filters. Funding stays matching allowances first, then eligi
 grants in expiry order, then wallet credits.
 
 ### Empty / error states
+
+Personal clients use the readiness states above and offer read-only **Check again**
+when setup is pending, failed or its automatic refresh budget is exhausted. They
+show no **Provision Wallet** action. Organization administrators retain explicit
+setup for an absent wallet and explicit subscription repair. The legacy client
+states below retain compatibility for older clients. Ready balances refresh on
+focus/reconnect, manual refresh and confirmed-payment invalidation; completion of
+setup polling does not disable ordinary current-balance refresh. Query caches and
+cancellation are scoped to authenticated actor and selected owner.
 
 | State                                           | Trigger                                                                                                                                                                                                                                                                                                                          |
 | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -334,14 +392,16 @@ not "you have no wallet", since `GET /billing/wallet` auto-provisions when Lago 
 
 | UI element                                 | Meaning                                                                                                                                                                                                                                                            |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **"Add credits through hosted checkout."** | Payment runs through Stripe _underneath Lago_; NyxID never touches card data.                                                                                                                                                                                      |
-| **Credits input**                          | Whole credits to buy = whole USD. Range **1 to 10,000,000**, step 1, default 100 — enforced on both sides (`billing.tsx:69-75`; `services/billing/provisioning.rs:119-128`). Not an invoice total: no fees or tax shown.                                           |
+| **"Add credits through hosted checkout."** | Enrolled wallets open Stripe for an untaxed prepayment; other wallets use Lago-managed checkout. NyxID never touches card data.                                                                                                                                                                                      |
+| **Credits input** | Whole credits to buy = whole USD at the wallet rate of USD 1 per credit. New checkouts accept **10 to 10,000,000** credits, step 1. Stripe offers convert dollar budgets at their unit price and share these bounds. The default is **USD 20**, selected on each opening, with **USD 20 / 50 / 100 / 500** budget presets. Each preset is labeled in US dollars; the form shows the actual purchased credit quantity and USD subtotal. Cancel/reopen and externally triggered opening reset to 20 credits; a failed submission keeps the amount editable. |
 | **Continue to payment**                    | `POST /billing/topup` with a fresh browser-generated UUID as `idempotency_key`, then **navigates the current tab** to the hosted `checkout_url` (`openExternal` = `window.location.assign`, `lib/navigation.ts:4-6`). Clicking it does not mean payment succeeded. |
 
 | Concept                     | Meaning                                                                                                                                                                                                |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Idempotency key**         | Stops a double-click from creating two payments. Reusing a key with a _different_ amount is a 409 Conflict; reusing it with the same amount returns the existing checkout (`reused: true`).            |
+| **Idempotency key**         | Stops a double-click from creating two payments. Reusing a key with a _different_ amount is a 409 Conflict. The same amount returns an existing hosted checkout (`reused: true`), including purchases below the current minimum. A failed or pending purchase below the minimum is rejected without changing its row or calling Lago. New amounts are validated before provisioning, session writes or provider calls.            |
 | **Paid vs granted credits** | A top-up sends `paid_credits` only; `granted_credits` (Lago's free/promotional bucket, which is _additive_) is forced to `"0"` so a purchase never mints double (`lago_client.rs:302-317`, bug #1050). |
+
+For tax treatment, see [Configure Lago taxes](BILLING_OPERATIONS.md#configure-lago-taxes).
 
 **The creation-status enum you never see.** `POST /billing/topup` returns its own lifecycle state,
 distinct from the history table's (`models/billing_topup_session.rs:7-13`):
@@ -577,13 +637,20 @@ timeouts return HTTP 503 and the client does not automatically retry.
 Backed by `GET /api/v1/billing/topups?page=&per_page=&period=` (`handlers/billing.rs:429-558`),
 newest first, 10 per page, with its own period selector and server pagination. Loading
 failures show a retry action rather than an empty history. On phones, the same fields
-stack into purchase rows. NyxID stores only that a checkout was created; the payment outcome is read
-live from Lago's credit invoices on each request.
+stack into purchase rows. For an enrolled wallet the purchase row records Stripe's
+confirmed untaxed prepayment amount, with no purchase-tax line. The Credits column shows the quantity ordered.
+After payment clears, **Paid, credits pending** becomes **Credits available**
+once Lago confirms delivery. A **View purchase document** action opens the
+owner's Stripe prepayment receipt when it is ready. Its footer says it is not a tax invoice. An adjustment shows the monetary
+refund and the quantity of credits actually reversed. **Payment under review**
+means a payment mismatch, refund or dispute still needs resolution.
+
+For legacy purchases the payment outcome comes from Lago's credit invoices.
 
 | Column            | Meaning                                                                                                                                                                                                                                               |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Date**          | When the **checkout was created** (`created_at`) — not when payment completed, and not Lago's invoice issuing date, even on a Paid row.                                                                                                               |
-| **Credits**       | Credits requested (= USD).                                                                                                                                                                                                                            |
+| **Credits**       | Whole credits requested.                                                                                                                                                                                                                            |
 | **Credit expiry** | Purchased-credit expiry date, or expired date and exact expired amount. Paid purchases awaiting expiry synchronization show Pending sync.                                                                                                             |
 | **Invoice**       | Lago's human-facing invoice number. `—` while unresolved — invoice attachment is asynchronous, and the handler backfills the link through Lago's wallet transactions when it can.                                                                     |
 | **Status**        | See below.                                                                                                                                                                                                                                            |
@@ -615,7 +682,9 @@ numbers and no receipts.
 
 ## 7. Limits to keep in mind
 
-- This is the personal billing page. Organization BYOK usage needs a separate owner-scoped view.
+- Personal readiness and organization wallet administration use their respective
+  contracts; the [owner-selection contract](BILLING_OPERATIONS.md#organization-wallets-in-the-web-app)
+  preserves organization permissions.
 - The personal usage API returns period aggregates, not hourly/daily time buckets. All time
   is capped at 3,650 days for Usage but unbounded for Top-up history.
 - Metered requests and bytes are not unique traffic counts. Each metric keeps its own units;
@@ -630,8 +699,9 @@ numbers and no receipts.
 - Receipt availability means eligible, not already generated. Receipt generation can require retry.
 - When Lago is unreachable, top-up history may use its existing local-session fallback and omit
   invoice/receipt data. The frontend does not infer that missing provider information is payment success.
-- The existing wallet provisioning/unconfigured behavior is retained; billing readiness must be
-  verified before payment or provisioning actions become available.
+- Personal setup follows the read-only readiness contract above. Organization
+  setup and explicit payment actions require their existing readiness and ACLs;
+  observing the page never starts payment or enrollment.
 
 ### NyxBot model reporting
 
@@ -681,8 +751,10 @@ statuses appear as **Paid**, **Pending** or **Failed**.
 Past usage invoices are finalized subscription invoices. **Invoice total** is
 before prepaid credits. **Prepaid credits applied** explains how much the wallet
 paid; **Amount due** is the remaining payable balance. Each invoice includes its
-historical named tax rows and a **Download receipt** action. Top-up history
-continues to show the separate untaxed invoices for buying credits.
+historical named tax rows and a **Download receipt** action. Legacy top-up history
+shows the separate untaxed invoices for buying credits. Stripe-funded owners
+see prepayment receipts in Top-up history and the same current bill and monthly
+usage tax invoices. GST applies at consumption to wallet-funded usage.
 
 Grant- and allowance-funded quantities never reach Lago, are not taxed and are
 intentionally absent from these bills. Usage remains the place to inspect those

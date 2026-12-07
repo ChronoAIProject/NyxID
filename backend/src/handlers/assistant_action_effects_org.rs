@@ -954,6 +954,7 @@ async fn delete_account(
     State(state): State<AppState>,
     auth_user: AuthUser,
     tele: TelemetryContext,
+    Query(query): Query<users::ErasureResponseQuery>,
     Json(body): Json<DeleteAssistantAccountRequest>,
 ) -> AppResult<Json<AssistantAccountDeletionResponse>> {
     super::login_client_context::require_first_party_human(&auth_user)?;
@@ -1009,7 +1010,14 @@ async fn delete_account(
                     crate::services::admin_user_service::ACCOUNT_DELETION_POLICY_VERSION,
                 ),
             );
-            let _ = users::delete_me(State(state.clone()), auth_user, tele, headers).await?;
+            let _ = users::delete_me(
+                State(state.clone()),
+                auth_user,
+                tele,
+                headers,
+                Query(users::ErasureResponseQuery::default()),
+            )
+            .await?;
             mark_completed(&state.db, &receipt).await?;
             false
         }
@@ -1019,7 +1027,8 @@ async fn delete_account(
         .await?
         .ok_or_else(|| AppError::Conflict("Account deletion has not been accepted".into()))?;
     Ok(Json(AssistantAccountDeletionResponse {
-        erasure: users::DeleteAccountResponse::from_job(&state.db, erasure).await?,
+        erasure: users::DeleteAccountResponse::from_job(&state.db, erasure, query.include_retained)
+            .await?,
         resource: AssistantAccountResource { user_id },
         replayed,
     }))
@@ -1315,10 +1324,13 @@ async fn set_approval_config(
                 Path(service_id.clone()),
                 Query(approvals::ServiceApprovalConfigQuery::default()),
                 Json(approvals::SetServiceApprovalConfigRequest {
+                    disabled: None,
+                    expected_revision: None,
+                    grant_expiry_days: None,
                     approval_required: Some(approval_required),
                     approval_mode,
                     rules,
-                    default_effect: default_effect.flatten(),
+                    default_effect,
                 }),
             )
             .await?;
@@ -1986,12 +1998,13 @@ async fn add_org_member_action(
     let receipt = match outcome {
         ReceiptOutcome::Reserved(r) => r,
         ReceiptOutcome::InProgress(receipt) => {
-            let current = org_service::get_active_membership(&state.db, &org_id, &user_id).await?;
-            let already_applied = current.is_some_and(|membership| {
-                membership.role == body.role.into()
-                    && membership.allowed_service_ids == body.allowed_service_ids
-                    && updated_since_receipt(membership.created_at, &receipt)
-            });
+            let already_applied = state.db.collection::<bson::Document>(crate::models::org_invite::COLLECTION_NAME)
+                .find_one(doc! {
+                    "org_user_id": &org_id, "targeted.issuer_id": &actor, "targeted.recipient.user_id": &user_id,
+                    "role": crate::models::org_membership::OrgRole::from(body.role).as_str(),
+                    "allowed_service_ids": bson::to_bson(&body.allowed_service_ids).map_err(|e| AppError::Internal(e.to_string()))?,
+                    "created_at": {"$gte": bson::DateTime::from_chrono(receipt.created_at)},
+                }).await?.is_some();
             if !already_applied {
                 return Err(in_progress_conflict());
             }
@@ -5535,6 +5548,7 @@ mod wave4_effect_tests {
             verbs: vec![ApprovalVerb::Write],
             effect: ApprovalEffect::RequireApproval,
             mode: ApprovalMode::PerRequest,
+            api_key_ids: vec![],
         }];
         let mut cases: Vec<(&str, &'static str, String, Value)> = Vec::new();
 

@@ -385,6 +385,7 @@ async fn attach(j: &Journey, saved: &mut AssistantMessage, mime: &str, bytes: &[
             chat_delivery: Some(true),
             image_input: None,
             image_input_reason: None,
+            pdf: None,
             image_inspection: None,
             pages: None,
         });
@@ -1089,7 +1090,7 @@ async fn manager_text_preparation_idle_recovery_and_scheduler_each_cost_one_read
     );
     let scheduler = crate::services::durable_wake_tests::take(&counts);
     assert_eq!(scheduler.values().sum::<usize>(), 1);
-    assert_eq!(scheduler.get("find:trigger_work"), Some(&1));
+    assert_eq!(scheduler.get("aggregate:trigger_work"), Some(&1));
     println!("TEXT_PREPARATION_IDLE_COMMANDS manager={manager:?} scheduler={scheduler:?}");
     j.state.db.drop().await.unwrap();
 }

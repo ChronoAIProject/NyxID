@@ -6,7 +6,6 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use mongodb::{Database, bson::doc};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
@@ -1011,13 +1010,8 @@ pub async fn enforce_platform_user_limit(
     Ok(())
 }
 
-/// Per-device-code rate limiter keyed by Ed25519 public key bytes.
-///
-/// The device authorization endpoints need a much stricter bucket than the
-/// general API limiter because both user-code approval and poll verification
-/// are security-sensitive. This bucket is intentionally keyed by the factory
-/// public key rather than `device_code`, so leaking an opaque device code does
-/// not give an attacker a fresh rate-limit identity.
+/// Verified device sessions share a public-key bucket. Before the first
+/// successful signed poll, each server-issued device code has its own bucket.
 #[derive(Clone)]
 pub struct PerPubkeyRateLimiter {
     db: Option<Database>,
@@ -1522,30 +1516,43 @@ pub fn resolve_client_ip(
     })
 }
 
-/// Resolve rate-limit and audit IPs with a compatibility fallback for the
-/// two legacy surfaces that historically trusted forwarded headers.
-///
-/// When no proxy ranges are configured this preserves the old XFF-first
-/// behavior. As soon as the allowlist is non-empty it uses the strict trusted
-/// resolver above, so forwarded headers from an untrusted peer are ignored.
-pub fn resolve_client_ip_with_legacy_fallback(
-    headers: &HeaderMap,
-    peer: Option<SocketAddr>,
-    trusted_proxies: &[TrustedProxyRange],
-) -> Option<ResolvedClientIp> {
-    if trusted_proxies.is_empty() {
-        let peer_ip = peer.map(|address| normalize_ip_address(address.ip()));
-        warn_if_proxy_attribution_is_collapsed(peer_ip, trusted_proxies);
-        let ip = leftmost_xff(headers)
-            .or_else(|| header_ip(headers, "x-real-ip"))
-            .or(peer_ip)?;
-        return Some(ResolvedClientIp {
-            ip,
-            attribution: classify_unverified_ip(ip),
-        });
+/// Client address recorded for request attribution.
+pub struct AuditIp(pub Option<String>);
+
+impl AuditIp {
+    pub fn resolve(
+        headers: &HeaderMap,
+        peer: Option<SocketAddr>,
+        trusted: &[TrustedProxyRange],
+    ) -> Self {
+        Self(resolve_client_ip(headers, peer, trusted).map(|resolved| resolved.ip.to_string()))
     }
 
-    resolve_client_ip(headers, peer, trusted_proxies)
+    pub fn from_transport(
+        headers: &HeaderMap,
+        extensions: &axum::http::Extensions,
+        state: &crate::AppState,
+    ) -> Self {
+        let peer = extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0);
+        Self::resolve(headers, peer, &state.config.trusted_proxy_ips)
+    }
+}
+
+impl axum::extract::FromRequestParts<crate::AppState> for AuditIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &crate::AppState,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self::from_transport(
+            &parts.headers,
+            &parts.extensions,
+            state,
+        ))
+    }
 }
 
 pub fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[TrustedProxyRange]) -> bool {
@@ -1627,19 +1634,16 @@ fn rightmost_untrusted_xff(
     headers: &HeaderMap,
     trusted_proxies: &[TrustedProxyRange],
 ) -> Option<IpAddr> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())?
-        .split(',')
-        .rev()
-        .filter_map(|value| {
-            value
-                .trim()
-                .parse::<IpAddr>()
-                .ok()
-                .map(normalize_ip_address)
-        })
-        .find(|ip| !is_trusted_proxy(*ip, trusted_proxies))
+    // Repeated fields are one ordered chain. Stop at an unreadable hop.
+    for field in headers.get_all("x-forwarded-for").iter().rev() {
+        for hop in field.to_str().ok()?.rsplit(',') {
+            let ip = normalize_ip_address(hop.trim().parse().ok()?);
+            if !is_trusted_proxy(ip, trusted_proxies) {
+                return Some(ip);
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn warn_if_proxy_attribution_is_collapsed(
@@ -1709,7 +1713,7 @@ fn is_client_ip_exempt(
         // A trusted proxy with no usable client headers cannot exempt all its
         // traffic by falling back to the proxy's own allowlisted address.
         header_ip(request.headers(), "cf-connecting-ip")
-            .or_else(|| strict_rightmost_untrusted_xff(request.headers(), trusted_proxies))
+            .or_else(|| rightmost_untrusted_xff(request.headers(), trusted_proxies))
             .or_else(|| header_ip(request.headers(), "x-real-ip"))
     } else {
         // Includes empty TRUSTED_PROXY_IPS: never use the legacy header fallback
@@ -1717,27 +1721,6 @@ fn is_client_ip_exempt(
         Some(peer_ip)
     };
     client_ip.is_some_and(|ip| exempt_ips.iter().any(|range| range.contains(ip)))
-}
-
-fn strict_rightmost_untrusted_xff(
-    headers: &HeaderMap,
-    trusted_proxies: &[TrustedProxyRange],
-) -> Option<IpAddr> {
-    // A malformed intervening hop is a trust boundary. Never skip it and
-    // continue into a potentially forged prefix when granting an exemption.
-    for value in headers
-        .get("x-forwarded-for")?
-        .to_str()
-        .ok()?
-        .split(',')
-        .rev()
-    {
-        let ip = normalize_ip_address(value.trim().parse::<IpAddr>().ok()?);
-        if !is_trusted_proxy(ip, trusted_proxies) {
-            return Some(ip);
-        }
-    }
-    None
 }
 
 /// Enforce general per-IP and global budgets, with independently configured
@@ -1764,7 +1747,7 @@ pub async fn rate_limit_middleware(
     // Check per-IP rate limit first
     if !per_ip_limiter.check_shared(client_ip).await? {
         tracing::warn!(
-            path = %path,
+            path = %crate::mw::request_trace::route_label(request.extensions()),
             ip = %client_ip,
             "Per-IP rate limit exceeded"
         );
@@ -1774,7 +1757,7 @@ pub async fn rate_limit_middleware(
     // Also check global rate limit as a safety net
     if !global_limiter.check_shared().await? {
         tracing::warn!(
-            path = %path,
+            path = %crate::mw::request_trace::route_label(request.extensions()),
             "Global rate limit exceeded"
         );
         return Err(AppError::RateLimited);
@@ -1796,22 +1779,24 @@ pub async fn device_code_rate_limit_middleware(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(peer)| *peer);
-    enforce_device_code_ip_rate_limit(&limiters, request.headers(), peer, request.uri().path())
-        .await?;
+    enforce_device_code_ip_rate_limit(
+        &limiters,
+        request.headers(),
+        peer,
+        crate::mw::request_trace::route_label(request.extensions()),
+    )
+    .await?;
 
     let (parts, body) = request.into_parts();
     let bytes = to_bytes(body, 64 * 1024)
         .await
         .map_err(|_| AppError::BadRequest("Unable to read request body".to_string()))?;
 
-    if let Some(pubkey) = extract_device_pubkey_for_rate_limit(limiters.db.as_ref(), &bytes).await
-        && !limiters.per_pubkey.check_shared(&pubkey).await?
+    if parts.uri.path() == "/api/v1/devices/code/poll"
+        && let Some(bucket) = device_poll_bucket(limiters.db.as_ref(), &bytes).await?
+        && !limiters.per_pubkey.check_shared(&bucket).await?
     {
-        tracing::warn!(
-            path = %parts.uri.path(),
-            device_pubkey = %hex::encode(pubkey),
-            "Device-code per-pubkey rate limit exceeded"
-        );
+        tracing::warn!(path = %crate::mw::request_trace::route_label(&parts.extensions), "Device-code poll rate limit exceeded");
         return Err(AppError::DeviceCodeRateLimited);
     }
 
@@ -1847,32 +1832,31 @@ async fn enforce_device_code_ip_rate_limit(
     Ok(Some(client_ip))
 }
 
-async fn extract_device_pubkey_for_rate_limit(
+async fn device_poll_bucket(
     db: Option<&Database>,
     bytes: &[u8],
-) -> Option<[u8; 32]> {
-    if let Some(pubkey) = extract_device_pubkey_from_json(bytes) {
-        return Some(pubkey);
+) -> Result<Option<[u8; 32]>, AppError> {
+    use sha2::{Digest, Sha256};
+    #[derive(serde::Deserialize)]
+    struct PollKey {
+        device_code: String,
     }
-
-    let db = db?;
-    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let raw_device_code = value.get("device_code")?.as_str()?;
+    let (Some(db), Ok(input)) = (db, serde_json::from_slice::<PollKey>(bytes)) else {
+        return Ok(None);
+    };
     let row = db
         .collection::<DeviceCode>(DEVICE_CODES)
-        .find_one(doc! {
-            "device_code_hash": crate::crypto::token::hash_token(raw_device_code),
-        })
-        .await
-        .ok()??;
-    row.device_pubkey.try_into().ok()
-}
-
-fn extract_device_pubkey_from_json(bytes: &[u8]) -> Option<[u8; 32]> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let raw = value.get("device_pubkey")?.as_str()?;
-    let decoded = BASE64_STANDARD.decode(raw).ok()?;
-    decoded.try_into().ok()
+        .find_one(
+            doc! {"device_code_hash": crate::crypto::token::hash_token(input.device_code.trim())},
+        )
+        .await?;
+    Ok(row.and_then(|row| {
+        if row.last_poll_timestamp.is_some() {
+            row.device_pubkey.try_into().ok()
+        } else {
+            Some(Sha256::digest(format!("nyxid:device-code:bucket:v1\0{}", row.id)).into())
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -2418,36 +2402,6 @@ mod tests {
     }
 
     #[test]
-    fn extracts_device_pubkey_from_base64_json() {
-        let pubkey = [9u8; 32];
-        let body = serde_json::json!({
-            "device_pubkey": BASE64_STANDARD.encode(pubkey),
-        });
-
-        assert_eq!(
-            extract_device_pubkey_from_json(&serde_json::to_vec(&body).unwrap()),
-            Some(pubkey)
-        );
-    }
-
-    #[test]
-    fn rejects_missing_or_wrong_length_device_pubkey_for_rate_limit_keying() {
-        let missing = serde_json::json!({ "hw_id": "esp32" });
-        let short = serde_json::json!({
-            "device_pubkey": BASE64_STANDARD.encode([1u8; 31]),
-        });
-
-        assert_eq!(
-            extract_device_pubkey_from_json(&serde_json::to_vec(&missing).unwrap()),
-            None
-        );
-        assert_eq!(
-            extract_device_pubkey_from_json(&serde_json::to_vec(&short).unwrap()),
-            None
-        );
-    }
-
-    #[test]
     fn per_channel_limiter_allows_up_to_burst() {
         let limiter = PerChannelEventLimiter::new(100, 3);
         assert!(limiter.check("conv-a"));
@@ -2660,19 +2614,48 @@ mod tests {
     }
 
     #[test]
-    fn legacy_fallback_preserves_leftmost_xff_until_proxy_trust_is_configured() {
-        let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 2, 10, 22));
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", "1.2.3.4, 8.8.8.8".parse().unwrap());
+    fn audit_ip_requires_a_trusted_peer_for_forwarded_hops() {
+        for (peer, range, forwarded, expected) in [
+            ("10.0.0.1:80", None, "192.0.2.1", "10.0.0.1"),
+            ("10.0.0.1:80", Some("10.0.0.0/8"), "192.0.2.1", "192.0.2.1"),
+            (
+                "10.0.0.1:80",
+                Some("10.0.0.0/8"),
+                "192.0.2.2, 192.0.2.1, 10.0.0.2",
+                "192.0.2.1",
+            ),
+            ("192.0.2.1:80", Some("10.0.0.0/8"), "192.0.2.2", "192.0.2.1"),
+            (
+                "[2001:db8:1::1]:80",
+                Some("2001:db8:1::/64"),
+                "2001:db8::2, 2001:db8:1::2",
+                "2001:db8::2",
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-for", forwarded.parse().unwrap());
+            let ranges = range.into_iter().map(trusted).collect::<Vec<_>>();
+            let ip = AuditIp::resolve(&headers, Some(peer.parse().unwrap()), &ranges);
+            assert_eq!(ip.0.as_deref(), Some(expected));
+            assert_eq!(AuditIp::resolve(&headers, None, &ranges).0, None);
+        }
+    }
 
-        let resolved = resolve_client_ip_with_legacy_fallback(&headers, Some(socket(peer_ip)), &[]);
+    #[test]
+    fn audit_ip_uses_the_rightmost_forwarded_field() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "192.0.2.2".parse().unwrap());
+        headers.append("x-forwarded-for", "192.0.2.1, 10.0.0.2".parse().unwrap());
+        let peer = Some("10.0.0.1:80".parse().unwrap());
+        let ranges = [trusted("10.0.0.0/8")];
         assert_eq!(
-            resolved.map(|value| value.ip),
-            Some("1.2.3.4".parse().unwrap())
+            AuditIp::resolve(&headers, peer, &ranges).0.as_deref(),
+            Some("192.0.2.1")
         );
+        headers.append("x-forwarded-for", "unknown, 10.0.0.3".parse().unwrap());
         assert_eq!(
-            resolved.map(|value| value.attribution),
-            Some(ClientIpAttribution::Unverified)
+            AuditIp::resolve(&headers, peer, &ranges).0.as_deref(),
+            Some("10.0.0.1")
         );
     }
 
@@ -2838,7 +2821,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn device_code_middleware_rate_limits_db_derived_pubkey_when_body_omits_pubkey() {
+    async fn device_code_middleware_keys_on_issued_session_until_signature_proof() {
         let Some((db, device_code, signing_key)) =
             crate::services::device_code_service::tests_support::setup_pending_row(
                 "rate_limit_db_pubkey",
@@ -2860,6 +2843,29 @@ mod tests {
             signing_key.verifying_key().to_bytes().to_vec()
         );
 
+        let json = serde_json::to_vec(&serde_json::json!({"device_code": device_code.device_code, "device_pubkey": "ignored"})).unwrap();
+        let pubkey = signing_key.verifying_key().to_bytes();
+        assert_ne!(
+            device_poll_bucket(Some(&db), &json).await.unwrap(),
+            Some(pubkey)
+        );
+        assert_eq!(
+            device_poll_bucket(Some(&db), br#"{"device_pubkey":"ignored"}"#)
+                .await
+                .unwrap(),
+            None
+        );
+        db.collection::<DeviceCode>(DEVICE_CODES)
+            .update_one(
+                doc! {"_id": stored.id},
+                doc! {"$set":{"last_poll_timestamp": 1_i64}},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            device_poll_bucket(Some(&db), &json).await.unwrap(),
+            Some(pubkey)
+        );
         let limiters = DeviceCodeRateLimiters {
             per_ip: Arc::new(PerIpRateLimiter::new(100, 60)),
             per_pubkey: Arc::new(PerPubkeyRateLimiter::new_with_rate(0.0, 1)),

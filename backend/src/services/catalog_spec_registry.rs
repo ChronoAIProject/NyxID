@@ -429,6 +429,20 @@ static COMPILED_ROUTES: LazyLock<HashMap<&'static str, Vec<CompiledRoute>>> = La
     specs
 });
 
+pub(crate) fn matched_template(
+    slug: &str,
+    method: &str,
+    path: &super::proxy_authorization::CanonicalPath,
+) -> Option<&'static str> {
+    COMPILED_ROUTES
+        .get(spec_key_for_slug(slug)?)?
+        .iter()
+        .find_map(|(rule, _)| {
+            super::proxy_authorization::rule_matches(rule, method, path)
+                .then_some(rule.path_template.as_str())
+        })
+}
+
 pub(crate) fn compiled_effects(
     key: &str,
     method: &reqwest::Method,
@@ -624,7 +638,7 @@ mod tests {
 
     /// Frozen from 28fd2c44, including the original eight api-google operations.
     /// Six Drive contracts were deliberately corrected for automatic activation;
-    /// every other historical operation retains its original pin.
+    /// the Sheets metadata read also accepts repeated A1 ranges.
     #[test]
     fn google_upload_projection_and_full_http_contracts_are_pinned() {
         let contracts: serde_json::Value = serde_json::from_str(include_str!(

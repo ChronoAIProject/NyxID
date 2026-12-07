@@ -1,4 +1,5 @@
 //! Real owner handlers, their source commit, and the required-audit relay.
+use crate::handlers::credential_record_fixtures::KeySecret;
 use axum::{
     Json,
     extract::{ConnectInfo, Path, State},
@@ -235,16 +236,23 @@ async fn fixture(case: Case) -> Fixture {
         .await
         .unwrap();
     let credential = uuid::Uuid::new_v4().to_string();
-    let encrypted = state
-        .encryption_keys
-        .encrypt(b"fixture-private-provider-token")
-        .await
-        .unwrap();
-    db.collection::<Document>("user_api_keys").insert_one(doc!{
-        "_id":&credential,"user_id":&owner,"label":"Fixture","credential_type":"oauth2",
-        "access_token_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:encrypted},
-        "status":"active","credential_epoch":1_i64,"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
-    }).await.unwrap();
+    KeySecret::AccessToken
+        .insert(
+            &db,
+            &state.encryption_keys,
+            doc! {
+                "_id": &credential,
+                "user_id": &owner,
+                "label": "Fixture",
+                "credential_type": "oauth2",
+                "status": "active",
+                "credential_epoch": 1_i64,
+                "created_at": bson::DateTime::now(),
+                "updated_at": bson::DateTime::now(),
+            },
+            b"fixture-private-provider-token",
+        )
+        .await;
     let connection = uuid::Uuid::new_v4().to_string();
     let mut service = test_user_service(
         &connection,
@@ -577,16 +585,33 @@ async fn key_authority_request_command_counts() {
         );
         let expected = match case {
             Case::Child => 7,
-            Case::Rotate => 26,
+            // The successor insert passes the personal erasure fence (#2859)
+            // and looks up personal approval-rule memberships once.
+            Case::Rotate => 30,
             Case::Delete => 23,
             Case::Operations => 17,
-            Case::Provision => 69,
+            // Provisioned key inserts pass the personal erasure fence (#2859).
+            Case::Provision => 73,
             Case::Grant => 4,
-            Case::Create => 16,
+            // The new key insert passes the personal erasure fence (#2859)
+            // and catalog authority is read before endpoint metadata (CASA).
+            Case::Create => 20,
             Case::Pause => 3,
             Case::Revoke => 13,
         };
         assert_eq!(commands.len(), expected, "{case:?}: command budget");
+        if matches!(case, Case::Rotate) {
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|(command, collection)| {
+                        command == "find" && collection == "service_approval_configs"
+                    })
+                    .count(),
+                1,
+                "rotation membership lookup"
+            );
+        }
         if matches!(case, Case::Rotate | Case::Delete | Case::Revoke) {
             let window_lookups = commands
                 .iter()

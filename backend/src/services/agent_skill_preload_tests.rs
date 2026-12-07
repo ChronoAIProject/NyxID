@@ -1,4 +1,5 @@
 use super::*;
+use crate::models::assistant_agent::COLLECTION_NAME;
 use crate::models::{
     assistant_agent::{AgentKind, AgentSkillMetadata},
     catalog_skill_revision::SkillReference,
@@ -33,6 +34,11 @@ impl Registry {
     fn agent(&self) -> AssistantAgent {
         let now = chrono::Utc::now();
         AssistantAgent {
+            org_maintainer_user_ids: None,
+            org_user_ids: None,
+            org_access_revision: 0,
+            org_use_revision: 0,
+            org_maintain_revision: 0,
             channel_checking_notice: false,
             id: "a".into(),
             user_id: "owner".into(),
@@ -45,6 +51,7 @@ impl Registry {
             guest_operation_scopes: Default::default(),
             guest_operation_scope_revisions: Default::default(),
             operation_scopes: Default::default(),
+            system_skill_overrides: Default::default(),
             skills: vec![SkillReference {
                 source: "ornn".into(),
                 skill_id: ID.into(),
@@ -55,6 +62,8 @@ impl Registry {
                 disabled: false,
             }],
             skills_revision: 1,
+            skillsets: Vec::new(),
+            skillset_metadata: Default::default(),
             skill_metadata: BTreeMap::from([(
                 ID.into(),
                 AgentSkillMetadata {
@@ -70,10 +79,12 @@ impl Registry {
             model: "nyxagent/channel".into(),
             owner_model_route: None,
             guest_model_notices: Default::default(),
+            guest_approval_refusals: Default::default(),
             access_mode_override: None,
             home_conversation_id: None,
             memory: vec![],
             display_name: None,
+            avatar: None,
             persona: None,
             voice_instructions: None,
             destroyed_at: None,
@@ -242,6 +253,7 @@ async fn saved_preload_is_revision_fenced_and_removable_without_registry_access(
         Some(&loaded),
         &[],
         &guidance,
+        false,
     )
     .unwrap();
     assert!(prepared.instructions().contains("\"SKILL.md\":\"core\""));
@@ -261,6 +273,7 @@ async fn saved_preload_is_revision_fenced_and_removable_without_registry_access(
             Some(&loaded),
             &[],
             &guidance,
+            false,
         )
         .unwrap()
         .reset
@@ -272,6 +285,7 @@ async fn saved_preload_is_revision_fenced_and_removable_without_registry_access(
             Some(&loaded),
             &[],
             "",
+            false,
         )
         .unwrap()
         .reset

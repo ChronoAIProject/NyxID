@@ -4,8 +4,26 @@ use super::*;
 /// Credential preparation can await external services; it does not admit egress.
 pub(crate) struct HttpEgressGuard<'a> {
     attachment: Option<AttachmentEgress<'a>>,
+    skill_read: Option<SkillReadEgress<'a>>,
+    guest_data: Option<GuestDataEgress<'a>>,
     model_request: Option<&'a crate::services::assistant_model_observer::ModelRequest>,
     authority: EgressAuthority<'a>,
+}
+
+struct SkillReadEgress<'a> {
+    query: Option<&'a str>,
+    db: &'a Database,
+    auth: &'a crate::mw::auth::AuthUser,
+    binding: &'a crate::services::agent_skill_service::OrnnSkillRead,
+    connection: Option<&'a str>,
+    method: &'a str,
+    path: &'a str,
+}
+
+struct GuestDataEgress<'a> {
+    db: &'a Database,
+    chat: &'a acks::ChatAuthority,
+    operation: Option<&'a crate::services::channel_guest_access::guest_tools::AuthorizedSheets>,
 }
 
 struct AttachmentEgress<'a> {
@@ -17,12 +35,21 @@ struct AttachmentEgress<'a> {
 }
 
 enum EgressAuthority<'a> {
+    ZohoLark {
+        base: Option<Box<HttpEgressGuard<'a>>>,
+        request: &'a crate::services::zoho_lark_transfer::provider::ExactRequest,
+        state: &'a crate::AppState,
+        auth: &'a crate::mw::auth::AuthUser,
+    },
+    ImagePublication(&'a crate::services::image_publication::transport::Effect<'a>),
+    LarkRead(&'a crate::services::lark_base_attachment_read::Effect<'a>),
     Lark {
         guard: &'a super::LarkManagedGuard<'a>,
         row: &'a crate::models::lark_base_write::LarkBaseWrite,
         phase: crate::models::lark_base_write::WriteState,
     },
     AttachmentOnly,
+    SkillReadOnly,
     ModelObservationOnly,
     Managed(
         &'a OwnedHttpEgressGuard,
@@ -134,6 +161,8 @@ impl OwnedHttpEgressGuard {
     ) -> HttpEgressGuard<'a> {
         HttpEgressGuard {
             attachment: None,
+            skill_read: None,
+            guest_data: None,
             model_request: None,
             authority: EgressAuthority::Managed(self, target),
         }
@@ -245,6 +274,8 @@ impl OwnedHttpEgressGuard {
                 Some(OwnedEgressAuthority::ExternalJob { job, declared }) => {
                     Some(HttpEgressGuard {
                         attachment: None,
+                        skill_read: None,
+                        guest_data: None,
                         model_request: None,
                         authority: EgressAuthority::ExternalJob {
                             db: &self.db,
@@ -256,6 +287,8 @@ impl OwnedHttpEgressGuard {
                 Some(OwnedEgressAuthority::AssistantCatalogJob { job, catalog }) => {
                     Some(HttpEgressGuard {
                         attachment: None,
+                        skill_read: None,
+                        guest_data: None,
                         model_request: None,
                         authority: EgressAuthority::AssistantCatalogJob {
                             db: &self.db,
@@ -284,6 +317,8 @@ impl Admission {
     ) -> HttpEgressGuard<'a> {
         HttpEgressGuard {
             attachment: None,
+            skill_read: None,
+            guest_data: None,
             model_request: None,
             authority: EgressAuthority::Assistant(AssistantEgressGuard {
                 admission: self,
@@ -299,6 +334,44 @@ impl Admission {
     }
 }
 impl<'a> HttpEgressGuard<'a> {
+    pub(crate) fn is_zoho_lark_upload(&self) -> bool {
+        matches!(&self.authority, EgressAuthority::ZohoLark { request, .. } if request.is_upload_all())
+    }
+
+    /// Only the fixed archive carries a durable wire barrier. Ordinary proxy
+    /// guards retain their existing revalidation and dispatch behavior.
+    pub(crate) fn begin_zoho_lark_dispatch(&self) -> futures::future::BoxFuture<'_, AppResult<()>> {
+        Box::pin(async move {
+            if let EgressAuthority::ZohoLark { request, state, .. } = &self.authority {
+                self.revalidate().await?;
+                request.begin_dispatch(state).await?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn with_zoho_lark_transfer(
+        base: Option<Self>,
+        request: Option<&'a crate::services::zoho_lark_transfer::provider::ExactRequest>,
+        state: &'a crate::AppState,
+        auth: &'a crate::mw::auth::AuthUser,
+    ) -> Option<Self> {
+        let Some(request) = request else {
+            return base;
+        };
+        Some(Self {
+            attachment: None,
+            skill_read: None,
+            guest_data: None,
+            model_request: None,
+            authority: EgressAuthority::ZohoLark {
+                base: base.map(Box::new),
+                request,
+                state,
+                auth,
+            },
+        })
+    }
     pub(crate) fn shared_stream(
         &self,
     ) -> AppResult<Option<crate::models::assistant_sharing::SharedExecution>> {
@@ -308,6 +381,17 @@ impl<'a> HttpEgressGuard<'a> {
         }
     }
 
+    pub(crate) fn for_image_publication(
+        guard: &'a crate::services::image_publication::transport::Effect<'a>,
+    ) -> Self {
+        Self {
+            attachment: None,
+            skill_read: None,
+            guest_data: None,
+            model_request: None,
+            authority: EgressAuthority::ImagePublication(guard),
+        }
+    }
     pub(super) fn for_lark(
         guard: &'a super::LarkManagedGuard<'a>,
         row: &'a crate::models::lark_base_write::LarkBaseWrite,
@@ -315,8 +399,21 @@ impl<'a> HttpEgressGuard<'a> {
     ) -> Self {
         Self {
             attachment: None,
+            skill_read: None,
+            guest_data: None,
             model_request: None,
             authority: EgressAuthority::Lark { guard, row, phase },
+        }
+    }
+    pub(crate) fn for_lark_read(
+        effect: &'a crate::services::lark_base_attachment_read::Effect<'a>,
+    ) -> Self {
+        Self {
+            attachment: None,
+            skill_read: None,
+            guest_data: None,
+            model_request: None,
+            authority: EgressAuthority::LarkRead(effect),
         }
     }
     pub(crate) fn with_attachment(
@@ -332,6 +429,8 @@ impl<'a> HttpEgressGuard<'a> {
         let mut guard = base.unwrap_or(Self {
             authority: EgressAuthority::AttachmentOnly,
             attachment: None,
+            skill_read: None,
+            guest_data: None,
             model_request: None,
         });
         guard.attachment = Some(AttachmentEgress {
@@ -359,6 +458,8 @@ impl<'a> HttpEgressGuard<'a> {
         if let Some(job) = ingress.assistant_job_id() {
             return Some(Self {
                 attachment: None,
+                skill_read: None,
+                guest_data: None,
                 model_request: None,
                 authority: EgressAuthority::AssistantCatalogJob {
                     db,
@@ -369,6 +470,8 @@ impl<'a> HttpEgressGuard<'a> {
         }
         Some(Self {
             attachment: None,
+            skill_read: None,
+            guest_data: None,
             model_request: None,
             authority: EgressAuthority::ExternalJob {
                 db,
@@ -376,6 +479,41 @@ impl<'a> HttpEgressGuard<'a> {
                 declared: &ingress.declared_id,
             },
         })
+    }
+
+    /// The final dispatch fence must also exist for catalog-only bound reads,
+    /// which have no connection admission. Retain it on every transport attempt.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_skill_read(
+        base: Option<Self>,
+        db: &'a Database,
+        auth: &'a crate::mw::auth::AuthUser,
+        projection: &'a HttpProjection,
+        connection: Option<&'a str>,
+        method: &'a str,
+        path: &'a str,
+        query: Option<&'a str>,
+    ) -> Option<Self> {
+        let Some(binding) = projection.skill_read.as_ref() else {
+            return base;
+        };
+        let mut guard = base.unwrap_or(Self {
+            attachment: None,
+            skill_read: None,
+            guest_data: None,
+            model_request: None,
+            authority: EgressAuthority::SkillReadOnly,
+        });
+        guard.skill_read = Some(SkillReadEgress {
+            query,
+            db,
+            auth,
+            binding,
+            connection,
+            method,
+            path,
+        });
+        Some(guard)
     }
 
     /// Catalog model routes can have no saved connection/admission guard.
@@ -386,6 +524,8 @@ impl<'a> HttpEgressGuard<'a> {
     ) -> Option<Self> {
         Some(Self {
             attachment: None,
+            skill_read: None,
+            guest_data: None,
             model_request: Some(request?),
             authority: EgressAuthority::ModelObservationOnly,
         })
@@ -398,6 +538,47 @@ impl<'a> HttpEgressGuard<'a> {
     ) -> Self {
         self.model_request = request;
         self
+    }
+
+    pub(crate) fn with_channel_guest(
+        base: Option<Self>,
+        db: &'a Database,
+        chat: Option<&'a acks::ChatAuthority>,
+        operation: Option<&'a crate::services::channel_guest_access::guest_tools::AuthorizedSheets>,
+    ) -> Option<Self> {
+        let chat = match chat.filter(|chat| chat.channel_guest.is_some()) {
+            Some(chat) => chat,
+            None => return base,
+        };
+        let mut guard = base.unwrap_or(Self {
+            attachment: None,
+            guest_data: None,
+            skill_read: None,
+            model_request: None,
+            authority: EgressAuthority::AttachmentOnly,
+        });
+        guard.guest_data = Some(GuestDataEgress {
+            db,
+            chat,
+            operation,
+        });
+        Some(guard)
+    }
+
+    pub(crate) fn has_guest_data(&self) -> bool {
+        self.guest_data
+            .as_ref()
+            .is_some_and(|guest| guest.operation.is_some())
+    }
+
+    pub(crate) async fn authorize_guest_request(
+        &self,
+        request: &reqwest::Request,
+    ) -> AppResult<()> {
+        use crate::services::channel_guest_access::policy::denied;
+        let guest = self.guest_data.as_ref().ok_or_else(denied)?;
+        let operation = guest.operation.ok_or_else(denied)?;
+        operation.before_send(guest.db, guest.chat, request).await
     }
 
     pub(crate) fn projected(mut self, projection: &'a HttpProjection) -> Self {
@@ -418,10 +599,25 @@ impl<'a> HttpEgressGuard<'a> {
     pub(crate) fn revalidate(&self) -> futures::future::BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
             match &self.authority {
+                EgressAuthority::ZohoLark {
+                    base,
+                    request,
+                    state,
+                    auth,
+                } => {
+                    if let Some(base) = base {
+                        base.revalidate().await?;
+                    }
+                    request.revalidate(state, auth).await
+                }
+                EgressAuthority::ImagePublication(guard) => guard.revalidate().await,
+                EgressAuthority::LarkRead(effect) => effect.revalidate().await,
                 EgressAuthority::Lark { guard, row, phase } => {
                     guard.revalidate_effect(row, *phase).await
                 }
-                EgressAuthority::AttachmentOnly | EgressAuthority::ModelObservationOnly => Ok(()),
+                EgressAuthority::AttachmentOnly
+                | EgressAuthority::SkillReadOnly
+                | EgressAuthority::ModelObservationOnly => Ok(()),
                 EgressAuthority::Managed(guard, target) => guard.revalidate(target).await,
                 EgressAuthority::Assistant(guard) => guard.revalidate_inner().await,
                 EgressAuthority::ExternalJob { db, job, declared } => {
@@ -435,6 +631,20 @@ impl<'a> HttpEgressGuard<'a> {
                         .await
                 }
             }?;
+            if let Some(skill) = &self.skill_read {
+                skill
+                    .binding
+                    .revalidate(
+                        skill.db,
+                        &skill.auth.user_id.to_string(),
+                        skill.auth.assistant_chat.as_deref(),
+                        skill.connection,
+                        skill.method,
+                        skill.path,
+                        skill.query,
+                    )
+                    .await?;
+            }
             if let Some(attachment) = &self.attachment {
                 if let Some(binding) = attachment.binding {
                     crate::services::lark_attachment_tool::validate_binding(
@@ -455,6 +665,14 @@ impl<'a> HttpEgressGuard<'a> {
             }
             if let Some(request) = self.model_request {
                 request.dispatched().await?;
+            }
+            if let Some(guest) = &self.guest_data
+                && guest.operation.is_none()
+            {
+                guest
+                    .chat
+                    .ensure_live_turn(guest.db, None, None, "assistant.channel_guest_egress")
+                    .await?;
             }
             Ok(())
         })

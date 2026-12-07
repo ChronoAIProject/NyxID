@@ -157,6 +157,7 @@ pub(in crate::services::execution_permission_dispatch) async fn existing(
         {
             return Err(conflict());
         }
+        context.observation.replay(&row.status, &p.state);
         return Err(pending(&row, &state.config.frontend_url));
     }
     Ok(())
@@ -428,7 +429,7 @@ pub(super) async fn review_v2(
     Ok(Review {
         agent: "API key request".into(),
         connection: label(&connection.slug),
-        operation: format!("{} {}", effect.method, label(effect.path)),
+        operation: operation_label(effect.method, effect.path),
         audience: "Only this authenticated caller".into(),
         scope: if reusable {
             "This exact path, query and JSON input for this API key and audience"

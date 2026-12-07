@@ -91,7 +91,7 @@ function actionTitle(action: AssistantOrgAction): string {
     create: "Create organization",
     update: "Update organization",
     delete: "Delete organization",
-    member_add: "Add organization member",
+    member_add: "Invite a member",
     member_remove: "Remove organization member",
     member_update_role: "Change member role",
     invite: "Create organization invite",
@@ -314,14 +314,6 @@ export function AssistantOrgActionDialog({
         if (action === "set_primary" && !after.is_primary) {
           throw new Error("NyxID did not mark this organization as primary.");
         }
-        if (
-          action === "member_add" &&
-          !response.replayed &&
-          before &&
-          after.member_count <= before.member_count
-        ) {
-          throw new Error("NyxID did not show the new organization member.");
-        }
         if (action === "member_remove") {
           if (
             !before ||
@@ -340,7 +332,7 @@ export function AssistantOrgActionDialog({
           }
         }
         if (
-          action === "invite" &&
+          (action === "invite" || action === "member_add") &&
           !response.replayed &&
           before &&
           after.active_invite_count <= before.active_invite_count

@@ -171,6 +171,14 @@ pub struct Steering {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TurnMetadata {
+    /// Parallel to the transcript's notices when the batch includes a channel setup event.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_bot_notices: Vec<Option<Box<super::assistant_conversation::ChannelBotNotice>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "super::org_membership::is_initial_revision"
+    )]
+    pub eligibility_revision: i64,
     /// One entry per represented channel source, keyed by its accepted event ID.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub channel_text_completeness:

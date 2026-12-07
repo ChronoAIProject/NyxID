@@ -167,10 +167,19 @@ pub(super) async fn reconcile(state: &AppState) -> AppResult<()> {
             .update_one(doc! {"_id": &row.id, "transport": "direct"}, {
                 let mut set = doc! {"gateway_fallback_at":bson::DateTime::now()};
                 if row.gateway_source.is_some()
-                    || (row.platform == "discord" && code == "gateway_native_draining")
+                    || (row.platform == "discord"
+                        && matches!(
+                            code,
+                            "gateway_native_draining"
+                                | crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED
+                        ))
                 {
                     set.insert("gateway_native_activation", code);
-                    if code == "gateway_native_draining" {
+                    if matches!(
+                        code,
+                        "gateway_native_draining"
+                            | crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED
+                    ) {
                         set.insert("gateway_native_activation_detail", bson::Bson::Null);
                         set.insert("gateway_native_activation_operation", bson::Bson::Null);
                     }
@@ -271,7 +280,7 @@ async fn move_to_direct(state: &AppState, row: &NyxbotChannel) -> Result<(), &'s
         set.insert("gateway_native_activation_operation", bson::Bson::Null);
     }
     let update = doc! {"$set": set,
-    "$unset": {"agent_api_key_id": "", "agent_key_ciphertext": "", "gateway_channel_id": "",
+    "$unset": {"agent_api_key_id": "", "agent_key_ciphertext": "", crate::services::nyxbot_channel_key::VERSION_PATH: "", "gateway_channel_id": "",
         "gateway_source": "", "gateway_native_phase": "", "gateway_record_id": "", "gateway_threads": "", "gateway_version": "", "binding_id": "", "gateway_bot_id": "",
         "gateway_groups": "", "gateway_groups_retry_at": "", "gateway_attempted_at": "", "gateway_fallback_at": "",
         "pending_agent_api_key_id": "", "pending_route_api_key_id": ""}};

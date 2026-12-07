@@ -1,11 +1,18 @@
 //! Durable provider responses. Reads never recreate or resubmit model/tool work.
+pub(crate) mod primary;
+pub(crate) mod storage;
+
 use crate::{
-    crypto::aes::EncryptionKeys,
+    crypto::{
+        aes::EncryptionKeys,
+        record_field::{self, RecordContext},
+    },
     errors::{AppError, AppResult},
     models::{
         assistant_message::AssistantMessage,
         nyxbot_channel::{EVENTS_COLLECTION_NAME as EVENTS, NyxbotChannel, NyxbotEvent},
         nyxbot_gateway_response::{COLLECTION_NAME as RESPONSES, GatewayResponse},
+        nyxbot_response_read::ReplyPayload,
     },
 };
 use bson::{Document, doc};
@@ -54,6 +61,11 @@ pub fn metadata(value: &Value) -> AppResult<BTreeMap<String, String>> {
     }
     Ok(map)
 }
+pub(crate) fn conversation_identity(channel: &str, binding: &str, partition: &str) -> String {
+    let hash = crate::crypto::token::hash_token(&format!("{channel}:{binding}:{partition}"));
+    format!("nyxbot_{}", &hash[..32])
+}
+
 impl Payload {
     pub fn new(id: &str, identity: &str, metadata: BTreeMap<String, String>) -> Self {
         let snapshot = json!({"id":id,"object":"response","status":"queued", "output":[],
@@ -106,24 +118,45 @@ impl Payload {
         }
         self.lifecycle(if failed { "failed" } else { "completed" });
     }
-    pub async fn seal(&self, keys: &EncryptionKeys) -> AppResult<Vec<u8>> {
+    pub(crate) fn encoded(&self) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
         let bytes = zeroize::Zeroizing::new(serde_json::to_vec(self).map_err(|_| unavailable())?);
         if bytes.len() > MAX_PAYLOAD_BYTES {
             return Err(unavailable());
         }
-        keys.encrypt(&bytes).await
+        Ok(bytes)
     }
 }
 pub async fn payload(keys: &EncryptionKeys, row: &GatewayResponse) -> AppResult<Payload> {
-    open_payload(keys, &row.payload_ciphertext).await
+    decode(&storage::open(keys, row).await?)
 }
 
-pub async fn open_payload(keys: &EncryptionKeys, ciphertext: &[u8]) -> AppResult<Payload> {
-    let bytes = zeroize::Zeroizing::new(keys.decrypt(ciphertext).await?);
+pub(crate) async fn event_reply(
+    keys: &EncryptionKeys,
+    event_id: &str,
+    channel: &NyxbotChannel,
+    response_id: &str,
+    reply: &ReplyPayload,
+) -> AppResult<Payload> {
+    let field = [super::nyxbot_event_record::REPLY, &channel.id, response_id];
+    let context = RecordContext::new(EVENTS, event_id, &channel.user_id, &field)?;
+    open_payload(keys, &context, reply.context_version, &reply.ciphertext).await
+}
+
+async fn open_payload(
+    keys: &EncryptionKeys,
+    context: &RecordContext<'_>,
+    version: Option<u8>,
+    ciphertext: &[u8],
+) -> AppResult<Payload> {
+    let bytes = record_field::decrypt_context(keys, context, version, ciphertext).await?;
+    decode(&bytes)
+}
+
+pub(super) fn decode(bytes: &[u8]) -> AppResult<Payload> {
     if bytes.len() > MAX_PAYLOAD_BYTES {
         return Err(unavailable());
     }
-    serde_json::from_slice(&bytes).map_err(|_| unavailable())
+    serde_json::from_slice(bytes).map_err(|_| unavailable())
 }
 pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
     super::nyxbot_response_read::ensure_indexes(db).await?;
@@ -213,6 +246,17 @@ pub async fn finish(
     text: Option<&str>,
     failed: bool,
 ) -> AppResult<()> {
+    finish_bound(db, keys, row, text, failed, None).await
+}
+
+async fn finish_bound(
+    db: &Database,
+    keys: &EncryptionKeys,
+    row: &GatewayResponse,
+    text: Option<&str>,
+    failed: bool,
+    source: Option<(&Document, &Document)>,
+) -> AppResult<()> {
     if row.terminal {
         return Ok(());
     }
@@ -254,22 +298,38 @@ pub async fn finish(
     } else {
         body.finish(text.as_deref(), failed);
     }
-    let sealed = body.seal(keys).await?;
     // No upsert: a concurrent purge always wins. All frames and the snapshot
     // become visible atomically, before any network byte is exposed.
-    let mut terminal = doc! {"terminal":true,
-    "payload_ciphertext":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:sealed}};
+    let mut terminal = doc! {"terminal": true};
     if event.as_ref().is_some_and(|e| e.turn_id.is_some()) && body.has_output() {
         terminal.insert("answer_delivery", "prepared");
+        if let Some(accepted) = event.as_ref().and_then(|e| e.accepted_answer.as_ref())
+            && accepted.answer.response_id == row.response_id
+        {
+            body.mark_primary(&accepted.answer)?;
+        }
     }
-    let changed = db
-        .collection::<GatewayResponse>(RESPONSES)
-        .update_one(
-            doc! {"_id":&row.id,"terminal":false,"revision":row.revision,
-            "expires_at":{"$gt":bson::DateTime::now()}},
-            doc! {"$set":terminal,"$inc":{"revision":1_i64}},
-        )
-        .await?;
+    let update = storage::revision_update(keys, row, &body, terminal).await?;
+    let context = (db, row, &update, source);
+    let changed = super::transaction_service::run_db_only(db, &context, |session, (db, row, update, source)| {
+        Box::pin(async move {
+            if let Some((event, message)) = source {
+                for (collection, saved, fields) in [
+                    (EVENTS, event, &["_id","user_id","channel_id","partition","conversation_id","turn_id","relay_message_id","delivery"][..]),
+                    (crate::models::assistant_message::COLLECTION_NAME, message, &["_id","user_id","conversation_id","turn_id","role","text","status","error_code","error_detail"][..]),
+                ] {
+                    let filter = pinned_source_filter(saved, fields)?;
+                    if db.collection::<Document>(collection).update_one(filter,doc!{"$inc":{"response_recovery_fence":1_i64}}).session(&mut *session).await?.matched_count!=1 {
+                        return Err(AppError::Conflict("Saved response source changed".into()));
+                    }
+                }
+            }
+            db.collection::<GatewayResponse>(RESPONSES).update_one(
+                doc!{"_id":&row.id,"terminal":false,"revision":row.revision,"expires_at":{"$gt":bson::DateTime::now()}},
+                (*update).clone(),
+            ).session(session).await.map_err(Into::into)
+        })
+    }).await?;
     if changed.modified_count == 1 {
         super::audit_service::log_async(
             db.clone(),
@@ -355,6 +415,14 @@ fn relay_failure_reply(
 
 /// Called by snapshots/replay and the existing delivery sweep. Transcript is
 /// authoritative across process restarts; no in-memory receiver is required.
+fn pinned_source_filter(saved: &Document, fields: &[&str]) -> AppResult<Document> {
+    Ok(
+        doc! {"_id":saved.get_str("_id").map_err(|_|unavailable())?,"$expr":{"$and":fields.iter().map(|field| {
+            doc!{"$eq":[{"$ifNull":[format!("${field}"),bson::Bson::Null]}, {"$literal":saved.get(*field).cloned().unwrap_or(bson::Bson::Null)}]}
+        }).collect::<Vec<_>>()}},
+    )
+}
+
 pub async fn refresh<F, Fut>(
     db: &Database,
     keys: &EncryptionKeys,
@@ -374,17 +442,22 @@ where
             doc! {"$set":{"checked_at":bson::DateTime::now()}},
         )
         .await?;
-    let Some(event) = db
-        .collection::<NyxbotEvent>(EVENTS)
+    // Pin the BSON actually read. Re-serializing typed models can add defaults
+    // or reorder nested documents, which would reject an unchanged legacy row.
+    let Some(event_source) = db
+        .collection::<Document>(EVENTS)
         .find_one(doc! {"_id":&row.event_key,"user_id":&row.user_id})
         .await?
     else {
         return finish(db, keys, row, None, true).await;
     };
+    let event: NyxbotEvent =
+        bson::from_document(event_source.clone()).map_err(|_| unavailable())?;
     if let (Some(conversation), Some(turn)) = (&event.conversation_id, &event.turn_id) {
         use crate::models::assistant_message::COLLECTION_NAME as MESSAGES;
-        if let Some(message) = db.collection::<AssistantMessage>(MESSAGES).find_one(doc! {"user_id":super::org_channel_service::event_actor(&event),
+        if let Some(message_source) = db.collection::<Document>(MESSAGES).find_one(doc! {"user_id":super::org_channel_service::event_actor(&event),
             "conversation_id":conversation,"turn_id":turn,"role":"assistant", "status":{"$in":["completed","failed","cancelled","interrupted"]}}).await? {
+            let message: AssistantMessage = bson::from_document(message_source.clone()).map_err(|_| unavailable())?;
             let org_guest = event.delivery.as_ref().and_then(|d| d.origin.org_execution.as_ref()).is_some_and(|e| e.guest);
             let language = event.delivery.as_ref().and_then(|d| d.notice_language);
             let (mut text, failed) = if message.status == "completed" {
@@ -416,13 +489,14 @@ where
                 // replay cannot change the answer or repeat uncertain sends.
                 text = relay_images(text).await;
             }
-            finish(db,keys,row,Some(&text),failed).await?;
+            finish_bound(db,keys,row,Some(&text),failed,Some((&event_source,&message_source))).await?;
         } else {
             let mut body=payload(keys,row).await?;
             if body.progress() {
-                let sealed=body.seal(keys).await?;
-                db.collection::<GatewayResponse>(RESPONSES).update_one(doc! {"_id":&row.id,"revision":row.revision,"terminal":false},
-                    doc! {"$set":{"payload_ciphertext":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:sealed}},"$inc":{"revision":1_i64}}).await?;
+                let update = storage::revision_update(keys, row, &body, Document::new()).await?;
+                db.collection::<GatewayResponse>(RESPONSES)
+                    .update_one(doc! {"_id": &row.id, "revision": row.revision, "terminal": false}, update)
+                    .await?;
             }
         }
     } else if event.status != "queued"
@@ -453,6 +527,14 @@ pub async fn observe_answer_output(
     row: &GatewayResponse,
     body: &Payload,
 ) -> AppResult<()> {
+    if let Some(frame) = body
+        .frames
+        .iter()
+        .find(|f| f["item"]["cmaeg_delivery"] == "primary_v1")
+    {
+        let item = frame["item"]["id"].as_str().ok_or_else(unavailable)?;
+        primary::schedule(db, &row.event_key, &row.response_id, item).await?;
+    }
     if row.answer_delivery.as_deref() == Some("prepared") && body.has_output() {
         db.collection::<Document>(RESPONSES)
             .update_one(
@@ -535,5 +617,164 @@ mod tests {
         payload.finish_text(Some(&text), false);
         assert_eq!(payload.snapshot["output"][0]["content"][0]["text"], text);
         assert!(serde_json::to_vec(&payload).unwrap().len() < MAX_PAYLOAD_BYTES);
+    }
+}
+
+#[cfg(test)]
+mod source_binding_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rendered_gateway_answer_refuses_deleted_rebound_or_modified_source_at_terminal_commit()
+    {
+        let db = crate::test_utils::connect_transaction_test_database("gateway_saved_source_fence")
+            .await;
+        let keys = crate::test_utils::test_encryption_keys();
+        let now = Utc::now();
+        let event:NyxbotEvent=bson::from_document(doc!{"_id":"event","channel_id":"channel","user_id":"owner","partition":"partition","event_id":"original","status":"completed","conversation_id":"chat","turn_id":"turn","relay_message_id":"relay","created_at":bson::DateTime::from_chrono(now),"expires_at":bson::DateTime::from_chrono(now+chrono::Duration::hours(1))}).unwrap();
+        let message:AssistantMessage=bson::from_document(doc!{"_id":"reply","user_id":"owner","conversation_id":"chat","turn_id":"turn","seq":1_i64,"role":"assistant","text":"Original rendered answer","status":"completed","created_at":bson::DateTime::from_chrono(now)}).unwrap();
+        let mut row = GatewayResponse {
+            id: "response".into(),
+            response_id: "resp_test".into(),
+            user_id: "owner".into(),
+            channel_id: "channel".into(),
+            binding_id: "binding".into(),
+            partition: "partition".into(),
+            event_key: "event".into(),
+            request_hash: "hash".into(),
+            conversation_id: Some("chat".into()),
+            terminal: false,
+            answer_delivery: None,
+            revision: 1,
+            payload_ciphertext: vec![],
+            payload_context_version: None,
+            created_at: now,
+            expires_at: now + chrono::Duration::hours(1),
+        };
+        let body = Payload::new(
+            &row.response_id,
+            &conversation_identity(&row.channel_id, &row.binding_id, &row.partition),
+            BTreeMap::new(),
+        );
+        storage::install(&keys, &mut row, &body).await.unwrap();
+        for scenario in [
+            "deleted",
+            "rebound",
+            "message_changed",
+            "healthy",
+            "legacy_defaults",
+        ] {
+            db.collection::<Document>(EVENTS)
+                .delete_many(doc! {})
+                .await
+                .unwrap();
+            db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME)
+                .delete_many(doc! {})
+                .await
+                .unwrap();
+            db.collection::<Document>(RESPONSES)
+                .delete_many(doc! {})
+                .await
+                .unwrap();
+            let event_source = bson::to_document(&event).unwrap();
+            let mut message_source = bson::to_document(&message).unwrap();
+            if scenario == "legacy_defaults" {
+                message_source.insert(
+                    "error_detail",
+                    doc! {
+                        "turn_id":"turn","occurred_at":bson::DateTime::from_chrono(now),
+                        "continuations":0,"stage":"permit"
+                    },
+                );
+                let typed: AssistantMessage = bson::from_document(message_source.clone()).unwrap();
+                assert_ne!(
+                    message_source.get("error_detail"),
+                    bson::to_document(&typed).unwrap().get("error_detail"),
+                    "the fixture must differ from a typed round trip"
+                );
+            }
+            db.collection::<Document>(EVENTS)
+                .insert_one(&event_source)
+                .await
+                .unwrap();
+            db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME)
+                .insert_one(&message_source)
+                .await
+                .unwrap();
+            db.collection::<GatewayResponse>(RESPONSES)
+                .insert_one(&row)
+                .await
+                .unwrap();
+            match scenario {
+                "deleted" => {
+                    db.collection::<Document>(EVENTS)
+                        .delete_one(doc! {"_id":"event"})
+                        .await
+                        .unwrap();
+                }
+                "rebound" => {
+                    db.collection::<Document>(EVENTS)
+                        .update_one(doc! {"_id":"event"}, doc! {"$set":{"turn_id":"successor"}})
+                        .await
+                        .unwrap();
+                }
+                "message_changed" => {
+                    db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME)
+                        .update_one(
+                            doc! {"_id":"reply"},
+                            doc! {"$set":{"text":"Replacement private answer"}},
+                        )
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+            let before = db
+                .collection::<Document>(RESPONSES)
+                .find_one(doc! {"_id":"response"})
+                .await
+                .unwrap()
+                .unwrap();
+            let outcome = if scenario == "legacy_defaults" {
+                refresh(&db, &keys, &row, std::future::ready).await
+            } else {
+                finish_bound(
+                    &db,
+                    &keys,
+                    &row,
+                    Some(&message.text),
+                    false,
+                    Some((&event_source, &message_source)),
+                )
+                .await
+            };
+            if matches!(scenario, "healthy" | "legacy_defaults") {
+                outcome.unwrap();
+                let saved = db
+                    .collection::<GatewayResponse>(RESPONSES)
+                    .find_one(doc! {"_id":"response"})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(saved.terminal);
+                let saved = payload(&keys, &saved).await.unwrap();
+                assert_eq!(
+                    saved.snapshot["output"][0]["content"][0]["text"],
+                    message.text
+                );
+            } else {
+                assert!(outcome.is_err(), "{scenario}");
+                assert_eq!(
+                    db.collection::<Document>(RESPONSES)
+                        .find_one(doc! {"_id":"response"})
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    before,
+                    "{scenario}"
+                );
+            }
+        }
+        crate::test_utils::drop_test_database(&db).await;
     }
 }

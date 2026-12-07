@@ -472,6 +472,7 @@ pub(super) async fn issue_recipient_window(
         return Ok(());
     }
     let period = CreditSchedulePeriod {
+        allow_org_transfer: schedule.allow_org_transfer,
         id: period_id(&schedule.id, window.start),
         schedule_id: schedule.id.clone(),
         period_start: window.start,
@@ -493,12 +494,13 @@ pub(super) async fn issue_recipient_window(
         updated_at: now,
         completed_at: None,
     };
-    let grants = grants_for_recipients(
+    let mut grants = grants_for_recipients(
         schedule,
         &period,
         vec![recipient.recipient_user_id.clone()],
         now,
     );
+    super::super::grants::disable_org_transfer_for_org_recipients(db, &mut grants).await?;
     let outcome = insert_grant_chunk(db, &grants).await?;
     #[cfg(test)]
     {

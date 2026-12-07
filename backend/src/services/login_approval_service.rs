@@ -186,6 +186,7 @@ async fn identify_proof(
 }
 
 /// Complete a browser approval inside an already fenced MFA transaction.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn verify_identity_in_transaction(
     db: &Database,
     row: &LoginApproval,
@@ -193,6 +194,7 @@ pub(crate) async fn verify_identity_in_transaction(
     ip: &str,
     user_agent: Option<&str>,
     app_request: Option<&AuthDeviceCode>,
+    isolated_cookies: bool,
     session: &mut mongodb::ClientSession,
 ) -> AppResult<(LoginApproval, Option<token_service::IssuedSession>)> {
     let revision = app_request.and_then(|request| request.mfa_policy_revision.as_deref());
@@ -222,7 +224,7 @@ pub(crate) async fn verify_identity_in_transaction(
                 doc! {"$set": {"verified": true, "mfa_verified": mfa_verified, "mfa_policy_revision": revision}})
                 .return_document(ReturnDocument::After).session(&mut *session).await?.ok_or_else(invalid)?;
     let browser = if verified.keep_signed_in {
-        let browser = token_service::create_session_with_transaction_and_mfa_authority(
+        let browser = token_service::create_browser_session(
             db,
             verified.user_id.as_deref().ok_or_else(invalid)?,
             Some(ip),
@@ -230,6 +232,7 @@ pub(crate) async fn verify_identity_in_transaction(
             Some(&mut *session),
             mfa_verified,
             revision.map(|_| crate::models::session::MfaExemption::ApprovedSignInPolicy),
+            isolated_cookies,
         )
         .await?;
         Some(browser)
@@ -264,6 +267,7 @@ pub async fn begin_app(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn approve_app_identity(
     db: &Database,
     key: &[u8],
@@ -272,6 +276,7 @@ pub async fn approve_app_identity(
     mfa_assured: bool,
     revision: Option<&str>,
     authority: super::session_authority::DerivedMfaAuthority,
+    staging: Option<super::staging_qr::VerifiedMatch>,
 ) -> AppResult<()> {
     let id = request.login_approval_id.as_deref().ok_or_else(invalid)?;
     let approval = db
@@ -296,9 +301,11 @@ pub async fn approve_app_identity(
         revision.map(str::to_owned),
         input.clone(),
         Zeroizing::new(key.to_vec()),
+        staging,
     );
     super::transaction_service::run_db_only(db, &context, move |tx, c| Box::pin(async move {
-        let (db, request, actor, revision, input, key) = c;
+        let (db, request, actor, revision, input, key, staging) = c;
+        if let Some(verified) = staging { verified.fence(db, actor, tx, mfa_assured).await?; }
         app_policy::fence_approval(db, actor, authority, revision.as_deref(), tx).await?;
         let result = db.collection::<AuthDeviceCode>(DEVICE_CODES).update_one(
             doc! {"_id": &request.id, "status": "pending", "expires_at": {"$gt": mongodb::bson::DateTime::now()}},

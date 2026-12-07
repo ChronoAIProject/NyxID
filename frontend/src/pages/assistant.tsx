@@ -28,6 +28,7 @@ import { AssistantShell } from "@/components/assistant/assistant-shell";
 import { AssistantEngineSidebar } from "@/components/assistant/assistant-engine-sidebar";
 import { AssistantWireLogAction } from "@/components/assistant/assistant-wire-log-panel";
 import { PluginsView } from "@/components/assistant/plugins-view";
+import { SkillTemplateChat } from "@/components/assistant/skill-template-chat";
 import { useAssistantChat } from "@/hooks/use-assistant-chat";
 import { useDirectAssistantChat } from "@/hooks/use-assistant-direct";
 import { useFeature } from "@/hooks/use-feature-flag";
@@ -39,8 +40,10 @@ import { directAssistantTransport } from "@/lib/assistant/direct-transport";
 import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
 import { parseAssistantSearch } from "@/lib/assistant/search";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { useAuthStore } from "@/stores/auth-store";
 import type { Conversation } from "@/types/assistant";
 
+const AssistantLearnPage = lazy(() => import("./assistant-learn").then((module) => ({ default: module.AssistantLearnPage })));
 const AssistantCmaSandboxesPage = lazy(() => import("./assistant-cma-sandboxes").then((module) => ({ default: module.AssistantCmaSandboxesPage })));
 const AssistantCmaSandboxDetailPage = lazy(() => import("./assistant-cma-sandbox-detail").then((module) => ({ default: module.AssistantCmaSandboxDetailPage })));
 const AssistantCmaAgentPage = lazy(() => import("./assistant-cma-agent").then((module) => ({ default: module.AssistantCmaAgentPage })));
@@ -120,6 +123,7 @@ function sidebarConversation(
 }
 
 type WorkspaceView =
+  | "learn"
   | "plugins"
   | "approvals"
   | "automations"
@@ -131,6 +135,7 @@ type WorkspaceView =
   | "machine-pair";
 
 const workspaceTitles: Record<WorkspaceView, string> = {
+  get learn() { return translateUi("Learn"); },
   plugins: "Plugins",
   approvals: "Approvals",
   automations: "Automations",
@@ -162,7 +167,9 @@ function WorkspaceContent({ view }: { readonly view: WorkspaceView }) {
           </p>
         }
       >
-        {view === "plugins" ? (
+        {view === "learn" ? (
+          <AssistantLearnPage />
+        ) : view === "plugins" ? (
           <PluginsView />
         ) : view === "approvals" ? (
           <ApprovalsView />
@@ -323,14 +330,10 @@ function AssistantContent({
   useUiTranslation();
   const directEnabled = useFeature(FEATURE_FLAG.DIRECT_CHAT_ENGINE);
   const nyxagentEnabled = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
-  const selectedConversationId = useRouterState({
+  const owner = useAuthStore((state) => state.user?.id);
+  const search = useRouterState({
     select: (state) =>
-      parseAssistantSearch(state.location.search as Record<string, unknown>).c,
-  });
-  const drafting = useRouterState({
-    select: (state) =>
-      parseAssistantSearch(state.location.search as Record<string, unknown>)
-        .draft === true,
+      parseAssistantSearch(state.location.search as Record<string, unknown>),
   });
 
   if (view !== "chat") {
@@ -349,6 +352,12 @@ function AssistantContent({
       workspace
     );
   }
+  if (search.skill) {
+    const chat = <SkillTemplateChat key={`${owner}:${search.skill}:${search.skillSetup}:${nyxagentEnabled}`} slug={search.skill} available={nyxagentEnabled} setupId={search.skillSetup} />;
+    return AssistantHttpFixtureBoundary && fixtureMode() ? (
+      <Suspense fallback={null}><AssistantHttpFixtureBoundary>{chat}</AssistantHttpFixtureBoundary></Suspense>
+    ) : chat;
+  }
   if (AssistantHttpFixturePage && fixtureMode()) {
     return (
       <Suspense fallback={null}>
@@ -359,8 +368,8 @@ function AssistantContent({
   const surface = assistantChatSurface({
       nyxagentEnabled,
       directEnabled,
-      drafting,
-      selectedConversationId,
+      drafting: search.draft === true,
+      selectedConversationId: search.c,
     });
   if (surface === "nyxagent") return <NyxAgentAssistantChatPage />;
   if (surface === "direct") {

@@ -5,6 +5,7 @@ import { activityPresentationStatus } from "@/schemas/assistant-history-compat";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
+import { publicationFailureText } from "@/lib/assistant/skill-publication-copy";
 import { activityDecisionPresentation } from "@/lib/assistant/activity-decision";
 import { useRouter, useRouterState } from "@tanstack/react-router";
 import { ReviewCardTarget, useReviewCardNavigation } from "./review-card-target";
@@ -16,6 +17,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -37,6 +39,7 @@ import {
   X,
 } from "lucide-react";
 import { ArtifactBlock } from "@/components/assistant/blocks/artifact-block";
+import { NyxBotHandoffContext } from "@/lib/assistant/nyxbot-handoff-context";
 import { ConnectCard } from "@/components/assistant/blocks/connect-card";
 import { TextBlock } from "@/components/assistant/blocks/text-block";
 import { ArtifactDelivery } from "@/components/assistant/blocks/artifact-delivery";
@@ -132,11 +135,44 @@ function ThinkingBlock({
 }
 
 function toolFailureCopy(
-  failure: { kind: string; status?: number; reason?: string } | null | undefined,
+  failure: { kind: string; status?: number; reason?: string; provider_detail?: string } | null | undefined,
   tool?: string,
 ): string {
   const reason = failure?.kind === "retry_duplicate_action" ? null : larkAttachmentFailureReason(tool, failure?.reason);
   if (reason) return translateUi("Lark attachment write: {{reason}}. Check the saved outcome before retrying.", { reason });
+  if (failure?.kind === "tool_error" && (tool === "nyxid__set_agent_operations" || tool === "nyxid__request_agent_operations")) {
+    switch (failure.reason) {
+      case "scope_revision_changed":
+      case "scope_conflict":
+        return translateUi("The operation scope changed. Read its current revision before retrying.");
+      case "scope_contract_changed":
+        return translateUi("The operation contract changed. Review the current operations before retrying.");
+      case "scope_endpoint_unavailable":
+        return translateUi("A selected endpoint is unavailable. Choose an endpoint from the current service.");
+      case "scope_inputs_invalid":
+        return translateUi("The input limits must match the selected endpoints and their path, query and body rules.");
+      case "scope_rules_invalid":
+        return translateUi("The operation rules must match the service’s supported method and path format.");
+      case "scope_selection_mixed":
+        return translateUi("Choose one selection mode: all operations, read-only, or an explicit selection.");
+      case "scope_size_limit":
+        return translateUi("The operation selection exceeds the allowed size.");
+      case "scope_revision_invalid":
+        return translateUi("The selection needs the nonnegative revision returned by operation discovery.");
+      case "scope_arguments_invalid":
+        return translateUi("Check the specialist, service ID and operation selection fields.");
+      case "scope_service_unavailable":
+        return translateUi("The specialist needs an available service grant for this selection.");
+      case "scope_access_denied":
+        return translateUi("This caller cannot manage the requested operation scope.");
+      case "scope_disabled":
+        return translateUi("Operation scope configuration is disabled.");
+      case "scope_acknowledgement_invalid":
+        return translateUi("This confirmation does not match an approved operation change.");
+      case "scope_write_unconfirmed":
+        return translateUi("NyxID could not confirm the operation change. Read the saved scope before retrying.");
+    }
+  }
   // Fixed native diagnostics only. Unknown/legacy reasons keep the generic copy;
   // neither note contents nor arbitrary tool error messages reach this panel.
   switch (failure?.reason) {
@@ -159,7 +195,7 @@ function toolFailureCopy(
     case "service_status":
       return failure.status == null
         ? translateUi("The service returned an error. No HTTP status is available.")
-        : `The service responded with HTTP ${failure.status}.`;
+        : [`The service responded with HTTP ${failure.status}.`, failure.provider_detail].filter(Boolean).join(" ");
     case "refused":
       return translateUi("NyxID refused this call.");
     case "internal":
@@ -327,8 +363,27 @@ function TurnSummary({ message, selectedDecisionId }: { readonly message: ChatMe
   const waited = message.status === "complete" && (capacityWaitMs > 0 || attempts > 1);
   const delivery = message.role === "assistant" ? message.channelDelivery : undefined;
   if (!count && !decisions.length && !waited && !delivery) return null;
+  const settled = message.status === "complete" || message.status === "error" || message.status === "stopped";
+  const memoryRecoveries = new Map<string, { total: number; saved: Set<number>; firstRetainedId: string }>();
+  const retainedMemoryFailures = new Set<string>();
+  if (settled) {
+    for (const tool of tools) {
+      if (tool.name !== "nyxid__remember") continue;
+      if (tool.status === "error") retainedMemoryFailures.add(tool.id);
+      const part = tool.memoryRecovery;
+      if (!part) continue;
+      const recovery = memoryRecoveries.get(part.failed_activity_id) ?? {
+        total: part.total,
+        saved: new Set<number>(),
+        firstRetainedId: tool.id,
+      };
+      if (part.committed && part.total === recovery.total) recovery.saved.add(part.part);
+      memoryRecoveries.set(part.failed_activity_id, recovery);
+    }
+  }
   const failed = steps.filter((step) => step.status === "error").length
-    + tools.filter((tool) => activityPresentationStatus(activityDecisionPresentation(tool.decision)?.status ?? tool.status, tool.failure?.kind) === "error").length;
+    + tools.filter((tool) => !(settled && tool.name === "nyxid__remember" && tool.memoryRecovery?.committed)
+      && activityPresentationStatus(activityDecisionPresentation(tool.decision)?.status ?? tool.status, tool.failure?.kind) === "error").length;
   const onTool = new Map<string, NyxAgentAcknowledgement[]>();
   const loose: NyxAgentAcknowledgement[] = [];
   for (const row of decisions) {
@@ -403,12 +458,40 @@ function TurnSummary({ message, selectedDecisionId }: { readonly message: ChatMe
           ))}
           {tools.map((tool) => {
             const decision = activityDecisionPresentation(tool.decision);
-            const status = activityPresentationStatus(decision?.status ?? tool.status, tool.failure?.kind);
+            const outcome = activityPresentationStatus(decision?.status ?? tool.status, tool.failure?.kind);
+            const part = settled && tool.name === "nyxid__remember" ? tool.memoryRecovery : undefined;
+            const memoryUnconfirmed = part?.committed === false && (outcome === "done" || outcome === "running");
+            const status = part?.committed ? "done" : memoryUnconfirmed ? "unknown" : outcome;
+            const recovery = tool.name === "nyxid__remember" && status === "error" ? memoryRecoveries.get(tool.id) : undefined;
+            const retainedRecovery = part && !retainedMemoryFailures.has(part.failed_activity_id)
+              ? memoryRecoveries.get(part.failed_activity_id)
+              : undefined;
+            const skillReason = status === "error" && tool.name === "nyxid__draft_agent_skill" && tool.failure?.kind === "tool_error"
+              ? tool.failure.reason : undefined;
+            let skillDetail: string | undefined;
+            if (skillReason === "publication_ambiguous") {
+              skillDetail = translateUi("NyxID could not confirm the save and will not repeat it. Check Ornn or use Check again on the review card if you have one.");
+            } else if (skillReason === "source_skill_unavailable") {
+              skillDetail = translateUi("Ornn could not provide the source skill. Retry the draft when Ornn is available.");
+            } else if (skillReason === "verify_failed") {
+              skillDetail = translateUi("NyxID could not verify the saved version or attach it. Check the existing version in Ornn.");
+            } else if (skillReason?.startsWith("ornn_")) {
+              skillDetail = translateUi(publicationFailureText(skillReason, "publication_failed", "authored"));
+            }
+            let label = decision ? translateUi(decision.label) : describeToolActivity(tool.name || tool.id, tool.status);
+            if (skillReason === "publication_ambiguous") label = translateUi("Skill save unconfirmed");
+            else if (skillReason === "source_skill_unavailable") label = translateUi("Source skill unavailable");
+            else if (skillReason === "ornn_unavailable") label = translateUi("Skill publication unavailable");
+            else if (skillReason === "verify_failed") label = translateUi("Skill verification failed");
+            else if (part?.committed) label = describeToolActivity(tool.name, "done");
+            else if (memoryUnconfirmed) label = translateUi("Memory save unconfirmed");
+            else if (status === "skipped") label = toolFailureCopy(tool.failure, tool.name);
+            else if (status === "unknown") label = translateUi("Activity details unavailable in this app version.");
             return (
             <ReviewCardTarget key={tool.id} selected={Boolean(onTool.get(tool.id)?.some((row) => row.id === selectedDecisionId))} selectionKey={selectedDecisionId}>
             <details className="text-13 text-muted-foreground">
               <summary
-                data-tool-status={status === "skipped" || status === "unknown" ? status : tool.decision?.state ?? tool.status}
+                data-tool-status={status === "skipped" || status === "unknown" || part?.committed ? status : tool.decision?.state ?? tool.status}
                 className="flex cursor-pointer list-none flex-col gap-1 py-0.5"
               >
                 <span className="flex w-full min-w-0 items-center gap-2">
@@ -419,7 +502,7 @@ function TurnSummary({ message, selectedDecisionId }: { readonly message: ChatMe
                       status === "error" && "text-destructive",
                     )}
                   >
-                    {status === "skipped" ? toolFailureCopy(tool.failure, tool.name) : status === "unknown" ? translateUi("Activity details unavailable in this app version.") : decision ? translateUi(decision.label) : describeToolActivity(tool.name || tool.id, tool.status)}
+                    {label}
                   </span>
                   {onTool.get(tool.id)?.map((row) => <DecisionPill key={row.id} row={row} />)}
                   <span className={cn("flex max-w-[45%] min-w-0 shrink-0 items-center font-mono text-12", status === "error" ? "text-destructive" : "text-text-tertiary")}>
@@ -430,9 +513,25 @@ function TurnSummary({ message, selectedDecisionId }: { readonly message: ChatMe
                     /></span> : null}
                   </span>
                 </span>
-                {decision && status !== "skipped" && status !== "unknown" ? <span className="break-words pl-5">{translateUi(decision.detail)}</span> : status === "error" ? (
+                {skillDetail ? <span className="break-words pl-5">{skillDetail}</span> : decision && status !== "skipped" && status !== "unknown" ? <span className="break-words pl-5">{translateUi(decision.detail)}</span> : status === "error" ? (
                   <span className="break-words pl-5 text-destructive opacity-70">
-                    {toolFailureCopy(tool.failure, tool.name)}{translateUi(" The assistant can continue after a failed step.")}</span>
+                    {toolFailureCopy(tool.failure, tool.name)}{!recovery && translateUi(" The assistant can continue after a failed step.")}</span>
+                ) : null}
+                {recovery ? (
+                  <span className="break-words pl-5">
+                    {translateUi("Confirmed saves linked by NyxBot to this failure ({{saved}} of {{total}}).", {
+                      saved: recovery.saved.size,
+                      total: recovery.total,
+                    })}
+                  </span>
+                ) : null}
+                {retainedRecovery?.firstRetainedId === tool.id ? (
+                  <span className="break-words pl-5">
+                    {translateUi("Recent activity shows {{saved}} of {{total}} confirmed saves linked by NyxBot to an earlier failure.", {
+                      saved: retainedRecovery.saved.size,
+                      total: retainedRecovery.total,
+                    })}
+                  </span>
                 ) : null}
               </summary>
               {tool.result ? (
@@ -680,6 +779,7 @@ export function ChatMessageBubble({
 }) {
   useUiTranslation();
   const streaming = message.status === "streaming";
+  const handoffController = useContext(NyxBotHandoffContext);
   const capacityNote = streaming && message.systemNote === "capacity_wait";
   const [retrying, setRetrying] = useState(false);
   const [retryConfirmed, setRetryConfirmed] = useState(false);
@@ -812,7 +912,7 @@ export function ChatMessageBubble({
         ) : null}
         {capacityNote ? (
           <p role="note" className="text-14 text-foreground">{CAPACITY_ACKNOWLEDGEMENT}</p>
-        ) : content ? (contentOverride ?? <TextBlock text={content} streaming={streaming} />) : null}
+        ) : content ? (contentOverride ?? <TextBlock text={content} streaming={streaming} handoffMessageId={message.id} allowHandoff={handoffController?.eligible === true && message.role === "assistant" && message.status === "complete" && message.origin === "user" && !message.via} />) : null}
         {message.status === "error" && errorMessage ? (
           <div role={billing ? "alert" : undefined} className={cn("mt-2", STATUS_CARD_MAX_W, BANNER_FRAME, BANNER_DESTRUCTIVE)}>
             <div className={BANNER_ROW}>
@@ -1169,6 +1269,7 @@ export function ChatMessageList({
   emptyDescription,
   footer,
   notice,
+  introduction,
   projectionVersion,
   renderMessage,
   feedbackEnabled = false,
@@ -1179,6 +1280,7 @@ export function ChatMessageList({
   readonly emptyDescription?: ReactNode;
   readonly footer?: ReactNode;
   readonly notice?: ReactNode;
+  readonly introduction?: ReactNode;
   readonly projectionVersion?: string | number;
   readonly renderMessage?: (message: ChatMessage) => ReactNode;
   readonly feedbackEnabled?: boolean;
@@ -1197,6 +1299,7 @@ export function ChatMessageList({
   useEffect(() => () => stopGlideRef.current?.(), []);
   const previousConversationRef = useRef<string | undefined>(undefined);
   const previousUserMessageRef = useRef<string | undefined>(undefined);
+  const previousLastMessageRef = useRef<string | undefined>(undefined);
   const previousWindowedRef = useRef(false);
   const messages = useMemo(
     () => groupVoiceMessages(session?.messages ?? EMPTY_MESSAGES),
@@ -1267,7 +1370,10 @@ export function ChatMessageList({
         const gap = Number.parseFloat(getComputedStyle(content).rowGap);
         if (Number.isFinite(gap)) setRowGap((current) => (current === gap ? current : gap));
       }
+      // An expanded introduction moves the windowed rows without resizing them.
+      if (windowedRef.current) setScrollMargin(listRef.current?.offsetTop ?? 0);
       if (followingRef.current) pinRef.current(false);
+      else setAwayFromLatest(element.scrollHeight - element.clientHeight - element.scrollTop > JUMP_TO_LATEST_DISTANCE);
     });
     observer.observe(element);
     if (content) observer.observe(content);
@@ -1311,16 +1417,19 @@ export function ChatMessageList({
   useLayoutEffect(() => {
     const conversationChanged =
       previousConversationRef.current !== session?.conversationId;
+    const previousTail = messages.findIndex((message) => message.id === previousLastMessageRef.current);
+    const latestUser = messages.findIndex((message) => message.id === latestUserMessageId);
     const newUserMessage = Boolean(
       latestUserMessageId &&
-      previousUserMessageRef.current &&
-      previousUserMessageRef.current !== latestUserMessageId,
+      previousUserMessageRef.current !== latestUserMessageId &&
+      (!previousLastMessageRef.current || (previousTail >= 0 && latestUser > previousTail)),
     );
     const windowedChanged = previousWindowedRef.current !== windowed;
     const jump = conversationChanged || newUserMessage || windowedChanged;
     if (conversationChanged || newUserMessage) followingRef.current = true;
     previousConversationRef.current = session?.conversationId;
     previousUserMessageRef.current = latestUserMessageId;
+    previousLastMessageRef.current = messages.at(-1)?.id;
     previousWindowedRef.current = windowed;
     if (followingRef.current) pinRef.current(jump);
   }, [
@@ -1436,6 +1545,11 @@ export function ChatMessageList({
           className="mx-auto flex min-h-full w-full max-w-[var(--chat-content-width,758px)] flex-col gap-4 pt-6"
           style={{ paddingBottom: Math.max(bottomInset + 24, 96) }}
         >
+          {introduction ? <div className="shrink-0" onClickCapture={(event) => {
+            const summary = event.target instanceof Element ? event.target.closest("summary") : null;
+            // Pause before a native summary toggle and its async content resize.
+            if (summary?.parentElement instanceof HTMLDetailsElement && event.currentTarget.contains(summary)) followingRef.current = false;
+          }}>{introduction}</div> : null}
           {notice ? (
             <div
               role="status"
@@ -1444,7 +1558,7 @@ export function ChatMessageList({
               <div className={BANNER_ROW}>{notice}</div>
             </div>
           ) : null}
-          {!messages.length ? <EmptyState>{emptyDescription}</EmptyState> : null}
+          {!messages.length && !introduction ? <EmptyState>{emptyDescription}</EmptyState> : null}
           {/* One element tree in both modes, so crossing the threshold never
               remounts a row (or restarts a streaming reply's reveal). */}
           <div

@@ -1,3 +1,4 @@
+pub mod browser_sso;
 pub mod domain_aliases;
 pub mod mobile_app_links;
 
@@ -303,6 +304,29 @@ impl std::str::FromStr for TrustedProxyRange {
     }
 }
 
+/// Rollout mode for platform administration MFA.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdminMfaEnforcement {
+    #[default]
+    Off,
+    Audit,
+    Enforce,
+}
+
+impl AdminMfaEnforcement {
+    fn from_env() -> Self {
+        match std::env::var("ADMIN_MFA_ENFORCEMENT")
+            .unwrap_or_default()
+            .trim()
+        {
+            "" | "off" => Self::Off,
+            "audit" => Self::Audit,
+            "enforce" => Self::Enforce,
+            _ => panic!("ADMIN_MFA_ENFORCEMENT must be off, audit, or enforce"),
+        }
+    }
+}
+
 /// Application configuration loaded from environment variables.
 #[derive(Clone)]
 pub struct AppConfig {
@@ -320,6 +344,8 @@ pub struct AppConfig {
     pub domain_aliases: domain_aliases::DomainAliases,
     /// Frontend URL for CORS and redirects (e.g. https://nyxid.dev)
     pub frontend_url: String,
+    /// Digest of the operator credential for initial administrator setup.
+    pub admin_setup_secret_hash: Option<String>,
     /// Eight-character public codes; false retains the old v2 marker for rollout rollback.
     pub auth_device_eight_char_codes: bool,
     /// Opt-in request-bound read identity proofs for registered resource servers.
@@ -419,6 +445,8 @@ pub struct AppConfig {
     pub rate_limit_per_second: u64,
     /// Max burst size for rate limiter
     pub rate_limit_burst: u32,
+    /// CMA coverage epoch for newly issued Sandbox creation keys.
+    pub cma_creation_outcome_epoch: Option<String>,
     /// Sustained per-user request rate for platform-credentialed services.
     /// Zero disables this limiter.
     pub platform_service_rate_limit_per_second: u32,
@@ -496,6 +524,7 @@ pub struct AppConfig {
     /// When set, cookies include `Domain=<value>` so they are shared across
     /// subdomains. Leave unset for single-domain / localhost development.
     pub cookie_domain: Option<String>,
+    pub browser_sso: browser_sso::BrowserSso,
 
     /// Telegram Bot API token for sending approval notifications.
     pub telegram_bot_token: Option<String>,
@@ -597,6 +626,8 @@ pub struct AppConfig {
     /// Enroll new assistant automation runs only after fleet readiness.
     pub automation_continuation_v2_enabled: bool,
     pub security_rollout: crate::services::security_readiness_service::RolloutConfig,
+    pub admin_mfa_enforcement: AdminMfaEnforcement,
+    pub auth_verification_legacy_cutoff_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Dedicated private listener for inter-replica traffic.
     pub internal_bind_addr: String,
     /// Peer-reachable base URL for this exact replica.
@@ -636,6 +667,9 @@ pub struct AppConfig {
     // Proxy streaming
     /// Maximum request body size for proxy routes in bytes (default: 100 MB)
     pub proxy_max_body_size: usize,
+    /// Only acknowledges drain of older, unreleased archive draft writers.
+    /// An empty/new ledger requires no acknowledgement.
+    pub zoho_lark_transfer_prerelease_drained: bool,
     /// Maximum request body size for LLM gateway routes in bytes (default: 10 MiB)
     pub llm_max_body_size: usize,
     /// Idle timeout for proxy streaming responses in seconds (default: 60).
@@ -718,10 +752,12 @@ pub struct AppConfig {
     /// Master billing switch. P1 uses this only as passive configuration;
     /// later phases wire the charging gate behind it.
     pub billing_enabled: bool,
+    pub billing_stripe_purchases: Option<crate::services::billing::stripe::StripeSettings>,
     /// Enable allocation policy authoring only after every billing writer is upgraded.
     pub billing_allocations_enabled: bool,
     /// Lago API URL for later phases. Empty means no Lago sink configured.
     pub lago_api_url: Option<String>,
+    pub lago_wallet_transfer_v1: bool,
     /// Lago API key for later phases. Redacted from Debug.
     pub lago_api_key: Option<String>,
     /// Default Lago plan code used when provisioning an owner subscription.
@@ -732,6 +768,10 @@ pub struct AppConfig {
     pub lago_payment_provider_code: Option<String>,
     /// Lago webhook secret for later phases. Redacted from Debug.
     pub lago_webhook_secret: Option<String>,
+    pub billing_fx_max_age_days: u32,
+    pub billing_sg_gst_tax_codes: Vec<String>,
+    pub billing_sg_entity_codes: Vec<String>,
+    pub lago_file_origin_allowlist: Vec<String>,
     pub billing_reconcile_interval_secs: u64,
     pub billing_rate_cache_ttl_secs: u64,
     pub billing_reservation_abandon_secs: u64,
@@ -1300,11 +1340,36 @@ fn parse_mobile_app_return_schemes(raw: Option<&str>) -> Result<Vec<String>, &'s
     Ok(schemes)
 }
 
+/// Credential lifetimes are validated before issuing any tokens. Stateful
+/// refresh retains its configured window; stateless issuers have a 24-hour cap.
+fn token_lifetime(name: &str, value: Option<&str>, default: i64, stateless: bool) -> i64 {
+    let ttl = value
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map_or(default, |raw| {
+            raw.parse::<i64>()
+                .unwrap_or_else(|_| panic!("{name} must be an integer number of seconds"))
+        });
+    assert!(ttl > 0, "{name} must be positive");
+    assert!(
+        !stateless || ttl <= 86_400,
+        "{name} must be at most 86400 seconds"
+    );
+    let duration = chrono::Duration::try_seconds(ttl)
+        .unwrap_or_else(|| panic!("{name} exceeds the supported lifetime"));
+    assert!(
+        chrono::Utc::now().checked_add_signed(duration).is_some(),
+        "{name} exceeds the supported lifetime"
+    );
+    ttl
+}
+
 impl AppConfig {
     /// Load configuration from environment variables.
     /// Panics on missing required variables to fail fast at startup.
     pub fn from_env() -> Self {
         let environment = env::var("ENVIRONMENT").unwrap_or_else(|_| "development".to_string());
+        let billing_stripe_purchases = crate::services::billing::stripe::StripeSettings::from_env();
         let is_dev = environment == "development" || environment == "dev";
 
         let base_url = env::var("BASE_URL").unwrap_or_else(|_| "http://localhost:3001".to_string());
@@ -1333,6 +1398,10 @@ impl AppConfig {
             crash_reporting: CrashReportingConfig::load(|key| env::var(key))
                 .unwrap_or_else(|message| panic!("{message}")),
             resource_request_proof_enabled: parse_bool_env("NYXID_RESOURCE_REQUEST_PROOF_ENABLED", false),
+            admin_setup_secret_hash: env::var("NYXID_ADMIN_SETUP_SECRET").ok()
+                .map(zeroize::Zeroizing::new)
+                .filter(|secret| !secret.trim().is_empty())
+                .map(|secret| crate::crypto::token::hash_token(&secret)),
             auth_device_eight_char_codes: env::var("AUTH_DEVICE_EIGHT_CHAR_CODES")
                 .map(|v| v.parse::<bool>().expect("AUTH_DEVICE_EIGHT_CHAR_CODES must be true or false"))
                 .unwrap_or(true),
@@ -1344,7 +1413,9 @@ impl AppConfig {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(3001),
             frontend_url: env::var("FRONTEND_URL")
-                .unwrap_or_else(|_| "http://localhost:3000".to_string()),
+                .unwrap_or_else(|_| "http://localhost:3000".to_string())
+                .trim_end_matches('/')
+                .to_owned(),
             cors_allowed_origins: env::var("CORS_ALLOWED_ORIGINS")
                 .unwrap_or_default()
                 .split(',')
@@ -1377,30 +1448,12 @@ impl AppConfig {
             chrono_probe_url: env::var("CHRONO_PROBE_URL").ok().map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()),
             invocation_diagnostics_enabled: parse_bool_env("INVOCATION_DIAGNOSTICS_ENABLED", false),
             domain_aliases: domain_aliases::DomainAliases::from_env(),
-            jwt_access_ttl_secs: env::var("JWT_ACCESS_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(900),
-            jwt_relay_reply_ttl_secs: env::var("JWT_RELAY_REPLY_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1800),
-            jwt_relay_callback_ttl_secs: env::var("JWT_RELAY_CALLBACK_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(300),
-            jwt_relay_access_ttl_secs: env::var("JWT_RELAY_ACCESS_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(300),
-            jwt_assistant_forward_ttl_secs: env::var("JWT_ASSISTANT_FORWARD_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(300),
-            jwt_refresh_ttl_secs: env::var("JWT_REFRESH_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(604800),
+            jwt_access_ttl_secs: token_lifetime("JWT_ACCESS_TTL_SECS", env::var("JWT_ACCESS_TTL_SECS").ok().as_deref(), 900, true),
+            jwt_relay_reply_ttl_secs: token_lifetime("JWT_RELAY_REPLY_TTL_SECS", env::var("JWT_RELAY_REPLY_TTL_SECS").ok().as_deref(), 1800, true),
+            jwt_relay_callback_ttl_secs: token_lifetime("JWT_RELAY_CALLBACK_TTL_SECS", env::var("JWT_RELAY_CALLBACK_TTL_SECS").ok().as_deref(), 300, true),
+            jwt_relay_access_ttl_secs: token_lifetime("JWT_RELAY_ACCESS_TTL_SECS", env::var("JWT_RELAY_ACCESS_TTL_SECS").ok().as_deref(), 300, true),
+            jwt_assistant_forward_ttl_secs: token_lifetime("JWT_ASSISTANT_FORWARD_TTL_SECS", env::var("JWT_ASSISTANT_FORWARD_TTL_SECS").ok().as_deref(), 300, true),
+            jwt_refresh_ttl_secs: token_lifetime("JWT_REFRESH_TTL_SECS", env::var("JWT_REFRESH_TTL_SECS").ok().as_deref(), 604800, false),
             release_integrity_manifest_url: env::var("RELEASE_INTEGRITY_MANIFEST_URL")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -1444,6 +1497,7 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
+            cma_creation_outcome_epoch: env::var("CMA_CREATION_OUTCOME_EPOCH").ok().filter(|value| !value.is_empty()),
             // Default 0 = disabled. Enabling a per-user cap on a shared platform
             // credential is a deliberate operator decision made after observing real
             // traffic; defaulting it on would throttle existing callers at deploy.
@@ -1490,10 +1544,7 @@ impl AppConfig {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(3600),
 
-            sa_token_ttl_secs: env::var("SA_TOKEN_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(3600),
+            sa_token_ttl_secs: token_lifetime("SA_TOKEN_TTL_SECS", env::var("SA_TOKEN_TTL_SECS").ok().as_deref(), 3600, true),
 
             telemetry_dsn: env::var("NYXID_TELEMETRY_DSN")
                 .ok()
@@ -1503,6 +1554,7 @@ impl AppConfig {
                 .filter(|s| !s.is_empty()),
             share_analytics: parse_bool_env("NYXID_SHARE_ANALYTICS", false),
 
+            browser_sso: browser_sso::BrowserSso::from_env(),
             cookie_domain: env::var("COOKIE_DOMAIN").ok().filter(|s| !s.is_empty()),
 
             telegram_bot_token: env::var("TELEGRAM_BOT_TOKEN")
@@ -1587,6 +1639,13 @@ impl AppConfig {
                 .or_else(|_| env::var("HOSTNAME"))
                 .unwrap_or_else(|_| "nyxid-backend".to_string()),
             automation_continuation_v2_enabled: env::var("AUTOMATION_CONTINUATION_V2_ENABLED").is_ok_and(|v| v == "true"),
+            admin_mfa_enforcement: AdminMfaEnforcement::from_env(),
+            auth_verification_legacy_cutoff_at: env::var("AUTH_VERIFICATION_LEGACY_CUTOFF_AT")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| chrono::DateTime::parse_from_rfc3339(value.trim())
+                    .expect("AUTH_VERIFICATION_LEGACY_CUTOFF_AT must be an RFC 3339 timestamp")
+                    .to_utc()),
             security_rollout: crate::services::security_readiness_service::RolloutConfig::parse(
                 &env::var("SECURITY_ROLLOUT_REPLICAS").unwrap_or_default(),
                 env::var("SECURITY_ROLLOUT_DRAINED").is_ok_and(|v| v == "true"),
@@ -1654,14 +1713,8 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
-            node_registration_token_ttl_secs: env::var("NODE_REGISTRATION_TOKEN_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(3600),
-            node_pending_credential_ttl_secs: env::var("NODE_PENDING_CREDENTIAL_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(86_400),
+            node_registration_token_ttl_secs: token_lifetime("NODE_REGISTRATION_TOKEN_TTL_SECS", env::var("NODE_REGISTRATION_TOKEN_TTL_SECS").ok().as_deref(),3600,false),
+            node_pending_credential_ttl_secs: token_lifetime("NODE_PENDING_CREDENTIAL_TTL_SECS",env::var("NODE_PENDING_CREDENTIAL_TTL_SECS").ok().as_deref(),86_400,false),
             node_max_per_user: env::var("NODE_MAX_PER_USER")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1678,6 +1731,10 @@ impl AppConfig {
                 .ok()
                 .map(|v| v != "false" && v != "0")
                 .unwrap_or(true),
+            zoho_lark_transfer_prerelease_drained: parse_bool_env(
+                "ZOHO_LARK_TRANSFER_PRERELEASE_DRAINED",
+                false,
+            ),
             proxy_max_body_size: env::var("PROXY_MAX_BODY_SIZE")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1806,7 +1863,9 @@ impl AppConfig {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(crate::services::cloud_response_cache::DEFAULT_MAX_ENTRIES),
             billing_enabled: parse_bool_env("BILLING_ENABLED", false),
+            billing_stripe_purchases,
             billing_allocations_enabled: parse_bool_env("BILLING_ALLOCATIONS_ENABLED", false),
+            lago_wallet_transfer_v1: env::var("LAGO_WALLET_TRANSFER_CAPABILITY").is_ok_and(|value| value == "v1"),
             lago_api_url: env::var("LAGO_API_URL")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -1828,6 +1887,10 @@ impl AppConfig {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            billing_fx_max_age_days: env::var("BILLING_FX_MAX_AGE_DAYS").ok().map(|v|v.parse::<u32>().expect("invalid BILLING_FX_MAX_AGE_DAYS")).unwrap_or(90),
+            billing_sg_gst_tax_codes: env::var("BILLING_SG_GST_TAX_CODES").unwrap_or_else(|_|"sg_gst_9".into()).split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),
+            billing_sg_entity_codes: env::var("BILLING_SG_ENTITY_CODES").unwrap_or_default().split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),
+            lago_file_origin_allowlist: env::var("LAGO_FILE_ORIGIN_ALLOWLIST").unwrap_or_default().split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),
             billing_reconcile_interval_secs: env::var("BILLING_RECONCILE_INTERVAL_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -2289,6 +2352,7 @@ mod tests {
             crash_reporting: CrashReportingConfig::default(),
             port: 3001,
             shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+            admin_setup_secret_hash: None,
             auth_device_eight_char_codes: true,
             resource_request_proof_enabled: false,
             base_url: base_url.to_string(),
@@ -2332,6 +2396,7 @@ mod tests {
             contextual_record_writes: true,
             rate_limit_per_second: 10,
             rate_limit_burst: 30,
+            cma_creation_outcome_epoch: None,
             platform_service_rate_limit_per_second: 2,
             platform_service_rate_limit_burst: 10,
             trusted_proxy_ips: vec![],
@@ -2350,6 +2415,7 @@ mod tests {
             telemetry_host: None,
             share_analytics: false,
             cookie_domain: None,
+            browser_sso: Default::default(),
             telegram_bot_token: None,
             telegram_webhook_secret: None,
             telegram_webhook_url: None,
@@ -2380,6 +2446,8 @@ mod tests {
             instance_name: "test-backend".to_string(),
             automation_continuation_v2_enabled: false,
             security_rollout: Default::default(),
+            admin_mfa_enforcement: Default::default(),
+            auth_verification_legacy_cutoff_at: None,
             internal_bind_addr: "127.0.0.1:3002".to_string(),
             internal_advertise_url: "http://127.0.0.1:3002".to_string(),
             internal_dispatch_hmac_key: None,
@@ -2403,6 +2471,7 @@ mod tests {
             node_max_ws_connections: 100,
             node_max_stream_duration_secs: 300,
             node_hmac_signing_enabled: true,
+            zoho_lark_transfer_prerelease_drained: false,
             proxy_max_body_size: 100 * 1024 * 1024,
             llm_max_body_size: 10 * 1024 * 1024,
             proxy_stream_idle_timeout_secs: 60,
@@ -2440,11 +2509,17 @@ mod tests {
                 crate::services::cloud_response_cache::DEFAULT_MAX_ENTRIES,
             billing_enabled: false,
             billing_allocations_enabled: false,
+            billing_stripe_purchases: None,
             lago_api_url: None,
+            lago_wallet_transfer_v1: false,
             lago_api_key: None,
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,
             lago_webhook_secret: None,
+            billing_fx_max_age_days: 90,
+            billing_sg_gst_tax_codes: vec!["sg_gst_9".into()],
+            billing_sg_entity_codes: vec![],
+            lago_file_origin_allowlist: vec![],
             billing_reconcile_interval_secs: 300,
             billing_rate_cache_ttl_secs: 900,
             billing_reservation_abandon_secs: 600,
@@ -2986,6 +3061,56 @@ mod mobile_app_return_scheme_tests {
             assert!(
                 parse_mobile_app_return_schemes(Some(invalid)).is_err(),
                 "{invalid}"
+            );
+        }
+    }
+    #[test]
+    fn credential_lifetimes_reject_invalid_configuration() {
+        for name in [
+            "JWT_ACCESS_TTL_SECS",
+            "JWT_RELAY_REPLY_TTL_SECS",
+            "JWT_RELAY_CALLBACK_TTL_SECS",
+            "JWT_RELAY_ACCESS_TTL_SECS",
+            "JWT_ASSISTANT_FORWARD_TTL_SECS",
+            "SA_TOKEN_TTL_SECS",
+        ] {
+            for invalid in ["0", "-1", "86401", "9223372036854775807", "invalid"] {
+                assert!(
+                    std::panic::catch_unwind(|| super::token_lifetime(
+                        name,
+                        Some(invalid),
+                        900,
+                        true
+                    ))
+                    .is_err(),
+                    "{name} {invalid}"
+                );
+            }
+            for valid in ["1", "86400"] {
+                assert_eq!(
+                    super::token_lifetime(name, Some(valid), 900, true),
+                    valid.parse::<i64>().unwrap()
+                );
+            }
+            assert_eq!(super::token_lifetime(name, None, 900, true), 900);
+            for blank in ["", "  "] {
+                assert_eq!(super::token_lifetime(name, Some(blank), 900, true), 900);
+            }
+            assert_eq!(super::token_lifetime(name, Some(" 900 "), 1, true), 900);
+        }
+        assert_eq!(
+            super::token_lifetime("JWT_REFRESH_TTL_SECS", Some("604800"), 604800, false),
+            604800
+        );
+        for invalid in ["0", "-1", "9223372036854775807", "invalid"] {
+            assert!(
+                std::panic::catch_unwind(|| super::token_lifetime(
+                    "JWT_REFRESH_TTL_SECS",
+                    Some(invalid),
+                    604800,
+                    false
+                ))
+                .is_err()
             );
         }
     }

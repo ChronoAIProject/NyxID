@@ -12,11 +12,11 @@
  * Usage:  APP_ENV=prod node scripts/build-ios.js
  * Output: prints the absolute path of the produced .ipa on the last line.
  */
-const { execSync } = require("child_process");
+const { execSync, execFileSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
-const os = require("os");
 
+const { reportReleaseArtifact } = require("./performance-artifact");
 const { loadEnv, resolveProfile, appIdentity, MOBILE_ROOT } = require("./lib/load-env");
 
 const APP_ENV = process.env.APP_ENV === "dev" ? "dev" : "prod";
@@ -35,6 +35,13 @@ if (!env.APPLE_TEAM_ID) {
 }
 
 const APPLE_TEAM_ID = env.APPLE_TEAM_ID;
+const ascAuth = env.ASC_API_KEY_PATH
+  ? ["-authenticationKeyPath", env.ASC_API_KEY_PATH, "-authenticationKeyID", env.ASC_API_KEY_ID,
+     "-authenticationKeyIssuerID", env.ASC_API_KEY_ISSUER_ID]
+  : [];
+if (ascAuth.length && (!env.ASC_API_KEY_ID || !env.ASC_API_KEY_ISSUER_ID || !fs.existsSync(env.ASC_API_KEY_PATH))) {
+  throw new Error("Hosted Xcode provisioning requires an ASC key file, key ID and issuer ID.");
+}
 const SCHEME = "NyxIDMobile";
 const WORKSPACE = path.join(MOBILE_ROOT, "ios", `${SCHEME}.xcworkspace`);
 
@@ -78,21 +85,16 @@ for (const f of fs.readdirSync(buildDir)) {
 }
 
 console.log("\n[build-ios] Step 3/4: xcodebuild archive");
-run(
-  [
-    "xcodebuild",
-    "-workspace", `"${WORKSPACE}"`,
-    "-scheme", SCHEME,
-    "-configuration", "Release",
-    "-destination", '"generic/platform=iOS"',
-    "-archivePath", `"${archivePath}"`,
-    "-allowProvisioningUpdates",
-    `DEVELOPMENT_TEAM=${APPLE_TEAM_ID}`,
-    "CODE_SIGN_STYLE=Automatic",
-    `SOURCEMAP_FILE="${crashMap}"`,
-    "archive",
-  ].join(" "),
-);
+execFileSync("xcodebuild", [
+  "-workspace", WORKSPACE,
+  "-scheme", SCHEME,
+  "-configuration", "Release",
+  "-destination", "generic/platform=iOS",
+  "-archivePath", archivePath,
+  "-allowProvisioningUpdates", ...ascAuth,
+  `DEVELOPMENT_TEAM=${APPLE_TEAM_ID}`, "CODE_SIGN_STYLE=Automatic",
+  `SOURCEMAP_FILE=${crashMap}`, "archive",
+], { cwd: MOBILE_ROOT, stdio: "inherit" });
 
 crashArtifacts.collect(crash, path.join(archivePath,'Products','Applications',`${SCHEME}.app`,'main.jsbundle'), crashMap, path.join(archivePath,'dSYMs'));
 
@@ -113,6 +115,7 @@ const exportOptions = `<?xml version="1.0" encoding="UTF-8"?>
   <string>automatic</string>
   <key>stripSwiftSymbols</key>
   <true/>
+  ${ascAuth.length ? "<key>manageAppVersionAndBuildNumber</key><false/>" : ""}
   <key>destination</key>
   <string>export</string>
 </dict>
@@ -121,16 +124,11 @@ const exportOptions = `<?xml version="1.0" encoding="UTF-8"?>
 fs.writeFileSync(exportOptionsPath, exportOptions);
 
 console.log("\n[build-ios] Step 4/4: xcodebuild -exportArchive");
-run(
-  [
-    "xcodebuild",
-    "-exportArchive",
-    "-archivePath", `"${archivePath}"`,
-    "-exportPath", `"${ipaOutputDir}"`,
-    "-exportOptionsPlist", `"${exportOptionsPath}"`,
-    "-allowProvisioningUpdates",
-  ].join(" "),
-);
+execFileSync("xcodebuild", [
+  "-exportArchive", "-archivePath", archivePath,
+  "-exportPath", ipaOutputDir, "-exportOptionsPlist", exportOptionsPath,
+  "-allowProvisioningUpdates", ...ascAuth,
+], { cwd: MOBILE_ROOT, stdio: "inherit" });
 
 const ipas = fs.readdirSync(ipaOutputDir).filter((f) => f.endsWith(".ipa"));
 if (ipas.length === 0) {
@@ -141,4 +139,5 @@ const ipaPath = path.join(ipaOutputDir, ipas[0]);
 console.log(`\n[build-ios] ✓ produced: ${ipaPath}`);
 console.log(`\nNext: pnpm submit:ios   (uploads this .ipa to TestFlight)`);
 // Last line is just the path so submit-ios.js can pipe it
-process.stdout.write(`\n${ipaPath}\n`);
+reportReleaseArtifact(ipaPath, "ipa", r.iosBuildNumber, appIdentity(env).version, APP_ENV, r)
+  .then(() => process.stdout.write(`\n${ipaPath}\n`));

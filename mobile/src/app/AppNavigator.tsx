@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { translateApp } from "../i18n/appTranslation";
 import { LanguageSettingsScreen } from "../features/account/LanguageSettingsScreen";
 import { QuickAccessSettingsScreen } from "../features/quickAccess/QuickAccessSettingsScreen";
@@ -13,6 +14,7 @@ import {
   AgentProfileEditScreen,
   agentProfileFieldTitle,
 } from "../features/agents/AgentProfileEditScreen";
+import { AgentAvatarEditScreen } from "../features/agents/AgentAvatarEditScreen";
 import {
   WorkspaceRecentsScreen,
   WorkspaceSearchScreen,
@@ -164,6 +166,7 @@ function AgentsRoute({ navigation, route }: WorkspaceScreenProps<"Agents">) {
       onEditProfile={(agentId, field) =>
         navigation.push("AgentProfileEdit", { agentId, field })
       }
+      onEditAvatar={(agentId) => navigation.push("AgentAvatarEdit", { agentId })}
       onOpenMachines={(agentId) =>
         navigation.push("AgentMachines", { agentId })
       }
@@ -248,6 +251,7 @@ function AgentDetailRoute({
       onEditProfile={(agentId, field) =>
         navigation.push("AgentProfileEdit", { agentId, field })
       }
+      onEditAvatar={(agentId) => navigation.push("AgentAvatarEdit", { agentId })}
       onOpenMachines={(agentId) =>
         navigation.push("AgentMachines", { agentId })
       }
@@ -297,11 +301,19 @@ function AssistantRoute({ route }: WorkspaceScreenProps<"Assistant">) {
 
 function PluginsRoute({ route }: WorkspaceScreenProps<"Plugins">) {
   useAppLanguage();
+  const queryClient = useQueryClient();
   return (
-    <PluginsScreen
-      initialTab={route.params?.tab}
-      agentId={route.params?.agentId}
-    />
+    <AssistantLinkHost
+      scope={route.key}
+      onConnected={() => {
+        void queryClient.invalidateQueries({ queryKey: ["workspace", "services"] });
+      }}
+    >
+      <PluginsScreen
+        initialTab={route.params?.tab}
+        agentId={route.params?.agentId}
+      />
+    </AssistantLinkHost>
   );
 }
 
@@ -322,6 +334,7 @@ function ServiceSetupRoute({
       key={route.key}
       initialConnectionId={route.params.connectionId}
       initialCatalogSlug={route.params.catalogSlug}
+      preferPlatformKey={route.params.preferPlatformKey}
       onClose={() => navigation.goBack()}
     />
   );
@@ -467,6 +480,11 @@ function WorkspaceNavigator() {
         name="AgentDetail"
         component={AgentDetailRoute}
         options={{ title: t("Agent") }}
+      />
+      <ContentStack.Screen
+        name="AgentAvatarEdit"
+        component={AgentAvatarEditScreen}
+        options={{ title: t("Avatar") }}
       />
       <ContentStack.Screen
         name="AgentProfileEdit"

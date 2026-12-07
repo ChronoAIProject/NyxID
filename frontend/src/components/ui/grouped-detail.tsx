@@ -1,6 +1,6 @@
 import { SectionInfo } from "./section-info";
 import { drawerSectionInfo, DrawerSectionInfoContext } from "@/lib/drawer-section-info";
-import { CompactScroll } from "./compact-title";
+import { CompactChrome, CompactScroll } from "./compact-title";
 import { DrawerSearchRevealContext, useDrawerSearching, useDrawerSearchPage } from "@/lib/drawer-search";
 import {
   useCallback,
@@ -24,22 +24,33 @@ import { GroupedDraftOwnerContext, useGroupedDraftGuard } from "@/lib/grouped-dr
 /** A retained sheet page: navigation changes visibility without discarding its forms. */
 export function GroupedDetail({
   open,
+  compactHeader = false,
+  showBack = true,
+  forceMount = false,
+  draftOwner,
   searchPage,
   title,
   info,
   onReveal,
   backLabel,
   onBack,
+  onActiveChange,
   children,
   level: requestedLevel,
 }: {
   readonly open: boolean;
+  readonly compactHeader?: boolean;
+  readonly showBack?: boolean;
+  readonly forceMount?: boolean;
+  readonly draftOwner?: string;
   readonly searchPage?: string;
   readonly title: string;
   readonly info?: string;
   readonly onReveal?: () => void;
   readonly backLabel: string;
   readonly onBack: () => void;
+  /** Whether this page currently covers its parent, including tab/search visibility. */
+  readonly onActiveChange?: (active: boolean) => void;
   readonly children: ReactNode;
   readonly level?: number;
 }) {
@@ -48,7 +59,8 @@ export function GroupedDetail({
   const context = useContext(GroupedDetailContext);
   const parentOwner = useContext(GroupedDraftOwnerContext);
   const id = useId();
-  const owner = `${parentOwner}/${id}`;
+  const owner = `${parentOwner}/${draftOwner ?? id}`;
+  const parentSearch = useContext(DrawerSearchRevealContext);
   const guard = useGroupedDraftGuard();
   const level = requestedLevel ?? (context.level ?? 0) + 1;
   const page = useRef<HTMLElement>(null);
@@ -69,7 +81,13 @@ export function GroupedDetail({
   } } : null);
   const active = open && context.visible && !searching;
   useEffect(() => {
-    if (!active || !page.current) return;
+    onActiveChange?.(active);
+    return () => onActiveChange?.(false);
+  }, [active, onActiveChange]);
+  useEffect(() => {
+    // Wait for the retained page's portal boundary before covering siblings.
+    // The initial inline render must not hide other dialogs outside its panel.
+    if (!active || !page.current || !container || !container.contains(page.current)) return;
     const previous =
       document.activeElement instanceof HTMLElement
         ? document.activeElement
@@ -102,39 +120,43 @@ export function GroupedDetail({
       if (!activePage.contains(document.activeElement)) return;
       const trigger = searchPage ? [...(container?.querySelectorAll<HTMLElement>("[data-drawer-page-trigger]") ?? [])]
         .find((element) => element.dataset.drawerPageTrigger === searchPage && !element.closest("[hidden], [inert]")) : null;
-      const destination = previous?.isConnected && previous !== document.body && !previous.closest("[hidden], [inert]") ? previous : trigger;
+      // Focusing an inactive automatic tab would select it and navigate again.
+      const previousAvailable = previous?.isConnected && previous !== document.body &&
+        !previous.closest("[hidden], [inert]") && !previous.matches('[role="tab"][aria-selected="false"]');
+      const destination = trigger ?? (previousAvailable ? previous : null);
       destination?.focus({ preventScroll: true });
     };
   }, [active, container, level, searchPage]);
-  const content = visited ? (
+  const content = visited || forceMount ? (
     <section
       ref={page}
       hidden={!active}
       style={{ display: active ? undefined : "none", zIndex: 10 + level }}
       aria-label={title}
       data-grouped-detail=""
+      data-grouped-section={searchPage}
       data-grouped-level={level}
       className={`${container === document.body ? "fixed" : "absolute"} inset-0 z-10 flex flex-col bg-background p-4`}
     >
-      <div className="shrink-0 pb-4">
-        <Button variant="ghost" onClick={async () => { if (!guard || await guard.confirmDiscard(owner)) onBack(); }}>
+      <CompactChrome enabled={compactHeader && active} className={`shrink-0 pb-4${compactHeader ? " pr-6 [[data-compact=true]]:pb-2" : ""}`}>
+        {showBack && <Button variant="ghost" onClick={async () => { if (!guard || await guard.confirmDiscard(owner)) onBack(); }}>
           <ChevronLeft aria-hidden />
           {backLabel}
-        </Button>
+        </Button>}
         <h2
           aria-label={title}
           tabIndex={-1}
-          className="mt-3 flex items-center gap-1 break-words px-4 type-card-title outline-none"
+          className={`mt-3 flex items-center gap-1 break-words px-4 type-card-title outline-none${compactHeader ? " [[data-compact=true]_&]:mt-1 [[data-compact=true]_&]:text-15" : ""}`}
         >
           <span>{title}</span>{help && <SectionInfo title={title}>{help}</SectionInfo>}
         </h2>
-      </div>
+      </CompactChrome>
       <CompactScroll active={active} level={level} className="assistant-scrollbar flex-1 space-y-6">
         <GroupedDetailContext.Provider
           value={{ container, visible: active, level }}
         >
           <GroupedDraftOwnerContext.Provider value={owner}>
-            <DrawerSearchRevealContext value={searchPage ? { pages: [searchPage], reveal: onReveal } : null}>{children}</DrawerSearchRevealContext>
+            <DrawerSearchRevealContext value={searchPage ? { pages: [...(parentSearch?.pages ?? []), searchPage], reveal: () => { parentSearch?.reveal?.(); onReveal?.(); } } : null}>{children}</DrawerSearchRevealContext>
           </GroupedDraftOwnerContext.Provider>
         </GroupedDetailContext.Provider>
       </CompactScroll>
