@@ -2,6 +2,22 @@
 
 The native workspace for the [NyxID](../) auth/SSO platform, built around persisted assistant conversations, service connections, agents, and approvals. It uses the existing NyxID backend and retains the mobile QR login, push notification, and secure session flows.
 
+### Studio and developer management
+
+**Settings → Open Studio** opens the configured NyxID website at `/dashboard`. The website uses its own signed-in session. Sign in there with the same account to manage the resources you use on mobile.
+
+| Task | Where to continue in Studio | Access |
+| --- | --- | --- |
+| Manage Agent Keys | **AI Services → Agent Keys** (`/keys?tab=nyxid`). Mobile also supports creating and selecting an eligible key during its device or terminal sign-in flow. | Studio shows the keys the current account can access and enforces owner permissions for changes. |
+| Manage Service Pools | **AI Services → Service Pools** (`/keys?tab=pools`). | Web selects the personal or organization scope and enforces pool permissions. |
+| Browse or manage Tools | **Tools** (`/tools`). Authorized managers can open **Admin → Tools** (`/admin/tools`). | The directory follows tool visibility. Management requires platform admin or the Tools Manager capability and the applicable tool permissions. |
+| Manage credential nodes | **Nodes** (`/nodes`), then select the node. | Node visibility follows the signed-in account and its organization access. Credential changes require management authority over that node. Mobile **Machines** handles machine workflows. |
+| Manage personal OAuth apps | **Developer Apps** (`/developer/apps`). | The personal page manages the current account's apps. |
+| Manage organization OAuth apps or service accounts | From mobile, open **Settings → Account & security → Organizations**, choose the organization, then select **Developer Apps** or **Service Accounts**. The corresponding Web routes are `/orgs/<id>?tab=developer-apps` and `/orgs/<id>?tab=service-accounts`. | Active owner or admin for that organization. The mobile app reloads membership before opening either page. Web independently checks its current session and enforces object-level restrictions. |
+| Open platform administration | Follow the **Admin** entries visible in Studio. | Platform operator provides read access and platform admin provides write access. Individual capabilities can grant scoped access such as Usage, Feature Flags or Tools. |
+
+On return from Studio, mobile invalidates its organization and machine inventory caches for the active account. On return from an organization developer page, mobile reloads membership and refreshes cached workspace permissions. The resulting role controls which organization actions are visible. The original access and change results are available in the Web page.
+
 The first Web-to-RN increment and remaining migration work are documented in [RN Web parity scope](docs/RN_WEB_PARITY.md).
 
 [Native integration](docs/NATIVE_INTEGRATION.md) documents OAuth recovery, push, link associations, the certificate-mode SSH terminal, external owners and physical-device verification.

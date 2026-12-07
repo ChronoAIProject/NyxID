@@ -29,6 +29,7 @@ function setup(
   let stepUpError = false;
   let resets = 0;
   let failListReload = false;
+  let browserResult: "dismiss" | "opened" = "dismiss";
   let focusRefresh: (() => void) | undefined;
   let confirm: (() => void) | undefined;
   const refetch = async () => {
@@ -48,6 +49,7 @@ function setup(
           calls.push([name, ...args]);
           if (afterDispatch) await afterDispatch;
           if (stepUpError) throw new Error("Verification required");
+          if (name === "organizations") return values[`live:${args[0]}`];
           return name === "createOrganization"
             ? { id: "org" }
             : name === "joinOrganization"
@@ -69,7 +71,7 @@ function setup(
     "expo-web-browser": {
       openBrowserAsync: async (url: string) => {
         calls.push(["browser", url]);
-        return { type: "dismiss" };
+        return { type: browserResult };
       },
     },
     "@tanstack/react-query": {
@@ -78,6 +80,9 @@ function setup(
           ? { isPending: true, refetch }
           : { data: values[queryKey.at(-1)!], refetch },
       useQueryClient: () => ({
+        setQueryData: (key: string[], data: unknown) => {
+          values[key.at(-1)!] = data;
+        },
         invalidateQueries: async (filter: unknown) => {
           calls.push(["invalidate", filter]);
         },
@@ -177,6 +182,10 @@ function setup(
     holdResponse: (promise: Promise<void> | null) => {
       afterDispatch = promise;
     },
+    reportBrowserOpened: () => {
+      browserResult = "opened";
+    },
+    resume: () => focusRefresh?.(),
     requireStepUp: () => {
       stepUpError = true;
     },
@@ -339,6 +348,60 @@ test("organizations expose native create/join and owner-specific browser actions
       (call) => call[0] === "joinOrganization" && call[2] === "nonce",
     ),
   );
+  env.harness.unmount();
+});
+
+test("organization developer actions check the exact live membership before opening", async () => {
+  const org = { id: "org-one", slug: "one", display_name: "Team", your_role: "owner" };
+  const env = setup(
+    "AccountOrganizations",
+    { accountId: "person", email: "person@example.test" },
+    { person: [org], "live:person": [org] },
+  );
+  env.find("Team").props.onPress();
+  env.harness.flush();
+  env.find("Service Accounts").props.onPress();
+  await env.harness.settle();
+  assert.deepEqual(env.calls.find((call) => call[0] === "browser"), [
+    "browser",
+    "https://nyxid.example/orgs/org-one?tab=service-accounts",
+  ]);
+  assert.ok(env.calls.some((call) => call[0] === "reset"));
+  env.calls.length = 0;
+  env.values["live:person"] = [
+    { ...org, your_role: "member" },
+    { ...org, id: "org-two", your_role: "admin" },
+  ];
+  env.find("Developer Apps").props.onPress();
+  await env.harness.settle();
+  assert.ok(env.calls.some((call) => call[0] === "organizations"));
+  assert.ok(!env.calls.some((call) => call[0] === "browser"));
+  const rows = nodes(env.harness.value());
+  assert.ok(rows.some((row) => row.props.message === "Your organization role no longer allows this action."));
+  assert.ok(!rows.some((row) => ["Service Accounts", "Developer Apps"].includes(row.props.label)));
+  env.harness.unmount();
+});
+
+test("organization developer handoff refreshes after Android returns to the same account", async () => {
+  const org = { id: "org", slug: "test", display_name: "Team", your_role: "admin" };
+  const env = setup(
+    "AccountOrganizations",
+    { accountId: "person", email: "person@example.test" },
+    { person: [org], "live:person": [org] },
+  );
+  env.reportBrowserOpened();
+  env.find("Team").props.onPress();
+  env.harness.flush();
+  env.find("Developer Apps").props.onPress();
+  await env.harness.settle();
+  assert.deepEqual(env.calls.find((call) => call[0] === "browser"), [
+    "browser",
+    "https://nyxid.example/orgs/org?tab=developer-apps",
+  ]);
+  assert.ok(!env.calls.some((call) => call[0] === "reset"));
+  env.resume();
+  await env.harness.settle();
+  assert.ok(env.calls.some((call) => call[0] === "reset"));
   env.harness.unmount();
 });
 
