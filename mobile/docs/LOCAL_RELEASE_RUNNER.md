@@ -87,3 +87,91 @@ preserves the upload barrier and then cleans temporary keys. Inspect that same
 job and receipts before a new release attempt. Rerunning a GitHub run observes
 the existing local job; it does not bypass upload reservations. Supply fresh
 credentials through a new workflow for an explicitly selected recovery action.
+
+## iOS build test notes
+
+Every iOS build has a durable `build-test-notes.md` beside its local job or
+release artifacts. The release operator creates it when freezing the source,
+updates it as checks finish, and links it from the handoff and release/PR notes.
+Build-only and TestFlight jobs use the same record. A build or upload receipt
+does not establish functional acceptance; an authorized test build can supply
+the artifact needed to complete signed-device checks.
+
+The record identifies the marketing version/build, destination, queue job,
+exact source SHA and any staged changes, IPA SHA-256, signing identity and
+device/iOS version used. Before an IPA exists, its artifact/device fields are
+explicitly pending. Establish the previous distributed build from a store or
+runner receipt, recording whether that evidence represents TestFlight or a
+public App Store release. Inventory all mobile and shared changes since that
+artifact, including local configuration changes, linked PRs and required
+backend/frontend dependencies. Missing source, configuration or receipt
+evidence remains an identified gap. Unmerged work is listed separately.
+
+Record the resolved nonsecret build profile: configured API/frontend/login
+origins, both embedded domain sets, effective login trust and signed native
+association hosts. Do not infer those values from the branch, a production
+flag or example configuration. For each production and staging smoke row,
+record the actual serving frontend/backend revisions, tested mobile artifact
+or parser revision, fixture alias, method, UTC window, expected/observed result
+and evidence path. A production-to-staging approval also records the existing
+feature-flag/account prerequisites in the
+[staging QR contract](../../docs/DEVICE_LOGIN_PROTOCOL.md#production-ios-approvals-for-staging).
+
+| Required coverage for each build | Acceptance evidence |
+| --- | --- |
+| Production and staging QR login | Apply the [app-link release requirements and device matrix](APP_LINKS.md#release-compatibility-requirements) to both environments. Distinguish rendered-QR decoding/installed-parser trust, public preview/manual entry, authenticated approval/denial, original-browser session collection, expiry/regeneration and signed-device cold/running handoff. Parser or preview success alone is partial. |
+| Account/session behavior | Sign-in, restore/refresh, foreground/network recovery and logout retain the current person's session and request ownership. Record real-device or simulated/mocked coverage accurately. |
+| Usage & credits | Follow the [native billing contract](RN_WEB_PARITY.md#native-ui-alignment-after-main-integration): readiness, real balance, disabled/unavailable states, recovery and independent grants/allowances/history. A login fixture with billing disabled supplies no live billing acceptance. |
+| Plugins/services | Discovery, existing connector health and native setup/navigation preserve the selected account and scope. Exercise setup mutations only with an authorized owned fixture. |
+| Chat | Sending, streamed Markdown, completion and persisted history remain usable without duplicate sends or replies. Identify actual chat/backend execution separately from renderer/component tests. |
+| Other changed native/shared features | Add focused smoke rows for affected features and dependencies, including push/Watch/custom-scheme routing when changed. Record relevant regression-suite, type/lint, native-sync and CI results at their exact revisions. |
+
+Each row uses `PASS`, `FAIL`, `BLOCKED`, `NOT_RUN` or `NOT_APPLICABLE`, with a
+reason for every non-pass. A pass requires an observed expected result; source
+ancestry, a green build, an association file or a successful upload is not a
+substitute. Keep unit/component, live local, deployed-environment and physical
+signed-device results separate. Prior evidence retains its original revision;
+reuse requires an explicit equivalence assessment and its limits. A changed
+runtime, resolved profile or signed artifact requires the affected checks again.
+
+Any failed or unexecuted required functional row leaves acceptance incomplete.
+Continue authorized build/upload work needed to obtain a testable artifact,
+while reporting technical build/upload success separately from product
+acceptance. Record the blocker, owner and next check. Production/staging still
+serving an earlier revision remains deployment acceptance pending, even when
+the candidate passes locally. Do not replace a failure with a prediction that
+the next release works. Preserve failed attempts and resource cleanup evidence.
+
+Use this structure for each build, expanding the matrix above into individual
+production/staging and physical-device cases:
+
+```markdown
+# iOS build test notes: VERSION (BUILD)
+
+- Source/ref and staged changes:
+- Previous distributed build/source and receipt type:
+- Mobile/shared/config changes and required companion PRs:
+- Queue job / destination / IPA SHA-256:
+- Resolved nonsecret origins/trust / signed associations:
+- Test device/iOS version / fixture aliases:
+
+| Case / environment | Mobile + web/API revisions | Method | Expected / observed | Status | UTC / evidence / blocker owner and next action |
+| --- | --- | --- | --- | --- | --- |
+| Production QR parser / public preview | Pending | Pending | Pending | NOT_RUN | Pending |
+| Production QR approval / browser session | Pending | Pending | Pending | NOT_RUN | Pending |
+| Staging QR parser / public preview | Pending | Pending | Pending | NOT_RUN | Pending |
+| Staging QR approval / browser session | Pending | Pending | Pending | NOT_RUN | Pending |
+| Signed-device camera / cold-running handoff | Pending | Pending | Pending | NOT_RUN | Pending |
+| Sessions / billing / plugins / chat (separate rows per case) | Pending | Pending | Pending | NOT_RUN | Pending |
+
+- Artifact verification / upload receipt / store processing:
+- Functional acceptance and outstanding gates:
+- Cleanup and retained evidence:
+```
+
+Keep credentials, cookies, tokens, private polling material and full private
+environment files out of test notes, PRs and tester-facing release notes. Use
+nonsecret fixture aliases and redact QR/public request codes in shared evidence
+when they are unnecessary to establish the result. Tester-facing notes describe
+the included fixes and checks the tester needs to perform; this record holds
+the technical evidence and unresolved acceptance conditions.

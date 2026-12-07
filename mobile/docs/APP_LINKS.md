@@ -198,6 +198,10 @@ MFA/session checks or collection deadlines. Physical-device release acceptance
 also covers signed-app cold/running handoff and return to the original browser;
 unit tests and signing checks do not establish that result.
 
+Retain the actual outcomes for every iOS build in its
+[build test notes](LOCAL_RELEASE_RUNNER.md#ios-build-test-notes), with separate
+production, staging, supported-installed-build and signed-device results.
+
 1. Confirm the backend `BASE_URL` is a public HTTPS API origin already embedded
    in supported builds. Set the identities above on every replica and expose
    both well-known files on every embedded API host **before releasing a native
