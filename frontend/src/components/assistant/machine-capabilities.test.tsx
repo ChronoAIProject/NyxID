@@ -1,3 +1,4 @@
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
 vi.mock("@tanstack/react-router", () => ({
   useRouter: () => undefined,
@@ -126,7 +127,7 @@ describe("machine capability editor", () => {
   it("shows the recovery time or upgrade action, and a separate recovery error", () => {
     const deadline = "2026-10-16T02:43:26Z";
     const { rerender } = render(<MachineCapabilityForm machine={{ ...machine, revocation_pending: true, revocation_expires_at: deadline }} agentId="agent" />);
-    expect(screen.getByText(/They should stop by/)).toHaveTextContent(new Date(deadline).toLocaleString());
+    expect(screen.getByText(/They should stop by/)).toHaveTextContent(new Date(deadline).toLocaleString(getFormattingLocale()));
     rerender(<MachineCapabilityForm machine={{ ...machine, revocation_pending: true, revocation_diagnostic: "authority_timing_upgrade_required" }} agentId="agent" />);
     expect(screen.getByText(/Update and reconnect this machine to confirm permission changes/)).toBeInTheDocument();
     rerender(<MachineCapabilityForm machine={{ ...machine, revocation_pending: true, revocation_diagnostic: "revocation_deadline_invalid" }} agentId="agent" />);

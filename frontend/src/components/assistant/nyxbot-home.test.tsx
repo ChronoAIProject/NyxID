@@ -329,6 +329,6 @@ it("keeps the greeting at rest and presents aggregate activity on static roster 
   expect(container.querySelector('header [data-avatar-activity]')).not.toBeInTheDocument();
   expect(container.querySelector('header [data-avatar-state="idle"]')).toBeInTheDocument();
   expect(container.querySelector('li [data-avatar-activity="working"]')).toBeInTheDocument();
-  expect(screen.getByText("Running")).toBeVisible();
+  expect(screen.getByText("Working")).toBeVisible();
   expect(container.querySelector('li [data-avatar-renderer]')).not.toBeInTheDocument();
 });

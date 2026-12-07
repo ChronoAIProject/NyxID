@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
 import type { AvatarConfig } from "@/lib/assistant/agent-avatar-model";
 import { avatarPatch } from "@/schemas/agent-avatar";
@@ -128,10 +128,95 @@ export function useCreateNyxBotAgent() {
   return useAgentsMutation((body: AssistantAgentCreate) => nyxBotApi.createAgent(body));
 }
 
+function patchAgentRecord(agent: AssistantAgent, id: string, body: AssistantAgentUpdate): AssistantAgent {
+  if (agent.id !== id) return agent;
+  return {
+    ...agent,
+    ...(body.name !== undefined ? { name: body.name } : {}),
+    ...(body.display_name !== undefined ? { display_name: body.display_name.trim() || null } : {}),
+    ...(body.description !== undefined ? { description: body.description } : {}),
+    ...(body.persona !== undefined ? { persona: body.persona.trim() || null } : {}),
+    ...(body.voice_instructions !== undefined ? { voice_instructions: body.voice_instructions.trim() || null } : {}),
+    ...(body.model !== undefined ? { model: body.model.trim() || undefined } : {}),
+    ...(body.access_mode_override !== undefined ? { access_mode_override: body.access_mode_override } : {}),
+    ...(body.channel_checking_notice !== undefined ? { channel_checking_notice: body.channel_checking_notice } : {}),
+    ...(body.avatar !== undefined ? { avatar: body.avatar } : {}),
+  };
+}
+
+function patchGroupIdentity<T extends { id: string; name: string; display_name?: string | null }>(
+  agent: T,
+  id: string,
+  body: AssistantAgentUpdate,
+): T {
+  if (agent.id !== id) return agent;
+  return {
+    ...agent,
+    ...(body.name !== undefined ? { name: body.name } : {}),
+    ...(body.display_name !== undefined ? { display_name: body.display_name.trim() || null } : {}),
+  };
+}
+
+type CachedIdentity = { id: string; name: string; display_name?: string | null };
+
+/**
+ * Write one agent's confirmed change into the caches that hold a copy of it: the roster, its
+ * detail, the group list and group transcripts. Other caches under the same prefixes (machine
+ * access, operation scopes, group tasks) have different shapes and must not be patched.
+ */
+function patchAgentCaches(
+  client: QueryClient,
+  owner: string,
+  id: string,
+  patchAgent: (agent: AssistantAgent) => AssistantAgent,
+  patchIdentity: <T extends CachedIdentity>(agent: T) => T,
+) {
+  client.setQueryData<AssistantAgentList>(nyxBotQueryKeys.agents(owner), (data) =>
+    data && { ...data, agents: data.agents.map(patchAgent) });
+  client.setQueryData<AssistantAgentDetail>(nyxBotQueryKeys.agent(owner, id), (data) =>
+    data && { ...data, agent: patchAgent(data.agent) });
+  const groupsKey = [...nyxBotQueryKeys.root(owner), "groups"];
+  const patchGroup = (group: AssistantGroup): AssistantGroup => ({ ...group, members: group.members.map(patchIdentity) });
+  client.setQueryData<AssistantGroup[]>([...groupsKey, "list"], (data) => data?.map(patchGroup));
+  client.setQueriesData<AssistantGroupMessages>({ queryKey: [...groupsKey, "messages"] }, (data) =>
+    data && {
+      ...data,
+      group: patchGroup(data.group),
+      messages: data.messages.map((message) =>
+        message.agent ? { ...message, agent: patchIdentity(message.agent) } : message),
+    });
+}
+
 export function useUpdateNyxBotAgent() {
-  return useAgentsMutation(({ id, ...body }: AssistantAgentUpdate & { id: string }) =>
-    nyxBotApi.updateAgent(id, body),
-  );
+  const client = useQueryClient();
+  return useAgentOwnerMutation({
+    mutationFn: async ({ id, ...body }: AssistantAgentUpdate & { id: string }, guard) => {
+      const owner = useAuthStore.getState().user!.id;
+      await nyxBotApi.updateAgent(id, body, guard);
+      guard();
+      const agentsKey = nyxBotQueryKeys.agents(owner);
+      const groupsKey = [...nyxBotQueryKeys.root(owner), "groups"];
+      // Discard reads admitted before the write so they cannot restore stale profile values.
+      await Promise.all([
+        client.cancelQueries({ queryKey: agentsKey }),
+        client.cancelQueries({ queryKey: groupsKey }),
+      ]);
+      guard();
+      patchAgentCaches(
+        client,
+        owner,
+        id,
+        (agent) => patchAgentRecord(agent, id, body),
+        (agent) => patchGroupIdentity(agent, id, body),
+      );
+    },
+    onSettled: (owner) => Promise.all([
+      client.invalidateQueries({ queryKey: nyxBotQueryKeys.agents(owner) }),
+      client.invalidateQueries({ queryKey: [...nyxBotQueryKeys.root(owner), "groups"] }),
+      client.invalidateQueries({ queryKey: nyxBotQueryKeys.orgLimits(owner) }),
+      client.invalidateQueries({ queryKey: nyxBotQueryKeys.guestReadiness(owner) }),
+    ]),
+  });
 }
 
 /** Save (object) or clear (null) an agent's avatar; human-only PATCH. */
@@ -153,21 +238,7 @@ export function useUpdateAgentAvatar() {
       guard();
       const appearance = <T extends { id: string; avatar?: AvatarConfig | null }>(agent: T): T =>
         agent.id === id ? { ...agent, avatar: body.avatar } : agent;
-      client.setQueriesData<AssistantAgentList | AssistantAgentDetail>({ queryKey: agentsKey }, (data) => {
-        if (!data) return data;
-        return "agents" in data
-          ? { ...data, agents: data.agents.map(appearance) }
-          : { ...data, agent: appearance(data.agent) };
-      });
-      const groupAppearance = (group: AssistantGroup): AssistantGroup => ({ ...group, members: group.members.map(appearance) });
-      client.setQueriesData<AssistantGroup[] | AssistantGroupMessages>({ queryKey: groupsKey }, (data) => {
-        if (!data) return data;
-        return Array.isArray(data) ? data.map(groupAppearance) : {
-          ...data,
-          group: groupAppearance(data.group),
-          messages: data.messages.map((message) => ({ ...message, agent: message.agent ? appearance(message.agent) : message.agent })),
-        };
-      });
+      patchAgentCaches(client, owner, id, appearance, appearance);
     },
     onSettled: (owner) => Promise.all([
       client.invalidateQueries({ queryKey: nyxBotQueryKeys.agents(owner) }),

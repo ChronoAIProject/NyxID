@@ -1092,3 +1092,244 @@ async fn discord_2945_native_outage_is_isolated_from_meta_health() {
     }
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn discord_3176_native_health_reports_unstarted_gateway_activation_states() {
+    use crate::models::nyxbot_channel::{COLLECTION_NAME as CHANNELS, NyxbotChannel};
+
+    let db = crate::test_utils::connect_test_database("discord_3176_activation_states")
+        .await
+        .unwrap();
+    let bot = discord_bot();
+    db.collection::<ChannelBot>(crate::models::channel_bot::COLLECTION_NAME)
+        .insert_one(&bot)
+        .await
+        .unwrap();
+    let row: NyxbotChannel = bson::from_document(doc! {
+        "_id": "discord-channel", "user_id": &bot.user_id, "channel_bot_id": &bot.id,
+        "platform": "discord", "bot_label": "Bot", "transport": "gateway", "status": "active",
+        "route_api_key_id": "route", "binding_id": "binding", "gateway_channel_id": "remote",
+        "gateway_native_phase": "ready", "gateway_source": {"type": "discord", "bot_id": &bot.platform_bot_id},
+        "created_at": bson::DateTime::now(), "updated_at": bson::DateTime::now(),
+    })
+    .unwrap();
+    let channels = db.collection::<NyxbotChannel>(CHANNELS);
+    channels.insert_one(&row).await.unwrap();
+
+    for (state, expected_phrase) in [
+        ("capacity_exceeded", "capacity is full"),
+        ("not_selected", "did not select this bot"),
+        ("admissions_paused", "paused native Discord admissions"),
+        ("disabled", "intake is disabled"),
+        ("routing_required", "channel routing is required"),
+        ("provider_unavailable", "Discord provider is unavailable"),
+    ] {
+        channels
+            .update_one(
+                doc! {"_id": &row.id},
+                doc! {"$set": {"gateway_native_activation": state, "delivery_checked_at": bson::DateTime::now()}},
+            )
+            .await
+            .unwrap();
+        let intake = discord::load(&db, std::slice::from_ref(&bot))
+            .await
+            .unwrap()
+            .remove(&bot.id)
+            .unwrap();
+        assert_eq!(intake.receiving_side, "native_gateway", "{state}");
+        assert_eq!(intake.state, "not_started", "{state}");
+        assert_eq!(intake.block_reason, Some(state), "{state}");
+        assert_ne!(intake.code, Some(discord::NATIVE_UNCONFIRMED), "{state}");
+        let mut f = HealthFacts::for_bot(&bot, Utc::now(), true);
+        f.discord_intake = Some(intake);
+        let recommendation = recommend(&f);
+        assert_eq!(recommendation.action, "contact_admin", "{state}");
+        assert!(
+            recommendation.text.contains(expected_phrase),
+            "{state}: {}",
+            recommendation.text
+        );
+        assert!(
+            !recommendation
+                .text
+                .contains("no authenticated event is confirmed"),
+            "{state}: {}",
+            recommendation.text
+        );
+    }
+
+    // Returning to selected resumes normal unconfirmed/event-observed projection.
+    channels
+        .update_one(
+            doc! {"_id": &row.id},
+            doc! {"$set": {"gateway_native_activation": "selected"}},
+        )
+        .await
+        .unwrap();
+    let selected = discord::load(&db, std::slice::from_ref(&bot))
+        .await
+        .unwrap()
+        .remove(&bot.id)
+        .unwrap();
+    assert_eq!(selected.code, Some(discord::NATIVE_UNCONFIRMED));
+    assert!(selected.block_reason.is_none());
+
+    // A newer authenticated inbound supersedes an older paused check.
+    let older = bson::DateTime::from_chrono(Utc::now() - chrono::Duration::minutes(2));
+    let newer = bson::DateTime::from_chrono(Utc::now());
+    channels
+        .update_one(
+            doc! {"_id": &row.id},
+            doc! {"$set": {
+                "gateway_native_activation": "admissions_paused",
+                "delivery_checked_at": older,
+                "gateway_intake": {"binding_id": "binding", "handed_over_at": older, "last_inbound_at": newer},
+            }},
+        )
+        .await
+        .unwrap();
+    let resumed = discord::load(&db, std::slice::from_ref(&bot))
+        .await
+        .unwrap()
+        .remove(&bot.id)
+        .unwrap();
+    assert_eq!(resumed.state, "event_observed");
+    assert_eq!(resumed.code, None);
+
+    db.drop().await.unwrap();
+}
+
+#[test]
+fn discord_3176_native_health_ignores_stale_relay_failure_reasons() {
+    let mut f = facts("discord", "active");
+    f.gateway = true;
+    f.failure_reason = Some("discord_gateway_intents_required");
+    f.discord_intake = Some(discord::Intake {
+        receiving_side: "native_gateway",
+        state: "unconfirmed".into(),
+        code: Some(discord::NATIVE_UNCONFIRMED),
+        last_connection_failure: Some(discord::AttemptFailure {
+            code: "authentication_failed".into(),
+            at: "2026-12-01T00:00:00Z".into(),
+        }),
+        block_reason: None,
+        handed_over_at: Some("2026-12-01T00:00:00Z".into()),
+        last_inbound_at: None,
+    });
+    let with_attempt = recommend(&f);
+    assert_eq!(with_attempt.action, "contact_admin");
+    assert!(
+        with_attempt.text.contains("authentication_failed"),
+        "stale relay failure must not hide #3181 connection-failure advice: {}",
+        with_attempt.text
+    );
+
+    // A healthy native bot must not stay marked as needing attention due to a stale relay failure.
+    f.discord_intake = Some(discord::Intake {
+        receiving_side: "native_gateway",
+        state: "event_observed".into(),
+        code: None,
+        last_connection_failure: None,
+        block_reason: None,
+        handed_over_at: Some("2026-12-01T00:00:00Z".into()),
+        last_inbound_at: Some("2026-12-01T00:05:00Z".into()),
+    });
+    f.answer_delivery = Some(answer::Delivery {
+        state: answer::State::Confirmed,
+        reason: "platform_confirmed",
+        settled_at: Some(Utc::now()),
+    });
+    let healthy = recommend(&f);
+    assert_eq!(
+        healthy.action, "none",
+        "stale relay failure must not mark healthy native bot as needing attention: {:?}",
+        healthy
+    );
+
+    // Non-relay failure reasons (like wrong Event Webhooks URL) still surface on native bots.
+    f.failure_reason = Some("discord_event_webhooks_wrong_endpoint");
+    let wrong_endpoint = recommend(&f);
+    assert_eq!(wrong_endpoint.action, "verify");
+    assert!(wrong_endpoint.text.contains("Event Webhooks"));
+
+    // Relay bots still surface discord_gateway_* failure reasons.
+    f.gateway = false;
+    f.failure_reason = Some("discord_gateway_intents_required");
+    f.discord_intake = Some(discord::Intake {
+        receiving_side: "nyxid_relay",
+        state: "stopped".into(),
+        code: Some(discord::RELAY_STOPPED),
+        last_connection_failure: None,
+        block_reason: None,
+        handed_over_at: None,
+        last_inbound_at: None,
+    });
+    let relay = recommend(&f);
+    assert_eq!(relay.action, "verify");
+    assert!(
+        relay
+            .text
+            .contains("NyxID retries automatically within five minutes")
+    );
+}
+
+#[tokio::test]
+async fn discord_3176_health_surfaces_message_content_refusal_while_relay_flag_is_off() {
+    use crate::models::nyxbot_channel::{COLLECTION_NAME as CHANNELS, NyxbotChannel};
+
+    let db = crate::test_utils::connect_test_database("discord_3176_mc_relay_off")
+        .await
+        .unwrap();
+    let bot = discord_bot();
+    let interactions_bot = {
+        let mut other = discord_bot();
+        other.id = "interactions-only-bot".into();
+        other
+    };
+    db.collection::<ChannelBot>(crate::models::channel_bot::COLLECTION_NAME)
+        .insert_many([&bot, &interactions_bot])
+        .await
+        .unwrap();
+    let fallback: NyxbotChannel = bson::from_document(doc! {
+        "_id": "discord-fallback", "user_id": &bot.user_id, "channel_bot_id": &bot.id,
+        "platform": "discord", "bot_label": "Bot", "transport": "direct", "status": "active",
+        "route_api_key_id": "route",
+        "gateway_native_activation": crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED,
+        "created_at": bson::DateTime::now(), "updated_at": bson::DateTime::now(),
+    })
+    .unwrap();
+    db.collection::<NyxbotChannel>(CHANNELS)
+        .insert_one(&fallback)
+        .await
+        .unwrap();
+
+    // channel:discord-gateway is off (default).
+    let loaded = discord::load(&db, &[bot.clone(), interactions_bot.clone()])
+        .await
+        .unwrap();
+    let refused_intake = &loaded[&bot.id];
+    assert_eq!(
+        refused_intake.code,
+        Some(crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED)
+    );
+    let mut f = HealthFacts::for_bot(&bot, Utc::now(), false);
+    f.discord_intake = Some(refused_intake.clone());
+    let rec = recommend(&f);
+    assert_ne!(rec.action, "none", "bot must not report Healthy: {rec:?}");
+    assert!(
+        rec.text.contains("Message Content Intent")
+            && rec.text.contains("Privileged Gateway Intents"),
+        "{}",
+        rec.text
+    );
+
+    // Ordinary interactions-only bots with no Message Content refusal stay Healthy.
+    let plain = &loaded[&interactions_bot.id];
+    assert_eq!(plain.receiving_side, "interactions_only");
+    assert_eq!(plain.code, None);
+    let mut plain_facts = HealthFacts::for_bot(&interactions_bot, Utc::now(), false);
+    plain_facts.discord_intake = Some(plain.clone());
+    assert_eq!(recommend(&plain_facts).action, "none");
+
+    db.drop().await.unwrap();
+}

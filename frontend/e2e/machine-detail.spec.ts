@@ -123,11 +123,32 @@ for (const width of [1440, 320]) {
     await expect(page).toHaveURL(new RegExp(`machine=${machineId}`));
     const panel = detail(page);
     await expect(panel.getByRole("tab")).toHaveCount(7);
+    const surface = await panel.evaluate(element => {
+      const probe = document.createElement("span");
+      probe.style.backgroundColor = "var(--color-panel)";
+      element.append(probe);
+      const expected = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return { actual: getComputedStyle(element).backgroundColor, expected };
+    });
+    expect(surface.actual, "machine details use the solid panel surface").toBe(surface.expected);
+    const tabBounds = await panel.getByRole("tab").evaluateAll(elements => elements.map(element => {
+      const box = element.getBoundingClientRect();
+      return { left: box.left, right: box.right };
+    }));
+    for (let index = 1; index < tabBounds.length; index++) {
+      expect(tabBounds[index]!.left, "tab labels retain their widths without overlapping").toBeGreaterThanOrEqual(tabBounds[index - 1]!.right - 1);
+    }
     await expect(panel.getByRole("button", { name: "Back to machines", exact: true })).toHaveCount(0);
     await expect(panel.getByRole("button", { name: "Close", exact: true })).toHaveCount(1);
     for (const name of Object.keys(tabs) as (keyof typeof tabs)[]) {
       await selectTab(panel, name);
       await expect(panel.getByRole("tabpanel")).toBeVisible();
+      await expect.poll(async () => panel.getByRole("tablist", { name: "Machine detail sections" }).evaluate(list => {
+        const pill = list.querySelector("[data-tab-pill]")!.getBoundingClientRect();
+        const active = list.querySelector("[role=tab][aria-selected=true]")!.getBoundingClientRect();
+        return Math.max(Math.abs(pill.left - active.left), Math.abs(pill.width - active.width));
+      }), { message: "the selected pill stays aligned after the tab strip scrolls" }).toBeLessThan(1);
       if (name === "events") {
         await expect(panel.getByRole("combobox", { name: "Filter by agent" })).toBeVisible();
         await expect(panel.getByRole("heading", { name: "Lifecycle events" })).toBeVisible();

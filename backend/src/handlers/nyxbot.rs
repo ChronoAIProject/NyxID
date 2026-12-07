@@ -2748,7 +2748,10 @@ async fn channel_listing(state: &AppState, owner: &str, with_readiness: bool) ->
                 });
                 value["delivery_error"] = json!(intake.code);
                 value["delivery_reason"] = json!(advice.text);
-                if row.transport == "direct" {
+                if row.transport == "direct"
+                    && row.gateway_native_activation.as_deref()
+                        != Some(crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED)
+                {
                     value["gateway_fallback_reason"] = json!(
                         "NyxID relay selected; intake is not confirmed. Check channel health."
                     );
