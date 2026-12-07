@@ -848,7 +848,10 @@ before a fresh IDENTIFY or another native enrollment. The not-before boundary is
 persisted once using MongoDB server time. An unresolved delete has no automatic time escape.
 Old replica retirement can recover the captured native source identity from
 that guard. Drain completion atomically clears native source fields left behind
-by older flag-off writers. The relay resume checkpoint is cleared on successful adoption;
+by older flag-off writers and clears `gateway_native_draining` to `relay_ready`
+on any active direct channel for the same bot (such as a bot relinked during the
+drain after unlink). The relay resume checkpoint and any stale `discord_gateway_*`
+`diagnostics.failure_reason` are cleared on successful adoption;
 refused setup retains its checkpoint. Transfers still have an ingress gap:
 NyxID does not transfer Discord session/resume state to CMA.
 
@@ -906,18 +909,23 @@ acceptance. The channel-agent API and bot settings retain these fields and add
 `gateway_next_retry_at` (last attempt plus 23 hours; a legacy fallback without
 an attempt timestamp is already eligible from its fallback time)
 and `gateway_retry_available_at` (last attempt plus ten minutes), plus a plain
-`gateway_fallback_reason`. The automatic
+`gateway_fallback_reason` (preserving the Message Content Intent setup guidance
+when `gateway_native_activation` is `discord_message_content_required`). The automatic
 time is an eligibility time, not a guarantee: the flag must remain enabled,
-the owner must be verified, the bot must be idle, and the bounded sweep rotates
-among eligible channels.
+the bot must be idle, and the bounded sweep rotates among eligible channels.
+Discord sweep retries do not require a verified owner (so unverified personal
+and organization-specialist bots can recover automatically); non-Discord
+platforms still require a verified owner.
 
-An owner can use **Retry native gateway now** in the channel bot list or agent
-details, or ask NyxBot to call `nyxid__retry_channel_gateway`. The first-party
+An owner or live organization admin can use **Retry native gateway now** in the
+channel bot list or agent details, or ask NyxBot to call `nyxid__retry_channel_gateway`. The first-party
 human REST action is `POST /api/v1/assistant/nyxagent/channels/{id}/retry-native-gateway`.
 The tool is NyxBot-only (no guests/specialists) and follows the existing
-channel-management access-mode confirmation. Both paths require the linking
-owner's live org-admin authority, the existing gateway flag, an active verified
-Discord channel on direct transport, and no answer in progress. A timestamp CAS
+channel-management access-mode confirmation. Both paths require live write
+authority (personal owner or live org-admin authority), the existing gateway flag,
+an active Discord channel on direct transport, and no answer in progress; owner
+verification is not required because retrying native intake grants no sender
+authority. A timestamp CAS
 coordinates with the sweep and enforces ten minutes between attempts, including
 connect-time attempts; a pending preparation cannot be replaced. Retry reuses
 source verification, preparation, release/drain and build-beside-then-swap. A

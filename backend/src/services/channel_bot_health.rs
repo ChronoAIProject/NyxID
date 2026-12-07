@@ -454,19 +454,34 @@ pub fn recommend(facts: &HealthFacts<'_>) -> Recommendation {
     recommend_with_gateway_failure(facts, None)
 }
 
+pub(crate) fn is_stale_native_discord_relay_failure(facts: &HealthFacts<'_>) -> bool {
+    facts
+        .failure_reason
+        .is_some_and(|reason| reason.starts_with("discord_gateway_"))
+        && facts
+            .discord_intake
+            .as_ref()
+            .is_some_and(|intake| intake.receiving_side == "native_gateway")
+}
+
+pub(crate) fn effective_failure_reason<'a>(facts: &HealthFacts<'a>) -> Option<&'a str> {
+    if is_stale_native_discord_relay_failure(facts) {
+        return None;
+    }
+    facts.failure_reason
+}
+
 pub(crate) fn recommend_with_gateway_failure(
     facts: &HealthFacts<'_>,
     failure: Option<&str>,
 ) -> Recommendation {
+    let failure_reason = effective_failure_reason(facts);
     // A current failed setup prevents every new message. Old delivery errors
     // cannot explain that failure. Retain genuine bot credential faults first.
     if let Some(code) = failure.filter(|code| {
         !super::assistant_wake_service::text::gateway_error_guidance(code).is_empty()
     }) {
-        if let Some(found) = facts
-            .failure_reason
-            .and_then(|reason| for_code(reason, facts, false))
-        {
+        if let Some(found) = failure_reason.and_then(|reason| for_code(reason, facts, false)) {
             return found;
         }
         if facts.status == "failed" {
@@ -491,7 +506,7 @@ pub(crate) fn recommend_with_gateway_failure(
         recommendation.cause = Some(code.to_owned());
         return recommendation;
     }
-    if let Some(code) = facts.failure_reason
+    if let Some(code) = failure_reason
         && let Some(found) = for_code(code, facts, false)
         && matches!(
             code,
@@ -504,9 +519,7 @@ pub(crate) fn recommend_with_gateway_failure(
     {
         return found;
     }
-    if let Some(code) = facts
-        .failure_reason
-        .filter(|code| code.starts_with("discord_"))
+    if let Some(code) = failure_reason.filter(|code| code.starts_with("discord_"))
         && let Some(found) = for_code(code, facts, false)
     {
         return found;
@@ -514,7 +527,7 @@ pub(crate) fn recommend_with_gateway_failure(
     if let Some(advice) = facts.discord_intake.as_ref().and_then(discord::advice) {
         return advice;
     }
-    if facts.failure_reason == Some(codes::NATIVE_RELAY_CONFLICT) {
+    if failure_reason == Some(codes::NATIVE_RELAY_CONFLICT) {
         return for_code(codes::NATIVE_RELAY_CONFLICT, facts, false).expect("mapped code");
     }
     match facts.thread_reason {
@@ -590,14 +603,11 @@ pub(crate) fn recommend_with_gateway_failure(
             return advice("gateway", "This bot is delivered through the Agent Event Gateway; check the NyxBot channel's status there.".into());
         }
     }
-    if facts.failure_reason == Some(codes::BILLING_SUSPENDED) && is_x(facts.platform) {
+    if failure_reason == Some(codes::BILLING_SUSPENDED) && is_x(facts.platform) {
         return super::channel_inbound_diagnostics::recommendation("x_billing_refused")
             .expect("mapped code");
     }
-    if let Some(found) = facts
-        .failure_reason
-        .and_then(|code| for_code(code, facts, false))
-    {
+    if let Some(found) = failure_reason.and_then(|code| for_code(code, facts, false)) {
         return found;
     }
     let inbound_code = facts.inbound_outcome.map(|o| o.code.as_str());
@@ -1033,7 +1043,7 @@ pub async fn setup_evidence(
         "last_outbound_attempt_at": d.last_outbound_at.map(|t| t.to_rfc3339()),
         "last_outbound_error": d.last_outbound_error.as_ref().map(|e| json!({"code": e.code, "reason": e.reason, "thread_reason": e.thread_reason, "at": e.at.to_rfc3339()})),
         "last_outbound_notice": d.last_outbound_notice.as_ref().map(|e| json!({"code": e.code, "reason": e.reason, "thread_reason": e.thread_reason, "at": e.at.to_rfc3339()})),
-        "failure_reason": d.failure_reason,
+        "failure_reason": effective_failure_reason(&facts),
         "last_inbound_outcome": d.last_inbound_outcome.as_ref().map(|o| json!({"code":o.code,"at":o.at.to_rfc3339()})),
         "inbound_outcomes": d.inbound_outcomes.iter().map(|(code,c)| (code.clone(),json!({"count":c.count,"at":c.at.to_rfc3339()}))).collect::<serde_json::Map<_,_>>(),
         "receive_limitations": if is_x(&bot.platform) {Some(super::channel_inbound_diagnostics::CAPABILITY)} else {None},
