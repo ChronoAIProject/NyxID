@@ -833,7 +833,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route(
             "/{key_id}/operations/{service_id}",
-            put(handlers::api_keys::set_key_operations),
+            put(handlers::api_keys::set_key_operations_http),
         )
         .route(
             "/{key_id}/bindings",
@@ -3336,7 +3336,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route(
             "/nyxagent/agents/{id}/guest-operations/{service_id}",
-            axum::routing::put(handlers::assistant_team::set_guest_operations),
+            axum::routing::put(handlers::assistant_team::set_guest_operations_http),
         )
         .route(
             "/nyxagent/agents/{id}/operations",
@@ -3344,7 +3344,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route(
             "/nyxagent/agents/{id}/operations/{service_id}",
-            axum::routing::put(handlers::assistant_team::set_agent_operations),
+            axum::routing::put(handlers::assistant_team::set_agent_operations_http),
         )
         .route(
             "/nyxagent/agents/{id}/grants",

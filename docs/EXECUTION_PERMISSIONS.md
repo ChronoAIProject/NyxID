@@ -1450,7 +1450,15 @@ allowed. A confirmed native side part commits its receipt and promotes the
 occurrence to version 6 atomically. Workers that lease versions 4 and 5 skip the
 promoted occurrence. A remaining side part requires the event's side-message
 capability. A confirmed legacy prefix keeps its version, plan and event-reply
-route. Receipts are text-only; attachments remain accessible in the web thread.
+route. On non-native channels, deliverable tool images (`chat_tool_image`,
+excluding `chat_delivery: false` computer-use captures) precede the reply text
+using `nyxbot_image_deliveries_v2` claims under live receipt authority and the
+canonical audience key, reusing the `event` recovery source variant; any
+image-failure notice is pinned in `ResultPreparation.notice` so multipart text
+retries keep a stable fingerprint, while non-image attachments and
+`chat_delivery: false` captures remain in the web thread. Native gateway
+receipts cannot carry relay images and append the standard image-failure note
+when a deliverable tool image is present.
 Expired/refused/unknown delivery is recovered through authenticated web history.
 Terminal outbox metadata is retained for at most 24 hours; TTL is cleanup only.
 

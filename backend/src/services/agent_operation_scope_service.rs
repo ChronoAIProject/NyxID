@@ -449,6 +449,50 @@ enum EndpointChoice<'a> {
     ReadOnly(Option<&'a AgentOperationScope>),
 }
 
+/// Parse closed operation-scope input for HTTP and tool boundaries, refusing
+/// any unenforced field (such as `inputs` placed inside `rules[]`) with HTTP 400.
+pub fn parse_selection_value(value: serde_json::Value) -> AppResult<OperationSelection> {
+    if let Some(rules) = value.get("rules").and_then(serde_json::Value::as_array) {
+        for (index, item) in rules.iter().enumerate() {
+            if let Some(fields) = item.as_object() {
+                if fields.contains_key("inputs") {
+                    return Err(ScopeReason::InputsInvalid.invalid(format!(
+                        "selection.rules[{index}].inputs is not enforced: input limits are only supported on selected endpoint IDs, not explicit rules."
+                    )));
+                }
+                if fields.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "method" | "path_template" | "target_id" | "path_parameter_constraints"
+                    )
+                }) {
+                    return Err(ScopeReason::RulesInvalid.invalid(format!(
+                        "selection.rules[{index}] contains an unsupported field that would not be enforced; explicit rules only accept method and path_template."
+                    )));
+                }
+            }
+        }
+    }
+    serde_json::from_value(value).map_err(|error| {
+        let text = error.to_string();
+        if text.contains("unknown field") {
+            ScopeReason::ArgumentsInvalid.invalid(
+                "Operation selection contains an unsupported field that would not be enforced.",
+            )
+        } else {
+            ScopeReason::ArgumentsInvalid.invalid("Invalid operation selection.")
+        }
+    })
+}
+
+pub fn parse_selection_json(
+    payload: Result<axum::Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> AppResult<OperationSelection> {
+    let axum::Json(value) = payload
+        .map_err(|_| ScopeReason::ArgumentsInvalid.invalid("Request body must be valid JSON."))?;
+    parse_selection_value(value)
+}
+
 async fn compile_for(
     db: &Database,
     holder: &Holder<'_>,
@@ -475,10 +519,12 @@ async fn compile_for(
         );
     }
     if input.all_operations {
-        if !input.endpoint_ids.is_empty() || !input.rules.is_empty() {
-            return Err(
-                ScopeReason::SelectionMixed.invalid("All operations cannot include a selection")
-            );
+        if !input.endpoint_ids.is_empty() || !input.rules.is_empty() || !input.inputs.is_empty() {
+            return Err(ScopeReason::SelectionMixed.invalid(if !input.inputs.is_empty() {
+                "All operations cannot include input limits because input limits are only enforced on selected endpoint IDs"
+            } else {
+                "All operations cannot include a selection"
+            }));
         }
         return Ok(None);
     }
