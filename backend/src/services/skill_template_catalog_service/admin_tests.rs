@@ -168,7 +168,7 @@ async fn human_review_attestation_staging_cas_atomic_featured_and_redaction() {
     // The active registry has none of the production seed pins, as on staging.
     // This is a real anonymous HTTP 404, not a seeded verified projection.
     reconcile_now(&db, Reconcile { slug: None }).await.unwrap();
-    assert_eq!(db.collection::<SkillTemplateEntry>(COLLECTION_NAME).count_documents(doc! {"source.kind":"skill","status":"draft","reconcile.mechanical.state":"unavailable","projection":null}).await.unwrap(),4);
+    assert_eq!(db.collection::<SkillTemplateEntry>(COLLECTION_NAME).count_documents(doc! {"source.kind":"skill","status":"draft","reconcile.mechanical.state":"unavailable","projection":null}).await.unwrap(),11);
     assert!(view::list(&db).await.unwrap().is_empty());
     let row=set(&db,slug,&actor,update(json!({"expected_revision":0,"source":{"kind":"skill","id":skill_id,"version":version},"curated":presentation(0,false),"review":explicit_review(false),"expect_member_versions":{"30000000-0000-4000-8000-000000000003":"1.0"}}))).await.unwrap();
     assert_eq!(row["source"]["skill_id"], skill_id.as_str());
@@ -177,7 +177,7 @@ async fn human_review_attestation_staging_cas_atomic_featured_and_redaction() {
     db.collection::<bson::Document>(
         crate::services::assistant_access_policy::MIGRATIONS_COLLECTION_NAME,
     )
-    .delete_one(doc! {"_id":"skill-template-catalog-v1"})
+    .delete_one(doc! {"_id":"skill-template-catalog-v2"})
     .await
     .unwrap();
     super::seed_if_needed(&db).await.unwrap();
