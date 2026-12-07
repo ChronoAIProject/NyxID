@@ -31,6 +31,9 @@ class Socket {
   message(value: unknown) {
     this.onmessage?.({ data: JSON.stringify(value) });
   }
+  lastControl() {
+    return JSON.parse(this.send.mock.lastCall![0]) as { type: string; request_id: string; note?: string };
+  }
 }
 beforeEach(() => {
   contexts.mockReturnValue({ data: [], isError: false });
@@ -100,9 +103,13 @@ it("watches, requests control, protects owner input, and hands back with a note"
   fireEvent.keyDown(canvas, { key: "x" });
   expect(socket.send).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Take control" }));
-  expect(JSON.parse(socket.send.mock.lastCall![0])).toEqual({
+  expect(socket.lastControl()).toEqual({
     type: "take_control",
+    request_id: expect.any(String),
   });
+  expect(screen.getByRole("button", { name: "Taking control…" })).toBeDisabled();
+  act(() => socket.message({ type: "state", controller: "agent", controls: false }));
+  expect(screen.getByRole("button", { name: "Taking control…" })).toBeDisabled();
   act(() =>
     socket.message({ type: "state", controller: "owner", controls: true }),
   );
@@ -120,21 +127,93 @@ it("watches, requests control, protects owner input, and hands back with a note"
       screen.getByRole("button", { name: "Hand back" }).closest("form")!,
     ),
   );
-  expect(JSON.parse(socket.send.mock.lastCall![0])).toEqual({
+  expect(socket.lastControl()).toEqual({
     type: "hand_back",
     note: "logged in",
+    request_id: expect.any(String),
   });
+  expect(screen.getByRole("button", { name: "Handing back control…" })).toBeDisabled();
   act(() =>
     socket.message({ type: "state", controller: "agent", controls: false }),
   );
   const sent = socket.send.mock.calls.length;
   fireEvent.keyDown(canvas, { key: "x" });
   expect(socket.send).toHaveBeenCalledTimes(sent);
-  fireEvent.click(screen.getByRole("button", { name: "Stop" }));
-  expect(JSON.parse(socket.send.mock.lastCall![0])).toEqual({ type: "stop" });
+  expect(screen.getByText("Desktop control handed back.")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Stop agent" }));
+  expect(socket.lastControl()).toEqual({ type: "stop", request_id: expect.any(String) });
   view.unmount();
   expect(socket.close).toHaveBeenCalledOnce();
 });
+it("waits for the matching control result, retains failed hand-back notes, and keeps control after Stop", async () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  const state = (controller: string, controls: boolean) => act(() => socket.message({ type: "state", controller, controls }));
+  const result = (action: string, requestId: string, ok: boolean, message?: string) => act(() =>
+    socket.message({ type: "control_result", request_id: requestId, action, ok, message }),
+  );
+  act(() => socket.message({ type: "connected", session_id: "id", controller: "agent", control_results: true }));
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  const take = socket.lastControl();
+  fireEvent.click(screen.getByRole("button", { name: "Taking control…" }));
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  state("owner", true);
+  result("take_control", "stale", true);
+  expect(screen.getByRole("button", { name: "Taking control…" })).toBeDisabled();
+  result("take_control", take.request_id, true);
+  expect(screen.getByText("You have desktop control.")).toBeVisible();
+
+  const note = screen.getByLabelText("Hand-back note");
+  fireEvent.change(note, { target: { value: "keep this note" } });
+  await act(async () => fireEvent.submit(note.closest("form")!));
+  const failedHandBack = socket.lastControl();
+  fireEvent.click(screen.getByRole("button", { name: "Stop agent" }));
+  const stop = socket.lastControl();
+  result("hand_back", failedHandBack.request_id, false, "Hand back was refused.");
+  expect(screen.getByRole("alert")).toHaveTextContent("Hand back was refused.");
+  state("owner", true);
+  expect(screen.getByRole("button", { name: "Stopping agent…" })).toBeDisabled();
+  result("stop", stop.request_id, true);
+  expect(screen.getByText("Stop request accepted.")).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent("Hand back was refused.");
+  expect(screen.getByText("You are in control")).toBeInTheDocument();
+  expect(note).toHaveValue("keep this note");
+
+  await act(async () => fireEvent.submit(note.closest("form")!));
+  const handBack = socket.lastControl();
+  expect(handBack.note).toBe("keep this note");
+  state("agent", false);
+  expect(screen.getByRole("button", { name: "Handing back control…" })).toBeDisabled();
+  result("hand_back", failedHandBack.request_id, true);
+  expect(screen.getByRole("button", { name: "Handing back control…" })).toBeDisabled();
+  result("hand_back", handBack.request_id, true);
+  expect(screen.getByText("Desktop control handed back.")).toBeVisible();
+  state("owner", true);
+  expect(screen.getByLabelText("Hand-back note")).toHaveValue("");
+});
+
+it("times out unconfirmed legacy Stop and clears pending actions when the socket is replaced", () => {
+  vi.useFakeTimers();
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() => socket.message({ type: "connected", session_id: "id", controller: "agent" }));
+  fireEvent.click(screen.getByRole("button", { name: "Stop agent" }));
+  act(() => socket.message({ type: "state", controller: "agent", controls: false }));
+  expect(screen.getByRole("button", { name: "Stopping agent…" })).toBeDisabled();
+  act(() => vi.advanceTimersByTime(15_000));
+  expect(screen.getByRole("alert")).toHaveTextContent("Stop confirmation timed out");
+  expect(screen.queryByText("Stop request accepted.")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Stop agent" }));
+  act(() => socket.onclose?.());
+  expect(screen.getByText(/desktop disconnected before confirmation/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+  const next = Socket.instances[1]!;
+  act(() => next.message({ type: "connected", session_id: "next", controller: "agent" }));
+  act(() => vi.advanceTimersByTime(15_000));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Stop agent" })).toBeEnabled();
+});
+
 it("clears authority after disconnect and reconnects with a fresh socket", () => {
   render(<MachineDesktopPanel nodeId="node" />);
   const socket = Socket.instances[0]!;
@@ -185,7 +264,11 @@ it("sends touch keyboard input only under owner control and retains text while t
   fireEvent.keyDown(canvas, { key: "Escape" });
   expect(sentInput()).toEqual({ tool: "press_key", arguments: { key: "ESC" } });
   fireEvent.keyDown(canvas, { key: "Escape", altKey: true, shiftKey: true });
-  expect(JSON.parse(socket.send.mock.lastCall![0])).toEqual({ type: "hand_back" });
+  expect(socket.lastControl()).toEqual({ type: "hand_back", request_id: expect.any(String) });
+  const sent = socket.send.mock.calls.length;
+  fireEvent.keyDown(canvas, { key: "Escape", altKey: true, shiftKey: true });
+  fireEvent.keyDown(canvas, { key: "ArrowLeft" });
+  expect(socket.send).toHaveBeenCalledTimes(sent);
   act(() => socket.message({ type: "state", controller: "agent", controls: false }));
   expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
 });
@@ -263,9 +346,10 @@ it("remembers a collapsed strip per conversation and keeps its Stop control", ()
     "false",
   );
   expect(screen.getByLabelText(/Machine screen/)).not.toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "Stop" }));
-  expect(JSON.parse(Socket.instances[0]!.send.mock.lastCall![0])).toEqual({
+  fireEvent.click(screen.getByRole("button", { name: "Stop agent" }));
+  expect(Socket.instances[0]!.lastControl()).toEqual({
     type: "stop",
+    request_id: expect.any(String),
   });
   view.unmount();
   const reopened = render(

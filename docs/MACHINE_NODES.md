@@ -673,7 +673,13 @@ logging to a website and then hand back the control to nyxbot".
     panel drive the machine.
   - **Hand back** returns control to the agent, with an optional note (e.g.
     "logged in").
-  - **Stop** stops the agent's turn (existing Stop).
+  - **Stop agent** requests cancellation of the linked agent turn, or agent
+    activity on the machine when the desktop is standalone. **Hand back** is
+    the control for returning ownership.
+  - The web viewer shows when a control request is in progress and whether the
+    server confirms it. A disconnect or timeout leaves the result unconfirmed.
+    Hand-back confirmation follows the node and server ownership update. The
+    watch that resumes a waiting turn runs independently.
 
 **Agent asks for the owner (handoff)**
 - **The request.** A new tool, `nyx__machine_request_control {machine, reason}`,

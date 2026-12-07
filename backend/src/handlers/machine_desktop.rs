@@ -594,6 +594,7 @@ async fn relay(
             "viewer_id":viewer,
             "display":row.display,"session_id":row.session_id,
             "controller":row.status,
+            "control_results":true,
             "reason":row.reason
         }),
     )
@@ -734,6 +735,13 @@ async fn relay(
                         let Ok(input) = serde_json::from_str::<Value>(&text) else {
                             break;
                         };
+                        let action = input["type"].as_str();
+                        let is_control = matches!(action, Some("take_control" | "hand_back" | "stop"));
+                        let request_id = input["request_id"].as_str().filter(|id| {
+                            is_control && !id.is_empty() && id.len() <= 64 && id.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+                            })
+                        });
                         let result: AppResult<()> = async {
                             authorized_message(
                                 &state,
@@ -744,7 +752,7 @@ async fn relay(
                             )
                             .await?;
                             authority.fresh().await?;
-                            match input["type"].as_str() {
+                            match action {
                                 Some("refresh_frame") => {
                                     if last_refresh.elapsed() >= Duration::from_secs(1) {
                                         authority.command(
@@ -812,7 +820,7 @@ async fn relay(
                                     row = desktop::returned(&state.db, &row).await?;
                                     controls = false;
                                     audit(&state, &row, "agent_control");
-                                    super::nyxbot::process_watches(&state).await?;
+                                    // The desktop change wakes the matching thread in the live dispatcher.
                                 }
                                 Some("stop") => {
                                     stop(&state, &row).await?;
@@ -822,20 +830,47 @@ async fn relay(
                             Ok(())
                         }
                         .await;
-                        let value = match result {
-                            Ok(()) => json!({
-                                "type":"state",
-                                "controller":row.status,
-                                "controls":controls,
-                                "reason":row.reason
-                            }),
-                            Err(AppError::ValidationError(message)) => json!({
-                                "type":"error", "message":message
-                            }),
-                            Err(_) => json!({
-                                "type":"error",
-                                "message":"The control change could not finish. Refresh the panel and try again; the agent remains paused during an incomplete takeover."
-                            }),
+                        let (ok, message) = match result {
+                            Ok(()) => {
+                                if !send_json(&mut socket, json!({
+                                    "type":"state",
+                                    "controller":row.status,
+                                    "controls":controls,
+                                    "reason":row.reason
+                                })).await {
+                                    break;
+                                }
+                                (true, None)
+                            }
+                            Err(error) => {
+                                if is_control {
+                                    tracing::debug!(
+                                        action,
+                                        error_code = error.error_code(),
+                                        "Desktop control action failed"
+                                    );
+                                }
+                                let message = match error {
+                                    AppError::ValidationError(message) => Some(message),
+                                    _ if request_id.is_none() => Some("The control change could not finish. Refresh the panel and try again; the agent remains paused during an incomplete takeover.".into()),
+                                    _ => None,
+                                };
+                                (false, message)
+                            }
+                        };
+                        let value = if let Some(request_id) = request_id {
+                            let mut result = json!({
+                                "type":"control_result", "request_id":request_id,
+                                "action":action, "ok":ok
+                            });
+                            if let Some(message) = message {
+                                result["message"] = json!(message);
+                            }
+                            result
+                        } else if let Some(message) = message {
+                            json!({"type":"error", "message":message})
+                        } else {
+                            continue;
                         };
                         if !send_json(&mut socket, value).await {
                             break;
@@ -1094,6 +1129,7 @@ mod tests {
     #[tokio::test]
     async fn machine_desktop_full_router_cookie_upgrade_relays_legacy_frames() {
         use crate::services::{machine_integration_tests as machines, token_service};
+        use futures::SinkExt;
         use tokio_tungstenite::tungstenite::Message as ClientMessage;
 
         let mut f = Box::pin(
@@ -1164,6 +1200,7 @@ mod tests {
             .unwrap();
         let connected: Value = serde_json::from_str(connected.to_text().unwrap()).unwrap();
         assert_eq!(connected["type"], "connected");
+        assert_eq!(connected["control_results"], true);
         let open = tokio::time::timeout(Duration::from_secs(5), requests.recv())
             .await
             .unwrap()
@@ -1195,6 +1232,49 @@ mod tests {
         })
         .await
         .unwrap();
+        for (action, request_id, ok, expected_controller) in [
+            ("hand_back", "desktop-1", false, None),
+            ("take_control", "desktop-2", true, Some("owner")),
+            ("stop", "desktop-3", true, Some("owner")),
+            ("hand_back", "desktop-4", true, Some("agent")),
+        ] {
+            socket
+                .send(ClientMessage::Text(
+                    json!({"type":action, "request_id":request_id})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut controller = None;
+                loop {
+                    let message = socket.next().await.unwrap().unwrap();
+                    let ClientMessage::Text(text) = message else {
+                        continue;
+                    };
+                    let value: Value = serde_json::from_str(&text).unwrap();
+                    match value["type"].as_str() {
+                        Some("state") => {
+                            controller = value["controller"].as_str().map(str::to_owned)
+                        }
+                        Some("control_result") => {
+                            assert_eq!(value["request_id"], request_id);
+                            assert_eq!(value["action"], action);
+                            assert_eq!(value["ok"], ok);
+                            assert!(value.get("message").is_none());
+                            if let Some(expected) = expected_controller {
+                                assert_eq!(controller.as_deref(), Some(expected));
+                            }
+                            break;
+                        }
+                        other => panic!("Unexpected desktop message type: {other:?}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
         let _ = socket.close(None).await;
         server.abort();
         peer.abort();

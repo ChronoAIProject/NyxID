@@ -50,6 +50,45 @@ const STATUS_DOT: Record<DesktopStatus, string> = {
   offline: "bg-destructive",
 };
 
+const CONTROL_COPY = {
+  take_control: {
+    pending: "Taking control…",
+    confirmed: "You have desktop control.",
+    failed: "Could not take desktop control.",
+    timedOut: "Taking control timed out. Check the desktop before trying again.",
+  },
+  hand_back: {
+    pending: "Handing back control…",
+    confirmed: "Desktop control handed back.",
+    failed: "Could not hand back desktop control.",
+    timedOut: "Handing back control timed out. Check the desktop before trying again.",
+  },
+  stop: {
+    pending: "Stopping agent…",
+    confirmed: "Stop request accepted.",
+    failed: "Stop request failed.",
+    timedOut: "Stop confirmation timed out. Check the agent before trying again.",
+  },
+} as const;
+
+type ControlAction = keyof typeof CONTROL_COPY;
+type ControlRequest = {
+  readonly id: string;
+  readonly timeout: number;
+  readonly startedUnderOwnerControl: boolean;
+};
+type ControlFeedback = {
+  readonly status: "confirmed" | "error";
+  readonly message: string;
+  readonly detail?: string;
+};
+type DesktopFeedback = Partial<Record<"ownership" | "stop" | "connection", ControlFeedback>>;
+const CONTROL_TIMEOUT_MS = 15_000;
+const LEGACY_CONTROL_ERRORS = new Map<string, ControlAction>([
+  ["Hand-back note is too long", "hand_back"],
+  ["No agent turn is linked to this desktop. Take control to pause work in this context.", "stop"],
+]);
+
 function StatusDot({ status, label, pulse = false }: { readonly status: DesktopStatus; readonly label: string; readonly pulse?: boolean }) {
   useUiTranslation();
   return (
@@ -127,6 +166,8 @@ export function MachineDesktopPanel({
   const canvas = useRef<HTMLCanvasElement>(null);
   const panel = useRef<HTMLElement>(null);
   const socket = useRef<WebSocket | null>(null);
+  const controlRequests = useRef(new Map<ControlAction, ControlRequest>());
+  const controlRequestSequence = useRef(0);
   const session = useRef("");
   const sequence = useRef(0n);
   const lastMove = useRef(0);
@@ -148,6 +189,9 @@ export function MachineDesktopPanel({
   const [connected, setConnected] = useState(false);
   const [controls, setControls] = useState(false);
   const [controller, setController] = useState("agent");
+  const [pendingControls, setPendingControls] = useState<readonly ControlAction[]>([]);
+  const [controlFeedback, setControlFeedback] = useState<DesktopFeedback>({});
+  const [handBackConfirmation, setHandBackConfirmation] = useState<string>();
   const [action, setAction] = useState("");
   const [error, setError] = useState<string>();
   const [stalled, setStalled] = useState(false);
@@ -191,10 +235,54 @@ export function MachineDesktopPanel({
     onStatus?.(status);
   }, [onStatus, status]);
   const contexts = useMachineContexts(nodeId);
-  const control = useCallback((type: string, note?: string) => {
-    if (socket.current?.readyState === WebSocket.OPEN)
-      socket.current.send(JSON.stringify({ type, note }));
+  const finishControl = useCallback((type: ControlAction, id: string, feedback: ControlFeedback) => {
+    const request = controlRequests.current.get(type);
+    if (request?.id !== id) return;
+    window.clearTimeout(request.timeout);
+    controlRequests.current.delete(type);
+    setPendingControls([...controlRequests.current.keys()]);
+    setControlFeedback((current) => ({ ...current, [type === "stop" ? "stop" : "ownership"]: feedback }));
+    if (type === "hand_back" && feedback.status === "confirmed") setHandBackConfirmation(id);
   }, []);
+  const clearControlRequests = useCallback(() => {
+    const requests = controlRequests.current;
+    const hadPending = requests.size > 0;
+    for (const request of requests.values()) window.clearTimeout(request.timeout);
+    requests.clear();
+    return hadPending;
+  }, []);
+  const control = useCallback((type: ControlAction, note?: string) => {
+    const requests = controlRequests.current;
+    const ownerControlPending = requests.has("take_control") || requests.has("hand_back");
+    if (requests.has(type) || (type !== "stop" && ownerControlPending)) return;
+    const ws = socket.current;
+    if (ws?.readyState !== WebSocket.OPEN || !session.current) {
+      setControlFeedback((current) => ({
+        ...current,
+        connection: {
+          status: "error",
+          message: "Reconnect before trying this desktop action again.",
+        },
+      }));
+      return;
+    }
+    const id = String(++controlRequestSequence.current);
+    const timeout = window.setTimeout(() => finishControl(type, id, {
+      status: "error",
+      message: CONTROL_COPY[type].timedOut,
+    }), CONTROL_TIMEOUT_MS);
+    requests.set(type, { id, timeout, startedUnderOwnerControl: controls });
+    setPendingControls([...requests.keys()]);
+    setControlFeedback((current) => ({ ...current, [type === "stop" ? "stop" : "ownership"]: undefined }));
+    try {
+      ws.send(JSON.stringify({ type, note, request_id: id }));
+    } catch {
+      finishControl(type, id, {
+        status: "error",
+        message: "Could not send the desktop action. Reconnect and try again.",
+      });
+    }
+  }, [controls, finishControl]);
   useEffect(() => {
     if (!connected || !controls) return;
     const releaseControl = (event: KeyboardEvent) => {
@@ -209,8 +297,11 @@ export function MachineDesktopPanel({
   useEffect(() => {
     const target = canvas.current;
     setConnected(false);
+    setControls(false);
     setError(undefined);
     setStalled(false);
+    setPendingControls([]);
+    setControlFeedback({});
     const ws = new WebSocket(
       desktopUrl(nodeId, conversationId, display, contextId),
     );
@@ -220,6 +311,7 @@ export function MachineDesktopPanel({
     ws.binaryType = "arraybuffer";
     socket.current = ws;
     let disposed = false;
+    let supportsControlResults = false;
     let lastFrame = 0n;
     let queued = 0;
     let chain = Promise.resolve();
@@ -333,6 +425,7 @@ export function MachineDesktopPanel({
             typeof message.session_id === "string"
           ) {
             if (typeof message.name === "string") setMachineName(message.name);
+            supportsControlResults = message.control_results === true;
             session.current = message.session_id;
             sequence.current = 0n;
             setConnected(true);
@@ -340,44 +433,82 @@ export function MachineDesktopPanel({
             setError(undefined);
           }
           if (message.type === "state" || message.type === "connected") {
+            const hasControls = message.controls === true;
+            if (message.type === "state" && !supportsControlResults) {
+              const type = hasControls ? "take_control" : "hand_back";
+              const targetController = hasControls ? "owner" : "agent";
+              const request = controlRequests.current.get(type);
+              if (request && request.startedUnderOwnerControl !== hasControls && message.controller === targetController) {
+                finishControl(type, request.id, {
+                  status: "confirmed",
+                  message: CONTROL_COPY[type].confirmed,
+                });
+              }
+            }
             if (message.controller !== "agent") {
               activity = undefined;
               setAction("");
               paint();
             }
-            setControls(message.controls === true);
+            setControls(hasControls);
             setController(
               typeof message.controller === "string"
                 ? message.controller
                 : "agent",
             );
           }
-          if (message.type === "error")
-            setError(
-              typeof message.message === "string"
-                ? message.message
-                : "Desktop unavailable",
-            );
+          if (message.type === "control_result") {
+            const { action, request_id: id, ok } = message;
+            if ((action === "take_control" || action === "hand_back" || action === "stop") &&
+              typeof id === "string" && typeof ok === "boolean") {
+              finishControl(action, id, {
+                status: ok ? "confirmed" : "error",
+                message: CONTROL_COPY[action][ok ? "confirmed" : "failed"],
+                detail: !ok && typeof message.message === "string" ? message.message : undefined,
+              });
+            }
+          }
+          if (message.type === "error") {
+            const detail = typeof message.message === "string" ? message.message : "Desktop unavailable";
+            const legacyAction = supportsControlResults ? undefined : LEGACY_CONTROL_ERRORS.get(detail);
+            const request = legacyAction ? controlRequests.current.get(legacyAction) : undefined;
+            if (legacyAction && request) {
+              finishControl(legacyAction, request.id, {
+                status: "error",
+                message: CONTROL_COPY[legacyAction].failed,
+                detail,
+              });
+            } else {
+              // A legacy refresh failure can use the same generic error as a control action.
+              setError(detail);
+            }
+          }
         } catch {
           setError("The desktop connection returned an invalid message.");
         }
       }
     };
-    ws.onclose = () => {
-      if (!disposed) {
-        setConnected(false);
-        setControls(false);
-        setError("Desktop disconnected. Reconnect to continue.");
+    const disconnect = (message: string) => {
+      if (disposed) return;
+      session.current = "";
+      setConnected(false);
+      setControls(false);
+      setError(message);
+      if (clearControlRequests()) {
+        setPendingControls([]);
+        setControlFeedback({
+          connection: {
+            status: "error",
+            message: "The desktop disconnected before confirmation. Reconnect to check the result.",
+          },
+        });
       }
     };
-    ws.onerror = () => {
-      if (!disposed)
-        setError(
-          "Desktop unavailable. Check that the machine is online and computer permissions are enabled.",
-        );
-    };
+    ws.onclose = () => disconnect("Desktop disconnected. Reconnect to continue.");
+    ws.onerror = () => disconnect("Desktop unavailable. Check that the machine is online and computer permissions are enabled.");
     return () => {
       disposed = true;
+      clearControlRequests();
       surface.width = 0;
       surface.height = 0;
       socket.current = null;
@@ -388,11 +519,12 @@ export function MachineDesktopPanel({
       ws.close();
       target?.getContext("2d")?.clearRect(0, 0, target.width, target.height);
     };
-  }, [nodeId, conversationId, attempt, display, contextId]);
+  }, [nodeId, conversationId, attempt, display, contextId, clearControlRequests, finishControl]);
   const input = useCallback(
     (tool: string, args: Record<string, unknown>) => {
       if (
         !controls ||
+        controlRequests.current.has("hand_back") ||
         socket.current?.readyState !== WebSocket.OPEN ||
         socket.current.bufferedAmount > 65536 ||
         !session.current
@@ -725,10 +857,14 @@ export function MachineDesktopPanel({
         </p>
       ) : null}
       <DesktopControls
+        key={JSON.stringify([nodeId, display, contextId])}
         connected={connected}
         controls={controls}
         controller={controller}
         control={control}
+        pending={pendingControls}
+        feedback={controlFeedback}
+        handBackConfirmation={handBackConfirmation}
       />
       {controls && !collapsed && (
         <TouchDesktopControls
@@ -819,49 +955,83 @@ function DesktopControls({
   controls,
   controller,
   control,
+  pending,
+  feedback,
+  handBackConfirmation,
 }: {
   readonly connected: boolean;
   readonly controls: boolean;
   readonly controller: string;
-  readonly control: (type: string, note?: string) => void;
+  readonly control: (type: ControlAction, note?: string) => void;
+  readonly pending: readonly ControlAction[];
+  readonly feedback: DesktopFeedback;
+  readonly handBackConfirmation?: string;
 }) {
   useUiTranslation();
   const form = useAppForm({ defaultValues: { note: "" } });
+  const { reset } = form;
+  useEffect(() => {
+    if (handBackConfirmation) reset();
+  }, [reset, handBackConfirmation]);
+  const taking = pending.includes("take_control");
+  const handingBack = pending.includes("hand_back");
+  const stopping = pending.includes("stop");
+  const showHandBack = !taking && (controls || handingBack);
   return (
-    <div className="flex min-w-0 items-center justify-end gap-2">
-      {!controls ? (
+    <div className="space-y-2">
+      <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+      {!showHandBack ? (
         <Button
           size="sm"
           className="shrink-0"
           variant="primary"
-          disabled={!connected || controller === "taking"}
+          disabled={!connected || controller === "taking" || taking}
+          aria-busy={taking}
           onClick={() => control("take_control")}
-        >{translateUi("Take control")}</Button>
+        >{taking ? translateUi(CONTROL_COPY.take_control.pending) : translateUi("Take control")}</Button>
       ) : (
         <form
           className="flex min-w-0 flex-1 gap-2"
-          onSubmit={form.handleSubmit(({ note }) => {
-            control("hand_back", note);
-            form.reset();
-          })}
+          onSubmit={form.handleSubmit(({ note }) => control("hand_back", note))}
         >
           <Input
             className="h-8"
             aria-label={translateUi("Hand-back note")}
             placeholder={translateUi("Optional note, e.g. logged in")}
             maxLength={2000}
+            readOnly={handingBack}
             {...form.register("note")}
           />
-          <Button type="submit" size="sm" className="shrink-0" variant="primary">{translateUi("Hand back")}</Button>
+          <Button type="submit" size="sm" className="shrink-0" variant="primary" disabled={!connected || handingBack} aria-busy={handingBack}>
+            {handingBack ? translateUi(CONTROL_COPY.hand_back.pending) : translateUi("Hand back")}
+          </Button>
         </form>
       )}
       <Button
         size="sm"
         className="shrink-0"
         variant="destructive"
-        disabled={!connected}
+        disabled={!connected || stopping}
+        aria-busy={stopping}
+        title={translateUi("Cancel agent work. Use Hand back to release desktop control.")}
         onClick={() => control("stop")}
-      >{translateUi("Stop")}</Button>
+      >{stopping ? translateUi(CONTROL_COPY.stop.pending) : translateUi("Stop agent")}</Button>
+      </div>
+      {Object.entries(feedback).map(([key, notice]) => notice && (
+        <p
+          key={key}
+          role={notice.status === "error" ? "alert" : "status"}
+          className={cn(
+            "rounded-lg border px-3 py-2 type-secondary",
+            notice.status === "error"
+              ? "border-destructive/30 text-destructive"
+              : "border-success/30 text-success",
+          )}
+        >
+          {translateUi(notice.message)}
+          {notice.detail && notice.detail !== notice.message ? ` ${translateUi(notice.detail)}` : null}
+        </p>
+      ))}
     </div>
   );
 }
