@@ -7696,8 +7696,8 @@ curl -X DELETE http://localhost:3001/api/v1/admin/users/user-uuid-here/roles/rol
 
 Platform-wide usage reports live under `/api/v1/admin/usage`
 (`GET /admin/usage`, `GET /admin/usage/analytics`,
-`GET /admin/usage/identities`, and `GET`/`PUT /admin/usage/workspace`). The
-full query and response contract is in
+`GET /admin/usage/analytics/batch`, `GET /admin/usage/identities`, and
+`GET`/`PUT /admin/usage/workspace`). The full query and response contract is in
 [BILLING_ANALYTICS.md](BILLING_ANALYTICS.md#api-and-reporting-semantics).
 
 **Auth:** Admin or Operator, or any user holding the
