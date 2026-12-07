@@ -149,6 +149,7 @@ Strict separation: `handlers/` -> `services/` -> `models/`
 
 ### 4. Frontend Patterns
 
+- Install dependencies with `npm ci` from `frontend/`. See [frontend/README.md](frontend/README.md#dependency-installation) for the frontend package-manager and lockfile policy.
 - Zod schemas in `schemas/` (one per domain); React Hook Form + `@hookform/resolvers`
 - Forms use `useAppForm` (`components/ui/form.tsx`), never raw `useForm` (lint-enforced via `no-restricted-imports`): its `setValue` defaults to `shouldDirty/shouldTouch/shouldValidate: true` so non-text controls wired via `watch` + `setValue` (Radix Switch/Select/Checkbox, custom editors) correctly enable dirty-gated submit buttons; programmatic writes (prefill, normalization in effects) opt out per call with `{ shouldDirty: false, shouldTouch: false }`
 - TanStack Query hooks in `hooks/` (one per domain: `use-auth.ts`, `use-services.ts`, ...); auth state in Zustand (`stores/auth-store.ts`)
@@ -802,6 +803,7 @@ nyxid channel-bot update <BOT_ID> --verification-token ... [--encrypt-key ...]
   # env alternatives: NYXID_LARK_VERIFICATION_TOKEN / NYXID_LARK_ENCRYPT_KEY
 
 # Frontend (from frontend/)
+npm ci
 npm run dev | build | test | test:watch | lint   # dev = port 3000; build = type-check + prod build
 
 # Mobile (from mobile/): npm run start | ios | android

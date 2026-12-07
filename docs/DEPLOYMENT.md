@@ -85,7 +85,7 @@ The backend starts on `http://localhost:3001`. In development mode:
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
