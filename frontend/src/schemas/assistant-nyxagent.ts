@@ -331,6 +331,14 @@ export const nyxAgentAcknowledgementSchema = z.object({
 });
 export type NyxAgentAcknowledgement = z.infer<typeof nyxAgentAcknowledgementSchema>;
 
+export const approvalPresentationSchema = z.object({
+  operation: z.string(),
+  target: z.string().nullish(),
+  raw_request: z.string().nullish(),
+  agent_note: z.string().nullish(),
+});
+export type ApprovalPresentationSchema = z.infer<typeof approvalPresentationSchema>;
+
 /// A pending proxy approval raised by the chat's key; decided through the
 /// ordinary approvals API.
 export const nyxAgentApprovalSchema = z.object({
@@ -341,6 +349,7 @@ export const nyxAgentApprovalSchema = z.object({
   service_slug: z.string(),
   service_name: z.string(),
   summary: z.string(),
+  presentation: approvalPresentationSchema.nullish(),
   approval_mode: z.enum(["per_request", "grant"]),
   agent_key_prefix: z.string().default(""),
   created_at: z.string(),

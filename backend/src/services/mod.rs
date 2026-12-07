@@ -19,6 +19,7 @@ pub mod api_key_mutation_service;
 pub mod api_key_scope_service;
 pub mod api_key_validation;
 pub mod approval_policy;
+pub mod approval_presentation;
 pub mod approval_service;
 pub mod approved_sign_in_policy;
 pub mod assistant_action_execution_service;
