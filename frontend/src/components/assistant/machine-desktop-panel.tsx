@@ -923,7 +923,7 @@ function TouchDesktopControls({
         autoComplete="off"
         // Leave room in the 16 KiB input frame even for escaped JSON characters.
         maxLength={2500}
-        className="min-w-0 flex-1 text-base"
+        className="min-w-0 flex-1 text-16"
         {...form.register("text")}
       />
       <Button type="submit" size="sm" disabled={!form.watch("text")}>{translateUi("Send text")}</Button>
