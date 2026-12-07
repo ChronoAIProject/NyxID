@@ -958,6 +958,7 @@ shared Sheet's `side="panel"` option with `ASSISTANT_PANEL_SCRIM` as the backdro
 - Machine details tabs keep their label widths and scroll sideways inside the panel. The selected pill
   stays aligned when the track scrolls. Machine detail grids, metadata rows and job/billing cards
   respond to the detail container width, so the 420px panel retains a single readable column on desktop.
+  Standalone billing details and portaled operation dialogs supply their own container width.
 
 ### Sheet (slide-over panel)
 - Used for inline detail/edit on list pages where a full route is overkill (e.g. `admin-invite-codes` row detail). `sm:max-w-lg`, otherwise inherits Dialog tokens. Prefer Sheet over Dialog when the panel contains substantial reading content alongside actions.

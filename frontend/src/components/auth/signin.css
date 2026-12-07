@@ -281,7 +281,7 @@
    enough (measured on the column, not the window). */
 .signin-qr { display: flex; flex-direction: column; align-items: center; gap: 20px; }
 .signin-qr-info { display: flex; flex-direction: column; gap: 16px; text-align: center; }
-.signin-pair { display: flex; flex-direction: column; gap: var(--signin-gap); }
+.signin-pair { display: flex; flex-direction: column; gap: var(--signin-gap, 16px); }
 @container signin-column (min-width: 436px) {
   .signin-qr { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 24px; }
   .signin-qr-info { text-align: left; align-items: flex-start; }

@@ -123,6 +123,15 @@ for (const width of [1440, 320]) {
     await expect(page).toHaveURL(new RegExp(`machine=${machineId}`));
     const panel = detail(page);
     await expect(panel.getByRole("tab")).toHaveCount(7);
+    const surface = await panel.evaluate(element => {
+      const probe = document.createElement("span");
+      probe.style.backgroundColor = "var(--color-panel)";
+      element.append(probe);
+      const expected = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return { actual: getComputedStyle(element).backgroundColor, expected };
+    });
+    expect(surface.actual, "machine details use the solid panel surface").toBe(surface.expected);
     const tabBounds = await panel.getByRole("tab").evaluateAll(elements => elements.map(element => {
       const box = element.getBoundingClientRect();
       return { left: box.left, right: box.right };

@@ -636,7 +636,7 @@ function RemoteMachineDetailView({
             if (!open) setSelectedOperationId(null);
           }}
         >
-          <DialogContent className="max-h-[85dvh] overflow-y-auto">
+          <DialogContent className="@container/machine max-h-[85dvh] overflow-y-auto">
             <DialogHeader>
               <DialogTitle>
                 {selectedOperationId === machine.active_operation_id
