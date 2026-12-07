@@ -648,6 +648,13 @@ function AgentRow({
     : { own: [], bots: [] };
   const ordered = pinnedConversationsFirst(threads.own, pinnedIds);
   const [showAllThreads, setShowAllThreads] = useState(false);
+  const [wasSelected, setWasSelected] = useState(selected);
+  // Reset disclosure before rendering a new selection, keeping the row mounted.
+  if (wasSelected !== selected) {
+    setWasSelected(selected);
+    setFolded(undefined);
+    setShowAllThreads(false);
+  }
   const threadListId = useId();
   const ownerUserId = useAuthStore((state) => state.user?.id ?? null);
   const draftedConversationIds = useAssistantDraftStore(
@@ -923,7 +930,7 @@ function AgentsSection({
       <AgentsLoadState model={model} />
       {visible.map((agent) => (
         <AgentRow
-          key={`${agent.id}:${agent.id === model.selectedAgentId}`}
+          key={agent.id}
           agent={agent}
           selected={agent.id === model.selectedAgentId}
           model={model}

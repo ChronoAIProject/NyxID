@@ -11,7 +11,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AnchorHTMLAttributes, ReactNode } from "react";
+import { useState, type AnchorHTMLAttributes, type ReactNode } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarRailContext } from "./sidebar-rail-context";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
@@ -1345,6 +1345,45 @@ describe("NyxBot agents in the sidebar", () => {
     await user.click(nyxbot);
     expect(nyxbot).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("group", { name: "Threads with NyxBot" })).toBeInTheDocument();
+  });
+
+  it("keeps agent buttons and keyboard focus when selection changes, reopening folded threads on return", async () => {
+    const user = userEvent.setup();
+    function SelectableSidebar() {
+      const [selectedAgentId, setSelectedAgentId] = useState("agent-nyxbot");
+      return <TooltipProvider>
+        <AssistantSidebar
+          conversations={[]}
+          activeConversationId={thread.id}
+          onNewChat={vi.fn()}
+          onSelect={vi.fn()}
+          onDelete={vi.fn()}
+          agents={{
+            agents,
+            selectedAgentId,
+            threads: [thread],
+            onSelectAgent: setSelectedAgentId,
+            onNewThread: vi.fn(),
+            onNewAgent: vi.fn(),
+          }}
+        />
+      </TooltipProvider>;
+    }
+    render(<SelectableSidebar />);
+    const nyxbot = screen.getByRole("button", { name: "NyxBot — your personal agent" });
+    const researcher = screen.getByRole("button", { name: /^researcher, specialist/ });
+    await user.click(nyxbot);
+    expect(nyxbot).toHaveAttribute("aria-expanded", "false");
+    researcher.focus();
+    await user.keyboard("{Enter}");
+    expect(researcher).toHaveFocus();
+    expect(researcher).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "NyxBot — your personal agent" })).toBe(nyxbot);
+    nyxbot.focus();
+    await user.keyboard("{Enter}");
+    expect(nyxbot).toHaveFocus();
+    expect(nyxbot).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: /^researcher, specialist/ })).toBe(researcher);
   });
 
   it("unfolds the selected agent on the home, where no thread is open", async () => {

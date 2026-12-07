@@ -45,6 +45,10 @@ Search uses translated static labels, full or compact accessible prompts and bre
 
 The assistant page presents one continuous transcript, an anchored composer, and a conversation sidebar. Network and stream states change the same surface in place; loading, thinking, streaming, terminal, and recovery states do not replace the application shell.
 
+Agent selection updates the existing sidebar buttons and avatars in place,
+preserving keyboard focus. Leaving an agent clears its folded thread disclosure
+and expanded thread limit, so returning opens its recent threads.
+
 The sidebar creation menu opens modal agent and crew dialogs without retaining
 a separate background pointer lock after they close. Keyboard focus enters the
 dialog’s first control. Cancel or Escape returns focus to its Create opener in
