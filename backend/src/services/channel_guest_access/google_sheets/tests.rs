@@ -167,3 +167,48 @@ fn append_refuses_overwrites_ambiguous_input_extra_rows_and_echoes() {
     let no_sheet = "/v4/spreadsheets/event/values/A:H:append";
     assert!(operation(&Method::POST, no_sheet, Some(APPEND_QUERY), APPEND_BODY).is_none());
 }
+
+#[test]
+fn rest_and_typed_mcp_classify_encoded_unicode_and_quoted_ranges_equivalently() {
+    for (decoded, encoded, expected_selector) in [
+        (
+            "/v4/spreadsheets/event/values/费用!A1:Q3",
+            "/v4/spreadsheets/event/values/%E8%B4%B9%E7%94%A8%21A1%3AQ3",
+            "费用!A1:Q3",
+        ),
+        (
+            "/v4/spreadsheets/event/values/'Sheet'!A1:E2",
+            "/v4/spreadsheets/event/values/%27Sheet%27%21A1%3AE2",
+            "'Sheet'!A1:E2",
+        ),
+    ] {
+        let rest_path = CanonicalPath::from_rest_decoded(decoded).unwrap();
+        let rest_op = classify(
+            "api-google-sheets",
+            CONNECTION,
+            &Method::GET,
+            &rest_path,
+            None,
+            b"",
+            None,
+        )
+        .unwrap();
+        let mcp_op = operation(&Method::GET, encoded, None, b"").unwrap();
+        assert_eq!(rest_op.action, "read");
+        assert_eq!(
+            rest_op.resource_id,
+            format!("{CONNECTION}/event/{expected_selector}")
+        );
+        assert_eq!(rest_op.resource_id, mcp_op.resource_id);
+        assert!(validate_resource_id(&rest_op.resource_id, "read"));
+    }
+
+    // Double-encoded paths cannot canonicalize and never bypass guest classification.
+    for double_encoded in [
+        "/v4/spreadsheets/event/values/%25E8%25B4%25B9%25E7%2594%25A8!A1:Q3",
+        "/v4/spreadsheets/event/values/%2527Sheet%2527%2521A1%253AE2",
+    ] {
+        assert!(CanonicalPath::from_rest_decoded(double_encoded).is_err());
+        assert!(CanonicalPath::from_mcp_built(double_encoded).is_err());
+    }
+}

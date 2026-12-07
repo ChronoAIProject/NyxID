@@ -848,7 +848,10 @@ before a fresh IDENTIFY or another native enrollment. The not-before boundary is
 persisted once using MongoDB server time. An unresolved delete has no automatic time escape.
 Old replica retirement can recover the captured native source identity from
 that guard. Drain completion atomically clears native source fields left behind
-by older flag-off writers. The relay resume checkpoint is cleared on successful adoption;
+by older flag-off writers and clears `gateway_native_draining` to `relay_ready`
+on any active direct channel for the same bot (such as a bot relinked during the
+drain after unlink). The relay resume checkpoint and any stale `discord_gateway_*`
+`diagnostics.failure_reason` are cleared on successful adoption;
 refused setup retains its checkpoint. Transfers still have an ingress gap:
 NyxID does not transfer Discord session/resume state to CMA.
 
@@ -858,7 +861,13 @@ DMs have kind `private`; guild channels and threads have kind `group`. A thread'
 `thread_id` equals its channel ID. The separate relay validation is retained.
 DMs preserve the relay conversation mapping; group members share one partition
 and each thread remains separate. Human owner verification, guests, `members`
-and `reply_mode` all pass through shared admission.
+and `reply_mode` all pass through shared admission. Sender display names pass
+through from `activity.actor.display_name` (and on guild/thread reads, from the
+authenticated Discord message `author.global_name` falling back to
+`author.username`) into private-chat titles, shared-thread attribution, and
+structured turn context alongside the keyed, bot-scoped opaque `sender.id` (see
+[Channel Bot Relay](./CHANNEL_BOT_RELAY.md#callback-acknowledgment)); legacy
+events without a display name fall back to `Discord user …<last 4>`.
 
 For guild messages NyxID makes bounded authenticated reads of the original
 Discord message and channel, and, when needed, the exact reply reference.
@@ -906,18 +915,23 @@ acceptance. The channel-agent API and bot settings retain these fields and add
 `gateway_next_retry_at` (last attempt plus 23 hours; a legacy fallback without
 an attempt timestamp is already eligible from its fallback time)
 and `gateway_retry_available_at` (last attempt plus ten minutes), plus a plain
-`gateway_fallback_reason`. The automatic
+`gateway_fallback_reason` (preserving the Message Content Intent setup guidance
+when `gateway_native_activation` is `discord_message_content_required`). The automatic
 time is an eligibility time, not a guarantee: the flag must remain enabled,
-the owner must be verified, the bot must be idle, and the bounded sweep rotates
-among eligible channels.
+the bot must be idle, and the bounded sweep rotates among eligible channels.
+Discord sweep retries do not require a verified owner (so unverified personal
+and organization-specialist bots can recover automatically); non-Discord
+platforms still require a verified owner.
 
-An owner can use **Retry native gateway now** in the channel bot list or agent
-details, or ask NyxBot to call `nyxid__retry_channel_gateway`. The first-party
+An owner or live organization admin can use **Retry native gateway now** in the
+channel bot list or agent details, or ask NyxBot to call `nyxid__retry_channel_gateway`. The first-party
 human REST action is `POST /api/v1/assistant/nyxagent/channels/{id}/retry-native-gateway`.
 The tool is NyxBot-only (no guests/specialists) and follows the existing
-channel-management access-mode confirmation. Both paths require the linking
-owner's live org-admin authority, the existing gateway flag, an active verified
-Discord channel on direct transport, and no answer in progress. A timestamp CAS
+channel-management access-mode confirmation. Both paths require live write
+authority (personal owner or live org-admin authority), the existing gateway flag,
+an active Discord channel on direct transport, and no answer in progress; owner
+verification is not required because retrying native intake grants no sender
+authority. A timestamp CAS
 coordinates with the sweep and enforces ten minutes between attempts, including
 connect-time attempts; a pending preparation cannot be replaced. Retry reuses
 source verification, preparation, release/drain and build-beside-then-swap. A

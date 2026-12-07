@@ -614,7 +614,8 @@ fn error_result_inner(
         AppError::OperationScope { .. }
         | AppError::SkillDraftValidation(_)
         | AppError::MemoryWrite(_)
-        | AppError::SkillRead(_) => {
+        | AppError::SkillRead(_)
+        | AppError::CmaSandboxProvenanceRequired => {
             return ToolResult {
                 permission_request: None,
                 is_error: true,

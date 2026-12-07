@@ -81,7 +81,11 @@ export function ChatActorControls({
   const controllableSteps = [...projection.steps.values()].filter(
     (step) => step.availableActions.retry || step.availableActions.skip,
   );
-  const approvalCards = [...projection.approvalCards.values()];
+  // Only undecided approval cards stay in the pinned controls footer; once
+  // committed, decided approvals leave the stack instead of accumulating.
+  const approvalCards = [...projection.approvalCards.values()].filter(
+    (block) => block.decision === null,
+  );
   const hasControls = Boolean(
     projection.task ||
       projection.pendingInput ||

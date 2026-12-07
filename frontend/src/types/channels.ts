@@ -149,6 +149,7 @@ export interface CreateChannelBotResponse {
   readonly webhook_secret?: string | null;
   readonly webhook_secret_label?: string | null;
   readonly setup_instructions?: readonly string[];
+  readonly setup_warning?: string;
   readonly id: string;
   readonly platform: ChannelPlatform;
   /** Saved label; for Telegram, the bot's name when the request left it blank. */

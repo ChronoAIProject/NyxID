@@ -731,8 +731,10 @@ decision. Full access retains the organization-instruction and delegation floors
 The personal attachment archive also retains its typed mandatory owner card;
 its visibility, legacy-card compatibility and decision floor are specified in
 [Archive one Zoho Mail attachment in Lark Drive](../API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive).
-Settled proxy approvals return to their creation timestamp, so old denials do not
-follow later replies. Deep links reveal pending cards in the stack and settled
+Settled proxy approvals return to their creation timestamp as one compact inline
+status line in the transcript flow (matching acknowledgement receipts, without a
+bordered card box), so decided approvals scroll with messages instead of pinning
+or stacking. Deep links reveal pending cards in the stack and settled
 cards through the existing transcript navigation. This changes presentation only;
 the existing handlers, exact bindings, expiry checks and continuations still apply.
 Automation-started messages expose `origin: "trigger"` and, while the run record
@@ -841,7 +843,12 @@ expires_at`. The conversation index includes `pending_acknowledgements`. Pending
 cards appear at the transcript tail; expired cards stay visible and other decided cards become compact status lines at
 the request's timestamp. Allow/Deny are explicit human actions with a 750 ms
 minimum throttle. The selected history refreshes when the owner's live stream
-(`GET /assistant/nyxagent/live`, identifiers only) reports a change to it; while
+(`GET /assistant/nyxagent/live`, identifiers only) reports a change to it,
+including metadata-only `{"type":"approvals"}` events emitted when an approval
+request affecting the user is created or changes status (approved, rejected, or
+expired). If a live refresh arrives while a history read is already in flight,
+the client schedules one follow-up refresh once that read settles so decided
+approvals do not stay stale; while
 that stream is open, the two-second poll (while a turn runs or a pending card
 exists) becomes a 30-second backstop, and without it the two-second poll
 applies. The index refreshes at settlement/count changes, mutations and live
@@ -849,8 +856,9 @@ events; it does not poll every two seconds.
 
 Native chat cards show a busy state for the selected decision and display a
 failed decision beside its buttons so the owner can retry. A successful decision
-response immediately updates the native acknowledgement or removes the proxy
-request from the pending cards. History and index refresh separately; their
+response immediately updates the native acknowledgement or commits the proxy
+approval status in the cached thread history (fencing slower pre-decision polls)
+and removes it from the pending cards. History and index refresh separately; their
 failure does not undo the accepted decision, report its write as failed, or keep
 other cards locked. Pre-decision history reads are invalidated before applying
 the response, and late responses cannot update a different conversation or
@@ -1223,7 +1231,17 @@ Acknowledgement DTO adds `decider`, `decided_by` and `reason`.
 `{id,content_type,size,label}` (see Tool images).
 
 `approvals` lists pending proxy approval requests raised by the chat's key:
-`{id,service_slug,service_name,summary,approval_mode,agent_key_prefix,created_at,expires_at}`.
+`{id,service_slug,service_name,summary,presentation?,approval_mode,agent_key_prefix,created_at,expires_at}`.
+The optional `presentation` object (`{operation,target?,raw_request?,agent_note?}`)
+is computed on read by the server (never stored in MongoDB) from the matched
+`ServiceEndpoint` or embedded catalog specification and allowlisted decoded
+non-opaque path captures (such as a Google Sheets A1 range or GitHub
+`owner/repo`), never exposing opaque IDs or promoting model-written text into
+the headline. Approval cards and settled transcript lines lead with the service
+name and plain-language operation/target, tucking `raw_request` behind a
+collapsed **Details** disclosure and rendering any `agent_note` as a clearly
+labeled secondary note. The same optional `presentation` field is computed on
+`GET /api/v1/approvals/requests` and `GET /api/v1/approvals/requests/{id}`.
 Per-service approval policies (per_request or grant, decided on the approvals
 page, Telegram or the mobile app) are enforced in the execution path and block
 the tool call for the channel's approval timeout. For an interactive NyxBot

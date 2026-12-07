@@ -9,7 +9,9 @@ import { ChatHeaderCompactContext } from "./chat-header-context";
 import { NotebookText } from "lucide-react";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
+import { AssistantButton } from "./ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { ASSISTANT_PANEL_SCRIM } from "./ui/surfaces";
 import { useAssistantContext, useResetAssistantContext } from "@/hooks/use-assistant-context";
 import { contextResetCopy } from "@/lib/assistant/nyxagent-transport";
 
@@ -62,12 +64,20 @@ export function WorkingContextPanel({
   return (
     <Sheet open={open} onOpenChange={(next) => { setOpen(next); setConfirming(false); }}>
       <SheetTrigger asChild>
-        <Button size={compact ? "icon" : "sm"} variant="ghost" aria-label={translateUi("Working context")} title={translateUi("Working context")}>
-          <NotebookText aria-hidden="true" />
-          <span className={compact ? "sr-only" : undefined}>{translateUi("Working context")}</span>
-        </Button>
+        {compact ? (
+          <Button size="icon" variant="ghost" aria-label={translateUi("Working context")} title={translateUi("Working context")}>
+            <NotebookText aria-hidden="true" />
+            <span className="sr-only">{translateUi("Working context")}</span>
+          </Button>
+        ) : (
+          // Matches the header's "Details" text button.
+          <AssistantButton variant="text" aria-label={translateUi("Working context")} title={translateUi("Working context")}>
+            <NotebookText aria-hidden="true" />
+            <span>{translateUi("Working context")}</span>
+          </AssistantButton>
+        )}
       </SheetTrigger>
-      <SheetContent>
+      <SheetContent side="panel" overlayClassName={ASSISTANT_PANEL_SCRIM}>
         <SheetHeader>
           <SheetTitle>{translateUi("Working context")}</SheetTitle>
         </SheetHeader>

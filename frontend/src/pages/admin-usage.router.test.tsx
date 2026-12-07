@@ -157,7 +157,7 @@ it("keeps the dashboard and list on one route with a shared saved time range", a
   await waitFor(() =>
     expect(get).toHaveBeenCalledWith(
       expect.stringContaining(
-        `/admin/usage/analytics?period=30d&actors=${actor}&owners=${owner}`,
+        `/admin/usage/analytics/batch?period=30d&actors=${actor}&owners=${owner}`,
       ),
     ),
   );
