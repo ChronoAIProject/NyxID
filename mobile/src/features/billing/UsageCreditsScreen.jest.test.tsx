@@ -240,7 +240,9 @@ test("manual offline recovery keeps its requests alive and the pull spinner unti
   expect(mockRequest).not.toHaveBeenCalled();
   await fireEvent.press(screen.getByTestId("pull-refresh"));
   await tick(1);
-  expect(mockRequest).toHaveBeenCalledTimes(4);
+  expect(mockRequest.mock.calls.map(([path]) => path).sort()).toEqual([
+    "/billing/allowances", "/billing/grants", readinessPath, walletPath, "/orgs",
+  ]);
   expect(mockRequest.mock.calls.every(([, options]) => !options.signal.aborted)).toBe(true);
   expect(screen.getByTestId("pull-state").props.children).toBe("true");
   await act(async () => {
@@ -248,6 +250,7 @@ test("manual offline recovery keeps its requests alive and the pull spinner unti
     replies.get(walletPath)!.resolve(zeroWallet);
     replies.get("/billing/grants")!.resolve({ grants: [] });
     replies.get("/billing/allowances")!.resolve({ allowances: [] });
+    replies.get("/orgs")!.resolve({ orgs: [] });
   });
   await tick(1);
   expect(screen.getByTestId("pull-state").props.children).toBe("false");
