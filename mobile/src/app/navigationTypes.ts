@@ -137,6 +137,7 @@ export type WorkspaceSheetParamList = SharedEntryParamList & {
   AccountSecurity: undefined;
   UsageCredits: UsageCreditsRouteParams | undefined;
   NotificationSettings: undefined;
+  AutomationPreferences: undefined;
   DisplaySettings: undefined;
   LanguageSettings: undefined;
   /** The Duo rail's quick-access list (saved to the account). */
@@ -234,6 +235,7 @@ export const workspaceSettingsRouteNames: (keyof WorkspaceSheetParamList)[] = [
   "AccountSecurity",
   "UsageCredits",
   "NotificationSettings",
+  "AutomationPreferences",
   "DisplaySettings",
   "LanguageSettings",
   "QuickAccessSettings",

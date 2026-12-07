@@ -74,6 +74,7 @@ export function setupSettingsScreen(
     connectedTelegram = false,
     pushDevices = 0,
     voiceEnabled = false,
+    nyxagentEnabled = false,
     watchAvailable = false,
     watchLink,
     loginCodes,
@@ -92,6 +93,7 @@ export function setupSettingsScreen(
     connectedTelegram?: boolean;
     pushDevices?: number;
     voiceEnabled?: boolean;
+    nyxagentEnabled?: boolean;
     /** iOS build with the Apple Watch companion module. */
     watchAvailable?: boolean;
     /** The native Apple Watch link the screen talks to. */
@@ -241,6 +243,7 @@ export function setupSettingsScreen(
                   display_name: "Alex Example",
                   email: "alex.long-address@example.test",
                   social_provider: null,
+                  capabilities: { enabled_features: nyxagentEnabled ? ["assistant:nyxagent-engine"] : [] },
                 }
               : queryKey[1] === "notificationSettings"
                 ? {
