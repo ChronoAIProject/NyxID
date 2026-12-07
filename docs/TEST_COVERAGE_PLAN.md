@@ -222,6 +222,9 @@ credentials in a temporary directory. It starts the real backend executable
 from the checkout and Vite with dedicated ports and an explicit proxy target.
 The backend environment is allowlisted. Frontend environment files are refused
 so a developer's hosted preview configuration cannot enter the journey.
+The backend child inherits an explicit `RUST_MIN_STACK` value when supplied,
+otherwise it uses the existing `8388608` CI default used by backend tests and
+the browser SSO fixture.
 The only configured service is the runner's synthetic local HTTP endpoint.
 The browser admits only its exact local application origin and serves an empty
 external font stylesheet locally.

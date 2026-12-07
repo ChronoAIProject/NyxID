@@ -97,6 +97,7 @@ def main():
 
     env = {key: os.environ[key] for key in (
         "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CI", "PLAYWRIGHT_BROWSERS_PATH",
+        "RUST_MIN_STACK",
     ) if key in os.environ}
     run_id = uuid.uuid4().hex
     results = FRONTEND / "test-results" / "core-backend" / run_id
@@ -193,6 +194,10 @@ def main():
                 "EMAIL_AUTH_ENABLED": "true",
                 "NYXID_PROXY_ALLOW_DEV_LOOPBACK": "true",
                 "BILLING_ENABLED": "false",
+                # Keep the real backend's tokio worker stack aligned with the
+                # existing backend-test and browser-Sso CI harnesses. A caller
+                # supplied value remains authoritative for local diagnostics.
+                "RUST_MIN_STACK": env.get("RUST_MIN_STACK", "8388608"),
                 "RUST_LOG": "info",
             }
             server = start(stack, [str(backend)], work, backend_env, results / "backend.log")
