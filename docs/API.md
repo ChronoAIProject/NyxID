@@ -4385,7 +4385,7 @@ Forward any HTTP request to a registered downstream service. NyxID resolves the 
 
 **Connection enforcement:** An active `UserServiceConnection` is always required before proxying. For `connection` category services, the per-user encrypted credential is used. For `internal` category services, the service-level master credential is used. `provider` services are not proxyable.
 
-**Path validation:** Paths containing `..` or `//` are rejected to prevent path traversal attacks.
+**Path validation:** Proxy paths allow colons in path segments and percent-encoded valid UTF-8 text, and reject raw or nested percent-encoded traversal (`.`, `..`), `//`, `%2f`, backslashes, `?`, `#`, NUL/control characters, invalid UTF-8 sequences, and scheme/host injection (see [Path Traversal Prevention](SECURITY.md#path-traversal-prevention)).
 
 **Auth:** Required
 

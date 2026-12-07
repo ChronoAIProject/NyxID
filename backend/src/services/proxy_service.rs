@@ -1153,10 +1153,10 @@ fn contains_dot_segment(value: &str) -> bool {
 
 fn contains_raw_path_breaker(value: &str) -> bool {
     value.contains('\\')
-        || value.contains('\0')
         || value.contains('?')
         || value.contains('#')
         || value.contains("//")
+        || value.chars().any(char::is_control)
         || contains_dot_segment(value)
 }
 
@@ -1178,28 +1178,33 @@ fn contains_nested_percent_encoded_path_breaker(value: &str) -> bool {
 
     // Axum decodes one layer before handlers see the wildcard path. Some
     // downstream routers and proxies decode additional layers, so walk a few
-    // more rounds and reject anything that would later collapse into a path
-    // separator, fragment/query delimiter, null byte, or dot-segment.
+    // more rounds and reject anything that decodes to invalid UTF-8, exceeds
+    // the nesting bound, or collapses into a path separator, fragment/query
+    // delimiter, control character, or dot-segment.
     for _ in 0..8 {
         if contains_percent_encoded_path_breaker(&current) {
             return true;
         }
 
         let std::borrow::Cow::Owned(bytes) = urlencoding::decode_binary(current.as_bytes()) else {
-            break;
+            return false;
         };
         let Ok(decoded) = crate::crypto::guarded_utf8(Zeroizing::new(bytes)) else {
-            break;
+            return true;
         };
 
         if contains_raw_path_breaker(&decoded) {
             return true;
         }
 
+        if decoded.as_str() == current.as_str() {
+            return false;
+        }
+
         current = decoded;
     }
 
-    false
+    true
 }
 
 pub(crate) fn validate_requested_proxy_path(path: &str) -> AppResult<()> {
@@ -11166,6 +11171,118 @@ mod tests {
     fn validate_requested_proxy_path_rejects_traversal() {
         assert!(validate_requested_proxy_path("a/../etc/passwd").is_err());
         assert!(validate_requested_proxy_path("v1/models").is_ok());
+    }
+
+    #[test]
+    fn validate_requested_proxy_path_allows_colons_and_valid_utf8_percent_encoding() {
+        for path in [
+            "v4/spreadsheets/book/values/A1",
+            "v4/spreadsheets/book/values/A1:E2",
+            "v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8!A1:Q3",
+            "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B",
+            "v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+            "v4/spreadsheets/book/values/Sheet1!A1:append",
+            "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append",
+            "/v4/spreadsheets/book/values/A1%3AE2",
+            "/v1/documents/doc1:batchUpdate",
+            "/v1/events/2026-12-01T10%3A00%3A00Z",
+            "/users/alice%253Brole=viewer",
+            "/v1/foo..bar/foo%2ebar",
+        ] {
+            validate_requested_proxy_path(path)
+                .unwrap_or_else(|err| panic!("expected '{path}' to be allowed, got: {err}"));
+        }
+    }
+
+    #[test]
+    fn validate_requested_proxy_path_rejects_invalid_utf8_controls_deep_nesting_and_scheme_injection()
+     {
+        for path in [
+            // Invalid UTF-8 percent sequences and nested-breaker bypass attempts.
+            "/v1/%FF",
+            "/v1/%C0%AF",
+            "/v1/%C0%AE%C0%AE",
+            "/v1/%E8%B4",
+            "/v1/%ED%A0%80",
+            "/v1/%FF/%252e%252e",
+            "/v1/%FF/%252f",
+            "/v1/%FF/%255c",
+            "/v1/%FF/%2500",
+            // Raw, percent-encoded, and double-encoded control characters.
+            "/v1/a\nb",
+            "/v1/a\rb",
+            "/v1/a\tb",
+            "/v1/a\x01b",
+            "/v1/a\x1fb",
+            "/v1/a\x7fb",
+            "/v1/a\u{85}b",
+            "/v1/a%0ab",
+            "/v1/a%0db",
+            "/v1/a%09b",
+            "/v1/a%01b",
+            "/v1/a%1fb",
+            "/v1/a%7fb",
+            "/v1/a%C2%85b",
+            "/v1/a%250ab",
+            "/v1/a%250db",
+            "/v1/a%257fb",
+            "/v1/a%25C2%2585b",
+            // Nesting beyond the 8-round bound.
+            "/v1/%25252525252525252f",
+            "/v1/%25252525252525252e%25252525252525252e",
+            // Absolute URLs, scheme/host injection, traversal, and separators.
+            "http://evil.com/x",
+            "https://evil.com/x",
+            "//evil.com/x",
+            "https:%2f%2fevil.com/x",
+            "%2f%2fevil.com/x",
+            "https:%252f%252fevil.com/x",
+            "/\\evil.com/x",
+            "https:%5c%5cevil.com/x",
+            "/a/../b",
+            "/a/%2e%2e/b",
+            "/a/%2E%2e/b",
+            "/a/%252e%252e/b",
+            "/a/%2f/b",
+            "/a/%252f/b",
+            "/a/%00/b",
+        ] {
+            let err = validate_requested_proxy_path(path)
+                .expect_err(&format!("expected '{path:?}' to be rejected"));
+            assert!(
+                matches!(err, AppError::BadRequest(ref msg) if msg == "Invalid proxy path"),
+                "unexpected error for '{path:?}': {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_node_request_preserves_colons_and_percent_encoded_utf8_and_rejects_breakers() {
+        let target = make_proxy_target("https://sheets.googleapis.com".to_string());
+        for path in [
+            "v4/spreadsheets/book/values/A1:E2",
+            "v4/spreadsheets/book/values/A1%3AE2",
+            "v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8%21A1%3AQ3",
+            "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B",
+            "v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+            "v4/spreadsheets/book/values/Sheet1%21A1:append",
+            "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append",
+        ] {
+            let prepared =
+                prepare_node_request(&target, path, None, vec![], &[], &[], None, &[]).unwrap();
+            assert_eq!(prepared.path.as_str(), format!("/{path}"));
+        }
+        for bad in [
+            "v4/%FF/%252e%252e",
+            "v4/a%0ab",
+            "https://evil.com/x",
+            "v4/a/../b",
+        ] {
+            assert!(
+                prepare_node_request(&target, bad, None, vec![], &[], &[], None, &[]).is_err(),
+                "expected node request path '{bad}' to be rejected"
+            );
+        }
     }
 
     #[test]

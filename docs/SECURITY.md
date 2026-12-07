@@ -326,7 +326,11 @@ Private IPs (`10.x`, `172.16-31.x`, `192.168.x`, `127.x`) and `localhost` are al
 
 ### Path Traversal Prevention
 
-Proxy paths containing `..` or `//` are rejected to prevent path traversal attacks against downstream services.
+Proxy paths are validated on the original encoded request URI before Axum wildcard decoding (`handlers/proxy.rs`) and again when building outbound direct, node-routed, or generic MCP proxy paths (`proxy_service::validate_requested_proxy_path`).
+
+- **Allowed:** Colons (`:`) within path segments (for example, Google Sheets A1 ranges such as `values/A1:E2` and AIP custom-method suffixes such as `values/Sheet1!A1:append`) and percent-encoded byte sequences that decode to valid UTF-8 text (including non-ASCII sheet or resource names such as `%E8%B4%B9%E7%94%A8!A1:Q3` and `%27Sheet%27%21A1%3AE2`).
+- **Rejected (`400 Invalid proxy path`):** Raw or percent-encoded (including nested encoding up to 8 layers, and paths that still mutate beyond 8 layers) dot-segments (`.` and `..`), `/` (`%2f`), backslashes (`\` and `%5c`), duplicate slashes (`//`, including scheme-prefixed or protocol-relative URLs such as `https://...` and `//host/...`), query or fragment delimiters (`?`, `#`, `%3f`, `%23`), NUL and control characters (ASCII controls `0x00`–`0x1F`, `0x7F` and Unicode C1 controls), and percent-encoded byte sequences that do not decode to valid UTF-8.
+- **Policy- and scope-governed paths:** Services with an explicit `proxy_operation_policy`, destination routing, or specialist operation scopes additionally canonicalize through `proxy_authorization::CanonicalPath` (rejecting residual `%` on REST captures and literal MCP generic paths, matching declared templates and parameter constraints, and deterministically percent-encoding parameter values while preserving only declared custom-method suffixes). Both REST and generic MCP policy-encoded paths retain their pre-policy literal identity for scope, destructive-effect, and execution-permission admission checks.
 
 ### Header Allowlists
 
@@ -842,7 +846,7 @@ Production global, per-IP and per-agent enforcement includes MongoDB-backed shar
 | CSRF                            | SameSite cookies, OAuth state parameter              |
 | SSRF via proxy                  | Cloud metadata blocklist, scheme validation           |
 | SSRF via OAuth redirect         | No-redirect HTTP client for token exchange           |
-| Path traversal via proxy        | Reject `..` and `//` in paths                        |
+| Path traversal via proxy        | Validate original and forwarded proxy paths against raw/nested traversal, separators, controls, invalid UTF-8, and scheme/host injection |
 | Header injection                | Request/response header allowlists                   |
 | CRLF injection via identity     | `sanitize_header_value()` strips CR/LF/NUL           |
 | Injection key manipulation      | Blocked injection keys list for sensitive headers    |
