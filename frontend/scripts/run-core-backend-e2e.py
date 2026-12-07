@@ -170,7 +170,7 @@ def main():
             frontend_origin = f"http://127.0.0.1:{frontend_port}"
             setup_secret = secrets.token_hex(32)
             subprocess.run(
-                ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072",
                  "-out", str(work / "private.pem")],
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
