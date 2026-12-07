@@ -128,6 +128,27 @@ probe process restart; deploy a single probe replica as in its supplied manifest
 There is no status polling. A local 10-second display timer only ages badges and makes
 no network request.
 
+### Mobile connection details
+
+On iOS and Android, the Overview of an HTTP connection shows the same exact-service
+monitoring status. Refresh reads status, and Check now reloads the published
+observation. A missing readiness observation is Unknown. Only an explicit
+`not_configured` result displays Not configured. The card is hidden when
+`services:monitoring` is off or the server returns `monitoring_not_configured`.
+
+The app uses the server's `can_probe` and `can_manage` capabilities to offer
+manual checks, draft tests, saving and clearing owner configuration. Before
+these actions it rechecks account and connection authority. Save and clear use
+the revision displayed when the user began editing or confirmed the clear.
+Conflicts require a fresh read and review. Draft test evidence stays in the
+current view for up to 60 seconds.
+
+On the same connection's Advanced tab, the app opens the exact connection in
+NyxID Web to manage routing, endpoints, request headers and special connection
+settings. The app rechecks access before opening Web, labels read-only access,
+and opens Overview for platform-managed connections. Returning to the app
+refreshes connection details.
+
 ## Bounds and errors
 
 Requests have a 16 KiB JSON body limit. Upstream responses are bounded to
