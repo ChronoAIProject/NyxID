@@ -128,10 +128,81 @@ export function useCreateNyxBotAgent() {
   return useAgentsMutation((body: AssistantAgentCreate) => nyxBotApi.createAgent(body));
 }
 
+function patchAgentRecord(agent: AssistantAgent, id: string, body: AssistantAgentUpdate): AssistantAgent {
+  if (agent.id !== id) return agent;
+  return {
+    ...agent,
+    ...(body.name !== undefined ? { name: body.name } : {}),
+    ...(body.display_name !== undefined ? { display_name: body.display_name.trim() || null } : {}),
+    ...(body.description !== undefined ? { description: body.description } : {}),
+    ...(body.persona !== undefined ? { persona: body.persona.trim() || null } : {}),
+    ...(body.voice_instructions !== undefined ? { voice_instructions: body.voice_instructions.trim() || null } : {}),
+    ...(body.model !== undefined ? { model: body.model.trim() || undefined } : {}),
+    ...(body.access_mode_override !== undefined ? { access_mode_override: body.access_mode_override } : {}),
+    ...(body.channel_checking_notice !== undefined ? { channel_checking_notice: body.channel_checking_notice } : {}),
+    ...(body.avatar !== undefined ? { avatar: body.avatar } : {}),
+  };
+}
+
+function patchGroupIdentity<T extends { id: string; name: string; display_name?: string | null }>(
+  agent: T,
+  id: string,
+  body: AssistantAgentUpdate,
+): T {
+  if (agent.id !== id) return agent;
+  return {
+    ...agent,
+    ...(body.name !== undefined ? { name: body.name } : {}),
+    ...(body.display_name !== undefined ? { display_name: body.display_name.trim() || null } : {}),
+  };
+}
+
 export function useUpdateNyxBotAgent() {
-  return useAgentsMutation(({ id, ...body }: AssistantAgentUpdate & { id: string }) =>
-    nyxBotApi.updateAgent(id, body),
-  );
+  const client = useQueryClient();
+  return useAgentOwnerMutation({
+    mutationFn: async ({ id, ...body }: AssistantAgentUpdate & { id: string }, guard) => {
+      const owner = useAuthStore.getState().user!.id;
+      await nyxBotApi.updateAgent(id, body, guard);
+      guard();
+      const agentsKey = nyxBotQueryKeys.agents(owner);
+      const groupsKey = [...nyxBotQueryKeys.root(owner), "groups"];
+      // Discard reads admitted before the write so they cannot restore stale profile values.
+      await Promise.all([
+        client.cancelQueries({ queryKey: agentsKey }),
+        client.cancelQueries({ queryKey: groupsKey }),
+      ]);
+      guard();
+      client.setQueriesData<AssistantAgentList | AssistantAgentDetail>({ queryKey: agentsKey }, (data) => {
+        if (!data) return data;
+        return "agents" in data
+          ? { ...data, agents: data.agents.map((agent) => patchAgentRecord(agent, id, body)) }
+          : { ...data, agent: patchAgentRecord(data.agent, id, body) };
+      });
+      const updateGroup = (group: AssistantGroup): AssistantGroup => ({
+        ...group,
+        members: group.members.map((member) => patchGroupIdentity(member, id, body)),
+      });
+      client.setQueriesData<AssistantGroup[] | AssistantGroupMessages>({ queryKey: groupsKey }, (data) => {
+        if (!data) return data;
+        return Array.isArray(data)
+          ? data.map(updateGroup)
+          : {
+              ...data,
+              group: updateGroup(data.group),
+              messages: data.messages.map((message) => ({
+                ...message,
+                agent: message.agent ? patchGroupIdentity(message.agent, id, body) : message.agent,
+              })),
+            };
+      });
+    },
+    onSettled: (owner) => Promise.all([
+      client.invalidateQueries({ queryKey: nyxBotQueryKeys.agents(owner) }),
+      client.invalidateQueries({ queryKey: [...nyxBotQueryKeys.root(owner), "groups"] }),
+      client.invalidateQueries({ queryKey: nyxBotQueryKeys.orgLimits(owner) }),
+      client.invalidateQueries({ queryKey: nyxBotQueryKeys.guestReadiness(owner) }),
+    ]),
+  });
 }
 
 /** Save (object) or clear (null) an agent's avatar; human-only PATCH. */

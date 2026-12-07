@@ -727,8 +727,12 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
   const deviceVoice = useFeature(FEATURE_FLAG.VOICE_AGENT_KEY) && agent.owner_kind !== "org" && agent.status !== "destroyed";
   const nyxbot = agent.kind === "nyxbot";
   const readOnly = agent.status === "destroyed" || agent.can_maintain === false;
+  const profileSchema = assistantAgentProfileSchema(agent.kind).omit({
+    access_mode_override: true,
+    channel_checking_notice: true,
+  });
   const form = useAppForm<Omit<AssistantAgentProfile, "access_mode_override" | "channel_checking_notice">>({
-    resolver: zodResolver(assistantAgentProfileSchema(agent.kind).omit({ access_mode_override: true, channel_checking_notice: true })),
+    resolver: zodResolver(profileSchema),
     resetOptions: { keepDirtyValues: true },
     values: {
       name: agent.name,
@@ -740,7 +744,21 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
     },
   });
   const [error, setError] = useState<string>();
-  const { dirtyFields } = form.formState;
+  const { dirtyFields, errors } = form.formState;
+  const currentValues = form.watch();
+  const liveErrors: Partial<Record<keyof typeof currentValues, string>> = {};
+  if (Object.values(dirtyFields).some(Boolean)) {
+    const parsed = profileSchema.safeParse(currentValues);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        const key = issue.path[0] as keyof typeof currentValues | undefined;
+        if (key && dirtyFields[key] && !liveErrors[key]) {
+          liveErrors[key] = issue.message;
+        }
+      }
+    }
+  }
+  const hasErrors = Object.keys(errors).length > 0 || Object.keys(liveErrors).length > 0;
 
   async function save(values: Omit<AssistantAgentProfile, "access_mode_override" | "channel_checking_notice">) {
     setError(undefined);
@@ -785,7 +803,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
               <FormField
                 control={form.control}
                 name="name"
-                render={({ field }) => (
+                render={({ field, fieldState }) => (
                   <GroupedRow search={{ id: "profile-name", title: translateUi("Name"), breadcrumb: translateUi("Overview") + " › " + translateUi("Profile"), keywords: String(field.value ?? "") }} asChild className="grouped-field">
                     <FormItem>
                       <FormLabel>{translateUi("Name")}</FormLabel>
@@ -793,6 +811,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                         <GroupedInput
                           maxLength={32}
                           disabled={readOnly}
+                          aria-invalid={Boolean(fieldState.error || liveErrors.name)}
                           {...field}
                           onChange={(event) =>
                             field.onChange(event.target.value.toLowerCase())
@@ -800,9 +819,9 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                         />
                       </FormControl>
                       <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("The @handle used in groups and by NyxBot.")}</FormDescription>
-                      <GroupedFooter>
-                        <FormMessage />
-                      </GroupedFooter>
+                      <FormMessage role="alert" className="basis-full text-13">
+                        {liveErrors.name ? translateUi(liveErrors.name) : undefined}
+                      </FormMessage>
                     </FormItem>
                   </GroupedRow>
                 )}
@@ -811,7 +830,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
             <FormField
               control={form.control}
               name="display_name"
-              render={({ field }) => (
+              render={({ field, fieldState }) => (
                 <GroupedRow search={{ id: "profile-display_name", title: translateUi("Display name"), breadcrumb: translateUi("Overview") + " › " + translateUi("Profile"), keywords: String(field.value ?? "") }} asChild className="grouped-field">
                   <FormItem>
                     <FormLabel>{translateUi("Display name")}</FormLabel>
@@ -821,13 +840,14 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                         disabled={readOnly}
                         autoComplete="off"
                         placeholder={nyxbot ? translateUi("NyxBot") : agent.name}
+                        aria-invalid={Boolean(fieldState.error || liveErrors.display_name)}
                         {...field}
                       />
                     </FormControl>
                     <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Shown instead of ")}{nyxbot ? translateUi("NyxBot") : translateUi("@{{name}}", { name: agent.name })}{translateUi(". Leave empty to use it. ")}</FormDescription>
-                    <GroupedFooter>
-                      <FormMessage />
-                    </GroupedFooter>
+                    <FormMessage role="alert" className="basis-full text-13">
+                      {liveErrors.display_name ? translateUi(liveErrors.display_name) : undefined}
+                    </FormMessage>
                   </FormItem>
                 </GroupedRow>
               )}
@@ -849,9 +869,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                         onChange={field.onChange}
                       />
                       <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Used by this agent's new threads. Each thread can switch from its composer.")}</FormDescription>
-                      <GroupedFooter>
-                        <FormMessage />
-                      </GroupedFooter>
+                      <FormMessage role="alert" className="basis-full text-13" />
                     </FormItem>
                   </GroupedRow>
                 )}
@@ -860,7 +878,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
             <FormField
               control={form.control}
               name="description"
-              render={({ field }) => (
+              render={({ field, fieldState }) => (
                 <GroupedRow search={{ id: "profile-description", title: translateUi("Instructions"), breadcrumb: translateUi("Overview") + " › " + translateUi("Profile"), keywords: `Role purpose notes description ${field.value ?? ""}` }} asChild className="grouped-field">
                   <FormItem>
                     <FormLabel>{translateUi("Instructions")}</FormLabel>
@@ -869,6 +887,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                         className="min-h-20"
                         maxLength={2048}
                         disabled={readOnly}
+                        aria-invalid={Boolean(fieldState.error || liveErrors.description)}
                         placeholder={
                           nyxbot
                             ? translateUi("How NyxBot should work with you (optional).")
@@ -878,7 +897,9 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                       />
                     </FormControl>
                     <FormDescription className="basis-full type-secondary text-text-tertiary">{nyxbot ? translateUi("How this agent should work with you. Memory keeps facts and preferences; Skills provide reusable procedures.") : translateUi("Define this specialist’s role, purpose and working instructions. Memory keeps facts and preferences; Skills provide reusable procedures.")}</FormDescription>
-                    <GroupedFooter><FormMessage /></GroupedFooter>
+                    <FormMessage role="alert" className="basis-full text-13">
+                      {liveErrors.description ? translateUi(liveErrors.description) : undefined}
+                    </FormMessage>
                   </FormItem>
                 </GroupedRow>
               )}
@@ -888,7 +909,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
             <FormField
               control={form.control}
               name="persona"
-              render={({ field }) => (
+              render={({ field, fieldState }) => (
                 <GroupedRow search={{ id: "profile-persona", title: translateUi("Tone and style"), breadcrumb: "Overview", keywords: `Persona personality communication ${field.value ?? ""}` }} asChild className="grouped-field">
                   <FormItem>
                     <FormLabel>{translateUi("Tone and style")}</FormLabel>
@@ -897,14 +918,15 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                         className="min-h-20"
                         maxLength={ASSISTANT_AGENT_PERSONA_MAX}
                         disabled={readOnly}
+                        aria-invalid={Boolean(fieldState.error || liveErrors.persona)}
                         placeholder={PERSONA_HINT}
                         {...field}
                       />
                     </FormControl>
                     <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Personality and tone only; it never changes what the agent may do.")}</FormDescription>
-                    <GroupedFooter>
-                      <FormMessage />
-                    </GroupedFooter>
+                    <FormMessage role="alert" className="basis-full text-13">
+                      {liveErrors.persona ? translateUi(liveErrors.persona) : undefined}
+                    </FormMessage>
                   </FormItem>
                 </GroupedRow>
               )}
@@ -914,7 +936,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
             <FormField
               control={form.control}
               name="voice_instructions"
-              render={({ field }) => (
+              render={({ field, fieldState }) => (
                 <GroupedRow search={{ id: "profile-voice-instructions", title: translateUi("Call instructions"), breadcrumb: "Overview", keywords: `Voice phone device ${field.value ?? ""}` }} asChild className="grouped-field">
                   <FormItem>
                     <FormLabel>{translateUi("Call instructions")}</FormLabel>
@@ -923,12 +945,15 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                         className="min-h-20"
                         maxLength={ASSISTANT_AGENT_VOICE_INSTRUCTIONS_MAX}
                         disabled={readOnly}
+                        aria-invalid={Boolean(fieldState.error || liveErrors.voice_instructions)}
                         placeholder={translateUi("How to handle calls and use connected services (optional).")}
                         {...field}
                       />
                     </FormControl>
                     <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Guidance for this Bot across all voice clients and connected services. Applies to new calls using its existing permissions.")}</FormDescription>
-                    <GroupedFooter><FormMessage /></GroupedFooter>
+                    <FormMessage role="alert" className="basis-full text-13">
+                      {liveErrors.voice_instructions ? translateUi(liveErrors.voice_instructions) : undefined}
+                    </FormMessage>
                   </FormItem>
                 </GroupedRow>
               )}
@@ -941,6 +966,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
               label={translateUi("profile")}
               dirty={form.formState.isDirty}
               pending={update.isPending}
+              disabled={hasErrors}
               saveLabel={translateUi("Save")}
               save={form.handleSubmit(save)}
               discard={() => {
