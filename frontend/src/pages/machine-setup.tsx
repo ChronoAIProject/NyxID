@@ -550,6 +550,9 @@ function MachinePairContent() {
   const preview = useMachinePairPreview();
   const decision = useMachinePairDecision();
   const status = useMachineSetup(decision.data?.id);
+  const pairing = status.data ?? decision.data;
+  const pairingStatus = pairing?.status;
+  const machineConnected = pairingStatus === "connected" || pairingStatus === "selection_required";
   async function review(event: React.FormEvent) {
     event.preventDefault();
     setDetails(await preview.mutateAsync(code));
@@ -636,10 +639,31 @@ function MachinePairContent() {
                   </Label>
                 </GroupedRow>
               </>
+            ) : machineConnected ? (
+              <>
+                <GroupedRow>
+                  <div role="status">
+                    <p className="font-medium">{translateUi("Machine connected")}</p>
+                    <p className="text-text-secondary">
+                      {pairingStatus === "selection_required"
+                        ? translateUi("Choose a workspace mode to finish setting up agent access.")
+                        : translateUi("Review which agents can use this machine and approve any permissions they still need.")}
+                    </p>
+                  </div>
+                </GroupedRow>
+                <GroupedRow asChild interactive>
+                  <Link
+                    to="/assistant/machines"
+                    search={pairing?.id ? { machine: pairing.id, section: "access" } : {}}
+                  >
+                    {translateUi("Review machine access")}
+                  </Link>
+                </GroupedRow>
+              </>
             ) : (
               <GroupedRow>
                 <p role="status">
-                  {translateUi(states[status.data?.status ?? decision.data.status] ?? "Waiting for the machine…")}
+                  {translateUi(states[pairingStatus ?? ""] ?? "Waiting for the machine…")}
                 </p>
               </GroupedRow>
             )}
