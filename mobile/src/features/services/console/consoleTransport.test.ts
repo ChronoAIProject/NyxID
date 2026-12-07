@@ -34,7 +34,6 @@ const response: MonitoringResponse = {
 function setup() {
   let user: ConsoleIdentity = {
     id: "person",
-    is_admin: false,
     capabilities: { enabled_features: ["services:monitoring"] },
   };
   let data = structuredClone(response);
@@ -72,7 +71,7 @@ function setup() {
 
 test("feature absent/off never calls a monitoring route; reads are observation-only", async () => {
   const x = setup();
-  x.user({ id: "person", is_admin: true });
+  x.user({ id: "person" });
   assert.equal(await x.api.readMonitoring(id), null);
   assert.deepEqual(
     x.calls.map((x) => x.path),
@@ -108,11 +107,10 @@ test("check now and draft validation use their explicit execution endpoints", as
 test("each operation rechecks live flag, actor and permissions before effects", async () => {
   for (const mode of ["flag", "actor", "probe", "manage"] as const) {
     const x = setup();
-    if (mode === "flag") x.user({ id: "person", is_admin: true });
+    if (mode === "flag") x.user({ id: "person" });
     if (mode === "actor")
       x.user({
         id: "other",
-        is_admin: true,
         capabilities: { enabled_features: ["services:monitoring"] },
       });
     if (mode === "probe") x.data({ ...response, can_probe: false });
@@ -180,7 +178,6 @@ test("view/session authority guard stops asynchronous continuation before mutati
     if (path === "/users/me")
       return {
         id: "person",
-        is_admin: false,
         capabilities: { enabled_features: ["services:monitoring"] },
       };
     current = false;
@@ -211,7 +208,6 @@ test("a preflight permanently loses authority after background then foreground, 
     if (path === "/users/me")
       return {
         id: "person",
-        is_admin: false,
         capabilities: { enabled_features: ["services:monitoring"] },
       };
     beganRead();
