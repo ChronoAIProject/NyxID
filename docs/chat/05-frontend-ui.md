@@ -48,6 +48,8 @@ The assistant page presents one continuous transcript, an anchored composer, and
 Agent selection updates the existing sidebar buttons and avatars in place,
 preserving keyboard focus. Leaving an agent clears its folded thread disclosure
 and expanded thread limit, so returning opens its recent threads.
+Returning Home resets that disclosure without replacing the rows or avatars,
+including repeated Home clicks.
 The row's options fade applies to its text and metadata; the avatar and status
 dot stay outside that mask when hovering or opening a menu.
 

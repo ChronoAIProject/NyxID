@@ -1413,6 +1413,53 @@ describe("NyxBot agents in the sidebar", () => {
     expect(nyxbot).toHaveAttribute("aria-expanded", "false");
   });
 
+  it("keeps NyxBot and its avatar mounted when Home resets thread disclosure", async () => {
+    const user = userEvent.setup();
+    const onHome = vi.fn();
+    const rows = Array.from({ length: 7 }, (_, index) => ({
+      ...thread, id: `nyxa-home-${index}`, title: `Home thread ${index}`, channel: null,
+    }));
+    renderAgents({ threads: rows, onHome });
+    const nyxbot = screen.getByRole("button", { name: "NyxBot — your personal agent" });
+    const avatar = nyxbot.querySelector("img");
+    expect(avatar).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Show destroyed (1)" }));
+    expect(screen.getByRole("button", { name: "mailer, specialist, Destroyed" })).toBeVisible();
+    await user.click(nyxbot);
+    expect(nyxbot).toHaveAttribute("aria-expanded", "false");
+    await user.click(screen.getByRole("button", { name: "Home", exact: true }));
+    expect(screen.getByRole("button", { name: "NyxBot — your personal agent" })).toBe(nyxbot);
+    expect(nyxbot).toHaveAttribute("aria-expanded", "true");
+    expect(avatar).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "mailer, specialist, Destroyed" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Show 2 more" }));
+    expect(screen.getByRole("button", { name: "Home thread 6" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Home", exact: true }));
+    expect(screen.queryByRole("button", { name: "Home thread 6" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show 2 more" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Home", exact: true }));
+    expect(screen.getByRole("button", { name: "NyxBot — your personal agent" })).toBe(nyxbot);
+    expect(avatar).toBeInTheDocument();
+    expect(onHome).toHaveBeenCalledTimes(3);
+  });
+
+  it("resets channel thread disclosure on Home without replacing the agent", async () => {
+    const user = userEvent.setup();
+    const chats = Array.from({ length: 6 }, (_, index) => ({
+      ...thread, id: `nyxa-home-channel-${index}`, title: `Channel thread ${index}`,
+      channel: { platform: "telegram", channel_agent_id: "home-channel", bot_label: "Home bot" },
+    }));
+    renderAgents({ threads: chats, onHome: vi.fn() });
+    const nyxbot = screen.getByRole("button", { name: "NyxBot — your personal agent" });
+    await user.click(screen.getByRole("button", { name: "Home bot on Telegram, 6 chats" }));
+    await user.click(screen.getByRole("button", { name: "Show 1 more" }));
+    expect(screen.getByRole("button", { name: "Channel thread 5" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Home", exact: true }));
+    expect(screen.getByRole("button", { name: "NyxBot — your personal agent" })).toBe(nyxbot);
+    expect(screen.getByRole("button", { name: "Home bot on Telegram, 6 chats" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: "Channel thread 5" })).not.toBeInTheDocument();
+  });
+
   it("keeps destroyed specialists behind a toggle, dimmed", async () => {
     const user = userEvent.setup();
     renderAgents();

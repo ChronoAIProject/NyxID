@@ -620,6 +620,7 @@ function AgentRow({
   activeThreadId,
   renderThread,
   threadColumnEnabled = true,
+  resetVersion,
 }: {
   readonly agent: AssistantAgent;
   readonly selected: boolean;
@@ -627,6 +628,7 @@ function AgentRow({
   readonly activeThreadId: string | undefined;
   readonly renderThread: (conversation: Conversation, showDetails?: boolean) => ReactNode;
   readonly threadColumnEnabled?: boolean;
+  readonly resetVersion: number;
 }) {
   useUiTranslation();
   const activity = useAgentAvatarsEnabled()
@@ -649,9 +651,11 @@ function AgentRow({
   const ordered = pinnedConversationsFirst(threads.own, pinnedIds);
   const [showAllThreads, setShowAllThreads] = useState(false);
   const [wasSelected, setWasSelected] = useState(selected);
+  const [lastResetVersion, setLastResetVersion] = useState(resetVersion);
   // Reset disclosure before rendering a new selection, keeping the row mounted.
-  if (wasSelected !== selected) {
+  if (wasSelected !== selected || lastResetVersion !== resetVersion) {
     setWasSelected(selected);
+    setLastResetVersion(resetVersion);
     setFolded(undefined);
     setShowAllThreads(false);
   }
@@ -850,6 +854,7 @@ function AgentRow({
       {expanded && (agent.can_use !== false || canReadGuestHistory) ? (
         // The guide line runs down from the avatar's centre.
         <div
+          key={resetVersion}
           role="group"
           aria-label={translateUi("Threads with {{value1}}", { value1: name })}
           className="mb-1 ml-[22px] mt-0.5 space-y-px border-l border-border/60 pl-1"
@@ -908,6 +913,7 @@ function AgentsSection({
   renderThread,
   threadColumnEnabled = true,
   createMenu,
+  resetVersion,
 }: {
   readonly model: SidebarAgents;
   /** The + beside the AGENTS label (personal agent, organization agent, crew). */
@@ -915,9 +921,15 @@ function AgentsSection({
   readonly activeThreadId: string | undefined;
   readonly renderThread: (conversation: Conversation, showDetails?: boolean) => ReactNode;
   readonly threadColumnEnabled?: boolean;
+  readonly resetVersion: number;
 }) {
   useUiTranslation();
   const [showDestroyed, setShowDestroyed] = useState(false);
+  const [lastResetVersion, setLastResetVersion] = useState(resetVersion);
+  if (lastResetVersion !== resetVersion) {
+    setLastResetVersion(resetVersion);
+    setShowDestroyed(false);
+  }
   const destroyed = model.agents.filter((agent) => agent.status === "destroyed");
   const visible = model.agents
     .filter((agent) => showDestroyed || agent.status !== "destroyed")
@@ -936,6 +948,7 @@ function AgentsSection({
           activeThreadId={activeThreadId}
           renderThread={renderThread}
           threadColumnEnabled={threadColumnEnabled}
+          resetVersion={resetVersion}
         />
       ))}
       {destroyed.length ? (
@@ -1391,7 +1404,8 @@ export function AssistantSidebar({
           <>
             <AgentsSection
               createMenu={<CreateAgentMenu agents={agents} onNewCrew={groups?.onNewGroup} />}
-              key={`${user?.id}:${activeView}:${threadPreviewVersion}`}
+              key={`${user?.id}:${activeView}`}
+              resetVersion={threadPreviewVersion}
               model={agents}
               activeThreadId={activeConversationId}
               renderThread={renderRow}

@@ -36,9 +36,9 @@ test.describe("assistant sidebar navigation", () => {
       const specialist = page.getByRole("button", { name: /^researcher, specialist/ });
       const nyxbotNode = await nyxbot.elementHandle();
       const specialistNode = await specialist.elementHandle();
-      const avatarNode = avatars ? await nyxbot.locator('[data-agent-avatar="face-v1"]').elementHandle() : null;
+      const avatarNode = await nyxbot.locator(avatars ? '[data-agent-avatar="face-v1"]' : "img").elementHandle();
       if (!nyxbotNode || !specialistNode) throw new Error("Expected both agent buttons");
-      if (avatars && !avatarNode) throw new Error("Expected the NyxBot avatar");
+      if (!avatarNode) throw new Error("Expected the NyxBot avatar");
       for (let round = 0; round < 3; round += 1) {
         await specialist.click();
         await expect(specialist).toHaveAttribute("aria-current", "page");
@@ -49,6 +49,13 @@ test.describe("assistant sidebar navigation", () => {
         expect(await nyxbotNode.evaluate(node => node.isConnected)).toBe(true);
         expect(await specialistNode.evaluate(node => node.isConnected)).toBe(true);
         if (avatarNode) expect(await avatarNode.evaluate(node => node.isConnected)).toBe(true);
+      }
+      for (let round = 0; round < 2; round += 1) {
+        const home = page.getByRole("button", { name: "Home", exact: true });
+        await home.click();
+        await expect(home).toHaveAttribute("aria-current", "page");
+        expect(await nyxbotNode.evaluate(node => node.isConnected)).toBe(true);
+        expect(await avatarNode.evaluate(node => node.isConnected)).toBe(true);
       }
       await nyxbot.hover();
       if (avatarNode) {
