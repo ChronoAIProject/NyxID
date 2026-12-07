@@ -110,6 +110,7 @@ function CloudSandboxes({
   runtime: MachineRuntime;
   onWeb: OpenWeb;
 }) {
+  useAppLanguage();
   const sandboxes = useQuery({
     queryKey: cloudSandboxKey(runtime.epoch),
     queryFn: ({ signal }) => listCloudSandboxes(signal),
