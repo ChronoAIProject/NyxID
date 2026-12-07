@@ -427,7 +427,7 @@ for (const width of [1440, 390]) {
         scroller.scrollTop = 120;
         const bar = document.querySelector("[data-grouped-save-bar]")!;
         const barRect = bar.getBoundingClientRect();
-        const sections = [...document.querySelectorAll("form section")];
+        const sections = [...document.querySelectorAll("form > section")];
         return {
           position: getComputedStyle(bar).position,
           overlapsSection: sections.some((section) => {
@@ -445,7 +445,7 @@ for (const width of [1440, 390]) {
       await page.evaluate(() => {
         const bar = document.querySelector("[data-grouped-save-bar]")!;
         const barRect = bar.getBoundingClientRect();
-        const sections = [...document.querySelectorAll("form section")];
+        const sections = [...document.querySelectorAll("form > section")];
         return {
           position: getComputedStyle(bar).position,
           overlapsSection: sections.some((section) => {
@@ -880,14 +880,15 @@ for (const featureMode of ["absent", "off"] as const) {
     await expect(
       page.getByRole("heading", { name: "Add a machine" }),
     ).toBeVisible();
-    await expect(page.getByRole("tab", { name: "Managed by NyxID" })).toHaveCount(
-      0,
-    );
+    await expect(page.getByRole("tab", { name: "Managed by NyxID" })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("status").filter({ hasText: "Remote Machines are not enabled for this account." })).toBeVisible();
     for (const name of ["This computer", "Remote VM", "Docker"])
       await expect(page.getByRole("tab", { name })).toBeVisible();
     await expect(
       page.getByRole("form", { name: "NyxID hosted machine configuration" }),
     ).toHaveCount(0);
+    await page.getByRole("tab", { name: "This computer" }).click();
+    await expect(page.getByRole("button", { name: "Create my setup command" })).toBeVisible();
     await page.goto("/assistant/machines");
     await expect(
       page.getByRole("button", { name: "Create remote machine", exact: true }),

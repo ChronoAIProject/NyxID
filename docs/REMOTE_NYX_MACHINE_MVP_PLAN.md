@@ -47,11 +47,11 @@ cluster acceptance remain deferred; this is not whole-MVP release acceptance.
 
 ## Personal Remote Machine rollout admission (2026-10-15)
 
-The sole rollout key is `experimental:remote-machines`, default **true** for personal actors. Resolve it through the existing Feature Flag framework for the authenticated personal actor (`auth.user_id`), preserving existing override precedence (personal, organization/role, global, then default). Deployments that do not configure the Remote Machine runtime set a global **false** override so setup opens directly on self-hosted options. It grants no role, ownership, billing entitlement, or execution authority.
+The sole rollout key is `experimental:remote-machines`, default **true** for personal actors. Resolve it through the existing Feature Flag framework for the authenticated personal actor (`auth.user_id`), preserving existing override precedence (personal, organization/role, global, then default). Deployments that do not configure the Remote Machine runtime set a global **false** override so hosted creation remains unavailable. The Managed by NyxID option remains visible and explains when the account cannot create a hosted machine. It grants no role, ownership, billing entitlement, or execution authority.
 
 | Operation | Flag requirement | Existing authority and safety |
 |---|---|---|
-| Managed by NyxID first/default option in Add a machine and direct hosted form | Current authenticated person's flag ON; absent/loading/OFF fail closed | Keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
+| Managed by NyxID first/default option in Add a machine | Visible independently of rollout; the creation form requires the current authenticated person's flag ON | Absent/loading/OFF shows account availability without mounting the form or quoting; keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
 | `POST /api/v1/remote-machine-quotes`, `POST /api/v1/remote-machines` | Personal actor ON before quote/funding/resource effects, including retries | First-party human, personal-owner and existing profile/consent/idempotency checks remain |
 | User Resume or Rekey, dedicated and generic action routes | Personal actor ON before platform, replay, funding or outbox effects | Rekey can restore a paused runtime, so it shares this admission gate; re-enabling preserves exact replay |
 | Runtime-rate stage/resync/retire writes | Personal actor ON after first-party human and platform-admin checks | Ordinary users, operators, external/delegated callers and API keys gain no write permission |
