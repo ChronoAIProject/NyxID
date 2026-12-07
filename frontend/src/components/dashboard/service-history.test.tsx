@@ -1,3 +1,4 @@
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
@@ -143,7 +144,7 @@ describe("service authorship and history", () => {
     expect(
       screen.getByText("Not recorded → 1 rule (downstream)"),
     ).toBeVisible();
-    const exact = new Date(timestamp).toLocaleString(undefined, {
+    const exact = new Date(timestamp).toLocaleString(getFormattingLocale(), {
       dateStyle: "full",
       timeStyle: "long",
     });

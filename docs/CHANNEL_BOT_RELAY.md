@@ -819,8 +819,11 @@ successful relay reply or connected relay WebSocket does not establish native
 CMA acceptance. The owner may choose **Retry native gateway now** in bot settings
 or agent details, or use NyxBot's `nyxid__retry_channel_gateway`. The human-only
 REST action is `POST /api/v1/assistant/nyxagent/channels/{id}/retry-native-gateway`;
-it preserves owner verification, live org-admin authority, gateway flag,
-idle-turn and release/drain fences, and limits attempts to once per ten minutes.
+it requires a first-party human with write access to the bot, preserves live
+org-admin authority, gateway flag, idle-turn and release/drain fences, and limits
+attempts to once per ten minutes. Owner verification is not required to retry
+Discord native intake (including organization-specialist bindings and bots that
+fell back before pairing), because changing transport grants no sender authority.
 Refusal leaves the relay in place; re-linking agents does not itself retry.
 The retained native source identity is diagnostic, not a transport selection:
 followed-thread answers admitted on the direct relay still use the relay.
@@ -2517,7 +2520,11 @@ under **Bot → Privileged Gateway Intents** in the Discord Developer Portal.
 Verified applications need Discord approval. The bot-token field shows this
 step before submission. NyxID checks the current application with that token
 before saving a bot for the pending chat setup watch. The same link accepts
-a new submission after the owner enables the intent. Interactions-only setup
+a new submission after the owner enables the intent. Regular web and CLI Discord
+bot registrations (`POST /api/v1/channel-bots`) run the same `/applications/@me`
+check; when Message Content Intent is off, registration still succeeds (the bot
+works on interactions or the relay) and returns an additive `setup_warning` with
+Discord Developer Portal instructions. Interactions-only setup
 uses the ordinary bot credential check.
 
 Completion means the bot was saved successfully. Some platforms still need
@@ -2993,14 +3000,23 @@ CMA parked after 4014.
 Unloaded health facts retain their legacy recommendation: intake advice requires
 `discord::load`. The loader applies the same owner flag precedence as ingress;
 when `channel:discord-gateway` is off, direct bots report `interactions_only`
-with no intake error. Flag-on with unavailable serving readiness is a real block (activated roster warnings alone do not block socket acquisition or renewal)
+with no intake error unless an active direct channel carries
+`gateway_native_activation: discord_message_content_required`, in which case
+intake reports `state: message_content_required`,
+`code: discord_message_content_required`, `block_reason: message_content_required`,
+and a `verify` recommendation with Developer Portal instructions. Flag-on with unavailable serving readiness is a real block (activated roster warnings alone do not block socket acquisition or renewal)
 (`readiness_unavailable`). Loading uses at most seven batched reads independent
 of bot count: channels, releases and leases; two flag-resolution reads; and two
 fleet-readiness reads. Native-only lists skip relay flag/readiness reads.
 
 Adopting a native Discord binding sets the stored delivery status to
 `unconfirmed` and the error to `discord_native_intake_unconfirmed`, replacing
-any previous delivery error. After adoption, the delivery sweep writes this
+any previous delivery error, and clears any stored `discord_gateway_*`
+`diagnostics.failure_reason` in the same transaction. Health reads also ignore
+relay `discord_gateway_*` failure reasons whenever `discord_intake.receiving_side`
+is `native_gateway`, so stale relay diagnostics from earlier sessions or older
+replicas cannot hide native connection failures or mark a healthy native bot as
+needing attention. After adoption, the delivery sweep writes this
 diagnostic only when the stored delivery error is null, absent or intake-only.
 It preserves any unrelated delivery failure recorded after adoption.
 
@@ -3026,6 +3042,20 @@ folds it into the existing bot fence write.
 - `discord_native_intake_unconfirmed`: native intake owns the bot, but NyxID has
   no authenticated event for this hand-over. Check CMA intake; `selected` alone
   cannot make the bot healthy.
+- `discord_native_intake_blocked`: native intake owns the bot, and the stored
+  CMA `gateway_native_activation` state indicates CMA did not start the bot
+  (`capacity_exceeded`, `not_selected`, `admissions_paused`, `disabled`,
+  `routing_required`, or `provider_unavailable`) with no newer authenticated
+  native inbound. `state` is `not_started`, `block_reason` names the CMA state,
+  and Health returns a `contact_admin` recommendation explaining it. Like
+  `discord_native_connection_down`, the delivery sweep does not write this code
+  into stored `delivery_error`.
+- `discord_message_content_required`: native Discord selection was refused
+  because Message Content Intent is off. While no live relay connection is
+  confirmed (including when `channel:discord-gateway` is off), Health reports
+  `Needs attention` with Developer Portal and retry guidance, channel listings
+  preserve the specific `gateway_fallback_reason`, and the delivery sweep does
+  not write this code into stored `delivery_error`.
 - `discord_native_connection_down`: the existing native delivery sweep's
   bounded `GET /channels/{ref}` uses connection reports from a serving instance
   reporting an acquired lease. Released, lost, contended and unknown leases
@@ -3052,8 +3082,10 @@ folds it into the existing bot fence write.
 Channel listings expose `discord_intake` independently of delivery status. A
 stored delivery failure unrelated to intake takes precedence in the delivery
 fields over every native intake code. Otherwise, native intake advice sets the
-delivery status to `failing` for a down connection or `unconfirmed` for a
-binding awaiting its first authenticated event.
+delivery status to `failing` for a down connection, blocked native activation, or
+Message Content refusal, or `unconfirmed` for a binding awaiting its first
+authenticated event. Direct fallback listings preserve the specific
+`gateway_fallback_reason` for `discord_message_content_required`.
 
 The existing 30-second release sweep repairs up to ten stale direct setup rows
 per pass, rotating by its last repair check. It cleans only failed attempt keys

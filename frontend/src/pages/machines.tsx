@@ -1,6 +1,6 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { TEXT_STYLES } from "@/lib/typography";
+import { ASSISTANT_BOX, ASSISTANT_PAGE_WIDTH, ASSISTANT_PANEL_SCRIM } from "@/components/assistant/ui/surfaces";
 import {
   GroupedPage,
   GroupedSheet as Sheet,
@@ -12,7 +12,7 @@ import {
 } from "@/components/shared/machine-isolation";
 import { useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { Monitor, History } from "lucide-react";
+import { Monitor, History, Plus } from "lucide-react";
 import { useMachineUpdates, useRemoteMachines } from "@/hooks/use-machines";
 import type { MachineUpdateStatus, RemoteMachine } from "@/schemas/machines";
 import { RemoteMachineDetail } from "@/components/machines/remote-machine-detail";
@@ -26,12 +26,10 @@ import { MachineActivity } from "@/components/shared/machine-activity";
 import { MachineAgentAccess } from "@/components/machines/machine-agent-access";
 import { MachineDetailLayout } from "@/components/machines/machine-detail-layout";
 import { MachineNodeOverview, MachineSettings } from "@/components/shared/machine-settings";
-import { WorkspacePageHeader } from "@/components/assistant/workspace-page-header";
-import { AddCtaButton } from "@/components/shared/add-cta-button";
 import { NodeStatusBadge } from "@/components/shared/node-status-badge";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { AssistantButton as Button } from "@/components/assistant/ui/button";
+import { AssistantTabs as Tabs, AssistantTabList as TabsList, AssistantTab as TabsTrigger, AssistantTabPanel as TabsContent } from "@/components/assistant/ui/tab-switcher";
 import {
   SheetHeader,
   SheetTitle,
@@ -49,10 +47,10 @@ function MachineCard({ name, hosting, status, onOpen, actions, children }: {
   readonly children: ReactNode;
 }) {
   return (
-    <article aria-label={name} className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/50 bg-card p-4">
+    <article aria-label={name} className={`flex min-w-0 flex-col gap-3 p-5 ${ASSISTANT_BOX}`}>
       <div className="flex items-center gap-2">
         <Monitor aria-hidden className="size-4 shrink-0 text-text-tertiary" />
-        <h3 data-machine-card-title="" className={`min-w-0 flex-1 break-words ${TEXT_STYLES.cardTitle}`}>{name}</h3>
+        <h3 data-machine-card-title="" className="min-w-0 flex-1 break-words type-card-title text-foreground">{name}</h3>
         {status}
       </div>
       <p className="text-13 text-muted-foreground">{hosting}</p>
@@ -238,17 +236,25 @@ function MachinesContent() {
     void navigate({ to: "/assistant/machines", search: search.tab === "logins" ? { tab: "logins" } : {} });
   }
   return (
-    <div className="shell-page-stack">
-      <WorkspacePageHeader
-        title={translateUi("Machines")}
-        description={translateUi("Manage connected computers and machines hosted by NyxID.")}
-        actions={search.tab !== "logins" && (
-          <AddCtaButton
-            label={translateUi("Add a machine")}
-            onClick={() => void navigate({ to: "/assistant/machines/new" })}
-          />
+    <div className={`${ASSISTANT_PAGE_WIDTH} w-full min-w-0 pt-2.5`}>
+      <header className="mb-8 flex flex-wrap items-end gap-4">
+        <div className="min-w-0 flex-1">
+          <div className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
+            {translateUi("Workspace · Machines")}
+          </div>
+          <h1 className="type-assistant-headline text-foreground">
+            {translateUi("Computers your agents")} <em>{translateUi("can use")}</em>.
+          </h1>
+          <p className="mt-3 max-w-[58ch] type-assistant-intro text-muted-foreground">
+            {translateUi("Computers your agents can work on: ours in the cloud, or your own.")}
+          </p>
+        </div>
+        {search.tab !== "logins" && (
+          <Button onClick={() => void navigate({ to: "/assistant/machines/new" })}>
+            <Plus aria-hidden />{translateUi("Add a machine")}
+          </Button>
         )}
-      />
+      </header>
       <Tabs
         value={search.tab ?? "machines"}
         onValueChange={(tab) =>
@@ -258,7 +264,7 @@ function MachinesContent() {
           })
         }
       >
-        <TabsList>
+        <TabsList aria-label={translateUi("Machines and saved logins")}>
           <TabsTrigger value="machines">{translateUi("Machines")}</TabsTrigger>
           <TabsTrigger value="logins">{translateUi("Saved logins")}</TabsTrigger>
         </TabsList>
@@ -313,7 +319,7 @@ function MachinesContent() {
         open={Boolean(selected || remoteDetailId)}
         onOpenChange={(open) => { if (!open) closeMachine(); }}
       >
-        <SheetContent className="w-full min-w-0 overflow-y-auto sm:max-w-3xl">
+        <SheetContent side="panel" overlayClassName={ASSISTANT_PANEL_SCRIM} className="min-w-0 overflow-y-auto p-[18px]">
           <SheetHeader className="sr-only h-0 overflow-hidden p-0">
             <SheetTitle>{translateUi("Machine details")}</SheetTitle>
             <SheetDescription>{translateUi("Overview, access, activity and settings for this machine.")}</SheetDescription>

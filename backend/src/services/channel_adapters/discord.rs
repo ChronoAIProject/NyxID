@@ -383,6 +383,11 @@ impl DiscordAdapter {
 
 #[async_trait::async_trait]
 impl PlatformAdapter for DiscordAdapter {
+    #[cfg(test)]
+    fn test_api_base(&self) -> Option<&str> {
+        Some(&self.base_url)
+    }
+
     async fn resolve_thread(
         &self,
         http: &reqwest::Client,
