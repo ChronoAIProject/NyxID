@@ -29,7 +29,7 @@
 - **Reference.** The mockup at
   [`designs/assistant-redesign/assistant-new.html`](designs/assistant-redesign/assistant-new.html) opens in
   a browser from that folder with no build step. Its bottom bar switches theme (Light / Dark) and test
-  data (Demo, Worst case, Empty, One, Huge). Pages are hash routes: `#home`, `#automations`, `#machines`
+  data (Demo, Worst case, Empty, One, Huge); unknown dataset names use Demo. Pages are hash routes: `#home`, `#automations`, `#machines`
   (`?mtab=logins` for Saved logins), `#plugins` (`?ptab=skills`), `#approvals`, `#chat/NyxBot/0`, `#crew`,
   `#new-agent`. Where the mockup and this file disagree, this file describes the app.
 

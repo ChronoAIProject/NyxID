@@ -2230,7 +2230,12 @@ const RUNS = {
    (mcp_transport.rs), machine tool result ≤ 9,000 bytes (machine/src/lib.rs). No limit found on
    steps per reply or on tool input length.
    --------------------------------------------------------------------- */
-const DATA = new URLSearchParams(location.search).get("data") || "demo";
+const requestedData = new URLSearchParams(location.search).get("data");
+const DATA = requestedData === "worst" ? "worst"
+  : requestedData === "empty" ? "empty"
+  : requestedData === "one" ? "one"
+  : requestedData === "huge" ? "huge"
+  : "demo";
 (() => {
   if (DATA === "demo") return;
   const R = RUNS.supplier, th = AGENTS[0].threads;
@@ -2847,7 +2852,7 @@ parse(); render(); naPreview();
   }
 
   /* ---------- Skills ---------- */
-  const ini = n => { const w = String(n).replace(/<[^>]*>/g, "").split(/\s+/).map(x => (x.match(/[\p{L}\p{N}]/u) || [])[0]).filter(Boolean); return esc(((w[0] || "?") + (w[1] || "")).toUpperCase()); };
+  const ini = n => { const w = String(n).split(/\s+/).map(x => (x.match(/[\p{L}\p{N}]/u) || [])[0]).filter(Boolean); return esc(((w[0] || "?") + (w[1] || "")).toUpperCase()); };
   function skills(){
     const has = SKD.has[skAgent] || [], name = AGENTS_SK.find(a => a[0] === skAgent)[1], full = has.length >= 16;
     return `<div class="skagents" role="group" aria-label="Choose an agent">${AGENTS_SK.map(([id, n]) => `<button data-skagent="${id}" aria-pressed="${skAgent === id}"><span class="av" data-bot="${id}"></span>${n}<span class="n" style="color:var(--faint)">${(SKD.has[id] || []).length}</span></button>`).join("")}</div>
