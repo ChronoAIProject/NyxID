@@ -19,7 +19,7 @@ class Socket {
   binaryType = "";
   onmessage: ((event: { data: string | ArrayBuffer }) => void) | null = null;
   onopen: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: { code: number; reason?: string }) => void) | null = null;
   onerror: (() => void) | null = null;
   send = vi.fn();
   close = vi.fn();
@@ -78,6 +78,59 @@ it("offers reconnect immediately on an error and cancels the stall timer on conn
   act(() => vi.advanceTimersByTime(9000));
   expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
 });
+it("retains developer setup guidance through close and lets the owner return to Secure", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  expect(screen.getByRole("combobox", { name: "Desktop context" })).toHaveTextContent(
+    "Shared legacy desktop",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Dev browser" }));
+  const dev = Socket.instances[1]!;
+  const message =
+    "The developer browser could not start. Install Google Chrome Beta and check its managed policies, or switch to Secure.";
+  act(() => {
+    dev.message({ type: "error", message });
+    dev.onerror?.();
+    dev.onclose?.({ code: 1006 });
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent(message);
+  expect(screen.getByRole("button", { name: "Reconnect" })).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "Secure browser" }));
+  expect(Socket.instances[2]!.url).toBe(Socket.instances[0]!.url);
+  act(() => Socket.instances[2]!.message({ type: "connected", session_id: "secure" }));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("distinguishes a failed first connection from a lost live developer desktop", () => {
+  render(
+    <MachineDesktopPanel
+      nodeId="node"
+      conversationId="thread"
+      initialDisplay="dev"
+      initialContextId="context"
+    />,
+  );
+  const first = Socket.instances[0]!;
+  act(() => first.onclose?.({ code: 1006, reason: "Unknown close reason" }));
+  expect(screen.getByRole("alert")).toHaveTextContent(/developer browser are set up/);
+  expect(screen.getByRole("alert")).not.toHaveTextContent(/disconnected|Unknown close reason/i);
+
+  fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+  const connected = Socket.instances[1]!;
+  act(() => {
+    connected.message({ type: "connected", session_id: "dev" });
+    connected.onerror?.();
+    connected.onclose?.({ code: 1006 });
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent("Desktop disconnected.");
+  fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+  expect(Socket.instances.map(({ url }) => url)).toEqual([
+    first.url,
+    first.url,
+    first.url,
+  ]);
+});
+
 it("watches, requests control, protects owner input, and hands back with a note", async () => {
   const view = render(
     <MachineDesktopPanel
@@ -146,7 +199,7 @@ it("clears authority after disconnect and reconnects with a fresh socket", () =>
       controls: true,
     }),
   );
-  act(() => socket.onclose?.());
+  act(() => socket.onclose?.({ code: 1006 }));
   expect(screen.getByRole("alert")).toHaveTextContent("disconnected");
   expect(screen.getByRole("button", { name: "Take control" })).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
@@ -304,6 +357,27 @@ it("switches capture sockets by display and keeps owner input on its controller"
   expect(dev.send).toHaveBeenCalledOnce();
   expect(secure.send).not.toHaveBeenCalled();
   view.unmount();
+});
+it("ignores delayed messages and closes from the previous display", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const secure = Socket.instances[0]!;
+  const staleClose = secure.onclose;
+  const staleMessage = secure.onmessage;
+  fireEvent.click(screen.getByRole("button", { name: "Dev browser" }));
+  const dev = Socket.instances[1]!;
+  act(() => {
+    dev.message({ type: "connected", session_id: "dev" });
+    staleMessage?.({ data: JSON.stringify({ type: "state", controller: "owner", controls: true }) });
+    staleMessage?.({ data: JSON.stringify({ type: "error", message: "Old error" }) });
+    staleClose?.({ code: 1006 });
+  });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Take control" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Secure browser" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Dev browser" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
 });
 
 it("offers named context choices without exposing context ids in labels", () => {

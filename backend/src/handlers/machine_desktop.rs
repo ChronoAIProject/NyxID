@@ -385,14 +385,55 @@ async fn command(
     args: Value,
     secret: &[u8],
 ) -> AppResult<()> {
-    let result = state
-        .node_dispatch
-        .machine_request(signed(node, operation, args, secret))
-        .await?;
-    if result.result.get("error").is_some() {
+    let result = dispatch_command(state, node, operation, args, secret).await?;
+    if result.get("error").is_some() {
         return Err(AppError::MachineBrowserUnavailable);
     }
     Ok(())
+}
+
+async fn dispatch_command(
+    state: &AppState,
+    node: &str,
+    operation: Operation,
+    args: Value,
+    secret: &[u8],
+) -> AppResult<Value> {
+    Ok(state
+        .node_dispatch
+        .machine_request(signed(node, operation, args, secret))
+        .await?
+        .result)
+}
+
+const DESKTOP_UNAVAILABLE: &str =
+    "Desktop unavailable. Check that the machine is online and computer permissions are enabled.";
+const DEV_DESKTOP_UNAVAILABLE: &str = "Could not open the developer desktop. Check the machine's developer browser setup or switch to Secure.";
+const DEV_BROWSER_MACOS: &str = "The developer browser could not start. Install Google Chrome Beta and check its managed policies, or switch to Secure.";
+
+fn desktop_open_error(display: nyxid_machine::desktop::Display, error: &Value) -> &'static str {
+    // A node can supply arbitrary result data. Recognize the existing fixed
+    // macOS diagnostic, and only send server-authored copy to the viewer.
+    if display == nyxid_machine::desktop::Display::Dev {
+        if error["code"] == 12413
+            && error["message"]
+                == "machine_browser_unavailable: cannot start developer browser; install Google Chrome Beta and repair its managed policies"
+        {
+            DEV_BROWSER_MACOS
+        } else {
+            DEV_DESKTOP_UNAVAILABLE
+        }
+    } else {
+        DESKTOP_UNAVAILABLE
+    }
+}
+
+async fn send_open_error(socket: &mut WebSocket, message: &'static str) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        send_json(socket, json!({"type":"error","message":message})),
+    )
+    .await;
 }
 
 async fn send_json(socket: &mut WebSocket, value: Value) -> bool {
@@ -572,17 +613,29 @@ async fn relay(
         .open_machine_desktop(&node.id, &row.session_id, &viewer)
         .await
     else {
+        send_open_error(&mut socket, DESKTOP_UNAVAILABLE).await;
         return;
     };
-    if authority.command(
+    if authority.fresh().await.is_err() {
+        return;
+    }
+    match dispatch_command(
+        &state,
+        &node.id,
         Operation::DesktopOpen,
         json!({"display":row.display,"session_id":row.session_id,"context_id":row.context_id,"refresh_frame":true}),
         &secret,
     )
-    .await
-    .is_err()
-    {
-        return;
+    .await {
+        Ok(result) if result.get("error").is_none() => {}
+        Ok(result) => {
+            send_open_error(&mut socket, desktop_open_error(row.display, &result["error"])).await;
+            return;
+        }
+        Err(_) => {
+            send_open_error(&mut socket, DESKTOP_UNAVAILABLE).await;
+            return;
+        }
     }
     audit(&state, &row, "session_start");
     started = true;

@@ -36,6 +36,11 @@ import {
 /** Live (green), needs attention or connecting (amber), disconnected (red). */
 export type DesktopStatus = "live" | "attention" | "offline";
 
+const DESKTOP_UNAVAILABLE =
+  "Desktop unavailable. Check that the machine is online and computer permissions are enabled.";
+const DEV_DESKTOP_UNAVAILABLE =
+  "Could not connect to the developer desktop. Check that the node is online and up to date, and that Browser and the developer browser are set up. You can switch to Secure.";
+
 const STATUS_LABEL: Record<DesktopStatus, string> = {
   live: "Live",
   attention: "Needs attention",
@@ -176,7 +181,7 @@ export function MachineDesktopPanel({
       : "live";
   const statusText = !connected
     ? error
-      ? "Disconnected"
+      ? translateUi("Desktop unavailable")
       : "Connecting…"
     : controls
       ? "You are in control"
@@ -196,6 +201,9 @@ export function MachineDesktopPanel({
   useEffect(() => {
     const target = canvas.current;
     setConnected(false);
+    setControls(false);
+    setController("agent");
+    setAction("");
     setError(undefined);
     setStalled(false);
     const ws = new WebSocket(
@@ -206,7 +214,10 @@ export function MachineDesktopPanel({
     pointer.current = null;
     ws.binaryType = "arraybuffer";
     socket.current = ws;
-    let disposed = false;
+    const isCurrent = () => socket.current === ws;
+    const unavailable =
+      display === "dev" ? DEV_DESKTOP_UNAVAILABLE : DESKTOP_UNAVAILABLE;
+    let established = false;
     let lastFrame = 0n;
     let queued = 0;
     let chain = Promise.resolve();
@@ -215,6 +226,7 @@ export function MachineDesktopPanel({
     let hasFrame = false;
     const refresh = () => {
       if (
+        isCurrent() &&
         performance.now() - refreshAt > 1000 &&
         ws.readyState === WebSocket.OPEN
       ) {
@@ -224,7 +236,7 @@ export function MachineDesktopPanel({
     };
     let activity: DesktopActivity | undefined;
     const paint = () => {
-      if (disposed || !target || !hasFrame) return;
+      if (!isCurrent() || !target || !hasFrame) return;
       target.width = surface.width;
       target.height = surface.height;
       const context = target.getContext("2d");
@@ -242,14 +254,8 @@ export function MachineDesktopPanel({
         context.stroke();
       }
     };
-    ws.onopen = () => {
-      if (!disposed) {
-        setConnected(false);
-        setControls(false);
-        setAction("");
-      }
-    };
     ws.onmessage = (event) => {
+      if (!isCurrent()) return;
       if (event.data instanceof ArrayBuffer) {
         const update = desktopActivity(event.data, session.current);
         if (update) {
@@ -268,7 +274,7 @@ export function MachineDesktopPanel({
         queued++;
         chain = chain
           .then(async () => {
-            if (disposed) return;
+            if (!isCurrent()) return;
             if (
               frame.rectangle &&
               frame.rectangle.base !== 0n &&
@@ -279,7 +285,7 @@ export function MachineDesktopPanel({
             }
             const next = await createImageBitmap(frame.image);
             try {
-              if (disposed) return;
+              if (!isCurrent()) return;
               const rect = frame.rectangle;
               if (
                 rect &&
@@ -304,7 +310,7 @@ export function MachineDesktopPanel({
             }
           })
           .catch(() => {
-            if (!disposed) {
+            if (isCurrent()) {
               setError("The desktop frame could not be displayed.");
               refresh();
             }
@@ -319,6 +325,7 @@ export function MachineDesktopPanel({
             message.type === "connected" &&
             typeof message.session_id === "string"
           ) {
+            established = true;
             if (typeof message.name === "string") setMachineName(message.name);
             session.current = message.session_id;
             sequence.current = 0n;
@@ -326,7 +333,7 @@ export function MachineDesktopPanel({
             setControls(false);
             setError(undefined);
           }
-          if (message.type === "state" || message.type === "connected") {
+          if (established && (message.type === "state" || message.type === "connected")) {
             if (message.controller !== "agent") {
               activity = undefined;
               setAction("");
@@ -339,36 +346,42 @@ export function MachineDesktopPanel({
                 : "agent",
             );
           }
-          if (message.type === "error")
+          if (message.type === "error") {
             setError(
-              typeof message.message === "string"
+              typeof message.message === "string" && message.message.trim()
                 ? message.message
-                : "Desktop unavailable",
+                : unavailable,
             );
+          }
         } catch {
-          setError("The desktop connection returned an invalid message.");
+          setError((previous) =>
+            previous ?? "The desktop connection returned an invalid message.",
+          );
         }
       }
     };
-    ws.onclose = () => {
-      if (!disposed) {
-        setConnected(false);
-        setControls(false);
-        setError("Desktop disconnected. Reconnect to continue.");
-      }
+    ws.onclose = (event) => {
+      if (!isCurrent()) return;
+      socket.current = null;
+      session.current = "";
+      setConnected(false);
+      setControls(false);
+      const fallback = event.code === 1008
+        ? "Desktop session ended. Refresh to verify your access."
+        : established
+          ? "Desktop disconnected. Reconnect to continue."
+          : unavailable;
+      setError((previous) => previous ?? fallback);
     };
     ws.onerror = () => {
-      if (!disposed)
-        setError(
-          "Desktop unavailable. Check that the machine is online and computer permissions are enabled.",
-        );
+      if (isCurrent() && !established) {
+        setError((previous) => previous ?? unavailable);
+      }
     };
     return () => {
-      disposed = true;
       surface.width = 0;
       surface.height = 0;
-      socket.current = null;
-      ws.onopen = null;
+      if (isCurrent()) socket.current = null;
       ws.onmessage = null;
       ws.onclose = null;
       ws.onerror = null;
@@ -479,8 +492,10 @@ export function MachineDesktopPanel({
                 display === value ? "bg-overlay-strong text-foreground" : "text-muted-foreground",
               )}
               onClick={() => {
-                setConnected(false);
-                setDisplay(value);
+                if (display !== value) {
+                  socket.current = null;
+                  setDisplay(value);
+                }
               }}
             >
               {value === "secure" ? translateUi("Secure") : translateUi("Dev")}
@@ -508,8 +523,11 @@ export function MachineDesktopPanel({
           <Select
             value={contextId ?? "legacy"}
             onValueChange={(value) => {
-              setConnected(false);
-              setContextId(value === "legacy" ? undefined : value);
+              const nextContext = value === "legacy" ? undefined : value;
+              if (contextId !== nextContext) {
+                socket.current = null;
+                setContextId(nextContext);
+              }
             }}
             disabled={controls}
           >
@@ -692,7 +710,10 @@ export function MachineDesktopPanel({
                 <span className="h-1.5 w-1.5 rounded-full bg-warning motion-safe:animate-pulse" aria-hidden="true" />{translateUi("Connecting…")}</p>
             )}
             {error || (!connected && stalled) ? (
-              <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>{translateUi("Reconnect")}</Button>
+              <Button size="sm" onClick={() => {
+                socket.current = null;
+                setAttempt((value) => value + 1);
+              }}>{translateUi("Reconnect")}</Button>
             ) : null}
             {reason ? <p role="status" className="max-w-sm text-warning">{translateUi("NyxBot needs you on this machine: ")}{reason}</p> : null}
           </div>

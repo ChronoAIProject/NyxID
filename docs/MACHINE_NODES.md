@@ -720,6 +720,11 @@ logging to a website and then hand back the control to nyxbot".
     The web viewer uses the frontend's same-origin `/api/v1/` WebSocket proxy,
     preserving session cookies and the page's `connect-src 'self'` policy.
     `node_ws_url` is companion ingress and must not select the human viewer host.
+  - The relay sends `connected` after the node accepts the selected display.
+    If setup fails after the upgrade, the relay sends an error with fixed viewer
+    guidance before closing. The web viewer retains that guidance and lets the
+    owner switch back to Secure. When a live connection is interrupted, Reconnect
+    opens the same machine, conversation, context and display.
   - Cross-replica: follow the existing browser SSH terminal (`/ssh/{id}/terminal`)
     and node dispatch patterns, so the browser and the node can be on different
     replicas.
