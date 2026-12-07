@@ -92,7 +92,18 @@ class FakeGitHub:
                     fv = node.get("fieldValueByName") or {}
                     self.item_status[node["id"]] = (fv.get("name"), fv.get("optionId"))
 
-    def make_item(self, item_id, issue_number, status_name=None, *, repo=REPO_FULL, typename="Issue", archived=False):
+    def make_item(
+        self,
+        item_id,
+        issue_number,
+        status_name=None,
+        *,
+        repo=REPO_FULL,
+        typename="Issue",
+        archived=False,
+        state="OPEN",
+        closed_by=None,
+    ):
         option_id = None
         if status_name is not None:
             for opt in self.options:
@@ -104,7 +115,15 @@ class FakeGitHub:
         field_value = {"name": status_name, "optionId": option_id} if status_name is not None else None
         content = {"__typename": typename}
         if typename == "Issue":
-            content.update({"number": issue_number, "repository": {"nameWithOwner": repo}})
+            content.update({"number": issue_number, "state": state, "repository": {"nameWithOwner": repo}})
+            # closed_by: a PR number, "commit", or None for no close event.
+            if closed_by is None:
+                nodes = []
+            elif closed_by == "commit":
+                nodes = [{"closer": {"__typename": "Commit"}}]
+            else:
+                nodes = [{"closer": {"__typename": "PullRequest", "number": closed_by}}]
+            content["timelineItems"] = {"nodes": nodes}
         elif typename == "PullRequest":
             content.update({"number": issue_number, "repository": {"nameWithOwner": repo}})
         return {
@@ -566,6 +585,39 @@ class BoardStatusTests(unittest.TestCase):
         self.assertIn("`#10` (PR #103, #101): already Stage Review", out2)
         self.assertIn("`#11` (PR #101): already Stage Review", out2)
         self.assertIn("`#12` (PR #101): already Stage Review", out2)
+
+    def test_done_issue_closed_by_a_deployed_pr_moves(self):
+        c = self.commits
+        self.add_pr(c["c1"], 201, body="Closes #30\nCloses #31\nCloses #32\nCloses #33")
+        self.add_pr(c["c2"], 202, body="Fixes #34\nFixes #35\nFixes #36")
+        self.gh.set_items(
+            [
+                # Closed at merge by a PR in the range: moves.
+                self.gh.make_item("item_30", 30, "Done", state="CLOSED", closed_by=201),
+                # Closed by a PR outside the range: stays Done.
+                self.gh.make_item("item_31", 31, "Done", state="CLOSED", closed_by=150),
+                # Closed by hand or by a commit: stays Done.
+                self.gh.make_item("item_32", 32, "Done", state="CLOSED"),
+                self.gh.make_item("item_33", 33, "Done", state="CLOSED", closed_by="commit"),
+                # Reopened after a PR closed it, then set Done by hand: stays Done.
+                self.gh.make_item("item_34", 34, "Done", state="OPEN", closed_by=202),
+                # Later statuses are never moved back, even when the PR closed them.
+                self.gh.make_item("item_35", 35, "Release Ready", state="CLOSED", closed_by=202),
+                self.gh.make_item("item_36", 36, "Prod Review", state="CLOSED", closed_by=202),
+            ]
+        )
+
+        code, out, err = self.run_script(self.make_config())
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual([m["itemId"] for m in self.gh.mutations], ["item_30"])
+        self.assertIn("`#30` (PR #201): `Done (closed by #201)` -> `Stage Review`", out)
+        self.assertIn("`#31` (PR #201): status is Done", out)
+        self.assertIn("`#32` (PR #201): status is Done", out)
+        self.assertIn("`#33` (PR #201): status is Done", out)
+        self.assertIn("`#34` (PR #202): status is Done", out)
+        self.assertIn("`#35` (PR #202): status is Release Ready", out)
+        self.assertIn("`#36` (PR #202): status is Prod Review", out)
 
     def test_dry_run_reads_everything_and_writes_nothing(self):
         c = self.commits
