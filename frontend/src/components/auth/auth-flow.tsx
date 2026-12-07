@@ -340,7 +340,7 @@ export function AuthFlow({
            Login View
            ================================================================ */
         <div>
-          <div className="mb-[var(--signin-head)]">
+          <div className="mb-[var(--signin-head,28px)]">
             <h1 className="type-assistant-dialog-title">{translateUi("Welcome back")}</h1>
             <p className="mt-2 type-assistant-intro text-muted-foreground">{translateUi("Sign in to your account")}</p>
           </div>
@@ -378,7 +378,7 @@ export function AuthFlow({
             <Form {...loginForm}>
               <form
                 onSubmit={loginForm.handleSubmit(onLoginSubmit)}
-                className="flex flex-col gap-[var(--signin-gap)]"
+                className="flex flex-col gap-[var(--signin-gap,16px)]"
               >
                 {loginForm.formState.errors.root && (
                   <Notice>
@@ -460,7 +460,7 @@ export function AuthFlow({
         <div
           className={`w-1/2 shrink-0 transition-[visibility] duration-300 ${showEmailForm ? "invisible" : "visible"}`}
         >
-          <div className="mb-[var(--signin-head)]">
+          <div className="mb-[var(--signin-head,28px)]">
             <h1 className="type-assistant-dialog-title">{translateUi("Create your account")}</h1>
             <p className="mt-2 type-assistant-intro text-muted-foreground">{translateUi("Start securing your digital identity")}</p>
           </div>
@@ -468,7 +468,7 @@ export function AuthFlow({
           {/* Step 1: Invite Code (only when invite gate is enabled) */}
           {inviteRequired && (
           <Form {...registerForm}>
-            <div className="relative mb-[calc(var(--signin-gap)+6px)] pl-9">
+            <div className="relative mb-[calc(var(--signin-gap,16px)+6px)] pl-9">
               <div
                 className={`absolute left-0 top-0 flex size-6 items-center justify-center rounded-full type-secondary-strong tabular-nums transition-colors duration-200 ${
                   isInviteValid
@@ -556,7 +556,7 @@ export function AuthFlow({
           </div>
 
           {/* Footer */}
-          <div className="mt-[calc(var(--signin-gap)+8px)] text-center type-body text-muted-foreground">{translateUi("Already have an account?")}{" "}
+          <div className="mt-[calc(var(--signin-gap,16px)+8px)] text-center type-body text-muted-foreground">{translateUi("Already have an account?")}{" "}
             <button
               type="button"
               onClick={() => slideToPanel(0)}
@@ -573,7 +573,7 @@ export function AuthFlow({
           }}
         >
           {/* Header with back button */}
-          <div className="mb-[calc(var(--signin-gap)+4px)] flex items-center gap-3">
+          <div className="mb-[calc(var(--signin-gap,16px)+4px)] flex items-center gap-3">
             <button
               type="button"
               onClick={() => slideToPanel(1)}
@@ -590,7 +590,7 @@ export function AuthFlow({
 
           {/* Invite code mirror (only when invite gate is enabled) */}
           {inviteRequired && (
-          <div className="mb-[var(--signin-gap)] flex items-center gap-2.5 rounded-[12px] bg-lilac-soft px-3 py-1.5 text-violet-deep">
+          <div className="mb-[var(--signin-gap,16px)] flex items-center gap-2.5 rounded-[12px] bg-lilac-soft px-3 py-1.5 text-violet-deep">
             <Lock className="size-4 shrink-0" aria-hidden="true" />
             <span className="font-mono type-body-strong tracking-[0.06em]">
               {inviteCode.trim().toUpperCase() || "NYX-XXXXXXXX"}
@@ -610,7 +610,7 @@ export function AuthFlow({
                 // eslint-disable-next-line react-hooks/refs -- handleSubmit only invokes onRegisterSubmit on submit events, never during render
                 registerForm.handleSubmit(onRegisterSubmit)
               }
-              className="flex flex-col gap-[var(--signin-gap)]"
+              className="flex flex-col gap-[var(--signin-gap,16px)]"
             >
               {registerForm.formState.errors.root && (
                 <Notice>{registerForm.formState.errors.root.message}</Notice>
@@ -738,7 +738,7 @@ export function AuthFlow({
           </Form>
 
           {/* Footer */}
-          <div className="mt-[calc(var(--signin-gap)+8px)] text-center type-body text-muted-foreground">{translateUi("Already have an account?")}{" "}
+          <div className="mt-[calc(var(--signin-gap,16px)+8px)] text-center type-body text-muted-foreground">{translateUi("Already have an account?")}{" "}
             <button
               type="button"
               onClick={() => slideToPanel(0)}

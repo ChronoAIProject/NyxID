@@ -61,7 +61,7 @@ export const AssistantTabList = React.forwardRef<
       const shown = pillRef.current;
       if (shown) {
         const box = shown.getBoundingClientRect();
-        from.current = { left: box.left - list.getBoundingClientRect().left - list.clientLeft, width: box.width };
+        from.current = { left: box.left - list.getBoundingClientRect().left - list.clientLeft + list.scrollLeft, width: box.width };
       }
       setPill((previous) =>
         previous && previous.left === active.offsetLeft && previous.width === active.offsetWidth
@@ -139,7 +139,7 @@ export const AssistantTab = React.forwardRef<
   <TabsPrimitive.Trigger
     ref={ref}
     className={cn(
-      "assistant-ui relative z-[1] h-8 cursor-pointer rounded-full px-[18px] whitespace-nowrap type-secondary text-muted-foreground transition-[color,transform,translate,scale] duration-150 ease-out-strong",
+      "assistant-ui relative z-[1] h-8 shrink-0 cursor-pointer rounded-full px-[18px] whitespace-nowrap type-secondary text-muted-foreground transition-[color,transform,translate,scale] duration-150 ease-out-strong",
       "hover:text-foreground active:scale-[0.97] active:duration-100",
       // Selected: 500 and the tint colour; unselected stays 400 (DESIGN.md "Assistant type").
       "data-[state=active]:type-secondary-emphasis data-[state=active]:text-tint-foreground",

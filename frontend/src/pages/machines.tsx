@@ -1,6 +1,6 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { ASSISTANT_BOX, ASSISTANT_PAGE_WIDTH } from "@/components/assistant/ui/surfaces";
+import { ASSISTANT_BOX, ASSISTANT_PAGE_WIDTH, ASSISTANT_PANEL_SCRIM } from "@/components/assistant/ui/surfaces";
 import {
   GroupedPage,
   GroupedSheet as Sheet,
@@ -314,7 +314,7 @@ function MachinesContent() {
         open={Boolean(selected || remoteDetailId)}
         onOpenChange={(open) => { if (!open) closeMachine(); }}
       >
-        <SheetContent className="top-3 right-3 bottom-3 h-auto w-[min(420px,calc(100vw-24px))] min-w-0 overflow-y-auto rounded-[20px] border border-line bg-panel p-[18px] text-foreground shadow-[0_30px_60px_-30px_rgba(23,23,26,0.5)] sm:max-w-[420px]">
+        <SheetContent side="panel" overlayClassName={ASSISTANT_PANEL_SCRIM} className="min-w-0 overflow-y-auto p-[18px]">
           <SheetHeader className="sr-only h-0 overflow-hidden p-0">
             <SheetTitle>{translateUi("Machine details")}</SheetTitle>
             <SheetDescription>{translateUi("Overview, access, activity and settings for this machine.")}</SheetDescription>

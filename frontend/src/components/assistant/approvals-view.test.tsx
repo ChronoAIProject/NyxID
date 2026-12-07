@@ -109,13 +109,13 @@ describe("ApprovalsView", () => {
   it("lists pending approvals from the real listing with their service", async () => {
     mockApi({ pending: [PENDING] });
     render(<ApprovalsView />, { wrapper: createWrapper() });
-    expect(await screen.findByRole("tab", { name: /Pending \(1\)/ })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: /Waiting \(1\)/ })).toBeInTheDocument();
     expect(screen.getByText("Lark Bot")).toBeInTheDocument();
     expect(
-      screen.getByText("Post the drafted summary to #payments-oncall"),
+      screen.getByRole("heading", { name: "Post the drafted summary to #payments-oncall" }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: /approve and send/i }),
+      screen.getByRole("button", { name: /^approve$/i }),
     ).toBeInTheDocument();
     expect(mockGet).toHaveBeenCalledWith(
       "/approvals/requests?page=1&per_page=50&status=pending",
@@ -132,11 +132,11 @@ describe("ApprovalsView", () => {
     expect(screen.getAllByText("Expired")).toHaveLength(1);
     expect(screen.getByText(/Nothing was sent\./)).toBeVisible();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
-    const rows = screen.getByRole("tabpanel").querySelectorAll('[data-grouped-row]');
+    const rows = screen.getByRole("tabpanel").querySelectorAll('li');
     expect(rows).toHaveLength(3);
-    for (const row of rows) expect(row.querySelector("svg")).not.toBeNull();
-    expect(screen.getByText("Approved")).toHaveClass("workspace-status-success");
-    expect(screen.getByText("Denied")).toHaveClass("workspace-status-destructive");
+    for (const row of rows) expect(within(row as HTMLElement).getByText(/^(Approved|Denied|Expired)$/)).toBeVisible();
+    expect(screen.getByText("Approved")).toHaveClass("text-done");
+    expect(screen.getByText("Denied")).toHaveClass("text-stop");
     // NyxID "push" decisions surface as the mobile channel.
     expect(screen.getByText(/Mobile/)).toBeInTheDocument();
     // The pending request stays in the Waiting section only.
@@ -150,7 +150,7 @@ describe("ApprovalsView", () => {
     const user = userEvent.setup();
     render(<ApprovalsView />, { wrapper: createWrapper() });
     await user.click(
-      await screen.findByRole("button", { name: /approve and send/i }),
+      await screen.findByRole("button", { name: /^approve$/i }),
     );
     await waitFor(() => {
       expect(mockPost).toHaveBeenCalledWith(
@@ -223,15 +223,15 @@ describe("ApprovalsView", () => {
 
     render(<ApprovalsView />, { wrapper: createWrapper() });
 
-    expect(await screen.findByRole("tab", { name: /Pending \(2\)/ })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: /Waiting \(2\)/ })).toBeInTheDocument();
     expect(screen.getByText("Post without an expiry")).toBeInTheDocument();
     expect(
-      screen.getByText("Post the drafted summary to #payments-oncall"),
+      screen.getByRole("heading", { name: "Post the drafted summary to #payments-oncall" }),
     ).toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole("tab", { name: "History" }));
     expect(await screen.findAllByText("Decided at an unknown time")).toHaveLength(1);
     const history = screen.getByRole("tabpanel");
-    const rows = history.querySelectorAll("[data-grouped-row]");
+    const rows = history.querySelectorAll("li");
     expect(rows[0]).toHaveTextContent("Rotate the deploy key");
     expect(rows[1]).toHaveTextContent("Decided at an unknown time");
     expect(within(history).getByText("Unknown date")).toBeInTheDocument();
@@ -278,7 +278,7 @@ describe("ApprovalsView", () => {
 
     mockApi({ pending: [PENDING] });
     await user.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("tab", { name: /Pending \(1\)/ })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: /Waiting \(1\)/ })).toBeInTheDocument();
     toastSpy.mockRestore();
   });
 });

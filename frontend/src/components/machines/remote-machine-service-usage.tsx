@@ -44,7 +44,7 @@ export function RemoteMachineServiceUsage({ machineId }: { readonly machineId: s
               ? <Badge variant="secondary">{translateUi("Zero estimate")}</Badge>
               : null)}
         </div>
-        <dl className="grid gap-3 text-14 sm:grid-cols-2">
+        <dl className="grid gap-3 text-14 @min-[640px]/machine:grid-cols-2">
           <div><dt className="text-muted-foreground">{translateUi("Estimated service cost")}</dt><dd title={row.billable && exactCost !== null ? translateUi("{{value1}} Credits", { value1: exactCost }) : undefined}>{row.billable ? translateUi("{{value1}} Credits", { value1: cost.text }) : translateUi("Not charged")}</dd></div>
           <div><dt className="text-muted-foreground">{translateUi("Metered quantity")}</dt><dd>{number(row.quantity)} {row.metric} · {number(row.events)}{translateUi(" events")}</dd></div>
           <div><dt className="text-muted-foreground">{translateUi("Job")}</dt><dd className="break-all font-mono text-13">{attribution.job_id}</dd></div>

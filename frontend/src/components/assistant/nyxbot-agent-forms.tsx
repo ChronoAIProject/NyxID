@@ -10,6 +10,7 @@ import { flushSync } from "react-dom";
 import { useEffect, useId, useRef, useState } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { useOrgs } from "@/hooks/use-orgs";
+import { Link } from "@tanstack/react-router";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import {
@@ -330,6 +331,7 @@ function ServiceGrantPills({
       moreLabel={translateUi("More apps")}
       footer={
         <>
+          <NyxBotPricing />
           {models.hasNextPage ? (
             <AssistantButton
               variant="text"
@@ -368,7 +370,7 @@ function MachineGrantPills({
   readonly footer?: React.ReactNode;
 }) {
   useUiTranslation();
-  const { rows, error, pending } = useMachineGrantRows(kind, value, org);
+  const { rows, availableRows, inventory, error, pending } = useMachineGrantRows(kind, value, org);
   const machines = kind === "machines";
   return (
     <GrantPills
@@ -390,9 +392,19 @@ function MachineGrantPills({
       footer={
         <>
           {error ? (
-            <p role="alert" className="mt-2 type-secondary text-stop">
-              {error.message}
-            </p>
+            <div className="mt-2 space-y-2">
+              <p role="alert" className="type-secondary text-stop">
+                {translateUi(machines ? "Machines could not be loaded. Your selections are kept." : "Saved logins could not be loaded. Your selections are kept.")}
+              </p>
+              <AssistantButton variant="text" disabled={inventory.isFetching} onClick={() => void inventory.refetch()}>
+                {translateUi("Retry")}
+              </AssistantButton>
+            </div>
+          ) : null}
+          {!pending && !error && !availableRows.length ? (
+            <AssistantButton asChild variant="text" className="-ml-[9px] mt-1.5">
+              {machines ? <Link to="/assistant/machines/new">{translateUi("Pair a machine")}</Link> : <Link to="/assistant/machines" search={{ tab: "logins" }}>{translateUi("Manage saved logins")}</Link>}
+            </AssistantButton>
           ) : null}
           {footer}
         </>
@@ -450,7 +462,7 @@ function AgentOwnerChoice({
           </button>
         ))}
       </div>
-      {value && writable.length > 1 ? (
+      {value ? (
         <div className="mt-3">
           <Label htmlFor="agent-owner" data-label-size="assistant" className="mb-2 block text-foreground">
             {translateUi("Organization")}
@@ -702,7 +714,11 @@ export function NewAgentDialog({
                           }}
                           onChange={(event) => {
                             field.onChange(event.target.value);
-                            if (!handleEdited) form.setValue("name", handleFromName(event.target.value));
+                            if (!handleEdited) {
+                              const nextHandle = handleFromName(event.target.value);
+                              form.setValue("name", nextHandle);
+                              if (event.target.value.trim() && !nextHandle) setMoreOpen(true);
+                            }
                           }}
                         />
                       </FormControl>
@@ -885,12 +901,12 @@ export function NewAgentDialog({
               <AssistantButton
                 type="submit"
                 isLoading={create.isPending}
-                disabled={!trimmedName || !form.formState.isValid || create.isPending || atLimit}
+                disabled={!form.formState.isValid || create.isPending || atLimit}
                 className="max-w-[60%]"
               >
                 <span className="min-w-0 truncate">
-                  {trimmedName
-                    ? translateUi("Create {{name}}", { name: trimmedName })
+                  {trimmedName || handle
+                    ? translateUi("Create {{name}}", { name: trimmedName || handle })
                     : translateUi("Create agent")}
                 </span>
               </AssistantButton>

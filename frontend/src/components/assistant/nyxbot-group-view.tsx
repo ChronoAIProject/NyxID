@@ -587,7 +587,11 @@ function GroupHeader({
           )}
           {compact && group ? <div aria-hidden="true" className="min-w-0 flex-1 basis-0" /> : null}
           {group ? (
-            <HeaderItem className={cn("flex items-center", !compact && "min-h-8")}>
+            <HeaderItem className={cn("flex items-center gap-1.5", !compact && "min-h-8")}>
+              {onOpenTasks ? <Button size={compact ? "icon" : "sm"} variant="ghost" aria-label={translateUi("Group tasks")} title={translateUi("Group tasks")} onClick={onOpenTasks}>
+                <ListChecks aria-hidden="true" />
+                <span className={compact ? "sr-only" : undefined}>{translateUi("Group tasks")}</span>
+              </Button> : null}
               {compact ? (
                 <Button
                   size="icon"
@@ -611,12 +615,6 @@ function GroupHeader({
               )}
             </HeaderItem>
           ) : null}
-          {group ? <HeaderItem className="ml-auto flex">
-            {onOpenTasks && <Button size={compact ? "icon" : "sm"} variant="ghost" aria-label={translateUi("Group tasks")} title={translateUi("Group tasks")} onClick={onOpenTasks}>
-              <ListChecks aria-hidden="true" />
-              <span className={compact ? "sr-only" : undefined}>{translateUi("Group tasks")}</span>
-            </Button>}
-          </HeaderItem> : null}
         </HeaderBar>
         {compact ? null : (
           <p className="type-secondary text-faint">

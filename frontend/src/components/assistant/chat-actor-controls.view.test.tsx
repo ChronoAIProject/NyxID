@@ -57,7 +57,7 @@ describe("ChatActorControls state fence", () => {
       screen.getByText("Waiting for current state before controls can be used."),
     ).toHaveAttribute("role", "status");
     expect(screen.getByRole("button", { name: "Deny" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Approve and send" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
   });
 
   it("keeps the approval card through accepted and committed states", () => {
@@ -65,7 +65,7 @@ describe("ChatActorControls state fence", () => {
     const { rerender } = render(
       <ChatActorControls projection={pending} disabled={false} {...callbacks} />,
     );
-    expect(screen.getByRole("button", { name: "Approve and send" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
 
     const submitted = updateApprovalDecisionSubmission(
       pending,

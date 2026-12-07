@@ -62,7 +62,7 @@ export function MachineDetailLayout({
     tabList.current?.querySelector<HTMLElement>("[data-state=active]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [tab]);
   return (
-    <div className="min-w-0 space-y-6 [&_h2]:break-words max-sm:[&_div.flex.text-14]:flex-col max-sm:[&_div.flex.text-14]:items-start max-sm:[&_div.flex.text-14]:gap-1 max-sm:[&_div.flex.text-14>div]:max-w-full max-sm:[&_.text-right]:text-left">
+    <div className="@container/machine min-w-0 space-y-6 [&_h2]:break-words @max-[640px]/machine:[&_div.flex.text-14]:flex-col @max-[640px]/machine:[&_div.flex.text-14]:items-start @max-[640px]/machine:[&_div.flex.text-14]:gap-1 @max-[640px]/machine:[&_div.flex.text-14>div]:max-w-full @max-[640px]/machine:[&_.text-right]:text-left">
       <div className="space-y-3">
         <PageHeader className="pr-8" title={name} description={hosting} actions={
           <>
@@ -95,7 +95,7 @@ export function MachineDetailLayout({
             <TabsTrigger key={key} value={key}>{label}</TabsTrigger>
           ))}
         </TabsList>
-        {moreTabs ? <span aria-hidden className="pointer-events-none absolute inset-y-0 right-0 w-5 bg-gradient-to-l from-background to-transparent" /> : null}
+        {moreTabs ? <span aria-hidden className={`pointer-events-none absolute inset-y-px right-px w-5 rounded-r-full bg-gradient-to-l to-transparent ${inSheet ? "from-panel" : "from-background"}`} /> : null}
         </div>
         {sections.map(([key]) => panels[key] && (
           <TabsContent key={key} value={key} className="mt-6 space-y-6">{panels[key]}</TabsContent>

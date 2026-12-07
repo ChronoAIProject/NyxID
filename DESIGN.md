@@ -955,7 +955,9 @@ shared Sheet's `side="panel"` option with `ASSISTANT_PANEL_SCRIM` as the backdro
   The body scrolls; actions sit in a footer behind a `line` divider.
 - They trap focus, close with Escape or a click on the scrim, and return focus to the row or button that
   opened them (when it still exists).
-- Machine details tabs use the tab switcher and scroll sideways inside the panel.
+- Machine details tabs keep their label widths and scroll sideways inside the panel. The selected pill
+  stays aligned when the track scrolls. Machine detail grids, metadata rows and job/billing cards
+  respond to the detail container width, so the 420px panel retains a single readable column on desktop.
 
 ### Sheet (slide-over panel)
 - Used for inline detail/edit on list pages where a full route is overkill (e.g. `admin-invite-codes` row detail). `sm:max-w-lg`, otherwise inherits Dialog tokens. Prefer Sheet over Dialog when the panel contains substantial reading content alongside actions.
@@ -1386,11 +1388,16 @@ threads.
 
 The "Calm form" (`nyxbot-agent-forms.tsx`), one short page:
 
-- The face beside Name; the face and the @handle follow the name as you type.
+- The face beside Name; the face and the @handle follow the name as you type. A name that cannot
+  produce a valid handle reveals More options for an explicit handle; a valid handle also supports
+  creation without a separate display name.
 - "What should it do?", "Apps it can use" as tap-on pills, "Who it works for" (Just me / My
   organization), the account access Tuned switch, and "More options" folding the Handle, "How it
   talks", and the machine and saved-login pickers.
-- The Create button names the agent ("Create Scout") and is disabled while the name is empty.
+- The Create button uses the display name or handle ("Create Scout") and requires a valid handle
+  and role. Machine/login pills show connection or sign-in details, retain selections on refresh errors
+  with Retry, and link to setup when empty. App selection keeps the pricing disclosure visible.
+  Organization ownership identifies the selected organization even when only one is available.
 - The current owner's live-specialist count and limit appear above the fields. Creation is disabled
   at the limit; Change limit opens the existing personal or organization settings without closing the draft.
 - The window dims the page with a 38% tint and no blur, and [pushes the page back](#assistant-motion).

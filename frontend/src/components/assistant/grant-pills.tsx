@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 export interface GrantPill {
   readonly id: string;
   readonly label: string;
+  readonly description?: string;
   /** Catalog slug for the brand glyph; leave out for a text-only pill. */
   readonly iconSlug?: string;
   readonly iconUrl?: string;
@@ -64,7 +65,7 @@ export function GrantPills({
   const [expanded, setExpanded] = useState(false);
   const query = search.trim().toLowerCase();
   const matches = query
-    ? rows.filter((row) => `${row.label} ${row.id}`.toLowerCase().includes(query))
+    ? rows.filter((row) => `${row.label} ${row.description ?? ""} ${row.id}`.toLowerCase().includes(query))
     : rows;
   const shown = query || expanded
     ? matches
@@ -106,13 +107,14 @@ export function GrantPills({
                   aria-checked={on}
                   aria-describedby={row.unavailable ? noteId : undefined}
                   disabled={disabled}
-                  title={row.unavailable ? `${row.label}: ${row.unavailable}` : undefined}
+                  title={[row.label, row.description, row.unavailable].filter(Boolean).join(": ")}
                   onClick={() =>
                     onChange(on ? value.filter((id) => id !== row.id) : [...value, row.id])
                   }
                   className={cn(
                     "assistant-ui inline-flex h-[38px] max-w-full cursor-pointer items-center gap-2 rounded-full border pr-3.5 transition-[background-color,border-color,color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-35 motion-reduce:active:scale-100",
                     icon ? "pl-2.5" : "pl-3.5",
+                    row.description && "h-auto min-h-[38px] rounded-2xl py-2",
                     on
                       ? "border-transparent bg-lilac-soft type-row-title text-violet-deep"
                       : "border-line-strong bg-surface type-body text-foreground hover:bg-overlay-strong",
@@ -121,7 +123,10 @@ export function GrantPills({
                   {icon ? (
                     <BrandIcon slug={row.iconSlug} iconUrl={row.iconUrl} size="xs" />
                   ) : null}
-                  <span className="min-w-0 truncate">{row.label}</span>
+                  <span className="min-w-0 text-left">
+                    <span className="block truncate">{row.label}</span>
+                    {row.description ? <span className="block break-words type-secondary text-muted-foreground">{row.description}</span> : null}
+                  </span>
                   {row.unavailable ? (
                     <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-ask-dot" />
                   ) : null}

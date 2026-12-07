@@ -453,7 +453,7 @@ function RemoteMachineDetailView({
               )}
               <section
                 aria-label={translateUi("Independent machine status")}
-                className="grid min-w-0 gap-4 sm:grid-cols-3"
+                className="grid min-w-0 gap-4 @min-[640px]/machine:grid-cols-3"
               >
                 <div className="min-w-0 space-y-1">
                   <p className="text-13 text-muted-foreground">{translateUi("Execution")}</p>
