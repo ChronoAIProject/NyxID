@@ -299,6 +299,59 @@ export const nyxAgentModelSchema = z.object({
 });
 export type NyxAgentModel = z.infer<typeof nyxAgentModelSchema>;
 
+const automationReviewScheduleSchema = z.object({
+  kind: z.string(),
+  description: z.string(),
+  expression: z.string().nullish(),
+  timezone: z.string().nullish(),
+  amount: z.number().int().positive().nullish(),
+  unit: z.enum(["minutes", "hours", "days"]).nullish(),
+  anchor: z.string().nullish(),
+  at: z.string().nullish(),
+  start: z.string().nullish(),
+  end: z.string().nullish(),
+  max_runs: z.number().int().positive().nullish(),
+  grace_seconds: z.number().int().positive().nullish(),
+});
+export type AutomationReviewSchedule = z.infer<typeof automationReviewScheduleSchema>;
+
+const automationReviewDeliverToSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("thread") }),
+  z.object({ type: z.literal("notification") }),
+  z.object({
+    type: z.literal("chat"),
+    chat_id: z.string(),
+    label: z.string().nullish(),
+    platform: z.string().nullish(),
+  }),
+]);
+export type AutomationReviewDeliverTo = z.infer<typeof automationReviewDeliverToSchema>;
+
+const automationReviewStateSchema = z.object({
+  label: z.string(),
+  status: z.enum(["active", "disabled"]),
+  schedule: automationReviewScheduleSchema.nullish(),
+  overlap: z.enum(["skip", "queue"]),
+  agent_id: z.string().nullish(),
+  agent_name: z.string().nullish(),
+  thread_policy: z.enum(["home", "dedicated", "new"]).nullish(),
+  instruction: z.string().nullish(),
+  deliver_to: automationReviewDeliverToSchema.nullish(),
+  confirmation_policy: z.enum(["changes", "destructive"]).nullish(),
+});
+export type AutomationReviewState = z.infer<typeof automationReviewStateSchema>;
+
+export const nyxAgentAutomationUpdateReviewSchema = z.object({
+  trigger_id: z.string(),
+  source: z.enum(["schedule", "webhook"]),
+  changed_fields: z.array(z.string()),
+  unchanged_fields: z.array(z.string()),
+  current: automationReviewStateSchema,
+  proposed: automationReviewStateSchema,
+  stale: z.boolean().default(false),
+});
+export type NyxAgentAutomationUpdateReview = z.infer<typeof nyxAgentAutomationUpdateReviewSchema>;
+
 export const nyxAgentAcknowledgementSchema = z.object({
   review_path: z.string().optional(),
   connect_own: z.object({
@@ -309,6 +362,7 @@ export const nyxAgentAcknowledgementSchema = z.object({
   /** The tool call (turn activity) this card or receipt belongs to. */
   activity_id: z.string().nullish(),
   authored_skill: z.object({ agent_id: z.string(), proposal_id: z.string(), revision: z.number(), skills_revision: z.number() }).nullish(),
+  automation_update: nyxAgentAutomationUpdateReviewSchema.nullish(),
   continuation_owner: z.literal("server").nullish(),
   continuation_receipt_id: z.string().uuid().nullish(),
   trigger_run_id: z.string().nullable().optional(),

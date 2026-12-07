@@ -5,6 +5,7 @@ import { useCreateAssistantConnectLink } from "@/hooks/use-connect-links";
 import { DecisionReceipt } from "./decision-receipt";
 import { STATUS_CARD_MAX_W } from "@/lib/assistant/banner";
 import { AuthoredSkillCard } from "./authored-skill-card";
+import { AutomationUpdateReviewCard } from "./automation-update-review";
 import { usePinnedDecisionCard } from "./decision-card-presentation";
 import { ownerConfirmationBypassed } from "@/lib/assistant/pending-decisions";
 import { DecisionCardActions } from "./decision-card-actions";
@@ -85,9 +86,17 @@ export function NyxAgentAcknowledgementCard({
   const routed = acknowledgement.decider === "orchestrator";
   if (acknowledgement.status !== "pending" || confirmationsBypassed || expired) {
     const row = expired && !confirmationsBypassed ? { ...acknowledgement, status: "expired" as const } : acknowledgement;
+    const receiptSummary = row.automation_update
+      ? translateUi("Update automation: {{name}}", { name: row.automation_update.current.label })
+      : undefined;
     return <section lang={language} className={`${STATUS_CARD_MAX_W} ml-[30px] space-y-2`}>
-      <DecisionReceipt acknowledgement={row}
+      <DecisionReceipt acknowledgement={row} summary={receiptSummary}
         retired={confirmationsBypassed && acknowledgement.status === "pending"} />
+      {row.status === "allowed" && row.automation_update?.stale ? (
+        <p role="alert" className="text-13 text-stop">
+          {translateUi("This automation changed after this confirmation was requested. This approval can no longer be used.")}
+        </p>
+      ) : null}
       {row.status === "expired" && !confirmationsBypassed ? <>
         <p className="text-13 text-muted-foreground">{translateUi("This confirmation can no longer be allowed. Ask for a new request to retry.")}</p>
         {onRequestAgain ? <AssistantButton variant="quiet" disabled={deciding} onClick={onRequestAgain}><RotateCcw aria-hidden />{translateUi("Ask for a new confirmation")}</AssistantButton> : null}
@@ -104,6 +113,20 @@ export function NyxAgentAcknowledgementCard({
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not save your decision. Try again.");
     }
+  }
+
+  if (acknowledgement.automation_update) {
+    return (
+      <AutomationUpdateReviewCard
+        acknowledgement={acknowledgement}
+        review={acknowledgement.automation_update}
+        pinned={pinned}
+        now={now}
+        deciding={deciding}
+        error={error}
+        onDecision={(choice) => void decide(choice)}
+      />
+    );
   }
 
   const remainingMs = Date.parse(acknowledgement.expires_at) - now;

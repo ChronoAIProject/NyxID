@@ -1441,6 +1441,21 @@ async fn load_chat(
     Ok((row, chat))
 }
 
+/// Best-effort display metadata (`platform`, `label`) for an owner's chat
+/// destination when rendering an owner-only automation update review card.
+pub(crate) async fn chat_display(
+    state: &AppState,
+    owner: &str,
+    chat_id: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let (row, chat) = load_chat(state, owner, chat_id).await.ok()?;
+    let label = chat
+        .title
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| (!row.bot_label.trim().is_empty()).then_some(row.bot_label));
+    Some((Some(row.platform), label))
+}
+
 /// New per-chat settings; absent fields keep their value.
 #[derive(Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

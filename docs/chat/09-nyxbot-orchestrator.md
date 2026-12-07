@@ -1536,7 +1536,12 @@ work, a reminder, or an external webhook event; target NyxBot or a specialist.
 `nyxid__create_schedule`, `nyxid__list_schedules`, `nyxid__update_schedule`,
 `nyxid__delete_schedule`, and `nyxid__run_schedule_now` are NyxBot-only tools.
 Listing and updating also expose assistant webhook automations and their
-confirmation policies. Specialists cannot manage automations (the tools return
+confirmation policies. When `nyxid__update_schedule` requires an owner
+confirmation card, the card keeps its bounded `summary` free of instruction text
+while carrying an owner-only `automation_update` diff snapshot bound to the
+automation's live authored state so the web confirmation card shows the exact
+pending change and refuses stale approvals (see
+[NYXBOT_SCHEDULES.md](../NYXBOT_SCHEDULES.md)). Specialists cannot manage automations (the tools return
 `orchestrator_only`): a specialist you talk to directly points you to the
 Automations page filtered to its own automations
 (`AssistantPage::Automations { setup, agent }`: `/assistant/automations?agent=<id>`),
