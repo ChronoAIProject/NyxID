@@ -31,7 +31,7 @@ The first Web-to-RN increment and remaining migration work are documented in [RN
 | --- | --- |
 | Framework | Expo SDK 55 + React Native 0.83 |
 | Language | TypeScript (strict, `noUncheckedIndexedAccess`) |
-| State | TanStack Query + React Context |
+| State | TanStack Query, React Context, and Zustand for assistant drafts |
 | Storage | `expo-secure-store` (tokens), AsyncStorage (preferences) |
 | Push | `expo-notifications` (APNs on iOS, FCM on Android) |
 | Telemetry | PostHog (opt-in, configurable per profile) |

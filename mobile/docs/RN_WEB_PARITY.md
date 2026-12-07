@@ -20,6 +20,11 @@ This increment starts the mobile migration against the existing NyxID Web and ba
 
 Chat ownership and navigation align one-to-one Agent selection with Web: saved thread owner first, explicit Agent second, NyxBot by default. History is Agent-scoped, New chat retains the current Agent, selecting an Agent opens its latest thread, and the side-menu logo/Chats entry opens NyxBot Home after the menu host dismisses. Home is explicit route state: a new NyxBot chat uses the same normal empty-chat screen as a new specialist chat. Header compose, picker New chat and per-agent menu New chat retain the selected agent and start an empty compose session. Text and attachments stay scoped to their original saved thread or compose session, including when visiting Home; account changes clear retained drafts. Workspace sibling selection retains mounted page state without adding native stack history; contextual Agent/Skill chats use separate detail routes and return to their exact caller. Workspace header returns preserve local detail/form history before route history. The Agents & Crews hub follows the approved paired tabs. UI copy calls shared agent conversations Crews; server contracts, identifiers and existing native links retain `groups`. Web still uses `/assistant?g={id}`, so no URL migration is needed. Crew chats and settings use dedicated native detail routes and retain their list tab and calling transcript.
 
+The private chat composer reads and edits one in-memory text draft per session
+and chat. When a new chat receives its saved ID, the composer carries over
+follow-up text typed during the first send. On a definite send refusal, the
+composer restores the submitted text if the account, chat and draft still match.
+
 The chat header keeps the current title separate from its New chat/More capsule.
 More animates that same measured capsule into an anchored options bubble and back,
 with Chat details, available Notifications, Settings and active-call preferences.
