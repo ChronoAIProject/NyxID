@@ -2582,3 +2582,789 @@ async fn raw_attachment_large_candidate_fallbacks_use_large_result_parts_and_leg
     );
     u.f.state.db.drop().await.unwrap();
 }
+
+async fn setup_google_workspace_drive(
+    f: &Fixture,
+    drive: &MockServer,
+    slug: &str,
+    catalog_slug: &str,
+    mounted_spec_url: Option<String>,
+) -> (DownstreamService, String) {
+    let spec_path = catalog_spec_registry::spec_path_for_slug(catalog_slug).unwrap();
+    let default_spec_url = format!("https://api.nyxid.ai{spec_path}");
+    let mut catalog = downstream_service::test_helpers::dummy_service();
+    catalog.id = Uuid::new_v4().to_string();
+    catalog.name = if catalog_slug == "api-google-workspace" {
+        "Google Workspace".into()
+    } else {
+        "Google Drive".into()
+    };
+    catalog.slug = catalog_slug.into();
+    catalog.created_by = "system".into();
+    catalog.base_url = drive.uri();
+    catalog.openapi_spec_url = Some(default_spec_url.clone());
+    if let Some(product) = crate::services::google_workspace::GoogleProduct::from_slug(catalog_slug)
+    {
+        catalog.proxy_operation_policy = Some(product.operation_policy().unwrap());
+        if product.has_editor_destinations() {
+            catalog.destination_targets = std::collections::BTreeMap::from([
+                ("docs".into(), drive.uri()),
+                ("sheets".into(), drive.uri()),
+                ("slides".into(), drive.uri()),
+            ]);
+        }
+    }
+    f.state
+        .db
+        .collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    let instance = connected(&f.state.db, &f.owner, slug, &drive.uri()).await;
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::user_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &instance},
+            doc! {"$set": {"catalog_service_id": &catalog.id}},
+        )
+        .await
+        .unwrap();
+    let user_service = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::user_service::COLLECTION_NAME)
+        .find_one(doc! {"_id": &instance})
+        .await
+        .unwrap()
+        .unwrap();
+    let endpoint_id = user_service.get_str("endpoint_id").unwrap();
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::user_endpoint::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": endpoint_id},
+            doc! {"$set": {"openapi_spec_url": mounted_spec_url.unwrap_or(default_spec_url)}},
+        )
+        .await
+        .unwrap();
+    let spec = catalog_spec_registry::spec_for_slug(&catalog.slug).unwrap();
+    for input in catalog_spec_sync::destination_endpoint_inputs(&catalog, &spec).unwrap() {
+        let row = service_endpoint_service::endpoint_from_input(
+            &catalog.id,
+            input,
+            PublicationState::Published,
+        );
+        f.state
+            .db
+            .collection::<ServiceEndpoint>(service_endpoint::COLLECTION_NAME)
+            .insert_one(&row)
+            .await
+            .unwrap();
+    }
+    (catalog, instance)
+}
+
+fn valid_receipt_png() -> Vec<u8> {
+    let img = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_pixel(
+        2,
+        2,
+        image::Rgba([42, 99, 128, 255]),
+    );
+    let mut bytes = Vec::new();
+    img.write_to(
+        &mut std::io::Cursor::new(&mut bytes),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    bytes
+}
+
+#[tokio::test]
+async fn raw_attachment_inherited_default_hosted_catalog_spec_allows_upload_while_custom_mounts_stay_excluded()
+ {
+    use wiremock::matchers::query_param;
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let f = orchestrator_fixture("raw_inherited_hosted_spec_3249").await;
+    writes(&f, true).await;
+    let drive = MockServer::start().await;
+    let photo = valid_receipt_png();
+    let photo_item = uploads::upload(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &f.row.id,
+        "receipt.png",
+        photo.clone(),
+    )
+    .await
+    .unwrap();
+    let user_msg = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_message::COLLECTION_NAME)
+        .find_one(doc! {"conversation_id": &f.row.id, "role": "user"})
+        .await
+        .unwrap()
+        .unwrap();
+    let mut session = f.state.db.client().start_session().await.unwrap();
+    session.start_transaction().await.unwrap();
+    uploads::bind(
+        &f.state.db,
+        &f.owner,
+        &f.row.id,
+        user_msg.get_str("_id").unwrap(),
+        std::slice::from_ref(&photo_item.id),
+        &mut session,
+    )
+    .await
+    .unwrap();
+    session.commit_transaction().await.unwrap();
+    let attachment_id = photo_item.id;
+    let (_catalog, instance) = setup_google_workspace_drive(
+        &f,
+        &drive,
+        "api-google-workspace",
+        "api-google-workspace",
+        None,
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .and(query_param("uploadType", "media"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "file_ws_1", "name": "receipt.png"})),
+        )
+        .mount(&drive)
+        .await;
+
+    let auth = authenticate(&f).await;
+    let listed = rpc(&f, &auth, "tools/list", None).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    for op in ["drive_upload_file", "drive_upload_file_content"] {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == format!("api-google-workspace__{op}"))
+            .unwrap_or_else(|| panic!("missing {op} in tools/list"));
+        assert_eq!(
+            tool["inputSchema"]["properties"]["attachment_id"]["type"], "string",
+            "{op} must expose attachment_id on default inherited hosted catalog spec: {tool}"
+        );
+    }
+
+    let pending = rpc(
+        &f,
+        &auth,
+        "tools/call",
+        Some(json!({
+            "name": "api-google-workspace__drive_upload_file",
+            "arguments": {"uploadType": "media", "attachment_id": attachment_id}
+        })),
+    )
+    .await;
+    assert_error(&pending);
+    let pending_body = payload(&pending);
+    assert_eq!(pending_body["error"], "acknowledgement_required");
+    let ack_id = pending_body["acknowledgement_id"].as_str().unwrap();
+    acks::decide(&f.state.db, &f.owner, &f.row.id, ack_id, true)
+        .await
+        .unwrap();
+    let uploaded = rpc(
+        &f,
+        &auth,
+        "tools/call",
+        Some(json!({
+            "name": "api-google-workspace__drive_upload_file",
+            "arguments": {"uploadType": "media", "attachment_id": attachment_id, "acknowledgement_id": ack_id}
+        })),
+    )
+    .await;
+    assert_eq!(uploaded["result"]["isError"], false, "{uploaded}");
+    assert!(text(&uploaded).contains("file_ws_1"), "{uploaded}");
+    let requests = drive.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body, photo);
+
+    // Custom, remote, wrong-host, wrong-slug, or query-bearing mounted specs stay strictly excluded.
+    let user_service = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::user_service::COLLECTION_NAME)
+        .find_one(doc! {"_id": &instance})
+        .await
+        .unwrap()
+        .unwrap();
+    let endpoint_id = user_service.get_str("endpoint_id").unwrap();
+    for bad_spec in [
+        "https://example.invalid/custom.json",
+        "https://evil.example/api/v1/catalog-specs/google-workspace/openapi.json",
+        "https://api.nyxid.ai/api/v1/catalog-specs/google-drive/openapi.json",
+        "https://api.nyxid.ai/api/v1/catalog-specs/google-workspace/openapi.json?v=2",
+    ] {
+        f.state
+            .db
+            .collection::<bson::Document>(crate::models::user_endpoint::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id": endpoint_id},
+                doc! {"$set": {"openapi_spec_url": bad_spec}},
+            )
+            .await
+            .unwrap();
+        let listed = rpc(&f, &auth, "tools/list", None).await;
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        if let Some(tool) = tools
+            .iter()
+            .find(|t| t["name"] == "api-google-workspace__drive_upload_file")
+        {
+            assert!(
+                tool["inputSchema"]["properties"]
+                    .get("attachment_id")
+                    .is_none(),
+                "custom/mismatched mounted spec {bad_spec} must not expose attachment_id: {tool}"
+            );
+        }
+        let denied = rpc(
+            &f,
+            &auth,
+            "tools/call",
+            Some(json!({
+                "name": "api-google-workspace__drive_upload_file",
+                "arguments": {"uploadType": "media", "attachment_id": attachment_id}
+            })),
+        )
+        .await;
+        assert_error(&denied);
+    }
+    assert_eq!(drive.received_requests().await.unwrap().len(), 1);
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn raw_attachment_empty_binary_upload_is_refused_without_creating_drive_file() {
+    use wiremock::matchers::query_param;
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let f = orchestrator_fixture("raw_empty_binary_upload_3249").await;
+    writes(&f, true).await;
+    let drive = MockServer::start().await;
+    let (_catalog, _instance) =
+        setup_google_workspace_drive(&f, &drive, "api-google-drive", "api-google-drive", None)
+            .await;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .and(query_param("uploadType", "media"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "should_never_be_created", "size": "0"})),
+        )
+        .mount(&drive)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/upload/drive/v3/files/file_existing"))
+        .and(query_param("uploadType", "media"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"id": "file_existing", "size": "0"})),
+        )
+        .mount(&drive)
+        .await;
+
+    let auth = authenticate(&f).await;
+    for meta in [false, true] {
+        for (tool_name, args) in [
+            (
+                "api-google-drive__drive_upload_file",
+                json!({"uploadType": "media", "body": ""}),
+            ),
+            (
+                "api-google-drive__drive_upload_file",
+                json!({"uploadType": "media", "body": "   "}),
+            ),
+            (
+                "api-google-drive__drive_upload_file_content",
+                json!({"fileId": "file_existing", "uploadType": "media", "body": ""}),
+            ),
+        ] {
+            let params = if meta {
+                json!({"name": "nyx__call_tool", "arguments": {"tool_name": tool_name, "arguments_json": args.to_string()}})
+            } else {
+                json!({"name": tool_name, "arguments": args})
+            };
+            let result = rpc(&f, &auth, "tools/call", Some(params)).await;
+            assert_error(&result);
+            let msg = text(&result);
+            assert!(
+                !msg.contains("should_never_be_created"),
+                "empty upload must never return a created file id: {msg}"
+            );
+            assert!(
+                msg.to_ascii_lowercase().contains("empty"),
+                "error should clearly state empty upload was refused: {msg}"
+            );
+        }
+    }
+    assert!(
+        drive.received_requests().await.unwrap().is_empty(),
+        "no Drive request may be sent for empty binary upload bodies"
+    );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn specialist_receipt_photo_upload_to_drive_folder_e2e_with_approvals_and_read_after_one_use_grant()
+ {
+    use crate::models::{
+        agent_operation_scope::AgentOperationScope,
+        approval_grant::ApprovalGrant,
+        assistant_agent::AgentGrants,
+        assistant_settings::AccessMode,
+        execution_permission::{
+            Audience, ConnectionBinding, ConversationScope, ExecutionContext, ExecutionContract,
+            ExecutionFloor, ExecutionLane, ExecutionPermission, LEGACY_SCOPE, Principal, Subject,
+            VERSION, Validity,
+        },
+    };
+    use crate::services::{
+        assistant_agent_credential_service as credentials,
+        assistant_authority_tests::direct_fixture, assistant_settings_service,
+        assistant_team_service as team, execution_permission as contract,
+    };
+    use wiremock::matchers::query_param;
+
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let mut f = direct_fixture("specialist_receipt_drive_e2e_3249").await;
+    writes(&f, true).await;
+    crate::services::execution_permission_dispatch::phase_b_tests::enroll_global(
+        &f.state.db,
+        &f.owner,
+    )
+    .await;
+    assistant_settings_service::update(
+        &f.state.db,
+        &f.owner,
+        assistant_settings_service::Update {
+            access_mode: Some(AccessMode::Nyxmode),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let drive = MockServer::start().await;
+    let (catalog, instance) = setup_google_workspace_drive(
+        &f,
+        &drive,
+        "api-google-workspace",
+        "api-google-workspace",
+        None,
+    )
+    .await;
+    team::set_grants(
+        &f.state.db,
+        &f.owner,
+        &f.chat.agent_id,
+        team::GrantChange::Add(AgentGrants {
+            service_ids: vec![instance.clone()],
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Start an enrolled owner turn in the specialist's conversation after enrollment.
+    f.finish_turn(&f.row).await;
+    let turn_req = engine::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: None,
+        conversation_id: Some(f.row.id.clone()),
+        text: "Save this receipt photo to my Receipts folder".into(),
+        model: None,
+        access_mode: None,
+    };
+    let mut start: engine::TurnStart = (&turn_req).into();
+    start.execution_enrollment = true;
+    f.row = engine::begin_turn(&f.state.db, &f.owner, start, &f.state.encryption_keys)
+        .await
+        .unwrap();
+    assert!(
+        f.row
+            .active_turn
+            .as_ref()
+            .and_then(|t| t.execution_task.as_ref())
+            .is_some()
+    );
+
+    // Owner attaches a non-empty receipt photo in this specialist chat.
+    let receipt_bytes = valid_receipt_png();
+    let photo_item = uploads::upload(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &f.row.id,
+        "receipt.png",
+        receipt_bytes.clone(),
+    )
+    .await
+    .unwrap();
+    let user_msg = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_message::COLLECTION_NAME)
+        .find_one(doc! {"conversation_id": &f.row.id, "role": "user"})
+        .sort(doc! {"created_at": -1})
+        .await
+        .unwrap()
+        .unwrap();
+    let mut session = f.state.db.client().start_session().await.unwrap();
+    session.start_transaction().await.unwrap();
+    uploads::bind(
+        &f.state.db,
+        &f.owner,
+        &f.row.id,
+        user_msg.get_str("_id").unwrap(),
+        std::slice::from_ref(&photo_item.id),
+        &mut session,
+    )
+    .await
+    .unwrap();
+    session.commit_transaction().await.unwrap();
+
+    // Seed a completed (revoked, 30-day retained) one-use execution grant on this
+    // connection for this specialist — reproducing the exact state from #3249.
+    let now = chrono::Utc::now();
+    let prior_grant = ApprovalGrant {
+        id: Uuid::new_v4().to_string(),
+        user_id: f.owner.clone(),
+        service_id: instance.clone(),
+        service_name: "Google Workspace".into(),
+        requester_type: "api_key".into(),
+        requester_id: f.row.credential_api_key_id.clone(),
+        requester_label: Some("worker".into()),
+        approval_request_id: Uuid::new_v4().to_string(),
+        scope: Some(LEGACY_SCOPE.into()),
+        granted_at: now - chrono::Duration::minutes(5),
+        expires_at: contract::terminal_expiry(now),
+        revoked: true,
+        org_scoped: false,
+        org_policy: None,
+        execution: Some(ExecutionPermission {
+            version: VERSION,
+            v1: Some(ExecutionContract {
+                revision: 1,
+                subject: Subject {
+                    actor_user_id: f.owner.clone(),
+                    principal: Principal::Agent(f.chat.agent_id.clone()),
+                    lane: ExecutionLane::Owner,
+                },
+                binding: ConnectionBinding {
+                    connection_id: instance.clone(),
+                    owner_user_id: f.owner.clone(),
+                    credential_id: None,
+                    credential_epoch: 0,
+                    authority_digest: "prior-digest".into(),
+                    behavior_digest: None,
+                },
+                context: ExecutionContext {
+                    audience: Audience::Private {
+                        user_id: f.owner.clone(),
+                    },
+                    conversation: ConversationScope::Exact {
+                        conversation_id: f.row.id.clone(),
+                    },
+                },
+                operations: AgentOperationScope {
+                    revision: 1,
+                    catalog_service_id: Some(catalog.id.clone()),
+                    operations: Vec::new(),
+                },
+                resource_policy: None,
+                validity: Validity::Operation {
+                    operation_id: Uuid::new_v4().to_string(),
+                    prepared_digest: "prior-effect-digest".into(),
+                    expires_at: now + chrono::Duration::hours(1),
+                },
+                satisfies: vec![ExecutionFloor::AccessModeRisk],
+            }),
+        }),
+        execution_use: None,
+        execution_review: None,
+        execution_last_used_at: Some(now - chrono::Duration::minutes(4)),
+    };
+    f.state
+        .db
+        .collection::<ApprovalGrant>("approval_grants")
+        .insert_one(&prior_grant)
+        .await
+        .unwrap();
+
+    // Mount Drive doubles for:
+    // 1. read-only folder listing (GET /drive/v3/files)
+    // 2. metadata creation in chosen folder (POST /drive/v3/files)
+    // 3. raw binary photo upload to that file (PATCH /upload/drive/v3/files/{fileId}?uploadType=media)
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [{"id": "folder_receipts_123", "name": "Receipts", "mimeType": "application/vnd.google-apps.folder"}]
+        })))
+        .expect(1)
+        .mount(&drive)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/drive/v3/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "drive_file_receipt_99",
+            "name": "receipt-2026-12-04.png",
+            "mimeType": "image/png",
+            "parents": ["folder_receipts_123"]
+        })))
+        .expect(1)
+        .mount(&drive)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/upload/drive/v3/files/drive_file_receipt_99"))
+        .and(query_param("uploadType", "media"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "drive_file_receipt_99",
+            "name": "receipt-2026-12-04.png",
+            "mimeType": "image/png",
+            "size": receipt_bytes.len().to_string(),
+            "webViewLink": "https://drive.google.com/file/d/drive_file_receipt_99/view"
+        })))
+        .expect(1)
+        .mount(&drive)
+        .await;
+
+    // 1. Read-only folder listing succeeds with Auto mode (no 403 from prior one-use grant!).
+    let auth = authenticate(&f).await;
+    let listed = rpc(
+        &f,
+        &auth,
+        "tools/call",
+        Some(json!({
+            "name": "api-google-workspace__drive_list_files",
+            "arguments": {"q": "name = 'Receipts' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"}
+        })),
+    )
+    .await;
+    assert_eq!(listed["result"]["isError"], false, "folder list: {listed}");
+    let folder_body: Value = serde_json::from_str(text(&listed)).unwrap();
+    let folder_id = folder_body["files"][0]["id"].as_str().unwrap();
+    assert_eq!(folder_id, "folder_receipts_123");
+
+    // 2. Create file metadata inside the owner's chosen folder.
+    let auth = authenticate(&f).await;
+    let create_args = json!({
+        "name": "receipt-2026-12-04.png",
+        "mimeType": "image/png",
+        "parents": [folder_id]
+    });
+    let create_req = rpc(
+        &f,
+        &auth,
+        "tools/call",
+        Some(json!({
+            "name": "api-google-workspace__drive_create_file",
+            "arguments": create_args
+        })),
+    )
+    .await;
+    let file_id = if create_req["result"]["isError"] == false {
+        let body: Value = serde_json::from_str(text(&create_req)).unwrap();
+        body["id"].as_str().unwrap().to_owned()
+    } else {
+        let create_approval: Value = serde_json::from_str(text(&create_req)).unwrap();
+        if let Some(ack_id) = create_approval["acknowledgement_id"].as_str() {
+            acks::decide(&f.state.db, &f.owner, &f.row.id, ack_id, true)
+                .await
+                .unwrap();
+            let mut confirmed = create_args.clone();
+            confirmed["acknowledgement_id"] = json!(ack_id);
+            let auth = authenticate(&f).await;
+            let created = rpc(
+                &f,
+                &auth,
+                "tools/call",
+                Some(json!({
+                    "name": "api-google-workspace__drive_create_file",
+                    "arguments": confirmed
+                })),
+            )
+            .await;
+            assert_eq!(
+                created["result"]["isError"], false,
+                "create file: {created}"
+            );
+            let body: Value = serde_json::from_str(text(&created)).unwrap();
+            body["id"].as_str().unwrap().to_owned()
+        } else {
+            let req_id = create_approval["request_id"].as_str().unwrap_or_else(|| {
+                panic!("expected approval request_id or acknowledgement_id: {create_req}")
+            });
+            let approval_row = f
+                .state
+                .db
+                .collection::<crate::models::approval_request::ApprovalRequest>("approval_requests")
+                .find_one(doc! {"_id": req_id})
+                .await
+                .unwrap()
+                .unwrap();
+            let p =
+                crate::services::execution_permission_dispatch::proposals::proposal(&approval_row)
+                    .unwrap();
+            let op_choice = p.choices.iter().find(|c| c.id == "operation").unwrap();
+            crate::services::execution_permission_dispatch::proposals::decide(
+                &f.state,
+                &f.owner,
+                req_id,
+                &crate::services::execution_permission_dispatch::proposals::Decision {
+                    approved: true,
+                    expected_revision: p.revision,
+                    choice_id: Some(op_choice.id.clone()),
+                    choice_digest: Some(op_choice.digest.clone()),
+                    idempotency_key: Uuid::new_v4().to_string(),
+                },
+            )
+            .await
+            .unwrap();
+            f.finish_turn(&f.row).await;
+            let resumed_req = engine::TurnRequest {
+                acknowledgement_id: None,
+                retry_of: None,
+                attachment_ids: Vec::new(),
+                agent_id: None,
+                conversation_id: Some(f.row.id.clone()),
+                text: String::new(),
+                model: None,
+                access_mode: None,
+            };
+            let mut resumed_start: engine::TurnStart = (&resumed_req).into();
+            resumed_start.origin = crate::models::assistant_conversation::TurnOrigin::Event;
+            f.row = engine::begin_turn(
+                &f.state.db,
+                &f.owner,
+                resumed_start,
+                &f.state.encryption_keys,
+            )
+            .await
+            .unwrap();
+            let egress = crate::handlers::assistant_nyxagent::http_egress(
+                f.state.clone(),
+                crate::test_utils::test_auth_user(&f.owner),
+            );
+            let credential = credentials::load_for_conversation(
+                &f.state.db,
+                &f.state.encryption_keys,
+                &f.owner,
+                &f.row.id,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let outcome = crate::services::execution_permission_dispatch::proposals::resume_turn(
+                &f.state,
+                egress.as_ref(),
+                &f.row,
+                &credential,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if let crate::services::execution_permission_dispatch::proposals::ResumeOutcome::Continue(
+                continuation,
+            ) = &outcome
+            {
+                assert!(
+                    continuation
+                        .release(&f.state, &f.row, &credential)
+                        .await
+                        .unwrap()
+                );
+            }
+            let note = outcome.into_text();
+            assert!(note.contains("drive_file_receipt_99"), "{note}");
+            "drive_file_receipt_99".to_owned()
+        }
+    };
+    assert_eq!(file_id, "drive_file_receipt_99");
+
+    // 3. Upload the owner's receipt photo bytes by attachment_id into that folder file.
+    // Normal approval stays ON: first call requests owner confirmation without uploading bytes.
+    let auth = authenticate(&f).await;
+    let upload_args = json!({
+        "fileId": file_id,
+        "uploadType": "media",
+        "fields": "id,name,mimeType,size,webViewLink",
+        "attachment_id": photo_item.id
+    });
+    let pending = rpc(
+        &f,
+        &auth,
+        "tools/call",
+        Some(json!({
+            "name": "api-google-workspace__drive_upload_file_content",
+            "arguments": upload_args
+        })),
+    )
+    .await;
+    assert_error(&pending);
+    let pending_body = payload(&pending);
+    assert_eq!(pending_body["error"], "acknowledgement_required");
+    let ack_id = pending_body["acknowledgement_id"].as_str().unwrap();
+
+    // No PATCH upload bytes have reached Drive before the owner approves.
+    assert_eq!(
+        drive
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "PATCH")
+            .count(),
+        0
+    );
+
+    // Owner approves the upload card; specialist retries with acknowledgement_id.
+    acks::decide(&f.state.db, &f.owner, &f.row.id, ack_id, true)
+        .await
+        .unwrap();
+    let mut confirmed_upload = upload_args.clone();
+    confirmed_upload["acknowledgement_id"] = json!(ack_id);
+    let auth = authenticate(&f).await;
+    let uploaded = rpc(
+        &f,
+        &auth,
+        "tools/call",
+        Some(json!({
+            "name": "api-google-workspace__drive_upload_file_content",
+            "arguments": confirmed_upload
+        })),
+    )
+    .await;
+    assert_eq!(uploaded["result"]["isError"], false, "upload: {uploaded}");
+    let uploaded_body: Value = serde_json::from_str(text(&uploaded)).unwrap();
+    assert_eq!(uploaded_body["id"], "drive_file_receipt_99");
+    assert_eq!(
+        uploaded_body["webViewLink"],
+        "https://drive.google.com/file/d/drive_file_receipt_99/view"
+    );
+
+    // Exact PNG receipt bytes reached the Drive double, and metadata targeted the chosen folder.
+    let requests = drive.received_requests().await.unwrap();
+    let create_req = requests
+        .iter()
+        .find(|r| r.method.as_str() == "POST" && r.url.path() == "/drive/v3/files")
+        .expect("Drive POST metadata request");
+    let create_json: Value = serde_json::from_slice(&create_req.body).unwrap();
+    assert_eq!(create_json["parents"], json!(["folder_receipts_123"]));
+    let patch_req = requests
+        .iter()
+        .find(|r| {
+            r.method.as_str() == "PATCH"
+                && r.url.path() == "/upload/drive/v3/files/drive_file_receipt_99"
+        })
+        .expect("Drive PATCH media upload request");
+    assert_eq!(patch_req.body, receipt_bytes);
+
+    f.state.db.drop().await.unwrap();
+}
