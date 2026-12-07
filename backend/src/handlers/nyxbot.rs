@@ -1041,7 +1041,7 @@ async fn connect_gateway(
         Ok(response) if response.status == 200 => {
             if row.gateway_source.is_some()
                 && (!chats::gateway_policy_acknowledged(&response.body, &update)
-                    || crate::services::nyxbot_gateway_policy::next_version(
+                    || crate::services::nyxbot_gateway_policy::committed_version(
                         &response.body,
                         version,
                     )
@@ -1605,7 +1605,7 @@ async fn move_to_gateway(state: &AppState, row: &NyxbotChannel) -> Result<(), &'
         Ok(response) if response.status == 200 => {
             if next.gateway_source.is_some()
                 && (!chats::gateway_policy_acknowledged(&response.body, &update)
-                    || crate::services::nyxbot_gateway_policy::next_version(
+                    || crate::services::nyxbot_gateway_policy::committed_version(
                         &response.body,
                         version,
                     )
