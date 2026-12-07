@@ -1416,12 +1416,21 @@ pub async fn history(
         attachments.extend(turn.attachments.iter_mut());
     }
     Box::pin(mark_expired_attachments(&state.db, &user_id, attachments)).await?;
+    let stale_updates =
+        acknowledgements::automation_updates_stale_map(&state.db, &user_id, &acknowledgements)
+            .await?;
     let approval_history: Vec<ChatApprovalResponse> =
         approvals.into_iter().map(Into::into).collect();
     Ok(Json(HistoryResponse {
         cma_operations,
         conversation,
-        acknowledgements: acknowledgements.into_iter().map(Into::into).collect(),
+        acknowledgements: acknowledgements
+            .into_iter()
+            .map(|row| {
+                let stale = stale_updates.get(&row.id).copied().unwrap_or(false);
+                AcknowledgementResponse::from(row).with_automation_stale(stale)
+            })
+            .collect(),
         approvals: approval_history
             .iter()
             .filter(|row| row.status == "pending" && row.expires_at > Utc::now())
@@ -1683,6 +1692,158 @@ pub async fn artifact_delivery(
     Ok(Json(json!({"status":"materialized"})))
 }
 #[derive(Serialize)]
+struct AutomationReviewScheduleResponse {
+    kind: String,
+    description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expression: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timezone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    amount: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit: Option<crate::models::trigger_schedule::IntervalUnit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_runs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grace_seconds: Option<u32>,
+}
+
+impl From<crate::models::assistant_acknowledgement::AutomationReviewSchedule>
+    for AutomationReviewScheduleResponse
+{
+    fn from(row: crate::models::assistant_acknowledgement::AutomationReviewSchedule) -> Self {
+        Self {
+            kind: row.kind,
+            description: row.description,
+            expression: row.expression,
+            timezone: row.timezone,
+            amount: row.amount,
+            unit: row.unit,
+            anchor: row.anchor,
+            at: row.at,
+            start: row.start,
+            end: row.end,
+            max_runs: row.max_runs,
+            grace_seconds: row.grace_seconds,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AutomationReviewDeliverToResponse {
+    Thread,
+    Notification,
+    Chat {
+        chat_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        platform: Option<String>,
+    },
+}
+
+impl From<crate::models::assistant_acknowledgement::AutomationReviewDeliverTo>
+    for AutomationReviewDeliverToResponse
+{
+    fn from(row: crate::models::assistant_acknowledgement::AutomationReviewDeliverTo) -> Self {
+        match row {
+            crate::models::assistant_acknowledgement::AutomationReviewDeliverTo::Thread => {
+                Self::Thread
+            }
+            crate::models::assistant_acknowledgement::AutomationReviewDeliverTo::Notification => {
+                Self::Notification
+            }
+            crate::models::assistant_acknowledgement::AutomationReviewDeliverTo::Chat {
+                chat_id,
+                label,
+                platform,
+            } => Self::Chat {
+                chat_id,
+                label,
+                platform,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AutomationReviewStateResponse {
+    label: String,
+    status: crate::models::trigger::TriggerStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule: Option<AutomationReviewScheduleResponse>,
+    overlap: crate::models::trigger_schedule::OverlapPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_policy: Option<crate::models::trigger_schedule::ThreadPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instruction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deliver_to: Option<AutomationReviewDeliverToResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmation_policy: Option<crate::models::trigger_schedule::ConfirmationPolicy>,
+}
+
+impl From<crate::models::assistant_acknowledgement::AutomationReviewState>
+    for AutomationReviewStateResponse
+{
+    fn from(row: crate::models::assistant_acknowledgement::AutomationReviewState) -> Self {
+        Self {
+            label: row.label,
+            status: row.status,
+            schedule: row.schedule.map(Into::into),
+            overlap: row.overlap,
+            agent_id: row.agent_id,
+            agent_name: row.agent_name,
+            thread_policy: row.thread_policy,
+            instruction: row.instruction,
+            deliver_to: row.deliver_to.map(Into::into),
+            confirmation_policy: row.confirmation_policy,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AutomationUpdateReviewResponse {
+    trigger_id: String,
+    source: crate::models::trigger_schedule::TriggerSource,
+    changed_fields: Vec<String>,
+    unchanged_fields: Vec<String>,
+    current: AutomationReviewStateResponse,
+    proposed: AutomationReviewStateResponse,
+    stale: bool,
+}
+
+impl From<crate::models::assistant_acknowledgement::AutomationUpdateReview>
+    for AutomationUpdateReviewResponse
+{
+    fn from(row: crate::models::assistant_acknowledgement::AutomationUpdateReview) -> Self {
+        Self {
+            trigger_id: row.trigger_id,
+            source: row.source,
+            changed_fields: row.changed_fields,
+            unchanged_fields: row.unchanged_fields,
+            current: row.current.into(),
+            proposed: row.proposed.into(),
+            stale: false,
+        }
+    }
+}
+
+#[derive(Serialize)]
 pub struct AcknowledgementResponse {
     review_path: String,
     connect_own: Option<serde_json::Value>,
@@ -1690,6 +1851,8 @@ pub struct AcknowledgementResponse {
     /// The tool call (turn activity ID) this card or receipt belongs to.
     activity_id: Option<String>,
     authored_skill: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automation_update: Option<AutomationUpdateReviewResponse>,
     continuation_owner: Option<&'static str>,
     continuation_receipt_id: Option<String>,
     trigger_run_id: Option<String>,
@@ -1713,6 +1876,14 @@ pub struct AcknowledgementResponse {
     decided_at: Option<DateTime<Utc>>,
     expires_at: DateTime<Utc>,
 }
+impl AcknowledgementResponse {
+    fn with_automation_stale(mut self, stale: bool) -> Self {
+        if let Some(review) = self.automation_update.as_mut() {
+            review.stale = stale;
+        }
+        self
+    }
+}
 impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
     for AcknowledgementResponse
 {
@@ -1728,6 +1899,7 @@ impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
             activity_id: row.activity_id,
             continuation_owner: (row.continuation_receipt_id.is_some() || row.authored_skill.is_some() || row.automation_work.is_some()).then_some("server"),
             authored_skill: row.authored_skill.map(|s| json!({"agent_id":s.agent_id,"proposal_id":s.proposal_id,"revision":s.revision,"skills_revision":s.skills_revision})),
+            automation_update: row.automation_update.map(Into::into),
             continuation_receipt_id: row.continuation_receipt_id,
             id: row.id,
             kind: row.kind,
