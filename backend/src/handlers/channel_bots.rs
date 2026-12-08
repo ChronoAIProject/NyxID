@@ -253,6 +253,30 @@ pub struct ChannelBotDetailResponse {
     pub permission_setup_scopes: Option<Vec<String>>,
 }
 
+/// Non-admin reads are an allowlist. New management fields cannot accidentally
+/// enter this projection through the full response's flattened provider maps.
+#[derive(Debug, Serialize)]
+pub struct ChannelBotMemberResponse {
+    pub id: String,
+    pub platform: String,
+    pub label: String,
+    pub platform_bot_username: String,
+    pub status: String,
+    pub is_active: bool,
+    pub webhook_registered: bool,
+    pub user_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub can_manage: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum ChannelBotReadResponse {
+    Management(Box<ChannelBotDetailResponse>),
+    Member(ChannelBotMemberResponse),
+}
+
 #[derive(Serialize)]
 pub struct CreateChannelBotResponse {
     pub webhook_ingestion: bool,
@@ -1576,9 +1600,30 @@ pub async fn get_bot(
     State(state): State<AppState>,
     auth_user: AuthUser,
     Path(bot_id): Path<String>,
-) -> AppResult<Json<ChannelBotDetailResponse>> {
+) -> AppResult<Json<ChannelBotReadResponse>> {
     let actor = auth_user.user_id.to_string();
     let (_owner_id, mut bot) = resolve_bot_owner_for_read(&state, &actor, &bot_id).await?;
+    let access = org_service::resolve_owner_access(&state.db, &actor, &bot.user_id).await?;
+    if !access.can_read() {
+        return Err(AppError::ChannelBotNotFound(bot_id));
+    }
+    if !access.can_write() {
+        return Ok(Json(ChannelBotReadResponse::Member(
+            ChannelBotMemberResponse {
+                id: bot.id,
+                platform: bot.platform,
+                label: bot.label,
+                platform_bot_username: bot.platform_bot_username,
+                status: bot.status,
+                is_active: bot.is_active,
+                webhook_registered: bot.webhook_registered,
+                user_id: bot.user_id,
+                created_at: bot.created_at.to_rfc3339(),
+                updated_at: bot.updated_at.to_rfc3339(),
+                can_manage: false,
+            },
+        )));
+    }
     let adapter = resolve_adapter(&bot.platform, &state.token_exchange_cache)?;
 
     // Count active conversations for this bot
@@ -1598,47 +1643,49 @@ pub async fn get_bot(
     )
     .await?;
 
-    Ok(Json(ChannelBotDetailResponse {
-        gateway_state: discord_gateway_state(&bot),
-        last_verification: crate::services::channel_verification_service::current(
-            &state.db,
-            adapter.as_ref(),
-            &bot,
-        )
-        .await?
-        .map(Into::into),
-        connection: ChannelConnectionState::new(&bot, adapter.as_ref(), &state.config),
-        credential_source: bot.credential_source.clone(),
-        managed_setup: bot.managed_setup.as_ref().map(Into::into),
-        platform_config: adapter.registration().configuration(&bot)?,
-        webhook_url: channel_bot_service::webhook_url(&state.config.base_url, &bot),
-        webhook_secret_label: adapter.registration().webhook_secret_label,
-        setup_instructions: if matches!(
-            bot.credential_source.as_str(),
-            "platform" | "telegram_manager"
-        ) {
-            &[]
-        } else {
-            adapter.registration().setup_instructions
+    Ok(Json(ChannelBotReadResponse::Management(Box::new(
+        ChannelBotDetailResponse {
+            gateway_state: discord_gateway_state(&bot),
+            last_verification: crate::services::channel_verification_service::current(
+                &state.db,
+                adapter.as_ref(),
+                &bot,
+            )
+            .await?
+            .map(Into::into),
+            connection: ChannelConnectionState::new(&bot, adapter.as_ref(), &state.config),
+            credential_source: bot.credential_source.clone(),
+            managed_setup: bot.managed_setup.as_ref().map(Into::into),
+            platform_config: adapter.registration().configuration(&bot)?,
+            webhook_url: channel_bot_service::webhook_url(&state.config.base_url, &bot),
+            webhook_secret_label: adapter.registration().webhook_secret_label,
+            setup_instructions: if matches!(
+                bot.credential_source.as_str(),
+                "platform" | "telegram_manager"
+            ) {
+                &[]
+            } else {
+                adapter.registration().setup_instructions
+            },
+            id: bot.id,
+            platform: bot.platform,
+            label: bot.label,
+            platform_bot_id: bot.platform_bot_id,
+            platform_bot_username: bot.platform_bot_username,
+            webhook_registered: bot.webhook_registered,
+            status: bot.status,
+            is_active: bot.is_active,
+            app_secret_configured: bot.app_secret_encrypted.is_some(),
+            lark_verification_token_configured: bot.lark_verification_token_encrypted.is_some(),
+            lark_encrypt_key_configured: bot.lark_encrypt_key_encrypted.is_some(),
+            conversations_count,
+            created_at: bot.created_at.to_rfc3339(),
+            updated_at: bot.updated_at.to_rfc3339(),
+            user_id: bot.user_id,
+            permission_setup_url,
+            permission_setup_scopes,
         },
-        id: bot.id,
-        platform: bot.platform,
-        label: bot.label,
-        platform_bot_id: bot.platform_bot_id,
-        platform_bot_username: bot.platform_bot_username,
-        webhook_registered: bot.webhook_registered,
-        status: bot.status,
-        is_active: bot.is_active,
-        app_secret_configured: bot.app_secret_encrypted.is_some(),
-        lark_verification_token_configured: bot.lark_verification_token_encrypted.is_some(),
-        lark_encrypt_key_configured: bot.lark_encrypt_key_encrypted.is_some(),
-        conversations_count,
-        created_at: bot.created_at.to_rfc3339(),
-        updated_at: bot.updated_at.to_rfc3339(),
-        user_id: bot.user_id,
-        permission_setup_url,
-        permission_setup_scopes,
-    }))
+    ))))
 }
 
 /// DELETE /api/v1/channel-bots/{id}
@@ -2268,6 +2315,10 @@ mod tests {
             .unwrap();
             let Json(detail) = get_bot(State(state.clone()), auth(), id()).await.unwrap();
             let Json(health) = health(State(state.clone()), auth(), id()).await.unwrap();
+            let detail = match detail {
+                ChannelBotReadResponse::Management(detail) => detail,
+                _ => panic!("owner must receive management detail"),
+            };
             assert_eq!(verified.status, detail.status);
             assert_eq!(verified.webhook_registered, detail.webhook_registered);
             assert_eq!(verified.status, health.status);

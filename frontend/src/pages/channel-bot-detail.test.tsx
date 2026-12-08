@@ -20,7 +20,7 @@ const { refetch, apiKeys, queryState, create, verify, botFixture, health } = vi.
   queryState: { error: null as Error | null, routes: [] as Record<string, unknown>[] },
   create: vi.fn(),
   verify: vi.fn(),
-  botFixture: { platform: "lark", owner: "org-1", status: "active", role: "member" },
+  botFixture: { platform: "lark", owner: "org-1", status: "active", role: "member", canManage: undefined as boolean | undefined },
 }));
 vi.mock("@/hooks/use-api-keys", () => ({
   useApiKeys: (scope: unknown) => {
@@ -41,7 +41,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   queryState.error = null;
   queryState.routes = [];
-  Object.assign(botFixture, { platform: "lark", owner: "org-1", status: "active", role: "member" });
+  Object.assign(botFixture, { platform: "lark", owner: "org-1", status: "active", role: "member", canManage: undefined });
   verify.mockReset().mockReturnValue({ mutateAsync: vi.fn() });
   health.mockReturnValue({ data: {
     platform: botFixture.platform, recommended_action: "verify",
@@ -146,7 +146,7 @@ vi.mock("@/hooks/use-channel-bots", () => ({
   useChannelBot: () => ({ data: {
     id: "org-bot", user_id: botFixture.owner, platform: botFixture.platform, label: "Team helper",
     created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
-    status: botFixture.status, platform_bot_username: "team_helper", conversations_count: 7,
+    can_manage: botFixture.canManage, status: botFixture.status, platform_bot_username: "team_helper", conversations_count: 7,
     setup_instructions: ["Existing admin setup details"],
   }, isLoading: false }),
   useChannelBotHealth: (id: string) => health(id),
@@ -222,4 +222,12 @@ it.each(["messenger", "instagram"])("guides manual %s credential repair accordin
   page.rerender(<ChannelBotDetailPage />);
   expect(screen.queryByText(/nyxid channel-bot delivery org-bot --resume/)).toBeNull();
   expect(screen.getByText(/Run Verify Bot to check the saved credentials/)).toBeVisible();
+});
+
+it("uses the server read-only projection before organization metadata arrives", () => {
+  Object.assign(botFixture, { role: "admin", canManage: false });
+  render(<ChannelBotDetailPage />);
+  expect(screen.getByText("An organization admin can change these settings.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Verify Bot" })).toBeNull();
+  expect(screen.queryByText("Existing admin setup details")).toBeNull();
 });

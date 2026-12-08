@@ -527,7 +527,7 @@ async fn org_guest_defaults_preview_matches_reuse_retarget_and_recovery() {
 }
 
 #[tokio::test]
-async fn org_guest_defaults_member_money_and_existing_detail_contracts_are_preserved() {
+async fn org_guest_defaults_non_admin_money_and_detail_are_omitted() {
     let f = Fixture::new("guest_default_member_projection").await;
     let db = &f.org.state.db;
     let admin = management::view(db, &f.org.admin, &f.channel)
@@ -543,7 +543,7 @@ async fn org_guest_defaults_member_money_and_existing_detail_contracts_are_prese
         "reserved_today_credits",
     ] {
         assert!(admin.get(field).is_some(), "{field}");
-        assert_eq!(member.get(field), admin.get(field), "{field}");
+        assert!(member.get(field).is_none(), "{field}");
     }
     assert_eq!(member["can_manage"], false);
     for actor in [&f.org.admin, &f.org.member, &f.org.viewer] {
@@ -564,8 +564,33 @@ async fn org_guest_defaults_member_money_and_existing_detail_contracts_are_prese
         .unwrap();
         assert_eq!(health.can_write, actor == &f.org.admin);
         let detail = serde_json::to_value(detail).unwrap();
-        assert!(detail.get("setup_instructions").is_some());
-        assert!(detail.get("conversations_count").is_some());
+        for field in [
+            "last_verification",
+            "managed_setup",
+            "connection_id",
+            "poll_cursor",
+            "last_polled_at",
+            "next_poll_at",
+            "error",
+            "webhook_url",
+            "permission_setup_url",
+            "permission_setup_scopes",
+            "app_secret_configured",
+            "lark_verification_token_configured",
+            "lark_encrypt_key_configured",
+            "setup_instructions",
+            "conversations_count",
+        ] {
+            if actor != &f.org.admin {
+                assert!(detail.get(field).is_none(), "{field}");
+            }
+        }
+        if actor != &f.org.admin {
+            assert_eq!(detail["can_manage"], false);
+        } else {
+            assert!(detail.get("setup_instructions").is_some());
+            assert!(detail.get("conversations_count").is_some());
+        }
     }
     assert!(
         management::load(db, &f.org.viewer, &f.channel.id, false)
@@ -598,8 +623,8 @@ async fn org_guest_defaults_member_money_and_existing_detail_contracts_are_prese
     assert!(
         own["channel_agents"][0]["org_specialist"]
             .get("daily_credits")
-            .is_some(),
-        "existing self-owned transport inventory is preserved for Viewer"
+            .is_none(),
+        "self-owned transport does not grant organization billing visibility"
     );
     db.drop().await.unwrap();
 }
@@ -778,7 +803,7 @@ async fn org_guest_defaults_member_chats_filter_before_limit_and_single_chat_mut
         for field in ["route_id", "route_api_key_id", "user_id"] {
             assert!(row.get(field).is_none(), "{field}");
         }
-        assert!(row["org_specialist"].get("daily_credits").is_some());
+        assert!(row["org_specialist"].get("daily_credits").is_none());
         db.drop().await.unwrap();
     })
     .await;

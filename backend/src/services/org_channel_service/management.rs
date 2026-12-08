@@ -190,11 +190,15 @@ pub(crate) async fn view_inputs(
     };
     let ready = super::guest_grants_ready(db).await?;
     let reason = crate::services::channel_bot_health::org_guest_billing(db, &b.org_id).await?;
-    let (spent, reserved) = super::budget::today(
-        db,
-        b.guests.continuity_channel_id.as_deref().unwrap_or(&row.id),
-    )
-    .await?;
+    let (spent, reserved) = if admin {
+        super::budget::today(
+            db,
+            b.guests.continuity_channel_id.as_deref().unwrap_or(&row.id),
+        )
+        .await?
+    } else {
+        (Credits::ZERO, Credits::ZERO)
+    };
     Ok(GuestViewInputs {
         ready,
         admin,
@@ -252,10 +256,12 @@ impl GuestViewInputs {
         "private_chats":row.private_chats.as_deref().unwrap_or("owner"),"health":health,
         "description":ORG_GUEST_EXPLANATION,
         "guest_payer":"organization","available_services":available,"readiness_reason":reason});
-        view["daily_credits"] = json!(b.guests.daily_credits);
-        view["default_daily_credits"] = json!(default_daily_credits().to_string());
-        view["spent_today_credits"] = json!(spent);
-        view["reserved_today_credits"] = json!(reserved);
+        if admin {
+            view["daily_credits"] = json!(b.guests.daily_credits);
+            view["default_daily_credits"] = json!(default_daily_credits().to_string());
+            view["spent_today_credits"] = json!(spent);
+            view["reserved_today_credits"] = json!(reserved);
+        }
         view
     }
 }

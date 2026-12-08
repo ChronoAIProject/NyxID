@@ -2724,11 +2724,21 @@ async fn channel_listing(state: &AppState, owner: &str, with_readiness: bool) ->
         let mut value = serde_json::to_value(ChannelAgentResponse::from(row))
             .map_err(|error| AppError::Internal(error.to_string()))?;
         if row.org_specialist.is_some() {
-            value["can_manage"] = json!(
-                row.agent_id
-                    .as_ref()
-                    .is_some_and(|id| manageable.contains(id))
-            );
+            let can_manage = row
+                .agent_id
+                .as_ref()
+                .is_some_and(|id| manageable.contains(id));
+            value["can_manage"] = json!(can_manage);
+            if !can_manage && let Some(fields) = value["org_specialist"].as_object_mut() {
+                for field in [
+                    "daily_credits",
+                    "default_daily_credits",
+                    "spent_today_credits",
+                    "reserved_today_credits",
+                ] {
+                    fields.remove(field);
+                }
+            }
         }
         if let Some(intake) = intake.get(&row.channel_bot_id) {
             value["discord_intake"] = json!(intake);
