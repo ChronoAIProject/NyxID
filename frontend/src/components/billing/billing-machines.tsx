@@ -75,7 +75,7 @@ function MachineRuntimeSelection() {
       ? machines.data?.find((machine) => machine.node_id === selectedId)
       : undefined;
   return (
-    <div className="space-y-4">
+    <div className="@container/machine space-y-4">
       {machines.isPending && (
         <p role="status" className="text-14">{translateUi("Loading your remote machines…")}</p>
       )}

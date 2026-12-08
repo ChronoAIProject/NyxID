@@ -17,6 +17,8 @@ export function useUpdateDisplayName(userId: string) {
             );
         },
       });
+      // Discard reads admitted before the write so a background poll cannot restore the old name.
+      await queryClient.cancelQueries({ queryKey: ["user", "me"] });
       const current = useAuthStore.getState().user;
       if (!current || current.id !== userId || updated.id !== userId)
         throw new Error("Profile response did not match the current account.");

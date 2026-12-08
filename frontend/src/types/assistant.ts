@@ -37,6 +37,13 @@ export interface ConnectCardContentBlock {
   readonly reason_code?: "NYXID_SERVICE_NOT_CONNECTED" | "NYXID_UNAUTHORIZED";
 }
 
+export interface ApprovalPresentation {
+  readonly operation: string;
+  readonly target?: string | null;
+  readonly raw_request?: string | null;
+  readonly agent_note?: string | null;
+}
+
 export interface ApprovalCardContentBlock {
   readonly execution_proposal?: import("@/schemas/execution-proposal").ExecutionProposal | null;
   readonly type: "approval_card";
@@ -49,6 +56,8 @@ export interface ApprovalCardContentBlock {
     | { readonly kind: "tool"; readonly tool: string }
     | { readonly kind: "target"; readonly action: string; readonly target: string };
   readonly service_slug: string;
+  readonly service_name?: string;
+  readonly presentation?: ApprovalPresentation | null;
   readonly agent_key_prefix: string;
   readonly approval_mode: "per_request" | "grant";
   readonly grant_duration_sec: number | null;

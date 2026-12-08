@@ -35,6 +35,12 @@ pub struct AssistantAcknowledgement {
     pub activity_id: Option<String>,
     #[serde(default)]
     pub authored_skill: Option<AuthoredSkillReview>,
+    /// Server-derived pending mutation for an `nyxid__update_schedule` card.
+    /// Bound to the automation's authored state digest and exact tool
+    /// arguments; never included in `summary`, notifications, push, channels,
+    /// groups, audit or logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_update: Option<AutomationUpdateReview>,
     #[serde(rename = "_id")]
     pub id: String,
     pub conversation_id: String,
@@ -217,4 +223,115 @@ pub struct ImagePublicationReview {
     pub conversation_id: String,
     pub content_type: String,
     pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationReviewSchedule {
+    pub kind: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<super::trigger_schedule::IntervalUnit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_seconds: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AutomationReviewDeliverTo {
+    Thread,
+    Notification,
+    Chat {
+        chat_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        platform: Option<String>,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationReviewState {
+    pub label: String,
+    pub status: super::trigger::TriggerStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<AutomationReviewSchedule>,
+    pub overlap: super::trigger_schedule::OverlapPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_policy: Option<super::trigger_schedule::ThreadPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliver_to: Option<AutomationReviewDeliverTo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_policy: Option<super::trigger_schedule::ConfirmationPolicy>,
+}
+
+impl std::fmt::Debug for AutomationReviewState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutomationReviewState")
+            .field("label", &self.label)
+            .field("status", &self.status)
+            .field("schedule", &self.schedule)
+            .field("overlap", &self.overlap)
+            .field("agent_id", &self.agent_id)
+            .field("thread_policy", &self.thread_policy)
+            .field(
+                "instruction",
+                &self
+                    .instruction
+                    .as_ref()
+                    .map(|value| crate::redaction::RedactedLen(value.len())),
+            )
+            .field("deliver_to", &self.deliver_to)
+            .field("confirmation_policy", &self.confirmation_policy)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationUpdateReview {
+    pub trigger_id: String,
+    pub source: super::trigger_schedule::TriggerSource,
+    pub base_state_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_agent_id: Option<String>,
+    #[serde(default)]
+    pub changed_fields: Vec<String>,
+    #[serde(default)]
+    pub unchanged_fields: Vec<String>,
+    pub current: AutomationReviewState,
+    pub proposed: AutomationReviewState,
+}
+
+impl std::fmt::Debug for AutomationUpdateReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutomationUpdateReview")
+            .field("trigger_id", &self.trigger_id)
+            .field("source", &self.source)
+            .field("changed_fields", &self.changed_fields)
+            .field("unchanged_fields", &self.unchanged_fields)
+            .field("current", &self.current)
+            .field("proposed", &self.proposed)
+            .finish_non_exhaustive()
+    }
 }

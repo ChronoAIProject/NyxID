@@ -41,7 +41,7 @@ pub struct OperationSelection {
     pub all_operations: bool,
     #[serde(default)]
     pub endpoint_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_strict_rules")]
     pub rules: Vec<ProxyOperationRule>,
     /// Server-computed digest of the compiled selection an owner reviewed. When
     /// present, applying a selection whose endpoints have since changed fails.
@@ -50,4 +50,34 @@ pub struct OperationSelection {
     /// Optional value limits per selected endpoint ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, nyxid_permissions::values::InputRules>,
+}
+
+/// Closed rule input used by `OperationSelection.rules`. `ProxyOperationRule`
+/// itself stays additive for persisted MongoDB records, while management input
+/// must never silently drop unknown fields such as rule-level `inputs`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictProxyOperationRule {
+    method: String,
+    path_template: String,
+    #[serde(default)]
+    target_id: Option<String>,
+    #[serde(default)]
+    path_parameter_constraints: BTreeMap<String, super::downstream_service::ProxyPathConstraint>,
+}
+
+fn deserialize_strict_rules<'de, D>(deserializer: D) -> Result<Vec<ProxyOperationRule>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let strict = Vec::<StrictProxyOperationRule>::deserialize(deserializer)?;
+    Ok(strict
+        .into_iter()
+        .map(|rule| ProxyOperationRule {
+            method: rule.method,
+            path_template: rule.path_template,
+            target_id: rule.target_id,
+            path_parameter_constraints: rule.path_parameter_constraints,
+        })
+        .collect())
 }

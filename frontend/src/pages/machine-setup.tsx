@@ -2,8 +2,8 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { isEligibleMachineSpecialist } from "@/lib/machine-agent-eligibility";
 import { useAuthStore } from "@/stores/auth-store";
-import { Label, FieldHelp } from "@/components/ui/label";
 import { useRemoteMachineAdmission } from "@/hooks/use-remote-machine-admission";
+import { Label, FieldHelp } from "@/components/ui/label";
 import { RemoteMachineCreate } from "@/components/machines/remote-machine-create";
 import { MachineSeparationSupport } from "@/components/shared/machine-isolation";
 import { useVerifiedUpdaterImage } from "@/hooks/use-machines";
@@ -108,10 +108,9 @@ function MachineSetupContent() {
     search.where === "docker"
       ? search.where
       : undefined;
-  const [hostedSelected, setHosted] = useState(
+  const [hosted, setHosted] = useState(
     !search.setup && !initialSelfHostedWhere,
   );
-  const hosted = hostedSelected && remoteAdmission;
   const [id, setId] = useState(search.setup);
   const setup = useMachineSetup(id);
   const create = useCreateMachineSetup();
@@ -135,11 +134,6 @@ function MachineSetupContent() {
     resolver: zodResolver(machineChoicesSchema),
     defaultValues: initialDefaults,
   });
-  useEffect(() => {
-    if (!remoteAdmission && form.formState.isDirty && hostedSelected) {
-      setHosted(false);
-    }
-  }, [remoteAdmission, form.formState.isDirty, hostedSelected]);
   const prefilled = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (
@@ -265,13 +259,11 @@ function MachineSetupContent() {
         }}
       >
         <TabsList aria-label={translateUi("Choose where the machine runs.")}>
-          {remoteAdmission && (
-            <TabsTrigger
-              value="hosted"
-              disabled={locked}
-              className="px-2 sm:px-3"
-            >{translateUi("Managed by NyxID")}</TabsTrigger>
-          )}
+          <TabsTrigger
+            value="hosted"
+            disabled={locked}
+            className="px-2 sm:px-3"
+          >{translateUi("Managed by NyxID")}</TabsTrigger>
           <TabsTrigger
             value="this_computer"
             disabled={locked}
@@ -288,7 +280,9 @@ function MachineSetupContent() {
       <div className="space-y-1">
         {!hosted && <h2 className="type-card-title">{organizationOwned ? translateUi("Organization connection") : translateUi("Personal connection")}</h2>}
         <p className="text-14 text-muted-foreground">{hosted
-          ? translateUi("NyxID creates and runs this machine for you. Review the workspace and billing terms below.")
+          ? remoteAdmission
+            ? translateUi("NyxID creates and runs this machine for you. Review the workspace and billing terms below.")
+            : translateUi("NyxID creates and runs this machine for you.")
           : {
               this_computer: translateUi("Connect this computer by running the setup command on it."),
               vm: translateUi("Connect a VM you already manage by running the setup command inside it."),

@@ -2,6 +2,7 @@ const channelErrors: Record<string, string> = {
   native_gateway_retry_rate_limited: "Wait ten minutes after the last gateway attempt before retrying.",
   native_gateway_retry_busy: "A gateway attempt is already in progress or this channel changed. Refresh its status before retrying.",
   native_gateway_retry_not_available: "Native retry is available only for an active Discord bot currently on NyxID relay.",
+  discord_message_content_required: "For bot chat, open Discord Developer Portal > Bot > Privileged Gateway Intents, enable Message Content Intent and save your changes. Verified apps need Discord approval.",
   owner_verification_required: "Link your own Discord account to this bot before retrying native activation.",
   answering: "The bot is answering a message. Retry after it finishes.",
   flag_changed: "The native gateway flag is not enabled for the linking owner. Ask an administrator to check it.",

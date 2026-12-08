@@ -1902,6 +1902,14 @@ async fn load_user_tools_with_grants(
                         catalog_policy.map(|catalog| catalog.slug.as_str()),
                     ));
             }
+            if let Some(catalog_rows) = eps_by_svc.get(catalog_id) {
+                super::raw_attachment_tool::rebind_catalog_operations(
+                    &mut published,
+                    catalog_rows,
+                    catalog_policy,
+                    user_spec_url,
+                );
+            }
         }
         if let Some(catalog) = catalog_policy {
             mark_catalog_operations(&mut published, &catalog.slug);
@@ -2053,7 +2061,7 @@ fn stored_service_endpoints_to_mcp(
     endpoints
 }
 
-fn service_endpoint_durable_metadata(
+pub(crate) fn service_endpoint_durable_metadata(
     eps: &[&ServiceEndpoint],
     catalog_slug: Option<&str>,
 ) -> HashMap<String, McpDurableEndpointMetadata> {
@@ -2123,9 +2131,9 @@ fn mark_catalog_operations(published: &mut ParsedMcpEndpoints, catalog_slug: &st
     }
 }
 
-struct ParsedMcpEndpoints {
-    endpoints: Vec<McpToolEndpoint>,
-    durable_metadata: HashMap<String, McpDurableEndpointMetadata>,
+pub(crate) struct ParsedMcpEndpoints {
+    pub(crate) endpoints: Vec<McpToolEndpoint>,
+    pub(crate) durable_metadata: HashMap<String, McpDurableEndpointMetadata>,
 }
 
 fn generic_proxy_endpoints(service_label: &str) -> ParsedMcpEndpoints {
@@ -4220,6 +4228,9 @@ pub struct PreparedProxyCall {
     endpoint_target: Option<Option<String>>,
     method: reqwest::Method,
     path: String,
+    /// Pre-policy literal path for generic proxy calls whose outbound `path`
+    /// was percent-encoded by `authorize_proxy_operation_fields`.
+    literal_path: Option<String>,
     query: Option<String>,
     parameter_headers: Vec<(String, String)>,
     server_owned_headers: Vec<(String, String)>,
@@ -4349,7 +4360,7 @@ impl PreparedProxyCall {
             &mut resolved.target,
             self.method.as_str(),
             &self.path,
-            None,
+            self.literal_path.as_deref(),
             self.query.as_deref(),
             self.body.as_deref().unwrap_or_default(),
             &headers,
@@ -4401,6 +4412,18 @@ impl PreparedProxyCall {
         self
     }
 
+    fn destination_canonical_path(&self) -> AppResult<super::proxy_authorization::CanonicalPath> {
+        let canonical =
+            crate::services::proxy_authorization::CanonicalPath::from_mcp_built(&self.path)?;
+        if let Some(literal) = self.literal_path.as_deref()
+            && crate::services::proxy_authorization::CanonicalPath::from_mcp_literal(literal)?
+                != canonical
+        {
+            return Err(AppError::BadRequest("Invalid proxy path".to_string()));
+        }
+        Ok(canonical)
+    }
+
     pub(crate) fn resolve_destination(
         &self,
         target: &mut proxy_service::ProxyTarget,
@@ -4411,8 +4434,7 @@ impl PreparedProxyCall {
         {
             return Ok(());
         }
-        let canonical =
-            crate::services::proxy_authorization::CanonicalPath::from_mcp_built(&self.path)?;
+        let canonical = self.destination_canonical_path()?;
         crate::services::destination_routing::resolve_target(
             target,
             self.method.as_str(),
@@ -4426,8 +4448,7 @@ impl PreparedProxyCall {
         if target.service.destination_targets.is_empty() && target.target_id.is_none() {
             return Ok(());
         }
-        let canonical =
-            crate::services::proxy_authorization::CanonicalPath::from_mcp_built(&self.path)?;
+        let canonical = self.destination_canonical_path()?;
         let (_, id) = crate::services::destination_routing::select_target(
             &target.service,
             self.method.as_str(),
@@ -4665,7 +4686,15 @@ impl PreparedProxyCall {
 
     pub(crate) fn canonical_path(&self) -> AppResult<super::proxy_authorization::CanonicalPath> {
         if self.is_generic_proxy_endpoint {
-            super::proxy_authorization::CanonicalPath::from_mcp_literal(&self.path)
+            let literal = self.literal_path.as_deref().unwrap_or(&self.path);
+            let canonical = super::proxy_authorization::CanonicalPath::from_mcp_literal(literal)?;
+            if self.literal_path.is_some()
+                && super::proxy_authorization::CanonicalPath::from_mcp_built(&self.path)?
+                    != canonical
+            {
+                return Err(AppError::BadRequest("Invalid proxy path".to_string()));
+            }
+            Ok(canonical)
         } else {
             super::proxy_authorization::CanonicalPath::from_mcp_built(&self.path)
         }
@@ -4847,6 +4876,7 @@ pub(crate) fn http_carries_method_override(
         endpoint_target: None,
         method,
         path: String::new(),
+        literal_path: None,
         query: query.map(str::to_owned),
         parameter_headers: headers
             .iter()
@@ -4921,7 +4951,7 @@ fn prepare_proxy_tool_call_inner(
             return Err(AppError::WorkspaceDestinationsNotActivated);
         }
     }
-    let path = if service.proxy_operation_policy.is_some() {
+    let (path, literal_path) = if service.proxy_operation_policy.is_some() {
         let canonical_path = if is_generic_proxy_endpoint {
             crate::services::proxy_authorization::CanonicalPath::from_mcp_literal(&path)?
         } else {
@@ -4954,9 +4984,9 @@ fn prepare_proxy_tool_call_inner(
                 ));
             }
         }
-        forwarding_path
+        (forwarding_path, is_generic_proxy_endpoint.then_some(path))
     } else {
-        path
+        (path, None)
     };
 
     let mut body = body;
@@ -4992,6 +5022,7 @@ fn prepare_proxy_tool_call_inner(
         .then(|| endpoint.target_id.clone()),
         method,
         path,
+        literal_path,
         query,
         parameter_headers,
         server_owned_headers: Vec::new(),
@@ -5061,6 +5092,11 @@ pub fn prepare_chat_proxy_tool_call<'a>(
             super::raw_attachment_tool::uses_handle(db, chat, service, endpoint, args).await?
         {
             let materialized = super::raw_attachment_tool::materialize(db, keys, validated).await?;
+            if materialized.body.is_empty() {
+                return Err(AppError::BadRequest(
+                    "Resolved attachment content is empty; no file was uploaded".into(),
+                ));
+            }
             let mut route = endpoint.clone();
             route.request_content_type = None;
             route.request_body_schema = None;
@@ -5305,6 +5341,12 @@ fn build_request_body(
                         request_content_type_or_default(endpoint)
                     ))
                 })?;
+
+            if decoded.is_empty() {
+                return Err(AppError::BadRequest(format!(
+                    "Binary upload body in `{body_field_name}` must not be empty; no file was uploaded. Supply non-empty base64 file bytes, or use `attachment_id` when uploading a chat attachment."
+                )));
+            }
 
             Ok(Some(bytes::Bytes::from(decoded)))
         }
@@ -7272,6 +7314,7 @@ async fn execute_tool_resolved_inner(
             endpoint_target: _,
             method,
             path,
+            literal_path: _,
             query,
             parameter_headers,
             mut server_owned_headers,
@@ -10285,6 +10328,338 @@ mod tests {
                 prepare_exact_proxy_tool_call(&service, &endpoint, &args, None),
                 Err(AppError::NotFound(_))
             ));
+        }
+    }
+
+    #[test]
+    fn generic_proxy_policy_encoded_paths_preserve_canonical_scope_effects_and_admission() {
+        use crate::models::agent_operation_scope::{
+            AgentOperationScope, OperationScopes, ScopedOperation,
+        };
+        use crate::services::google_workspace::GoogleProduct;
+        use nyxid_permissions::{ValueRule, values::InputRules};
+        use std::collections::BTreeMap;
+
+        let mut service = make_service("drive-svc", "Google Drive", "api-google-drive", vec![]);
+        service.is_generic_proxy = true;
+        service.proxy_operation_policy = Some(GoogleProduct::Drive.operation_policy().unwrap());
+        service.durable_endpoint_metadata.insert(
+            GENERIC_PROXY_ENDPOINT_ID.to_string(),
+            McpDurableEndpointMetadata {
+                generic_spec_key: Some("google-drive"),
+                ..Default::default()
+            },
+        );
+        let generic = build_generic_proxy_endpoint("Google Drive");
+
+        for (method, raw_path, expected_wire, expected_policy, expected_destructive) in [
+            (
+                "GET",
+                "/v4/spreadsheets/book/values/A1:E2",
+                "v4/spreadsheets/book/values/A1%3AE2",
+                "/v4/spreadsheets/book/values/A1:E2",
+                false,
+            ),
+            (
+                "GET",
+                "/v4/spreadsheets/book/values/费用!A1:Q3",
+                "v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8%21A1%3AQ3",
+                "/v4/spreadsheets/book/values/费用!A1:Q3",
+                false,
+            ),
+            (
+                "GET",
+                "/v4/spreadsheets/book/values/跟进",
+                "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B",
+                "/v4/spreadsheets/book/values/跟进",
+                false,
+            ),
+            (
+                "GET",
+                "/v4/spreadsheets/book/values/'Sheet'!A1:E2",
+                "v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+                "/v4/spreadsheets/book/values/'Sheet'!A1:E2",
+                false,
+            ),
+            (
+                "PUT",
+                "/v4/spreadsheets/book/values/A1:E2",
+                "v4/spreadsheets/book/values/A1%3AE2",
+                "/v4/spreadsheets/book/values/A1:E2",
+                true,
+            ),
+            (
+                "POST",
+                "/v4/spreadsheets/book/values/Sheet1!A1:append",
+                "v4/spreadsheets/book/values/Sheet1%21A1:append",
+                "/v4/spreadsheets/book/values/Sheet1!A1:append",
+                true,
+            ),
+            (
+                "POST",
+                "/v4/spreadsheets/book/values/Sheet1!A1:append?insertDataOption=INSERT_ROWS",
+                "v4/spreadsheets/book/values/Sheet1%21A1:append",
+                "/v4/spreadsheets/book/values/Sheet1!A1:append",
+                false,
+            ),
+            (
+                "POST",
+                "/v4/spreadsheets/book/values/跟进:append",
+                "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append",
+                "/v4/spreadsheets/book/values/跟进:append",
+                true,
+            ),
+            (
+                "POST",
+                "/v4/spreadsheets/book/values/跟进:append?insertDataOption=INSERT_ROWS",
+                "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append",
+                "/v4/spreadsheets/book/values/跟进:append",
+                false,
+            ),
+        ] {
+            let prepared = prepare_proxy_tool_call(
+                &service,
+                &generic,
+                &serde_json::json!({"method": method, "path": raw_path}),
+            )
+            .unwrap_or_else(|err| panic!("{method} {raw_path}: {err}"));
+            assert_eq!(prepared.path, expected_wire);
+            let canonical = prepared.canonical_path().unwrap_or_else(|err| {
+                panic!("canonical_path failed for {method} {raw_path}: {err}")
+            });
+            assert_eq!(canonical.as_policy_path(), expected_policy);
+            assert_eq!(
+                prepared.operation_scope_path().unwrap().as_policy_path(),
+                expected_policy
+            );
+            assert_eq!(
+                prepared.effects().destructive,
+                expected_destructive,
+                "destructive classification mismatch for {method} {raw_path}"
+            );
+            let admitted = crate::services::execution_permission_dispatch::effect_path(
+                &prepared.path,
+                Some(GENERIC_PROXY_ENDPOINT_ID),
+                None,
+                prepared.literal_path.as_deref(),
+            )
+            .unwrap()
+            .expect("policy-encoded generic MCP path must retain canonical admission identity");
+            assert_eq!(admitted, canonical);
+            assert!(
+                crate::services::execution_permission_dispatch::effect_path(
+                    &format!("{}-tampered", prepared.path),
+                    Some(GENERIC_PROXY_ENDPOINT_ID),
+                    None,
+                    prepared.literal_path.as_deref(),
+                )
+                .is_err(),
+                "mismatched wire and literal paths must be refused"
+            );
+        }
+
+        // Operation scopes + exact input limits must work on policy-encoded generic paths.
+        let rule = crate::services::proxy_authorization::rule_from_endpoint(
+            "GET",
+            "/v4/spreadsheets/{spreadsheetId}/values/{range}",
+            Some(&serde_json::json!([
+                {"name": "spreadsheetId", "in": "path", "required": true},
+                {"name": "range", "in": "path", "required": true, "x-nyxid-path-constraint": "sheets_a1_range"}
+            ])),
+        )
+        .unwrap();
+        let scopes = OperationScopes::from([(
+            "drive-svc".to_string(),
+            AgentOperationScope {
+                revision: 1,
+                catalog_service_id: None,
+                operations: vec![ScopedOperation {
+                    endpoint_id: None,
+                    rule,
+                    inputs: Some(InputRules {
+                        path: BTreeMap::from([(
+                            "range".to_string(),
+                            ValueRule::Exact {
+                                value: serde_json::json!("费用!A1:Q3"),
+                            },
+                        )]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            },
+        )]);
+        let allowed = prepare_proxy_tool_call(
+            &service,
+            &generic,
+            &serde_json::json!({"method": "GET", "path": "/v4/spreadsheets/book/values/费用!A1:Q3"}),
+        )
+        .unwrap();
+        allowed
+            .authorize_agent_operations(&scopes, &service, &generic)
+            .expect("matching literal Chinese range must pass generic operation scope");
+        let denied = prepare_proxy_tool_call(
+            &service,
+            &generic,
+            &serde_json::json!({"method": "GET", "path": "/v4/spreadsheets/book/values/费用!A1:Q4"}),
+        )
+        .unwrap();
+        assert!(
+            denied
+                .authorize_agent_operations(&scopes, &service, &generic)
+                .is_err(),
+            "different range must be refused by generic operation scope"
+        );
+
+        // Caller-supplied percent signs remain refused for literal MCP generic paths.
+        for encoded in [
+            "/v4/spreadsheets/book/values/A1%3AE2",
+            "/v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8!A1:Q3",
+            "/v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+            "/v4/spreadsheets/book/values/A1%253AE2",
+        ] {
+            let Err(err) = prepare_proxy_tool_call(
+                &service,
+                &generic,
+                &serde_json::json!({"method": "GET", "path": encoded}),
+            ) else {
+                panic!("percent-encoded generic MCP path must remain rejected: {encoded}");
+            };
+            assert!(
+                matches!(err, AppError::BadRequest(ref msg) if msg == "Invalid proxy path"),
+                "unexpected error for {encoded}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_proxy_non_policy_encoded_path_preserves_destination_routing() {
+        use crate::models::downstream_service::{
+            ProxyOperationPolicy, ProxyOperationRule, ProxyPathConstraint,
+        };
+        use std::collections::BTreeMap;
+
+        let mut service = make_service("files-svc", "Files", "files-svc", vec![]);
+        service.is_generic_proxy = true;
+        service.proxy_operation_policy = None;
+        let generic = build_generic_proxy_endpoint("Files");
+
+        let prepared = prepare_proxy_tool_call(
+            &service,
+            &generic,
+            &serde_json::json!({"method": "GET", "path": "/v1/files/a%20b"}),
+        )
+        .expect("non-policy generic proxy call with %20 should prepare");
+        assert_eq!(prepared.path, "v1/files/a%20b");
+        assert!(prepared.literal_path.is_none());
+
+        let mut downstream = crate::models::downstream_service::test_helpers::dummy_service();
+        downstream.auth_method = "bearer".into();
+        downstream.base_url = "https://api.example.test".into();
+        downstream.destination_targets =
+            BTreeMap::from([("files".into(), "https://files.example.test".into())]);
+        downstream.proxy_operation_policy = Some(ProxyOperationPolicy {
+            rules: vec![ProxyOperationRule {
+                method: "GET".into(),
+                target_id: Some("files".into()),
+                path_template: "/v1/files/{path}".into(),
+                path_parameter_constraints: BTreeMap::from([(
+                    "path".into(),
+                    ProxyPathConstraint::MultiSegment,
+                )]),
+            }],
+        });
+
+        let mut target = proxy_service::ProxyTarget {
+            apex_binding: None,
+            catalog_is_public: false,
+            catalog_slug: None,
+            execution_request: None,
+            execution_permission: None,
+            credential_deferred: false,
+            workspace_destinations_pending: false,
+            target_id: None,
+            base_url: downstream.base_url.clone(),
+            auth_method: downstream.auth_method.clone(),
+            auth_key_name: downstream.auth_key_name.clone(),
+            credential: Default::default(),
+            service: downstream,
+            catalog_default_headers: Default::default(),
+            user_service_default_headers: Vec::new(),
+            ws_frame_injections: Vec::new(),
+            connection_id: None,
+        };
+
+        prepared
+            .resolve_destination(&mut target)
+            .expect("non-policy generic MCP call with %20 must resolve destination");
+        assert_eq!(target.target_id.as_deref(), Some("files"));
+        assert_eq!(target.base_url, "https://files.example.test");
+        prepared
+            .validate_destination(&target)
+            .expect("non-policy generic MCP call with %20 must validate destination");
+    }
+
+    #[test]
+    fn typed_sheets_mcp_handles_colons_quoted_and_utf8_ranges() {
+        use crate::services::google_workspace::GoogleProduct;
+
+        let mut service = make_service("drive-svc", "Google Drive", "api-google-drive", vec![]);
+        service.proxy_operation_policy = Some(GoogleProduct::Drive.operation_policy().unwrap());
+
+        let get_ep = google_editor_endpoint("api-google-drive", "sheets_get_values");
+        for (range, expected_wire) in [
+            ("A1:E2", "v4/spreadsheets/book/values/A1%3AE2"),
+            (
+                "费用!A1:Q3",
+                "v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8%21A1%3AQ3",
+            ),
+            ("跟进", "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B"),
+            (
+                "'Sheet'!A1:E2",
+                "v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+            ),
+        ] {
+            let prepared = prepare_proxy_tool_call(
+                &service,
+                &get_ep,
+                &serde_json::json!({"spreadsheetId": "book", "range": range}),
+            )
+            .unwrap_or_else(|err| panic!("sheets_get_values {range}: {err}"));
+            assert_eq!(prepared.path, expected_wire);
+            assert_eq!(
+                prepared.canonical_path().unwrap().as_policy_path(),
+                format!("/v4/spreadsheets/book/values/{range}")
+            );
+        }
+
+        let append_ep = google_editor_endpoint("api-google-drive", "sheets_append_values");
+        for (range, expected_wire) in [
+            (
+                "Sheet1!A1",
+                "v4/spreadsheets/book/values/Sheet1%21A1:append",
+            ),
+            (
+                "跟进",
+                "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append",
+            ),
+        ] {
+            let prepared = prepare_proxy_tool_call(
+                &service,
+                &append_ep,
+                &serde_json::json!({
+                    "spreadsheetId": "book",
+                    "range": range,
+                    "valueInputOption": "RAW",
+                    "body": {"values": [["row"]]}
+                }),
+            )
+            .unwrap_or_else(|err| panic!("sheets_append_values {range}: {err}"));
+            assert_eq!(prepared.path, expected_wire);
+            assert_eq!(
+                prepared.canonical_path().unwrap().as_policy_path(),
+                format!("/v4/spreadsheets/book/values/{range}:append")
+            );
         }
     }
 

@@ -10,7 +10,7 @@ export function SessionRestore({ failed, retrying, onRetry }: {
   return (
     <main className="flex min-h-dvh items-center justify-center bg-background text-foreground" data-session-restore>
       <div className="space-y-4 p-8 text-center">
-        <p role="status">{translateUi(failed ? "Your session cannot be verified right now." : "Loading NyxID…")}</p>
+        <p role={failed ? "alert" : "status"}>{translateUi(failed ? "Your session cannot be verified right now." : "Loading NyxID…")}</p>
         {failed && <Button disabled={retrying} onClick={onRetry}>{translateUi("Try again")}</Button>}
       </div>
     </main>
