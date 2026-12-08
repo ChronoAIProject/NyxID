@@ -83,7 +83,7 @@ def metadata():
     }
 
 
-def run(label, command, interval=30, cancellation_grace=10):
+def run(label, command, interval=30, cancellation_grace=10, health_check=None, health_interval=5):
     started = time.monotonic()
     log = None
     try:
@@ -117,15 +117,39 @@ def run(label, command, interval=30, cancellation_grace=10):
 
     def sample():
         try:
-            emit("resources", **snapshot())
+            data = snapshot()
+            if health_check is not None and hasattr(getattr(health_check, "__self__", None), "resources"):
+                data["test_mongodb"] = health_check.__self__.resources()
+            emit("resources", **data)
         except (OSError, ValueError):
             emit("resources_unavailable")
 
     stop = threading.Event()
+    health_failed = threading.Event()
+
+    def check_health():
+        if health_check is None:
+            return True
+        try:
+            health_check()
+            return True
+        except RuntimeError as error:
+            if not stop.is_set():
+                # Publish failure before logging: printing can block while the
+                # child exits, and the main thread must already see the fault.
+                health_failed.set()
+                emit("dependency_failed", reason=str(error))
+            return False
 
     def monitor():
-        while not stop.wait(interval):
-            sample()
+        next_sample = time.monotonic() + interval
+        period = min(interval, health_interval) if health_check else interval
+        while not stop.wait(period):
+            if not check_health():
+                return
+            if time.monotonic() >= next_sample:
+                sample()
+                next_sample = time.monotonic() + interval
 
     child = None
     received_signal = None
@@ -160,6 +184,9 @@ def run(label, command, interval=30, cancellation_grace=10):
         sample()
         if received_signal is not None:
             return 128 + received_signal
+        if not check_health():
+            emit("exit", exit_code=125)
+            return 125
         try:
             # A separate group lets cancellation reach Cargo's compiler/test children.
             child = subprocess.Popen(command, start_new_session=True)
@@ -177,8 +204,18 @@ def run(label, command, interval=30, cancellation_grace=10):
                 code = child.wait(timeout=.1)
                 break
             except subprocess.TimeoutExpired:
-                if received_signal is not None:
+                if received_signal is not None or health_failed.is_set():
+                    if received_signal is None:
+                        forward(signal.SIGTERM, None)
                     break
+        # Catch database death at the tail of a short suite even if the periodic
+        # probe has not fired yet. The probe itself is bounded by its provider.
+        if received_signal is None and not health_failed.is_set():
+            check_health()
+        # A dependency failure must remain a failure even if the test command
+        # handles TERM by exiting successfully or finishes during the probe.
+        if health_failed.is_set() and received_signal is None:
+            forward(signal.SIGTERM, None)
         if received_signal is not None:
             # Reaping the direct child says nothing about its descendants. They
             # received the same signal and must get the remainder of the grace
@@ -201,7 +238,7 @@ def run(label, command, interval=30, cancellation_grace=10):
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
-            code = 128 + received_signal
+            code = 125 if health_failed.is_set() else 128 + received_signal
         elif code < 0:
             # A child killed independently of wrapper cancellation still fails
             # the step and must not leave its descendants running.
@@ -221,21 +258,43 @@ def run(label, command, interval=30, cancellation_grace=10):
         sample()
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
-        if log is not None:
-            try:
-                log.close()
-            except OSError:
-                pass
+        # A bounded Docker probe may still be completing after join's timeout.
+        # Serialize close with emit and clear the reference so late telemetry
+        # cannot write to a closed stream or affect the command result.
+        with lock:
+            if log is not None:
+                try:
+                    log.close()
+                except OSError:
+                    pass
+                log = None
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mongodb", action="store_true",
+                        help="check the dedicated test MongoDB before and during execution")
     parser.add_argument("label")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if not args.command or not args.label.replace("-", "").replace("_", "").isalnum():
         parser.error("use an alphanumeric phase label and a command")
-    return run(args.label, args.command)
+    health_check = None
+    if args.mongodb:
+        from mongodb_test_runtime import MongoTestRuntime
+        try:
+            port = int(os.environ.get("NYXID_TEST_MONGODB_PORT", "27017"))
+            if not 1 <= port <= 65535:
+                raise ValueError()
+        except ValueError:
+            parser.error("NYXID_TEST_MONGODB_PORT must be an integer in 1..65535")
+        runtime = MongoTestRuntime(
+            container=os.environ.get("NYXID_TEST_MONGODB_CONTAINER", "nyxid-test-mongodb"),
+            port=port,
+        )
+        print("[test-mongodb] " + json.dumps(runtime.preflight()), flush=True)
+        health_check = runtime.check
+    return run(args.label, args.command, health_check=health_check)
 
 
 if __name__ == "__main__":

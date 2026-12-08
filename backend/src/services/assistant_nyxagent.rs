@@ -1512,131 +1512,8 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
     super::generated_artifacts::ensure_indexes(db).await?;
     super::assistant_resource_service::ensure_indexes(db).await?;
     super::assistant_tool_result_service::ensure_indexes(db).await?;
-    let credentials =
-        db.collection::<bson::Document>(crate::models::assistant_agent_credential::COLLECTION_NAME);
-    // Retire legacy per-person keys before lifting the unique owner index.
-    let mut legacy = credentials
-        .find(doc! {"conversation_id": {"$exists": false}})
-        .await?;
-    while let Some(row) = legacy.try_next().await? {
-        if let (Ok(owner), Ok(key)) = (row.get_str("user_id"), row.get_str("api_key_id")) {
-            super::key_service::delete_api_key(db, owner, key)
-                .await
-                .map_err(transactions::abort_transaction)?;
-        }
-        credentials
-            .delete_one(doc! {"_id": row.get("_id").cloned()})
-            .await?;
-    }
-    // Creating the first non-unique index also initializes a fresh collection,
-    // so list_indexes works before any conversation has provisioned a key.
-    credentials
-        .create_index(
-            mongodb::IndexModel::builder()
-                .keys(doc! {"user_id": 1, "last_used_at": -1})
-                .build(),
-        )
-        .await?;
-    let mut indexes = credentials.list_indexes().await?;
-    while let Some(index) = indexes.try_next().await? {
-        if index.keys == doc! {"user_id": 1}
-            && let Some(options) = index.options
-            && options.unique == Some(true)
-            && let Some(name) = options.name
-        {
-            credentials.drop_index(name).await?;
-        }
-    }
+    ensure_authority_indexes(db).await?;
     for (collection, fields, unique) in [
-        (
-            crate::models::assistant_agent_credential::COLLECTION_NAME,
-            doc! {"conversation_id": 1},
-            true,
-        ),
-        (
-            crate::models::assistant_agent_credential::COLLECTION_NAME,
-            doc! {"user_id": 1, "last_used_at": -1},
-            false,
-        ),
-        (
-            crate::models::assistant_agent_credential::COLLECTION_NAME,
-            doc! {"api_key_id": 1},
-            true,
-        ),
-        (
-            crate::models::assistant_acknowledgement::COLLECTION_NAME,
-            doc! {"conversation_id": 1, "status": 1, "created_at": 1},
-            false,
-        ),
-        (
-            crate::models::assistant_acknowledgement::COLLECTION_NAME,
-            doc! {"user_id": 1, "conversation_id": 1, "creation_turn_id": 1},
-            false,
-        ),
-        (
-            crate::models::assistant_acknowledgement::COLLECTION_NAME,
-            doc! {"user_id": 1, "status": 1, "expires_at": 1, "conversation_id": 1},
-            false,
-        ),
-        (
-            crate::models::assistant_acknowledgement::COLLECTION_NAME,
-            doc! {"kind": 1, "decider": 1, "status": 1, "user_id": 1, "requester_agent_id": 1, "_id": 1},
-            false,
-        ),
-        (
-            crate::models::assistant_acknowledgement::COLLECTION_NAME,
-            doc! {"skill_notification_pending": 1, "skill_notification_retry_after": 1, "skill_notification_retry_at": 1, "_id": 1},
-            false,
-        ),
-        (
-            CONVERSATIONS,
-            doc! {"user_id": 1, "updated_at": -1, "_id": -1},
-            false,
-        ),
-        (MESSAGES, doc! {"conversation_id": 1, "seq": 1}, true),
-        // Bounded cross-account analytics scans by message time, never title/updated_at.
-        (MESSAGES, doc! {"created_at": 1, "role": 1}, false),
-        // Late channel delivery reads one exact settled turn, including in
-        // long-lived home threads; never scan the whole transcript per sweep.
-        (
-            MESSAGES,
-            doc! {"conversation_id": 1, "turn_id": 1, "role": 1},
-            false,
-        ),
-        // Legacy saved-result erasure resolves one exact server-authored turn,
-        // including org bots linked to a person's specialist. Bound this read
-        // independently of the historical conversation owner.
-        (MESSAGES, doc! {"turn_id": 1, "role": 1}, false),
-        (
-            CONVERSATIONS,
-            doc! {"user_id": 1, "agent_id": 1, "updated_at": -1},
-            false,
-        ),
-        (
-            CONVERSATIONS,
-            doc! {"active_turn.heartbeat_at": 1, "_id": 1},
-            false,
-        ),
-        (
-            CONVERSATIONS,
-            doc! {"active_turn.restart_offer.due_at": 1, "_id": 1},
-            false,
-        ),
-        (
-            crate::models::assistant_acknowledgement::COLLECTION_NAME,
-            doc! {"user_id": 1, "decider": 1, "status": 1},
-            false,
-        ),
-        (
-            crate::models::assistant_agent::COLLECTION_NAME,
-            doc! {"user_id": 1, "kind": 1, "name": 1},
-            false,
-        ),
-        (
-            crate::models::assistant_agent::COLLECTION_NAME,
-            doc! {"user_id": 1, "destroyed_at": -1, "_id": -1},
-            false,
-        ),
         (
             crate::models::nyxbot_channel::COLLECTION_NAME,
             doc! {"user_id": 1, "channel_bot_id": 1, "created_at": -1, "_id": -1},
@@ -1860,6 +1737,165 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             .create_index(IndexModel::builder().keys(fields).build())
             .await?;
     }
+    // Admitted gateway events (with their encrypted context) and channel bot
+    // setup intents expire on their own.
+    for collection in [
+        crate::models::nyxbot_channel::EVENTS_COLLECTION_NAME,
+        crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME,
+    ] {
+        db.collection::<bson::Document>(collection)
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {"expires_at": 1})
+                    .options(
+                        IndexOptions::builder()
+                            .expire_after(std::time::Duration::from_secs(0))
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+    }
+    Ok(())
+}
+/// Conversation credentials and authority indexes without channel/media setup.
+/// Production startup and scoped execution tests share these exact definitions.
+pub(crate) async fn ensure_authority_indexes(db: &Database) -> mongodb::error::Result<()> {
+    let credentials =
+        db.collection::<bson::Document>(crate::models::assistant_agent_credential::COLLECTION_NAME);
+    // Retire legacy per-person keys before lifting the unique owner index.
+    let mut legacy = credentials
+        .find(doc! {"conversation_id": {"$exists": false}})
+        .await?;
+    while let Some(row) = legacy.try_next().await? {
+        if let (Ok(owner), Ok(key)) = (row.get_str("user_id"), row.get_str("api_key_id")) {
+            super::key_service::delete_api_key(db, owner, key)
+                .await
+                .map_err(transactions::abort_transaction)?;
+        }
+        credentials
+            .delete_one(doc! {"_id": row.get("_id").cloned()})
+            .await?;
+    }
+    // Creating the first non-unique index also initializes a fresh collection,
+    // so list_indexes works before any conversation has provisioned a key.
+    credentials
+        .create_index(
+            mongodb::IndexModel::builder()
+                .keys(doc! {"user_id": 1, "last_used_at": -1})
+                .build(),
+        )
+        .await?;
+    let mut indexes = credentials.list_indexes().await?;
+    while let Some(index) = indexes.try_next().await? {
+        if index.keys == doc! {"user_id": 1}
+            && let Some(options) = index.options
+            && options.unique == Some(true)
+            && let Some(name) = options.name
+        {
+            credentials.drop_index(name).await?;
+        }
+    }
+    for (collection, fields, unique) in [
+        (
+            crate::models::assistant_agent_credential::COLLECTION_NAME,
+            doc! {"conversation_id": 1},
+            true,
+        ),
+        (
+            crate::models::assistant_agent_credential::COLLECTION_NAME,
+            doc! {"user_id": 1, "last_used_at": -1},
+            false,
+        ),
+        (
+            crate::models::assistant_agent_credential::COLLECTION_NAME,
+            doc! {"api_key_id": 1},
+            true,
+        ),
+        (
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+            doc! {"conversation_id": 1, "status": 1, "created_at": 1},
+            false,
+        ),
+        (
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+            doc! {"user_id": 1, "conversation_id": 1, "creation_turn_id": 1},
+            false,
+        ),
+        (
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+            doc! {"user_id": 1, "status": 1, "expires_at": 1, "conversation_id": 1},
+            false,
+        ),
+        (
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+            doc! {"kind": 1, "decider": 1, "status": 1, "user_id": 1, "requester_agent_id": 1, "_id": 1},
+            false,
+        ),
+        (
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+            doc! {"skill_notification_pending": 1, "skill_notification_retry_after": 1, "skill_notification_retry_at": 1, "_id": 1},
+            false,
+        ),
+        (
+            CONVERSATIONS,
+            doc! {"user_id": 1, "updated_at": -1, "_id": -1},
+            false,
+        ),
+        (MESSAGES, doc! {"conversation_id": 1, "seq": 1}, true),
+        // Bounded cross-account analytics scans by message time, never title/updated_at.
+        (MESSAGES, doc! {"created_at": 1, "role": 1}, false),
+        // Late channel delivery reads one exact settled turn, including in
+        // long-lived home threads; never scan the whole transcript per sweep.
+        (
+            MESSAGES,
+            doc! {"conversation_id": 1, "turn_id": 1, "role": 1},
+            false,
+        ),
+        // Legacy saved-result erasure resolves one exact server-authored turn,
+        // including org bots linked to a person's specialist. Bound this read
+        // independently of the historical conversation owner.
+        (MESSAGES, doc! {"turn_id": 1, "role": 1}, false),
+        (
+            CONVERSATIONS,
+            doc! {"user_id": 1, "agent_id": 1, "updated_at": -1},
+            false,
+        ),
+        (
+            CONVERSATIONS,
+            doc! {"active_turn.heartbeat_at": 1, "_id": 1},
+            false,
+        ),
+        (
+            CONVERSATIONS,
+            doc! {"active_turn.restart_offer.due_at": 1, "_id": 1},
+            false,
+        ),
+        (
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+            doc! {"user_id": 1, "decider": 1, "status": 1},
+            false,
+        ),
+        (
+            crate::models::assistant_agent::COLLECTION_NAME,
+            doc! {"user_id": 1, "kind": 1, "name": 1},
+            false,
+        ),
+        (
+            crate::models::assistant_agent::COLLECTION_NAME,
+            doc! {"user_id": 1, "destroyed_at": -1, "_id": -1},
+            false,
+        ),
+    ] {
+        db.collection::<bson::Document>(collection)
+            .create_index(
+                IndexModel::builder()
+                    .keys(fields)
+                    .options(IndexOptions::builder().unique(unique).build())
+                    .build(),
+            )
+            .await?;
+    }
     db.collection::<bson::Document>(MESSAGES).create_index(
         IndexModel::builder().keys(doc! {"retained_completion.handoff.available_at":1,"_id":1})
             .options(IndexOptions::builder().name("assistant_completion_handoff_pending".to_owned())
@@ -1942,27 +1978,9 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                 .build(),
         )
         .await?;
-    // Admitted gateway events (with their encrypted context) and channel bot
-    // setup intents expire on their own.
-    for collection in [
-        crate::models::nyxbot_channel::EVENTS_COLLECTION_NAME,
-        crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME,
-    ] {
-        db.collection::<bson::Document>(collection)
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! {"expires_at": 1})
-                    .options(
-                        IndexOptions::builder()
-                            .expire_after(std::time::Duration::from_secs(0))
-                            .build(),
-                    )
-                    .build(),
-            )
-            .await?;
-    }
     Ok(())
 }
+
 fn not_found() -> AppError {
     AppError::NotFound("Conversation not found".into())
 }

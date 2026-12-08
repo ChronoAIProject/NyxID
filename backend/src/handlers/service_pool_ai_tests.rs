@@ -14,7 +14,7 @@ use crate::models::downstream_service::{InferenceWireProtocol, ServiceInference}
 use crate::models::user::UserType;
 use crate::services::billing::{BillingIngress, route_inventory::BillingRoutePolicy};
 use crate::test_utils::{
-    connect_transaction_test_database, test_app_state, test_auth_user,
+    connect_service_pool_test_database, test_app_state, test_auth_user,
     test_auto_connected_catalog_service, test_user, test_user_endpoint, test_user_service,
 };
 use crate::{AppState, mw::auth::AuthUser};
@@ -40,8 +40,7 @@ fn anthropic_text_response() -> Value {
 }
 
 async fn fixture(label: &str, backup: ResponseTemplate) -> Fixture {
-    let db = connect_transaction_test_database(label).await;
-    crate::db::ensure_indexes(&db).await.unwrap();
+    let db = connect_service_pool_test_database(label).await;
     let owner = Uuid::new_v4().to_string();
     db.collection::<crate::models::user::User>("users")
         .insert_one(test_user(&owner, UserType::Person))

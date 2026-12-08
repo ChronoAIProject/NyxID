@@ -10426,6 +10426,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_provider_oauth2_stores_urls_and_scopes() {
+        // Stored URL metadata only; public IP literals keep validation independent of DNS.
         let Some(db) = connect_test_database("provider_ext_oauth_create").await else {
             return;
         };
@@ -10440,9 +10441,9 @@ mod tests {
             "user",
             "client_secret_post",
             Some(super::OAuthProviderInput {
-                authorization_url: "https://auth.example.com/authorize".to_string(),
-                token_url: "https://auth.example.com/token".to_string(),
-                revocation_url: Some("https://example.com/revoke".to_string()),
+                authorization_url: "https://93.184.216.34/authorize".to_string(),
+                token_url: "https://93.184.216.34/token".to_string(),
+                revocation_url: Some("https://93.184.216.34/revoke".to_string()),
                 default_scopes: Some(vec!["openid".to_string(), "profile".to_string()]),
                 client_id: Some("test-client".to_string()),
                 client_secret: Some("test-secret".to_string()),
@@ -10463,7 +10464,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             created.authorization_url.as_deref(),
-            Some("https://auth.example.com/authorize")
+            Some("https://93.184.216.34/authorize")
         );
         assert!(created.supports_pkce);
         assert!(created.client_id_encrypted.is_some());
@@ -11473,6 +11474,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_provider_updates_oauth_urls() {
+        // Stored URL metadata only; public IP literals keep validation independent of DNS.
         let Some(db) = connect_test_database("prov_svc_upd_urls").await else {
             eprintln!("skipping: no MongoDB");
             return;
@@ -11488,8 +11490,8 @@ mod tests {
             "user",
             "client_secret_post",
             Some(super::OAuthProviderInput {
-                authorization_url: "https://old.example.com/auth".to_string(),
-                token_url: "https://old.example.com/token".to_string(),
+                authorization_url: "https://93.184.216.34/auth".to_string(),
+                token_url: "https://93.184.216.34/token".to_string(),
                 revocation_url: None,
                 default_scopes: None,
                 client_id: None,
@@ -11525,23 +11527,23 @@ mod tests {
                 name: None,
                 description: None,
                 is_active: None,
-                authorization_url: Some("https://new.example.com/auth".to_string()),
-                token_url: Some("https://new.example.com/token".to_string()),
-                revocation_url: Some("https://example.com/revoke".to_string()),
+                authorization_url: Some("https://93.184.216.35/auth".to_string()),
+                token_url: Some("https://93.184.216.35/token".to_string()),
+                revocation_url: Some("https://93.184.216.34/revoke".to_string()),
                 revocation: None,
                 default_scopes: Some(vec!["email".to_string()]),
                 client_id: None,
                 client_secret: None,
                 supports_pkce: Some(true),
                 authorization_nonce_required: None,
-                device_code_url: Some("https://new.example.com/device".to_string()),
-                device_token_url: Some("https://new.example.com/devtoken".to_string()),
-                device_verification_url: Some("https://new.example.com/verify".to_string()),
-                hosted_callback_url: Some("https://new.example.com/callback".to_string()),
+                device_code_url: Some("https://93.184.216.35/device".to_string()),
+                device_token_url: Some("https://93.184.216.35/devtoken".to_string()),
+                device_verification_url: Some("https://93.184.216.35/verify".to_string()),
+                hosted_callback_url: Some("https://93.184.216.35/callback".to_string()),
                 api_key_instructions: Some("new instructions".to_string()),
-                api_key_url: Some("https://new.example.com/keys".to_string()),
-                icon_url: Some("https://new.example.com/icon.png".to_string()),
-                documentation_url: Some("https://new.example.com/docs".to_string()),
+                api_key_url: Some("https://93.184.216.35/keys".to_string()),
+                icon_url: Some("https://93.184.216.35/icon.png".to_string()),
+                documentation_url: Some("https://93.184.216.35/docs".to_string()),
                 credential_mode: Some("both".to_string()),
                 token_endpoint_auth_method: Some("client_secret_basic".to_string()),
                 token_request_encoding: None,
@@ -11561,33 +11563,33 @@ mod tests {
 
         assert_eq!(
             updated.authorization_url.as_deref(),
-            Some("https://new.example.com/auth")
+            Some("https://93.184.216.35/auth")
         );
         assert_eq!(
             updated.token_url.as_deref(),
-            Some("https://new.example.com/token")
+            Some("https://93.184.216.35/token")
         );
         assert_eq!(
             updated.revocation_url.as_deref(),
-            Some("https://example.com/revoke")
+            Some("https://93.184.216.34/revoke")
         );
         assert_eq!(updated.default_scopes, Some(vec!["email".to_string()]));
         assert!(updated.supports_pkce);
         assert_eq!(
             updated.device_code_url.as_deref(),
-            Some("https://new.example.com/device")
+            Some("https://93.184.216.35/device")
         );
         assert_eq!(
             updated.device_token_url.as_deref(),
-            Some("https://new.example.com/devtoken")
+            Some("https://93.184.216.35/devtoken")
         );
         assert_eq!(
             updated.device_verification_url.as_deref(),
-            Some("https://new.example.com/verify")
+            Some("https://93.184.216.35/verify")
         );
         assert_eq!(
             updated.hosted_callback_url.as_deref(),
-            Some("https://new.example.com/callback")
+            Some("https://93.184.216.35/callback")
         );
         assert_eq!(
             updated.api_key_instructions.as_deref(),
@@ -11595,15 +11597,15 @@ mod tests {
         );
         assert_eq!(
             updated.api_key_url.as_deref(),
-            Some("https://new.example.com/keys")
+            Some("https://93.184.216.35/keys")
         );
         assert_eq!(
             updated.icon_url.as_deref(),
-            Some("https://new.example.com/icon.png")
+            Some("https://93.184.216.35/icon.png")
         );
         assert_eq!(
             updated.documentation_url.as_deref(),
-            Some("https://new.example.com/docs")
+            Some("https://93.184.216.35/docs")
         );
         assert_eq!(updated.credential_mode, "both");
         assert_eq!(updated.token_endpoint_auth_method, "client_secret_basic");
@@ -11991,6 +11993,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_provider_normalizes_structured_and_legacy_revocation() {
+        // Stored URL metadata only; public IP literals keep validation independent of DNS.
         let Some(db) = connect_test_database("prov_svc_revocation_create").await else {
             eprintln!("skipping: no MongoDB");
             return;
@@ -12003,7 +12006,7 @@ mod tests {
                 effect_scope: None,
                 request_encoding: "form".to_string(),
                 style: "rfc7009".to_string(),
-                url: "https://example.com/revoke-rfc7009".to_string(),
+                url: "https://93.184.216.34/revoke-rfc7009".to_string(),
                 auth: "post".to_string(),
                 revokes_grant: false,
             }),
@@ -12011,21 +12014,21 @@ mod tests {
         .await;
         assert_eq!(
             rfc7009.revocation_url.as_deref(),
-            Some("https://example.com/revoke-rfc7009")
+            Some("https://93.184.216.34/revoke-rfc7009")
         );
         assert_eq!(rfc7009.revocation.as_ref().unwrap().auth, "post");
         assert_eq!(rfc7009.revocation_seed_version, 1);
 
         let vendor = create_oauth_provider_with_revocation(
             &db,
-            Some("https://example.com/deprecated-alias"),
+            Some("https://93.184.216.34/deprecated-alias"),
             Some(RevocationConfig {
                 effect_scope: Some(
                     crate::models::provider_config::RevocationEffectScope::RequestScoped,
                 ),
                 request_encoding: "form".to_string(),
                 style: "github".to_string(),
-                url: "https://api.github.com/applications".to_string(),
+                url: "https://93.184.216.34/applications".to_string(),
                 auth: "inherit".to_string(),
                 revokes_grant: true,
             }),
@@ -12037,7 +12040,7 @@ mod tests {
 
         let legacy = create_oauth_provider_with_revocation(
             &db,
-            Some("https://example.com/revoke-legacy"),
+            Some("https://93.184.216.34/revoke-legacy"),
             None,
         )
         .await;
@@ -12051,6 +12054,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_provider_keeps_revocation_alias_coherent() {
+        // Stored URL metadata only; public IP literals keep validation independent of DNS.
         let Some(db) = connect_test_database("prov_svc_revocation_update").await else {
             eprintln!("skipping: no MongoDB");
             return;
@@ -12058,12 +12062,12 @@ mod tests {
         let enc = test_encryption_keys();
         let mut provider =
             make_test_provider(&format!("revocation-update-{}", Uuid::new_v4()), "oauth2");
-        provider.revocation_url = Some("https://example.com/original".to_string());
+        provider.revocation_url = Some("https://93.184.216.34/original".to_string());
         provider.revocation = Some(RevocationConfig {
             effect_scope: None,
             request_encoding: "form".to_string(),
             style: "rfc7009".to_string(),
-            url: "https://example.com/original".to_string(),
+            url: "https://93.184.216.34/original".to_string(),
             auth: "inherit".to_string(),
             revokes_grant: false,
         });
@@ -12096,7 +12100,7 @@ mod tests {
                     effect_scope: None,
                     request_encoding: "form".to_string(),
                     style: "github".to_string(),
-                    url: "https://api.github.com/applications".to_string(),
+                    url: "https://93.184.216.34/applications".to_string(),
                     auth: "basic".to_string(),
                     revokes_grant: true,
                 })),
@@ -12118,7 +12122,7 @@ mod tests {
                     effect_scope: None,
                     request_encoding: "form".to_string(),
                     style: "rfc7009".to_string(),
-                    url: "https://example.com/new-rfc7009".to_string(),
+                    url: "https://93.184.216.34/new-rfc7009".to_string(),
                     auth: "none".to_string(),
                     revokes_grant: false,
                 })),
@@ -12129,7 +12133,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             rfc7009.revocation_url.as_deref(),
-            Some("https://example.com/new-rfc7009")
+            Some("https://93.184.216.34/new-rfc7009")
         );
         assert_eq!(rfc7009.revocation.as_ref().unwrap().auth, "none");
 
@@ -12153,7 +12157,7 @@ mod tests {
             &enc,
             &provider.id,
             super::ProviderUpdateInput {
-                revocation_url: Some("https://example.com/legacy-update".to_string()),
+                revocation_url: Some("https://93.184.216.34/legacy-update".to_string()),
                 ..Default::default()
             },
         )

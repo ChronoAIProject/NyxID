@@ -152,7 +152,7 @@ jobs:
         run: bash .github/scripts/start-test-mongodb.sh
       - name: Billing route coverage smoke
         run: >-
-          python3 .github/scripts/ci_resources.py billing-smoke
+          python3 .github/scripts/ci_resources.py --mongodb billing-smoke
           cargo nextest run --archive-file backend-tests.tar.zst
           --workspace-remap "$GITHUB_WORKSPACE" --profile ci --no-capture
           --no-tests=fail -E 'test(=billing_integration_tests::billing_route_coverage_smoke)'
@@ -195,6 +195,11 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ inputs.coverage && 'backend-coverage-build' || 'backend-test-build' }}-archive
+      - name: Discard reports from earlier executions
+        # An extracted archive, cache or failed setup must never supply evidence
+        # for this run. Do this before launching either nextest command.
+        run: |
+          rm -f target/nextest/ci/junit.xml shard-evidence/junit.xml
       - name: Start transaction-capable MongoDB
         run: bash .github/scripts/start-test-mongodb.sh
       # Keep the current num-cpus budget and exclusive-test overrides. Each
@@ -203,7 +208,7 @@ jobs:
         id: ordinary-tests
         if: '!inputs.coverage'
         run: >-
-          python3 .github/scripts/ci_resources.py backend-test
+          python3 .github/scripts/ci_resources.py --mongodb backend-test
           cargo nextest run --archive-file backend-tests.tar.zst
           --workspace-remap "$GITHUB_WORKSPACE" --profile ci
           --partition hash:${{ matrix.shard }}/$SHARD_COUNT --test-threads num-cpus
@@ -214,7 +219,7 @@ jobs:
           # Pinned nextest requires this extraction destination to exist on a
           # fresh runner; archive execution must not depend on a prior build.
           mkdir -p target/llvm-cov-target
-          python3 .github/scripts/ci_resources.py coverage-test \
+          python3 .github/scripts/ci_resources.py --mongodb coverage-test \
             cargo llvm-cov nextest --archive-file backend-tests.tar.zst \
             --workspace-remap "$GITHUB_WORKSPACE" --profile ci \
             --partition hash:${{ matrix.shard }}/$SHARD_COUNT --test-threads num-cpus --no-report
@@ -228,6 +233,10 @@ jobs:
           TEST_OUTCOME: ${{ inputs.coverage && steps.coverage-tests.outcome || steps.ordinary-tests.outcome }}
         run: |
           mkdir -p shard-evidence
+          case "$TEST_OUTCOME" in
+            success|failure|cancelled) ;;
+            *) echo 'Tests did not execute; no shard evidence to stage.'; exit 0 ;;
+          esac
           if [ ! -f target/nextest/ci/junit.xml ]; then
             if [ "$TEST_OUTCOME" = success ]; then
               echo '::error::Successful nextest run did not produce junit.xml'

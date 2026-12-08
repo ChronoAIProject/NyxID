@@ -1,0 +1,165 @@
+# Backend test execution and fixture cost
+
+Backend integration tests use real MongoDB 8.0 replica sets for transactions,
+CAS, unique/partial/TTL indexes, leases, revocation, recovery and query plans.
+Docker is the default local entry point; installing MongoDB or mongosh on the
+host is not required. Each fixture still receives a fresh database and its own
+runtime-safe client. A fast selection is evidence only for that selection, not
+a substitute for the complete CI gate.
+
+## Docker entry points
+
+Install the repository's Rust toolchain and `cargo-nextest` (CI pins 0.9.146),
+start Docker, and run from the repository root:
+
+```sh
+# Service-pool HTTP, billing, inspection, assistant-policy and AI routes.
+python3 scripts/backend-tests.py --tier pool
+
+# Complete startup/index-upgrade/concurrency tests and scoped-schema parity.
+python3 scripts/backend-tests.py --tier schema
+
+# Representative export volume and indexed query-plan assertions.
+python3 scripts/backend-tests.py --tier capacity
+
+# Complete ordinary backend suite. CI remains the preferred isolated full run.
+python3 scripts/backend-tests.py --tier full
+
+# Explicit domain selection; output records the exact expression and identities.
+python3 scripts/backend-tests.py --filter 'test(services::job_health::tests::)'
+```
+
+The helper compiles before starting MongoDB, then creates an owned, disk-backed
+Docker container using the CI-pinned MongoDB image. `--image` supports another
+explicit MongoDB 8.0 image; the actual server version/configuration is recorded.
+The container listens on and advertises its published host port, including for
+tests exercising replica discovery. Journaling and transactions remain enabled.
+`--test-threads` defaults to two; this bounds concurrent local fixture churn
+without changing test identities. The helper removes only its own container and
+anonymous volumes after preserving diagnostics. It never stops another project
+container. Disk-backed storage avoids assuming an 8 GiB tmpfs fits Docker Desktop;
+check both the Docker VM's backing disk and the host's disk.
+
+An existing **disposable test** container can be selected with
+`--container NAME --port PORT`, provided mongod listens on and the replica set
+advertises that same published port. It remains running afterwards. Tests can
+also be invoked directly with `NYXID_TEST_DATABASE_URL` for an independently
+managed replica set, including optional native MongoDB. That direct invocation
+does not get the helper's Docker health monitor. Do not point either entry at
+production or a shared application database.
+
+The ordinary suite still runs the same nonignored tests. No test has been moved
+to the capacity tier or newly ignored. Pure validation/serialization/path tests
+continue using the existing lightweight fixtures. Domain selection does not
+change the test implementations or remove their database assertions.
+
+## Comparable full/scoped measurements
+
+```sh
+python3 scripts/backend-tests.py --benchmark --tier pool \
+  --test-threads 2 --output /tmp/nyxid-pool-cost-new
+
+# Reuse exactly the executables from a CI build, without recompiling:
+python3 scripts/backend-tests.py --benchmark --archive-file backend-tests.tar.zst \
+  --output /tmp/nyxid-pool-archive-cost-new
+```
+
+The output directory must be new. Both modes use the same compiled code, filter,
+nextest profile and identity manifest. `NYXID_TEST_POOL_SCHEMA=full` selects the
+previous full-site fixture initialization; `scoped` is the normal default. Only
+test builds have this switch. Each measurement mode gets a fresh owned MongoDB
+container and data volume so the scoped RSS/FD peak cannot inherit the full-site
+run's files/cache. Repeat the comparison on the same otherwise idle machine to
+assess variance. Compilation is outside the measured test wall time.
+
+Evidence includes:
+
+- `inventory.json`, `identities.json` and an identity SHA-256. Fresh JUnit must
+  contain every selected ordinary identity exactly once, with no missing,
+  duplicate, skipped or failing result. Existing default-ignored tests remain
+  visible in the raw inventory. Every retry is counted, including flaky errors.
+- `full.xml` / `scoped.xml`, untruncated nextest logs and `results.json`. Fixture
+  records separate connection, schema initialization, total setup and diagnostic
+  inventory time; diagnostic listIndexes calls are outside measured setup.
+  The residual test time includes upstream preparation, business assertions and
+  teardown, and is not a pure assertion CPU measurement.
+- Per-mode preflight and resource JSONL: host RAM/swap/disk/FD limits, separately
+  identified Docker VM RAM and container limits, actual MongoDB version,
+  WiredTiger cache and snapshot-history configuration; sampled mongod RSS,
+  high-water RSS, swap and open FDs. Five-second health checks and 30-second
+  resource samples have bounded subprocess timeouts. Very short peaks can be
+  missed; resource samples are observations, not allocator/leak attribution.
+- Per-mode raw MongoDB logs. Collection creation and completed index-build event
+  counts include only `nyxid_test_*` namespaces. These event counts differ from
+  the index definitions inventoried immediately after fixture initialization.
+
+The issue #3342 targets are at least 70% fewer index-build events and at least
+40% less fixture setup time. The schema parity test also requires 70% fewer
+installed index definitions. Record actual results rather than treating either
+source counts or passing behavior as a performance measurement.
+
+## Service-pool schema dependencies
+
+Production startup retains the complete initializer, including migrations. The
+scoped helper composes the same production functions in `backend/src/db/schema.rs`:
+
+| Domain | Execution dependency |
+| --- | --- |
+| Users, Agent Keys, organization authorization | Actor identity, active keys and owner/member scope |
+| Catalog, providers, connections and pools | Endpoint resolution, credentials, routing/failover and member health |
+| Catalog grants, operation authority, roles/groups | Live grants and per-operation admission |
+| Approvals | Pending-request deduplication and expiring grants |
+| Audit and security effect intents | Chained request audits and transactional authority mutations |
+| Billing | Metering, exact reservations, wallet/grant/allowance funding, ledger and recovery |
+| Nodes | Node bindings and authority checks exercised by pool tests |
+| Assistant execution and NyxAgent authority | Conversation-bound credentials, acknowledgements and assistant policy |
+| Feature flags, coordination and service concurrency | Live policy, fences and concurrency admission |
+
+The NyxAgent authority helper excludes recursive channel/media/voice initialization;
+the full initializer still includes it. Billing retains the complete extracted
+financial domain rather than selecting only successful test paths. Fresh fixture
+databases are preserved inside scenario loops; their mutable data is never shared
+across concurrent tests or Tokio runtimes.
+
+`db::schema::tests` compares each scoped index against full production startup,
+including key order and all options, checks idempotence and excludes unrelated
+domains. It exercises real E11000 partial uniqueness for user email, active service
+slugs and pending approvals, an eight-way pool unique-key race, transaction abort,
+TTL definitions and fixture isolation. Existing startup, migration/index upgrade
+and concurrent startup tests retain full initialization.
+
+## CI depth and infrastructure failures
+
+The ordinary and coverage lanes in `backend-tests.yml` still compile one archive
+and run eight isolated shards, then verify complete identities and coverage.
+Related Rust changes run schema/constraint/race tests through that ordinary gate;
+representative 50,000-message query-plan coverage remains there as well. `dev`
+pushes and release/main gates retain the complete suite under the existing path
+selection described in [CI_PERFORMANCE.md](CI_PERFORMANCE.md).
+
+`Backend Fixture Cost` is an additional manual/weekly workflow. It first runs
+the complete ordinary suite, then reuses the same archive for the full/scoped
+measurement and retains evidence for 30 days. Run it before releases that change
+fixture initialization, domain index dependencies or database lifecycle behavior.
+It does not replace or weaken the regular correctness or coverage gate.
+
+`ci_resources.py --mongodb` checks the dedicated Docker database before launching
+and throughout billing smoke, ordinary and coverage execution. If Docker probes
+fail, the replica loses primary status or the container exits, it stops the whole
+test process group and returns infrastructure code 125, even if a TERM handler
+exits zero. JUnit from earlier runs is removed before database startup, and jobs
+that never executed cannot stage it. Raw logs remain diagnostic evidence; absent
+or incomplete execution is never reported as a passing suite.
+
+An OOMKilled container is evidence about that container. VM/global OOM requires VM
+kernel evidence. Disk-full and FD pressure are different conditions; absent errno
+or kernel evidence, sampled high RSS/FD values alone do not prove a leak or EMFILE.
+Use the preflight, periodic resources and raw server logs together. Logical
+dropDatabase completion does not promise immediate WiredTiger physical reclamation.
+
+Ordinary URL metadata tests use public IP literals or owned mocks instead of live
+`example.com` DNS. Private/reserved destinations remain rejected by production
+SSRF policy. PDF tests require `pdftoppm`; the Linux dependency installer supplies
+it, and local users can set `--pdf-renderer /absolute/path/to/pdftoppm` (validated
+before execution). An unavailable renderer or replica is an environment failure,
+not a product regression or a reason to remove business assertions.

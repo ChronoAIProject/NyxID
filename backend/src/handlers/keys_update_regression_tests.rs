@@ -615,6 +615,7 @@ async fn node_endpoint_2126_detached_legacy_key_cannot_enable_unconfirmed_fallba
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keys_2098_direct_url_put_returns_its_commit_after_competing_write_and_read_failure() {
+    // Stored URL metadata only; public IP literals keep validation independent of DNS.
     use mongodb::event::{EventHandler, command::CommandEvent};
     use std::sync::Mutex;
     use std::time::Duration;
@@ -653,8 +654,8 @@ async fn keys_2098_direct_url_put_returns_its_commit_after_competing_write_and_r
         &token,
         Some(json!({
             "slug":"commit-snapshot", "label":"Commit snapshot", "auth_method":"bearer",
-            "credential":"fixture-secret", "endpoint_url":"https://example.com/start",
-            "openapi_spec_url":"https://example.com/openapi.json",
+            "credential":"fixture-secret", "endpoint_url":"https://93.184.216.34/start",
+            "openapi_spec_url":"https://93.184.216.34/openapi.json",
         })),
     )
     .await;
@@ -678,7 +679,7 @@ async fn keys_2098_direct_url_put_returns_its_commit_after_competing_write_and_r
                 &path,
                 &token,
                 Some(json!({
-                    "endpoint_url":"https://example.com/committed",
+                    "endpoint_url":"https://93.184.216.34/committed",
                 })),
             )
             .await
@@ -696,13 +697,13 @@ async fn keys_2098_direct_url_put_returns_its_commit_after_competing_write_and_r
             .unwrap();
         assert_eq!(
             saved.get_str("url").unwrap(),
-            "https://example.com/committed"
+            "https://93.184.216.34/committed"
         );
         endpoints
             .update_one(
                 doc! {"_id":endpoint},
                 doc! {"$set":{
-                    "url":"https://example.com/competing",
+                    "url":"https://93.184.216.34/competing",
                 }},
             )
             .await
@@ -718,7 +719,7 @@ async fn keys_2098_direct_url_put_returns_its_commit_after_competing_write_and_r
     observe.await;
     let (status, response) = put.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["endpoint_url"], "https://example.com/committed");
+    assert_eq!(response["endpoint_url"], "https://93.184.216.34/committed");
     assert_eq!(response["id"], id);
     assert_eq!(response["proxy_url"], created["proxy_url"]);
     assert_eq!(response["proxy_url_slug"], created["proxy_url_slug"]);
@@ -730,6 +731,7 @@ async fn keys_2098_direct_url_put_returns_its_commit_after_competing_write_and_r
 
 #[tokio::test]
 async fn keys_2098_prepared_edit_rejects_deleted_connection_and_stale_endpoint() {
+    // Stored URL metadata only; public IP literals keep validation independent of DNS.
     use crate::services::node_target_service::Migration;
     let db = test_utils::connect_transaction_test_database("keys_2098_stale_commit").await;
     let state = test_utils::test_app_state(db.clone());
@@ -746,7 +748,7 @@ async fn keys_2098_prepared_edit_rejects_deleted_connection_and_stale_endpoint()
         &token,
         Some(json!({
             "slug":"prepared-edit", "label":"Prepared edit", "auth_method":"bearer",
-            "credential":"fixture-secret", "endpoint_url":"https://example.com/start",
+            "credential":"fixture-secret", "endpoint_url":"https://93.184.216.34/start",
         })),
     )
     .await;
@@ -757,7 +759,7 @@ async fn keys_2098_prepared_edit_rejects_deleted_connection_and_stale_endpoint()
     let endpoints = db.collection::<bson::Document>(USER_ENDPOINTS);
     for deleted in [false, true] {
         let migration =
-            Migration::prepare(&db, &owner, &owner, endpoint, "https://example.com/stale")
+            Migration::prepare(&db, &owner, &owner, endpoint, "https://93.184.216.34/stale")
                 .await
                 .unwrap();
         let expected = if deleted {
@@ -768,18 +770,18 @@ async fn keys_2098_prepared_edit_rejects_deleted_connection_and_stale_endpoint()
                 )
                 .await
                 .unwrap();
-            "https://example.com/competing"
+            "https://93.184.216.34/competing"
         } else {
             endpoints
                 .update_one(
                     doc! {"_id":endpoint},
                     doc! {"$set":{
-                        "url":"https://example.com/competing",
+                        "url":"https://93.184.216.34/competing",
                     }},
                 )
                 .await
                 .unwrap();
-            "https://example.com/competing"
+            "https://93.184.216.34/competing"
         };
         assert!(matches!(
             migration.commit_for_connection(&db, id, version).await,
