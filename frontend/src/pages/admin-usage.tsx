@@ -112,31 +112,45 @@ function LiveAnalytics({
 }) {
   useUiTranslation();
   const user = useAuthStore((state) => state.user);
+  const canReadNyxbot = canReadAdminUsage(user);
   const query = useUsageWorkspace(user?.id ?? "");
-  if (query.isPending || query.isFetching)
+  if (!query.data)
     return (
-      <div className="space-y-4">
-        <Skeleton className="h-20" />
-        <Skeleton className="h-96" />
+      <div className="space-y-5 pb-6">
+        <UsageHeader />
+        <Tabs value={tab} onValueChange={(value) => onTabChange(value as UsageTab)}>
+          <UsageTabList canReadNyxbot={canReadNyxbot} />
+          <TabsContent value={tab} className="mt-6">
+            {query.isPending ? (
+              <Skeleton className="h-96" />
+            ) : (
+              <ErrorBanner
+                message={translateUi("Could not load your analytics workspace.")}
+                onRetry={() => void query.refetch()}
+              />
+            )}
+          </TabsContent>
+        </Tabs>
       </div>
     );
-  if (query.isError)
-    return (
-      <ErrorBanner
-        message={translateUi("Could not load your analytics workspace.")}
-        onRetry={() => void query.refetch()}
-      />
-    );
   return (
-    <AnalyticsWorkspace
-      key={user?.id}
-      initial={query.data}
-      userId={user?.id ?? ""}
-      editable={user?.role === "admin" || user?.is_admin === true}
-      tab={tab}
-      onTabChange={onTabChange}
-      preloadSearch={preloadSearch}
-    />
+    <>
+      {query.isError && (
+        <ErrorBanner
+          message={translateUi("Could not load your analytics workspace.")}
+          onRetry={() => void query.refetch()}
+        />
+      )}
+      <AnalyticsWorkspace
+        key={user?.id}
+        initial={query.data}
+        userId={user?.id ?? ""}
+        editable={user?.role === "admin" || user?.is_admin === true}
+        tab={tab}
+        onTabChange={onTabChange}
+        preloadSearch={preloadSearch}
+      />
+    </>
   );
 }
 export function AnalyticsWorkspace({

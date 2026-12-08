@@ -43,6 +43,7 @@ pub struct CreateBotResult {
     pub bot: ChannelBot,
     pub webhook_secret: String,
     pub reused: bool,
+    pub setup_warning: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -253,26 +254,81 @@ pub(crate) async fn create_bot_linked(
         )
         .await?;
     // A tracked request can also create an interactions-only bot. Only a NyxBot
-    // chat setup watch requires Gateway intents before the form is completed.
-    if adapter.platform_id() == "discord"
-        && let Some(claim) = link_claim
-        && db.collection::<bson::Document>(crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME)
-            .find_one(doc! {"user_id": actor_id, "kind": "channel_bot", "status": "pending", "platform":"discord",
-                "connect_link_id": &claim.link.id})
-            .projection(doc! {"_id": 1})
-            .await?.is_some()
-        && !super::nyxbot_gateway_source::message_content_enabled(
-            &claim.link.id, &identity.platform_bot_id, &effective_token
-        ).await.map_err(|_| AppError::ChannelPlatformError("Could not verify the Discord application's Message Content Intent. Try again.".into()))?
-    {
-        return Err(AppError::ValidationError(super::nyxbot_gateway_source::MESSAGE_CONTENT_SETUP.into()));
+    // chat setup watch requires Gateway intents before the form is completed;
+    // regular registration still succeeds and returns a setup warning when off.
+    let mut setup_warning = None;
+    if adapter.platform_id() == "discord" {
+        let watched_chat = if let Some(claim) = link_claim {
+            db.collection::<bson::Document>(crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME)
+                .find_one(doc! {"user_id": actor_id, "kind": "channel_bot", "status": "pending", "platform":"discord",
+                    "connect_link_id": &claim.link.id})
+                .projection(doc! {"_id": 1})
+                .await?
+                .is_some()
+        } else {
+            false
+        };
+        if watched_chat {
+            let link_id = &link_claim.expect("watched link claim").link.id;
+            if !super::nyxbot_gateway_source::message_content_enabled(
+                link_id,
+                &identity.platform_bot_id,
+                &effective_token,
+            )
+            .await
+            .map_err(|_| {
+                AppError::ChannelPlatformError(
+                    "Could not verify the Discord application's Message Content Intent. Try again."
+                        .into(),
+                )
+            })? {
+                return Err(AppError::ValidationError(
+                    super::nyxbot_gateway_source::MESSAGE_CONTENT_SETUP.into(),
+                ));
+            }
+        } else {
+            let checked = {
+                #[cfg(test)]
+                {
+                    let base = link_claim
+                        .and_then(|claim| {
+                            super::nyxbot_gateway_source::TEST_DISCORD_BASES
+                                .lock()
+                                .unwrap()
+                                .get(&claim.link.id)
+                                .cloned()
+                        })
+                        .or_else(|| adapter.test_api_base().map(str::to_owned))
+                        .unwrap_or_else(|| "https://discord.com/api/v10".into());
+                    super::nyxbot_gateway_source::message_content_enabled_at(
+                        &base,
+                        &identity.platform_bot_id,
+                        &effective_token,
+                    )
+                    .await
+                }
+                #[cfg(not(test))]
+                {
+                    super::nyxbot_gateway_source::message_content_enabled_at(
+                        "https://discord.com/api/v10",
+                        &identity.platform_bot_id,
+                        &effective_token,
+                    )
+                    .await
+                }
+            };
+            if matches!(checked, Ok(false)) {
+                setup_warning =
+                    Some(super::nyxbot_gateway_source::MESSAGE_CONTENT_REGISTRATION_WARNING.into());
+            }
+        }
     }
     let label = match label {
         Some(label) => label.to_string(),
         None => default_label(&identity).ok_or_else(label_error)?,
     };
 
-    persist_verified_bot(
+    let mut created = persist_verified_bot(
         db,
         config,
         encryption_keys,
@@ -287,7 +343,9 @@ pub(crate) async fn create_bot_linked(
         None,
         link_claim,
     )
-    .await
+    .await?;
+    created.setup_warning = setup_warning;
+    Ok(created)
 }
 
 /// Label derived from the platform's bot identity, bounded to the API limit.
@@ -353,6 +411,7 @@ pub(crate) async fn persist_verified_bot(
                 bot: existing,
                 webhook_secret: String::new(),
                 reused: true,
+                setup_warning: None,
             });
         }
         return Err(AppError::Conflict(format!(
@@ -539,6 +598,7 @@ pub(crate) async fn persist_verified_bot(
         } else {
             raw_secret
         },
+        setup_warning: None,
         bot,
     })
 }
@@ -704,6 +764,7 @@ pub(crate) async fn create_managed_bot_linked(
             bot: get_bot(db, &created.bot.id).await?,
             webhook_secret: created.webhook_secret,
             reused: created.reused,
+            setup_warning: created.setup_warning,
         });
     }
     let platform =
@@ -764,6 +825,7 @@ pub(crate) async fn create_managed_bot_linked(
         bot: get_bot(db, &created.bot.id).await?,
         webhook_secret: created.webhook_secret,
         reused: created.reused,
+        setup_warning: created.setup_warning,
     })
 }
 

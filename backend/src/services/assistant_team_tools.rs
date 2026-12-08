@@ -983,7 +983,7 @@ pub(crate) fn description(name: &str) -> &'static str {
         }
         "disconnect_channel_bot" => "Disconnect a channel bot from its agent and remove its route.",
         "retry_channel_gateway" => {
-            "Retry native Discord gateway activation now for an owner-verified channel on NyxID relay. Requires the existing gateway flag, live org-admin authority and no active answer; limited to once per channel per ten minutes. Reports actual transport and bounded activation diagnostics. Relay replies do not prove native acceptance. Never change flags or recreate the bot to retry."
+            "Retry native Discord gateway activation now for an active Discord channel on NyxID relay. Requires the existing gateway flag, live org-admin authority and no active answer; limited to once per channel per ten minutes. Reports actual transport and bounded activation diagnostics. Relay replies do not prove native acceptance. Never change flags or recreate the bot to retry."
         }
         "remember" => {
             "Save a durable fact about the user or your work (preferences, people, goals, how \

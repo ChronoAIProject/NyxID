@@ -122,7 +122,7 @@ pub(super) struct CmaSandboxProvenance {
 }
 
 impl CmaSandboxProvenance {
-    pub(super) fn created_before(&self, owner: &str, cutoff: DateTime<Utc>) -> bool {
+    pub(super) fn is_owned_personal(&self, owner: &str) -> bool {
         let value = self.body.get("sandbox").unwrap_or(&self.body);
         if value.get("id").and_then(Value::as_str) != Some(self.id.as_str())
             || value.get("owner").and_then(Value::as_str) != Some(owner)
@@ -144,21 +144,29 @@ impl CmaSandboxProvenance {
             return false;
         }
         if self.body.get("sandbox").is_some()
-            && [
-                "id",
-                "owner",
-                "owner_id",
-                "user_id",
-                "created_at",
-                "access",
-                "shared",
-            ]
-            .iter()
-            .any(|field| {
-                self.body
-                    .get(field)
-                    .is_some_and(|outer| value.get(field) != Some(outer))
-            })
+            && ["id", "owner", "owner_id", "user_id", "access", "shared"]
+                .iter()
+                .any(|field| {
+                    self.body
+                        .get(field)
+                        .is_some_and(|outer| value.get(field) != Some(outer))
+                })
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn created_before(&self, owner: &str, cutoff: DateTime<Utc>) -> bool {
+        if !self.is_owned_personal(owner) {
+            return false;
+        }
+        let value = self.body.get("sandbox").unwrap_or(&self.body);
+        if self.body.get("sandbox").is_some()
+            && self
+                .body
+                .get("created_at")
+                .is_some_and(|outer| value.get("created_at") != Some(outer))
         {
             return false;
         }

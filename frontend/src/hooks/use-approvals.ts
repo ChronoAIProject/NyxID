@@ -166,6 +166,10 @@ export function useDecideApproval() {
       void queryClient.invalidateQueries({
         queryKey: ["approvals", "grants"],
       });
+      void queryClient.invalidateQueries({
+        queryKey: ["assistant", "nyxagent"],
+        predicate: (query) => query.queryKey[3] === "history",
+      });
     },
   });
 }

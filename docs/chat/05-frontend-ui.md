@@ -461,11 +461,13 @@ a stronger neutral gray fill. An assistant row composes, in order:
 - `MEDIA_CONTENT` output as `ArtifactBlock`; and
 - an error notice when the message settles in error.
 
-The actor projection renders the task plan, pending input, approval, and v4
-action cards beneath the message list. There is one actionable approval
-surface: `nyxid.approval.request`. The shipped `ApprovalCard` remains visible
-after resolution using `latestApprovalResolution`; while a 202 acknowledgement
-is waiting for the committed fact it shows `decision_submission`.
+The actor projection renders the task plan, pending input, undecided approval,
+and v4 action cards beneath the message list. There is one actionable approval
+surface: `nyxid.approval.request`. While a 202 acknowledgement is waiting for
+the committed fact, `ApprovalCard` stays visible with `decision_submission`;
+once `latestApprovalResolution` commits a decision (`approved`, `denied`,
+`expired`, or `cancelled`), the card leaves the pinned controls footer so
+decided approvals do not stack beneath later messages.
 
 Authorization recovery accepts the typed `nyxid.authorization.required` fact
 and a strict readiness DTO carried by `TOOL_CALL_END`. A successful connection

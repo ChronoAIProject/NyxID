@@ -35,6 +35,7 @@ import { cn } from "@/lib/utils";
 import { canRestoreFocus } from "@/lib/assistant/panel-focus";
 import { useAuthStore } from "@/stores/auth-store";
 import { canAdminWrite } from "@/types/api";
+import { MAIN_NAV, getVisibleAdminNav, getVisibleMainNav } from "@/components/dashboard/sidebar";
 
 type CommandGroup = "navigation" | "admin" | "action";
 
@@ -101,6 +102,21 @@ export const ALL_ITEMS: readonly CommandItem[] = [
   { icon: ShieldCheck, label: "Review approvals", to: "/approvals/history", group: "action" },
 ];
 
+/** Search uses the same role and capability rules as the sidebar and drawer. */
+export function getVisibleCommandItems(
+  user: Parameters<typeof getVisibleAdminNav>[0],
+): readonly CommandItem[] {
+  const adminPaths = new Set(getVisibleAdminNav(user).map((item) => item.to));
+  const mainPaths = new Set(getVisibleMainNav(user).map((item) => item.to));
+  return ALL_ITEMS.filter((item) => {
+    if (item.requiresAdminWrite && !canAdminWrite(user)) return false;
+    if (item.group === "admin") return Boolean(item.to && adminPaths.has(item.to));
+    return item.group !== "navigation" ||
+      !MAIN_NAV.some((main) => main.to === item.to) ||
+      Boolean(item.to && mainPaths.has(item.to));
+  });
+}
+
 export function CommandPalette({
   open,
   onOpenChange,
@@ -128,9 +144,7 @@ export function CommandPalette({
   }, [onOpenChange, setQuery]);
 
   const filtered = useMemo(() => {
-    const visibleItems = ALL_ITEMS.filter(
-      (item) => !item.requiresAdminWrite || canAdminWrite(user),
-    );
+    const visibleItems = getVisibleCommandItems(user);
     if (!query.trim()) return visibleItems.slice(0, 8);
     const q = query.toLowerCase();
     return visibleItems.filter(

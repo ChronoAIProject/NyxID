@@ -105,6 +105,11 @@ pub enum LiveEvent {
         id: String,
         user_id: String,
     },
+    /// An approval request affecting this user was created or changed status.
+    /// Metadata-only: carries no request identifier or payload.
+    Approvals {
+        user_id: String,
+    },
     /// Metadata-only machine capability/setup change.
     Machine {
         id: String,
@@ -148,7 +153,8 @@ impl LiveEvent {
             | Self::MachineDesktop { user_id, .. }
             | Self::TriggerCreated { user_id, .. }
             | Self::Settings { user_id }
-            | Self::Notification { user_id, .. } => Some(user_id),
+            | Self::Notification { user_id, .. }
+            | Self::Approvals { user_id } => Some(user_id),
             Self::Resync => None,
         }
     }
@@ -423,7 +429,7 @@ impl AssistantLive {
         while let Some(change) = stream.next().await {
             let change = change?;
             *resume = Some(change.id.clone());
-            if let Some(event) = decode(&change) {
+            for event in decode_events(&change) {
                 self.route(org_groups, event);
             }
         }
@@ -484,7 +490,11 @@ fn pipeline() -> Vec<Document> {
                     {"updateDescription.updatedFields.members":{"$exists":true}},
                     {"updateDescription.updatedFields.agent_id":{"$exists":true}},
                 ]},
-                {"ns.coll": crate::models::approval_request::COLLECTION_NAME, "fullDocument.assistant_group.group_id": {"$type":"string"}},
+                {"ns.coll": crate::models::approval_request::COLLECTION_NAME, "$or": [
+                    {"fullDocument.assistant_group.group_id": {"$type":"string"}},
+                    {"operationType": {"$in": ["insert", "replace"]}},
+                    {"updateDescription.updatedFields.status": {"$exists": true}},
+                ]},
                 {"ns.coll": crate::models::machine_update::COLLECTION_NAME, "fullDocument.attempt_id": {"$type":"string"}},
                 // Replacing an already-online socket can leave status unchanged.
                 // Update watches still need the authenticated reconnect event.
@@ -517,6 +527,10 @@ fn pipeline() -> Vec<Document> {
             "fullDocument.collaboration": 1, "fullDocument.created_by_user_id": 1, "fullDocument.org_group": 1,
             "fullDocument.group_request_id": 1,
             "fullDocument.assistant_group.group_id": 1,
+            "fullDocument.from_org_policy": 1,
+            "fullDocument.requester_type": 1,
+            "fullDocument.requester_id": 1,
+            "fullDocument.notify_user_ids": 1,
             "fullDocument.status": 1, "fullDocument.is_active": 1,
             "fullDocument.setup_watch_id": 1,
             "fullDocument.channel_id":1,"fullDocument.parent_chat_id":1,"fullDocument.conversation_id":1,
@@ -532,6 +546,68 @@ fn pipeline() -> Vec<Document> {
 #[cfg(test)]
 #[path = "assistant_notification_live_tests.rs"]
 mod notification_tests;
+
+fn decode_events(change: &ChangeStreamEvent<Document>) -> Vec<LiveEvent> {
+    if !matches!(
+        change.operation_type,
+        OperationType::Insert | OperationType::Update | OperationType::Replace
+    ) {
+        return Vec::new();
+    }
+    let Some(collection) = change.ns.as_ref().and_then(|ns| ns.coll.as_deref()) else {
+        return Vec::new();
+    };
+    if collection == crate::models::approval_request::COLLECTION_NAME {
+        let Some(full) = change.full_document.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(user_id) = full.get_str("user_id") else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        if let Ok(group_id) = full
+            .get_document("assistant_group")
+            .and_then(|doc| doc.get_str("group_id"))
+        {
+            events.push(LiveEvent::OrgGroup {
+                id: group_id.into(),
+                user_id: user_id.to_owned(),
+            });
+            return events;
+        }
+        let from_org_policy = full.get_bool("from_org_policy").unwrap_or(false);
+        let mut recipients: Vec<String> = Vec::new();
+        let mut push_recipient = |candidate: &str| {
+            if !candidate.is_empty() && !recipients.iter().any(|existing| existing == candidate) {
+                recipients.push(candidate.to_owned());
+            }
+        };
+        if !from_org_policy {
+            push_recipient(user_id);
+        }
+        if from_org_policy
+            && matches!(
+                full.get_str("requester_type").ok(),
+                Some("user" | "api_key")
+            )
+            && let Ok(requester_id) = full.get_str("requester_id")
+        {
+            push_recipient(requester_id);
+        }
+        if let Ok(notify) = full.get_array("notify_user_ids") {
+            for item in notify.iter().take(64) {
+                if let Some(id) = item.as_str() {
+                    push_recipient(id);
+                }
+            }
+        }
+        for recipient in recipients {
+            events.push(LiveEvent::Approvals { user_id: recipient });
+        }
+        return events;
+    }
+    decode(change).into_iter().collect()
+}
 
 fn decode(change: &ChangeStreamEvent<Document>) -> Option<LiveEvent> {
     if !matches!(
@@ -804,6 +880,90 @@ mod tests {
         // event may expose a hidden thread ID even for an unknown marker version.
     }
 
+    #[test]
+    fn approval_request_changes_emit_metadata_only_approvals_events() {
+        let personal: ChangeStreamEvent<Document> = mongodb::bson::from_document(doc! {
+            "_id": {"_data": "token"},
+            "operationType": "update",
+            "ns": {"db": "test", "coll": crate::models::approval_request::COLLECTION_NAME},
+            "documentKey": {"_id": "req-1"},
+            "fullDocument": {
+                "user_id": "owner-1",
+                "from_org_policy": false,
+                "requester_type": "user",
+                "requester_id": "owner-1",
+                "notify_user_ids": ["owner-1"],
+                "status": "approved",
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            decode_events(&personal),
+            vec![LiveEvent::Approvals {
+                user_id: "owner-1".into(),
+            }]
+        );
+
+        let org_policy: ChangeStreamEvent<Document> = mongodb::bson::from_document(doc! {
+            "_id": {"_data": "token"},
+            "operationType": "update",
+            "ns": {"db": "test", "coll": crate::models::approval_request::COLLECTION_NAME},
+            "documentKey": {"_id": "req-2"},
+            "fullDocument": {
+                "user_id": "org-1",
+                "from_org_policy": true,
+                "requester_type": "user",
+                "requester_id": "member-1",
+                "notify_user_ids": ["admin-1", "admin-2", "member-1"],
+                "status": "rejected",
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            decode_events(&org_policy),
+            vec![
+                LiveEvent::Approvals {
+                    user_id: "member-1".into(),
+                },
+                LiveEvent::Approvals {
+                    user_id: "admin-1".into(),
+                },
+                LiveEvent::Approvals {
+                    user_id: "admin-2".into(),
+                },
+            ]
+        );
+
+        // Group-bound approvals keep routing through OrgGroup authorization.
+        let group_approval: ChangeStreamEvent<Document> = mongodb::bson::from_document(doc! {
+            "_id": {"_data": "token"},
+            "operationType": "insert",
+            "ns": {"db": "test", "coll": crate::models::approval_request::COLLECTION_NAME},
+            "documentKey": {"_id": "req-3"},
+            "fullDocument": {
+                "user_id": "org-1",
+                "assistant_group": {"group_id": "grp-1"},
+                "status": "pending",
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            decode_events(&group_approval),
+            vec![LiveEvent::OrgGroup {
+                id: "grp-1".into(),
+                user_id: "org-1".into(),
+            }]
+        );
+
+        // Verify MongoDB projection never carries approval payloads or secrets.
+        let projection = pipeline().pop().unwrap();
+        let project = projection.get_document("$project").unwrap();
+        assert!(!project.contains_key("fullDocument.action_description"));
+        assert!(!project.contains_key("fullDocument.operation_summary"));
+        assert!(!project.contains_key("fullDocument.resource"));
+        assert!(!project.contains_key("fullDocument.tool_arguments"));
+    }
+
     #[tokio::test]
     async fn changes_are_published_with_identifiers_only() {
         let db =
@@ -914,6 +1074,60 @@ mod tests {
                     active: true
                 },
             ]
+        );
+
+        // Approval request insert and status updates emit metadata-only Approvals events.
+        let approvals = db.collection::<Document>(crate::models::approval_request::COLLECTION_NAME);
+        approvals
+            .insert_one(doc! {
+                "_id": "appr-live-1",
+                "user_id": "owner",
+                "from_org_policy": false,
+                "requester_type": "user",
+                "requester_id": "owner",
+                "notify_user_ids": ["owner"],
+                "status": "pending",
+                "action_description": "PUT /v4/spreadsheets/secret-id/values/A1",
+            })
+            .await
+            .unwrap();
+        let inserted = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(event @ LiveEvent::Approvals { .. }) = events.recv().await {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("approval insert publishes LiveEvent::Approvals");
+        assert_eq!(
+            inserted,
+            LiveEvent::Approvals {
+                user_id: "owner".into()
+            }
+        );
+
+        approvals
+            .update_one(
+                doc! {"_id": "appr-live-1"},
+                doc! {"$set": {"status": "approved"}},
+            )
+            .await
+            .unwrap();
+        let decided = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(event @ LiveEvent::Approvals { .. }) = events.recv().await {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("approval decision publishes LiveEvent::Approvals");
+        assert_eq!(
+            decided,
+            LiveEvent::Approvals {
+                user_id: "owner".into()
+            }
         );
         runner.abort();
     }

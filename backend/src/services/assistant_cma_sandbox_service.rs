@@ -76,11 +76,29 @@ pub(super) async fn occupied(
             "The slot releases when CMA confirms the original request created nothing, or when its sandbox is confirmed retired."
         }
     };
+    let hint = match holding {
+        "live_sandbox" => {
+            "Create new Agents inside the existing NyxID Sandbox by passing its sandbox_id or workspace_id, or retire the existing Sandbox first."
+        }
+        "retiring" => {
+            "Wait for CMA to confirm retirement of this Sandbox before creating a new Sandbox."
+        }
+        "creation_unknown" => {
+            "Retry the original creation request with its original Idempotency-Key (or inspect/recover the held reservation) without deleting or reconnecting the CMA connection."
+        }
+        _ => {
+            "Wait for the in-progress Sandbox creation to finish, or retry the exact original request with its original Idempotency-Key."
+        }
+    };
     AppError::CmaSandboxSlotOccupied {
         message,
         details: Box::new(serde_json::json!({
-            "reservation_id": row.id, "holding": holding,
-            "created_at": row.created_at, "release_condition": release_condition,
+            "reservation_id": row.id,
+            "holding": holding,
+            "created_at": row.created_at,
+            "release_condition": release_condition,
+            "reason": OCCUPIED,
+            "hint": hint,
         })),
     }
 }
@@ -1341,6 +1359,10 @@ pub async fn resolve_created(
 
 pub(super) fn missing_creation() -> AppError {
     AppError::NotFound("Sandbox was not created through NyxID".into())
+}
+
+pub(super) fn provenance_required() -> AppError {
+    AppError::CmaSandboxProvenanceRequired
 }
 
 pub(super) async fn find_created(
