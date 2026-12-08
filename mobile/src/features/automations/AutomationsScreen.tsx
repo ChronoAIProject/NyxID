@@ -741,6 +741,14 @@ export function AutomationDetailScreen({
               onPress={() => navigation.push("AutomationRuns", { id: row.id })}
             />
           </SettingsGroup>
+          {row.delivery.type === "webhook" && (
+            <SettingsGroup inset={false}>
+              <SettingsRow
+                label={translateApp("Webhook deliveries")}
+                onPress={() => navigation.push("AutomationWebhookDeliveries", { id: row.id })}
+              />
+            </SettingsGroup>
+          )}
           {row.delivery.type === "assistant" && (
             <SettingsGroup
               inset={false}

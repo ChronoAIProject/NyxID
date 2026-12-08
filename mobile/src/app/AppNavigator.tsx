@@ -50,6 +50,7 @@ import { VoiceSettingsScreen } from "../features/account/VoiceSettingsScreen";
 import { AppleWatchSettingsScreen } from "../features/account/AppleWatchSettingsScreen";
 import { NotificationSettingsScreen } from "../features/account/NotificationSettingsScreen";
 import { AutomationPreferencesScreen } from "../features/automations/AutomationPreferencesScreen";
+import { AutomationWebhookDeliveriesScreen } from "../features/automations/AutomationWebhookDeliveriesScreen";
 import { PrivacySettingsScreen } from "../features/account/PrivacySettingsScreen";
 import {
   ProfileFieldEditScreen,
@@ -614,6 +615,11 @@ function WorkspaceNavigator() {
         name="AutomationRuns"
         component={AutomationRunsScreen}
         options={{ title: t("Run history") }}
+      />
+      <ContentStack.Screen
+        name="AutomationWebhookDeliveries"
+        component={AutomationWebhookDeliveriesScreen}
+        options={{ title: t("Webhook deliveries") }}
       />
       <ContentStack.Screen
         name="AutomationRunDetail"

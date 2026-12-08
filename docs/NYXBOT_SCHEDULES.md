@@ -467,7 +467,10 @@ minimum interval, and hourly and daily run budgets for NyxAgent accounts. A
 save sends the changed fields to the first-party owner settings endpoint.
 The timezone input suggests the device timezone when the owner has no saved
 timezone. Existing cron schedules keep their stored timezone. The same screen
-links to Studio Triggers for webhook secrets and eligible delivery replay.
+links to Studio Triggers for webhook secrets. Automations with an outbound
+Webhook destination offer Webhook deliveries from their native details. This
+history shows recorded HTTP delivery attempts and supports explicit replay of
+retained events for users with write access. See the [Triggers API](API.md#inbound-triggers).
 The list retains one denormalized last-outcome snapshot on each trigger so it
 needs no per-row history queries; that status snapshot lasts until a later run
 or trigger deletion. The paged run-history collection itself has the 90-day TTL.

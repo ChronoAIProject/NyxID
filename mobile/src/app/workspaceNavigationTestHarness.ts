@@ -50,6 +50,7 @@ export const contentNames = [
   "MachineActivityDetail",
   "MachineSavedLogin",
   "AutomationDetail",
+  "AutomationWebhookDeliveries",
   "AutomationRuns",
   "AutomationRunDetail",
   "AutomationAgentFilter",

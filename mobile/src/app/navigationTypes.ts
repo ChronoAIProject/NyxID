@@ -125,6 +125,7 @@ export type WorkspaceContentParamList = Omit<
   };
   MachineSavedLogin: { loginId: string; ownerLabel: string };
   AutomationDetail: { id: string };
+  AutomationWebhookDeliveries: { id: string };
   AutomationRuns: { id: string };
   AutomationRunDetail: { id: string; runId: string };
   AutomationAgentFilter: { agentId?: string } | undefined;
@@ -225,6 +226,7 @@ export const workspaceContentRouteNames: (keyof WorkspaceContentParamList)[] = [
   "MachineActivityDetail",
   "MachineSavedLogin",
   "AutomationDetail",
+  "AutomationWebhookDeliveries",
   "AutomationRuns",
   "AutomationRunDetail",
   "AutomationAgentFilter",

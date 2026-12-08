@@ -224,7 +224,7 @@ function AutomationPreferencesForm({
         title={t("Webhooks")}
         inset={false}
         footer={t(
-          "Manage webhook secrets and replay eligible deliveries in Studio.",
+          "Manage webhook secrets in Studio.",
         )}
       >
         <SettingsRow
