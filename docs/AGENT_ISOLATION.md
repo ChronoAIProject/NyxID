@@ -79,8 +79,8 @@ graph TD
 
 ## Global approval and assistant thinking
 
-Global approval is Writes only by default, All requests when enabled, and Off
-when disabled. Personal per-service rules override that fallback. Personal
+Global approval is Off by default; the owner can choose Writes only or All
+requests. Personal per-service rules override that fallback. Personal
 RequireApproval outcomes never gate an assistant chat key's own stateless model
 call in a live server-admitted turn: catalog inference, POST, no method override
 or pool, and the existing closed model request contract. Deny and org policy

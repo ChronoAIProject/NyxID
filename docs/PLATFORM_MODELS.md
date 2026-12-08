@@ -1003,7 +1003,7 @@ or migrate to another conversation, actor or turn. Metadata expires through the
 existing execution-record TTL and is deleted with its conversation/owner.
 Existing approval denials, cards and personal service approvals remain in force.
 A parsed, certified stateless model request is read-class for Auto/Ask and the
-default Writes-only policy. Explicit All-requests or service-specific approval
+Writes only policy. Explicit All-requests or service-specific approval
 requirements still use the existing bounded wait/card path; explicit deny wins.
 Connection-bound execution permissions are not aliased to a fabricated connection
 for a logical model offering; their existing gap/approval fallback is preserved.
