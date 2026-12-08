@@ -654,6 +654,7 @@ async fn server_run(cli: Cli) {
         .expect("Invalid proxy destination configuration");
     config.validate_ssh_runtime_config();
     config.validate_cluster_runtime_config();
+    config.validate_metrics_config();
     if config.trusted_proxy_ips.is_empty() {
         tracing::warn!(
             "TRUSTED_PROXY_IPS is empty; forwarded client IPs and Cloudflare country headers cannot be verified. Requester attribution will be unavailable when the observed peer is an internal proxy, and strict public per-IP limits may collapse to that proxy address."
@@ -2163,7 +2164,7 @@ async fn server_run(cli: Cli) {
         ))
         .layer(axum_mw::map_request(handlers::proxy::ingress::stamp));
 
-    // Bind both listeners before serving. Internal routes never enter the
+    // Bind all listeners before serving. Internal routes never enter the
     // public router and therefore cannot be exposed by an ingress path rule.
     #[cfg(all(test, unix))]
     startup_signal_tests::at_step("before_listeners").await;
@@ -2214,6 +2215,9 @@ async fn server_run(cli: Cli) {
     let internal_listener = TcpListener::bind(&config.internal_bind_addr)
         .await
         .expect("Failed to bind internal dispatch address");
+    let metrics_listener = services::job_health::metrics::bind(config.metrics_bind_addr.as_deref())
+        .await
+        .expect("Failed to bind private metrics address (METRICS_BIND_ADDR)");
     #[cfg(all(test, unix))]
     startup_signal_tests::listeners_bound();
     let listeners_bound_at = chrono::Utc::now();
@@ -2240,12 +2244,18 @@ async fn server_run(cli: Cli) {
         "Internal replica listener started"
     );
 
-    let _metrics = handlers::job_metrics::start(
-        std::env::var_os("METRICS_BIND_ADDR"),
-        shutdown_state.jobs.clone(),
-        shutdown_state.shutdown.clone(),
-    )
-    .await;
+    let _metrics_server = metrics_listener.map(|listener| {
+        let address = listener
+            .local_addr()
+            .expect("Read bound private metrics address");
+        tracing::info!(bind = %address, "Private metrics listener started");
+        services::job_health::metrics::Listener::serve(
+            listener,
+            shutdown_state.jobs.clone(),
+            shutdown_state.shutdown.clone(),
+        )
+    });
+
     let mut servers = shutdown_servers::Servers::new(
         shutdown_state.shutdown.clone(),
         listener,
