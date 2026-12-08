@@ -678,6 +678,8 @@ logging to a website and then hand back the control to nyxbot".
     the control for returning ownership.
   - The web viewer shows when a control request is in progress and whether the
     server confirms it. A disconnect or timeout leaves the result unconfirmed.
+    If the server does not advertise action confirmations, the web viewer
+    reports a sent Stop request immediately and shows any explicit refusal.
     Hand-back confirmation follows the node and server ownership update. The
     watch that resumes a waiting turn runs independently.
 

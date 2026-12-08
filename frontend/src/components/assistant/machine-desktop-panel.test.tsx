@@ -141,7 +141,7 @@ it("watches, requests control, protects owner input, and hands back with a note"
   expect(socket.send).toHaveBeenCalledTimes(sent);
   expect(screen.getByText("Desktop control handed back.")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Stop agent" }));
-  expect(socket.lastControl()).toEqual({ type: "stop", request_id: expect.any(String) });
+  expect(socket.lastControl()).toEqual({ type: "stop" });
   view.unmount();
   expect(socket.close).toHaveBeenCalledOnce();
 });
@@ -192,11 +192,37 @@ it("waits for the matching control result, retains failed hand-back notes, and k
   expect(screen.getByLabelText("Hand-back note")).toHaveValue("");
 });
 
-it("times out unconfirmed legacy Stop and clears pending actions when the socket is replaced", () => {
+it("reports a legacy Stop as sent immediately and surfaces a specific refusal", () => {
   vi.useFakeTimers();
   render(<MachineDesktopPanel nodeId="node" />);
   const socket = Socket.instances[0]!;
   act(() => socket.message({ type: "connected", session_id: "id", controller: "agent" }));
+  act(() => socket.message({ type: "state", controller: "owner", controls: true }));
+  fireEvent.click(screen.getByRole("button", { name: "Stop agent" }));
+  const sent = "Stop request sent. This server cannot confirm the result.";
+  expect(socket.lastControl()).toEqual({ type: "stop" });
+  fireEvent.click(screen.getByRole("button", { name: "Stop agent" }));
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  expect(screen.getByText(sent)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Hand back" })).toBeEnabled();
+  act(() => socket.message({ type: "state", controller: "owner", controls: true }));
+  act(() => vi.advanceTimersByTime(15_000));
+  expect(screen.getByText(sent)).toBeVisible();
+  expect(screen.queryByText("Stop request accepted.")).not.toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  act(() => socket.message({
+    type: "error",
+    message: "No agent turn is linked to this desktop. Take control to pause work in this context.",
+  }));
+  expect(screen.queryByText(sent)).not.toBeInTheDocument();
+  expect(screen.getByRole("alert")).toHaveTextContent("No agent turn is linked to this desktop.");
+});
+
+it("times out a missing correlated Stop result and clears pending actions on reconnect", () => {
+  vi.useFakeTimers();
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() => socket.message({ type: "connected", session_id: "id", controller: "agent", control_results: true }));
   fireEvent.click(screen.getByRole("button", { name: "Stop agent" }));
   act(() => socket.message({ type: "state", controller: "agent", controls: false }));
   expect(screen.getByRole("button", { name: "Stopping agent…" })).toBeDisabled();
@@ -349,7 +375,6 @@ it("remembers a collapsed strip per conversation and keeps its Stop control", ()
   fireEvent.click(screen.getByRole("button", { name: "Stop agent" }));
   expect(Socket.instances[0]!.lastControl()).toEqual({
     type: "stop",
-    request_id: expect.any(String),
   });
   view.unmount();
   const reopened = render(

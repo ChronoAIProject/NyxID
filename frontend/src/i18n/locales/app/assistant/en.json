@@ -991,6 +991,7 @@
   "Stop following": "Stop following",
   "Stop request accepted.": "Stop request accepted.",
   "Stop request failed.": "Stop request failed.",
+  "Stop request sent. This server cannot confirm the result.": "Stop request sent. This server cannot confirm the result.",
   "Stop request {{value1}}": "Stop request {{value1}}",
   "Stop saving excerpts": "Stop saving excerpts",
   "Stop task": "Stop task",

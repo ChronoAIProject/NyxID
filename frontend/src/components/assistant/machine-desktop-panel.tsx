@@ -78,12 +78,13 @@ type ControlRequest = {
   readonly startedUnderOwnerControl: boolean;
 };
 type ControlFeedback = {
-  readonly status: "confirmed" | "error";
+  readonly status: "confirmed" | "sent" | "error";
   readonly message: string;
   readonly detail?: string;
 };
 type DesktopFeedback = Partial<Record<"ownership" | "stop" | "connection", ControlFeedback>>;
 const CONTROL_TIMEOUT_MS = 15_000;
+const LEGACY_STOP_REPEAT_MS = 750;
 const LEGACY_CONTROL_ERRORS = new Map<string, ControlAction>([
   ["Hand-back note is too long", "hand_back"],
   ["No agent turn is linked to this desktop. Take control to pause work in this context.", "stop"],
@@ -166,6 +167,8 @@ export function MachineDesktopPanel({
   const canvas = useRef<HTMLCanvasElement>(null);
   const panel = useRef<HTMLElement>(null);
   const socket = useRef<WebSocket | null>(null);
+  const supportsControlResults = useRef(false);
+  const lastLegacyStopAt = useRef(-Infinity);
   const controlRequests = useRef(new Map<ControlAction, ControlRequest>());
   const controlRequestSequence = useRef(0);
   const session = useRef("");
@@ -266,22 +269,40 @@ export function MachineDesktopPanel({
       }));
       return;
     }
-    const id = String(++controlRequestSequence.current);
+    const legacyStop = type === "stop" && !supportsControlResults.current;
+    if (legacyStop && performance.now() - lastLegacyStopAt.current < LEGACY_STOP_REPEAT_MS) return;
+    const id = legacyStop ? undefined : String(++controlRequestSequence.current);
+    const feedbackKey = type === "stop" ? "stop" : "ownership";
+    try {
+      ws.send(JSON.stringify({ type, note, request_id: id }));
+    } catch {
+      setControlFeedback((current) => ({
+        ...current,
+        [feedbackKey]: {
+          status: "error",
+          message: "Could not send the desktop action. Reconnect and try again.",
+        },
+      }));
+      return;
+    }
+    if (id === undefined) {
+      lastLegacyStopAt.current = performance.now();
+      setControlFeedback((current) => ({
+        ...current,
+        stop: {
+          status: "sent",
+          message: "Stop request sent. This server cannot confirm the result.",
+        },
+      }));
+      return;
+    }
     const timeout = window.setTimeout(() => finishControl(type, id, {
       status: "error",
       message: CONTROL_COPY[type].timedOut,
     }), CONTROL_TIMEOUT_MS);
     requests.set(type, { id, timeout, startedUnderOwnerControl: controls });
     setPendingControls([...requests.keys()]);
-    setControlFeedback((current) => ({ ...current, [type === "stop" ? "stop" : "ownership"]: undefined }));
-    try {
-      ws.send(JSON.stringify({ type, note, request_id: id }));
-    } catch {
-      finishControl(type, id, {
-        status: "error",
-        message: "Could not send the desktop action. Reconnect and try again.",
-      });
-    }
+    setControlFeedback((current) => ({ ...current, [feedbackKey]: undefined }));
   }, [controls, finishControl]);
   useEffect(() => {
     if (!connected || !controls) return;
@@ -306,12 +327,13 @@ export function MachineDesktopPanel({
       desktopUrl(nodeId, conversationId, display, contextId),
     );
     session.current = "";
+    supportsControlResults.current = false;
+    lastLegacyStopAt.current = -Infinity;
     sequence.current = 0n;
     pointer.current = null;
     ws.binaryType = "arraybuffer";
     socket.current = ws;
     let disposed = false;
-    let supportsControlResults = false;
     let lastFrame = 0n;
     let queued = 0;
     let chain = Promise.resolve();
@@ -425,7 +447,7 @@ export function MachineDesktopPanel({
             typeof message.session_id === "string"
           ) {
             if (typeof message.name === "string") setMachineName(message.name);
-            supportsControlResults = message.control_results === true;
+            supportsControlResults.current = message.control_results === true;
             session.current = message.session_id;
             sequence.current = 0n;
             setConnected(true);
@@ -434,7 +456,7 @@ export function MachineDesktopPanel({
           }
           if (message.type === "state" || message.type === "connected") {
             const hasControls = message.controls === true;
-            if (message.type === "state" && !supportsControlResults) {
+            if (message.type === "state" && !supportsControlResults.current) {
               const type = hasControls ? "take_control" : "hand_back";
               const targetController = hasControls ? "owner" : "agent";
               const request = controlRequests.current.get(type);
@@ -470,7 +492,7 @@ export function MachineDesktopPanel({
           }
           if (message.type === "error") {
             const detail = typeof message.message === "string" ? message.message : "Desktop unavailable";
-            const legacyAction = supportsControlResults ? undefined : LEGACY_CONTROL_ERRORS.get(detail);
+            const legacyAction = supportsControlResults.current ? undefined : LEGACY_CONTROL_ERRORS.get(detail);
             const request = legacyAction ? controlRequests.current.get(legacyAction) : undefined;
             if (legacyAction && request) {
               finishControl(legacyAction, request.id, {
@@ -478,6 +500,10 @@ export function MachineDesktopPanel({
                 message: CONTROL_COPY[legacyAction].failed,
                 detail,
               });
+            } else if (legacyAction === "stop") {
+              setControlFeedback((current) => current.stop?.status === "sent"
+                ? { ...current, stop: { status: "error", message: CONTROL_COPY.stop.failed, detail } }
+                : current);
             } else {
               // A legacy refresh failure can use the same generic error as a control action.
               setError(detail);
@@ -1025,7 +1051,9 @@ function DesktopControls({
             "rounded-lg border px-3 py-2 type-secondary",
             notice.status === "error"
               ? "border-destructive/30 text-destructive"
-              : "border-success/30 text-success",
+              : notice.status === "confirmed"
+                ? "border-success/30 text-success"
+                : "border-border text-muted-foreground",
           )}
         >
           {translateUi(notice.message)}

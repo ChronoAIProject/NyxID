@@ -991,6 +991,7 @@
   "Stop following": "停止跟进",
   "Stop request accepted.": "已受理停止请求。",
   "Stop request failed.": "停止请求失败。",
+  "Stop request sent. This server cannot confirm the result.": "停止请求已发送。当前服务器无法确认结果。",
   "Stop request {{value1}}": "停止请求 {{value1}}",
   "Stop saving excerpts": "停止保存摘录",
   "Stop task": "停止任务",
