@@ -425,13 +425,15 @@ fn validate_handshake(query: &std::collections::HashMap<String, String>) -> AppR
     Ok(())
 }
 
-pub(crate) async fn graph_json(request: reqwest::RequestBuilder) -> AppResult<Value> {
+pub(crate) async fn graph_json(
+    request: reqwest::RequestBuilder,
+) -> AppResult<crate::crypto::secret_json::SecretJson> {
     let response = request.timeout(TIMEOUT).send().await.map_err(|_| {
         AppError::ChannelPlatformError("Meta request could not complete; retry verification".into())
     })?;
     let status = response.status();
     let mut response = response;
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     while let Some(chunk) = response.chunk().await.map_err(|_| {
         AppError::ChannelPlatformError("Meta response interrupted; retry verification".into())
     })? {
@@ -442,9 +444,9 @@ pub(crate) async fn graph_json(request: reqwest::RequestBuilder) -> AppResult<Va
         }
         bytes.extend_from_slice(&chunk);
     }
-    let value: Value = match serde_json::from_slice(&bytes) {
+    let value: crate::crypto::secret_json::SecretJson = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
-        Err(_) if !status.is_success() => Value::Null,
+        Err(_) if !status.is_success() => crate::crypto::secret_json::SecretJson(Value::Null),
         Err(_) => {
             return Err(AppError::ChannelPlatformError(
                 "Invalid Meta response; retry verification".into(),
@@ -470,7 +472,9 @@ pub(crate) async fn graph_json(request: reqwest::RequestBuilder) -> AppResult<Va
 
 /// Idempotent Graph reads may be retried briefly after a transport or 5xx
 /// failure. Mutating requests continue to use `graph_json` exactly once.
-pub(crate) async fn graph_json_read(request: reqwest::RequestBuilder) -> AppResult<Value> {
+pub(crate) async fn graph_json_read(
+    request: reqwest::RequestBuilder,
+) -> AppResult<crate::crypto::secret_json::SecretJson> {
     let mut request = Some(request);
     for attempt in 0..3 {
         let current = request.take().ok_or_else(|| {
@@ -1549,4 +1553,27 @@ pub(crate) async fn with_test_graph_base<F: std::future::Future>(
     future: F,
 ) -> F::Output {
     TEST_GRAPH_BASE.scope(base, future).await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn guarded_oauth_token_reader_owns_meta_access_and_page_tokens() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let dummy = "nyx1955-dummy-meta-oauth";
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"access_token":dummy,"data":[{"access_token":dummy}]}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let value: crate::crypto::secret_json::SecretJson =
+        graph_json(reqwest::Client::new().get(server.uri()))
+            .await
+            .unwrap();
+    assert_eq!(value["access_token"], dummy);
+    assert_eq!(value["data"][0]["access_token"], dummy);
+    assert!(!format!("{value:?}").contains(dummy));
+    server.verify().await;
 }

@@ -301,14 +301,16 @@ pub(crate) fn image_delivery_uncertain(error: &AppError) -> bool {
         | GRAPH_MISSING_MESSAGE_ID_MESSAGE))
 }
 
-pub(super) async fn graph_send(request: reqwest::RequestBuilder) -> AppResult<Value> {
+pub(super) async fn graph_send(
+    request: reqwest::RequestBuilder,
+) -> AppResult<crate::crypto::secret_json::SecretJson> {
     graph_send_with_timeout(request, GRAPH_TIMEOUT).await
 }
 
 async fn graph_send_with_timeout(
     request: reqwest::RequestBuilder,
     timeout: std::time::Duration,
-) -> AppResult<Value> {
+) -> AppResult<crate::crypto::secret_json::SecretJson> {
     graph_request(request, timeout)
         .await
         .map_err(|failure| failure.error)
@@ -330,7 +332,7 @@ impl From<AppError> for GraphRequestFailure {
 async fn graph_request(
     request: reqwest::RequestBuilder,
     timeout: std::time::Duration,
-) -> Result<Value, GraphRequestFailure> {
+) -> Result<crate::crypto::secret_json::SecretJson, GraphRequestFailure> {
     crate::services::channel_platform::mark_provider_attempt().await?;
     let response = request
         .timeout(timeout)
@@ -342,7 +344,7 @@ async fn graph_request(
 
 async fn classified_graph_response(
     mut response: reqwest::Response,
-) -> Result<Value, GraphRequestFailure> {
+) -> Result<crate::crypto::secret_json::SecretJson, GraphRequestFailure> {
     let status = response.status();
     let retry_after = response
         .headers()
@@ -356,16 +358,16 @@ async fn classified_graph_response(
     {
         return Err(too_large().into());
     }
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     while let Some(chunk) = response.chunk().await.map_err(graph_transport_error)? {
         if chunk.len() > GRAPH_JSON_LIMIT - bytes.len() {
             return Err(too_large().into());
         }
         bytes.extend_from_slice(&chunk);
     }
-    let body = serde_json::from_slice::<Value>(&bytes);
+    let body = serde_json::from_slice::<crate::crypto::secret_json::SecretJson>(&bytes);
     if !status.is_success() || body.as_ref().is_ok_and(|body| body.get("error").is_some()) {
-        let body = body.unwrap_or(Value::Null);
+        let body = body.unwrap_or_else(|_| crate::crypto::secret_json::SecretJson(Value::Null));
         let code = body["error"]["code"].as_i64();
         let confirmed_refusal = status.is_client_error()
             && (status == StatusCode::TOO_MANY_REQUESTS
