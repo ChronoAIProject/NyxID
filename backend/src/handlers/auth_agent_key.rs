@@ -859,3 +859,11 @@ pub(super) mod guarded_delivery_tests {
 
 #[cfg(test)]
 crate::api_docs::secret_trait_tests::assert_not_impl!(DeliveryResponse, std::fmt::Display);
+
+#[cfg(test)]
+#[test]
+fn guarded_delivery_debug_redacts_credential() {
+    let delivery = guarded_delivery_tests::fixture();
+    let dummy = delivery.credential.as_str();
+    assert!(!format!("{delivery:?} {delivery:#?}").contains(dummy));
+}
