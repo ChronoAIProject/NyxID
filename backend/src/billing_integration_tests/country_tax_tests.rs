@@ -1754,7 +1754,11 @@ async fn reserve_country_wallet(
         },
         &Uuid::new_v4().to_string(),
         owner,
-    );
+    )
+    // BillingService marks the authorized platform lane before calling this
+    // lower-level gate. Exercise that funded lane rather than a metering-only
+    // context, which intentionally returns no reservation.
+    .with_platform_metering(true);
     crate::services::billing::reservation::gate_and_reserve_with_country(
         db,
         Some(&FakeLago::default()),
