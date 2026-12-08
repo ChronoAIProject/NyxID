@@ -682,7 +682,15 @@ async fn guest_faq_requires_explicit_no_approval_policy_without_forwarding_or_ap
         if !explicit_required {
             crate::test_utils::set_test_approval_preference(&f.state.db, &f.b.user_id, true).await;
         }
-        crate::test_utils::set_test_writes_only_approval(&f.state.db, &f.b.user_id).await;
+        assert!(
+            crate::services::approval_service::user_requires_approval(
+                &f.state.db,
+                &f.b.user_id,
+                &crate::models::service_approval_config::ApprovalVerb::Write
+            )
+            .await
+            .unwrap()
+        );
         let s = active_session(&f, "approval-required-call").await;
         let (mut output, worker) =
             coordinator::turn(f.state.clone(), &f.b, &s, "utterance-1", "Read the FAQ")

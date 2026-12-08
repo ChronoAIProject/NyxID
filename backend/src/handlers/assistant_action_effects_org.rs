@@ -3487,7 +3487,8 @@ mod wave4_effect_tests {
         for (legacy, mode) in [
             (Some(true), None),
             (None, Some(GlobalApprovalMode::All)),
-            (Some(false), None),
+            // Off is the unset default, so the first update must ask for a different mode.
+            (None, Some(GlobalApprovalMode::WritesOnly)),
         ] {
             let actor = uuid::Uuid::new_v4().to_string();
             let request = || AssistantNotificationsUpdateRequest {
