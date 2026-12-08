@@ -189,12 +189,14 @@ const rootRoute = createRootRoute({
   ),
 });
 
+export const VERIFY_EMAIL_PATH = "/verify-email/confirm";
+
 const authLayout = createRoute({
   id: "auth",
   getParentRoute: () => rootRoute,
   beforeLoad: ({ location }) => {
     discardUnrelatedSkillSetup(location.pathname, location.searchStr);
-    if (location.pathname === "/verify-email/confirm") return;
+    if (location.pathname === VERIFY_EMAIL_PATH) return;
     const params = new URLSearchParams(location.searchStr);
     if (location.pathname === "/login" && params.get("direct") === "true") return;
     const { isAuthenticated, isLoading, user } = useAuthStore.getState();
@@ -288,7 +290,7 @@ const registerRoute = createRoute({
 });
 
 const verifyEmailRoute = createRoute({
-  path: "/verify-email/confirm",
+  path: VERIFY_EMAIL_PATH,
   getParentRoute: () => authLayout,
   component: VerifyEmailPage,
 });
