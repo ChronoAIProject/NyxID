@@ -132,7 +132,7 @@ async fn org_default_does_not_extend_to_assistant_or_durable_credentials() {
     for fields in [
         doc! {"assistant_agent_owner_id": &f.org},
         doc! {"assistant_group_id": "group"},
-        doc! {"platform": super::assistant_agent_credential_service::ASSISTANT_PLATFORM},
+        doc! {"platform": crate::services::assistant_agent_credential_service::ASSISTANT_PLATFORM},
         doc! {"purpose": "scheduled_invocation"},
         doc! {"purpose": "permission_bound"},
         doc! {"is_active": false},
