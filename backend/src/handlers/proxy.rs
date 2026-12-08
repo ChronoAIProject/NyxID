@@ -3663,6 +3663,7 @@ async fn execute_proxy_inner(
 type ResolvedProxyExecutionFuture<'a> =
     futures::future::BoxFuture<'a, AppResult<(ResolvedProxyExecution, SecretHeaders)>>;
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn resolve_proxy_execution<'a>(
     state: &'a AppState,
@@ -3996,15 +3997,17 @@ async fn resolve_proxy_execution_inner(
                 .as_deref()
                 .is_none_or(|owner| owner == user_id_str)
             && let (Some(ak_id), Some(us_id)) = (&auth_user.api_key_id, &pre.user_service_id)
-            && let Some(override_cred) = Box::pin(proxy_service::resolve_agent_credential_override(
-                &state.db,
-                &state.encryption_keys,
-                &user_id_str,
-                ak_id,
-                us_id,
-                &pre.target,
-                Some(&state.connection_expiry_notifier),
-            ))
+            && let Some(override_cred) = box_proxy_future(|| {
+                proxy_service::resolve_agent_credential_override(
+                    &state.db,
+                    &state.encryption_keys,
+                    &user_id_str,
+                    ak_id,
+                    us_id,
+                    &pre.target,
+                    Some(&state.connection_expiry_notifier),
+                )
+            })
             .await?
         {
             pre.target.credential = override_cred;
@@ -4040,11 +4043,9 @@ async fn resolve_proxy_execution_inner(
     } else if target_mode == TargetMode::AdminManaged {
         // Server-chosen platform target: resolve the admin row alone, with
         // no caller-owned routing state. See `execute_admin_proxy`.
-        let target = proxy_service::resolve_admin_proxy_target(
-            &state.db,
-            &state.encryption_keys,
-            service_id,
-        )
+        let target = box_proxy_future(|| {
+            proxy_service::resolve_admin_proxy_target(&state.db, &state.encryption_keys, service_id)
+        })
         .await?;
         let catalog_service_slug = target.catalog_slug.clone();
         let has_server_credential = true;
@@ -4100,12 +4101,9 @@ async fn resolve_proxy_execution_inner(
             has_server_credential,
             resolved_user_service_id,
             node_routing_required,
-        ) = Box::pin(resolve_via_downstream_service(
-            state,
-            auth_user,
-            &user_id_str,
-            service_id,
-        ))
+        ) = box_proxy_future(|| {
+            resolve_via_downstream_service(state, auth_user, &user_id_str, service_id)
+        })
         .await?;
         let catalog_service_slug = target.catalog_slug.clone();
         // Legacy path resolution succeeded — this is still personal
@@ -4325,6 +4323,7 @@ enum ProxyExecutionPhase<'a> {
 // Construct large futures outside the authorization poll frame: boxing at the
 // await site still leaves the unboxed temporary on that stack. Preserve the
 // existing allocation and concrete future type for the authorization calls.
+#[inline(never)]
 fn box_proxy_future<F>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>>
 where
     F: std::future::Future,
@@ -4333,6 +4332,7 @@ where
 }
 
 // Keep construction of the large dispatch future outside the guard's poll frame.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn execute_resolved_proxy_boxed<'a>(
     state: &'a AppState,
@@ -5370,23 +5370,25 @@ async fn execute_resolved_proxy_inner<'a>(
                 .into();
             permission_headers = chatgpt_translator::execution_header_map();
         }
-        crate::services::execution_permission_dispatch::admit_http(
-            state,
-            auth_user,
-            resolved_user_service_id.as_deref(),
-            effective_owner_for_approval.as_deref(),
-            &mut target,
-            permission_method,
-            &permission_path,
-            permission_rest_path,
-            query.as_deref(),
-            &permission_body,
-            &permission_headers,
-            None,
-            &operation,
-            is_auto_connected_for_approval,
-            None,
-        )
+        box_proxy_future(|| {
+            crate::services::execution_permission_dispatch::admit_http(
+                state,
+                auth_user,
+                resolved_user_service_id.as_deref(),
+                effective_owner_for_approval.as_deref(),
+                &mut target,
+                permission_method,
+                &permission_path,
+                permission_rest_path,
+                query.as_deref(),
+                &permission_body,
+                &permission_headers,
+                None,
+                &operation,
+                is_auto_connected_for_approval,
+                None,
+            )
+        })
         .await
         .inspect_err(|error| request_audit.model_approval_error(error))?;
     }
@@ -5411,23 +5413,25 @@ async fn execute_resolved_proxy_inner<'a>(
             )
             .await?
         } else {
-            crate::services::assistant_service_execution::check_http_projected(
-                state,
-                auth_user,
-                resolved_user_service_id.as_deref(),
-                effective_owner_for_approval.as_deref(),
-                &target,
-                &method_str,
-                path,
-                query.as_deref(),
-                &body_bytes,
-                assistant_ack.as_deref(),
-                pool_authority
-                    .as_ref()
-                    .map(|authority| authority.pool_id.as_str()),
-                &all_headers,
-                &assistant_projection,
-            )
+            box_proxy_future(|| {
+                crate::services::assistant_service_execution::check_http_projected(
+                    state,
+                    auth_user,
+                    resolved_user_service_id.as_deref(),
+                    effective_owner_for_approval.as_deref(),
+                    &target,
+                    &method_str,
+                    path,
+                    query.as_deref(),
+                    &body_bytes,
+                    assistant_ack.as_deref(),
+                    pool_authority
+                        .as_ref()
+                        .map(|authority| authority.pool_id.as_str()),
+                    &all_headers,
+                    &assistant_projection,
+                )
+            })
             .await
             .inspect_err(|error| {
                 if matches!(error, AppError::AssistantModelAuthorityChanged) {
@@ -5703,14 +5707,16 @@ async fn execute_resolved_proxy_inner<'a>(
                     auth_user.api_key_id.as_deref(),
                 )
                 .await?;
-            let waiter = approval_service::ConnectedWait::for_service(
-                &state.db,
-                &pending.resolution.mode,
-                &mut request_operation,
-                &operation,
-                auth_user.assistant_chat.as_deref(),
-                timeout_secs,
-            )
+            let waiter = box_proxy_future(|| {
+                approval_service::ConnectedWait::for_service(
+                    &state.db,
+                    &pending.resolution.mode,
+                    &mut request_operation,
+                    &operation,
+                    auth_user.assistant_chat.as_deref(),
+                    timeout_secs,
+                )
+            })
             .await?;
             let supervisor_effect = if node_route.is_none()
                 && streaming_body.is_none()
@@ -5742,16 +5748,18 @@ async fn execute_resolved_proxy_inner<'a>(
             } else {
                 None
             };
-            let supervisor = crate::services::supervisor_write::prepare(
-                &state.db,
-                auth_user.assistant_chat.as_deref(),
-                resolved_user_service_id.as_deref(),
-                &pending.primary_owner_user_id,
-                &pending.resolution.mode,
-                supervisor_effect,
-                &target.base_url,
-                service_id,
-            )
+            let supervisor = box_proxy_future(|| {
+                crate::services::supervisor_write::prepare(
+                    &state.db,
+                    auth_user.assistant_chat.as_deref(),
+                    resolved_user_service_id.as_deref(),
+                    &pending.primary_owner_user_id,
+                    &pending.resolution.mode,
+                    supervisor_effect,
+                    &target.base_url,
+                    service_id,
+                )
+            })
             .await?;
             if auth_user
                 .execution_permission
@@ -5790,15 +5798,19 @@ async fn execute_resolved_proxy_inner<'a>(
             .await?;
 
             if let Some(review) = &supervisor
-                && !crate::handlers::nyxbot::deliver_supervisor_review(
-                    state,
-                    &approval_request,
-                    review,
-                )
+                && !box_proxy_future(|| {
+                    crate::handlers::nyxbot::deliver_supervisor_review(
+                        state,
+                        &approval_request,
+                        review,
+                    )
+                })
                 .await?
             {
-                approval_request =
-                    approval_service::fallback_supervisor_review(state, &approval_request).await?;
+                approval_request = box_proxy_future(|| {
+                    approval_service::fallback_supervisor_review(state, &approval_request)
+                })
+                .await?;
             }
             if let Some(chat) = auth_user.assistant_chat.as_deref() {
                 crate::services::assistant_activity_decision::approval(
@@ -5811,16 +5823,17 @@ async fn execute_resolved_proxy_inner<'a>(
             }
             // Block until the user approves/rejects or timeout expires
             let req_id = approval_request.id.clone();
-            waiter
-                .wait(&approval_request, &downstream_cancellation, timeout_secs)
-                .await
-                .map_err(|error| {
-                    approval_service::map_wait_for_decision_error(
-                        error,
-                        &req_id,
-                        &state.config.frontend_url,
-                    )
-                })?;
+            box_proxy_future(|| {
+                waiter.wait(&approval_request, &downstream_cancellation, timeout_secs)
+            })
+            .await
+            .map_err(|error| {
+                approval_service::map_wait_for_decision_error(
+                    error,
+                    &req_id,
+                    &state.config.frontend_url,
+                )
+            })?;
             if let Some(permit) =
                 crate::services::supervisor_write::Permit::from_request(&approval_request)
             {
@@ -5832,16 +5845,18 @@ async fn execute_resolved_proxy_inner<'a>(
                     })?
                     .bind_supervisor(Some(permit));
             }
-            approval_service::recheck_after_decision(
-                &state.db,
-                &approval_owner_user_id,
-                service_owner_for_approval,
-                service_id,
-                &operation,
-                is_auto_connected_for_approval,
-                auth_user.api_key_id.as_deref(),
-                &approval_request.approval_mode,
-            )
+            box_proxy_future(|| {
+                approval_service::recheck_after_decision(
+                    &state.db,
+                    &approval_owner_user_id,
+                    service_owner_for_approval,
+                    service_id,
+                    &operation,
+                    is_auto_connected_for_approval,
+                    auth_user.api_key_id.as_deref(),
+                    &approval_request.approval_mode,
+                )
+            })
             .await?;
             if let Some(chat) = auth_user.assistant_chat.as_deref() {
                 crate::services::assistant_activity_decision::approval(
