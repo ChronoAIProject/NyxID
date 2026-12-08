@@ -4713,9 +4713,10 @@ mod tests {
             ))
             .await
             .unwrap();
-        // No prior settings GET, channel insert, device or provider credentials.
+        // No prior settings GET, channel insert, device or provider
+        // credentials: nothing stored is Off until the owner chooses Writes only.
         assert!(
-            user_requires_approval(
+            !user_requires_approval(
                 &db,
                 &owner,
                 &crate::models::service_approval_config::ApprovalVerb::Write
@@ -4723,13 +4724,7 @@ mod tests {
             .await
             .unwrap()
         );
-        assert_eq!(
-            db.collection::<NotificationChannel>(CHANNELS)
-                .count_documents(doc! {"user_id": &owner})
-                .await
-                .unwrap(),
-            0
-        );
+        crate::test_utils::set_test_writes_only_approval(&db, &owner).await;
         let operation = crate::services::operation_descriptor::build_http_descriptor(
             "POST",
             "/v1/actions",
@@ -4875,8 +4870,7 @@ mod tests {
                 );
             }
         }
-        // Clearing the choice restores writes-only, without changing any
-        // previously stored true/false preference on read.
+        // Clearing the boolean falls back to the stored Writes only marker.
         db.collection::<NotificationChannel>(CHANNELS)
             .update_one(
                 doc! {"user_id": &owner},
@@ -5299,8 +5293,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_approval_requirement_defaults_to_required_when_no_settings() {
-        assert!(resolve_approval_requirement(None, None));
+    fn resolve_approval_requirement_defaults_to_off_when_no_settings() {
+        assert!(!resolve_approval_requirement(None, None));
     }
 
     #[test]
@@ -6517,7 +6511,7 @@ mod tests {
     // --- user_requires_approval ---
 
     #[tokio::test]
-    async fn user_requires_approval_true_before_first_settings_read() {
+    async fn user_approval_is_off_before_first_settings_read() {
         let Some(db) = connect_test_database("appr_svc_user_req_no_ch").await else {
             eprintln!("skipping: no MongoDB");
             return;
@@ -6531,7 +6525,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(result);
+        assert!(!result);
         assert_eq!(
             notification_service::get_or_create_channel(&db, &user_id)
                 .await

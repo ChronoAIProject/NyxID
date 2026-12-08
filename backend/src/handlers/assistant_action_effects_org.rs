@@ -3538,7 +3538,7 @@ mod wave4_effect_tests {
             )
             .await
             .unwrap();
-            assert_eq!(current.global_approval_mode, GlobalApprovalMode::WritesOnly);
+            assert_eq!(current.global_approval_mode, GlobalApprovalMode::Off);
             // Once the actual effect commits, the interrupted receipt can recover.
             let Json(applied) = notifications::update_settings(
                 State(state.clone()),

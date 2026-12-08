@@ -1932,6 +1932,8 @@ async fn workspace_booking_append_checks_the_connection_owners_policy_for_both_g
                 .unwrap();
         }
         let workspace = google::connect(&db, owner, "api-google-workspace").await;
+        // The owner chooses Writes only, so the guest append needs approval.
+        crate::test_utils::set_test_writes_only_approval(&db, owner).await;
         let catalog_id = workspace.catalog_service_id.as_deref().unwrap();
         let ids = db
             .collection::<Document>(crate::models::service_endpoint::COLLECTION_NAME)

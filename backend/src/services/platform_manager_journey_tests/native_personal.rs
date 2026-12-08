@@ -558,15 +558,7 @@ fn discord_browser_consent_saved_personal_reply_history_continuation_and_logout_
             )
             .await
             .unwrap();
-            assert!(
-                crate::services::approval_service::user_requires_approval(
-                    &j.state.db,
-                    &j.personal,
-                    &crate::models::service_approval_config::ApprovalVerb::Write
-                )
-                .await
-                .unwrap()
-            );
+            crate::test_utils::set_test_writes_only_approval(&j.state.db, &j.personal).await;
             j.state
                 .db
                 .collection::<crate::models::downstream_service::DownstreamService>(
