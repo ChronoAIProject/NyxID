@@ -553,8 +553,8 @@ pub fn schema(name: &str) -> Value {
         "forget" => (json!({"note_id": string(64)}), vec!["note_id"]),
         "post_to_chat" => (
             json!({"chat_id": {"type": "string", "minLength": 1, "maxLength": 64,
-                    "description": "A chat id from nyxid__list_channel_chats (or the chat \
-                    id NyxID named in your instructions)"},
+                    "description": "A chat id from nyxid__list_channel_chats (or a chat \
+                    id supplied in the task)"},
                 "text": {"type": "string", "minLength": 1, "maxLength": super::assistant_nyxagent::MAX_MESSAGE_CHARS,
                     "description": "The message to post, as plain text"},
                 "include_images": {"type": "boolean", "default": false,
@@ -1000,13 +1000,15 @@ pub(crate) fn description(name: &str) -> &'static str {
         }
         "forget" => "Delete one of your memory notes by id.",
         "post_to_chat" => {
-            "Post a message into a chat your channel bot is in, without being asked there \
-            (e.g. a scheduled update). Works only in chats you answer (NyxBot: any of the \
-            user's chats) whose posting is allowed; only when the user asked for it. Set \
-            include_images to true to send this turn's tool images (current turn only, at \
-            most eight) and server-adopted delegated images authorized for this original chat \
-            before the text; the result reports per image whether it was sent \
-            now, already delivered to that chat, skipped or failed."
+            "Proactively post a message into a chat your channel bot is in, without being asked \
+            there (e.g. a scheduled update). Replies to incoming channel messages—and their \
+            deliverable tool images—are delivered automatically by NyxID; do not use this tool \
+            just to answer the chat that asked. Works only in chats you answer (NyxBot: any of \
+            the user's chats) whose posting is allowed; only when the user asked for it. Set \
+            include_images to true to send this turn's tool images (current turn only, at most \
+            eight) and server-adopted delegated images authorized for this original chat before \
+            the text; the result reports per image whether it was sent now, already delivered to \
+            that chat, skipped or failed."
         }
         "list_channel_chats" => {
             "List the chats the user's channel bots are in: each private chat, group, channel \
@@ -1060,8 +1062,52 @@ pub(crate) fn skillset_endpoint() -> Vec<McpToolEndpoint> {
     endpoints_for(&[super::agent_skillset_service::TOOL])
 }
 
+#[cfg(test)]
 pub fn agent_endpoints() -> Vec<McpToolEndpoint> {
     endpoints_for(AGENT_TOOL_NAMES)
+}
+
+/// Agent tools with `post_to_chat` copy tailored to whether this caller can
+/// list channel chats (`nyxid__list_channel_chats` is NyxBot/shared-agent only).
+pub(crate) fn agent_endpoints_for_chat(
+    orchestrator: bool,
+    can_list_chats: bool,
+) -> Vec<McpToolEndpoint> {
+    let mut endpoints = endpoints_for(AGENT_TOOL_NAMES);
+    if let Some(post) = endpoints.iter_mut().find(|e| e.name == "post_to_chat") {
+        let scope_sentence = if orchestrator {
+            "Works in any of the user's chats whose posting is allowed; use \
+            nyxid__list_channel_chats to find chat_id."
+        } else if can_list_chats {
+            "Works only in chats you answer whose posting is allowed; use \
+            nyxid__list_channel_chats to find chat_id."
+        } else {
+            "Works only in chats you answer whose posting is allowed, using a chat_id \
+            supplied by the user or in your task instructions."
+        };
+        post.description = Some(format!(
+            "Proactively post a message into a chat your channel bot is in, without being \
+            asked there (e.g. a scheduled update). Replies to incoming channel messages—and \
+            their deliverable tool images—are delivered automatically by NyxID; do not use \
+            this tool just to answer the chat that asked. {scope_sentence} Only when the \
+            user asked for it. Set include_images to true to send this turn's tool images \
+            (current turn only, at most eight) and server-adopted delegated images authorized \
+            for this original chat before the text; the result reports per image whether it \
+            was sent now, already delivered to that chat, skipped or failed."
+        ));
+        if let Some(schema) = post.request_body_schema.as_mut()
+            && let Some(desc) = schema.pointer_mut("/properties/chat_id/description")
+        {
+            *desc = if can_list_chats {
+                json!(
+                    "A chat id from nyxid__list_channel_chats (or a chat id supplied in the task)"
+                )
+            } else {
+                json!("A chat id explicitly supplied by the user or in your task instructions")
+            };
+        }
+    }
+    endpoints
 }
 
 fn endpoints_for(names: &[&str]) -> Vec<McpToolEndpoint> {

@@ -2443,9 +2443,9 @@ async fn dispatch_operation_scopes(
                     "A specialist may request only its own operation scope".into(),
                 ));
             }
-            let selection: crate::models::agent_operation_scope::OperationSelection =
-                serde_json::from_value(args["selection"].clone())
-                    .map_err(|_| AppError::ValidationError("Invalid operation selection".into()))?;
+            let selection = crate::services::agent_operation_scope_service::parse_selection_value(
+                args["selection"].clone(),
+            )?;
             let service = text_arg(args, "service_id");
             if !agent
                 .grants
@@ -2533,9 +2533,8 @@ async fn dispatch_operation_scopes(
                 return Err(crate::errors::operation_scope::ScopeReason::SelectionMixed
                     .invalid("Use read_only with expected_revision and no explicit selection."));
             }
-            let selection: crate::models::agent_operation_scope::OperationSelection =
-                serde_json::from_value(payload)
-                    .map_err(|_| AppError::ValidationError("Invalid operation selection".into()))?;
+            let selection =
+                crate::services::agent_operation_scope_service::parse_selection_value(payload)?;
             let edit = crate::services::agent_operation_scope_service::SpecialistSelection {
                 input: &selection,
                 read_only,
@@ -2806,10 +2805,27 @@ async fn dispatch_agent_settings(
                     ));
                 }
                 let id = levels.keys().next().expect("one service").clone();
-                let mut selection: crate::models::agent_operation_scope::OperationSelection =
-                    serde_json::from_value(args["selection"].clone()).map_err(|_| AppError::ValidationError(
-                        "Provide selection.expected_revision from get_agent_operations with guests=true".into()))?;
+                let mut selection =
+                    crate::services::agent_operation_scope_service::parse_selection_value(
+                        args["selection"].clone(),
+                    )
+                    .map_err(|error| match error {
+                        AppError::OperationScope {
+                            reason:
+                                crate::errors::operation_scope::ScopeReason::InputsInvalid
+                                | crate::errors::operation_scope::ScopeReason::RulesInvalid,
+                            ..
+                        } => error,
+                        _ => AppError::ValidationError(
+                            "Provide selection.expected_revision from get_agent_operations with guests=true"
+                                .into(),
+                        ),
+                    })?;
                 if none {
+                    if !selection.inputs.is_empty() {
+                        return Err(crate::errors::operation_scope::ScopeReason::SelectionMixed
+                            .invalid("Guest access level none cannot include input limits."));
+                    }
                     selection.all_operations = false;
                     selection.endpoint_ids.clear();
                     selection.rules.clear();
@@ -5402,6 +5418,16 @@ pub async fn agent_operations(
     ))
 }
 
+pub async fn set_agent_operations_http(
+    state: State<AppState>,
+    auth: AuthUser,
+    path: Path<(String, String)>,
+    payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> AppResult<Json<Value>> {
+    let body = crate::services::agent_operation_scope_service::parse_selection_json(payload)?;
+    set_agent_operations(state, auth, path, Json(body)).await
+}
+
 pub async fn set_agent_operations(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -5485,6 +5511,16 @@ pub async fn guest_operations(
         )
         .await?,
     ))
+}
+
+pub async fn set_guest_operations_http(
+    state: State<AppState>,
+    auth: AuthUser,
+    path: Path<(String, String)>,
+    payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> AppResult<Json<Value>> {
+    let selection = crate::services::agent_operation_scope_service::parse_selection_json(payload)?;
+    set_guest_operations(state, auth, path, Json(selection)).await
 }
 
 pub async fn set_guest_operations(
