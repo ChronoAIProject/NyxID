@@ -47,7 +47,7 @@ export function RegisterPage() {
       initialPanel={1}
       returnTo={returnTo}
       initialInviteCode={inviteCode}
-      fromMobile={params.get("from") === "mobile"}
+      {...(params.get("from") === "mobile" ? { fromMobile: true } : {})}
     />
   );
 }
