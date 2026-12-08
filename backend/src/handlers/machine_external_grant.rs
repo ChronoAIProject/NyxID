@@ -12,7 +12,7 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -173,41 +173,6 @@ impl GrantReadResponse {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MachineGrantListQuery {
-    pub cursor: Option<String>,
-    pub limit: Option<i64>,
-}
-
-#[derive(Serialize)]
-pub struct MachineGrantListResponse {
-    pub external_grants: Vec<GrantResponse>,
-    pub next_cursor: Option<String>,
-}
-
-/// Additive replacement for the existing per-Machine owner list route.
-/// Route registration is owned by the integration coordinator.
-pub async fn list_machine(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    Path(machine): Path<String>,
-    Query(query): Query<MachineGrantListQuery>,
-) -> AppResult<Json<MachineGrantListResponse>> {
-    let user = owner(&auth)?;
-    let page = grants::list_for_machine_page(
-        &state.db,
-        &user,
-        &machine,
-        query.cursor.as_deref(),
-        query.limit.unwrap_or(100),
-    )
-    .await?;
-    Ok(Json(MachineGrantListResponse {
-        external_grants: page.grants.into_iter().map(Into::into).collect(),
-        next_cursor: page.next_cursor,
-    }))
-}
 fn owner(auth: &AuthUser) -> AppResult<String> {
     super::login_client_context::require_first_party_human(auth)?;
     Ok(auth.user_id.to_string())

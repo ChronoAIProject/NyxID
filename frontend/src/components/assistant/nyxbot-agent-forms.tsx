@@ -7,33 +7,32 @@ import { usePlatformModels } from "@/hooks/use-platform-models";
 import { Label } from "@/components/ui/label";
 import { useDrawerSearchEntries } from "@/lib/drawer-search";
 import { flushSync } from "react-dom";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { useOrgs } from "@/hooks/use-orgs";
+import { Link } from "@tanstack/react-router";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import {
   Select,
   SelectContent,
   SelectItem,
+  SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Check } from "lucide-react";
+import { Bot, Check, ChevronRight } from "lucide-react";
 import {
   GroupedList,
   GroupedRow,
   GroupedInput,
   GroupedFooter,
 } from "@/components/ui/grouped-list";
-import {
-  DialogBody,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { DialogBody, DialogClose } from "@/components/ui/dialog";
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -41,23 +40,17 @@ import {
   useAppForm,
 } from "@/components/ui/form";
 import {
-  GroupedSelectTrigger as SelectTrigger,
-  GroupedTextarea,
-} from "@/components/ui/grouped-list";
-import {
-  GroupedField,
-  GroupedLabel,
-  GroupedDescription,
-  GroupedMessage,
-} from "@/components/ui/grouped-fields";
-import {
+  GroupedDecisionDraft,
   GroupedDialog,
   GroupedDialogContent,
 } from "@/components/ui/grouped-dialog";
-import { GroupedDialogActions } from "@/components/ui/grouped-form";
-import { Switch } from "@/components/ui/switch";
-import { MachineGrantPicker } from "./machine-grant-picker";
+import { AssistantButton } from "@/components/assistant/ui/button";
+import { TunedSwitch } from "@/components/assistant/ui/tuned-switch";
+import { ASSISTANT_FIELD, GrantPills } from "./grant-pills";
+import { useMachineGrantRows } from "./machine-grant-picker";
 import { useAgentGrantServices } from "@/hooks/use-agent-grant-services";
+import { agentInitials } from "@/lib/assistant/nyxbot-avatar";
+import { cn } from "@/lib/utils";
 import { useCreateNyxBotAgent, useNyxBotAgents, useNyxBotOrgLimits } from "@/hooks/use-nyxbot-agents";
 import { useAuthStore } from "@/stores/auth-store";
 import { ACCOUNT_PANEL_KEYS } from "@/lib/assistant/account-panel-search";
@@ -78,6 +71,44 @@ function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
+interface ServiceGrantRow {
+  readonly slug: string;
+  readonly label: string;
+  readonly unavailable: string | undefined;
+  /** Catalog slug for the brand glyph; platform models have none. */
+  readonly catalogSlug?: string;
+  readonly iconUrl?: string;
+}
+
+/**
+ * The services and platform models a specialist may be granted, by slug.
+ * Slugs already granted but no longer connected stay listed so they can be
+ * removed.
+ */
+export function useServiceGrantRows(value: readonly string[], org?: string) {
+  const keys = useAgentGrantServices(org);
+  const models = usePlatformModels();
+  const inventory: ServiceGrantRow[] = (keys.data ?? []).map((service) => ({
+    slug: org ? service.id : service.slug,
+    label: service.label,
+    unavailable: service.executable ? undefined : "credential or node unavailable",
+    catalogSlug: service.catalog_slug ?? service.slug,
+    iconUrl: service.icon_url,
+  }));
+  inventory.push(...(models.data?.pages.flatMap((page) => page.models.map((model) => ({
+    slug: model.id, label: model.display_name, unavailable: undefined,
+  }))) ?? []));
+  const services = [
+    ...new Map(inventory.map((service) => [service.slug, service])).values(),
+  ];
+  const known = new Set(services.map((service) => service.slug));
+  const rows: ServiceGrantRow[] = [
+    ...services,
+    ...value.filter((slug) => !known.has(slug)).map((slug) => ({ slug, label: slug, unavailable: undefined })),
+  ];
+  return { keys, models, rows };
+}
+
 /**
  * Pick the connected services an agent may use, by slug. Slugs already
  * granted but no longer connected stay listed so they can be removed.
@@ -96,25 +127,8 @@ export function ServiceGrantPicker({
   readonly footer?: React.ReactNode;
 }) {
   useUiTranslation();
-  const keys = useAgentGrantServices(org);
-  const models = usePlatformModels();
+  const { keys, models, rows } = useServiceGrantRows(value, org);
   const [search, setSearch] = useState("");
-  const inventory = (keys.data ?? []).map((service) => ({
-    slug: org ? service.id : service.slug,
-    label: service.label,
-    unavailable: service.executable ? undefined : "credential or node unavailable",
-  }));
-  inventory.push(...(models.data?.pages.flatMap((page) => page.models.map((model) => ({
-    slug: model.id, label: model.display_name, unavailable: undefined,
-  }))) ?? []));
-  const services = [
-    ...new Map(inventory.map((service) => [service.slug, service])).values(),
-  ];
-  const known = new Set(services.map((service) => service.slug));
-  const rows = [
-    ...services,
-    ...value.filter((slug) => !known.has(slug)).map((slug) => ({ slug, label: slug, unavailable: undefined })),
-  ];
   useDrawerSearchEntries(keys.isPending ? [] : rows.map((service) => ({
     id: `service-${service.slug}`, title: service.label, breadcrumb: `${translateUi("Access")} › ${translateUi("Services")} › ${service.slug}`,
     keywords: `${service.slug} ${value.includes(service.slug) ? "Granted" : "Available"}`,
@@ -234,44 +248,290 @@ function useWritableOrgs() {
   );
 }
 
-function AgentOwnerPicker({
+/**
+ * The @handle a name turns into: lowercase letters, digits and hyphens,
+ * starting with a letter or digit, at most 32 characters ("Luna Bot" ->
+ * "luna-bot"). Accents are dropped; a name with no usable letters gives "".
+ */
+export function handleFromName(name: string): string {
+  return name
+    .normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+/, "")
+    .slice(0, 32)
+    .replace(/-+$/, "");
+}
+
+/**
+ * The element to return focus to when the window closes. A menu item that
+ * opened it is gone by then, so its menu's trigger stands in for it.
+ */
+function captureOpener(): HTMLElement | null {
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const menu = active?.closest<HTMLElement>('[role="menu"]');
+  if (!menu?.id) return active;
+  const trigger = Array.from(document.querySelectorAll<HTMLElement>("[aria-controls]")).find(
+    (element) => element.getAttribute("aria-controls") === menu.id,
+  );
+  return trigger ?? active;
+}
+
+/**
+ * The face beside Name. A specialist's face is drawn from its id, which the
+ * server assigns on create, so the preview shows the name's initials instead
+ * of a face that would change once the agent exists.
+ */
+function NameFace({ name }: { readonly name: string }) {
+  const trimmed = name.trim();
+  return (
+    <span
+      aria-hidden
+      className="flex size-14 shrink-0 select-none items-center justify-center rounded-full bg-violet type-avatar-initials-header text-white"
+    >
+      {trimmed ? agentInitials(trimmed) : <Bot className="size-6" />}
+    </span>
+  );
+}
+
+function ServiceGrantPills({
+  org,
+  value,
+  onChange,
+  disabled,
+  footer,
+}: {
+  readonly org?: string;
+  readonly value: readonly string[];
+  readonly onChange: (slugs: string[]) => void;
+  readonly disabled?: boolean;
+  readonly footer?: React.ReactNode;
+}) {
+  useUiTranslation();
+  const { keys, models, rows } = useServiceGrantRows(value, org);
+  return (
+    <GrantPills
+      label={translateUi("Apps it can use")}
+      rows={rows.map((row) => ({
+        id: row.slug,
+        label: row.label,
+        iconSlug: row.catalogSlug,
+        iconUrl: row.iconUrl,
+        unavailable: row.unavailable,
+      }))}
+      value={value}
+      onChange={onChange}
+      disabled={disabled}
+      pending={keys.isPending}
+      pendingText={translateUi("Loading your apps...")}
+      emptyText={translateUi("You have no connected apps yet. Connect an app first, then pick it here; the agent uses only the apps you pick.")}
+      failed={Boolean(keys.error)}
+      searchLabel={translateUi("Search apps")}
+      moreLabel={translateUi("More apps")}
+      footer={
+        <>
+          <NyxBotPricing />
+          {models.hasNextPage ? (
+            <AssistantButton
+              variant="text"
+              className="-ml-[9px] mt-1.5"
+              disabled={models.isFetchingNextPage}
+              onClick={() => void models.fetchNextPage()}
+            >
+              {translateUi("More platform models")}
+            </AssistantButton>
+          ) : null}
+          {keys.error ? (
+            <p role="alert" className="mt-2 type-secondary text-stop">
+              {translateUi("Could not refresh apps. Your selections are kept.")}
+            </p>
+          ) : null}
+          {footer}
+        </>
+      }
+    />
+  );
+}
+
+function MachineGrantPills({
+  kind,
+  org,
+  value,
+  onChange,
+  disabled,
+  footer,
+}: {
+  readonly kind: "machines" | "logins";
+  readonly org?: string;
+  readonly value: readonly string[];
+  readonly onChange: (ids: string[]) => void;
+  readonly disabled?: boolean;
+  readonly footer?: React.ReactNode;
+}) {
+  useUiTranslation();
+  const { rows, availableRows, inventory, error, pending } = useMachineGrantRows(kind, value, org);
+  const machines = kind === "machines";
+  return (
+    <GrantPills
+      label={machines ? translateUi("Machines it can use") : translateUi("Saved logins it can use")}
+      rows={rows}
+      value={value}
+      onChange={onChange}
+      disabled={disabled}
+      pending={pending}
+      pendingText={machines ? translateUi("Loading your machines...") : translateUi("Loading your saved logins...")}
+      failed={Boolean(error)}
+      emptyText={
+        machines
+          ? translateUi("None available. Pair a machine first, then grant it here.")
+          : translateUi("None available. Save a login first, then grant it here.")
+      }
+      searchLabel={machines ? translateUi("Search machines") : translateUi("Search saved logins")}
+      moreLabel={machines ? translateUi("More machines") : translateUi("More saved logins")}
+      footer={
+        <>
+          {error ? (
+            <div className="mt-2 space-y-2">
+              <p role="alert" className="type-secondary text-stop">
+                {translateUi(machines ? "Machines could not be loaded. Your selections are kept." : "Saved logins could not be loaded. Your selections are kept.")}
+              </p>
+              <AssistantButton variant="text" disabled={inventory.isFetching} onClick={() => void inventory.refetch()}>
+                {translateUi("Retry")}
+              </AssistantButton>
+            </div>
+          ) : null}
+          {!pending && !error && !availableRows.length ? (
+            <AssistantButton asChild variant="text" className="-ml-[9px] mt-1.5">
+              {machines ? <Link to="/assistant/machines/new">{translateUi("Pair a machine")}</Link> : <Link to="/assistant/machines" search={{ tab: "logins" }}>{translateUi("Manage saved logins")}</Link>}
+            </AssistantButton>
+          ) : null}
+          {footer}
+        </>
+      }
+    />
+  );
+}
+
+const SEGMENT =
+  "assistant-ui h-[30px] cursor-pointer rounded-full px-3.5 transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep motion-reduce:active:scale-100";
+
+/** "Who it works for": Just me or one of the person's organizations. */
+function AgentOwnerChoice({
   value,
   onChange,
 }: {
   readonly value?: string;
-  readonly onChange: (id: string | undefined) => void;
+  readonly onChange: (org: string | undefined) => void;
 }) {
   useUiTranslation();
   const writable = useWritableOrgs();
+  const labelId = useId();
+  if (!writable.length) return null;
   return (
-    <GroupedList
-      footer={
-        value
-          ? translateUi("Admins and Members maintain this agent. Each member has private chats; memory is shared.")
-          : undefined
-      }
-    >
-      <GroupedRow>
-        <Label className="flex-1" htmlFor="agent-owner">{translateUi("Ownership")}</Label>
-        <Select
-          value={value ?? "personal"}
-          onValueChange={(id) => onChange(id === "personal" ? undefined : id)}
-        >
-          <SelectTrigger id="agent-owner">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="personal">{translateUi("Personal")}</SelectItem>
-            {writable.map((org) => (
-              <SelectItem key={org.id} value={org.id}>
-                {org.display_name ?? org.slug}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </GroupedRow>
-    </GroupedList>
+    <div>
+      <span id={labelId} className="mb-2 block type-assistant-row-title text-foreground">
+        {translateUi("Who it works for")}
+      </span>
+      <div
+        role="group"
+        aria-labelledby={labelId}
+        className="inline-flex gap-0.5 rounded-full border border-line p-[3px]"
+      >
+        {(
+          [
+            [translateUi("Just me"), !value, () => onChange(undefined)],
+            [translateUi("My organization"), Boolean(value), () => onChange(value ?? writable[0]!.id)],
+          ] as const
+        ).map(([text, pressed, choose]) => (
+          <button
+            key={text}
+            type="button"
+            aria-pressed={pressed}
+            onClick={() => {
+              if (!pressed) choose();
+            }}
+            className={cn(
+              SEGMENT,
+              pressed
+                ? "bg-tint type-secondary-emphasis text-tint-foreground"
+                : "type-secondary text-muted-foreground hover:bg-overlay hover:text-foreground",
+            )}
+          >
+            {text}
+          </button>
+        ))}
+      </div>
+      {value ? (
+        <div className="mt-3">
+          <Label htmlFor="agent-owner" data-label-size="assistant" className="mb-2 block text-foreground">
+            {translateUi("Organization")}
+          </Label>
+          <Select value={value} onValueChange={onChange}>
+            <SelectTrigger
+              id="agent-owner"
+              className="h-11 rounded-[12px] border-line-strong bg-field px-3 py-0 text-foreground focus-visible:border-violet focus-visible:shadow-[0_0_0_3px_color-mix(in_srgb,var(--color-violet)_22%,transparent)]"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {writable.map((org) => (
+                <SelectItem key={org.id} value={org.id}>
+                  {org.display_name ?? org.slug}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      ) : null}
+      {value ? (
+        <p className="mt-1.5 type-secondary text-faint">
+          {translateUi("Admins and Members maintain this agent. Each member has private chats; memory is shared.")}
+        </p>
+      ) : null}
+    </div>
   );
+}
+
+/*
+ * The mockup's "dim to focus" backdrop for this window only: a 38 % dark tint
+ * with no blur. The shared dialog overlay takes no class, so the tint reaches
+ * it from the window itself (the overlay is the element portalled straight
+ * before it). The page push-back is `usePagePushBack` below.
+ */
+const NEW_AGENT_SCRIM =
+  "[[data-state]:has(+&)]:bg-[rgba(14,14,16,0.38)] [[data-state]:has(+&)]:backdrop-blur-none";
+
+/**
+ * The frame every assistant window shares (New agent, New crew): 540 px,
+ * 18 px corners, the light page grey by day and the panel colour by night,
+ * the dim-to-focus scrim and a small close button.
+ */
+export const ASSISTANT_WINDOW = cn(
+          NEW_AGENT_SCRIM,
+          "bg-[#F5F6F8] dark:bg-panel md:max-w-[540px] md:rounded-[18px] md:border-line md:p-0 md:shadow-[0_40px_80px_-30px_rgba(0,0,0,0.5)]",
+          "[&>div]:gap-0",
+          "[&>[data-icon-button]]:right-4 [&>[data-icon-button]]:size-7 [&>[data-icon-button]]:min-h-0 [&>[data-icon-button]]:min-w-0 [&>[data-icon-button]]:rounded-lg [&>[data-icon-button]]:text-muted-foreground [&>[data-icon-button]]:opacity-100 [&>[data-icon-button]]:transition-colors [&>[data-icon-button]]:focus-visible:outline-2 [&>[data-icon-button]]:focus-visible:outline-violet-deep [&>[data-icon-button]:hover]:bg-overlay [&>[data-icon-button]:hover]:text-foreground md:[&>[data-icon-button]]:top-5! md:[&>[data-icon-button]]:right-5",
+);
+
+/**
+ * While the window is open the page behind eases back to 98.6 % (app.css,
+ * `html[data-page-push]`). An attribute on <html> costs nothing per change,
+ * where a `body:has()` rule would make the browser re-check the whole page on
+ * every update. On close it eases back, then the attribute goes.
+ */
+export function usePagePushBack(active = true) {
+  useEffect(() => {
+    if (!active) return;
+    const root = document.documentElement;
+    root.dataset.pagePush = "open";
+    return () => {
+      root.dataset.pagePush = "closed";
+      window.setTimeout(() => {
+        if (root.dataset.pagePush === "closed") delete root.dataset.pagePush;
+      }, 250);
+    };
+  }, [active]);
 }
 
 function ChangeLimitAction({organization,onOpen}: {readonly organization:boolean;readonly onOpen:()=>void}) {
@@ -282,7 +542,10 @@ function ChangeLimitAction({organization,onOpen}: {readonly organization:boolean
   }}>{translateUi("Change limit")}</Button>;
 }
 
-/** Create a specialist: its name, role and starting grants. */
+/**
+ * Create a specialist ("Calm form", DESIGN.md "New agent window"). The visible Name is the display name;
+ * the @handle the API needs follows it until edited under More options.
+ */
 export function NewAgentDialog({
   owner = "personal",
   onClose,
@@ -316,8 +579,16 @@ export function NewAgentDialog({
     },
   });
   const [error, setError] = useState<string>();
-  const [limitSettingsVisited, setLimitSettingsVisited] = useState(false);
+  const [handleEdited, setHandleEdited] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  usePagePushBack();
+  const [opener] = useState(captureOpener);
+  const nameInput = useRef<HTMLInputElement | null>(null);
+  const ids = { access: useId(), accessHelp: useId(), more: useId() };
   const org = form.watch("org");
+  const displayName = form.watch("display_name") ?? "";
+  const handle = form.watch("name");
+  const [limitSettingsVisited, setLimitSettingsVisited] = useState(false);
   const agents = useNyxBotAgents(true, { refetchOnMount: "always" });
   const orgLimits = useNyxBotOrgLimits(orgAgentsEnabled);
   const selectedLimit = orgLimits.data?.organizations.find((entry) => entry.org_id === org);
@@ -333,18 +604,39 @@ export function NewAgentDialog({
     form.setValue("org", firstOrg, { shouldDirty: false, shouldTouch: false });
   }, [firstOrg, form, orgAgentsEnabled, owner]);
 
+  function setOwner(next: string | undefined) {
+    // Grants belong to an owner, so a new owner starts with none.
+    form.setValue("org", next);
+    form.setValue("services", []);
+    form.setValue("machines", []);
+    form.setValue("logins", []);
+    form.setValue("account_read", false);
+  }
+
   async function submit(values: AssistantAgentCreate) {
     if (atLimit) return;
     setError(undefined);
+    const display = values.display_name?.trim() ?? "";
     try {
-      const agent = await create.mutateAsync(values);
-      flushSync(() => form.reset(values));
+      const result = await create.mutateAsync({
+        ...values,
+        // A name that is already its handle needs no separate display name.
+        display_name: display === values.name ? "" : display,
+      });
       created.current = true;
-      onCreated(agent);
+      flushSync(() => form.reset(values));
+      onCreated(result);
     } catch (cause) {
       setError(errorMessage(cause, translateUi("Could not create the agent. Try again.")));
     }
   }
+
+  const trimmedName = displayName.trim();
+  const note = handle && !form.formState.errors.name
+    ? translateUi("@{{handle}} · how you mention it in a chat", { handle })
+    : trimmedName
+      ? translateUi("Give it a handle under More options.")
+      : translateUi("Its @handle comes from the name.");
 
   return (
     <GroupedDialog
@@ -356,43 +648,41 @@ export function NewAgentDialog({
     >
       <GroupedDialogContent
         data-retains-account-panels=""
-        onCloseAutoFocus={event => {
-          if (created.current) {
-            event.preventDefault();
-          } else if (returnFocus) {
-            event.preventDefault();
-            restorePanelFocus(returnFocus);
-          }
-        }}
         scrollMode="body"
-        className="md:max-w-lg"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          nameInput.current?.focus();
+        }}
+        onCloseAutoFocus={(event) => {
+          // After creating, the new agent's chat takes focus instead.
+          if (created.current) { event.preventDefault(); return; }
+          event.preventDefault();
+          restorePanelFocus(returnFocus ?? opener);
+        }}
+        className={ASSISTANT_WINDOW}
       >
-        <DialogHeader className="shrink-0 pr-6">
-          <DialogTitle>{translateUi("New agent")}</DialogTitle>
-          <DialogDescription>{translateUi("A specialist keeps its own memory and threads and uses only the services you grant here. When you talk to it directly it handles the work itself and tells you what it is missing; you add grants in its details.")}</DialogDescription>
-        </DialogHeader>
+        <div className="shrink-0 pr-10 pb-1.5 md:px-5 md:pt-5 md:pr-14">
+          <DialogPrimitive.Title className="type-assistant-dialog-title text-foreground">
+            {translateUi("New agent")}
+          </DialogPrimitive.Title>
+          <DialogPrimitive.Description className="mt-1.5 type-body text-muted-foreground">
+            {translateUi("A helper with its own job. It only uses the apps you pick here.")}
+          </DialogPrimitive.Description>
+        </div>
         <Form {...form}>
-          <form noValidate onSubmit={event => void form.handleSubmit(submit)(event)}>
-            <DialogBody className="space-y-6 pb-4">
-              {orgAgentsEnabled ? (
-                <AgentOwnerPicker
-                  value={org}
-                  onChange={(id) => {
-                    form.setValue("org", id);
-                    form.setValue("services", []);
-                    form.setValue("machines", []);
-                    form.setValue("logins", []);
-                    form.setValue("account_read", false);
-                  }}
-                />
-              ) : (
-                <GroupedList title={translateUi("Ownership")}>
-                  <GroupedRow title={translateUi("Personal")} />
-                  <GroupedFooter>{translateUi("Organization agents are not enabled yet.")}</GroupedFooter>
-                </GroupedList>
-              )}
+          <form noValidate onSubmit={(event) => void form.handleSubmit(submit)(event)}>
+            <GroupedDecisionDraft
+              dirty={form.formState.isDirty}
+              pending={create.isPending}
+              discard={() => {
+                form.reset();
+                setError(undefined);
+                setHandleEdited(false);
+              }}
+            />
+            <DialogBody className="space-y-5 pt-4 pb-[18px] md:px-5">
               {live !== undefined && limit !== undefined && <GroupedList>
-                <GroupedRow title={translateUi("Live specialists: {{live}} of {{limit}}", {live,limit})} />
+                <GroupedRow title={translateUi("Live specialists: {{live}} of {{limit}}", { live, limit })} />
                 {(atLimit || limitSettingsVisited) && <GroupedFooter>
                   <div className="space-y-1">
                     {atLimit && <p role="alert" className="text-warning">{translateUi("The live-specialist limit has been reached. Reuse or destroy a specialist, or raise the limit.")}</p>}
@@ -402,169 +692,225 @@ export function NewAgentDialog({
                   </div>
                 </GroupedFooter>}
               </GroupedList>}
-              <GroupedList title={translateUi("Profile")}>
-                <FormField
-                  control={form.control}
-                  name="name"
-                  render={({ field }) => (
-                    <GroupedField>
-                      <GroupedLabel>{translateUi("Name")}</GroupedLabel>
-                      <FormControl>
-                        <GroupedInput
-                          placeholder={translateUi("researcher")}
-                          autoComplete="off"
-                          maxLength={32}
-                          {...field}
-                          onChange={(event) => field.onChange(event.target.value.toLowerCase())
-                          }
-                        />
-                      </FormControl>
-                      <GroupedDescription className="text-13">{translateUi("The @handle: lowercase letters, digits and hyphens.")}</GroupedDescription>
-                      <GroupedMessage />
-                    </GroupedField>
-                  )}
-                />
+              <div className="flex items-center gap-3.5">
+                <NameFace name={displayName} />
                 <FormField
                   control={form.control}
                   name="display_name"
                   render={({ field }) => (
-                    <GroupedField>
-                      <GroupedLabel>{translateUi("Display name")}{" "}
-                        <span className="text-text-tertiary">{translateUi("(optional)")}</span>
-                      </GroupedLabel>
+                    <FormItem className="min-w-0 flex-1 space-y-0">
+                      <FormLabel data-label-size="assistant" className="mb-2 block text-foreground">{translateUi("Name")}</FormLabel>
                       <FormControl>
-                        <GroupedInput
-                          placeholder={translateUi("Luna")}
+                        <input
+                          className={ASSISTANT_FIELD}
+                          placeholder={translateUi("e.g. Luna")}
                           autoComplete="off"
                           maxLength={ASSISTANT_AGENT_DISPLAY_NAME_MAX}
                           {...field}
+                          value={field.value ?? ""}
+                          ref={(element) => {
+                            field.ref(element);
+                            nameInput.current = element;
+                          }}
+                          onChange={(event) => {
+                            field.onChange(event.target.value);
+                            if (!handleEdited) {
+                              const nextHandle = handleFromName(event.target.value);
+                              form.setValue("name", nextHandle);
+                              if (event.target.value.trim() && !nextHandle) setMoreOpen(true);
+                            }
+                          }}
                         />
                       </FormControl>
-                      <GroupedDescription className="text-13">{translateUi("Shown instead of the @handle.")}</GroupedDescription>
-                      <GroupedMessage />
-                    </GroupedField>
+                      <FormDescription className="mt-1.5 truncate text-faint">{note}</FormDescription>
+                      <FormMessage className="mt-1" />
+                    </FormItem>
                   )}
                 />
-                <FormField
-                  control={form.control}
-                  name="description"
-                  render={({ field }) => (
-                    <GroupedField>
-                      <GroupedLabel>{translateUi("Role")}</GroupedLabel>
-                      <FormControl>
-                        <GroupedTextarea
-                          maxLength={2048}
-                          placeholder={translateUi("Tracks open GitHub issues and reports the urgent ones.")}
-                          {...field}
-                        />
-                      </FormControl>
-                      <GroupedMessage />
-                    </GroupedField>
-                  )}
-                />
-                <FormField
-                  control={form.control}
-                  name="persona"
-                  render={({ field }) => (
-                    <GroupedField>
-                      <GroupedLabel>{translateUi("Persona")}{" "}
-                        <span className="text-text-tertiary">{translateUi("(optional)")}</span>
-                      </GroupedLabel>
-                      <FormControl>
-                        <GroupedTextarea
-                          maxLength={ASSISTANT_AGENT_PERSONA_MAX}
-                          placeholder={PERSONA_HINT}
-                          {...field}
-                        />
-                      </FormControl>
-                      <GroupedDescription className="text-13">{translateUi("Personality and tone only; it never changes what the agent may do.")}</GroupedDescription>
-                      <GroupedMessage />
-                    </GroupedField>
-                  )}
-                />
-              </GroupedList>
+              </div>
+              <FormField
+                control={form.control}
+                name="description"
+                render={({ field }) => (
+                  <FormItem className="space-y-0">
+                    <FormLabel data-label-size="assistant" className="mb-2 block text-foreground">{translateUi("What should it do?")}</FormLabel>
+                    <FormControl>
+                      <textarea
+                        className={cn(ASSISTANT_FIELD, "min-h-[72px] resize-y")}
+                        maxLength={2048}
+                        placeholder={translateUi("e.g. Keep an eye on our GitHub issues and tell me about the urgent ones.")}
+                        {...field}
+                      />
+                    </FormControl>
+                    <FormMessage className="mt-1" />
+                  </FormItem>
+                )}
+              />
               <FormField
                 control={form.control}
                 name="services"
                 render={({ field }) => (
-                  <FormItem>
-                    <ServiceGrantPicker
-                      footer={<FormMessage className="text-13" />}
+                  <FormItem className="space-y-0">
+                    <ServiceGrantPills
                       org={org}
                       value={field.value}
                       onChange={field.onChange}
+                      disabled={create.isPending}
+                      footer={<FormMessage className="mt-1" />}
                     />
                   </FormItem>
                 )}
               />
-              {(
-                ["machines", ...(org ? [] : ["logins"])] as (
-                  | "machines"
-                  | "logins"
-                )[]
-              ).map((kind) => (
-                <FormField
-                  key={kind}
-                  control={form.control}
-                  name={kind}
-                  render={({ field }) => (
-                    <FormItem>
-                      <MachineGrantPicker
-                        org={org}
-                        kind={kind}
-                        value={field.value ?? []}
-                        onChange={field.onChange}
-                        disabled={create.isPending}
-                        footer={<FormMessage className="text-13" />}
-                      />
-                    </FormItem>
-                  )}
-                />
-              ))}
+              {orgAgentsEnabled ? (
+                <AgentOwnerChoice value={org} onChange={setOwner} />
+              ) : (
+                <div>
+                  <span className="mb-2 block type-assistant-row-title text-foreground">{translateUi("Who it works for")}</span>
+                  <p className="type-secondary text-muted-foreground">
+                    {translateUi("Just me.")} {translateUi("Organization agents are not enabled yet.")}
+                  </p>
+                </div>
+              )}
               {!org ? (
                 <FormField
                   control={form.control}
                   name="account_read"
                   render={({ field }) => (
-                    <GroupedList title={translateUi("Account access")}>
-                      <GroupedField inline>
-                        <div className="min-w-0 flex-1">
-                          <FormLabel>{translateUi("Read my account")}</FormLabel>
-                          <GroupedDescription>{translateUi("Lets it look up your keys, services and nodes. It can never change or delete them.")}</GroupedDescription>
-                        </div>
-                        <FormControl>
-                          <Switch checked={field.value} onCheckedChange={field.onChange} />
-                        </FormControl>
-                      </GroupedField>
-                    </GroupedList>
+                    <div className="flex items-center gap-3.5 rounded-[14px] bg-overlay px-3.5 py-3">
+                      <div className="min-w-0 flex-1">
+                        <p id={ids.access} className="type-assistant-row-title text-foreground">
+                          {translateUi("Let it read my account")}
+                        </p>
+                        <p id={ids.accessHelp} className="type-secondary text-muted-foreground">
+                          {translateUi("It can look up your keys, connected apps and machines. It can never change or delete them.")}
+                        </p>
+                      </div>
+                      <TunedSwitch
+                        aria-labelledby={ids.access}
+                        aria-describedby={ids.accessHelp}
+                        checked={field.value}
+                        onCheckedChange={field.onChange}
+                        disabled={create.isPending}
+                      />
+                    </div>
                   )}
                 />
               ) : null}
-              {error ? (
-                <GroupedList
-                  footer={
-                    <p role="alert" className="text-destructive">
-                      {translateUi(error)}
-                    </p>
-                  }
+              <div>
+                <button
+                  type="button"
+                  aria-expanded={moreOpen}
+                  aria-controls={ids.more}
+                  onClick={() => setMoreOpen((open) => !open)}
+                  className="assistant-ui -ml-1 inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1 py-1 type-row-title text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-2 focus-visible:outline-violet-deep"
                 >
-                  <GroupedRow title={translateUi("Agent could not be created")} />
-                </GroupedList>
+                  <ChevronRight
+                    aria-hidden
+                    className={cn(
+                      "size-3.5 transition-transform duration-200 ease-out-strong motion-reduce:transition-none",
+                      moreOpen && "rotate-90",
+                    )}
+                  />
+                  {translateUi("More options")}
+                </button>
+                <div id={ids.more} hidden={!moreOpen} className="mt-3 space-y-5">
+                  <FormField
+                    control={form.control}
+                    name="name"
+                    render={({ field }) => (
+                      <FormItem className="space-y-0">
+                        <FormLabel data-label-size="assistant" className="mb-2 block text-foreground">{translateUi("Handle")}</FormLabel>
+                        <FormControl>
+                          <input
+                            className={ASSISTANT_FIELD}
+                            placeholder={translateUi("luna")}
+                            autoComplete="off"
+                            maxLength={32}
+                            {...field}
+                            onChange={(event) => {
+                              setHandleEdited(true);
+                              field.onChange(event.target.value.toLowerCase());
+                            }}
+                          />
+                        </FormControl>
+                        <FormDescription className="mt-1.5 text-faint">
+                          {translateUi("The @handle: lowercase letters, digits and hyphens.")}
+                        </FormDescription>
+                        <FormMessage className="mt-1" />
+                      </FormItem>
+                    )}
+                  />
+                  <FormField
+                    control={form.control}
+                    name="persona"
+                    render={({ field }) => (
+                      <FormItem className="space-y-0">
+                        <FormLabel data-label-size="assistant" className="mb-2 block text-foreground">{translateUi("How it talks (optional)")}</FormLabel>
+                        <FormControl>
+                          <textarea
+                            className={cn(ASSISTANT_FIELD, "min-h-[72px] resize-y")}
+                            maxLength={ASSISTANT_AGENT_PERSONA_MAX}
+                            placeholder={PERSONA_HINT}
+                            {...field}
+                            value={field.value ?? ""}
+                          />
+                        </FormControl>
+                        <FormDescription className="mt-1.5 text-faint">
+                          {translateUi("Tone only. It never changes what the agent may do.")}
+                        </FormDescription>
+                        <FormMessage className="mt-1" />
+                      </FormItem>
+                    )}
+                  />
+                  {(
+                    ["machines", ...(org ? [] : ["logins"])] as ("machines" | "logins")[]
+                  ).map((kind) => (
+                    <FormField
+                      key={kind}
+                      control={form.control}
+                      name={kind}
+                      render={({ field }) => (
+                        <FormItem className="space-y-0">
+                          <MachineGrantPills
+                            kind={kind}
+                            org={org}
+                            value={field.value ?? []}
+                            onChange={field.onChange}
+                            disabled={create.isPending}
+                            footer={<FormMessage className="mt-1" />}
+                          />
+                        </FormItem>
+                      )}
+                    />
+                  ))}
+                </div>
+              </div>
+              {error ? (
+                <div role="alert" className="rounded-xl bg-stop-soft px-3.5 py-3 text-stop">
+                  <p className="type-secondary-strong">{translateUi("Agent could not be created")}</p>
+                  <p className="type-secondary">{translateUi(error)}</p>
+                </div>
               ) : null}
             </DialogBody>
-            <GroupedDialogActions
-              intent="create"
-              label={translateUi("new agent")}
-              dirty={form.formState.isDirty}
-              pending={create.isPending}
-              disabled={!form.formState.isValid || atLimit}
-              save={() => form.handleSubmit(submit)()}
-              discard={() => {
-                form.reset();
-                setError(undefined);
-              }}
-              saveLabel={translateUi("Create agent")}
-            />
+            <div className="-mx-5 flex shrink-0 items-center justify-end gap-2 border-t border-line px-5 pt-3 pb-4 md:mx-0">
+              <DialogClose asChild>
+                <AssistantButton variant="text" disabled={create.isPending}>
+                  {translateUi("Cancel")}
+                </AssistantButton>
+              </DialogClose>
+              <AssistantButton
+                type="submit"
+                isLoading={create.isPending}
+                disabled={!form.formState.isValid || create.isPending || atLimit}
+                className="max-w-[60%]"
+              >
+                <span className="min-w-0 truncate">
+                  {trimmedName || handle
+                    ? translateUi("Create {{name}}", { name: trimmedName || handle })
+                    : translateUi("Create agent")}
+                </span>
+              </AssistantButton>
+            </div>
           </form>
         </Form>
       </GroupedDialogContent>

@@ -571,7 +571,7 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     ),
     (
         "handlers/mcp_transport.rs",
-        "content_result_with_notifications_and_diagnostic",
+        "content_result_with_notifications_and_outcome_and_diagnostic",
         "sse",
         1,
         "Work (a): bounded result/transfer body; middleware retains work through EOF/Drop.",
@@ -762,13 +762,6 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "main.rs",
         "server_run",
         "services::personal_erasure_service::spawn_worker",
-        1,
-        "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
-    ),
-    (
-        "main.rs",
-        "server_run",
-        "services::remote_machine_manager::spawn",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
     ),

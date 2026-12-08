@@ -1,10 +1,12 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { getFormattingLocale } from "@/lib/formatting-locale";
+import { friendlyTime, fullTime } from "@/lib/friendly-time";
+import { cn } from "@/lib/utils";
 import { Label } from "@/components/ui/label";
 import { useState } from "react";
+import { createPortal } from "react-dom";
+import { AssistantButton } from "@/components/assistant/ui/button";
 import { useMachineActivity } from "@/hooks/use-machine-activity";
-import { Button } from "@/components/ui/button";
 import {
   Select,
   SelectContent,
@@ -14,7 +16,18 @@ import {
 } from "@/components/ui/select";
 import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
 
-export function MachineActivity({ nodeId }: { readonly nodeId: string }) {
+/** "shell.exec" → "Shell · exec"; "completed" → "Completed". */
+const plain = (value: string) =>
+  value.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
+
+export function MachineActivity({
+  nodeId,
+  actionsTarget,
+}: {
+  readonly nodeId: string;
+  /** Inside a side panel: the footer the paging buttons render into. */
+  readonly actionsTarget?: HTMLElement | null;
+}) {
   useUiTranslation();
   const [agent, setAgent] = useState("");
   const [cursors, setCursors] = useState<string[]>([]);
@@ -27,9 +40,26 @@ export function MachineActivity({ nodeId }: { readonly nodeId: string }) {
     setAgent(value === "all" ? "" : value);
     setCursors([]);
   }
+  const paging = (
+    <>
+      <AssistantButton
+        variant="quiet"
+        disabled={!cursors.length}
+        onClick={() => setCursors(cursors.slice(0, -1))}
+      >{translateUi("Previous")}</AssistantButton>
+      <AssistantButton
+        variant="quiet"
+        disabled={!query.data?.next_cursor}
+        onClick={() => {
+          if (query.data?.next_cursor)
+            setCursors([...cursors, query.data.next_cursor]);
+        }}
+      >{translateUi("Next")}</AssistantButton>
+    </>
+  );
   return (
-    <div className="min-h-0 space-y-4 overflow-auto p-5">
-      <p className="text-13 text-muted-foreground">{translateUi("Actions, agents and outcomes only. Commands, file paths, page contents and private conversations are not shown.")}</p>
+    <div className={cn("min-h-0 space-y-4", actionsTarget === undefined && "overflow-auto p-5")}>
+      <p className="type-secondary text-muted-foreground">{translateUi("Actions, agents and outcomes only. Commands, file paths, page contents and private conversations are not shown.")}</p>
       <div className="space-y-1 text-13">
         <Label htmlFor="machine-activity-agent">{translateUi("Agent")}</Label>
         <Select value={agent || "all"} onValueChange={selectAgent}>
@@ -63,13 +93,15 @@ export function MachineActivity({ nodeId }: { readonly nodeId: string }) {
           return (
             <li
               key={entry.id}
-              className="min-w-0 space-y-1 rounded-lg border border-hairline p-3 text-13"
+              className="min-w-0 space-y-1 rounded-xl border border-line p-3.5 type-secondary"
             >
               <div className="flex flex-wrap justify-between gap-2">
-                <span className="font-medium">
-                  {entry.action.replaceAll(".", " · ")}
+                <span className="type-row-title text-foreground">
+                  {plain(entry.action.replaceAll(".", " · "))}
                 </span>
-                <span>{entry.outcome}</span>
+                <span className={entry.outcome === "failed" ? "text-stop" : entry.outcome === "completed" ? "text-done" : "text-muted-foreground"}>
+                  {translateUi(plain(entry.outcome))}
+                </span>
               </div>
               <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
                 {namedAgent && <AgentAvatar agent={namedAgent} size="sm" />}
@@ -87,20 +119,23 @@ export function MachineActivity({ nodeId }: { readonly nodeId: string }) {
               <time
                 className="text-muted-foreground"
                 dateTime={entry.created_at}
+                title={fullTime(entry.created_at)}
               >
-                {new Date(entry.created_at).toLocaleString(getFormattingLocale())}
+                {friendlyTime(entry.created_at) ?? entry.created_at}
               </time>
               {entry.exit_code !== null && (
                 <span className="ml-2">{translateUi("Exit ")}{entry.exit_code}</span>
               )}
               {(namedAgent || !entry.agent_id) && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    selectAgent(entry.agent_id ?? "unknown");
-                  }}
-                >{translateUi("Show this agent")}</Button>
+                <div>
+                  <AssistantButton
+                    variant="text"
+                    className="-ml-[9px] text-foreground"
+                    onClick={() => {
+                      selectAgent(entry.agent_id ?? "unknown");
+                    }}
+                  >{translateUi("Show this agent")}</AssistantButton>
+                </div>
               )}
               <details className="pt-1 text-muted-foreground">
                 <summary className="cursor-pointer">{translateUi("Correlation IDs")}</summary>
@@ -126,19 +161,11 @@ export function MachineActivity({ nodeId }: { readonly nodeId: string }) {
           );
         })}
       </ol>
-      <div className="flex gap-2">
-        <Button
-          disabled={!cursors.length}
-          onClick={() => setCursors(cursors.slice(0, -1))}
-        >{translateUi("Previous")}</Button>
-        <Button
-          disabled={!query.data?.next_cursor}
-          onClick={() => {
-            if (query.data?.next_cursor)
-              setCursors([...cursors, query.data.next_cursor]);
-          }}
-        >{translateUi("Next")}</Button>
-      </div>
+      {actionsTarget === undefined ? (
+        <div className="flex gap-2">{paging}</div>
+      ) : actionsTarget ? (
+        createPortal(paging, actionsTarget)
+      ) : null}
     </div>
   );
 }

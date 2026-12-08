@@ -833,7 +833,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route(
             "/{key_id}/operations/{service_id}",
-            put(handlers::api_keys::set_key_operations),
+            put(handlers::api_keys::set_key_operations_http),
         )
         .route(
             "/{key_id}/bindings",
@@ -1563,6 +1563,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::admin_usage::get_analytics),
         )
         .route(
+            "/usage/analytics/batch",
+            get(handlers::admin_usage::get_analytics_batch),
+        )
+        .route(
             "/usage/identities",
             get(handlers::admin_usage::get_identities),
         )
@@ -1675,26 +1679,6 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/billing/cma-rate-cards",
             get(handlers::admin_sandbox_rates::list).post(handlers::admin_sandbox_rates::publish),
-        )
-        .route(
-            "/remote-machines/platform",
-            get(handlers::admin_remote_machine_platform::get),
-        )
-        .route(
-            "/billing/runtime",
-            get(handlers::admin_machine_runtime_billing::get),
-        )
-        .route(
-            "/billing/runtime/rates",
-            post(handlers::admin_machine_runtime_billing::stage),
-        )
-        .route(
-            "/billing/runtime/rates/{id}/resync",
-            post(handlers::admin_machine_runtime_billing::sync),
-        )
-        .route(
-            "/billing/runtime/rates/{id}/retire",
-            post(handlers::admin_machine_runtime_billing::retire),
         )
         .route(
             "/billing/overview",
@@ -2769,16 +2753,6 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             Router::new()
         })
         .route(
-            "/machines/managed/prepare",
-            post(handlers::remote_machine_bootstrap::prepare)
-                .layer(DefaultBodyLimit::max(72 * 1024)),
-        )
-        .route(
-            "/machines/managed/bootstrap",
-            post(handlers::remote_machine_bootstrap::bootstrap)
-                .layer(DefaultBodyLimit::max(72 * 1024)),
-        )
-        .route(
             "/onboarding/link/preview",
             post(handlers::platform_binding::preview),
         )
@@ -3332,7 +3306,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route(
             "/nyxagent/agents/{id}/guest-operations/{service_id}",
-            axum::routing::put(handlers::assistant_team::set_guest_operations),
+            axum::routing::put(handlers::assistant_team::set_guest_operations_http),
         )
         .route(
             "/nyxagent/agents/{id}/operations",
@@ -3340,7 +3314,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route(
             "/nyxagent/agents/{id}/operations/{service_id}",
-            axum::routing::put(handlers::assistant_team::set_agent_operations),
+            axum::routing::put(handlers::assistant_team::set_agent_operations_http),
         )
         .route(
             "/nyxagent/agents/{id}/grants",
@@ -3681,53 +3655,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/admin/channel-adapter-allocations/{id}",
             axum::routing::delete(handlers::call_adapters::revoke_allocation),
         )
-        .route(
-            "/remote-machine-entitlement",
-            get(handlers::remote_machine::entitlement),
-        )
-        .route(
-            "/remote-machine-quotes",
-            post(handlers::remote_machine::quote),
-        )
+        // Mobile compatibility stub: released mobile apps call GET /remote-machines
+        // on every Machines inventory load to filter hosted node IDs.
         .route(
             "/remote-machines",
-            get(handlers::remote_machine::list).post(handlers::remote_machine::create),
-        )
-        .route(
-            "/remote-machines/{machine_id}",
-            get(handlers::remote_machine::get).delete(handlers::remote_machine::delete),
-        )
-        .route(
-            "/remote-machines/{machine_id}/events",
-            get(handlers::remote_machine::events),
-        )
-        .route(
-            "/remote-machines/{machine_id}/billing",
-            get(handlers::remote_machine::billing),
-        )
-        .route(
-            "/remote-machines/{machine_id}/usage",
-            get(handlers::remote_machine_usage::get),
-        )
-        .route(
-            "/remote-machines/{machine_id}/jobs",
-            get(handlers::machine_external_execution::jobs),
-        )
-        .route(
-            "/remote-machines/{machine_id}/grants",
-            get(handlers::machine_external_grant::list_machine),
-        )
-        .route(
-            "/remote-machines/{machine_id}/jobs/{job_id}/output",
-            get(handlers::machine_external_execution::output),
-        )
-        .route(
-            "/remote-machines/{machine_id}/jobs/{job_id}/cancel",
-            post(handlers::machine_external_execution::cancel),
-        )
-        .route(
-            "/remote-machines/{machine_id}/confirmations/{id}/decision",
-            post(handlers::machine_external_execution::decide_bound),
+            get(handlers::remote_machine_compat::list_mobile_compat),
         )
         .route(
             "/machines/{node_id}/jobs",
@@ -3740,38 +3672,6 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/machine-confirmations/{id}/decision",
             post(handlers::machine_external_execution::decide),
-        )
-        .route(
-            "/remote-machines/{machine_id}/billing/runs",
-            get(handlers::remote_machine::billing_runs),
-        )
-        .route(
-            "/remote-machines/{machine_id}/operations",
-            get(handlers::remote_machine::operations),
-        )
-        .route(
-            "/remote-machines/{machine_id}/rekey",
-            post(handlers::remote_machine::rekey),
-        )
-        .route(
-            "/remote-machines/{machine_id}/actions",
-            post(handlers::remote_machine::action),
-        )
-        .route(
-            "/remote-machine-operations/{operation_id}",
-            get(handlers::remote_machine::operation),
-        )
-        .route(
-            "/remote-machine-operations/{operation_id}/retry-create",
-            post(handlers::remote_machine::retry_create),
-        )
-        .route(
-            "/remote-machine-operations/{operation_id}/cancel-create",
-            post(handlers::remote_machine::cancel_create),
-        )
-        .route(
-            "/remote-machine-operations/{operation_id}/retry-delete",
-            post(handlers::remote_machine::retry_delete),
         )
         .route(
             "/onboarding/setups/{id}/binding",
@@ -4479,13 +4379,7 @@ mod app_management_tests;
 mod org_membership_tests;
 
 #[cfg(test)]
-mod remote_machine_tests;
-
-#[cfg(test)]
-mod remote_machine_flag_tests;
-
-#[cfg(test)]
-mod runtime_profile_tests;
+mod remote_machine_compat_tests;
 
 #[cfg(test)]
 mod service_inventory_tests;

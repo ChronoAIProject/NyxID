@@ -535,15 +535,6 @@ impl BillingReconciler {
         if !continue_reconcile() {
             return Ok(stats);
         }
-        stats.service_price_syncs += report
-            .record(
-                "machine_prices",
-                runtime_billing.retry_machine_runtime_rates(4).await,
-            )
-            .unwrap_or_default();
-        if !continue_reconcile() {
-            return Ok(stats);
-        }
         report.record(
             "plan_repair",
             super::plan_sync::repair_other_plans(

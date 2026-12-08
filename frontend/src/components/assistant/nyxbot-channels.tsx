@@ -415,7 +415,7 @@ export function ChannelBotsManager({
                       interactive
                       search={{ id: `retry-gateway-${row.id}`, title: translateUi("Retry native gateway now"), breadcrumb: `${translateUi("Channels")} › ${row.bot_label}`, keywords: "Discord gateway activation retry" }}
                     >
-                      <button type="button" disabled={busy || !row.owner_linked} onClick={() => void retryNative(row)}>{translateUi("Retry native gateway now")}</button>
+                      <button type="button" disabled={busy} onClick={() => void retryNative(row)}>{translateUi("Retry native gateway now")}</button>
                     </GroupedRow>
                   ) : null}
                   {canManage && live && !row.org_specialist ? (
@@ -675,13 +675,27 @@ function nativeReleasePending(row: NyxAgentChannelAgent) {
 
 function DiscordGatewayStatus({ row }: { readonly row: NyxAgentChannelAgent }) {
   useUiTranslation();
+  const messageContentRequired =
+    row.transport === "direct" &&
+    row.gateway_native_activation === "discord_message_content_required";
+  const messageContentNotice = messageContentRequired ? (
+    <p className="text-warning">
+      {row.gateway_fallback_reason
+        ? translateUi(row.gateway_fallback_reason)
+        : translateUi(
+            "For bot chat, open Discord Developer Portal > Bot > Privileged Gateway Intents, enable Message Content Intent and save your changes. Verified apps need Discord approval.",
+          )}
+    </p>
+  ) : null;
   if (row.discord_intake) {
     const intake = row.discord_intake;
     return <div className="space-y-1 type-secondary text-muted-foreground">
       {row.gateway_native_activation === "gateway_native_draining" ? <p>{translateUi("Discord intake is paused while the retained gateway release and safety drain are checked. NyxID keeps checking; retrying activation cannot bypass this safety check.")}</p> : null}
+      {messageContentNotice}
       <p>{translateUi("Receiving side: ")}{intake.receiving_side === "native_gateway" ? translateUi("Agent Event Gateway") : intake.receiving_side === "interactions_only" ? translateUi("Discord interactions") : translateUi("NyxID relay")}{translateUi(". Intake: ")}{intake.state}.</p>
       <p>{translateUi("Last confirmed inbound: ")}{intake.last_inbound_at ? formatDateTime(intake.last_inbound_at) : translateUi("not observed")}.</p>
       {intake.handed_over_at ? <p>{translateUi("Handed over: ")}{formatDateTime(intake.handed_over_at)}.</p> : null}
+      {intake.last_connection_failure ? <p>{translateUi("Last Discord connection failure: ")}{formatDateTime(intake.last_connection_failure.at)} ({intake.last_connection_failure.code}).</p> : null}
       {intake.block_reason ? <p>{translateUi("Intake blocked by: ")}{intake.block_reason}.</p> : null}
       {row.gateway_native_activation ? <p>{translateUi("Native selection: ")}{row.gateway_native_activation_detail ?? row.gateway_native_activation}{translateUi(". Selection does not confirm connection health.")}</p> : null}
     </div>;
@@ -700,6 +714,7 @@ function DiscordGatewayStatus({ row }: { readonly row: NyxAgentChannelAgent }) {
     return <p className="text-13 text-muted-foreground">{translateUi("Discord intake is paused while the retained gateway release and safety drain are checked. NyxID keeps checking; retrying activation cannot bypass this safety check.")}</p>;
   }
   return <div className="space-y-1 text-13 text-muted-foreground">
+    {messageContentNotice}
     <p>{draining ? translateUi("Waiting for the native gateway to release Discord before the relay can resume.") : row.status === "active" && row.delivery_status === "ok" ? translateUi("Working on NyxID relay.") : translateUi("NyxID relay selected. Check channel health for delivery status.")}</p>
     {row.gateway_native_activation !== "relay_ready" && !draining ? <>
       <p>{translateUi("Native gateway activation did not complete: ")}{row.gateway_native_activation_detail ?? row.gateway_native_activation}.</p>

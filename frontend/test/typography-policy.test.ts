@@ -15,12 +15,19 @@ describe("typography policy", () => {
     sourceViolations = checkTypography(resolve("src"));
   }, 30_000);
 
-  it("never scopes shared treatment to the assistant shell", () => {
+  it("scopes assistant palettes and font families without overriding shared numeric typography or density", () => {
     for (const file of readdirSync("src", { recursive: true }).filter(file => String(file).endsWith(".css"))) {
       postcss.parse(readFileSync(resolve("src", String(file)), "utf8")).walkRules(rule => {
         if (rule.selector.includes("assistant-display")) {
           expect(String(file)).toBe("app.css");
-          expect(rule.selector).toBe("html.assistant-display [data-chat-index-target]");
+          expect([
+            "html.assistant-display", "html.assistant-display.theme-light",
+            "html.assistant-display.theme-dark", "html.assistant-display body",
+            "html.assistant-display [data-chat-index-target]",
+          ]).toContain(rule.selector);
+          rule.walkDecls(declaration => {
+            expect(["font-size", "font-weight", "line-height", "--spacing", "--display-density"]).not.toContain(declaration.prop);
+          });
         }
       });
     }

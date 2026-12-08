@@ -14,14 +14,14 @@ The Machines tab lists hosted and self-hosted machines together. Each card shows
 
 | In Machines | Where it runs | What the owner does |
 | --- | --- | --- |
-| **Add a machine → Managed by NyxID** | A personal machine provisioned by NyxID | Choose a name and capabilities, review the workspace and billing terms, then create. The hosted choice appears for accounts with hosted creation enabled. |
+| **Add a machine → Managed by NyxID** | A personal machine provisioned by NyxID | Choose a name and capabilities, review the workspace and billing terms, then create. The hosted choice remains visible for every account. When hosted creation is unavailable, it explains the account status without offering creation. |
 | **Add a machine → This computer** | The computer on which you install the node | Select the owner, enabled tools and separation preference. Run the generated setup command on that computer. |
 | **Add a machine → Remote VM** | A VM you administer | Run the generated command inside that VM. The node connects back to NyxID. |
 | **Add a machine → Docker** | A container on your own host | Run the generated Docker setup on the intended host. Review the mounted workspace and the tools you enable. |
 
 For hosted machines the current profile has 2 vCPU, 2 GiB RAM and a 20 GiB persistent workspace. One free slot is available per personal account. Additional machines require a paid quote with a synchronized runtime price. The creation screen shows the machine size, runtime terms and what happens to workspace files. Open **Technical details and policies** for platform checks, quota observations, job limits and retention. Wait for **Ready** and a connected node before testing. Pause retains the workspace. Delete requires an explicit data-loss acknowledgement and retains the slot until cleanup completes. Recreating the same name gives the replacement a new machine ID and an empty workspace.
 
-For a new setup from **Add a machine**, **Managed by NyxID** opens first by default when hosted creation is enabled for the account (or **This computer** otherwise) and starts with **Browser** only. Self-hosted options (**This computer**, **Remote VM** and **Docker**) open with all tools off; personal and organization connections require you to select at least one tool before generating the setup command. Enable **Commands**, **Files** or **Computer** when the task requires those permissions. Neither flow assigns a specialist by default. A saved setup or creation retry uses the choices in its original request.
+For a new setup from **Add a machine**, **Managed by NyxID** opens first by default. When hosted creation is unavailable, it explains the account status without mounting a creation form. When enabled, the hosted form starts with **Browser** only. Self-hosted options (**This computer**, **Remote VM** and **Docker**) open with all tools off; personal and organization connections require you to select at least one tool before generating the setup command. Enable **Commands**, **Files** or **Computer** when the task requires those permissions. Neither flow assigns a specialist by default. A saved setup or creation retry uses the choices in its original request.
 
 For a self-hosted machine, select **Browser** if the agent will visit websites. Choose **Automatic** or **Require separated workspaces and browsers** to require confirmed host support. **Explicit shared legacy access** requires acknowledging the shared OS user and workspace. Select **Create my setup command** and run the single-use command on the intended host within 15 minutes. When the node connects, use **Open machine settings** or **Review machine separation** in setup progress to open that machine.
 
@@ -124,9 +124,7 @@ before the request.
 Machine settings links open the exact editor through
 `/assistant?agent=<agent>&details=grants&machine=<node>`. The initial link opens
 its target once; leaving it with Back and switching tabs does not reopen it.
-Closing the unified Machines → Details sheet clears its `/assistant/machines?machine=<node>` selection and preserves the Saved logins tab when it was selected. Details → Access preselects the assigned specialist for a hosted machine. A known self-hosted machine
-visible to an organization member opens a maintenance-status notice when the
-member cannot manage it; it never opens the remote-machine tombstone view.
+Closing the unified Machines → Details sheet clears its `/assistant/machines?machine=<node>` selection and preserves the Saved logins tab when it was selected. A known machine visible to an organization member opens a maintenance-status notice when the member cannot manage it.
 Setup assignment pickers exclude shared, destroyed and non-maintainable specialists and enforce the selected owner. Details → Access also offers same-organization read-only specialists with membership editing disabled. Their detailed workspace and capability settings are visible only to maintainers; the view does not request those settings for non-maintainers.
 
 **Saved logins on this machine** shows inherited, explicit-empty and selected
@@ -462,7 +460,7 @@ model knows when to use them. Names:
   On first start it registers with `NYXID_NODE_TOKEN` and persists its identity
   in a volume. `nyxid node docker … --machine` uses it.
 - **Web (Assistant → Machines page):**
-  - An "Add a machine" flow with tabs for Managed by NyxID (default when hosted creation is enabled), this computer, a remote VM and Docker.
+  - An "Add a machine" flow with tabs for Managed by NyxID (default), this computer, a remote VM and Docker. The hosted option explains account availability when creation is disabled.
     Self-hosted tabs mint a registration token through the existing register-token API and
     show the exact commands.
   - A plain safety note: use a VM or container, not your personal computer.
@@ -1923,7 +1921,7 @@ their existing authority semantics. Preferences are checked before the card; a
 model declaration is not human target selection. See
 [NyxBot execution](NYXBOT_SERVICE_EXECUTION.md).
 
-Externally authorized Remote Machine jobs use their existing source and machine
+Externally authorized Machine jobs use their existing source and machine
 grants instead of NyxBot chat consent. Authorized Apps shows the saved OAuth
 and Machine permission status, including which source or grant check blocks
 Machine access. The owner starts initial approval or reauthorization from the

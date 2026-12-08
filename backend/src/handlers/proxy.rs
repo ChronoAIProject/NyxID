@@ -108,6 +108,7 @@ fn proxy_error_telemetry_fields(err: &AppError) -> (u16, u32) {
         AppError::ClientDisconnected => (499, 8012),
         AppError::WorkspaceDestinationsNotActivated => (503, 12300),
         AppError::LarkTransferUnavailable => (503, 13500),
+        AppError::CmaSandboxSlotOccupied { .. } => (409, 1004),
         AppError::ApiKeyScopeForbidden(_) => (403, 9000),
         AppError::ApiKeyScopeInactive => (403, 9001),
         AppError::ApiKeyScopeNotFound(_) => (404, 9002),
@@ -12341,6 +12342,13 @@ mod tests {
             proxy_error_telemetry_fields(&AppError::ApiKeyScopeForbidden("x".into())),
             (403, 9000)
         );
+        assert_eq!(
+            proxy_error_telemetry_fields(&AppError::CmaSandboxSlotOccupied {
+                message: "cma_sandbox_account_slot_occupied",
+                details: Box::new(serde_json::json!({})),
+            }),
+            (409, 1004)
+        );
     }
 
     #[test]
@@ -15097,10 +15105,10 @@ pub(crate) mod proxy_resolution_integration_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let default = catalog
-                .default_request_headers
-                .as_ref()
-                .unwrap()
+            let defaults = crate::services::default_header_service::catalog(Some(&enc), &catalog)
+                .await
+                .unwrap();
+            let default = defaults
                 .iter()
                 .find(|header| header.name.eq_ignore_ascii_case(header_name))
                 .unwrap();

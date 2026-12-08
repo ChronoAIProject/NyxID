@@ -222,6 +222,28 @@ blocks automatic restoration. An ambiguous PATCH stops the sequence. Inspect
 the reported disposition before rerunning a failed deployment since a rerun
 can redeploy the failed candidate.
 
+### Staging board status
+
+After a staging deploy in `Publish Dev Images` (`.github/workflows/publish-dev-images.yml`),
+the `board-status` job moves closing issues from merged `dev` pull requests in
+the deployed commit range to **Stage Review** on the `ChronoAIProject` Launch
+Readiness board (project 10). The job runs only when `deploy-staging` outputs
+`deployed=true` and `outcome` is `passed` or `skipped`; it never runs after a
+failed deployment check, and it skips cleanly with a notice when the optional
+`BOARD_STATUS_TOKEN` repository secret is empty or with a warning when the
+commit range is empty or unusable. Configure `BOARD_STATUS_TOKEN` with
+organization **Projects** read and write permission and repository read access
+to **Pull requests**, **Issues** and **Contents** (the default `GITHUB_TOKEN`
+cannot write organization projects). The job only moves existing board items
+whose **Status** is **Todo**, **In Progress** or unset, or is **Done** on a
+closed issue whose latest close came from one of that issue's closing pull
+requests in the range (`dev` is the default branch, so merging the pull
+request closes the issue and the board's "Item closed" workflow sets **Done**
+before the deploy). It leaves items in any other status untouched, never adds
+issues to the board, never edits, closes or reopens issues, and
+uses `continue-on-error: true` so a board failure does not fail a staging
+deploy.
+
 ### Rolling back a production release
 
 Coordinate the rollback with any active or queued Publish Images deploys.
