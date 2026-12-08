@@ -103,7 +103,7 @@ static APNS_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
 // ---------------------------------------------------------------------------
 
 struct CachedToken {
-    access_token: String,
+    access_token: zeroize::Zeroizing<String>,
     expires_at: Instant,
 }
 
@@ -156,7 +156,10 @@ impl FcmAuth {
     }
 
     /// Get a valid OAuth2 access token, refreshing if needed.
-    async fn get_access_token(&self, http_client: &Client) -> AppResult<String> {
+    async fn get_access_token(
+        &self,
+        http_client: &Client,
+    ) -> AppResult<zeroize::Zeroizing<String>> {
         // Check cached token
         {
             let guard = self.cached_token.read().await;
@@ -170,7 +173,10 @@ impl FcmAuth {
         self.refresh_access_token(http_client).await
     }
 
-    async fn refresh_access_token(&self, http_client: &Client) -> AppResult<String> {
+    async fn refresh_access_token(
+        &self,
+        http_client: &Client,
+    ) -> AppResult<zeroize::Zeroizing<String>> {
         // Acquire write lock first to prevent thundering herd:
         // multiple tasks observing an expired token would otherwise all refresh concurrently.
         let mut guard = self.cached_token.write().await;
@@ -221,7 +227,7 @@ impl FcmAuth {
 
         #[derive(Deserialize)]
         struct TokenResponse {
-            access_token: String,
+            access_token: zeroize::Zeroizing<String>,
             expires_in: u64,
         }
 
@@ -375,7 +381,7 @@ async fn send_fcm_notification_to(
 
     let resp = http_client
         .post(url)
-        .bearer_auth(&access_token)
+        .bearer_auth(access_token.as_str())
         .json(&payload)
         .send()
         .await
@@ -464,7 +470,7 @@ pub async fn send_fcm_silent(
 
     let resp = http_client
         .post(url)
-        .bearer_auth(&access_token)
+        .bearer_auth(access_token.as_str())
         .json(&payload)
         .send()
         .await
@@ -519,7 +525,7 @@ impl ApnsAuth {
     }
 
     /// Get a valid APNs provider JWT, refreshing if needed.
-    async fn get_token(&self) -> AppResult<String> {
+    async fn get_token(&self) -> AppResult<zeroize::Zeroizing<String>> {
         {
             let guard = self.cached_token.read().await;
             if let Some(cached) = guard.as_ref()
@@ -532,7 +538,7 @@ impl ApnsAuth {
         self.refresh_token().await
     }
 
-    async fn refresh_token(&self) -> AppResult<String> {
+    async fn refresh_token(&self) -> AppResult<zeroize::Zeroizing<String>> {
         // Acquire write lock first to prevent redundant JWT signing
         let mut guard = self.cached_token.write().await;
 
@@ -553,8 +559,10 @@ impl ApnsAuth {
             "iat": now.timestamp(),
         });
 
-        let token = jsonwebtoken::encode(&header, &claims, &self.encoding_key)
-            .map_err(|e| AppError::Internal(format!("Failed to sign APNs JWT: {e}")))?;
+        let token = zeroize::Zeroizing::new(
+            jsonwebtoken::encode(&header, &claims, &self.encoding_key)
+                .map_err(|e| AppError::Internal(format!("Failed to sign APNs JWT: {e}")))?,
+        );
 
         // Cache for 50 minutes (APNs tokens valid up to 1 hour)
         let expires_at = Instant::now() + std::time::Duration::from_secs(50 * 60);
@@ -626,7 +634,7 @@ async fn send_apns_notification_to(
 
     let resp = http_client
         .post(url)
-        .bearer_auth(&jwt)
+        .bearer_auth(jwt.as_str())
         .header("apns-topic", topic)
         .header("apns-push-type", "alert")
         .header("apns-priority", "10")
@@ -736,7 +744,7 @@ pub async fn send_apns_silent(
 
     let resp = APNS_HTTP_CLIENT
         .post(url)
-        .bearer_auth(&jwt)
+        .bearer_auth(jwt.as_str())
         .header("apns-topic", topic)
         .header("apns-push-type", "background")
         .header("apns-priority", "5")
@@ -847,7 +855,7 @@ mod tests {
             key_id: "fixture".into(),
             team_id: "fixture".into(),
             cached_token: RwLock::new(Some(CachedToken {
-                access_token: secret.into(),
+                access_token: secret.to_owned().into(),
                 expires_at: Instant::now() + std::time::Duration::from_secs(60),
             })),
         };
@@ -857,7 +865,7 @@ mod tests {
                 private_key: "unused-fixture-key".into(),
             },
             cached_token: RwLock::new(Some(CachedToken {
-                access_token: secret.into(),
+                access_token: secret.to_owned().into(),
                 expires_at: Instant::now() + std::time::Duration::from_secs(60),
             })),
         };
@@ -1254,5 +1262,73 @@ mod group_mention_payload_tests {
                 .get("category")
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod guarded_push_cache_1955_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fcm_cache_hit_keeps_a_guard_and_expiry_reaches_the_signer() {
+        let dummy = "nyx1955-dummy-fcm-cache";
+        let auth = FcmAuth {
+            service_account: FcmServiceAccount {
+                client_email: "fixture@example.test".into(),
+                private_key: "nyx1955-dummy-invalid-fcm-key".into(),
+            },
+            cached_token: RwLock::new(Some(CachedToken {
+                access_token: dummy.to_owned().into(),
+                expires_at: Instant::now() + std::time::Duration::from_secs(60),
+            })),
+        };
+        let client = Client::new();
+        let hit: zeroize::Zeroizing<String> = auth.get_access_token(&client).await.unwrap();
+        assert_eq!(hit.as_str(), dummy);
+        let double_checked: zeroize::Zeroizing<String> =
+            auth.refresh_access_token(&client).await.unwrap();
+        assert_eq!(double_checked.as_str(), dummy);
+        assert!(!format!("{hit:?} {double_checked:?}").contains(dummy));
+        auth.cached_token.write().await.as_mut().unwrap().expires_at =
+            Instant::now() - std::time::Duration::from_secs(1);
+        // The synthetic malformed key fails before any provider request.
+        let error = auth.get_access_token(&client).await.unwrap_err();
+        assert!(
+            matches!(&error, AppError::Internal(message) if message.starts_with("Invalid FCM private key:"))
+        );
+        assert!(!format!("{error} {error:?}").contains("nyx1955-dummy-invalid-fcm-key"));
+    }
+
+    #[tokio::test]
+    async fn apns_cache_refresh_keeps_guarded_tokens_and_the_fifty_minute_ttl() {
+        let dummy = "nyx1955-dummy-apns-cache";
+        let auth = ApnsAuth {
+            encoding_key: crate::crypto::dpop::test_dpop_keypair().0,
+            key_id: "fixture".into(),
+            team_id: "fixture".into(),
+            cached_token: RwLock::new(Some(CachedToken {
+                access_token: dummy.to_owned().into(),
+                expires_at: Instant::now() + std::time::Duration::from_secs(60),
+            })),
+        };
+        let hit: zeroize::Zeroizing<String> = auth.get_token().await.unwrap();
+        assert_eq!(hit.as_str(), dummy);
+        let double_checked: zeroize::Zeroizing<String> = auth.refresh_token().await.unwrap();
+        assert_eq!(double_checked.as_str(), dummy);
+        assert!(!format!("{hit:?} {double_checked:?}").contains(dummy));
+        auth.cached_token.write().await.as_mut().unwrap().expires_at =
+            Instant::now() - std::time::Duration::from_secs(1);
+        let before = Instant::now();
+        let refreshed: zeroize::Zeroizing<String> = auth.get_token().await.unwrap();
+        assert_ne!(refreshed.as_str(), dummy);
+        let expiry = auth.cached_token.read().await.as_ref().unwrap().expires_at;
+        let lifetime = std::time::Duration::from_secs(50 * 60);
+        assert!(expiry >= before + lifetime);
+        assert!(expiry <= Instant::now() + lifetime);
+        let cached: zeroize::Zeroizing<String> = auth.get_token().await.unwrap();
+        assert_eq!(cached.as_str(), refreshed.as_str());
+        let header = jsonwebtoken::decode_header(&refreshed).unwrap();
+        assert_eq!(header.alg, jsonwebtoken::Algorithm::ES256);
+        assert_eq!(header.kid.as_deref(), Some("fixture"));
     }
 }
