@@ -3,6 +3,7 @@
 
 Requires a disposable database, NYXID_ADMIN_SETUP_SECRET matching the server,
 and a generated NYXID_LIVE_PASSWORD for the local fixture's admin account.
+Start the development server with NYXID_PROXY_ALLOW_DEV_LOOPBACK=true.
 Run inside the server's container/network namespace so its custom connection can
 reach the loopback HTTP fixture. No provider credentials or paid services are used.
 """
@@ -112,7 +113,7 @@ def run():
         pending = None
         while time.monotonic() < deadline:
             rows = call("GET", history + "&status=pending", token=human)["requests"]
-            pending = next((row for row in rows if row["service_id"] == service), None)
+            pending = next((row for row in rows if row["service_slug"] == connection["slug"]), None)
             if pending:
                 break
             time.sleep(0.1)
