@@ -7,11 +7,14 @@ GET-only fixture at http://127.0.0.1:18080/api/v1. Provide its normal
 admin setup secret/password via environment. No external provider is contacted.
 Run inside the backend container with the distribution python3-pymongo package.
 """
+import base64
 import http.server
 import json
 import os
 import secrets
+import subprocess
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -80,13 +83,41 @@ def call(method, path, body=None, token=None, statuses=(200,)):
     except urllib.error.HTTPError as response:
         status, raw = response.code, response.read()
     assert status in statuses, f'{method} {path}: HTTP {status}'
-    return json.loads(raw) if raw else None
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        # Axum's JSON extractor rejects malformed/unknown fields with text.
+        # The expected error status is asserted above; success stays JSON-only.
+        if status >= 400:
+            return None
+        raise
 
 
 def snapshot():
     names = ['billing_wallet', 'billing_rate_cache', 'billing_tax_profiles', 'credit_grants',
              'usage_allowances', 'usage_allowance_periods', 'usage_meter', 'billing_ledger', 'user_api_keys']
     return {name: list(db[name].find({}).sort('_id', 1)) for name in names}
+
+
+def delegated_fixture(reference, scope, services):
+    """Sign local test claims; the actual HTTP middleware verifies the token."""
+    def encode(value):
+        return base64.urlsafe_b64encode(value).rstrip(b'=')
+    head, body, _ = reference.split('.')
+    header = json.loads(base64.urlsafe_b64decode(head + '=' * (-len(head) % 4)))
+    original = json.loads(base64.urlsafe_b64decode(body + '=' * (-len(body) % 4)))
+    now = int(time.time())
+    claims = {name: original[name] for name in ('sub', 'iss', 'aud')}
+    claims.update(iat=now, exp=now + 300, jti=str(uuid.uuid4()), token_type='access',
+                  scope=scope, delegated=True, delegation_origin='service',
+                  act={'sub': 'local-eligibility-fixture'}, allowed_service_ids=services,
+                  allow_all_services=False, allowed_node_ids=[], allow_all_nodes=False)
+    message = encode(json.dumps(header).encode()) + b'.' + encode(json.dumps(claims).encode())
+    signature = subprocess.run(['openssl', 'dgst', '-sha256', '-sign', os.environ['JWT_PRIVATE_KEY_PATH']],
+                               input=message, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+    return (message + b'.' + encode(signature)).decode()
 
 
 def run():
@@ -104,13 +135,18 @@ def run():
     slug = 'eligibility-' + suffix
     service = call('POST', '/api/v1/services', {'name': 'Eligibility fixture', 'slug': slug,
                    'base_url': 'http://127.0.0.1:18081', 'auth_method': 'bearer', 'visibility': 'public',
-                   'requires_user_credential': True, 'inference': {'wire_protocol': 'openai_completions', 'model_list': False, 'realtime': False}}, human, (200, 201))['id']
+                   'service_category': 'connection', 'inference': {'wire_protocol': 'openai_completions', 'model_list': False, 'realtime': False}}, human, (200, 201))['id']
     connection = call('POST', '/api/v1/keys', {'service_slug': slug, 'label': 'Eligibility model', 'credential': secrets.token_urlsafe(24)}, human, (200, 201))['id']
     key = call('POST', '/api/v1/api-keys', {'name': 'Eligibility scope', 'scopes': 'proxy', 'allowed_service_ids': [connection], 'allow_all_services': False, 'allow_all_nodes': False}, human, (200, 201))['full_key']
     wrong_key = call('POST', '/api/v1/api-keys', {'name': 'Wrong service', 'scopes': 'proxy', 'allowed_service_ids': [], 'allow_all_services': False, 'allow_all_nodes': False}, human, (200, 201))['full_key']
     code = 'platform_svc_' + slug + '_byok'
     now = datetime.utcnow()
-    wallet_id = str(uuid.uuid4())
+    previous_wallet = db.billing_wallet.find_one({'owner_id': owner}, {'_id': 1})
+    wallet_id = previous_wallet['_id'] if previous_wallet else str(uuid.uuid4())
+    previous_tax = db.billing_tax_profiles.find_one({'owner_id': owner}, {'_id': 1})
+    tax_id = previous_tax['_id'] if previous_tax else str(uuid.uuid4())
+    previous_flag = db.feature_flag_overrides.find_one({'flag_key': 'experimental:billing', 'target_kind': 'global'}, {'_id': 1})
+    flag_id = previous_flag['_id'] if previous_flag else str(uuid.uuid4())
     db.downstream_services.update_one({'_id': service}, {'$set': {'billing': {'platform_billable': True, 'byok_pricing': {
         'metric': 'tokens', 'credits_per_unit': '0.000001', 'lago_metric_code': code, 'sync_status': 'synced',
         'components': [], 'operations': [], 'model_prices': []}}}})
@@ -122,11 +158,11 @@ def run():
         'pending_topup_expiry_credits': Decimal128('0'), 'pending_transfer_out_credits': Decimal128('0'),
         'overdraft_cap_credits': Decimal128('0'), 'has_payment_instrument': False, 'suspended': False,
         'collection_state': 'good', 'balance_synced_at': now, 'created_at': now, 'updated_at': now}, upsert=True)
-    db.billing_tax_profiles.replace_one({'owner_id': owner}, {'_id': wallet_id, 'owner_id': owner,
+    db.billing_tax_profiles.replace_one({'owner_id': owner}, {'_id': tax_id, 'owner_id': owner,
         'subscription_id': 'eligibility-plan', 'plan_code': 'test', 'billing_entity_code': 'test',
         'default_taxes': [], 'metric_taxes': {}, 'fingerprint': 'local-zero-tax', 'fetched_at': now, 'revision': 0}, upsert=True)
     db.feature_flag_overrides.replace_one({'flag_key': 'experimental:billing', 'target_kind': 'global'},
-        {'_id': wallet_id, 'flag_key': 'experimental:billing', 'target_kind': 'global', 'enabled': True,
+        {'_id': flag_id, 'flag_key': 'experimental:billing', 'target_kind': 'global', 'enabled': True,
          'created_at': now, 'updated_at': now, 'updated_by': owner}, upsert=True)
     db.billing_migrations.update_one({'_id': 'exact-v2'}, {'$set': {'completed_at': now}}, upsert=True)
     query = {'version': 1, 'connection_id': connection, 'protocol': 'openai_chat', 'model': 'fixture-model', 'maximum_credits': '0.25'}
@@ -138,6 +174,13 @@ def run():
     checks.append('eligible scoped query exposes no balance, payer or credential')
     assert snapshot() == before
     checks.append('eligible query leaves financial, request and credential state byte-equivalent')
+    delegated = delegated_fixture(human, 'proxy', [connection])
+    assert call('POST', '/api/v1/llm/credit-eligibility', query, delegated)['status'] == 'eligible'
+    for restricted in (delegated_fixture(human, 'openid', [connection]),
+                       delegated_fixture(human, 'proxy', [])):
+        call('POST', '/api/v1/llm/credit-eligibility', query, restricted, (403,))
+    assert snapshot() == before
+    checks.append('real delegated-token authentication enforces proxy scope and exact service restrictions')
     query['maximum_credits'] = '10'
     insufficient = call('POST', '/api/v1/llm/credit-eligibility', query, key)
     assert insufficient['status'] == 'insufficient' and insufficient['pricing_revision'] == first['pricing_revision']
@@ -157,6 +200,26 @@ def run():
     assert snapshot() == before
     assert provider_calls and all(method == 'GET' for method, _ in provider_calls)
     checks.append('all observations preserve state and only read provider entitlements')
+    query['maximum_credits'] = '0.0000001'
+    below_minimum = call('POST', '/api/v1/llm/credit-eligibility', query, key)
+    assert below_minimum['status'] == 'unsupported'
+    assert below_minimum['reason'] == 'ceiling_below_admission_minimum'
+    for invalid in ('0', '-1', '1000000.000000000001', '0.0000000000001'):
+        call('POST', '/api/v1/llm/credit-eligibility', {**query, 'maximum_credits': invalid}, key, (400, 422))
+    assert snapshot() == before
+    checks.append('admission minimum, positive range and picocredit precision are enforced without financial writes')
+    # Nine available wallet Credits fund exactly six net Credits at 50% tax.
+    db.billing_tax_profiles.update_one({'owner_id': owner}, {'$set': {'default_taxes': [
+        {'code': 'fixture-tax', 'name': 'Local fixture tax', 'rate_percent': Decimal128('50')} ]}})
+    taxed_before = snapshot()
+    query['maximum_credits'] = '6'
+    assert call('POST', '/api/v1/llm/credit-eligibility', query, key)['status'] == 'eligible'
+    query['maximum_credits'] = '6.000000000001'
+    taxed_excess = call('POST', '/api/v1/llm/credit-eligibility', query, key)
+    assert taxed_excess['status'] == 'insufficient', taxed_excess
+    assert snapshot() == taxed_before
+    db.billing_tax_profiles.update_one({'owner_id': owner}, {'$set': {'default_taxes': []}})
+    checks.append('wallet share includes exact tax and distinguishes a one-picocredit boundary without writes')
     # An exact service ceiling on a grant cannot be replaced by its global total.
     grant_id = str(uuid.uuid4())
     db.billing_wallet.update_one({'owner_id': owner}, {'$set': {'balance_credits': Decimal128('0'), 'reserved_credits': Decimal128('0')}})
@@ -187,6 +250,17 @@ def run():
     proxy = '/api/v1/proxy/s/' + slug + '/v1/chat/completions'
     message = {'model': 'fixture-model', 'messages': [{'role': 'user', 'content': 'hello'}]}
     assert call('POST', proxy, message, key)['choices'][0]['message']['content'] == 'ok'
+    # The response can arrive before asynchronous usage finalization. Let that
+    # real settlement finish before mutating the disposable wallet fixture or
+    # attributing any concurrent finalization write to the observation.
+    deadline = time.monotonic() + 20
+    while True:
+        finished = list(db.usage_meter.find({'user_service_id': connection}))
+        wallet = db.billing_wallet.find_one({'owner_id': owner})
+        if finished and all(row.get('released') and row.get('funding', {}).get('settled') for row in finished) and not wallet.get('active_settlement'):
+            break
+        assert time.monotonic() < deadline, 'actual proxy funding did not finish settlement'
+        time.sleep(0.05)
     rows = list(db.usage_meter.find({'user_service_id': connection}))
     assert rows and all(row['billing_owner_id'] == owner and row['lago_metric_code'] == code for row in rows)
     assert any(row.get('funding', {}).get('credits_per_unit_pico') == 1000000 for row in rows)
@@ -196,7 +270,8 @@ def run():
     # Confirm a genuinely empty wallet with no grants is refused before dispatch.
     db.billing_wallet.update_one({'owner_id': owner}, {'$set': {'balance_credits': Decimal128('0'), 'reserved_credits': Decimal128('0')}})
     empty_before = snapshot()
-    assert call('POST', '/api/v1/llm/credit-eligibility', query, key)['status'] == 'insufficient'
+    empty = call('POST', '/api/v1/llm/credit-eligibility', query, key)
+    assert empty['status'] == 'insufficient', empty
     assert snapshot() == empty_before
     calls_before = len(model_calls)
     call('POST', proxy, message, key, (402,))
