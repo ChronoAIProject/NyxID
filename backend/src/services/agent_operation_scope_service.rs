@@ -282,6 +282,57 @@ pub fn mcp_catalog_id(service: &mcp_service::McpToolService) -> Option<&str> {
     }
 }
 
+/// Whether `broader` covers `narrower` as a path template: same segment count,
+/// with every segment either equal or a single-use `{variable}` segment in
+/// `broader` replaced by a literal accepted by the variable's default grammar.
+fn path_template_covers(method: &str, broader: &str, narrower: &str) -> bool {
+    let broader_segments: Vec<_> = broader.split('/').collect();
+    let narrower_segments: Vec<_> = narrower.split('/').collect();
+    let uses = |segment: &str| {
+        broader_segments
+            .iter()
+            .filter(|s| proxy_authorization::split_template_segment(s).0 == segment)
+            .count()
+    };
+    broader_segments.len() == narrower_segments.len()
+        && broader_segments
+            .iter()
+            .zip(narrower_segments)
+            .all(|(previous, next)| {
+                *previous == next
+                    || (previous.starts_with('{')
+                        && previous.ends_with('}')
+                        && uses(previous) == 1
+                        && !(next.starts_with('{') && next.ends_with('}'))
+                        && CanonicalPath::from_mcp_literal(next).is_ok_and(|path| {
+                            proxy_authorization::rule_matches(
+                                &ProxyOperationRule {
+                                    method: method.to_owned(),
+                                    path_template: format!("/{previous}"),
+                                    ..Default::default()
+                                },
+                                method,
+                                &path,
+                            )
+                        }))
+            })
+}
+
+/// Visibility-only check: whether a compiled scope entry reveals an endpoint
+/// route whose path is equal to the saved rule or a template narrowed by it
+/// via `path_template_covers`. Never grants execution authority.
+fn operation_reveals_route(operation: &ScopedOperation, method: &str, path: &str) -> bool {
+    let rule = &operation.rule;
+    if rule.method != method || rule.target_id.is_some() {
+        return false;
+    }
+    if rule.path_template == path {
+        return operation.endpoint_id.is_some() || rule.path_parameter_constraints.is_empty();
+    }
+    rule.path_parameter_constraints.is_empty()
+        && path_template_covers(method, path, &rule.path_template)
+}
+
 pub fn endpoint_visible(
     scopes: &OperationScopes,
     service: &mcp_service::McpToolService,
@@ -296,11 +347,9 @@ pub fn endpoint_visible(
             } else if let Some(id) = &operation.endpoint_id {
                 (id == &endpoint.endpoint_id
                     || mcp_service::producer_operation_generation(service, endpoint).is_none())
-                    && operation.rule.method == endpoint.method
-                    && operation.rule.path_template == endpoint.path
+                    && operation_reveals_route(operation, &endpoint.method, &endpoint.path)
             } else {
-                operation.rule.method == endpoint.method
-                    && operation.rule.path_template == endpoint.path
+                operation_reveals_route(operation, &endpoint.method, &endpoint.path)
             }
         })
     })
@@ -357,31 +406,11 @@ fn operation_covers(old: &ScopedOperation, new: &ScopedOperation) -> bool {
     {
         return false;
     }
-    let old_segments: Vec<_> = old.rule.path_template.split('/').collect();
-    let new_segments: Vec<_> = new.rule.path_template.split('/').collect();
-    let uses = |segment: &str| old_segments.iter().filter(|s| **s == segment).count();
-    old_segments.len() == new_segments.len()
-        && old_segments
-            .iter()
-            .zip(new_segments)
-            .all(|(previous, next)| {
-                *previous == next
-                    || (previous.starts_with('{')
-                        && previous.ends_with('}')
-                        && uses(previous) == 1
-                        && !(next.starts_with('{') && next.ends_with('}'))
-                        && (CanonicalPath::from_mcp_literal(next).is_ok_and(|path| {
-                            proxy_authorization::rule_matches(
-                                &ProxyOperationRule {
-                                    method: old.rule.method.clone(),
-                                    path_template: format!("/{previous}"),
-                                    ..Default::default()
-                                },
-                                &old.rule.method,
-                                &path,
-                            )
-                        })))
-            })
+    path_template_covers(
+        &old.rule.method,
+        &old.rule.path_template,
+        &new.rule.path_template,
+    )
 }
 
 fn revision(agent: &AssistantAgent, service: &str) -> i64 {
@@ -1561,8 +1590,27 @@ pub fn route_visible(
     path: &str,
 ) -> bool {
     applicable(scopes, id, catalog).all(|scope| {
+        scope
+            .operations
+            .iter()
+            .any(|operation| operation_reveals_route(operation, method, path))
+    })
+}
+
+pub fn service_endpoint_visible(
+    scopes: &OperationScopes,
+    service_id: &str,
+    endpoint_id: &str,
+    method: &str,
+    path: &str,
+) -> bool {
+    applicable(scopes, service_id, None).all(|scope| {
         scope.operations.iter().any(|operation| {
-            operation.rule.method == method && operation.rule.path_template == path
+            operation
+                .endpoint_id
+                .as_deref()
+                .is_none_or(|id| id == endpoint_id)
+                && operation_reveals_route(operation, method, path)
         })
     })
 }
