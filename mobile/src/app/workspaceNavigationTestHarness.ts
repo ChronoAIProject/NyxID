@@ -37,6 +37,7 @@ export const contentNames = [
   "SkillDetail",
   "SkillVersions",
   "SkillHistory",
+  "SkillDraft",
   "AuthoredSkillReview",
   "AgentMachines",
   "AgentMachineEditor",

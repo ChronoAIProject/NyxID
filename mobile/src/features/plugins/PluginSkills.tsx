@@ -517,6 +517,15 @@ function AgentSkillsManager({
       if (authEpoch.current === getAuthEpoch()) await refresh();
     }
   }
+  function startDraft() {
+    if (!pin || pin.disabled || pin.dependencies.length || !currentReady || !offerLearning || agent.owner_kind === "org") return;
+    const basePin = { skill_id: pin.skill_id, version: pin.version, sha256: pin.sha256 };
+    void run(async (guard) => {
+      const { proposal_id } = await api.startDraft(agent.id, basePin, guard);
+      guard();
+      navigation.push("SkillDraft", { agentId: agent.id, proposalId: proposal_id, basePin });
+    });
+  }
   const latestVersion =
     versionPage === 1
       ? versions.data?.items.find((item) => !item.deprecated)
@@ -572,7 +581,12 @@ function AgentSkillsManager({
         </SettingsGroup>
       )}
       {!skillPage && offerLearning && (
-        <SkillLearning agentId={agent.id} active={canFetch} onOpenWeb={openSkillsWeb} />
+        <SkillLearning
+          agentId={agent.id}
+          active={canFetch}
+          onOpenWeb={openSkillsWeb}
+          onEdit={(proposalId) => navigation.push("SkillDraft", { agentId: agent.id, proposalId })}
+        />
       )}
       {!skillPage && (
         <SkillLibrary
@@ -808,12 +822,12 @@ function AgentSkillsManager({
               <SettingsGroup
                 inset={false}
               >
-                {pin && agent.owner_kind !== "org" && (
+                {pin && offerLearning && !pin.disabled && !pin.dependencies.length && agent.owner_kind !== "org" && (
                   <SettingsRow
-                    label={translateApp("Edit skill files on the web")}
+                    label={t("Edit skill files")}
                     tone="action"
-                    disabled={busy || !canFetch}
-                    onPress={() => void openSkillsWeb()}
+                    disabled={busy || !canFetch || !currentReady}
+                    onPress={startDraft}
                   />
                 )}
                 <SettingsRow

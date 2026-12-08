@@ -316,6 +316,7 @@ function setup({
         preview: record("preview", preview),
         write: record("write"),
         preload: record("preload"),
+        startDraft: record("startDraft", { proposal_id: "exact-draft" }),
       },
     },
     "../../lib/auth/authEpoch": { getAuthEpoch: () => epoch },
@@ -727,14 +728,35 @@ test("catalog review opens original identity without mutating and exact attach r
   }
 });
 
-test("skill file editing continues on the web while exact version selection and removal stay native", async () => {
+test("editing opens only the proposal returned for the displayed pin", async () => {
+  const env = setup();
+  try {
+    env.library().props.onOpenSkill("pin-original", "dns-helper");
+    env.harness.flush();
+    await env.control("Edit skill files").props.onPress();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const started = env.calls.find((call) => call.method === "startDraft");
+    assert.equal(started?.args[1].skill_id, "pin-original");
+    assert.deepEqual(JSON.parse(JSON.stringify(env.routes.at(-1))), {
+      name: "SkillDraft",
+      params: {
+        agentId: first.id, proposalId: "exact-draft",
+        basePin: { skill_id: "pin-original", version: "1.0.0", sha256: "sha-original" },
+      },
+    });
+  } finally {
+    env.unmount();
+  }
+});
+
+test("exact version selection and removal stay native alongside draft editing", async () => {
   const env = setup();
   try {
     env.library().props.onOpenSkill("pin-original", "dns-helper");
     env.harness.flush();
     assert.throws(() => env.control("Edit / improve skill"));
     assert.throws(() => env.control("Review draft"));
-    assert.ok(env.control("Edit skill files on the web"));
+    assert.ok(env.control("Edit skill files"));
     assert.equal(env.control("Preload file paths").props.editable, true);
     env.state.get("versions").data.items = [
       { ...version, version: "deprecated", deprecated: true },

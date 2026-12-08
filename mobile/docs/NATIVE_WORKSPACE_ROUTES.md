@@ -36,7 +36,7 @@ transient interactions, rather than workspace destinations.
 | Content / Plugins, PluginConnections, Services, ServiceSetup, ConnectionHistoryDetail | Plugins, connections, hosted service setup and one recorded connection change.                                                            |
 | Content / SshTerminal | Active certificate-mode SSH terminal opened from a connection, with an explicit principal picker when needed. `nyxid://ssh/:serviceId/terminal?principal=…` selects the connection; leaving closes the socket. |
 | Content / Agents, AgentCreate, AgentDetail, AgentProfileEdit, GroupEditor            | Agents, crews and their guarded editors; each agent profile value is edited on its own page.                                              |
-| Content / AgentSkills, SkillDetail, SkillVersions, SkillHistory, AuthoredSkillReview | Read-only skill files/history, exact version pinning and owner publication decisions.                                                      |
+| Content / AgentSkills, SkillDetail, SkillVersions, SkillHistory, SkillDraft, AuthoredSkillReview | Personal draft file editing, skill files/history, exact version pinning and owner publication decisions. |
 | Content / Activity, ActivityDetail, ActiveGrants                                     | Incoming actionable approvals, date-grouped history, detail and the existing grants view. Canonical approval links still address Activity. |
 | Content / Notifications                                                              | The owner's durable NyxBot notification feed (`assistant:notifications` flag): filters All, Needs you, Automations and Chats, cursor paging (a page the server filtered empty but gave a cursor is followed automatically, one hop per distinct cursor and at most five, then Load more is offered; the final empty copy appears only once the server is exhausted), mark all read with the server `as_of` fence; a row opens its thread, crew or automation and is marked read. Canonical `/assistant?panel=notifications` and `/assistant/notifications` address it. |
 | Content / WorkspaceSearch, WorkspaceRecents                                          | Grouped local search and cursor-paged See all, with chat-title search and per-agent filtering.                                             |
@@ -175,11 +175,10 @@ have Workspace/Home as the base. Settings/account links resolve to the sheet.
 Existing chat IDs, route keys and account-scoped drafts survive navigation.
 Current-thread reselection preserves unsent text; new chat never transfers it.
 
-Native skills are read-only by user decision 2026-10-28. Choosing a version pins
-its exact version and hash; Use latest resolves the newest non-deprecated
-package and pins it immediately. Remove from agent removes only that agent's
-pin. Owner approve/decline cards remain; native draft/editor/publish-from-draft
-routes are deleted. To change skill content, ask NyxBot.
+SkillDraft opens from a personal agent's attached Skill or an editable learning
+proposal and returns to that entry. Published files and exact version selection
+use the Skills detail routes. The editor follows the draft save and publication
+review contract in [Agent Skills](../../docs/AGENT_SKILLS.md).
 
 Native Automations are read-only by the same user decision. Editor, creation,
 preferences, invoke, toggle, delete and webhook setup paths are removed. The

@@ -11,13 +11,113 @@ import {
   type AgentSkill,
 } from "../../features/plugins/pluginSkillsTypes";
 import { authoredSkillPreviewSchema } from "../../features/plugins/authoredSkillReviewState";
+import {
+  sameDraftBase,
+  skillLearningAuthoritySchema,
+  skillProposalSchema,
+  skillProposalsSchema,
+  type DraftBasePin,
+  type SkillDraftBody,
+} from "../../features/plugins/skillDraft";
 
 const ROOT = "/assistant/nyxagent";
 const agentPath = (id: string) => `${ROOT}/agents/${encodeURIComponent(id)}`;
 const skillsPath = (id: string) => `${agentPath(id)}/skills`;
+const learningPath = (id: string) => `${agentPath(id)}/learning`;
 const proposalPath = (id: string, proposalId: string) =>
-  `${agentPath(id)}/learning/proposals/${encodeURIComponent(proposalId)}`;
+  `${learningPath(id)}/proposals/${encodeURIComponent(proposalId)}`;
+
+async function requirePersonalDraftAccess(
+  agentId: string,
+  authorityGuard: () => void,
+) {
+  const status = skillLearningAuthoritySchema.parse(
+    await requestJson(learningPath(agentId), { authorityGuard }),
+  );
+  if (!status.available || !status.can_maintain || status.org_owned)
+    throw localizedError("This personal skill draft is unavailable.");
+}
+
 export const pluginSkillsApi = {
+  async startDraft(
+    agentId: string,
+    pin: DraftBasePin,
+    authorityGuard: () => void,
+  ) {
+    await requirePersonalDraftAccess(agentId, authorityGuard);
+    const current = await pluginSkillsApi.current(agentId);
+    if (
+      !current.skills.some(
+        (skill) => !skill.disabled && sameDraftBase(pin, skill),
+      )
+    )
+      throw localizedError(
+        "The attached skill version changed. Reload before editing.",
+      );
+    const result = await requestJson(
+      `${skillsPath(agentId)}/${encodeURIComponent(pin.skill_id)}/improve`,
+      {
+        method: "POST",
+        authorityGuard,
+        retryOnAuthFailure: false,
+      },
+    );
+    return z.object({ proposal_id: z.uuid() }).parse(result);
+  },
+  async draft(agentId: string, proposalId: string, authorityGuard: () => void) {
+    await requirePersonalDraftAccess(agentId, authorityGuard);
+    // The list carries the editable body for learned and authored proposals.
+    // An authored card's GET carries the rendered publication package instead.
+    const { proposals } = skillProposalsSchema.parse(
+      await requestJson(`${learningPath(agentId)}/proposals`, {
+        authorityGuard,
+      }),
+    );
+    const proposal = proposals.find(
+      (item) =>
+        typeof item === "object" &&
+        item !== null &&
+        "id" in item &&
+        item.id === proposalId &&
+        "agent_id" in item &&
+        item.agent_id === agentId,
+    );
+    if (!proposal)
+      throw localizedError("This personal skill draft is unavailable.");
+    return skillProposalSchema.parse(proposal);
+  },
+  async validateDraft(
+    agentId: string,
+    proposalId: string,
+    draft: SkillDraftBody,
+    authorityGuard: () => void,
+  ) {
+    await requirePersonalDraftAccess(agentId, authorityGuard);
+    const result = z.object({ valid: z.literal(true) }).parse(
+      await requestJson(`${proposalPath(agentId, proposalId)}/validate`, {
+        method: "POST",
+        body: { draft },
+        authorityGuard,
+        retryOnAuthFailure: false,
+      }),
+    );
+    return result;
+  },
+  async saveDraft(
+    agentId: string,
+    proposalId: string,
+    revision: number,
+    draft: SkillDraftBody,
+    authorityGuard: () => void,
+  ) {
+    const result = await requestJson(proposalPath(agentId, proposalId), {
+      method: "PUT",
+      body: { revision, draft },
+      authorityGuard,
+      retryOnAuthFailure: false,
+    });
+    z.object({ status: z.literal("updated") }).parse(result);
+  },
   async authoredReview(
     agentId: string,
     proposalId: string,
@@ -31,7 +131,9 @@ export const pluginSkillsApi = {
       ),
     );
     if (result.id !== proposalId || result.agent_id !== agentId)
-      throw localizedError("The server returned a different skill draft. Reload the confirmation.");
+      throw localizedError(
+        "The server returned a different skill draft. Reload the confirmation.",
+      );
     return result;
   },
   async authoredAction(
@@ -54,7 +156,9 @@ export const pluginSkillsApi = {
       await requestJson(skillsPath(agentId), { signal }),
     );
     if (result.agent_id && result.agent_id !== agentId)
-      throw localizedError("The server returned another agent's skills. Reload to continue.");
+      throw localizedError(
+        "The server returned another agent's skills. Reload to continue.",
+      );
     return result;
   },
   async write(
@@ -63,7 +167,10 @@ export const pluginSkillsApi = {
     authorityGuard: () => void,
   ) {
     await requestJson(skillsPath(agentId), {
-      method: "PUT", body, authorityGuard, retryOnAuthFailure: false,
+      method: "PUT",
+      body,
+      authorityGuard,
+      retryOnAuthFailure: false,
     });
   },
   async preload(
@@ -72,9 +179,15 @@ export const pluginSkillsApi = {
     body: { expected_revision: number; paths: string[] },
     authorityGuard: () => void,
   ) {
-    await requestJson(`${skillsPath(agentId)}/${encodeURIComponent(skillId)}/preload`, {
-      method: "PUT", body, authorityGuard, retryOnAuthFailure: false,
-    });
+    await requestJson(
+      `${skillsPath(agentId)}/${encodeURIComponent(skillId)}/preload`,
+      {
+        method: "PUT",
+        body,
+        authorityGuard,
+        retryOnAuthFailure: false,
+      },
+    );
   },
   async search(query: string, page: number, signal?: AbortSignal) {
     return skillSearchSchema.parse(

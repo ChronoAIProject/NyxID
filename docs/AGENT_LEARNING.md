@@ -590,9 +590,10 @@ under a maintainer's personal account.
 ## Review and management
 
 On iOS and Android, maintainers open the agent's Skills list to toggle automatic
-learning at its current threshold and see proposals. Selecting a proposal opens
-its review in Web Skills. Threshold, self-consent, manual runs and draft
-management use the same Web section.
+learning at its current threshold and see proposals. Selecting an editable
+personal proposal opens its exact draft in the native file editor. Other
+proposals open in Web Skills. Threshold, self-consent, manual runs and
+publication review use the Web section.
 
 The Assistant agent detail page adds a Learning tab. A maintainer can enable
 or disable learning, choose a threshold from 1–50, start a bounded run, see

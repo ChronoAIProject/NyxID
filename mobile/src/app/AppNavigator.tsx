@@ -77,6 +77,7 @@ import { ActivityScreen } from "../features/activity/ActivityScreen";
 import { NotificationsScreen } from "../features/notifications/NotificationsScreen";
 import { PluginSkillPage } from "../features/plugins/PluginSkills";
 import { AuthoredSkillPage } from "../features/plugins/NativeAuthoredSkillReview";
+import { SkillDraftPage } from "../features/plugins/SkillDraftPage";
 import { ConnectionHistoryDetailScreen } from "../features/plugins/PluginConnectionHistory";
 import { ActivityDetailScreen } from "../features/activity/ActivityDetailScreen";
 import { AssistantScreen } from "../features/assistant/AssistantScreen";
@@ -599,6 +600,11 @@ function WorkspaceNavigator() {
         name="SkillHistory"
         component={PluginSkillPage}
         options={{ title: t("Skill history") }}
+      />
+      <ContentStack.Screen
+        name="SkillDraft"
+        component={SkillDraftPage}
+        options={{ title: t("Edit skill draft") }}
       />
       <ContentStack.Screen
         name="AuthoredSkillReview"

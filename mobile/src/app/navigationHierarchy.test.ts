@@ -106,6 +106,7 @@ const mainEntries = [
         },
       ] as const,
   ),
+  ["SkillDraft", { agentId: "agent", proposalId: "proposal" }],
   ...(["AuthoredSkillReview"] as const).map(
     (name) =>
       [
