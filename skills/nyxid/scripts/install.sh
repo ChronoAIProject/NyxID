@@ -241,7 +241,7 @@ cargo_log_mentions_aws_lc_gcc_guard() {
 install_versioned_binary() {
   local binary="$1" output raw_version version version_dir versioned_bin
   [ -f "$binary" ] && [ -x "$binary" ] || fail "installer succeeded but staged binary is missing or not executable: $binary"
-  output="$("$binary" --version 2>/dev/null)" || fail "staged binary failed to run: $binary --version"
+  output="$("$binary" --version)" || fail "staged binary failed to run: $binary --version"
   raw_version="$(printf '%s\n' "$output" | sed -nE 's/^nyxid v?([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?)$/\1/p')"
   [ -n "$raw_version" ] || fail "could not determine staged nyxid version: $binary --version"
   version="v$raw_version"
