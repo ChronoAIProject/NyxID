@@ -68,6 +68,10 @@ pub enum HookDecision {
 pub struct HookFailure;
 
 #[async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait PermissionHook: Send + Sync {
     fn validate(&self, stage: HookStage, config: &Value) -> Result<(), Error>;
     async fn check(

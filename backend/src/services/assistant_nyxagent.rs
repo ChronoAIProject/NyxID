@@ -891,6 +891,7 @@ pub struct TurnStart {
     pub(crate) automation_parent: Option<super::trigger_schedule::direct::Parent>,
     /// Copied from a verified person's already-loaded enrollment. Not a client field.
     pub(crate) execution_enrollment: bool,
+    pub(crate) supervisor_parent: Option<super::supervisor_write::Parent>,
     pub(crate) execution_parent: Option<super::execution_permission_dispatch::tasks::Parent>,
     pub channel_context: Option<crate::models::assistant_conversation::ChannelTurnContext>,
     pub owner_instruction_source: Option<OwnerInstructionSource>,
@@ -1092,6 +1093,7 @@ impl From<&TurnRequest> for TurnStart {
             automation_work: None,
             automation_parent: None,
             execution_enrollment: false,
+            supervisor_parent: None,
             execution_parent: None,
             media_event_ids: Vec::new(),
             channel_uploads: Vec::new(),
@@ -4048,12 +4050,15 @@ pub(crate) async fn begin_owner_turn_in_session(
         )
     };
     row.active_turn = Some(ActiveTurn {
+        supervisor_source: None,
+        supervisor_sends: Vec::new(),
         execution_permission_resume: events
             .iter()
             .any(|event| event.id.starts_with("execution-decision:")),
         background_refusal: None,
         execution_local_retirements: None,
         execution_local_only: false,
+
         group_task_source: None,
         restart_offer: None,
         restart_eligibility: None,
@@ -4175,6 +4180,13 @@ pub(crate) async fn begin_owner_turn_in_session(
         };
         group::admit(db, &row, &work, turn_id, admission, session).await?;
     }
+    Box::pin(super::supervisor_write::assign(
+        db,
+        session,
+        &mut row,
+        start.supervisor_parent.as_ref(),
+    ))
+    .await?;
     Box::pin(super::assistant_delegated_images::assign_in_session(
         db, session, &mut row,
     ))
@@ -4332,6 +4344,32 @@ pub(crate) async fn begin_owner_turn_in_session(
                     use super::trigger_schedule::group::{self, Admission};
                     group::admit(db, &row, work, turn_id, Admission::Continuation, session).await?;
                 }
+            }
+            if card.kind == "action"
+                && let Some(crate::models::assistant_acknowledgement::CardRouting::Assigned {
+                    report_to,
+                }) = card.routing.as_ref()
+                && row.is_subagent()
+                && !row.guest_turn
+                && row.group_id.is_none()
+                && row.collaboration.is_none()
+                && row.report_to.as_deref() == Some(report_to.as_str())
+                && row.active_turn.as_ref().is_some_and(|turn| {
+                    turn.automation_work.is_none()
+                        && turn.events.iter().all(|event| {
+                            event.bound && event.report_to.as_deref() == Some(report_to.as_str())
+                        })
+                })
+                && super::assistant_access_policy::nyxbot_destination(
+                    db,
+                    user_id,
+                    card.routing.as_ref(),
+                    Some(&mut *session),
+                )
+                .await?
+                    == Some(report_to.clone())
+            {
+                row.active_turn.as_mut().expect("turn").report_to = Some(report_to.clone());
             }
         }
         if card.is_none() {
@@ -6737,9 +6775,10 @@ where
     Ok(settled)
 }
 
-/// A pending proxy approval request raised by this chat's key. The chat renders
-/// it as a card; the decision itself goes through the ordinary approvals API.
+/// A proxy approval raised by this chat's key. Cards retain their public decision
+/// destination; the original-owner-chat boundary also applies in thread history.
 pub struct ChatApproval {
+    pub decision_destination: Option<super::approval_service::DecisionDestination>,
     pub execution_proposal: Option<super::execution_permission_dispatch::proposals::ProposalView>,
     pub status: String,
     pub review_path: String,
@@ -6757,7 +6796,8 @@ pub struct ChatApproval {
 /// Pending approval requests the conversation's key is waiting on. Requests
 /// carry the key's name as `requester_label` (proxy approvals record the API
 /// key name), and the owner is either the request owner or a notified
-/// approver for org-policy requests.
+/// approver for org-policy requests. Public decision destinations distinguish
+/// original-owner-chat reviews; presence in history never grants web authority.
 #[cfg(test)]
 pub async fn pending_approvals(
     db: &Database,
@@ -6797,7 +6837,8 @@ async fn chat_approvals(
         "$or":[
             {"execution_proposal":null,"requester_type":"user", "requester_id":user_id,"requester_label":&key.name,"$or":[{"user_id":user_id},{"notify_user_ids":user_id}]},
             {"user_id":user_id,"execution_proposal.v1.key_id":credential_api_key_id},
-            {"user_id":user_id,"execution_proposal.v2.key_id":credential_api_key_id}
+            {"user_id":user_id,"execution_proposal.v2.key_id":credential_api_key_id},
+            {"user_id":user_id,"execution_proposal.v3.key_id":credential_api_key_id}
         ],
     };
     let now = Utc::now();
@@ -6878,6 +6919,7 @@ fn chat_approval(
 ) -> ChatApproval {
     let proposal = super::execution_permission_dispatch::proposals::view(&row);
     ChatApproval {
+        decision_destination: super::approval_service::decision_destination(&row),
         review_path: proposal.as_ref().map_or_else(
             || super::assistant_links::AssistantPage::Approvals.path(),
             |p| p.review_path.clone(),

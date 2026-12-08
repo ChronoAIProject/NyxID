@@ -164,6 +164,10 @@ impl ProfileSyncError {
 }
 
 #[async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait LagoApi: Send + Sync {
     async fn country_tax_capability(
         &self,

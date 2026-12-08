@@ -261,6 +261,10 @@ pub struct CmaFileWrite {
 }
 
 #[async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait CmaGateway: Send + Sync {
     async fn service_id(&self, owner_id: &str) -> CmaResult<String>;
     /// Recovery must address the same deployment that accepted the original

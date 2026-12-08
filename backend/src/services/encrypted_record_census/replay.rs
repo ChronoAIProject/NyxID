@@ -72,6 +72,10 @@ pub(crate) enum Dependents {
 }
 
 #[async_trait::async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub(crate) trait Observations: Sync + Send {
     fn dirty_limit(&self) -> usize {
         MAX_DIRTY_ROWS

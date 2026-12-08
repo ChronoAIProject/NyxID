@@ -111,6 +111,10 @@ struct Entry {
 }
 
 #[async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub(super) trait TokenProvider: Send + Sync {
     async fn bearer(&self, identity: &str, credential: &str) -> AppResult<Zeroizing<String>>;
 }
