@@ -194,7 +194,7 @@ const authLayout = createRoute({
   getParentRoute: () => rootRoute,
   beforeLoad: ({ location }) => {
     discardUnrelatedSkillSetup(location.pathname, location.searchStr);
-    if (location.pathname === "/verify-email") return;
+    if (location.pathname === "/verify-email/confirm") return;
     const params = new URLSearchParams(location.searchStr);
     if (location.pathname === "/login" && params.get("direct") === "true") return;
     const { isAuthenticated, isLoading, user } = useAuthStore.getState();
@@ -288,7 +288,7 @@ const registerRoute = createRoute({
 });
 
 const verifyEmailRoute = createRoute({
-  path: "/verify-email",
+  path: "/verify-email/confirm",
   getParentRoute: () => authLayout,
   component: VerifyEmailPage,
 });

@@ -18,7 +18,7 @@ afterEach(() => {
 
 describe("VerifyEmailPage", () => {
   it("uses an explicit confirmation and offers a credential-free return to the app", async () => {
-    window.history.replaceState(null, "", `/verify-email#token=${token}&from=mobile`);
+    window.history.replaceState(null, "", `/verify-email/confirm#token=${token}&from=mobile`);
     post.mockResolvedValue({ message: "Email verified successfully" });
     render(<VerifyEmailPage />);
 
@@ -34,7 +34,7 @@ describe("VerifyEmailPage", () => {
   });
 
   it("handles expired or used links and keeps a sign-in path", async () => {
-    window.history.replaceState(null, "", `/verify-email#token=${token}`);
+    window.history.replaceState(null, "", `/verify-email/confirm#token=${token}`);
     post.mockRejectedValue(new ApiError(400, { error: "bad_request", error_code: 1000, message: "Invalid or expired verification token" }));
     render(<VerifyEmailPage />);
     fireEvent.click(screen.getByRole("button", { name: "Verify email" }));

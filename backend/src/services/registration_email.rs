@@ -25,7 +25,10 @@ pub(crate) fn enabled(config: &AppConfig) -> bool {
 }
 
 fn verification_link(frontend: &str, token: &str, from_mobile: bool) -> Option<Url> {
-    let mut url = Url::parse(frontend).ok()?.join("/verify-email").ok()?;
+    let mut url = Url::parse(frontend)
+        .ok()?
+        .join("/verify-email/confirm")
+        .ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()
         || !url.username().is_empty()
@@ -122,7 +125,7 @@ mod tests {
         let url = verification_link("https://studio.example.test/", "fixture", true).unwrap();
         assert_eq!(
             url.as_str(),
-            "https://studio.example.test/verify-email#token=fixture&from=mobile"
+            "https://studio.example.test/verify-email/confirm#token=fixture&from=mobile"
         );
         assert!(url.query().is_none());
         assert!(verification_link("https://user@studio.example.test/", "fixture", false).is_none());
