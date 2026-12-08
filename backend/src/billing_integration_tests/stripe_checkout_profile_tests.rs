@@ -2433,7 +2433,14 @@ async fn stripe_org_capture_fences_midflight_demotion_revocation_removal_and_act
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         f.stripe = Stripe::with_endpoint(
-            f.stripe.settings.clone(),
+            StripeSettings {
+                mode: StripeMode::Test,
+                account_id: "acct_fixture".into(),
+                portal_configuration_id: "bpc_fixture".into(),
+                offer_version: "fixture-v1".into(),
+                unit_amount_minor: 100,
+                maximum_subtotal_minor: 1_000_000,
+            },
             "http://localhost:3000",
             "sk_test_fixture".into(),
             "fixture-webhook-secret".into(),

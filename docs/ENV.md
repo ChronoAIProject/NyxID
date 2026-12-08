@@ -305,6 +305,7 @@ NyxID writes a durable `usage_meter` ledger, can push finalized rows into Lago, 
 | `BILLING_AUTO_SG_GST_SELLER_ENTITY_CODES` | *(empty)* | Comma-separated allowlist of Singapore GST seller billing-entity codes. Missing/invalid policy remains unresolved with zero assignment. |
 | `LAGO_CUSTOMER_TAX_ASSIGNMENT_API_KEY` | *(empty)* | Dedicated Lago bearer credential for the conditional extension, redacted from configuration debug output. |
 | `LAGO_CUSTOMER_TAX_ASSIGNMENT_SECRET` | *(empty)* | At least 32-byte secret for `X-NyxID-Customer-Tax-Assignment-Key`, separate from the Lago bearer credential; redacted from configuration debug output. |
+| `NYXID_BILLING_STRIPE_TEST_ENDPOINT` | *(unset)* | Isolated synthetic-provider testing only: debug builds with `ENVIRONMENT=development` accept an explicit `http://127.0.0.1:<nonzero-port>/v1/` URL without userinfo, query or fragment. Other supplied values and all release/production overrides are rejected. Unset uses the pinned public Stripe API. |
 | `BILLING_STRIPE_PURCHASE_KEY` | *(empty)* | Stripe API credential for the configured account and mode. |
 | `BILLING_STRIPE_PURCHASE_WEBHOOK_SECRET` | *(empty)* | Endpoint signing secret for `/api/v1/webhooks/stripe-billing`. |
 | `BILLING_STRIPE_PURCHASE_PREVIOUS_WEBHOOK_SECRET` | *(empty)* | Retiring signing secret during a Stripe webhook secret rotation. |

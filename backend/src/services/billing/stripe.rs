@@ -13,6 +13,26 @@ const STRIPE_API: &str = "https://api.stripe.com/v1/";
 pub(crate) const PREPAYMENT_RECEIPT: &str = "Prepayment receipt: not a tax invoice. GST, where applicable, is charged when credits are used and shown on the monthly usage tax invoice.";
 const STRIPE_API_VERSION: &str = "2025-05-28.basil";
 
+fn stripe_api_endpoint(test_endpoint: Option<&str>, local_debug: bool) -> AppResult<String> {
+    let Some(raw) = test_endpoint else {
+        return Ok(STRIPE_API.into());
+    };
+    let url = Url::parse(raw).map_err(|_| unavailable())?;
+    if !local_debug
+        || url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || url.port().is_none_or(|port| port == 0)
+        || url.path() != "/v1/"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(unavailable());
+    }
+    Ok(url.into())
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StripeSettings {
@@ -241,8 +261,13 @@ impl Stripe {
         if lago_secret.len() < 32 {
             return Err(unavailable());
         }
+        let test_endpoint = std::env::var("NYXID_BILLING_STRIPE_TEST_ENDPOINT").ok();
+        let endpoint = stripe_api_endpoint(
+            test_endpoint.as_deref(),
+            cfg!(debug_assertions) && std::env::var("ENVIRONMENT").as_deref() == Ok("development"),
+        )?;
         let mut stripe =
-            Self::with_endpoint(settings, frontend_url, key, secret, lago_secret, STRIPE_API)?;
+            Self::with_endpoint(settings, frontend_url, key, secret, lago_secret, &endpoint)?;
         if let Ok(previous) = std::env::var("BILLING_STRIPE_PURCHASE_PREVIOUS_WEBHOOK_SECRET") {
             if !previous.starts_with("whsec_") {
                 return Err(unavailable());
@@ -724,6 +749,29 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path, query_param},
     };
+
+    #[test]
+    fn synthetic_stripe_endpoint_is_explicit_debug_development_and_loopback_only() {
+        assert_eq!(stripe_api_endpoint(None, false).unwrap(), STRIPE_API);
+        let local = "http://127.0.0.1:43400/v1/";
+        assert_eq!(stripe_api_endpoint(Some(local), true).unwrap(), local);
+        assert!(stripe_api_endpoint(Some(local), false).is_err());
+        for invalid in [
+            "https://api.stripe.com/v1/",
+            "http://localhost:43400/v1/",
+            "http://127.0.0.1/v1/",
+            "http://127.0.0.1:0/v1/",
+            "http://127.0.0.1:43400/",
+            "http://u:p@127.0.0.1:43400/v1/",
+            "http://127.0.0.1:43400/v1/?key=x",
+            "http://127.0.0.1:43400/v1/#fragment",
+        ] {
+            assert!(
+                stripe_api_endpoint(Some(invalid), true).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn untaxed_paid_checkout_accepts_absent_automatic_tax_and_rejects_tax_or_unequal_totals() {
