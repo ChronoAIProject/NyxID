@@ -18,6 +18,25 @@ export interface AssistantApprovalEntry {
   readonly requestedAt: string;
   readonly decidedAt: string | null;
   readonly block: ApprovalCardContentBlock;
+  /** The agent or key that asked, as the server labels it; null when unlabelled. */
+  readonly requesterLabel?: string | null;
+  /** What kind of action this is, when the request says; null when it does not. */
+  readonly kind?: ApprovalKind | null;
+}
+
+/**
+ * "What kind" fact on an approval card. Derived only from the request's own
+ * `verb` and `is_destructive` fields; anything else is unknown and not shown.
+ */
+export type ApprovalKind = "look" | "change" | "undo";
+
+export function approvalKind(
+  request: Pick<ApprovalRequestItem, "verb" | "is_destructive">,
+): ApprovalKind | null {
+  if (request.is_destructive === true || request.verb === "destructive") return "undo";
+  if (request.verb === "write") return "change";
+  if (request.verb === "read") return "look";
+  return null;
 }
 
 /** NyxID "rejected" ⇄ assistant-block "denied" (PRD §5.5). */
@@ -62,11 +81,14 @@ export function toAssistantApprovalEntry(
     serviceName: request.service_name,
     requestedAt: request.created_at,
     decidedAt: request.decided_at,
+    requesterLabel: request.requester_label,
+    kind: approvalKind(request),
     block: {
       type: "approval_card",
       block_id: request.id,
       approval_request_id: request.id,
       ...(request.execution_proposal ? { execution_proposal: request.execution_proposal } : {}),
+      ...(request.presentation ? { presentation: request.presentation } : {}),
       body: primaryActionLabel(request),
       service_slug: request.service_slug,
       agent_key_prefix: request.requester_label ?? request.requester_type,

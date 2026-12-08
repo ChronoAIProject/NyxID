@@ -81,7 +81,7 @@ async fn configure(f: &mut Fixture, slug: &str, product: GoogleProduct) {
         .unwrap()
         .unwrap();
     catalog.slug = slug.into();
-    catalog.base_url = if product == GoogleProduct::Workspace {
+    catalog.base_url = if product.has_editor_destinations() {
         "https://www.googleapis.com"
     } else {
         "https://sheets.googleapis.com"
@@ -90,7 +90,7 @@ async fn configure(f: &mut Fixture, slug: &str, product: GoogleProduct) {
     catalog.auth_method = "bearer".into();
     catalog.requires_user_credential = true;
     catalog.proxy_operation_policy = Some(product.operation_policy().unwrap());
-    if product == GoogleProduct::Workspace {
+    if product.has_editor_destinations() {
         catalog.destination_targets = destination_routing::workspace_targets();
     }
     f.state

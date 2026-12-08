@@ -234,7 +234,7 @@ const COMPONENTS: Components = {
     : <span {...props}>{children}</span>,
   p: ({ children }) => (
     <p
-      className={`${BLOCK} whitespace-pre-wrap text-foreground/90`}
+      className={`${BLOCK} whitespace-pre-wrap text-foreground`}
     >
       {children}
     </p>
@@ -274,7 +274,7 @@ const COMPONENTS: Components = {
   ),
   ul: ({ children, className }) => (
     <ul
-      className={`${BLOCK} space-y-1 text-foreground/90 marker:text-text-tertiary ${
+      className={`${BLOCK} space-y-1 text-foreground marker:text-text-tertiary ${
         className?.includes("contains-task-list")
           ? "ml-0 list-none"
           : "ml-4 list-disc"
@@ -286,7 +286,7 @@ const COMPONENTS: Components = {
   ol: ({ children, start }) => (
     <ol
       start={start}
-      className={`${BLOCK} ml-4 list-decimal space-y-1 text-foreground/90 marker:text-text-tertiary`}
+      className={`${BLOCK} ml-4 list-decimal space-y-1 text-foreground marker:text-text-tertiary`}
     >
       {children}
     </ol>
@@ -319,7 +319,7 @@ const COMPONENTS: Components = {
       data-scroll-fade=""
       className={`${BLOCK} overflow-x-auto rounded-lg border border-hairline`}
     >
-      <table className="w-full border-collapse text-left text-14 text-foreground/90">
+      <table className="w-full border-collapse text-left text-14 text-foreground">
         {children}
       </table>
     </div>
@@ -487,7 +487,9 @@ export const TextBlock = memo(function TextBlock({
   return (
     <HandoffRenderingContext value={{ enabled: allowHandoff && !streaming, messageId: handoffMessageId }}>
     <div
-      className={`min-w-0 break-words type-chat-message [overflow-wrap:anywhere] ${streaming ? "[&>p:has(+_[data-streaming-caret])]:inline" : ""}`}
+      // Reply text stops at 35em (about 73 characters a line) however wide the
+      // chat column is dragged; tables, code and cards still use the column.
+      className={`min-w-0 break-words type-chat-message [overflow-wrap:anywhere] [&>:is(p,ul,ol,blockquote,h1,h2,h3,h4,h5,h6)]:max-w-[35em] ${streaming ? "[&>p:has(+_[data-streaming-caret])]:inline" : ""}`}
     >
       {prefix ? (
         <>

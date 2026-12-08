@@ -4,7 +4,10 @@ const DEFAULT_DELEGATION_SCOPE = "proxy:*";
 const DEFAULT_BASE_URL = "https://api.nyxid.ai";
 const EXPIRY_SKEW_SECONDS = 30;
 export function normalizeBaseUrl(input) {
-    return input.replace(/\/+$/, "");
+    let end = input.length;
+    while (end > 0 && input.charCodeAt(end - 1) === 47)
+        end--;
+    return end === input.length ? input : input.slice(0, end);
 }
 export function normalizeConfig(input) {
     return {

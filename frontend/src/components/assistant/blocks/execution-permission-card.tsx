@@ -4,7 +4,9 @@ import { usePinnedDecisionCard } from "../decision-card-presentation";
 import { DecisionCardActions } from "../decision-card-actions";
 import { DecisionReview } from "../decision-review";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Button } from "@/components/ui/button";
+import { AssistantButton } from "../ui/button";
+import { ASSISTANT_BOX } from "../ui/surfaces";
+import { cn } from "@/lib/utils";
 import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api-client";
 import {
@@ -34,11 +36,14 @@ export function ExecutionPermissionCard({
   proposal,
   disabled = false,
   onStateChange,
+  variant = "chat",
 }: {
   readonly requestId: string;
   readonly proposal: ExecutionProposal;
   readonly disabled?: boolean;
   readonly onStateChange?: () => void;
+  /** "page" fills the Approvals page's card column; "chat" keeps the chat width. */
+  readonly variant?: "chat" | "page";
 }) {
   const { t: translateUi, language } = useCardTranslation();
   const pinned = usePinnedDecisionCard();
@@ -109,8 +114,8 @@ export function ExecutionPermissionCard({
     }
   }
   const actions = current.can_decide && current.supported ? <div className="flex flex-wrap justify-end gap-2">
-    <Button variant="outline" disabled={disabled || busy} onClick={() => void decide(false)}>{translateUi("Deny")}</Button>
-    <Button disabled={disabled || busy || !choice} onClick={() => void decide(true)}>{translateUi("Allow")}{" "}{choice?.id === "operation" ? translateUi("this operation") : translateUi("selected permission")}</Button>
+    <AssistantButton variant="deny" disabled={disabled || busy} onClick={() => void decide(false)}>{translateUi("Deny")}</AssistantButton>
+    <AssistantButton size="sm" disabled={disabled || busy || !choice} onClick={() => void decide(true)}>{translateUi("Allow")}{" "}{choice?.id === "operation" ? translateUi("this operation") : translateUi("selected permission")}</AssistantButton>
   </div> : null;
   const content = <>
       <p className="type-card-title">
@@ -226,7 +231,7 @@ export function ExecutionPermissionCard({
       </>}
     ><div className="space-y-3">{content}</div></DecisionReview>;
   }
-  return <section lang={language} className={pinned ? "space-y-3 p-4" : "max-w-xl space-y-3 rounded-xl border border-border bg-card p-4"} aria-label={translateUi("Execution permission")}>
+  return <section lang={language} className={pinned ? "space-y-3 p-4" : cn(ASSISTANT_BOX, "space-y-3 p-5", variant === "page" ? "w-full rounded-[22px]" : "max-w-xl rounded-[18px]")} aria-label={translateUi("Execution permission")}>
     {content}
     <DecisionCardActions>{actions}</DecisionCardActions>
   </section>;

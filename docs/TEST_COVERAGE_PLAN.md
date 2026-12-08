@@ -124,7 +124,7 @@ Setup (1–2) → #784 (3–6) → #783 (7–8) → #782 (9–11) → #787 (12�
 
 ## Frontend coverage ratchet and browser integration
 
-The measured reference is the latest successful dev CI run on 2026-12-04,
+The reference baseline comes from the successful dev coverage job on 2026-12-04,
 [run 47268964639](https://github.com/ChronoAIProject/NyxID/actions/runs/47268964639/job/144924222852),
 commit `8d9eead0f5faf4b02279d19f2244a97583944b50`. The
 `coverage-frontend` artifact contains the machine-readable summary and LCOV.
@@ -187,7 +187,6 @@ matchers, worker counts, ports, launch options and diagnostics.
 | `playwright.connection-availability.config.ts` | Composer availability fixture, strict Vite port 4635 | Manual |
 | `playwright.feature-flags.config.ts` | Admin flags with browser-intercepted APIs, port 4861 | Manual |
 | `playwright.machine-detail.config.ts` | Machine detail, browser-intercepted APIs and dead backend proxy, port 4628 | Manual |
-| `playwright.remote-machine.config.ts` | Remote machine fixtures, dead backend proxy, port 4627 | Manual |
 | `playwright.platform-personal.config.ts` | Personal platform HTTP fixtures, development Vite | Manual |
 | `playwright.platform-setups.config.ts` | Platform setups HTTP fixtures, no backend forwarding, port 4634 | Manual |
 | `playwright.pricing-alignment.config.ts` | Pricing fixture server, port 4687 | Manual |
@@ -198,7 +197,7 @@ matchers, worker counts, ports, launch options and diagnostics.
 | `e2e-local/playwright.config.ts` | Issue-specific real local stacks and the disposable core browser journey | Core journey in `Frontend Core Backend E2E`; other specs manual |
 
 The frontend CI lanes also execute the production Rive worker browser check
-directly. It is independent of the 13 Playwright configurations.
+directly, outside these 12 Playwright configurations.
 
 ### Disposable core backend journey
 

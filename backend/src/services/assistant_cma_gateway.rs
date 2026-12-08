@@ -46,6 +46,8 @@ pub enum CmaGatewayError {
     NotFound,
     #[error("CMA access denied")]
     Forbidden,
+    #[error("CMA resource is not personally owned by the caller")]
+    ResourceNotOwned,
     #[error("CMA authorization observation is unavailable")]
     UpstreamAuthorizationUnavailable,
     #[error("CMA resource state conflicts with this request")]
@@ -75,7 +77,9 @@ impl From<CmaGatewayError> for AppError {
                 "sandbox_credential_setup_required: Sign in once at {login_url}; keep the original creation request for recovery"
             )),
             CmaGatewayError::NotFound => Self::NotFound("CMA resource not found".into()),
-            CmaGatewayError::Forbidden => Self::Forbidden("CMA resource access denied".into()),
+            CmaGatewayError::Forbidden | CmaGatewayError::ResourceNotOwned => {
+                Self::Forbidden("CMA resource access denied".into())
+            }
             CmaGatewayError::InvalidRequest => Self::ValidationError("Invalid CMA request".into()),
             CmaGatewayError::Conflict => {
                 Self::Conflict("CMA resource state changed; refresh before retrying".into())
@@ -113,6 +117,12 @@ pub struct CmaSandbox {
     #[serde(default)]
     pub capacity_source: Option<SandboxCapacitySource>,
     pub last_activity_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub retired_at: Option<DateTime<Utc>>,
 }
 
 /// Request-local authority evidence. It is never persisted or used by management.
@@ -122,47 +132,8 @@ pub(super) struct CmaSandboxProvenance {
 }
 
 impl CmaSandboxProvenance {
-    pub(super) fn created_before(&self, owner: &str, cutoff: DateTime<Utc>) -> bool {
-        let value = self.body.get("sandbox").unwrap_or(&self.body);
-        if value.get("id").and_then(Value::as_str) != Some(self.id.as_str())
-            || value.get("owner").and_then(Value::as_str) != Some(owner)
-            || ["owner_id", "user_id"].iter().any(|field| {
-                value
-                    .get(field)
-                    .is_some_and(|value| value.as_str() != Some(owner))
-            })
-            || value
-                .get("sandbox_id")
-                .is_some_and(|value| value.as_str() != Some(self.id.as_str()))
-            || value
-                .get("access")
-                .is_some_and(|value| value.as_str() != Some("personal"))
-            || value
-                .get("shared")
-                .is_some_and(|value| value.as_bool() != Some(false))
-        {
-            return false;
-        }
-        if self.body.get("sandbox").is_some()
-            && [
-                "id",
-                "owner",
-                "owner_id",
-                "user_id",
-                "created_at",
-                "access",
-                "shared",
-            ]
-            .iter()
-            .any(|field| {
-                self.body
-                    .get(field)
-                    .is_some_and(|outer| value.get(field) != Some(outer))
-            })
-        {
-            return false;
-        }
-        date(value, "created_at").is_some_and(|created_at| created_at < cutoff)
+    pub(super) fn is_owned_personal(&self, owner: &str) -> bool {
+        is_personal_sandbox_body(&self.body, owner, Some(&self.id))
     }
 }
 
@@ -320,6 +291,13 @@ pub trait CmaGateway: Send + Sync {
         Err(CmaGatewayError::Unavailable)
     }
     async fn cancel_creation(&self, _owner: &str, _operation: &str) -> CmaResult<()> {
+        Err(CmaGatewayError::Unavailable)
+    }
+    async fn list_sandboxes(
+        &self,
+        _owner_id: &str,
+        _cursor: Option<&str>,
+    ) -> CmaResult<CmaPage<CmaSandbox>> {
         Err(CmaGatewayError::Unavailable)
     }
     async fn list_agents(
@@ -570,7 +548,7 @@ impl CatalogCmaGateway {
                 None,
             )
             .await?;
-        let observed = parse_exact_sandbox(body.get("sandbox").unwrap_or(&body), owner, sandbox)?;
+        let observed = parse_exact_sandbox_body(&body, owner, sandbox)?;
         Ok(CmaSandboxProvenance {
             id: observed.id,
             body,
@@ -992,8 +970,37 @@ impl CatalogCmaGateway {
         cursor: Option<&str>,
         idempotency_key: Option<&str>,
     ) -> CmaResult<(u16, Value)> {
-        self.request_body(owner_id, method, segments, cursor, idempotency_key, None)
-            .await
+        self.request_body_with_query(
+            owner_id,
+            method,
+            segments,
+            cursor,
+            &[],
+            idempotency_key,
+            None,
+        )
+        .await
+    }
+
+    async fn request_with_query(
+        &self,
+        owner_id: &str,
+        method: reqwest::Method,
+        segments: &[&str],
+        cursor: Option<&str>,
+        extra_query: &[(&str, &str)],
+        idempotency_key: Option<&str>,
+    ) -> CmaResult<(u16, Value)> {
+        self.request_body_with_query(
+            owner_id,
+            method,
+            segments,
+            cursor,
+            extra_query,
+            idempotency_key,
+            None,
+        )
+        .await
     }
 
     async fn pinned_sandbox_capacity(
@@ -1051,8 +1058,31 @@ impl CatalogCmaGateway {
         idempotency_key: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> CmaResult<(u16, Value)> {
+        self.request_body_with_query(
+            owner_id,
+            method,
+            segments,
+            cursor,
+            &[],
+            idempotency_key,
+            body,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_body_with_query(
+        &self,
+        owner_id: &str,
+        method: reqwest::Method,
+        segments: &[&str],
+        cursor: Option<&str>,
+        extra_query: &[(&str, &str)],
+        idempotency_key: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> CmaResult<(u16, Value)> {
         let (service, owner, base) = self.resolve(owner_id).await?;
-        let url = endpoint_url(&base, segments, cursor)?;
+        let url = endpoint_url_with_query(&base, segments, cursor, extra_query)?;
         let principal = super::identity_service::Principal::from(&owner);
         let assertion = zeroize::Zeroizing::new(
             super::identity_service::generate_identity_assertion(
@@ -1319,6 +1349,15 @@ fn validated_base(raw: &str) -> CmaResult<Url> {
 }
 
 fn endpoint_url(base: &Url, segments: &[&str], cursor: Option<&str>) -> CmaResult<Url> {
+    endpoint_url_with_query(base, segments, cursor, &[])
+}
+
+fn endpoint_url_with_query(
+    base: &Url,
+    segments: &[&str],
+    cursor: Option<&str>,
+    extra_query: &[(&str, &str)],
+) -> CmaResult<Url> {
     for segment in segments {
         validate_remote_id(segment)?;
     }
@@ -1351,6 +1390,9 @@ fn endpoint_url(base: &Url, segments: &[&str], cursor: Option<&str>) -> CmaResul
     }
     if segments == ["api", "v1", "agents"] {
         url.query_pairs_mut().append_pair("limit", "8");
+    }
+    for (key, value) in extra_query {
+        url.query_pairs_mut().append_pair(key, value);
     }
     if url.as_str().len() > 4096 {
         return Err(CmaGatewayError::InvalidRequest);
@@ -1795,14 +1837,98 @@ fn id(value: &Value, key: &str) -> CmaResult<String> {
     Ok(id)
 }
 
-fn owner(value: &Value, expected: &str) -> CmaResult<Option<String>> {
-    let owner = text(value, "owner", 256)
-        .or_else(|| text(value, "owner_id", 256))
-        .or_else(|| text(value, "user_id", 256));
-    if owner.as_deref().is_some_and(|owner| owner != expected) {
-        return Err(CmaGatewayError::Forbidden);
+fn is_personal_scope(value: &Value) -> bool {
+    !value
+        .get("access")
+        .is_some_and(|field| field.as_str() != Some("personal"))
+        && !value
+            .get("shared")
+            .is_some_and(|field| field.as_bool() != Some(false))
+        && !value
+            .get("owner_type")
+            .is_some_and(|field| !matches!(field.as_str(), Some("personal" | "person")))
+        && !["organization_id", "org_id", "organization"]
+            .iter()
+            .any(|field| value.get(field).is_some_and(|v| !v.is_null()))
+}
+
+fn is_personal_sandbox_body(body: &Value, expected_owner: &str, expected_id: Option<&str>) -> bool {
+    let value = body.get("sandbox").unwrap_or(body);
+    let Some(sandbox_id) = value.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    if expected_id.is_some_and(|expected| sandbox_id != expected)
+        || value.get("owner").and_then(Value::as_str) != Some(expected_owner)
+        || ["owner_id", "user_id"].iter().any(|field| {
+            value
+                .get(field)
+                .is_some_and(|v| v.as_str() != Some(expected_owner))
+        })
+        || value
+            .get("sandbox_id")
+            .is_some_and(|v| v.as_str() != Some(sandbox_id))
+        || !is_personal_scope(value)
+    {
+        return false;
     }
-    Ok(owner)
+    if body.get("sandbox").is_some()
+        && [
+            "id",
+            "sandbox_id",
+            "owner",
+            "owner_id",
+            "user_id",
+            "access",
+            "shared",
+            "owner_type",
+            "organization_id",
+            "org_id",
+            "organization",
+        ]
+        .iter()
+        .any(|field| {
+            body.get(field)
+                .is_some_and(|outer| value.get(field) != Some(outer))
+        })
+    {
+        return false;
+    }
+    true
+}
+
+fn personal_sandbox_owner(value: &Value, expected: &str) -> CmaResult<String> {
+    if !is_personal_scope(value) {
+        return Err(CmaGatewayError::ResourceNotOwned);
+    }
+    if value.get("owner").and_then(Value::as_str) != Some(expected)
+        || ["owner_id", "user_id"].iter().any(|field| {
+            value
+                .get(field)
+                .is_some_and(|v| v.as_str() != Some(expected))
+        })
+    {
+        return Err(CmaGatewayError::ResourceNotOwned);
+    }
+    Ok(expected.to_owned())
+}
+
+fn owner(value: &Value, expected: &str) -> CmaResult<Option<String>> {
+    if !is_personal_scope(value) {
+        return Err(CmaGatewayError::ResourceNotOwned);
+    }
+    let mut matched = None;
+    for field in ["owner", "owner_id", "user_id"] {
+        if let Some(raw) = value.get(field).filter(|v| !v.is_null()) {
+            let Some(val) = raw.as_str() else {
+                return Err(CmaGatewayError::ResourceNotOwned);
+            };
+            if val != expected {
+                return Err(CmaGatewayError::ResourceNotOwned);
+            }
+            matched = Some(val.to_owned());
+        }
+    }
+    Ok(matched)
 }
 
 fn observation_state(raw: &str) -> SandboxObservationState {
@@ -1825,16 +1951,23 @@ fn observation_state(raw: &str) -> SandboxObservationState {
 }
 
 fn parse_sandbox(value: &Value, expected_owner: &str) -> CmaResult<CmaSandbox> {
-    let owner_id = owner(value, expected_owner)?.ok_or(CmaGatewayError::Forbidden)?;
+    let owner_id = personal_sandbox_owner(value, expected_owner)?;
+    let sandbox_id = id(
+        value,
+        if value.get("id").is_some() {
+            "id"
+        } else {
+            "sandbox_id"
+        },
+    )?;
+    if value
+        .get("sandbox_id")
+        .is_some_and(|v| v.as_str() != Some(sandbox_id.as_str()))
+    {
+        return Err(CmaGatewayError::InvalidResponse);
+    }
     Ok(CmaSandbox {
-        id: id(
-            value,
-            if value.get("id").is_some() {
-                "id"
-            } else {
-                "sandbox_id"
-            },
-        )?,
+        id: sandbox_id,
         owner_id: Some(owner_id),
         state: observation_state(
             value
@@ -1852,14 +1985,46 @@ fn parse_sandbox(value: &Value, expected_owner: &str) -> CmaResult<CmaSandbox> {
         memory_mib: None,
         capacity_source: None,
         last_activity_at: date(value, "last_activity_at"),
+        created_at: date(value, "created_at"),
+        updated_at: date(value, "updated_at"),
+        retired_at: date(value, "retired_at"),
     })
 }
 
-fn parse_exact_sandbox(
-    value: &Value,
+fn parse_exact_sandbox_body(
+    body: &Value,
     expected_owner: &str,
     expected_id: &str,
 ) -> CmaResult<CmaSandbox> {
+    let value = body.get("sandbox").unwrap_or(body);
+    if body.get("sandbox").is_some()
+        && [
+            "owner",
+            "owner_id",
+            "user_id",
+            "access",
+            "shared",
+            "owner_type",
+            "organization_id",
+            "org_id",
+            "organization",
+        ]
+        .iter()
+        .any(|field| {
+            body.get(field)
+                .is_some_and(|outer| value.get(field) != Some(outer))
+        })
+    {
+        return Err(CmaGatewayError::ResourceNotOwned);
+    }
+    if body.get("sandbox").is_some()
+        && ["id", "sandbox_id"].iter().any(|field| {
+            body.get(field)
+                .is_some_and(|outer| value.get(field) != Some(outer))
+        })
+    {
+        return Err(CmaGatewayError::InvalidResponse);
+    }
     let sandbox = parse_sandbox(value, expected_owner)?;
     if sandbox.id != expected_id {
         return Err(CmaGatewayError::InvalidResponse);
@@ -2197,6 +2362,9 @@ fn parse_agent(body: &Value, owner_id: &str, agent_id: &str) -> CmaResult<CmaAge
     if id(value, "id")? != agent_id {
         return Err(CmaGatewayError::InvalidResponse);
     }
+    if let Some(nested_sandbox) = value.get("sandbox").filter(|s| s.is_object()) {
+        owner(nested_sandbox, owner_id)?;
+    }
     let profile = value.get("profile").filter(|p| p.is_object()).map(|p| {
         json!({
             "model":text(p,"model",256),
@@ -2380,6 +2548,53 @@ impl CmaGateway for CatalogCmaGateway {
         }
         Ok(())
     }
+    async fn list_sandboxes(
+        &self,
+        owner_id: &str,
+        cursor: Option<&str>,
+    ) -> CmaResult<CmaPage<CmaSandbox>> {
+        let (_, body) = self
+            .request_with_query(
+                owner_id,
+                reqwest::Method::GET,
+                &["api", "v1", "sandboxes"],
+                cursor,
+                &[("exclude_retired", "true")],
+                None,
+            )
+            .await?;
+        let raw_items = page_items(&body, "sandboxes")?;
+        let next = next_cursor(&body)?;
+        let mut personal = Vec::new();
+        for item in raw_items {
+            if !item.is_object() {
+                return Err(CmaGatewayError::InvalidResponse);
+            }
+            match parse_sandbox(item, owner_id) {
+                Ok(sandbox) => {
+                    if sandbox.state == SandboxObservationState::Retired
+                        || sandbox.retired_at.is_some()
+                    {
+                        continue;
+                    }
+                    personal.push((sandbox, pinned_sandbox_profile(item)));
+                }
+                Err(CmaGatewayError::ResourceNotOwned) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        hydrate_sandbox_capacity(
+            &mut personal,
+            SANDBOX_CAPACITY_READ_BUDGET,
+            |profile| self.pinned_sandbox_capacity(owner_id, profile),
+            |sandbox| self.runtime_sandbox_capacity(owner_id, sandbox),
+        )
+        .await;
+        Ok(CmaPage {
+            items: personal.into_iter().map(|(sandbox, _)| sandbox).collect(),
+            next_cursor: next,
+        })
+    }
     async fn list_agents(
         &self,
         owner_id: &str,
@@ -2398,11 +2613,16 @@ impl CmaGateway for CatalogCmaGateway {
         if items.len() > 8 {
             return Err(CmaGatewayError::InvalidResponse);
         }
+        let mut owned = Vec::with_capacity(items.len());
+        for value in items {
+            match parse_agent(value, owner_id, &id(value, "id")?) {
+                Ok(agent) => owned.push(agent),
+                Err(CmaGatewayError::ResourceNotOwned) => continue,
+                Err(error) => return Err(error),
+            }
+        }
         Ok(CmaPage {
-            items: items
-                .iter()
-                .map(|value| parse_agent(value, owner_id, &id(value, "id")?))
-                .collect::<CmaResult<Vec<_>>>()?,
+            items: owned,
             next_cursor: next_cursor(&body)?,
         })
     }
@@ -2460,7 +2680,7 @@ impl CmaGateway for CatalogCmaGateway {
             )
             .await?;
         let value = body.get("sandbox").unwrap_or(&body);
-        let item = parse_exact_sandbox(value, owner_id, sandbox_id)?;
+        let item = parse_exact_sandbox_body(&body, owner_id, sandbox_id)?;
         let mut items = [(item, pinned_sandbox_profile(value))];
         hydrate_sandbox_capacity(
             &mut items,
@@ -2486,7 +2706,7 @@ impl CmaGateway for CatalogCmaGateway {
                 None,
             )
             .await?;
-        parse_exact_sandbox(body.get("sandbox").unwrap_or(&body), owner_id, sandbox_id)
+        parse_exact_sandbox_body(&body, owner_id, sandbox_id)
     }
     async fn pause_sandbox(
         &self,
@@ -2691,16 +2911,38 @@ mod tests {
             "id":"sandbox", "owner":"owner", "status":"active",
             "profile":{"profile_id":"internal-profile", "revision":7},
         });
-        let observed = parse_exact_sandbox(&body, "owner", "sandbox").unwrap();
+        let observed = parse_exact_sandbox_body(&body, "owner", "sandbox").unwrap();
         assert_eq!(observed.id, "sandbox");
         assert_eq!(observed.owner_id.as_deref(), Some("owner"));
         assert_eq!(observed.state, SandboxObservationState::Ready);
         assert_eq!((observed.cpu_millis, observed.memory_mib), (None, None));
-        assert!(parse_exact_sandbox(&body, "other", "sandbox").is_err());
-        assert!(parse_exact_sandbox(&body, "owner", "other").is_err());
+        assert_eq!(
+            parse_exact_sandbox_body(&body, "other", "sandbox"),
+            Err(CmaGatewayError::ResourceNotOwned)
+        );
+        assert_eq!(
+            parse_exact_sandbox_body(&body, "owner", "other"),
+            Err(CmaGatewayError::InvalidResponse)
+        );
+        for non_personal in [
+            json!({"id":"sandbox","owner":"owner","access":"shared","status":"active"}),
+            json!({"id":"sandbox","owner":"owner","shared":true,"status":"active"}),
+            json!({"id":"sandbox","owner":"owner","owner_type":"organization","status":"active"}),
+            json!({"id":"sandbox","owner":"owner","organization_id":"org_1","status":"active"}),
+            json!({"access":"shared","sandbox":{"id":"sandbox","owner":"owner","status":"active"}}),
+        ] {
+            assert_eq!(
+                parse_exact_sandbox_body(&non_personal, "owner", "sandbox"),
+                Err(CmaGatewayError::ResourceNotOwned),
+                "{non_personal}"
+            );
+        }
         let mut missing_owner = body;
         missing_owner.as_object_mut().unwrap().remove("owner");
-        assert!(parse_exact_sandbox(&missing_owner, "owner", "sandbox").is_err());
+        assert_eq!(
+            parse_exact_sandbox_body(&missing_owner, "owner", "sandbox"),
+            Err(CmaGatewayError::ResourceNotOwned)
+        );
     }
 
     #[test]

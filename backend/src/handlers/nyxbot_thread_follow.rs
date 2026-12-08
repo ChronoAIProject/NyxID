@@ -238,7 +238,10 @@ async fn inbound_impl_inner(
         owner_eligible: facts.sender_kind == ThreadSenderKind::Human,
         id: sender_id,
         display_name: if gateway {
-            payload["sender"]["display_name"].as_str()
+            payload["sender"]["display_name"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty())
+                .or(source.sender_display_name.as_deref())
         } else {
             source.sender_display_name.as_deref()
         },

@@ -108,6 +108,8 @@ values. They configure the public landing's app and API destinations together;
 both unset hides that section. See [catalog listing and launch](SKILL_TEMPLATES.md#listing-and-launch-fence)
 for origin validation, anonymous fetch bounds, CORS and cache behavior. Add the
 public site's exact origin to the backend's existing `CORS_ALLOWED_ORIGINS`.
+The dev image workflow supplies both build arguments as `https://staging.nyxid.ai`
+for the frontend image; staging serves the app and public catalog API on that origin.
 
 ## Request-bound resource reads
 
@@ -137,59 +139,16 @@ feature flag does not protect admitted work from a process replacement.
 503 after drain begins. Use it for traffic readiness. `GET /health` retains its
 existing liveness response, including 200 throughout the drain.
 
-## Remote Machine backend Kubernetes authentication
+## Private worker metrics
 
 | Variable | Default | Description |
-|---|---|---|
-| `NYXID_REMOTE_MACHINE_KUBE_AUTH_MODE` | `token_file` only when unset | Exact `token_file` or `google_metadata`. Blank/unknown/padded values fail; no cross-mode fallback. |
-| `NYXID_REMOTE_MACHINE_KUBE_API` | *(none)* | Actual target Kubernetes/GKE HTTPS API; required in both modes. Credentials, query and fragment in the URL are rejected. |
-| `NYXID_REMOTE_MACHINE_KUBE_TOKEN_FILE` | *(none)* | Required absolute path in `token_file` only. Protected regular file, at most 64 KiB, re-read per request to support rotation. Ignored in `google_metadata`. |
-| `NYXID_REMOTE_MACHINE_KUBE_CA_FILE` | System trust | Optional PEM CA for the target API, both modes; invalid/unreadable CA fails configuration. TLS and hostname verification stay enabled. |
+| --- | --- | --- |
+| `METRICS_BIND_ADDR` | *(unset, disabled)* | Optional, independent Prometheus listener serving only `/metrics`; an unset value reserves no port. Numeric IP:port required (IPv6 in brackets); empty/malformed config and bind failures abort startup. Use `0.0.0.0:9091` in Kubernetes with monitoring-namespace-only NetworkPolicy. No HTTP authentication. Never publish this port through a public Service, ingress, HTTPRoute or NyxID proxy. Port 0 is supported for isolated tests; production discovery must use a fixed port matching Pod annotations. |
 
-`google_metadata` is explicitly for the trusted backend Google identity. It uses
-the fixed Google metadata token endpoint and `Metadata-Flavor: Google`, directly
-without proxy/redirect, caches by positive `expires_in` and refreshes early under
-a shared single-flight cache. Limits: 1-second connect, 3-second request,
-5-second acquisition including wait, 64 KiB response, 16 KiB token, integer
-TTL 1–86400 seconds, refresh `min(60 seconds, TTL/10)` before conservative expiry,
-one-second failed-refresh cooldown. Failures reject and permit later retries;
-there is no expired/stale credential or unauthenticated fallback. There is no
-production metadata URL environment override. KMS ADC settings above are
-unrelated. KubeletCollector retains its independent credentials.
-
-Readiness checks the selected configuration, then existing async API probes
-exercise actual credentials/authorization; metadata mode never requires a token
-file. Managed bootstrap still uses a Pod-bound Kubernetes token with audience
-`nyxid-remote-machine-v1`. Tokens remain backend-only; untrusted metadata/network
-restrictions are not relaxed. The backend's Google service account is distinct from the
-Kubernetes `nyxid-machine-manager` ServiceAccount. Verify the Google principal,
-its target permissions, API connectivity and CA in the deployment environment. See
-[Remote Machine deployment](../deploy/remote-machine/README.md) for the distinction,
-local-fixture limits and pending environment acceptance. No IAM/RBAC changes
-are supplied or authorized by this configuration support.
-
-### Remote Machine runtime, funding and bootstrap verification
-
-Missing or invalid required values do not stop the server; they keep managed
-Machine admission closed and appear as platform readiness blockers. The
-signed-ticket verification settings below are not part of that readiness report:
-an invalid or incomplete key makes bootstrap verification unavailable (an error is
-logged) without appearing as a readiness blocker.
-
-| Variable | Requirement | Default | Description |
-|---|---|---|---|
-| `NYXID_REMOTE_MACHINE_IMAGE_DIGEST` | Required | *(none)* | Runtime image pinned by digest, `<image>@sha256:<64 hex>`. Absent or invalid values report `runtime_image_reference_missing_or_invalid`. |
-| `NYXID_REMOTE_MACHINE_BOOTSTRAP_BASE_URL` | Defaulted | `BASE_URL` | HTTPS origin that managed Machines use to bootstrap; credentials, query and fragment are rejected (`bootstrap_origin_invalid`). |
-| `NYXID_REMOTE_MACHINE_FUNDING_WINDOW_SECONDS` | Defaulted | `120` | Funded runtime window length, clamped to 60–300 seconds; unparseable values use the default. |
-| `NYXID_REMOTE_MACHINE_FUNDING_RENEWAL_MARGIN_SECONDS` | Defaulted | `45` | Renewal margin before a window ends, clamped to 20 seconds through half the window; unparseable values use the default. |
-| `NYXID_REMOTE_MACHINE_STORAGE_CLASS` | Optional | Cluster default | Unset or blank omits the PVC `storageClassName`; a configured name must be a valid, existing StorageClass. |
-| `NYXID_REMOTE_MACHINE_RUNTIME_CLASS` | Optional | Node default | Unset or blank omits `runtimeClassName`. |
-| `NYXID_REMOTE_MACHINE_PROVIDER_PUBLIC_KEY_FILE`, `NYXID_REMOTE_MACHINE_PROVIDER_ISSUER` | Mode-specific | *(none)* | Signed workload-ticket verification, used only when `NYXID_REMOTE_MACHINE_KUBE_API` is unset. Set both or neither; one alone or an invalid key keeps admission closed. When `NYXID_REMOTE_MACHINE_KUBE_API` is set, bootstrap uses Kubernetes TokenReview and ignores both. |
-| `NYXID_REMOTE_MACHINE_CONTROLLER_NAMESPACE`, `NYXID_REMOTE_MACHINE_CONTROLLER_DEPLOYMENT`, `NYXID_REMOTE_MACHINE_CONTROLLER_IMAGE_DIGEST`, `NYXID_REMOTE_MACHINE_CONTROLLER_CONTAINER` | Optional | *(none)* | Sandbox controller health on the admin platform view only; the first three are needed together (`sha256:<64 lowercase hex>` digest), the container is optional. Not a lifecycle prerequisite. |
-| `NYXID_REMOTE_MACHINE_KUBELET_ENDPOINTS`, `NYXID_REMOTE_MACHINE_KUBELET_CA_FILE`, `NYXID_REMOTE_MACHINE_KUBELET_TOKEN_FILE`, `NYXID_REMOTE_MACHINE_KUBELET_AUDIENCE` | Optional | *(none)* | Direct kubelet Pod-storage collector. Unset or blank endpoints disable it; once endpoints (a JSON map of node name to HTTPS origin) are set, the other three are required. |
-
-See [Remote Machine deployment](../deploy/remote-machine/README.md) for the
-matching approved-runtime ConfigMap values.
+Scrapes read only process-local worker observations and never affect business
+readiness. See [worker monitoring](SERVICE_MONITORING.md#background-worker-health)
+for the six metric families, restart/drain semantics, Pod discovery and rollout
+acceptance and the deployment and monitoring owners’ verification responsibilities.
 
 ## Cluster coordination
 
@@ -203,7 +162,6 @@ listener through a public Service, ingress, or load balancer.
 | `INSTANCE_NAME` | `POD_NAME`, `HOSTNAME`, or `nyxid-backend` | Process label; any value is supported, including shared names or generated Deployment pod names. Generation IDs separately fence ownership and leases. No readiness naming convention is required. |
 | `SECURITY_ROLLOUT_REPLICAS` | *(empty)* | Optional comma-separated diagnostic roster, still parsed/published for old binaries. Absent, missing, duplicate or differing names never refuse this binary. A matching roster with drained=true makes first recording immediate; otherwise support settles for 90 seconds. No configuration is required. See [security readiness](SECURITY_ROLLOUT_READINESS.md). |
 | `SECURITY_ROLLOUT_DRAINED` | `false` | Optional legacy diagnostic assertion, still published for old binaries. False/absent is advisory here and does not block serving, flag enables, publication or automatic activation. True plus a clean roster enables immediate recording. This does not change independent data-migration drain requirements. |
-| `METRICS_BIND_ADDR` | *(unset, disabled)* | IP socket address for the separate, unauthenticated worker metrics listener. Use `127.0.0.1:9091` for local inspection or a collector-reachable pod interface protected by NetworkPolicy. Invalid values (including empty) and bind failures log an error and leave metrics offline. See [per-pod scraping](DEPLOYMENT.md#private-worker-metrics). |
 | `INTERNAL_BIND_ADDR` | `127.0.0.1:3002` | Bind address for the private authenticated listener. Multi-replica deployments must bind it to a peer-reachable interface, such as `0.0.0.0:3002` inside a pod network. |
 | `INTERNAL_ADVERTISE_URL` | `POD_IP`, detected local IP, `HOSTNAME`, then `127.0.0.1` | Peer-reachable base URL stored in ownership records. NyxID detects a local routable IP when `POD_IP` is unset and `INTERNAL_BIND_ADDR` is non-loopback. Every generated URL uses the port from `INTERNAL_BIND_ADDR`. Set this variable to override detection with an internal pod IP or private DNS URL. Never set the public ingress URL. |
 | `INTERNAL_DISPATCH_HMAC_KEY` | legacy derivation from `ENCRYPTION_KEY`, then JWT PEM | Optional 32-byte hex override (64 hex characters) used during legacy HMAC preparation. A configured `HMAC_KEYSET_PATH` is authoritative after adoption. All replicas must retain the same final domain key; changing an override against a durable pin fails startup. |
@@ -959,8 +917,7 @@ remediation work.
 
 `CONTEXTUAL_RECORD_WRITES` defaults to `false`. Converted encrypted-field writers preserve the exact legacy encrypted format
 and omit contextual version markers during reader staging. Node registration,
-rotation, transfer and managed activation use that compatibility path. Sensitive
-header edits require writer cutover and never fall back to new plaintext storage.
+rotation, transfer and managed activation use that compatibility path. All configured default-header writes require writer cutover and never fall back to new plaintext storage. Static startup catalog seeds keep their compatible plaintext form while contextual writes are off and use record-bound encrypted storage when they are on.
 Existing legacy readers remain available through `ALLOW_LEGACY_RECORD_READS=true`.
 
 Startup validates both settings together. The supported modes are:

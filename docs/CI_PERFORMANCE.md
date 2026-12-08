@@ -22,6 +22,14 @@ with one read-only GitHub comparison. Run `scripts/cut-release.sh` with your own
 `gh` login to open the PR at the commit staging runs. Keeping that branch fixed
 lets later merges into `dev` proceed without restarting the release PR's CI.
 
+A fixed `release/* -> main` PR can share its head SHA with a `dev` push. The
+required `CI Pipeline` check rollup on that SHA includes both events' check
+runs; a successful PR run does not replace a failed or cancelled push gate.
+Release readiness therefore includes the full `dev` push result for the
+snapshot SHA, alongside the release PR's CI and `Main Merge Guard`. A timeout
+in the push archive build can block that release even when its PR archive
+build succeeds. This is separate from Publish Images' exact-tree job reuse.
+
 Frontend selection includes `mobile/src/**`: the frontend account-deletion
 tests execute real mobile screens, controls and HTTP helpers in a native mock
 harness. Mobile source changes must run those consumers before merging.
@@ -87,12 +95,57 @@ Clippy/KMS; its small lanes exposed the disk-budget defect corrected here.
 See the [lane budgets](#restore-disk-budget-and-graph-pruning) and
 [complete graph measurements](#branch-graph-validation-after-round-nine).
 
-Backend archive jobs have separate wall-clock budgets: 90 minutes for ordinary
-builds and 120 minutes for instrumented builds. The budget includes runner setup,
-compilation, inventory generation and artifact uploads. Coverage instrumentation
-can use nearly 90 minutes on a standard runner with swap and I/O pressure, so
-its job retains upload headroom. Test execution timeouts, shard completeness and
-coverage thresholds are independent gates.
+The reusable backend archive build job has a **120-minute** wall-clock budget
+for both ordinary and instrumented builds. The budget includes runner setup,
+compilation, inventory generation and artifact uploads. Both modes need
+headroom under swap and I/O pressure. Dependency-install step deadlines,
+test execution timeouts, shard completeness and coverage thresholds remain
+independent gates.
+
+Only that job sets **`CARGO_BUILD_JOBS=2`**, bounding competing Cargo builds
+and the compiler's jobserver-coordinated parallel codegen on 16 GiB Linux
+runners. This is a scheduling limit, not a limit on codegen units or an
+absolute memory bound. A single backend compiler can still exceed RAM during
+type checking and monomorphization. The 40 GiB swap reserve is required.
+Execution runners retain eight shards and `--test-threads num-cpus`; the
+`Verify complete suite` inventory checks and 73% coverage gate still apply.
+
+The Linux linker remains the pinned Rust toolchain's default. Rust 1.98.1 on
+`x86_64-unknown-linux-gnu` uses the bundled LLD through the system C compiler
+driver; [Rust enables this by default starting with 1.90](https://blog.rust-lang.org/2025/09/18/Rust-1.90.0/).
+No Clang installation or linker override is needed for that selection.
+`RUSTFLAGS=-Dwarnings`, both `line-tables-only` profiles, and
+`CARGO_INCREMENTAL=0` retain their cache-compatible values. The cache action
+already pins its hashed `CARGO_BUILD_JOBS` input to `2`, so this scheduling
+limit preserves the existing reader/writer keys, prefixes and dependency
+restore contract; matching warm jobs keep their current scheduling policy.
+macOS and other workflows do not inherit the archive job's limit. Cargo and
+rustc coordinate compilation using the [jobserver protocol](https://doc.rust-lang.org/cargo/reference/build-scripts.html#jobserver).
+
+December 2026 evidence at `8d9eead0f5faf4b02279d19f2244a97583944b50`:
+
+| Run / job | Event and observation |
+| --- | --- |
+| [47268964639 / 144845622945](https://github.com/ChronoAIProject/NyxID/actions/runs/47268964639/job/144845622945) | `dev` push: ordinary archive compilation is cancelled at the 90-minute job deadline after a full dependency-cache hit. Its `resources-backend-test-build` artifact records a 38.2 GiB swap peak out of 40 GiB and severe I/O stalls. |
+| [47273095964 / 144840417954](https://github.com/ChronoAIProject/NyxID/actions/runs/47273095964/job/144840417954) | Release PR #3243: the same ordinary archive command completes in **61m50s** (05:22:35–06:24:25 UTC); the PR CI run succeeds. |
+
+The push sample at `elapsed_seconds=4595.15` records `SwapFree=1,836,516 kB`
+of `SwapTotal=41,945,080 kB`, about 1.75 GiB of remaining swap. Its PSI I/O
+**`some avg10=54.65`** and **`full avg10=53.77`** show severe storage stalls;
+the corresponding `full avg300=41.49` indicates sustained pressure. The
+54.65% figure is the `some` value, not the `full` value. Samples identify one
+rustc process through the long tail; they do not identify its compiler phase.
+At `elapsed_seconds=5045.82`, swap usage is still about 37.7 GiB. The build
+never records successful archive completion before cancellation, so these
+samples do not establish that only final linking or upload remains.
+
+These two runs demonstrate runner variance and inadequate timeout headroom;
+they are not an A/B test of the two-job configuration. Hosted ordinary and
+instrumented archive runs must measure wall/CPU time, peak swap and PSI against
+this evidence, verify dependency restore hits and finish inventory/uploads.
+No measured memory reduction or Linux speedup is inferred from local helper
+tests. `test_ci_cache_warm.py` enforces the shared timeout, compile-only job
+limit, unchanged compiler/linker flags and complete parallel execution.
 
 The shipped configuration uses non-incremental backend archives and the
 existing disk swap reserve, with no compressed-swap setup. Cold run

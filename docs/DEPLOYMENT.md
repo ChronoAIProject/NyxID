@@ -222,6 +222,28 @@ blocks automatic restoration. An ambiguous PATCH stops the sequence. Inspect
 the reported disposition before rerunning a failed deployment since a rerun
 can redeploy the failed candidate.
 
+### Staging board status
+
+After a staging deploy in `Publish Dev Images` (`.github/workflows/publish-dev-images.yml`),
+the `board-status` job moves closing issues from merged `dev` pull requests in
+the deployed commit range to **Stage Review** on the `ChronoAIProject` Launch
+Readiness board (project 10). The job runs only when `deploy-staging` outputs
+`deployed=true` and `outcome` is `passed` or `skipped`; it never runs after a
+failed deployment check, and it skips cleanly with a notice when the optional
+`BOARD_STATUS_TOKEN` repository secret is empty or with a warning when the
+commit range is empty or unusable. Configure `BOARD_STATUS_TOKEN` with
+organization **Projects** read and write permission and repository read access
+to **Pull requests**, **Issues** and **Contents** (the default `GITHUB_TOKEN`
+cannot write organization projects). The job only moves existing board items
+whose **Status** is **Todo**, **In Progress** or unset, or is **Done** on a
+closed issue whose latest close came from one of that issue's closing pull
+requests in the range (`dev` is the default branch, so merging the pull
+request closes the issue and the board's "Item closed" workflow sets **Done**
+before the deploy). It leaves items in any other status untouched, never adds
+issues to the board, never edits, closes or reopens issues, and
+uses `continue-on-error: true` so a board failure does not fail a staging
+deploy.
+
 ### Rolling back a production release
 
 Coordinate the rollback with any active or queued Publish Images deploys.
@@ -678,8 +700,9 @@ the start audit's time bound and are cancelled before finish; they cannot keep
 work non-idle or extend cleanup. The last successful checkpoint bounds how far
 a killed drain got, though an audit failure can also explain a missing checkpoint.
 
-After both listeners bind, `backend_process_started` records the generation,
-build, bind time, and the latest other generation and heartbeat observed under
+After the public and internal listeners and any configured private metrics
+listener bind, `backend_process_started` records the generation, build, bind time,
+and the latest other generation and heartbeat observed under
 the same instance name (if any), through the chained audit path; its background
 lookup is bounded to one second and the entire attempt to three seconds, without
 holding up serving. `previous_lookup` distinguishes `found`, `none`, and
@@ -690,7 +713,8 @@ unobserved exit (including a crash or kill); a missing audit or a crash before
 listener binding can leave no start record, so one start alone does not prove a
 routing fault. Drain start, progress and finish records include `recent_traffic`:
 at most twelve five-second buckets with UTC boundaries and aggregate `received`
-and `responded` counts across both listeners, including probes and errors.
+and `responded` counts across the public and internal listeners, including probes
+and errors. Private metrics scrapes are excluded from this work/traffic accounting.
 `responded` counts middleware response-header completion, not body completion or
 confirmed client delivery; the newest bucket is partial and concurrent snapshots
 are approximate. Counting uses fixed process-local atomics and no request data or
@@ -1097,6 +1121,11 @@ server {
 
 ---
 
+## Private background-worker metrics
+
+See [Private worker metrics](#private-worker-metrics) for listener configuration,
+network isolation, per-Pod discovery and rollout verification.
+
 ## TLS and Certificates
 
 ### Requirements
@@ -1208,10 +1237,14 @@ readinessProbe:
 
 ### Private worker metrics
 
-The backend serves the five worker observations on a dedicated, optional
-listener. The example below belongs under the backend Deployment's
+The backend serves the five worker observations on a dedicated listener when
+`METRICS_BIND_ADDR` is set. Unset starts no listener and reserves no metrics port;
+explicit empty/malformed values and bind failures abort startup. Use
+`127.0.0.1:9091` for local inspection, with a distinct port for each backend on
+the same host. The example below belongs under the backend Deployment's
 `spec.template`. Keep the discovery label out of the immutable Deployment
-selector. Apply the network boundary before enabling the listener.
+selector. Apply the network boundary before binding the
+listener to a pod-reachable interface.
 
 ```yaml
 metadata:

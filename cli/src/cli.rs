@@ -2965,13 +2965,6 @@ pub enum NodeCommands {
     /// Internal bounded access observation; emits no credential or provider data.
     #[command(hide = true)]
     CustodyProbe,
-    /// Prepare the protected recipient request for managed platform attestation.
-    #[command(hide = true)]
-    ManagedPrepare(crate::node::managed_runtime::Prepare),
-    /// Internal fixed-image bootstrap; credentials are delivered sealed to this
-    /// Pod's private key and never accepted from an ordinary registration token.
-    #[command(hide = true)]
-    ManagedStart(crate::node::managed_runtime::Start),
     /// Register, enable machine access and start its daemon in one step.
     Setup(crate::node::machine::setup::Setup),
     #[command(hide = true)]
