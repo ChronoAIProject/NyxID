@@ -1012,6 +1012,7 @@ pub(super) fn default_channel(user_id: &str) -> NotificationChannel {
         approval_timeout_secs: NEW_CHANNEL_APPROVAL_TIMEOUT_SECS,
         grant_expiry_days: 30,
         approval_required: None,
+        approval_writes_only: None,
         group_mentions_enabled: true,
         push_enabled: false,
         push_devices: vec![],

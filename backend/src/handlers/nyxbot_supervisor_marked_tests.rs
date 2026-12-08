@@ -2218,17 +2218,34 @@ async fn supervisor_write_marked_retained_http_and_mcp_need_web_and_dm_then_spec
         reject_ordinary_web(&j, &review).await;
         reject_other_routes(&j, &review, &code).await;
         let delivery = cursor(&j).await;
-        let dm = body_text(owner(&j, &format!("yes write-{code}"), "ws7-marked-dm").await).await;
-        assert!(dm.contains("Write approval saved"));
-        assert_eq!(
+        // Dispatch advances its own fence on this row; approval settings must not change.
+        let settings = |mut row: Option<Document>| {
+            if let Some(row) = row.as_mut() {
+                row.remove("execution_dispatch_fence");
+            }
+            row
+        };
+        let settings_before = settings(
             j.state
                 .db
                 .collection::<Document>("notification_channels")
-                .count_documents(doc! {"user_id":OWNER})
+                .find_one(doc! {"user_id":OWNER})
                 .await
                 .unwrap(),
-            0,
-            "the exact marked review must not materialize default settings after capture"
+        );
+        let dm = body_text(owner(&j, &format!("yes write-{code}"), "ws7-marked-dm").await).await;
+        assert!(dm.contains("Write approval saved"));
+        assert_eq!(
+            settings(
+                j.state
+                    .db
+                    .collection::<Document>("notification_channels")
+                    .find_one(doc! {"user_id":OWNER})
+                    .await
+                    .unwrap()
+            ),
+            settings_before,
+            "the exact marked review must not write approval settings after capture"
         );
         let terminal = wait_terminal(&j, &proposal.id).await;
         assert_eq!(

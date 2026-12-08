@@ -83,14 +83,15 @@ model calls do not acquire that exemption.
 
 ## Current global default contract
 
-The unset global preference is **Writes only (default)**. **All requests** is
-stored `approval_required=true`; **Off** is stored false. An absent preference
-is represented separately, never converted to true by lazy notification-channel
-or tool-approval creation. API clients use `global_approval_mode` (`writes_only`,
-`all`, `off`); the legacy boolean response indicates whether any verbs are gated.
-Existing stored booleans, including unmarked unreleased W9.3 lazy true rows,
-keep their exact semantics. Owners explicitly reset to writes-only; no automatic
-migration guesses which true rows were intentional.
+The unset global preference is **Off (default)**. **All requests** is stored
+`approval_required=true`; **Off** is stored false; **Writes only** is stored
+`approval_writes_only=true` with `approval_required` absent. Lazy
+notification-channel or tool-approval creation stores neither field. API clients
+use `global_approval_mode` (`off`, `writes_only`, `all`); the legacy boolean
+response indicates whether any verbs are gated. Existing stored booleans,
+including unmarked unreleased W9.3 lazy true rows, keep their exact semantics.
+See [security rollout readiness](SECURITY_ROLLOUT_READINESS.md#required-approval-and-delivery)
+for migration of earlier Writes only choices.
 
 | Execution path | Approval verb source |
 | --- | --- |
@@ -120,9 +121,9 @@ The verb default applies only after explicit per-service/granular and org policy
 resolution. Explicit true still gates reads, explicit false allows writes, Deny
 still wins over Session bypass, and guests are refused whenever approval would
 be required. Auto-connected behavior and scheduled/durable authorization remain
-unchanged. See [the all-replica cutover](SECURITY_ROLLOUT_READINESS.md#required-approval-and-delivery)
-before relying on new-user write approval. The design history below describes
-the original granular-policy work.
+unchanged. See [security rollout readiness](SECURITY_ROLLOUT_READINESS.md#required-approval-and-delivery)
+for how older replicas interpret absent preferences and Writes only selections.
+The design history below describes the original granular-policy work.
 
 ---
 

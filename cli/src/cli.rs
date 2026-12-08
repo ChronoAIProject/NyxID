@@ -5457,7 +5457,7 @@ pub enum NotificationCommands {
     },
     /// Update notification settings
     Update {
-        /// Global approval: writes_only (default), all, or off
+        /// Global approval: off (default), writes_only, or all
         #[arg(long, value_parser = ["writes_only", "all", "off"], conflicts_with = "approval_email")]
         approval_mode: Option<String>,
         /// Legacy global approval toggle: true = all requests, false = off

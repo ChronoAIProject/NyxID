@@ -345,9 +345,9 @@ export function NotificationSettings() {
                             </SelectTrigger>
                           </FormControl>
                           <SelectContent>
-                            <SelectItem value="writes_only">{translateUi("Writes only (default)")}</SelectItem>
+                            <SelectItem value="writes_only">{translateUi("Writes only")}</SelectItem>
                             <SelectItem value="all">{translateUi("All requests")}</SelectItem>
-                            <SelectItem value="off">{translateUi("Off")}</SelectItem>
+                            <SelectItem value="off">{translateUi("Off (default)")}</SelectItem>
                           </SelectContent>
                         </Select>
                       </FormItem>
