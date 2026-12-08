@@ -112,7 +112,7 @@ async fn ordinary_org_key_has_no_implicit_approval_but_explicit_settings_win() {
         created_at: now,
         updated_at: now,
     };
-    f.db.collection(SERVICE_APPROVAL_CONFIGS)
+    f.db.collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
         .insert_one(&policy)
         .await
         .unwrap();
