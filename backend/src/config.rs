@@ -755,6 +755,8 @@ pub struct AppConfig {
     /// later phases wire the charging gate behind it.
     pub billing_enabled: bool,
     pub billing_stripe_purchases: Option<crate::services::billing::stripe::StripeSettings>,
+    pub billing_stripe_checkout_buyer_details: bool,
+    pub billing_country_tax: crate::services::billing::country_tax::CountryTaxPolicy,
     /// Enable allocation policy authoring only after every billing writer is upgraded.
     pub billing_allocations_enabled: bool,
     /// Lago API URL for later phases. Empty means no Lago sink configured.
@@ -1868,6 +1870,8 @@ impl AppConfig {
                 .unwrap_or(crate::services::cloud_response_cache::DEFAULT_MAX_ENTRIES),
             billing_enabled: parse_bool_env("BILLING_ENABLED", false),
             billing_stripe_purchases,
+            billing_stripe_checkout_buyer_details: parse_bool_env("BILLING_STRIPE_CHECKOUT_BUYER_DETAILS", false),
+            billing_country_tax: crate::services::billing::country_tax::CountryTaxPolicy::from_env(),
             billing_allocations_enabled: parse_bool_env("BILLING_ALLOCATIONS_ENABLED", false),
             lago_wallet_transfer_v1: env::var("LAGO_WALLET_TRANSFER_CAPABILITY").is_ok_and(|value| value == "v1"),
             lago_api_url: env::var("LAGO_API_URL")
@@ -2524,6 +2528,8 @@ mod tests {
             billing_enabled: false,
             billing_allocations_enabled: false,
             billing_stripe_purchases: None,
+            billing_stripe_checkout_buyer_details: false,
+            billing_country_tax: Default::default(),
             lago_api_url: None,
             lago_wallet_transfer_v1: false,
             lago_api_key: None,

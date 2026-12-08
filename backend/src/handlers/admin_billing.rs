@@ -7,7 +7,7 @@ use crate::services::billing::config::{
 };
 use crate::{
     AppState,
-    errors::AppResult,
+    errors::{AppError, AppResult},
     handlers::admin_helpers::{require_admin, require_admin_or_operator},
     mw::auth::AuthUser,
 };
@@ -616,6 +616,35 @@ pub async fn release_profile_tax_guard(
         body,
         &crate::services::audit_service::AuditActor::from_auth_user(&auth),
         state.audit_chain_hmac_key.as_slice(),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(post,path="/api/v1/admin/billing/country-tax/{owner_id}/reverify",tag="Admin",params(("owner_id"=String,Path)),request_body=crate::services::billing::country_tax::ReverifyCountryTax,responses((status=204,description="Country tax re-verification requested")),security(("bearer_auth"=[])))]
+pub async fn reverify_country_tax(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(owner): Path<String>,
+    Json(body): Json<crate::services::billing::country_tax::ReverifyCountryTax>,
+) -> AppResult<StatusCode> {
+    crate::handlers::login_client_context::require_first_party_human(&auth)?;
+    require_admin(&state, &auth).await?;
+    let lago = state
+        .billing
+        .lago_client()
+        .ok_or_else(|| AppError::BillingNotConfigured("Lago client is not configured".into()))?;
+    crate::services::billing::country_tax::reverify(
+        &state.db,
+        lago.as_ref(),
+        &owner,
+        body,
+        crate::services::billing::country_tax::ReverifyContext {
+            actor: &crate::services::audit_service::AuditActor::from_auth_user(&auth),
+            key: state.audit_chain_hmac_key.as_slice(),
+            policy: &state.config.billing_country_tax,
+            ttl: state.config.billing_rate_cache_ttl_secs,
+        },
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)

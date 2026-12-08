@@ -548,3 +548,39 @@ async fn customer_webhook_resolves_tax_owner_by_wallet_customer_identity() {
     assert_eq!(lago.tax_fetches.load(Ordering::SeqCst), 1);
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn admitted_tax_snapshot_settles_after_country_readiness_becomes_unresolved() {
+    let (db, owner, lago, service) = fixture("country_inflight_gst", false).await;
+    let admitted = service
+        .open(&request(&owner, "country-inflight"))
+        .await
+        .unwrap();
+    service.mark_forwarded(&admitted).await.unwrap();
+    let before = usage_row(&db, "country-inflight")
+        .await
+        .funding
+        .unwrap()
+        .applied_tax
+        .unwrap();
+    let mut config = test_app_config();
+    config.billing_enabled = true;
+    config.billing_country_tax.enabled = true;
+    let service = BillingService::new_with_lago(db.clone(), Arc::new(config), lago);
+    // No readiness certificate exists. Already-admitted settlement reuses its
+    // actual immutable admission snapshot; new work must fail the country gate.
+    assert!(
+        matches!(service.open(&request(&owner,"country-inflight-new")).await,
+        Err(AppError::BillingProviderUnavailable(ref reason)) if reason=="Billing country tax readiness requires verification")
+    );
+    service
+        .settle(&admitted, PlatformUsage::single_request(0), None, None)
+        .await
+        .unwrap();
+    let funding = usage_row(&db, "country-inflight").await.funding.unwrap();
+    assert_eq!(funding.applied_tax, Some(before));
+    assert_eq!(funding.wallet_charge_credits, Some("1.09".parse().unwrap()));
+    assert_eq!(funding.wallet_tax_credits, Some("0.09".parse().unwrap()));
+    assert_eq!(db.collection::<bson::Document>("billing_ledger").count_documents(doc! {"dedupe_key":format!("usage-settled:{}",usage_row(&db,"country-inflight").await.id)}).await.unwrap(),1);
+    db.drop().await.unwrap();
+}

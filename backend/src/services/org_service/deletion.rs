@@ -131,6 +131,15 @@ async fn complete_in_session(context: &Completion<'_>, tx: &mut ClientSession) -
         db, org, false, tx,
     )
     .await?;
+    for collection in [
+        crate::models::billing_country_tax_state::COLLECTION_NAME,
+        crate::models::billing_lago_customer_claim::COLLECTION_NAME,
+    ] {
+        db.collection::<Document>(collection)
+            .delete_many(doc! {"owner_id":*org})
+            .session(&mut *tx)
+            .await?;
+    }
     db.collection::<Document>(crate::models::billing_profile::COLLECTION_NAME)
         .delete_many(doc! {"owner_id":*org})
         .session(&mut *tx)
