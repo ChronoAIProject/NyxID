@@ -92,6 +92,69 @@ test('close/background/auth teardown returns only explicitly acquired control; n
   const f=fixture();f.viewer.start();await f.advance(0);f.connected();f.viewer.takeControl();ack(f);f.revoke();await f.advance(100);
   assert.equal(f.sockets[0]?.sent.at(-1),'{"type":"hand_back","note":""}');
 });
+test('exit control waits for the server state while blocking input and duplicate takeover', async () => {
+  const f = fixture();
+  f.viewer.start(); await f.advance(0); f.connected();
+  f.viewer.takeControl(); ack(f);
+  f.viewer.handBack();
+  assert.equal(f.states.at(-1)?.releasing, true);
+  assert.equal(f.viewer.input(click), false);
+  f.viewer.takeControl();
+  ack(f);
+  assert.equal(f.states.at(-1)?.releasing, true, 'an in-flight owner heartbeat does not confirm release');
+  assert.deepEqual(f.sockets[0]?.sent, ['{"type":"take_control"}', '{"type":"hand_back","note":""}']);
+  ack(f, false);
+  assert.equal(f.states.at(-1)?.phase, 'watching');
+  assert.equal(f.states.at(-1)?.releasing, undefined);
+  f.viewer.stop();
+});
+
+test('a queued read-only heartbeat cannot cancel a pending takeover', async () => {
+  const f = fixture();
+  f.viewer.start(); await f.advance(0); f.connected();
+  f.viewer.takeControl();
+  ack(f, false);
+  assert.equal(f.states.at(-1)?.taking, true);
+  assert.equal(f.viewer.input(click), false);
+  ack(f);
+  assert.equal(f.states.at(-1)?.controls, true);
+  f.viewer.handBack();
+  assert.equal(f.states.at(-1)?.releasing, true);
+  ack(f, false);
+  assert.equal(f.states.at(-1)?.phase, 'watching');
+  assert.deepEqual(f.sockets[0]?.sent, ['{"type":"take_control"}', '{"type":"hand_back","note":""}']);
+  f.viewer.stop();
+});
+
+test('missing takeover confirmation reconnects without replaying control', async () => {
+  const f = fixture();
+  f.viewer.start(); await f.advance(0); f.connected();
+  f.viewer.takeControl();
+  await f.advance(10_000); ack(f, false);
+  assert.equal(f.states.at(-1)?.taking, true);
+  await f.advance(5_000);
+  assert.equal(f.states.at(-1)?.phase, 'reconnecting');
+  assert.equal(f.sockets[0]?.closed, true);
+  await f.advance(1000); f.connected();
+  assert.deepEqual(f.sockets[1]?.sent, []);
+  f.viewer.stop();
+});
+
+test('missing exit-control confirmation reconnects without replaying the release', async () => {
+  const f = fixture();
+  f.viewer.start(); await f.advance(0); f.connected();
+  f.viewer.takeControl(); ack(f);
+  f.viewer.handBack();
+  await f.advance(10_000); ack(f);
+  assert.equal(f.states.at(-1)?.releasing, true);
+  await f.advance(5_000);
+  assert.equal(f.states.at(-1)?.phase, 'reconnecting');
+  assert.equal(f.sockets[0]?.closed, true);
+  await f.advance(1000); f.connected();
+  assert.deepEqual(f.sockets[1]?.sent, []);
+  f.viewer.stop();
+});
+
 test('reconnect never replays takeover/input and terminal refusal clears local control',async()=>{
   const f=fixture();f.viewer.start();await f.advance(0);f.connected();f.viewer.takeControl();ack(f);f.viewer.input(click);
   f.sockets[0]?.onclose?.({code:1006});await f.advance(1000);f.connected();ack(f);f.viewer.input(click);

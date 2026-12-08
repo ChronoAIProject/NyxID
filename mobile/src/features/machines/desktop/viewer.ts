@@ -1,7 +1,7 @@
 import { translateApp } from '../../../i18n/appTranslation';
 import { desktopActivity, desktopFrame, desktopInput, desktopInputValue, type DesktopFrame } from './protocol';
 
-export type ViewerState = { controls?: boolean; taking?: boolean; phase:
+export type ViewerState = { controls?: boolean; taking?: boolean; releasing?: boolean; phase:
     | 'connecting' | 'watching' | 'attention' | 'reconnecting' | 'unavailable'; label: string;
 };
 export type ViewSocket = {
@@ -57,6 +57,7 @@ export function refusalLabel(cause: unknown): string {
 }
 
 let stopActiveViewer: (() => void) | undefined;
+const CONTROL_RESPONSE_TIMEOUT_MS = 15_000;
 
 /** Owns the socket/control grant. Renderer input cannot acquire control.
  * A reconnect clears the explicit human intent and requires another takeover. */
@@ -75,6 +76,8 @@ export function createDesktopViewer(deps: {
   let socket: ViewSocket | undefined;
   let session = '';
   let controls = false, taking = false, intent = false, sequence = 0n;
+  let takeoverDeadline: number | undefined;
+  let releaseDeadline: number | undefined;
   let inputWindow = 0, inputCount = 0;
   let attempt = 0;
   let lastLive = 0;
@@ -84,17 +87,22 @@ export function createDesktopViewer(deps: {
   let generation = 0;
   const active = () => !stopped && deps.current();
   const returnControl = () => {
-    if (intent && (controls || taking) && socket?.readyState === 1) {
-      try { socket.send('{"type":"hand_back","note":""}'); } catch { /* Best effort before clearing the grant. */ }
+    const canSend = intent && (controls || taking) && socket?.readyState === 1;
+    controls = false; taking = false; intent = false; takeoverDeadline = undefined;
+    if (!canSend || !socket) return false;
+    try {
+      socket.send('{"type":"hand_back","note":""}');
+      return true;
+    } catch {
+      return false;
     }
-    controls = false; taking = false; intent = false;
   };
   const detach = () => {
     generation++;
     const previous = socket;
     // Returning an explicitly acquired control lease never stops the task.
     returnControl();
-    socket = undefined; session = ''; controls = false; taking = false; intent = false; sequence = 0n;
+    socket = undefined; session = ''; releaseDeadline = undefined; sequence = 0n;
     clock.cancel(retryTimer); clock.cancel(watchTimer);
     if (previous) {
       previous.onopen = null; previous.onmessage = null; previous.onclose = null; previous.onerror = null;
@@ -136,7 +144,12 @@ export function createDesktopViewer(deps: {
   const watch = () => {
     if (!requireActive()) return;
     // Session/state messages prove liveness; an idle desktop may send no JPEGs.
-    if (clock.now() - lastLive >= 30_000) { reconnect(); return; }
+    const now = clock.now();
+    const controlDeadline = takeoverDeadline ?? releaseDeadline;
+    if (now - lastLive >= 30_000 || (controlDeadline !== undefined && now >= controlDeadline)) {
+      reconnect();
+      return;
+    }
     watchTimer = clock.later(watch, 100);
   };
   const connect = async () => {
@@ -165,6 +178,7 @@ export function createDesktopViewer(deps: {
           const value = JSON.parse(event.data) as Record<string, unknown>;
           if (value.type === 'error') {
             returnControl();
+            releaseDeadline = undefined;
             if (terminalDesktopFailure(value)) unavailable(refusalLabel(value));
             else deps.state({ phase: 'attention', controls: false, label: refusalLabel(value) });
             return;
@@ -175,13 +189,20 @@ export function createDesktopViewer(deps: {
                 translateApp('The server returned unsupported desktop data.'),
               ); return;
             }
-            deps.clear(); session = value.session_id; controls = false; intent = false; taking = false; sequence = 0n;
+            deps.clear(); session = value.session_id; controls = false; intent = false; taking = false; takeoverDeadline = undefined; releaseDeadline = undefined; sequence = 0n;
           }
           if (session && (value.type === 'state' || value.type === 'connected')) {
             lastLive = clock.now();
+            if (releaseDeadline !== undefined && (value.controller === 'owner' || value.controller === 'returning')) return;
+            releaseDeadline = undefined;
             controls = intent && value.controls === true && value.controller === 'owner';
-            if (controls) taking = false;
-            if (value.type === 'state' && value.controls === false && value.controller !== 'taking') { intent = false; taking = false; }
+            // A heartbeat may have been queued before the pending takeover reached the server.
+            if (taking && !controls) return;
+            if (controls) {
+              taking = false;
+              takeoverDeadline = undefined;
+            }
+            if (value.type === 'state' && value.controls === false && value.controller !== 'taking') intent = false;
             const attention = value.controller === 'owner' || value.controller === 'requested' || !!value.reason;
             deps.state({ phase: attention ? 'attention' : 'watching', controls, taking, label: controls
               ? translateApp('You are controlling this desktop')
@@ -213,16 +234,18 @@ export function createDesktopViewer(deps: {
     }
   };
   const takeControl = () => {
-    if (!active() || !session || socket?.readyState !== 1 || controls || taking) return;
+    if (!active() || !session || socket?.readyState !== 1 || controls || taking || releaseDeadline !== undefined) return;
     intent = true; taking = true;
+    takeoverDeadline = clock.now() + CONTROL_RESPONSE_TIMEOUT_MS;
     deps.state({ phase: 'attention', controls: false, taking: true, label: translateApp('Taking control…'),
     });
     try { socket.send('{"type":"take_control"}'); } catch { reconnect(); }
   };
   const handBack = () => {
     if (!intent || (!controls && !taking)) return;
-    returnControl();
-    deps.state({ phase: 'watching', controls: false, label: translateApp('Returning control…'),
+    if (!returnControl()) { reconnect(); return; }
+    releaseDeadline = clock.now() + CONTROL_RESPONSE_TIMEOUT_MS;
+    deps.state({ phase: 'attention', controls: false, releasing: true, label: translateApp('Exiting control…'),
     });
   };
   // True means queued on this socket, not acknowledged or executed remotely.

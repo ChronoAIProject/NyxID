@@ -10,7 +10,7 @@ type Element = { type: unknown; props: Record<string, any> };
 const elements = (root: Element): Element[] => typeof root.type === 'function' ? elements(root.type(root.props)) : [root, ...[root.props.children].flat(Infinity)
   .filter((v): v is Element => !!v && typeof v === 'object' && 'props' in v).flatMap(elements)];
 const flattenStyle = (style: unknown): Record<string, any> => Object.assign({}, ...[style].flat(Infinity).filter(value => value && typeof value === 'object'));
-function setup(colors: ThemeColors = lightColors) {
+function setup(colors: ThemeColors = lightColors, conversationId?: string) {
   let focused = true;
   let epoch = 0;
   let invalidate: (() => void) | undefined;
@@ -46,7 +46,7 @@ function setup(colors: ThemeColors = lightColors) {
   });
   Object.assign(workspace, harness.load(fileURLToPath(new URL('../../../components/workspace/WorkspaceUI.tsx',import.meta.url))));
   const Screen=harness.load(fileURLToPath(new URL('./MachineDesktopScreen.tsx',import.meta.url))).MachineDesktopScreen as (p:unknown)=>Element;
-  harness.mount(()=>Screen({route:{params:{nodeId:'node'}},navigation:{goBack:()=>calls.push('close')},privacyProtected:true}));
+  harness.mount(()=>Screen({route:{params:{nodeId:'node',conversationId}},navigation:{goBack:()=>calls.push('close')},privacyProtected:true}));
   const ready=()=>{elements(harness.value()).find(e=>e.type==='WebView')!.props.onMessage({nativeEvent:{data:'{"type":"ready"}'}});harness.flush();};
   const message=(value:unknown)=>{elements(harness.value()).find(e=>e.type==='WebView')!.props.onMessage({nativeEvent:{data:JSON.stringify(value)}});harness.flush();};
   return {harness,calls,orientation,ready,inputs,message,alertButtons:()=>alertButtons,pixels:()=>{viewerFrame?.({});message({type:'decoded',generation:0,sequence:'1',ok:true});},rejectInput:()=>{inputAccepted=false;},acceptInput:()=>{inputAccepted=true;},state:(value:ViewerState)=>{viewerState?.(value);harness.flush();},invalidateAuth:()=>{epoch++;invalidate?.();},blur:()=>{focused=false;harness.render();},background:()=>{appState.currentState='background';listeners.forEach(fn=>fn('background'));harness.flush();}};
@@ -104,18 +104,18 @@ test('rejected text stays editable with feedback and only an accepted send clear
   f.harness.unmount();
 });
 
-test('shared desktop buttons retain takeover gates, long-press task confirmation and native touch feedback in both themes', async (t) => {
+test('standalone desktop keeps viewing mode and exit visible with native touch feedback in both themes', async (t) => {
   for (const colors of [lightColors, darkColors]) {
     const f = setup(colors);
     t.after(f.harness.unmount);
     f.orientation.resolve(); await f.harness.settle(); f.ready();
     const button = (label: string) => elements(f.harness.value()).find(e => e.props.accessibilityLabel === label)!;
-    const blocked = button('Take control');
+    const blocked = button('Control this computer');
     assert.equal(blocked.props.disabled, true);
     assert.equal(blocked.props.accessibilityState.disabled, true);
     assert.deepEqual(flattenStyle(blocked.props.style({ pressed: true })), flattenStyle(blocked.props.style({ pressed: false })));
     assert.equal(button('Keyboard').props.disabled, true);
-    const close = button('Close');
+    const close = button('Close desktop');
     assert.equal(close.props.accessibilityRole, 'button');
     assert.ok(flattenStyle(close.props.style({ pressed: false })).minWidth >= 44);
     const fill = flattenStyle(close.props.children.props.style);
@@ -124,29 +124,46 @@ test('shared desktop buttons retain takeover gates, long-press task confirmation
     assert.equal(fill.borderColor, colors.controlBorder);
     assert.notEqual(flattenStyle(close.props.style({ pressed: true })).opacity, flattenStyle(close.props.style({ pressed: false })).opacity);
     f.pixels();
-    assert.equal(!!button('Take control').props.disabled, false);
-    button('Take control').props.onPress();
-    assert.ok(f.calls.includes('take-control'));
-    button('Take control').props.onLongPress();
-    assert.equal(f.alertButtons().length, 0, 'task options remain gated by acknowledged control');
-    f.state({ phase: 'attention', controls: true, label: 'You are controlling this desktop' });
-    const handBack = button('Hand back');
-    assert.equal(handBack.props.accessibilityHint, 'Touch and hold for task stop options');
-    handBack.props.onLongPress();
-    assert.equal(f.calls.includes('stop-task'), false, 'holding opens confirmation without stopping work');
-    const stop = f.alertButtons().find(row => row.text === 'Stop task')!;
-    assert.equal(stop.style, 'destructive');
-    stop.onPress!();
-    assert.ok(f.calls.includes('stop-task'));
-    handBack.props.onPress();
-    assert.ok(f.calls.includes('hand-back'));
     f.state({ phase: 'watching', controls: false, label: 'Watching the desktop' });
     f.message({ type: 'toggleOverlay' });
-    const reveal = button('Show desktop controls');
-    assert.equal(reveal.props.accessibilityRole, 'button');
-    reveal.props.onPress(); f.harness.flush();
-    assert.ok(button('Close'));
+    assert.ok(elements(f.harness.value()).some(e => e.type === 'Text' && e.props.children === 'Viewing only'));
+    assert.ok(button('Close desktop'));
+    assert.equal(!!button('Control this computer').props.disabled, false);
+    button('Control this computer').props.onPress();
+    assert.ok(f.calls.includes('take-control'));
+    f.state({ phase: 'attention', controls: false, taking: true, label: 'Taking control…' });
+    assert.ok(button('Close desktop'));
+    assert.ok(elements(f.harness.value()).some(e => e.props.children === 'Closing now may leave the control request unfinished.'));
+    f.state({ phase: 'attention', controls: true, label: 'You are controlling this desktop' });
+    assert.equal(button('Stop task'), undefined);
+    assert.equal(button('Exit control').props.onLongPress, undefined);
+    assert.equal(button('Close desktop').props.accessibilityHint, 'Tries to release control before closing the viewer.');
+    button('Exit control').props.onPress();
+    assert.ok(f.calls.includes('hand-back'));
+    f.state({ phase: 'attention', controls: false, releasing: true, label: 'Exiting control…' });
+    assert.equal(button('Exiting control…').props.disabled, true);
+    assert.ok(!elements(f.harness.value()).some(e => e.type === 'Text' && e.props.children === 'Viewing only'));
+    button('Close desktop').props.onPress();
+    assert.ok(f.calls.includes('close'));
+    assert.ok(!f.calls.includes('stop-task'));
   }
+});
+
+test('the linked desktop offers a separately confirmed Stop task only during acknowledged control', async (t) => {
+  const f = setup(lightColors, 'linked-conversation');
+  t.after(f.harness.unmount);
+  f.orientation.resolve(); await f.harness.settle(); f.ready(); f.pixels();
+  const button = (label: string) => elements(f.harness.value()).find(e => e.props.accessibilityLabel === label);
+  assert.equal(button('Stop task'), undefined);
+  assert.ok(button('Take control'));
+  f.state({ phase: 'attention', controls: true, label: 'You are controlling this desktop' });
+  assert.equal(button('Hand back')!.props.onLongPress, undefined);
+  button('Stop task')!.props.onPress();
+  assert.equal(f.calls.includes('stop-task'), false);
+  const confirmed = f.alertButtons().find(row => row.text === 'Stop task')!;
+  assert.equal(confirmed.style, 'destructive');
+  confirmed.onPress!();
+  assert.ok(f.calls.includes('stop-task'));
 });
 
 test('rejected desktop text uses the shared error notice over an opaque theme surface while keyboard rows keep wrapping', async (t) => {

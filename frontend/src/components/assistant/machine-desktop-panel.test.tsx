@@ -2,6 +2,9 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MachineDesktopPanel } from "./machine-desktop-panel";
 const { contexts } = vi.hoisted(() => ({ contexts: vi.fn() }));
+vi.mock("@tanstack/react-router", () => ({
+  Link: ({ children, to }: { children: React.ReactNode; to: string }) => <a href={to}>{children}</a>,
+}));
 vi.mock("@/hooks/use-public-config", () => ({
   usePublicConfig: () => ({ data: { node_ws_url: "https://nyxid.example" } }),
 }));
@@ -146,7 +149,7 @@ it("watches, requests control, protects owner input, and hands back with a note"
   expect(socket.close).toHaveBeenCalledOnce();
 });
 it("waits for the matching control result, retains failed hand-back notes, and keeps control after Stop", async () => {
-  render(<MachineDesktopPanel nodeId="node" />);
+  render(<MachineDesktopPanel nodeId="node" conversationId="thread" />);
   const socket = Socket.instances[0]!;
   const state = (controller: string, controls: boolean) => act(() => socket.message({ type: "state", controller, controls }));
   const result = (action: string, requestId: string, ok: boolean, message?: string) => act(() =>
@@ -194,7 +197,7 @@ it("waits for the matching control result, retains failed hand-back notes, and k
 
 it("reports a legacy Stop as sent immediately and surfaces a specific refusal", () => {
   vi.useFakeTimers();
-  render(<MachineDesktopPanel nodeId="node" />);
+  render(<MachineDesktopPanel nodeId="node" conversationId="thread" />);
   const socket = Socket.instances[0]!;
   act(() => socket.message({ type: "connected", session_id: "id", controller: "agent" }));
   act(() => socket.message({ type: "state", controller: "owner", controls: true }));
@@ -220,7 +223,7 @@ it("reports a legacy Stop as sent immediately and surfaces a specific refusal", 
 
 it("times out a missing correlated Stop result and clears pending actions on reconnect", () => {
   vi.useFakeTimers();
-  render(<MachineDesktopPanel nodeId="node" />);
+  render(<MachineDesktopPanel nodeId="node" conversationId="thread" />);
   const socket = Socket.instances[0]!;
   act(() => socket.message({ type: "connected", session_id: "id", controller: "agent", control_results: true }));
   fireEvent.click(screen.getByRole("button", { name: "Stop agent" }));
@@ -253,10 +256,64 @@ it("clears authority after disconnect and reconnects with a fresh socket", () =>
   );
   act(() => socket.onclose?.());
   expect(screen.getByRole("alert")).toHaveTextContent("disconnected");
-  expect(screen.getByRole("button", { name: "Take control" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Control this computer" })).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
   expect(Socket.instances).toHaveLength(2);
   expect(socket.close).toHaveBeenCalledOnce();
+});
+
+it("starts standalone in viewing mode and waits for release before offering Back to machines", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  const state = (controller: string, controls: boolean) => act(() => socket.message({ type: "state", controller, controls }));
+  const result = (action: string, request_id: string, ok: boolean) => act(() =>
+    socket.message({ type: "control_result", request_id, action, ok }),
+  );
+  act(() => socket.message({ type: "connected", session_id: "id", controller: "agent", control_results: true }));
+  const canvas = screen.getByLabelText(/Machine screen/);
+  const viewing = screen.getByText("Viewing only");
+  const hint = screen.getByText(/use another device to avoid a repeating picture/);
+  const take = screen.getByRole("button", { name: "Control this computer" });
+  expect(viewing).toBeVisible();
+  expect(hint).toBeVisible();
+  expect(hint.compareDocumentPosition(canvas) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(take.compareDocumentPosition(canvas) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Stop agent|Hand back/ })).toBeNull();
+  expect(screen.getByRole("link", { name: "Back to machines" })).toHaveAttribute("href", "/assistant/machines");
+  fireEvent.click(take);
+  expect(screen.queryByRole("link", { name: "Back to machines" })).toBeNull();
+  const takeRequest = socket.lastControl();
+  state("owner", true);
+  result("take_control", takeRequest.request_id, true);
+  expect(screen.getByText("You are in control")).toBeVisible();
+  expect(screen.queryByLabelText("Hand-back note")).toBeNull();
+  expect(screen.getByText(/Option\+Shift\+Esc on Mac\) to exit control/)).toBeVisible();
+  const exit = screen.getByRole("button", { name: "Exit control" });
+  expect(exit.compareDocumentPosition(canvas) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  fireEvent.click(exit);
+  const firstExit = socket.lastControl();
+  expect(firstExit).toEqual({ type: "hand_back", request_id: expect.any(String) });
+  expect(screen.getByRole("button", { name: "Exiting control…" })).toBeDisabled();
+  result("hand_back", firstExit.request_id, false);
+  expect(screen.getByRole("alert")).toHaveTextContent("Could not exit desktop control.");
+  expect(screen.getByRole("button", { name: "Exit control" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Exit control" }));
+  const retryExit = socket.lastControl();
+  state("agent", false);
+  expect(screen.queryByRole("link", { name: "Back to machines" })).toBeNull();
+  result("hand_back", retryExit.request_id, true);
+  expect(screen.getByText("Desktop control ended.")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Back to machines" })).toBeVisible();
+});
+
+it("keeps standalone viewing neutral on a reused task desktop", () => {
+  render(<MachineDesktopPanel nodeId="node" reason="Please sign in" />);
+  const socket = Socket.instances[0]!;
+  act(() => socket.message({ type: "connected", session_id: "id", controller: "requested", reason: "Please sign in" }));
+  expect(screen.getByText("Viewing only")).toBeVisible();
+  expect(screen.queryByText(/Needs you|Please sign in/i)).toBeNull();
+  act(() => socket.message({ type: "state", controller: "owner", controls: false }));
+  expect(screen.getByText("Owner in control in another tab")).toBeVisible();
 });
 it("sends touch keyboard input only under owner control and retains text while the socket is busy", async () => {
   render(<MachineDesktopPanel nodeId="node" />);

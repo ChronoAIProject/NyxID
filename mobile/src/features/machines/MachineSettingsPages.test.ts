@@ -3,6 +3,8 @@ import test from "node:test";
 import { URL, fileURLToPath } from "node:url";
 import { hookHarness } from "../assistant/assistantHookTestHarness";
 import * as contracts from "./machineContracts";
+import * as desktopEntry from "./desktopEntry";
+import type { MachineDesktopParams } from "./desktop/desktopRoutes";
 import type { MachineNode, SavedLogin } from "./machineContracts";
 
 type Element = { type: unknown; props: Record<string, any> };
@@ -424,6 +426,60 @@ test("an online Commands and Files machine gets setup, and legacy Computer opens
   });
   assert.ok(legacy.all().some((n) => n.type === "Desktop"));
   assert.ok(!legacy.all().some((n) => n.type === "MacDesktopPermissions"));
+});
+
+test("machine details keep a standalone desktop entry alongside explicitly linked sessions", () => {
+  const opened: MachineDesktopParams[] = [];
+  const linked = {
+    node_id: "node",
+    conversation_id: "thread",
+    context_id: "context",
+    display: "secure",
+    session_id: "session",
+    status: "agent",
+  };
+  const query = {
+    isPending: true,
+    data: {
+      rows: [linked],
+      contexts: [{
+        context_id: "context",
+        agent_name: "Test agent",
+        actor_label: "Owner",
+        group_id: null,
+      }],
+    },
+  };
+  const x = render(
+    "MachineDesktopEntries.tsx",
+    "MachineDesktopEntries",
+    {
+      nodeId: "node",
+      onOpen: (params: MachineDesktopParams) => opened.push(params),
+    },
+    {
+      "@tanstack/react-query": { useQuery: () => query },
+      "../../lib/api/http": {},
+      "./desktopEntry": desktopEntry,
+      "./MachineUI": {
+        machineKeys: () => ["machines"],
+        useMachineRuntime: () => ({ active: true }),
+      },
+    },
+  );
+  x.row("View Desktop").props.onPress();
+  query.isPending = false;
+  x.harness.render();
+  x.row("View Desktop").props.onPress();
+  x.row("View conversation desktop · Secure · agent").props.onPress();
+  x.row("View desktop · Test agent · Owner · Developer").props.onPress();
+  assert.deepEqual(plain(opened), [
+    { nodeId: "node" },
+    { nodeId: "node" },
+    { nodeId: "node", conversationId: "thread", contextId: "context", display: "secure" },
+    { nodeId: "node", contextId: "context", display: "dev" },
+  ]);
+  assert.match(x.text(), /Linked to a conversation/);
 });
 
 test("remote desktop setup reveals the target Mac commands and copies the selected command", async () => {

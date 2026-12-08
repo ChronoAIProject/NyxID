@@ -667,15 +667,13 @@ logging to a website and then hand back the control to nyxbot".
   - it shows the agent's cursor and actions as they happen;
   - it can be expanded or popped out.
   The Assistant → Machines page can open the same view for any computer-capable machine.
-- **Controls:**
-  - **Take control** switches the controller to the owner. The owner's mouse,
-    keyboard (including typing and shortcuts), scroll and clipboard paste in the
-    panel drive the machine.
-  - **Hand back** returns control to the agent, with an optional note (e.g.
-    "logged in").
-  - **Stop agent** requests cancellation of the linked agent turn, or agent
-    activity on the machine when the desktop is standalone. **Hand back** is
-    the control for returning ownership.
+- A desktop opened from **Machines** starts in **Viewing only**. Select
+  **Control this computer** to send pointer and keyboard input. **Exit control**
+  returns to watching. For a Mac capturing the display you are using, open
+  the viewer from another device to avoid seeing the viewer inside its own feed.
+- A desktop linked to a conversation uses **Take control** and **Hand back**.
+  Hand back accepts an optional note such as “logged in”. **Stop agent**
+  requests cancellation of work in the linked conversation.
   - The web viewer shows when a control request is in progress and whether the
     server confirms it. A disconnect or timeout leaves the result unconfirmed.
     If the server does not advertise action confirmations, the web viewer

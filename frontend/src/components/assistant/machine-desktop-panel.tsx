@@ -1,6 +1,7 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { Link } from "@tanstack/react-router";
 import { ChatHeaderCompactContext } from "./chat-header-context";
 import {
   ExternalLink,
@@ -71,6 +72,16 @@ const CONTROL_COPY = {
   },
 } as const;
 
+const MANUAL_CONTROL_COPY = {
+  ...CONTROL_COPY,
+  hand_back: {
+    pending: "Exiting control…",
+    confirmed: "Desktop control ended.",
+    failed: "Could not exit desktop control.",
+    timedOut: "Exiting control timed out. Check the desktop before trying again.",
+  },
+} as const;
+
 type ControlAction = keyof typeof CONTROL_COPY;
 type ControlRequest = {
   readonly id: string;
@@ -132,6 +143,8 @@ export function MachineDesktopPanel({
   readonly onStatus?: (status: DesktopStatus) => void;
 }) {
   useUiTranslation();
+  const linkedToConversation = Boolean(conversationId);
+  const controlCopy = linkedToConversation ? CONTROL_COPY : MANUAL_CONTROL_COPY;
   const collapseKey = conversationId && !pane
     ? `nyxid:desktop-collapsed:${conversationId}:${nodeId}:${initialContextId ?? "legacy"}`
     : null;
@@ -216,11 +229,12 @@ export function MachineDesktopPanel({
     );
     return () => clearTimeout(timer);
   }, [pane, turnActive, activityAt, controls, controller, collapse]);
+  const needsUser = linkedToConversation && (Boolean(reason) || controller === "requested");
   const status: DesktopStatus = !connected
     ? error
       ? "offline"
       : "attention"
-    : error || reason || controller === "requested" || controller === "owner"
+    : error || needsUser || controller === "owner"
       ? "attention"
       : "live";
   const statusText = !connected
@@ -231,9 +245,9 @@ export function MachineDesktopPanel({
       ? "You are in control"
       : controller === "owner"
         ? "Owner in control in another tab"
-        : reason || controller === "requested"
+        : needsUser
           ? "Needs you"
-          : "Watching the agent";
+          : linkedToConversation ? "Watching the agent" : "Viewing only";
   useEffect(() => {
     onStatus?.(status);
   }, [onStatus, status]);
@@ -298,12 +312,12 @@ export function MachineDesktopPanel({
     }
     const timeout = window.setTimeout(() => finishControl(type, id, {
       status: "error",
-      message: CONTROL_COPY[type].timedOut,
+      message: controlCopy[type].timedOut,
     }), CONTROL_TIMEOUT_MS);
     requests.set(type, { id, timeout, startedUnderOwnerControl: controls });
     setPendingControls([...requests.keys()]);
     setControlFeedback((current) => ({ ...current, [feedbackKey]: undefined }));
-  }, [controls, finishControl]);
+  }, [controls, controlCopy, finishControl]);
   useEffect(() => {
     if (!connected || !controls) return;
     const releaseControl = (event: KeyboardEvent) => {
@@ -463,7 +477,7 @@ export function MachineDesktopPanel({
               if (request && request.startedUnderOwnerControl !== hasControls && message.controller === targetController) {
                 finishControl(type, request.id, {
                   status: "confirmed",
-                  message: CONTROL_COPY[type].confirmed,
+                  message: controlCopy[type].confirmed,
                 });
               }
             }
@@ -485,7 +499,7 @@ export function MachineDesktopPanel({
               typeof id === "string" && typeof ok === "boolean") {
               finishControl(action, id, {
                 status: ok ? "confirmed" : "error",
-                message: CONTROL_COPY[action][ok ? "confirmed" : "failed"],
+                message: controlCopy[action][ok ? "confirmed" : "failed"],
                 detail: !ok && typeof message.message === "string" ? message.message : undefined,
               });
             }
@@ -497,7 +511,7 @@ export function MachineDesktopPanel({
             if (legacyAction && request) {
               finishControl(legacyAction, request.id, {
                 status: "error",
-                message: CONTROL_COPY[legacyAction].failed,
+                message: controlCopy[legacyAction].failed,
                 detail,
               });
             } else if (legacyAction === "stop") {
@@ -545,7 +559,7 @@ export function MachineDesktopPanel({
       ws.close();
       target?.getContext("2d")?.clearRect(0, 0, target.width, target.height);
     };
-  }, [nodeId, conversationId, attempt, display, contextId, clearControlRequests, finishControl]);
+  }, [nodeId, conversationId, attempt, display, contextId, clearControlRequests, controlCopy, finishControl]);
   const input = useCallback(
     (tool: string, args: Record<string, unknown>) => {
       if (
@@ -608,6 +622,24 @@ export function MachineDesktopPanel({
     target.addEventListener("wheel", wheel, { passive: false });
     return () => target.removeEventListener("wheel", wheel);
   }, [controls, input]);
+  const switchingControl =
+    pendingControls.includes("take_control") ||
+    pendingControls.includes("hand_back") ||
+    controller === "taking" ||
+    controller === "returning";
+  const desktopControls = (
+    <DesktopControls
+      key={JSON.stringify([nodeId, display, contextId])}
+      linkedToConversation={linkedToConversation}
+      connected={connected}
+      controls={controls}
+      controller={controller}
+      control={control}
+      pending={pendingControls}
+      feedback={controlFeedback}
+      handBackConfirmation={handBackConfirmation}
+    />
+  );
   return (
     <section
       ref={panel}
@@ -633,7 +665,14 @@ export function MachineDesktopPanel({
           </span>
         ) : leading}
         {/* Connecting and disconnected show on the screen; once live, say who drives. */}
-        {connected ? <span className="sr-only" aria-live="polite">{statusText}</span> : null}
+        {connected ? (
+          <span
+            className={linkedToConversation ? "sr-only" : "type-secondary-emphasis text-foreground"}
+            aria-live="polite"
+          >
+            {translateUi(statusText)}
+          </span>
+        ) : null}
         <div className="flex min-w-0 flex-1 basis-60 items-center gap-2">
         <div
           role="group"
@@ -649,7 +688,7 @@ export function MachineDesktopPanel({
               aria-pressed={display === value}
               aria-label={value === "secure" ? translateUi("Secure browser") : translateUi("Dev browser")}
               title={value === "secure" ? translateUi("Secure browser") : translateUi("Dev browser")}
-              disabled={controls && display !== value}
+              disabled={(controls || switchingControl) && display !== value}
               className={cn(
                 "h-6 min-h-0 px-2 text-14",
                 display === value ? "bg-overlay-strong text-foreground" : "text-muted-foreground",
@@ -675,7 +714,7 @@ export function MachineDesktopPanel({
             {collapsed ? <ChevronDown /> : <Minimize2 />}
           </Button>
         ) : null}
-        {collapsed && action ? (
+        {linkedToConversation && collapsed && action ? (
           <span className="min-w-0 truncate text-muted-foreground">{action}</span>
         ) : null}
         {/* Never narrower than a shrunken picker (64px) plus the two buttons;
@@ -687,7 +726,7 @@ export function MachineDesktopPanel({
               setConnected(false);
               setContextId(value === "legacy" ? undefined : value);
             }}
-            disabled={controls}
+            disabled={controls || switchingControl}
           >
             <SelectTrigger
               aria-label={translateUi("Desktop context")}
@@ -741,6 +780,28 @@ export function MachineDesktopPanel({
         </div>
         </div>
       </div>
+      {!linkedToConversation && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {!controls && !switchingControl && (
+              <Button asChild size="sm" variant="ghost">
+                <Link to="/assistant/machines">{translateUi("Back to machines")}</Link>
+              </Button>
+            )}
+            <div className="ml-auto min-w-0">{desktopControls}</div>
+          </div>
+          {connected && !controls && !switchingControl && (
+            <p className="type-secondary text-muted-foreground">
+              {translateUi("If this page is open on the Mac you want to control, use another device to avoid a repeating picture.")}
+            </p>
+          )}
+          {controls && (
+            <p className="type-secondary text-muted-foreground">
+              {translateUi("Press Alt+Shift+Esc (Option+Shift+Esc on Mac) to exit control.")}
+            </p>
+          )}
+        </div>
+      )}
       <div hidden={collapsed} className="relative">
         <canvas
           ref={canvas}
@@ -870,28 +931,19 @@ export function MachineDesktopPanel({
             {error || (!connected && stalled) ? (
               <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>{translateUi("Reconnect")}</Button>
             ) : null}
-            {reason ? <p role="status" className="max-w-sm text-warning">{translateUi("NyxBot needs you on this machine: ")}{reason}</p> : null}
+            {linkedToConversation && reason ? <p role="status" className="max-w-sm text-warning">{translateUi("NyxBot needs you on this machine: ")}{reason}</p> : null}
           </div>
         ) : null}
-        {connected && !error && (reason || controller === "requested") && !controls ? (
+        {connected && !error && needsUser && !controls ? (
           <p role="status" className="absolute inset-x-3 top-3 rounded-lg bg-warning/15 px-3 py-2 text-warning backdrop-blur-sm light:bg-warning light:text-white">{translateUi("NyxBot needs you on this machine: ")}{reason ?? translateUi("Please take control.")}
           </p>
         ) : null}
       </div>
-      {!collapsed && action && !controls && controller === "agent" ? (
+      {linkedToConversation && !collapsed && action && !controls && controller === "agent" ? (
         <p className="text-muted-foreground" aria-live="polite">{translateUi("Agent action: ")}{action}
         </p>
       ) : null}
-      <DesktopControls
-        key={JSON.stringify([nodeId, display, contextId])}
-        connected={connected}
-        controls={controls}
-        controller={controller}
-        control={control}
-        pending={pendingControls}
-        feedback={controlFeedback}
-        handBackConfirmation={handBackConfirmation}
-      />
+      {linkedToConversation && desktopControls}
       {controls && !collapsed && (
         <TouchDesktopControls
           input={input}
@@ -906,7 +958,7 @@ export function MachineDesktopPanel({
           }}
         />
       )}
-      {connected && !collapsed && (
+      {linkedToConversation && connected && !collapsed && (
         <div className="space-y-1 text-muted-foreground">
           {controls && (
             <>
@@ -977,6 +1029,7 @@ function TouchDesktopControls({
 }
 
 function DesktopControls({
+  linkedToConversation,
   connected,
   controls,
   controller,
@@ -985,6 +1038,7 @@ function DesktopControls({
   feedback,
   handBackConfirmation,
 }: {
+  readonly linkedToConversation: boolean;
   readonly connected: boolean;
   readonly controls: boolean;
   readonly controller: string;
@@ -1011,11 +1065,15 @@ function DesktopControls({
           size="sm"
           className="shrink-0"
           variant="primary"
-          disabled={!connected || controller === "taking" || taking}
+          disabled={!connected || controller === "taking" || controller === "returning" || taking}
           aria-busy={taking}
           onClick={() => control("take_control")}
-        >{taking ? translateUi(CONTROL_COPY.take_control.pending) : translateUi("Take control")}</Button>
-      ) : (
+        >
+          {taking
+            ? translateUi(CONTROL_COPY.take_control.pending)
+            : linkedToConversation ? translateUi("Take control") : translateUi("Control this computer")}
+        </Button>
+      ) : linkedToConversation ? (
         <form
           className="flex min-w-0 flex-1 gap-2"
           onSubmit={form.handleSubmit(({ note }) => control("hand_back", note))}
@@ -1032,8 +1090,18 @@ function DesktopControls({
             {handingBack ? translateUi(CONTROL_COPY.hand_back.pending) : translateUi("Hand back")}
           </Button>
         </form>
+      ) : (
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={!connected || handingBack}
+          aria-busy={handingBack}
+          onClick={() => control("hand_back")}
+        >
+          {handingBack ? translateUi(MANUAL_CONTROL_COPY.hand_back.pending) : translateUi("Exit control")}
+        </Button>
       )}
-      <Button
+      {linkedToConversation && <Button
         size="sm"
         className="shrink-0"
         variant="destructive"
@@ -1041,7 +1109,7 @@ function DesktopControls({
         aria-busy={stopping}
         title={translateUi("Cancel agent work. Use Hand back to release desktop control.")}
         onClick={() => control("stop")}
-      >{stopping ? translateUi(CONTROL_COPY.stop.pending) : translateUi("Stop agent")}</Button>
+      >{stopping ? translateUi(CONTROL_COPY.stop.pending) : translateUi("Stop agent")}</Button>}
       </div>
       {Object.entries(feedback).map(([key, notice]) => notice && (
         <p

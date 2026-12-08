@@ -138,10 +138,10 @@ export function MachineDesktopScreen({ route, navigation, privacyProtected = fal
     return () => { mounted = false; activeViewer.stop(); clear(); };
   }, [privacyProtected, focused, foreground, oriented, ready, retry, nodeId, conversationId, contextId, display, appLanguage]);
 
-  const button = (label: string, action: () => void, disabled = false, longPress?: () => void) => <ActionButton
+  const button = (label: string, action: () => void, disabled = false, hint?: string) => <ActionButton
     key={label} label={label} variant="secondary" disabled={disabled}
-    accessibilityHint={longPress ? translateApp("Touch and hold for task stop options") : undefined}
-    onPress={() => { revealOverlay(); action(); }} onLongPress={longPress} />;
+    accessibilityHint={hint}
+    onPress={() => { revealOverlay(); action(); }} />;
   const sendText = () => {
     if (!draft) return;
     if (viewer.current?.input({ tool: 'type_text', arguments: { text: draft } })) {
@@ -150,15 +150,25 @@ export function MachineDesktopScreen({ route, navigation, privacyProtected = fal
       setInputError(() => (translateApp('Check control and try again in a moment, or send a shorter message.')));
     }
   };
-  const controlOptions = () => {
-    if (!state.controls) return;
-    Alert.alert(translateApp('Desktop control'), translateApp('Stopping the task cancels its running machine work.'), [
+  const confirmStopTask = () => {
+    const activeViewer = viewer.current;
+    if (!conversationId || !state.controls || !activeViewer) return;
+    Alert.alert(translateApp('Stop task'), translateApp('Stopping the task cancels its running machine work.'), [
       { text: translateApp('Cancel'), style: 'cancel' },
-      { text: translateApp('Stop task'), style: 'destructive', onPress: () => viewer.current?.stopTask() },
+      { text: translateApp('Stop task'), style: 'destructive', onPress: () => {
+        if (viewer.current === activeViewer) activeViewer.stopTask();
+      } },
     ]);
   };
   const unavailable = !privacyProtected || state.phase === 'unavailable';
-  const visible = overlay || keyboard || unavailable || !hasPixels || state.taking;
+  const standalone = !conversationId;
+  const visible = standalone || overlay || keyboard || unavailable || !hasPixels || state.taking || state.releasing;
+  const takeControlLabel = standalone ? translateApp('Control this computer') : translateApp('Take control');
+  const releaseControlLabel = standalone ? translateApp('Exit control') : translateApp('Hand back');
+  const progressLabel = state.taking ? translateApp('Taking control…') : translateApp('Exiting control…');
+  const changingControl = state.taking || state.releasing;
+  const controlLabel = changingControl ? progressLabel : state.controls ? releaseControlLabel : takeControlLabel;
+  const showViewingMode = standalone && hasPixels && !state.controls && !changingControl && !unavailable;
   return <KeyboardAvoidingView style={styles.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined} onAccessibilityEscape={close}>
     <StatusBar hidden />
     {focused && foreground && <WebView ref={webView} source={documentSource} style={styles.webView}
@@ -191,14 +201,20 @@ export function MachineDesktopScreen({ route, navigation, privacyProtected = fal
     <View ref={privacyCover} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
       style={[StyleSheet.absoluteFillObject, styles.cover, { opacity: hasPixels && focused && foreground ? 0 : 1 }]} />
     {visible && <View style={[styles.overlay, { top: Math.max(8, insets.top), left: Math.max(8, insets.left), right: Math.max(8, insets.right) }]}>
-      {button(translateApp('Close'), close)}
-      {button(state.controls ? translateApp('Hand back') : state.taking ? translateApp('Taking control…') : translateApp('Take control'), () => state.controls ? viewer.current?.handBack() : viewer.current?.takeControl(), unavailable || !hasPixels || state.taking, controlOptions)}
+      {button(translateApp('Close desktop'), close, false, state.controls || state.taking
+        ? translateApp('Tries to release control before closing the viewer.')
+        : undefined)}
+      {button(controlLabel, () => state.controls ? viewer.current?.handBack() : viewer.current?.takeControl(), unavailable || !hasPixels || changingControl)}
       {button(translateApp('Keyboard'), () => setKeyboard(value => !value), !state.controls)}
       {button(translateApp('Refresh'), () => viewer.current?.refresh(), unavailable)}
+      {conversationId && state.controls && button(translateApp('Stop task'), confirmStopTask)}
+      {showViewingMode && <Text accessibilityLiveRegion="polite" style={styles.message}>{translateApp('Viewing only')}</Text>}
     </View>}
     {(unavailable || !hasPixels || state.phase === 'attention') && <View pointerEvents="box-none" style={styles.messageWrap}>
-      <Text accessibilityLiveRegion="polite" style={styles.message}>{privacyProtected ? state.label : translateApp('Desktop snapshot protection is unavailable on this device.')}</Text>
-      {unavailable && <View style={styles.retryRow}>{button(translateApp('Retry'), () => { stop(); setReady(false); webView.current?.reload(); setState({ phase: 'connecting', label: translateApp('Connecting to the desktop…') }); setRetry(value => value + 1); })}{button(translateApp('Close desktop'), close)}</View>}
+      <Text accessibilityLiveRegion="polite" style={styles.message}>{state.taking
+        ? translateApp('Closing now may leave the control request unfinished.')
+        : privacyProtected ? state.label : translateApp('Desktop snapshot protection is unavailable on this device.')}</Text>
+      {unavailable && <View style={styles.retryRow}>{button(translateApp('Retry'), () => { stop(); setReady(false); webView.current?.reload(); setState({ phase: 'connecting', label: translateApp('Connecting to the desktop…') }); setRetry(value => value + 1); })}</View>}
     </View>}
     {keyboard && state.controls && <View style={[styles.keyboard, { backgroundColor: colors.card, bottom: Math.max(8, insets.bottom), left: Math.max(8, insets.left), right: Math.max(8, insets.right) }]}>
       {inputError && <Notice message={inputError} tone="error" />}
