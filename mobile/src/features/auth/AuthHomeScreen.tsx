@@ -45,7 +45,7 @@ import {
 } from "./socialCallback";
 import { socialProviders, type SocialProvider } from "../../lib/auth/socialProviders";
 import { capture } from "../../lib/telemetry";
-import { getFrontendUrl } from "../../lib/env";
+import { getFrontendUrl, NYXID_APP_SCHEME } from "../../lib/env";
 import { useAuthTheme } from "./useAuthTheme";
 import { AuthTextInput } from "./AuthTextInput";
 import type { ThemeColors } from "../../theme/mobileTheme";
@@ -306,19 +306,26 @@ export function AuthHomeScreen({ navigation }: Props) {
   );
 
   useEffect(() => {
-    void Linking.getInitialURL().then((url) => {
-      if (!url) return;
+    const handleUrl = (url: string) => {
+      if (NYXID_APP_SCHEME === "nyxid" && url === "nyxid://auth/registration-return") {
+        setRegistrationNotice(() => translateApp("Sign in with the email and password you registered."));
+        if (Platform.OS === "ios" && registrationLock.current) {
+          void WebBrowser.dismissBrowser().catch(() => {});
+        }
+        return;
+      }
       void handleSocialCallback(url);
+    };
+    void Linking.getInitialURL().then((url) => {
+      if (url && isMountedRef.current) handleUrl(url);
     });
 
-    const subscription = Linking.addEventListener("url", ({ url }) => {
-      void handleSocialCallback(url);
-    });
+    const subscription = Linking.addEventListener("url", ({ url }) => handleUrl(url));
 
     return () => {
       subscription.remove();
     };
-  }, [handleSocialCallback]);
+  }, [handleSocialCallback, setRegistrationNotice]);
 
   const startSocialLogin = async (provider: SocialProvider) => {
     if (socialLoginLock.current || emailLoginLock.current) {
@@ -483,12 +490,12 @@ export function AuthHomeScreen({ navigation }: Props) {
     setRegistrationPending(true);
     setRegistrationNotice(() =>
       translateApp(
-        "Complete registration on the NyxID website, then return here to sign in.",
+        "Complete registration on the NyxID website and follow any verification instructions. Then return here to sign in.",
       ),
     );
     try {
       const returned = await openWebsite(
-        accountWebUrl(getFrontendUrl(), "/register"),
+        accountWebUrl(getFrontendUrl(), NYXID_APP_SCHEME === "nyxid" ? "/register?from=mobile" : "/register"),
       );
       if (returned && current()) {
         setRegistrationNotice(() =>

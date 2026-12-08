@@ -291,6 +291,7 @@ pub mod raw_attachment_tool;
 pub mod rbac_helpers;
 pub mod rci_audit_service;
 pub(crate) mod record_field_service;
+pub(crate) mod registration_email;
 pub mod reporting_identity_service;
 pub mod resource_adapter;
 pub mod resource_request_proof;

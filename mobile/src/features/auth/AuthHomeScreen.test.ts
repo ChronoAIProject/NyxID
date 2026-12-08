@@ -214,7 +214,7 @@ function setup({
     "./socialCallback": socialCallback,
     "../../lib/auth/socialProviders": socialProviders,
     "../../lib/telemetry": { capture: () => {} },
-    "../../lib/env": { getFrontendUrl },
+    "../../lib/env": { getFrontendUrl, NYXID_APP_SCHEME: "nyxid" },
     "./useAuthTheme": { useAuthTheme: () => ({ colors }) },
     "./AuthTextInput": { AuthTextInput: "TextInput" },
     "./AuthSubmitButton": { AuthSubmitButton: "AuthSubmitButton" },
@@ -535,7 +535,7 @@ test("Create account opens the configured registration page only when registrati
   assert.equal(registration.props.style.minHeight, 44);
   registration.props.onPress();
   await screen.harness.settle();
-  assert.deepEqual(screen.registrationUrls, ["https://nyxid.example/register"]);
+  assert.deepEqual(screen.registrationUrls, ["https://nyxid.example/register?from=mobile"]);
   assert.equal(
     screen.sessions.length,
     0,
@@ -565,7 +565,7 @@ test("Android registration waits for the user to return and leaves sign-in to th
   assert.ok(registration);
   registration.props.onPress();
   await screen.harness.settle();
-  assert.deepEqual(screen.registrationUrls, ["https://nyxid.example/register"]);
+  assert.deepEqual(screen.registrationUrls, ["https://nyxid.example/register?from=mobile"]);
   screen.foreground();
   await screen.harness.settle();
   assert.match(textContent(screen.harness.value()), /Complete registration on the NyxID website/);
@@ -573,6 +573,18 @@ test("Android registration waits for the user to return and leaves sign-in to th
   screen.foreground();
   await screen.harness.settle();
   assert.match(textContent(screen.harness.value()), /Back from the NyxID website/);
+  assert.deepEqual(screen.sessions, []);
+  assert.deepEqual(screen.calls, []);
+});
+
+test("the registration return link shows sign-in guidance without creating a session", async (t) => {
+  const screen = setup();
+  t.after(screen.harness.unmount);
+  screen.openUrl("nyxid://auth/registration-return?token=fixture");
+  assert.doesNotMatch(textContent(screen.harness.value()), /Sign in with the email and password you registered/);
+
+  screen.openUrl("nyxid://auth/registration-return");
+  assert.match(textContent(screen.harness.value()), /Sign in with the email and password you registered/);
   assert.deepEqual(screen.sessions, []);
   assert.deepEqual(screen.calls, []);
 });
@@ -933,7 +945,7 @@ test("registration and waitlist callbacks resolve the domain after import and at
   )!;
   registration.props.onPress();
   await screen.harness.settle();
-  assert.deepEqual(screen.registrationUrls, ["https://nyxid.ai/register"]);
+  assert.deepEqual(screen.registrationUrls, ["https://nyxid.ai/register?from=mobile"]);
   screen.setOpenSocial(async () => ({
     type: "success",
     url: "nyxid://auth/social/callback?status=error&error=social_auth_registration_closed",
@@ -953,8 +965,8 @@ test("registration and waitlist callbacks resolve the domain after import and at
   waitlist.props.onPress();
   await screen.harness.settle();
   assert.deepEqual(screen.registrationUrls, [
-    "https://nyxid.ai/register",
-    "https://old.example/register",
+    "https://nyxid.ai/register?from=mobile",
+    "https://old.example/register?from=mobile",
   ]);
   assert.deepEqual(screen.waitlistUrls, [
     "https://nyxid.ai",

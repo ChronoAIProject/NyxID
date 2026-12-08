@@ -324,7 +324,7 @@ See also [API_DISCOVERY.md](./API_DISCOVERY.md) for the operator workflow around
 
 #### POST /api/v1/auth/register
 
-Create a new user account.
+Create a password account when `EMAIL_AUTH_ENABLED` is enabled. With SMTP delivery configured and `AUTO_VERIFY_EMAIL` disabled, a newly created account receives a verification link. Duplicate registrations and already-redeemed invite codes receive the same response shape and guidance as a new registration.
 
 **Auth:** None
 
@@ -335,6 +335,8 @@ Create a new user account.
 | `email`        | string | Yes      | Valid email address                       |
 | `password`     | string | Yes      | 8-128 characters                          |
 | `display_name` | string | No       | User display name                         |
+| `invite_code`  | string | Conditional | Required when the invitation-code feature flag is enabled |
+| `from_mobile`  | boolean | No | Adds an app-return action to the verification page for the standard NyxID app |
 
 ```json
 {
@@ -349,12 +351,14 @@ Create a new user account.
 ```json
 {
   "user_id": "550e8400-e29b-41d4-a716-446655440000",
-  "message": "Registration successful. Please verify your email."
+  "message": "If a new account was created, check your inbox for a verification link.",
+  "email_verification_enabled": true
 }
 ```
 
+`email_verification_enabled` describes the instance's verification delivery mode. Delivery runs after account creation and may fail independently of registration. When the field is false, sign-in guidance is returned.
+
 **Errors:**
-- `1004 conflict` -- Email already registered
 - `1008 validation_error` -- Invalid email format or password length
 
 **Example:**
@@ -817,7 +821,7 @@ Legacy first-party tokens without `sid` retain their existing compatibility beha
 
 #### POST /api/v1/auth/verify-email
 
-Verify a user's email address by redeeming a one-time registration token. Newly issued tokens expire after 24 hours. Each source IP may attempt verification five times per minute.
+Verify a user's email address by redeeming a one-time registration token. Newly issued tokens expire after 24 hours. Each source IP may attempt verification five times per minute. The verification link opens the frontend's `/verify-email` page. Confirming there sends the token to this endpoint. Sign-in remains a separate step using the ordinary browser or native session flow.
 
 **Auth:** None
 
@@ -842,8 +846,8 @@ Verify a user's email address by redeeming a one-time registration token. Newly 
 ```
 
 **Errors:**
-- `1000 bad_request` -- Missing or invalid token
-- `1003 not_found` -- Token not found or already used
+- `1000 bad_request` -- Invalid, expired or already-used token
+- `1005 rate_limited` -- Verification attempt budget exceeded
 
 **Example:**
 

@@ -2460,6 +2460,7 @@ async fn default_and_configured_signup_login_mfa_review_and_same_chat_confirmati
             peer,
             HeaderMap::new(),
             Json(RegisterRequest {
+                from_mobile: false,
                 email: email.clone(),
                 password: password.to_string(),
                 invite_code: Some(invite.code),

@@ -34,7 +34,7 @@ const SENSITIVE_PATH_PATTERNS: RegExp[] = [
   /^\/onboarding\/link(?:\/|$)/,
   /^\/connect\/bot\/[^/]+/,
   /^\/login\/(?:device|agent-key|code)(?:\/|$)/,
-  /\/verify-email\/[^/]+/,
+  /^\/verify-email(?:\/|$)/,
   /\/reset-password\/[^/]+/,
   /\/oauth\/callback/,
   /^\/channel-bots\/meta-callback(?:\/|$)/,

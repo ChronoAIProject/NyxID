@@ -149,7 +149,7 @@ The mobile app uses email/password login to obtain a JWT access token and refres
 
 ### Registration in the browser
 
-When email registration is enabled, **Create account** opens `/register` on the configured NyxID website. The app shows sign-in guidance when the browser closes on iOS or the app returns to the foreground from the browser on Android. The user signs in from the app to establish a native session.
+When email registration is enabled, **Create account** opens the registration page on the configured NyxID website. Follow the verification instructions when prompted. After confirming the email address, **Return to the NyxID app** opens builds that use the standard `nyxid` scheme on iOS and Android. Users can also return to the app manually, including in builds with a custom scheme. Sign in from the app with the registered credentials to establish a native session.
 
 ### Login
 
