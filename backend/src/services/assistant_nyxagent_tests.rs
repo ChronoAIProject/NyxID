@@ -1130,6 +1130,7 @@ fn recap_caps_each_activity_list_and_reserves_bounded_total_budget() {
                 retry_identity: None,
                 business_identity: None,
                 failure: None,
+                service_outcome: None,
                 machine: None,
                 id: i.to_string(),
                 digest: None,
@@ -1215,6 +1216,7 @@ fn recap_v2_keeps_action_status_and_attachment_checkpoint() {
             retry_identity: None,
             business_identity: None,
             failure: None,
+            service_outcome: None,
             machine: None,
             id: "a".into(),
             digest: None,
@@ -1291,6 +1293,7 @@ fn guest_recap_omits_owner_tool_metadata() {
             retry_identity: None,
             business_identity: None,
             failure: None,
+            service_outcome: None,
             machine: None,
             id: "owner-action".into(),
             digest: None,
@@ -1367,6 +1370,7 @@ fn retry_recap_lists_completed_activity_ids_for_no_duplicate_replay() {
             retry_identity: None,
             business_identity: None,
             failure: None,
+            service_outcome: None,
             machine: None,
             id: "activity-42".into(),
             digest: None,
@@ -1685,10 +1689,13 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         credential_api_key_id: "key".into(),
         message_count: 0,
         active_turn: Some(ActiveTurn {
+            supervisor_source: None,
+            supervisor_sends: Vec::new(),
             execution_permission_resume: false,
             background_refusal: None,
             execution_local_retirements: None,
             execution_local_only: false,
+
             group_task_source: None,
             restart_offer: None,
             restart_eligibility: None,
@@ -4894,7 +4901,10 @@ async fn turn_images_are_bounded_copied_to_the_reply_and_deleted_with_the_chat()
         read_attachment(&db, keys, &owner, &row.id, &reply.attachments[0].id)
             .await
             .unwrap();
-    assert_eq!((content_type.as_str(), bytes), ("image/png", png.clone()));
+    assert_eq!(
+        (content_type.as_str(), bytes.as_slice()),
+        ("image/png", png.as_slice())
+    );
     assert!(matches!(
         read_attachment(&db, keys, "someone-else", &row.id, &reply.attachments[0].id).await,
         Err(AppError::NotFound(_))
@@ -9674,4 +9684,182 @@ async fn checkpoint_scope_lookup_error_redacts_without_failing_or_scanning_messa
         0
     );
     db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn assigned_action_continuation_retains_only_the_live_unmixed_assignment() {
+    use crate::services::{
+        assistant_acknowledgement_service as acks, assistant_team_service as team,
+    };
+    for scenario in [
+        "assigned",
+        "matching_event",
+        "direct_message",
+        "mixed_event",
+        "unbound_event",
+        "missing_target",
+        "foreign_target",
+        "non_action",
+        "unassigned_card",
+    ] {
+        let db = connect_transaction_test_database("assigned_action_continuation").await;
+        ensure_indexes(&db).await.unwrap();
+        let owner = Uuid::new_v4().to_string();
+        db.collection(USERS)
+            .insert_one(test_user(&owner, UserType::Person))
+            .await
+            .unwrap();
+        let state = test_app_state(db.clone());
+        let keys = &state.encryption_keys;
+        let nyxbot = begin_turn(
+            &db,
+            &owner,
+            &request(None, "Coordinate the sheet edit"),
+            keys,
+        )
+        .await
+        .unwrap();
+        settle(&db, keys, &owner, &nyxbot, "Assigned", None).await;
+        let (_, specialist) = team::create_specialist(
+            &db,
+            keys,
+            &owner,
+            team::CreateRequest {
+                machines: None,
+                logins: None,
+                name: "accountant".into(),
+                description: "Edit the owner's sheet".into(),
+                display_name: None,
+                persona: None,
+                voice_instructions: None,
+                targets: Default::default(),
+                account_read: false,
+                specialty: None,
+                created_by: "user",
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut assignment = TurnStart::from(&request(
+            Some(&specialist.id),
+            "Set Acceptance!A1 to 42 and read it back",
+        ));
+        assignment.origin = TurnOrigin::Orchestrator;
+        assignment.report_to = Some(nyxbot.id.clone());
+        let assigned = begin_turn(&db, &owner, assignment, keys).await.unwrap();
+        settle(
+            &db,
+            keys,
+            &owner,
+            &assigned,
+            "Please allow the action",
+            None,
+        )
+        .await;
+        let card_id = Uuid::new_v4().to_string();
+        let mut card = doc! {
+            "_id":&card_id,"conversation_id":&specialist.id,"user_id":&owner,
+            "api_key_id":&assigned.credential_api_key_id,"kind":if scenario=="non_action" {"service"} else {"action"},
+            "summary":"Set Acceptance!A1 to 42","status":"allowed","decider":"user","decided_by":"user",
+            "routing":{"kind":"assigned","report_to":&nyxbot.id},
+            "created_at":bson::DateTime::now(),"expires_at":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::minutes(5)),
+        };
+        if scenario == "unassigned_card" {
+            card.remove("routing");
+        }
+        db.collection::<bson::Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
+            .insert_one(card)
+            .await
+            .unwrap();
+        match scenario {
+            "direct_message" => {
+                let direct = begin_turn(
+                    &db,
+                    &owner,
+                    &request(Some(&specialist.id), "This is unrelated direct work"),
+                    keys,
+                )
+                .await
+                .unwrap();
+                assert!(direct.report_to.is_none());
+                settle(&db, keys, &owner, &direct, "Direct reply", None).await;
+            }
+            "missing_target" => {
+                db.collection::<bson::Document>(CONVERSATIONS)
+                    .delete_one(doc! {"_id":&nyxbot.id})
+                    .await
+                    .unwrap();
+            }
+            "foreign_target" => {
+                db.collection::<bson::Document>(CONVERSATIONS)
+                    .update_one(
+                        doc! {"_id":&nyxbot.id},
+                        doc! {"$set":{"user_id":Uuid::new_v4().to_string()}},
+                    )
+                    .await
+                    .unwrap();
+            }
+            "matching_event" | "mixed_event" | "unbound_event" => {
+                let event = if scenario == "unbound_event" {
+                    team::event("permission_decided", "Legacy event".into(), None)
+                } else {
+                    team::bound_event(
+                        "permission_decided",
+                        "Decision".into(),
+                        None,
+                        Some(if scenario == "mixed_event" {
+                            "nyxa-other"
+                        } else {
+                            &nyxbot.id
+                        }),
+                    )
+                };
+                push_events(&db, &owner, &specialist.id, vec![event])
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let mut continuation = TurnStart::from(&request(
+            Some(&specialist.id),
+            "Continue the allowed action",
+        ));
+        continuation.acknowledgement_id = Some(card_id);
+        let resumed = begin_turn(&db, &owner, continuation, keys).await.unwrap();
+        let expected =
+            matches!(scenario, "assigned" | "matching_event").then_some(nyxbot.id.as_str());
+        let turn = resumed.active_turn.as_ref().unwrap();
+        assert_eq!(turn.origin, TurnOrigin::User);
+        assert_eq!(turn.report_to.as_deref(), expected, "{scenario}");
+        // Team restart Assignment explicitly accepts Orchestrator, not User.
+        assert!(
+            turn.restart_admission
+                .as_ref()
+                .is_none_or(|admission| admission.team_source.is_none())
+        );
+        let chat = acks::for_key(&db, &owner, Some(&resumed.credential_api_key_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chat.report_to.as_deref(), expected, "{scenario}");
+        settle(
+            &db,
+            keys,
+            &owner,
+            &resumed,
+            "Acceptance!A1 independently reads 42",
+            None,
+        )
+        .await;
+        assert_eq!(
+            newest_reply(&db, &owner, &specialist.id)
+                .await
+                .report_to
+                .as_deref(),
+            expected,
+            "{scenario}"
+        );
+        db.drop().await.unwrap();
+    }
 }

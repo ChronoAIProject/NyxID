@@ -840,13 +840,17 @@ arguments, summaries, secrets and ciphertext are excluded from audit data.
 History includes all pending and the last 20 decided records, exposing only
 `id,kind,status,summary,service_slug,service_name,tool_name,created_at,decided_at,
 expires_at`. The conversation index includes `pending_acknowledgements`. Pending
-cards appear at the transcript tail; expired cards stay visible and other decided cards become compact status lines at
+cards appear at the transcript tail; expired and cancelled cards stay visible at
+their creation position, and other decided cards become compact status lines at
 the request's timestamp. Allow/Deny are explicit human actions with a 750 ms
 minimum throttle. The selected history refreshes when the owner's live stream
 (`GET /assistant/nyxagent/live`, identifiers only) reports a change to it,
 including metadata-only `{"type":"approvals"}` events emitted when an approval
-request affecting the user is created or changes status (approved, rejected, or
-expired). If a live refresh arrives while a history read is already in flight,
+request affecting the user is created, changes status (approved, rejected,
+expired, or cancelled), or changes its owner-chat decision destination. Removing
+a proven-unsent v1 binding refreshes the open Approvals list and thread history;
+the event contains no binding, code or request payload. If a live refresh arrives
+while a history read is already in flight,
 the client schedules one follow-up refresh once that read settles so decided
 approvals do not stay stale; while
 that stream is open, the two-second poll (while a turn runs or a pending card
@@ -863,6 +867,15 @@ failure does not undo the accepted decision, report its write as failed, or keep
 other cards locked. Pre-decision history reads are invalidated before applying
 the response, and late responses cannot update a different conversation or
 account. Allow records permission; it does not report the action as completed.
+
+Web chat treats a pending approval whose deadline elapses as an expired receipt
+without changing its stored status on a history read. Expiry re-evaluates while
+the chat stays open and on focus. Cancelled and expired receipts stay at their
+creation position; completed or otherwise non-pending execution proposals do not
+remain in the pending tail. Legacy decisions refresh every review-card variant
+of that conversation history; execution-proposal state changes, including
+completion after permission is saved, also refresh it. Private v3 proposals
+appear through their conversation key without a proposal-specific URL parameter.
 
 The refusal tells the model to retry after approval, and NyxAgent cannot wait for
 the decision inside its own turn, so the turn that requested the card ends before
@@ -1104,12 +1117,16 @@ assigning NyxBot thread), wake-ups (`origin: event`) and channel messages
 `report_to` and `with_nyxbot` once at admission, inside `begin_turn`'s
 transaction: an `orchestrator` turn keeps its assigning thread only if every
 event drained into it is bound to that same target; an `event` turn takes the
-one target every drained event is bound to and is otherwise `None`; `user`,
+one target every drained event is bound to and is otherwise `None`. An assigned
+owner-decided action-card `user` continuation retains its target only under the
+live assignment, destination and unmixed-event checks in
+[orchestrator §8](09-nyxbot-orchestrator.md#8-permission-requests-specialist--nyxbot). Other `user`,
 `channel`, `trigger` and `group` turns are `None` (a group turn sets
 `with_nyxbot` when the owner's NyxBot is a current member of that personal
-group). Unbound, legacy or mixed events and `conversation.report_to` (still
-written for old readers, never read) never create involvement; steering
-continues the running turn and keeps its snapshot. A turn whose snapshot has
+group). Unbound, legacy or mixed events never create involvement.
+`conversation.report_to` narrows an assigned card continuation or fresh v3
+readback against superseded work; it never supplies assignment or execution
+authority by itself. Steering continues the running turn and keeps its snapshot. A turn whose snapshot has
 `report_to` reports there as a `subagent_settled` event when it settles; a
 direct chat does not wake NyxBot and is listed in its next turn's input context
 instead. A specialist's permission request exists only for an involved turn and
@@ -1231,7 +1248,12 @@ Acknowledgement DTO adds `decider`, `decided_by` and `reason`.
 `{id,content_type,size,label}` (see Tool images).
 
 `approvals` lists pending proxy approval requests raised by the chat's key:
-`{id,service_slug,service_name,summary,presentation?,approval_mode,agent_key_prefix,created_at,expires_at}`.
+`{id,service_slug,service_name,summary,presentation?,decision_destination?,approval_mode,agent_key_prefix,created_at,expires_at}`.
+The optional `decision_destination: originating_owner_chat` marks a request
+whose decision is bound to the verified original private NyxBot chat. Live cards
+show guidance without web decisions or a re-request control; terminal receipts
+retain their factual state. See
+[personal supervisor ledger-write review](09-nyxbot-orchestrator.md#personal-supervisor-ledger-write-review-2605).
 The optional `presentation` object (`{operation,target?,raw_request?,agent_note?}`)
 is computed on read by the server (never stored in MongoDB) from the matched
 `ServiceEndpoint` or embedded catalog specification and allowlisted decoded
@@ -1260,7 +1282,9 @@ per-request card. Grant-mode decisions can serve several connected callers.
 
 `activities` lists the tool calls the chat's key made during that turn, oldest
 first: `{id,label,status,started_at,ended_at}` with status `running`, `completed`
-or `error`. The upstream stream carries text only, so NyxID records activity at
+or `error`, plus optional metadata-only `failure`, `decision`, `machine`,
+`memory_recovery`, and `service_outcome` (see
+[Service tool outcomes](#service-tool-outcomes)). The upstream stream carries text only, so NyxID records activity at
 its own MCP boundary: every `tools/call` authenticated by a conversation key whose
 turn is live appends one entry (bounded to the newest 40, label capped at 120
 scalars) and settles it when the call returns; a non-2xx transport response marks
@@ -1507,8 +1531,14 @@ JSON text envelope with `ref`, zero-based `part`, `parts`, `total_bytes`, `conte
 until complete; an existing session can also wrap it in `nyx__call_tool` using
 `tool_name` and `arguments_json`. Concatenating decoded `content` in order, **without separators**,
 reproduces the full projected result byte-for-byte. Splits preserve UTF-8 and
-prefer a nearby newline; JSON is not reformatted. Both JSON escaping layers count
-toward the budget so NyxAgent's 10,000-character/byte cap does not elide the middle.
+prefer a nearby newline; JSON is not reformatted. Both JSON escaping layers and any `structuredContent.nyxid_service_outcome` count
+toward the 9,000-byte budget so NyxAgent's 10,000-character/byte cap does not elide
+the middle. `AssistantToolResult` retains optional `service_outcome` metadata outside
+`data_encrypted`, and `nyxid__read_tool_result` re-emits
+`structuredContent.nyxid_service_outcome` on part reads without changing `content`
+bytes or loop-guard progress digests. If retention fails or exceeds bounds, the
+`result_unavailable` notice preserves the wire `downstream_status` with
+`stage: "response_body"` and `error_code: "result_retention_unavailable"`.
 Google Docs `docs_get_document` (including `includeTabsContent=true`) and Drive
 `drive_export_file` with `mimeType=text/plain` use this same mechanism.
 
@@ -3087,6 +3117,53 @@ runs; ordinary model callbacks add neither an activity nor a presentation read.
 A WebSocket/CONNECT handshake alone does not confirm stream completion.
 
 Shared-recipient connection-consent steps use the same optional decision metadata, scoped to the acting person. Once, Always and a consumed consent mean allowed, not proven execution; revoked or missing evidence remains unavailable.
+
+### Service tool outcomes
+
+Service tool calls made with a chat credential record an optional, metadata-only
+`service_outcome` object (`{stage, downstream_status?, error_code?, operation?, connection_id?}`)
+on `TurnActivity`, `AssistantToolResult` (outside `data_encrypted`), and history
+`ActivityResponse` entries (`conversation.active_turn.activities` and
+`messages[].activities`).
+
+- `stage` is written through a closed eight-value enum stored as a string:
+  `downstream`, `response_body`, `policy_refusal`, `invalid_request`,
+  `connection_unavailable`, `transport_unreachable`, `transport_unknown`, and
+  `turn_stopped`.
+- `downstream_status` records only a received wire HTTP status line. Pre-dispatch
+  refusals, `AssistantPolicy` responses, and no-response transport errors always
+  omit `downstream_status`. Post-status body read, size, UTF-8, synthetic file
+  receipt, and retention failures use `stage: "response_body"` while preserving
+  the received wire `downstream_status`. An unconfirmed supervisor-write response
+  also uses `response_body` with `response_validation_failed`, retaining the
+  wire status even when a provider returns HTTP 200 without confirming the write.
+- `error_code` uses a closed server-owned allowlist. Downstream product codes are
+  parsed only from non-2xx, non-HTML JSON bodies of at most 64 KiB; unknown
+  provider codes yield no `error_code` while retaining `downstream_status`.
+- `operation` is the resolved published operation name (or `request` for generic
+  proxy tools), subject to credential-shaped redaction and the 120-scalar
+  activity-label cap.
+- `connection_id` is the exact `UserService._id` for user-managed connections. It
+  is omitted from both model-visible outcomes and stored activities/retained
+  results on personal channel guest and organization channel guest turns. For
+  other chat callers, it is included only when the same caller's
+  `nyx__search_tools` discovery chain would expose that connection's ID.
+- Model-visible delivery attaches `structuredContent.nyxid_service_outcome` on
+  MCP `CallToolResult` for chat callers only; non-chat MCP callers never receive
+  it. It is merged into one `structuredContent` object alongside
+  `nyxid_invocation_diagnostic` when both exist. `ToolResultDigest` is computed
+  before attaching `structuredContent`, and the outcome is never part of
+  `ToolResponse.text`, `content[0].text`, exact-approval receipt digests or retry
+  identity.
+- Credentials, identity/delegation assertions, request arguments, generic-proxy
+  paths, headers, response bodies, and arbitrary provider error text are never
+  recorded in `service_outcome`.
+- `turn_stopped` is recorded only when a call's own completion observes the stop;
+  turn settlement does not invent `service_outcome` for still-running activities.
+- All new fields are additive with serde defaults and omit-when-absent
+  serialization so old and new replicas interoperate safely; an older replica
+  that settles a turn may drop `service_outcome` from that turn's activities
+  without affecting behavior.
 
 ### Suggested setup and title language (#2312 / #2313)
 

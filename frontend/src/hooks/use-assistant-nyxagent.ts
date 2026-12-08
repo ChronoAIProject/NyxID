@@ -146,10 +146,11 @@ export function useNyxAgentAssistantChat({
       // directly) so a pending approval never misses its settlement poll.
       const oldestDeadline = Date.now() - 15_000;
       const hasPendingApproval = (
-        rows: readonly { readonly status?: string; readonly expires_at: string }[] | undefined,
+        rows: readonly { readonly status?: string; readonly expires_at: string; readonly execution_proposal?: { readonly state: string } | null }[] | undefined,
       ) =>
         rows?.some((row) => {
           if (row.status && row.status !== "pending") return false;
+          if (row.execution_proposal && row.execution_proposal.state !== "pending") return false;
           const deadline = Date.parse(row.expires_at);
           return !Number.isFinite(deadline) || deadline >= oldestDeadline;
         }) ?? false;
@@ -314,7 +315,8 @@ export function useNyxAgentAssistantChat({
           const status =
             result.status === "approved" ||
             result.status === "rejected" ||
-            result.status === "expired"
+            result.status === "expired" ||
+            result.status === "cancelled"
               ? result.status
               : approved
                 ? "approved"
@@ -324,7 +326,7 @@ export function useNyxAgentAssistantChat({
       } finally {
         await queryClient.invalidateQueries({
           queryKey: nyxBotQueryKeys.history(userId, selectedConversationId),
-        });
+        }, { cancelRefetch: false });
       }
     },
     [submitApprovalDecision, queryClient, selectedConversationId, userId],

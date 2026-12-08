@@ -305,6 +305,7 @@ mod service_display;
 pub mod service_endpoint_service;
 pub mod service_pool_health_service;
 pub mod service_pool_service;
+pub mod service_tool_outcome;
 pub mod shared_agent_consent;
 pub mod shared_agent_service;
 pub(crate) mod shared_agent_transport;
@@ -318,6 +319,7 @@ pub mod staging_qr;
 mod startup_seed_service;
 #[cfg(test)]
 mod startup_seed_tests;
+pub(crate) mod supervisor_write;
 pub mod telegram_formatting;
 pub(crate) mod telegram_media_notice;
 pub mod telegram_new_admin;
@@ -429,17 +431,6 @@ pub mod machine_update_service;
 pub mod saved_login_service;
 
 pub mod machine_setup_service;
-pub mod remote_machine_adapter;
-pub mod remote_machine_bootstrap;
-pub mod remote_machine_bootstrap_verifier;
-pub mod remote_machine_controller_health;
-// Deferred signed-provider contracts are exercised by fixtures only.
-#[cfg(test)]
-pub mod remote_machine_fence;
-mod remote_machine_kubernetes_auth;
-pub mod remote_machine_kubernetes_identity;
-pub mod remote_machine_runtime;
-pub mod remote_machine_usage;
 
 #[cfg(test)]
 pub(crate) mod machine_integration_tests;
@@ -487,13 +478,6 @@ pub mod assistant_voice;
 mod org_group_tests;
 
 pub mod machine_access_service;
-pub mod remote_machine_configuration;
-pub mod remote_machine_operation_service;
-#[cfg(test)]
-mod remote_machine_operation_tests;
-pub mod remote_machine_service;
-#[cfg(test)]
-mod remote_machine_service_tests;
 pub mod voice;
 
 #[cfg(test)]
@@ -520,22 +504,7 @@ pub mod machine_oauth_consent_service;
 pub mod machine_external_grant_service;
 pub mod machine_external_service;
 
-pub mod remote_machine_create_recovery;
-pub mod remote_machine_delete_recovery;
-pub mod remote_machine_delete_retry;
-pub mod remote_machine_events;
-pub mod remote_machine_manager;
-pub mod remote_machine_native;
-
-#[cfg(test)]
-pub mod remote_machine_provider;
-
-pub mod remote_machine_quota;
-
-pub mod remote_machine_storage_telemetry;
-
 pub mod platform_provisioning_service;
-pub mod remote_machine_reclamation;
 
 pub mod platform_inference_service;
 

@@ -1,10 +1,14 @@
+#[cfg(test)]
 use chrono::{DateTime, Utc};
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
 use super::bson_datetime;
 
 pub const COLLECTION_NAME: &str = "machine_free_slots";
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FreeSlotState {
@@ -14,6 +18,7 @@ pub enum FreeSlotState {
     Released,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MachineFreeSlot {
     #[serde(rename = "_id")]

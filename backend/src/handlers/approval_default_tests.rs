@@ -99,7 +99,7 @@ impl Fixture {
             &self.service.id,
             path,
             request,
-            vec![],
+            vec![].into(),
             &mut String::new(),
         ))
         .await

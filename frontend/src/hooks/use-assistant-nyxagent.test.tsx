@@ -1483,3 +1483,16 @@ it("2345 malformed history is friendly and refresh clears the query error", asyn
   await waitFor(() => expect(result.current.error).toBeUndefined());
   expect(result.current.conversation?.id).toBe(id);
 });
+
+
+it("invalidates every review-card history variant after a legacy approval", async () => {
+  const { api } = await import("@/lib/api-client");
+  vi.spyOn(api, "post").mockResolvedValue({ status: "approved" });
+  const { result, rerender, unmount } = renderHook(({ card }) => useNyxAgentAssistantChat({ selectedConversationId: id, reviewCardId: card, onConversationAdopted: vi.fn() }), { wrapper, initialProps: { card: "first-card" } });
+  await waitFor(() => expect(result.current.conversation?.id).toBe(id));
+  const invalidate = vi.spyOn(client, "invalidateQueries");
+  rerender({ card: "second-card" });
+  await act(async () => { await result.current.decideApproval("request", true); });
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: nyxBotQueryKeys.history("owner", id) }, { cancelRefetch: false });
+  unmount();
+});

@@ -160,7 +160,7 @@ pub async fn thread_image(
         uploads::byte_budget::reserve(crate::services::attachment_extraction::MAX_BYTES).await?;
     let (mime, bytes) =
         uploads::chat_bytes(&state.db, &state.encryption_keys, chat, &id, true).await?;
-    let mut response = content(mime, Vec::new())?;
+    let mut response = content(mime, zeroize::Zeroizing::new(Vec::new()))?;
     *response.body_mut() = Body::from(bytes::Bytes::from_owner(ReservedContent {
         bytes,
         _reservation: reservation,
@@ -169,7 +169,7 @@ pub async fn thread_image(
 }
 
 struct ReservedContent {
-    bytes: Vec<u8>,
+    bytes: zeroize::Zeroizing<Vec<u8>>,
     _reservation: uploads::byte_budget::ByteReservation,
 }
 impl AsRef<[u8]> for ReservedContent {
@@ -178,8 +178,8 @@ impl AsRef<[u8]> for ReservedContent {
     }
 }
 
-fn content(mime: String, bytes: Vec<u8>) -> AppResult<Response> {
-    let mut response = bytes.into_response();
+fn content(mime: String, bytes: zeroize::Zeroizing<Vec<u8>>) -> AppResult<Response> {
+    let mut response = bytes::Bytes::from_owner(bytes).into_response();
     for (key, value) in [
         ("content-type", mime.as_str()),
         ("cache-control", "private, no-store"),

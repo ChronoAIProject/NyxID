@@ -161,12 +161,12 @@ pub(crate) async fn bytes(
     keys: &EncryptionKeys,
     chat: &ChatAuthority,
     id: &str,
-) -> AppResult<(String, Vec<u8>)> {
+) -> AppResult<(String, zeroize::Zeroizing<Vec<u8>>)> {
     let page = for_chat(db, chat, id).await?;
     let owned_path = path(&page);
     let path: Vec<&str> = owned_path.iter().map(String::as_str).collect();
     let context = RecordContext::new(COLLECTION_NAME, &page.id, &page.user_id, &path)?;
-    let mut bytes = crate::crypto::record_field::decrypt_context(
+    let bytes = crate::crypto::record_field::decrypt_context(
         keys,
         &context,
         page.secret_context_versions.get("data_encrypted").copied(),
@@ -178,7 +178,7 @@ pub(crate) async fn bytes(
     }
     for_chat(db, chat, id).await?;
     super::super::assistant_platform_model::record_image_read(db, chat, id, &bytes).await?;
-    Ok((page.content_type, std::mem::take(&mut *bytes)))
+    Ok((page.content_type, bytes))
 }
 
 fn metadata(page: &PdfPage) -> TurnAttachment {

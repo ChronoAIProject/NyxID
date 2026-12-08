@@ -466,6 +466,10 @@ impl PublicationDispatch {
 }
 
 #[async_trait::async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait OrnnReader: Sync {
     /// Owner/bound readers use the acting person's live identity, never a shared
     /// master credential. The public catalog reader is the anonymous exception:

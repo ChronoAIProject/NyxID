@@ -448,8 +448,7 @@ pub(crate) async fn materialize(
         .ok_or_else(attachments::refused)?;
     let reservation = uploads::byte_budget::reserve(size).await?;
     let snapshot = metadata_identity(db, id).await?;
-    let bytes =
-        zeroize::Zeroizing::new(uploads::file_egress_bytes(db, keys, chat, &attachment).await?);
+    let bytes = uploads::file_egress_bytes(db, keys, chat, &attachment).await?;
     if bytes.is_empty() || snapshot != metadata_identity(db, id).await? {
         return Err(attachments::refused());
     }

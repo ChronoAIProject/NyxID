@@ -8,7 +8,8 @@ import { translateErrorMessage } from "@/lib/error-messages";
 import { ApiError } from "@/lib/api-client";
 import { Label } from "@/components/ui/label";
 import { formatExactCredits, legacyCredits, hasCredits } from "@/lib/credits";
-import { useState } from "react";
+import { useState, type RefObject } from "react";
+import { canRestoreFocus, restorePanelFocus } from "@/lib/assistant/panel-focus";
 import { FundingLinkPanel, TransferForm } from "./billing-org-funding";
 import { ExternalLink, Plus } from "lucide-react";
 import {
@@ -58,6 +59,8 @@ interface BillingWalletActionsProps {
   /** Controls the Add credits dialog when set (e.g. a top-up deep link). */
   readonly topUpOpen?: boolean;
   readonly onTopUpOpenChange?: (open: boolean) => void;
+  /** Explicit invoker when a detail-page button opens the controlled dialog. */
+  readonly topUpInvokerRef?: RefObject<HTMLElement | null>;
 }
 
 /** Existing checkout and provisioning controls, shared by the balance summary. */
@@ -79,6 +82,7 @@ export function BillingWalletActions({
   topUpPending,
   topUpOpen,
   onTopUpOpenChange,
+  topUpInvokerRef,
 }: BillingWalletActionsProps) {
   useUiTranslation();
   if (loading)
@@ -135,6 +139,7 @@ export function BillingWalletActions({
       onTopUp={onTopUp}
       open={topUpOpen}
       onOpenChange={onTopUpOpenChange}
+      invokerRef={topUpInvokerRef}
     />
   );
 }
@@ -249,6 +254,7 @@ function AddCreditsDialog({
   onTopUp,
   open: controlledOpen,
   onOpenChange,
+  invokerRef,
 }: {
   readonly ownerId?: string;
   readonly fundingOrgId?: string;
@@ -259,6 +265,7 @@ function AddCreditsDialog({
   readonly onTopUp: (amountCredits: number) => Promise<void>;
   readonly open?: boolean;
   readonly onOpenChange?: (open: boolean) => void;
+  readonly invokerRef?: RefObject<HTMLElement | null>;
 }) {
   useUiTranslation();
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
@@ -270,7 +277,9 @@ function AddCreditsDialog({
     onOpenChange?.(next);
   };
   const trigger = (
-    <Button variant="primary" disabled={!billingReady || pending}>
+    <Button variant="primary" disabled={!billingReady || pending} onClick={() => {
+      if (invokerRef) invokerRef.current = null;
+    }}>
       <ButtonIcon variant="primary">
         <Plus className="h-3 w-3" />
       </ButtonIcon>{translateUi(BILLING_FIELD_LABELS.addCredits)}</Button>
@@ -290,7 +299,19 @@ function AddCreditsDialog({
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>{trigger}</DialogTrigger>
-      <DialogContent className="sm:max-w-[420px]">
+      <DialogContent
+        className="sm:max-w-[420px]"
+        onCloseAutoFocus={(event) => {
+          // The registered summary trigger can be hidden behind a detail page.
+          // Consume its explicit invoker after the modal releases its focus trap.
+          const target = invokerRef?.current;
+          if (invokerRef) invokerRef.current = null;
+          if (canRestoreFocus(target)) {
+            event.preventDefault();
+            restorePanelFocus(target);
+          }
+        }}
+      >
         {mode !== "buy" && <DialogHeader>
           <DialogTitle>{mode === "transfer" ? translateUi("Transfer my credits") : translateUi("Link funding")}</DialogTitle>
           <DialogDescription>{mode === "transfer" ? translateUi("Contribute available personal credits to this organization.") : translateUi("Authorize bounded automatic contributions to the organization.")}</DialogDescription>

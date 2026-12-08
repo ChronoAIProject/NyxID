@@ -9703,60 +9703,13 @@ turns with the flag enabled. Upgrade all replicas before enabling the flag.
 
 ## Remote Machines
 
-Owner routes require a first-party human session; API-key, service-account,
-delegated and relay credentials are rejected. Quote, create, resume and rekey
-also require the `experimental:remote-machines` flag and a ready platform
-configuration (see [ENV.md](ENV.md#remote-machine-runtime-funding-and-bootstrap-verification));
-pause and delete do not. A create, resume or rekey whose exact request was
-already accepted (same idempotency key and body) can be recovered while platform
-probes are unavailable; the flag check still applies.
-
-Create always requires an `Idempotency-Key` and the current policy
-acknowledgements (`policy_version`, `data_policy_version`,
-`acknowledge_shared_environment`). A free-slot create (`free_slot: true`) needs
-nothing more. A paid create or resume additionally requires an accepted
-`quote_id` and `accept_account_balance: true`.
-Request and response fields, profile/rate rules, bounded reads and deletion are
-specified in
-[Remote Machine source recovery and owner read contracts](REMOTE_NYX_MACHINE_FINAL_READ_CONTRACTS.md).
+Hosted Remote Machines are retired. Only the mobile compatibility list route
+remains mounted so released mobile clients do not error on boot; every other
+hosted Remote Machine and runtime-billing route is absent.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/v1/remote-machine-entitlement` | Entitlement and advisory billing preflight for a profile. |
-| POST | `/api/v1/remote-machine-quotes` | Quote a new Machine or the resume of an existing one. |
-| GET | `/api/v1/remote-machines` | Owner Machines, cursor-paged; `include_deleted=true` adds retained records. |
-| POST | `/api/v1/remote-machines` | Create a Machine: free slot, or paid from an accepted quote (`Idempotency-Key` required; see above). |
-| GET | `/api/v1/remote-machines/{machine_id}` | Machine detail. |
-| DELETE | `/api/v1/remote-machines/{machine_id}` | Delete the Machine and its workspace (`Idempotency-Key` required). |
-| POST | `/api/v1/remote-machines/{machine_id}/actions` | Owner lifecycle action: `pause`, `resume`, `rekey` or `delete` (`Idempotency-Key` required). |
-| POST | `/api/v1/remote-machines/{machine_id}/rekey` | Fenced owner-authorized credential recovery (`Idempotency-Key` required). |
-| GET | `/api/v1/remote-machines/{machine_id}/events` | Lifecycle events, `(created_at, _id)` seek cursor. |
-| GET | `/api/v1/remote-machines/{machine_id}/operations` | Lifecycle operations for the Machine. |
-| GET | `/api/v1/remote-machine-operations/{operation_id}` | One lifecycle operation. |
-| POST | `/api/v1/remote-machine-operations/{operation_id}/retry-delete` | Retry a failed deletion (`Idempotency-Key` required). |
-| GET | `/api/v1/remote-machines/{machine_id}/billing` | Runtime billing detail (optional `run_id`, `offset`). |
-| GET | `/api/v1/remote-machines/{machine_id}/billing/runs` | Funded runtime runs. |
-| GET | `/api/v1/remote-machines/{machine_id}/usage` | Storage usage observations. |
-| GET | `/api/v1/remote-machines/{machine_id}/jobs` | External execution jobs on this Machine. |
-| GET | `/api/v1/remote-machines/{machine_id}/jobs/{job_id}/output` | Job output. |
-| POST | `/api/v1/remote-machines/{machine_id}/jobs/{job_id}/cancel` | Cancel a job. |
-| GET | `/api/v1/remote-machines/{machine_id}/grants` | External execution grants for this Machine. |
-| POST | `/api/v1/remote-machines/{machine_id}/confirmations/{id}/decision` | Decide a pending execution confirmation bound to this Machine. |
-
-Admin routes require a first-party human admin or operator for reads and an
-admin for writes; runtime rate writes also require the flag for the acting admin.
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| GET | `/api/v1/admin/remote-machines/platform` | Platform configuration, controller health and investigations. |
-| GET | `/api/v1/admin/billing/runtime` | Runtime rates and their synchronization state. |
-| POST | `/api/v1/admin/billing/runtime/rates` | Stage a runtime rate. |
-| POST | `/api/v1/admin/billing/runtime/rates/{id}/resync` | Retry rate synchronization. |
-| POST | `/api/v1/admin/billing/runtime/rates/{id}/retire` | Retire a rate. |
-
-The managed workload calls `POST /api/v1/machines/managed/prepare` and
-`POST /api/v1/machines/managed/bootstrap` without a user credential; they accept
-only workload authentication (72 KiB body limit).
+| GET | `/api/v1/remote-machines` | First-party human session only. Always returns `200 {"machines":[],"next_cursor":null}` (query parameters are ignored). |
 
 ## NyxBot CMA Sandbox management scope
 
@@ -10046,6 +9999,15 @@ It includes that acknowledgement in the history response even when the card is
 outside the normal recent-card window. The caller must have access to the
 conversation, and the selected card must belong to that same authorized
 conversation. Omitting `card` preserves the existing history request behavior.
+
+History `activities[]` entries (on both `conversation.active_turn.activities`
+and `messages[].activities`) include an optional, additive metadata-only
+`service_outcome` object (`{stage, downstream_status?, error_code?, operation?, connection_id?}`)
+for service tool calls. `connection_id` is omitted on personal and organization
+channel guest turns and otherwise included only when the caller's
+`nyx__search_tools` would show that connection's ID. See
+[Service tool outcomes](chat/08-nyxagent-engine.md#service-tool-outcomes) and
+[Activity history compatibility](chat/activity-history-compat.md).
 
 Authored skill tool results and proposal listings include `review_url`, an
 absolute link to `/assistant?c={conversation_id}&card={acknowledgement_id}`.

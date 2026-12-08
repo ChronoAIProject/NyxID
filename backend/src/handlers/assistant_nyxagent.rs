@@ -119,6 +119,33 @@ struct MemoryRecoveryResponse {
 }
 
 #[derive(Serialize)]
+pub struct ServiceToolOutcomeResponse {
+    stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    downstream_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection_id: Option<String>,
+}
+
+impl From<crate::models::assistant_conversation::ServiceToolOutcome>
+    for ServiceToolOutcomeResponse
+{
+    fn from(row: crate::models::assistant_conversation::ServiceToolOutcome) -> Self {
+        Self {
+            stage: row.stage,
+            downstream_status: row.downstream_status,
+            error_code: row.error_code,
+            operation: row.operation,
+            connection_id: row.connection_id,
+        }
+    }
+}
+
+#[derive(Serialize)]
 pub struct ActivityResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<ActivityDecisionResponse>,
@@ -130,6 +157,8 @@ pub struct ActivityResponse {
     ended_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<crate::models::assistant_conversation::ActivityFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_outcome: Option<ServiceToolOutcomeResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_recovery: Option<MemoryRecoveryResponse>,
 }
@@ -148,6 +177,7 @@ impl From<crate::models::assistant_conversation::TurnActivity> for ActivityRespo
             started_at: row.started_at,
             ended_at: row.ended_at,
             failure: row.failure,
+            service_outcome: row.service_outcome.map(Into::into),
             memory_recovery: row
                 .memory_recovery
                 .filter(|part| !part.unlinked)
@@ -1146,6 +1176,8 @@ pub struct CmaOperationResponse {
 }
 #[derive(Clone, Serialize)]
 pub struct ChatApprovalResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision_destination: Option<crate::services::approval_service::DecisionDestination>,
     execution_proposal:
         Option<crate::services::execution_permission_dispatch::proposals::ProposalView>,
     status: String,
@@ -1164,6 +1196,7 @@ pub struct ChatApprovalResponse {
 impl From<engine::ChatApproval> for ChatApprovalResponse {
     fn from(row: engine::ChatApproval) -> Self {
         Self {
+            decision_destination: row.decision_destination,
             execution_proposal: row.execution_proposal,
             status: row.status,
             review_path: row.review_path,
@@ -1599,7 +1632,7 @@ pub async fn attachment(
         engine::AttachmentRead::Legacy(kind, bytes) => (kind, bytes),
         engine::AttachmentRead::Generated(read) => return generated_response(read),
     };
-    let mut response = bytes.into_response();
+    let mut response = bytes::Bytes::from_owner(bytes).into_response();
     let headers = response.headers_mut();
     for (name, value) in [
         ("content-type", content_type.as_str()),
@@ -2645,7 +2678,11 @@ async fn proxy_raw(
             .extensions_mut()
             .insert(super::proxy::NyxAgentAdmission);
     }
-    let mut headers = vec![("authorization".into(), format!("Bearer {}", raw_key))];
+    let mut headers = crate::models::default_request_header::SecretHeaders::default();
+    headers.push_secret((
+        "authorization".into(),
+        nyxid_service_adapters::SecretText::concat(&["Bearer ", raw_key]).into_zeroizing(),
+    ));
     if let Some(turn_id) = turn_id {
         headers.push(("idempotency-key".into(), turn_id.into()));
     }
@@ -2701,6 +2738,8 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
         if row.user_id != self.auth.user_id.to_string() {
             return Err(AppError::AssistantTurnRequired);
         }
+        crate::services::supervisor_write::restore_resume_source(&self.state.db, row, &resume)
+            .await?;
         let key = self
             .state
             .db

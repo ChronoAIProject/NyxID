@@ -101,7 +101,7 @@ it("keeps wide account requests behind their first category visit, with Profile 
 it("keeps billing requests lazy and does not refetch when moving among retained pages", async () => {
   const { go, requests } = await open("billing");
   const stages: Record<string, string[]> = { root: requests.splice(0).sort() };
-  for (const section of captureBase ? ["usage", "billing"] : ["billing/topup", "billing/benefits", "billing/bill", "billing/machines", "billing/activity", "usage", "usage/charts", "usage/explorer"]) {
+  for (const section of captureBase ? ["usage", "billing"] : ["billing/topup", "billing/benefits", "billing/bill", "billing/activity", "usage", "usage/charts", "usage/explorer"]) {
     await go(section); stages[section] = requests.splice(0).sort();
   }
   if (captureBase) await record("billing-requests", stages);
@@ -131,14 +131,9 @@ it("preserves every base billing label and figure exactly once across the focuse
     }
     await settle();
   };
-  const machine = async () => {
-    await user.click(screen.getByRole("button", { name: "Review machine runtime" })); await settle();
-    await user.click(screen.getByRole("combobox", { name: "Machine runtime billing selection" }));
-    await user.click(await screen.findByRole("option", { name: /machine-1/ })); await settle();
-  };
   if (captureBase) {
     await user.click(screen.getByRole("button", { name: "View breakdown" }));
-    await machine(); await expand(); collect();
+    await expand(); collect();
     // The old benefits region is shared above both tabs; collect it only once.
     await go("usage"); await expand();
     const benefits = document.querySelector<HTMLElement>(".benefits-container")!; benefits.hidden = true;
@@ -147,8 +142,8 @@ it("preserves every base billing label and figure exactly once across the focuse
   } else {
     collect();
     const compact = document.querySelector('[data-usage-summary="compact"]')!.cloneNode(true) as HTMLElement;
-    for (const section of ["billing/topup", "billing/benefits", "billing/bill", "billing/machines", "billing/activity", "usage", "usage/charts", "usage/explorer"]) {
-      await go(section); if (section === "billing/machines") await machine(); await expand();
+    for (const section of ["billing/topup", "billing/benefits", "billing/bill", "billing/activity", "usage", "usage/charts", "usage/explorer"]) {
+      await go(section); await expand();
       const benefits = document.querySelector<HTMLElement>(".benefits-container");
       if (section === "usage" && benefits) benefits.hidden = true;
       collect();
