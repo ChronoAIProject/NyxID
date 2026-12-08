@@ -108,6 +108,8 @@ values. They configure the public landing's app and API destinations together;
 both unset hides that section. See [catalog listing and launch](SKILL_TEMPLATES.md#listing-and-launch-fence)
 for origin validation, anonymous fetch bounds, CORS and cache behavior. Add the
 public site's exact origin to the backend's existing `CORS_ALLOWED_ORIGINS`.
+The dev image workflow supplies both build arguments as `https://staging.nyxid.ai`
+for the frontend image; staging serves the app and public catalog API on that origin.
 
 ## Request-bound resource reads
 

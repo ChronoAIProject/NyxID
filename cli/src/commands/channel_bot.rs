@@ -500,16 +500,7 @@ pub async fn run(command: ChannelBotCommands) -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&result)?);
                 }
                 OutputFormat::Table => {
-                    let id = result["id"].as_str().unwrap_or("-");
-                    let username = result["platform_bot_username"].as_str().unwrap_or("-");
-                    let status = result["status"].as_str().unwrap_or("-");
-
-                    eprintln!("Bot registered.");
-                    eprintln!();
-                    eprintln!("ID:       {id}");
-                    eprintln!("Platform: {platform}");
-                    eprintln!("Username: {username}");
-                    eprintln!("Status:   {status}");
+                    write_register_summary(&mut std::io::stderr(), &platform, &result)?;
                     print_webhook_setup(&result);
                     print_permission_block(&result);
                 }
@@ -1269,6 +1260,27 @@ fn env_secret(var: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Human-readable registration summary for `channel-bot register`.
+fn write_register_summary(out: &mut dyn Write, platform: &str, result: &Value) -> Result<()> {
+    let id = result["id"].as_str().unwrap_or("-");
+    let username = result["platform_bot_username"].as_str().unwrap_or("-");
+    let status = result["status"].as_str().unwrap_or("-");
+    writeln!(out, "Bot registered.")?;
+    writeln!(out)?;
+    writeln!(out, "ID:       {id}")?;
+    writeln!(out, "Platform: {platform}")?;
+    writeln!(out, "Username: {username}")?;
+    writeln!(out, "Status:   {status}")?;
+    if let Some(warning) = result["setup_warning"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+    {
+        writeln!(out)?;
+        writeln!(out, "Warning:  {warning}")?;
+    }
+    Ok(())
+}
+
 /// Human-readable channel health, shared by `channel-bot show` and `health`.
 fn write_health_lines(out: &mut dyn Write, health: &Value) -> Result<()> {
     let text = |value: &Value| value.as_str().unwrap_or("-").to_string();
@@ -1394,6 +1406,35 @@ Action:             wait_rate_limit: X rate-limited the last reply. Later replie
             out.contains("Action:             reconnect: Reconnect.\n"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn register_3176_prints_setup_warning_when_api_returns_one() {
+        let with_warning = serde_json::json!({
+            "id": "bot-1",
+            "platform_bot_username": "discord_bot",
+            "status": "pending_webhook",
+            "setup_warning": "Message Content Intent is off for this Discord application. For bot chat, open Discord Developer Portal > Bot > Privileged Gateway Intents, enable Message Content Intent and save your changes. Verified apps need Discord approval."
+        });
+        let mut out = Vec::new();
+        super::write_register_summary(&mut out, "discord", &with_warning).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("Warning:"), "{rendered}");
+        assert!(
+            rendered.contains("Message Content Intent")
+                && rendered.contains("Discord Developer Portal > Bot > Privileged Gateway Intents"),
+            "{rendered}"
+        );
+
+        let without_warning = serde_json::json!({
+            "id": "bot-2",
+            "platform_bot_username": "discord_bot",
+            "status": "pending_webhook",
+        });
+        let mut out = Vec::new();
+        super::write_register_summary(&mut out, "discord", &without_warning).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains("Warning:"), "{rendered}");
     }
 
     #[tokio::test]

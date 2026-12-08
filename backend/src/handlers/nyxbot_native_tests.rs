@@ -2806,6 +2806,192 @@ async fn native_discord_notification_edits_reactions_and_controls_are_silent() {
     state.db.drop().await.unwrap();
 }
 
+async fn assert_cma_notification_completion(
+    state: &AppState,
+    row: &NyxbotChannel,
+    key: &str,
+    command: &Value,
+    idempotency: &str,
+) -> String {
+    let response = respond(state, key, command, idempotency).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let id = response.headers()["x-cma-response-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(!id.is_empty());
+    let wire = body_text(response).await;
+    // frames() intentionally reads only data: lines. Check SSE fields directly.
+    let prefix = wire.split("\n\n").next().unwrap();
+    assert!(prefix.lines().any(|line| line == "id: 0"));
+    assert!(prefix.lines().any(|line| line == "event: response.created"));
+    let all = frames(&wire);
+    let first = &all[0];
+    assert_eq!(first["type"], "response.created");
+    assert_eq!(first["sequence_number"], 0);
+    assert_eq!(first["response"]["status"], "queued");
+    assert_eq!(first["response"]["id"], id);
+    assert_eq!(first["response"]["metadata"], command["metadata"]);
+    assert!(
+        first["response"]["conversation"]["id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    let complete = all.last().unwrap();
+    assert_eq!(complete["type"], "response.completed");
+    assert_eq!(complete["response"]["id"], id);
+    assert_eq!(complete["response"]["output"], json!([]));
+    let replay = respond(state, key, command, idempotency).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.headers()["x-cma-response-id"], id);
+    assert_eq!(frames(&body_text(replay).await), all);
+    let snapshot =
+        native_responses::snapshot(State(state.clone()), Path(id.clone()), bearer(key)).await;
+    assert_eq!(snapshot.status(), StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body_text(snapshot).await).unwrap(),
+        complete["response"]
+    );
+    let event = state.db.collection::<NyxbotEvent>(EVENTS)
+        .find_one(doc! {"channel_id":&row.id,"event_id":command["event_context"]["activity"]["event_id"].as_str().unwrap()})
+        .await.unwrap().unwrap();
+    assert_eq!(event.status, "silent");
+    assert!(event.turn_id.is_none() && event.conversation_id.is_none());
+    assert!(event.delivery.is_none());
+    assert_eq!(event.partition, command["conversation"].as_str().unwrap());
+    assert_eq!(
+        event.source_media_declared,
+        Some(
+            command["event_context"]["activity"]["kind"]["attachments"]
+                .as_array()
+                .unwrap()
+                .len()
+        )
+    );
+    // An empty namespace also rules out a pending claim on any affected original.
+    assert_eq!(
+        state
+            .db
+            .collection::<bson::Document>(crate::models::coordination::EVENT_DEDUP_COLLECTION_NAME)
+            .count_documents(doc! {"namespace":"discord-inbound"})
+            .await
+            .unwrap(),
+        0
+    );
+    id
+}
+
+#[tokio::test]
+async fn native_discord_notification_cma_thread_bulk_delete_and_edit_attachment_shapes() {
+    Box::pin(cma_thread_bulk_delete_and_edit_attachment_shapes()).await;
+}
+
+async fn cma_thread_bulk_delete_and_edit_attachment_shapes() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let (state, calls, server) = setup("cma_notification_shapes").await;
+    let (row, key) = native_channel(&state).await;
+    let discord = MockServer::start().await;
+    let gateway = MockServer::start().await;
+    register_mock_gateway(&state, &gateway).await;
+    crate::services::nyxbot_gateway_source::TEST_DISCORD_BASES
+        .lock()
+        .unwrap()
+        .insert(row.channel_bot_id.clone(), discord.uri());
+    let _guard = NativeDiscordFixtureGuard(row.channel_bot_id.clone());
+    // CMA 7167721a discord/{normalize.rs:177,thread_context.rs:88-115,
+    // message_event.rs:89-207}: thread channels use conversation.thread_id;
+    // native Discord omits activity.thread, and deletions omit ce.time.
+    let mut thread_delete = deletion(&row, "501", "7");
+    let activity = &mut thread_delete["event_context"]["activity"];
+    activity["conversation"] = json!({"kind":"group","id":"201","thread_id":"201"});
+    activity["routing"] = json!({"source_id":"discord","resolution":"default",
+        "targets":[{"id":"default","name":"default"}]});
+    activity["kind"]["attachments"] = json!([]);
+    assert!(activity.get("thread").is_none());
+    assert!(activity["kind"]["ce"].get("time").is_none());
+    assert_eq!(activity["actor"], json!({"kind":"unknown","id":"unknown"}));
+    let mut commands = vec![("thread-delete", thread_delete.clone())];
+    // CMA 7167721a discord/message_event_inbox.rs:19-45 splits a bulk
+    // delete into one MESSAGE_DELETE per id; ingress/message_event.rs:144-158
+    // retains the original partition and derives distinct idempotency keys.
+    for (message, idempotency) in [("502", "bulk-delete-502"), ("503", "bulk-delete-503")] {
+        let mut command = thread_delete.clone();
+        let id = format!("discord:100:{message}:delete");
+        let activity = &mut command["event_context"]["activity"];
+        activity["event_id"] = json!(id);
+        activity["kind"]["ce"]["id"] = json!(id);
+        activity["kind"]["ce"]["subject"] = json!(message);
+        activity["kind"]["ce"]["data"] = json!({"message_id":message,
+            "original_event_id":format!("discord:100:{message}"),"original_author":{"kind":"human","id":"7"}});
+        command["metadata"]["cmaeg.event"] = json!(id);
+        commands.push((idempotency, command));
+    }
+    // CMA 7167721a discord/message_event.rs:119-169,190-207 and
+    // discord/normalize.rs:141-174: edits carry normalized attachments in
+    // both Event.attachments and ce.data.patch.attachments, plus ce.time.
+    let mut edit = thread_delete;
+    let id = "discord:100:504:edit:1795060000000000000";
+    let time = "2026-11-19T03:46:40Z";
+    let attachments = json!([{"reference":"discord:504:601","kind":"file",
+        "filename":"notes.txt","mime_type":"text/plain","size_bytes":12,
+        "source":{"type":"discord","channel_id":"201","message_id":"504","attachment_id":"601"}}]);
+    let activity = &mut edit["event_context"]["activity"];
+    activity["event_id"] = json!(id);
+    activity["occurred_at"] = json!(time);
+    activity["actor"] = json!({"kind":"human","id":"7"});
+    activity["kind"]["attachments"] = attachments.clone();
+    activity["kind"]["ce"]["id"] = json!(id);
+    activity["kind"]["ce"]["type"] = json!("cma.message.updated.v1");
+    activity["kind"]["ce"]["subject"] = json!("504");
+    activity["kind"]["ce"]["time"] = json!(time);
+    activity["kind"]["ce"]["data"] = json!({"message_id":"504","original_event_id":"discord:100:504",
+        "original_author":{"kind":"human","id":"7"},"patch":{"text":"Edited text","attachments":attachments}});
+    edit["metadata"]["cmaeg.event"] = json!(id);
+    edit["metadata"]["cmaeg.actor"] = json!("7");
+    commands.push(("edit-504", edit));
+    let mut ids = std::collections::HashSet::new();
+    for (idempotency, command) in commands {
+        assert_eq!(command["conversation"], PARTITION);
+        assert!(ids.insert(
+            assert_cma_notification_completion(&state, &row, &key, &command, idempotency).await
+        ));
+        assert!(calls.lock().await.is_empty());
+        assert!(discord.received_requests().await.unwrap().is_empty());
+        assert!(gateway.received_requests().await.unwrap().is_empty());
+    }
+    // Authenticated guild/thread REST evidence is required for the next ordinary
+    // message (same pattern as org_channel_tests.rs:827-851), never for changes.
+    Mock::given(method("GET")).and(path("/channels/201"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"201","type":11,
+            "parent_id":"200","guild_id":"300","thread_metadata":{"archived":false,"locked":false}})))
+        .mount(&discord).await;
+    Mock::given(method("GET"))
+        .and(path("/channels/201/messages/505"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"id":"505","channel_id":"201","type":0,
+            "author":{"id":"7","bot":false},"content":"Next question","mentions":[{"id":"100"}],
+            "mention_roles":[],"mention_everyone":false,"attachments":[]}),
+        ))
+        .expect(1)
+        .mount(&discord)
+        .await;
+    let mut next = native_event(&row, "505", "Next question");
+    next["event_context"]["activity"]["conversation"] =
+        json!({"kind":"group","id":"201","thread_id":"201"});
+    next["event_context"]["activity"]["kind"]["mentions_bot"] = json!(true);
+    let response = respond(&state, &key, &next, "next-thread-question").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_text(response).await.contains("Here is your answer"));
+    assert_eq!(calls.lock().await.len(), 1);
+    discord.verify().await;
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
 async fn intake_refusal_recommended(state: &AppState, row: &NyxbotChannel) -> bool {
     crate::services::nyxbot_gateway_release_service::ensure_indexes(&state.db)
         .await
@@ -2818,6 +3004,102 @@ async fn intake_refusal_recommended(state: &AppState, row: &NyxbotChannel) -> bo
         .unwrap()
         .recommended_action_text
         .contains("nyxbot_provider_refused")
+}
+
+async fn assert_cma_validation_refusal(response: Response) {
+    // CMA 7167721a, api/crates/cmaeg/src/providers/frozen.rs:107,185-214:
+    // mirror every condition selecting provider_validation_refused, including
+    // the preceding invalid_json branch and bounded raw-body read.
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key("x-cma-response-id"));
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.split(';').next())
+            .map(str::trim),
+        Some("application/json")
+    );
+    let raw = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(raw.len() <= 64 * 1024);
+    let value: Value = serde_json::from_slice(&raw).unwrap();
+    let code = value.get("code").or_else(|| value.pointer("/error/code"));
+    assert_ne!(code.and_then(Value::as_str), Some("invalid_json"));
+    assert_eq!(value["error"], "validation_error");
+    assert!(value["error_code"].is_number());
+    assert_eq!(value["error_code"], 1008);
+    assert!(value["message"].is_string());
+}
+
+async fn assert_native_refusal_observability(
+    state: &AppState,
+    row: &NyxbotChannel,
+    sentinel: &str,
+    event_id: &str,
+) {
+    use futures::TryStreamExt;
+    let audits: Vec<bson::Document> = state
+        .db
+        .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME)
+        .find(doc! {"event_type":"nyxbot_provider_refused","event_data.channel_agent_id":&row.id})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    // Repeated refusals share the per-channel/endpoint/code 60-second throttle.
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    let data = audits[0].get_document("event_data").unwrap();
+    assert_eq!(data.get_str("endpoint"), Ok("responses"));
+    assert_eq!(
+        data.get_i64("status")
+            .or_else(|_| data.get_i32("status").map(i64::from)),
+        Ok(400)
+    );
+    assert_eq!(data.get_str("code"), Ok("validation_error"));
+    assert_eq!(data.get_str("channel_agent_id"), Ok(row.id.as_str()));
+    assert_eq!(data.get_bool("partition_known"), Ok(false));
+    let hash = data.get_str("event_correlation_hash").unwrap();
+    assert_eq!(hash.len(), 64);
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    let serialized = serde_json::to_string(&audits[0]).unwrap();
+    assert!(!serialized.contains(sentinel));
+    assert!(!serialized.contains(event_id));
+    assert_eq!(
+        load_channel(state, OWNER, &row.id)
+            .await
+            .unwrap()
+            .gateway_native_delivery
+            .as_deref(),
+        Some("intake_validation_refused")
+    );
+    assert_native_refusal_health(state, row, true).await;
+}
+
+async fn assert_native_refusal_health(state: &AppState, row: &NyxbotChannel, refused: bool) {
+    crate::services::nyxbot_gateway_release_service::ensure_indexes(&state.db)
+        .await
+        .unwrap();
+    let bot = channel_bot_service::get_bot(&state.db, &row.channel_bot_id)
+        .await
+        .unwrap();
+    let health = crate::handlers::channel_bots::health_loaded(state, &bot, true, true)
+        .await
+        .unwrap();
+    if refused {
+        assert_eq!(health.recommended_action, "contact_admin");
+    } else {
+        assert_ne!(health.recommended_action, "contact_admin");
+    }
+    assert_eq!(
+        health
+            .recommended_action_text
+            .contains("nyxbot_provider_refused"),
+        refused
+    );
 }
 
 #[tokio::test]
@@ -2847,13 +3129,24 @@ async fn native_discord_notification_checks_source_before_acceptance_and_reports
         ("/metadata/cmaeg.actor", json!("8")),
     ] {
         let mut invalid = command.clone();
+        invalid["input"][0]["content"][0]["text"] = json!("2703-discord-refusal-private-sentinel");
         *invalid.pointer_mut(pointer).unwrap() = value;
         assert_eq!(
             respond(&state, &key, &invalid, "refusal").await.status(),
             StatusCode::BAD_REQUEST,
             "{pointer}"
         );
+        assert_cma_validation_refusal(respond(&state, &key, &invalid, "refusal").await).await;
     }
+    assert_native_refusal_observability(
+        &state,
+        &row,
+        "2703-discord-refusal-private-sentinel",
+        command["event_context"]["activity"]["event_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .await;
     assert!(intake_refusal_recommended(&state, &row).await);
     let channels = state.db.collection::<NyxbotChannel>(CHANNELS);
     for (status, phase) in [("paused", "ready"), ("active", "preparing")] {
@@ -2885,6 +3178,7 @@ async fn native_discord_notification_checks_source_before_acceptance_and_reports
         Some("response_ready")
     );
     assert!(!intake_refusal_recommended(&state, &row).await);
+    assert_native_refusal_health(&state, &row, false).await;
     assert!(calls.lock().await.is_empty());
     server.abort();
     state.db.drop().await.unwrap();
@@ -3036,6 +3330,44 @@ pub(super) fn whatsapp_request(row: &NyxbotChannel, id: &str, sender: &str, text
     activity["actor"] = json!({"kind":"unknown","id":sender});
     activity["conversation"] = json!({"kind":"private","id":sender});
     request
+}
+
+#[tokio::test]
+async fn native_whatsapp_notifications_invalid_shape_pins_refusal_and_clears_health() {
+    let (state, calls, server) = setup("whatsapp_notification_refusal").await;
+    let (row, key) = native_whatsapp_channel(&state).await;
+    let id = format!("whatsapp:{}", sha256_hex("2703-private-notification"));
+    let mut command = whatsapp_request(&row, &id, "155501", "");
+    command["event_context"]["activity"]["kind"] = json!({"type":"event","ce":{
+        "specversion":"1.0","id":id,"type":"cma.message.deleted.v1",
+        "source":"urn:cma:whatsapp:111:222:333","subject":"wamid.original",
+        "data":{"message_id":"wamid.original","original_event_id":"original"}}});
+    let mut invalid = command.clone();
+    let sentinel = "2703-whatsapp-refusal-private-sentinel";
+    invalid["input"][0]["content"][0]["text"] = json!(sentinel);
+    invalid["event_context"]["activity"]["kind"]["ce"]["type"] = json!("future.unknown.v1");
+    for _ in 0..2 {
+        assert_cma_validation_refusal(respond(&state, &key, &invalid, "wa-refusal").await).await;
+    }
+    assert_native_refusal_observability(&state, &row, sentinel, &id).await;
+    let response = respond(&state, &key, &command, "wa-refusal").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        frames(&body_text(response).await).last().unwrap()["response"]["output"],
+        json!([])
+    );
+    assert_eq!(
+        load_channel(&state, OWNER, &row.id)
+            .await
+            .unwrap()
+            .gateway_native_delivery
+            .as_deref(),
+        Some("response_ready")
+    );
+    assert_native_refusal_health(&state, &row, false).await;
+    assert!(calls.lock().await.is_empty());
+    server.abort();
+    state.db.drop().await.unwrap();
 }
 
 #[tokio::test]
@@ -3434,5 +3766,261 @@ async fn discord_2945_previous_event_connection_down() {
         gateway.verify().await;
     }
     server.abort();
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn discord_3176_channel_listing_preserves_message_content_fallback_reason() {
+    let (state, _, server) = setup("discord_3176_listing_mc").await;
+    let _server = tokio_util::task::AbortOnDropHandle::new(server);
+    let (row, _) = channel(&state, "direct").await;
+    state
+        .db
+        .collection::<NyxbotChannel>(CHANNELS)
+        .update_one(
+            doc! {"_id": &row.id},
+            doc! {"$set": {
+                "platform": "discord",
+                "gateway_native_activation": crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED,
+            }},
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &row.channel_bot_id},
+            doc! {"$set": {"platform": "discord", "platform_bot_id": "100"}},
+        )
+        .await
+        .unwrap();
+
+    // Test both with channel:discord-gateway off and with it on (unconfirmed relay).
+    for relay_flag in [false, true] {
+        if relay_flag {
+            crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+            crate::services::feature_flag_service::set_platform_override(
+                &state.db,
+                crate::services::feature_flag_service::DISCORD_GATEWAY_FLAG_KEY,
+                &crate::services::feature_flag_service::FlagTarget::Global,
+                true,
+                OWNER,
+            )
+            .await
+            .unwrap();
+        }
+        let listing = channel_listing(&state, OWNER, false).await.unwrap();
+        let entry = &listing["channel_agents"][0];
+        let fallback_reason = entry["gateway_fallback_reason"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            fallback_reason.contains("Message Content Intent")
+                && fallback_reason.contains("Privileged Gateway Intents"),
+            "relay_flag={relay_flag}: gateway_fallback_reason was overwritten: {fallback_reason}"
+        );
+        assert_eq!(
+            entry["delivery_status"], "failing",
+            "relay_flag={relay_flag}"
+        );
+        assert_eq!(
+            entry["delivery_error"],
+            crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED,
+            "relay_flag={relay_flag}"
+        );
+        assert!(
+            entry["delivery_reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Message Content Intent"),
+            "relay_flag={relay_flag}: {}",
+            entry["delivery_reason"]
+        );
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn discord_3176_unlink_relink_recovery_refuses_during_drain_then_selects_fresh_native_record()
+{
+    use crate::services::{
+        discord_gateway::transport::gateway_released,
+        nyxbot_gateway_release_service::settle_native_drains,
+    };
+    use std::sync::atomic::AtomicBool;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, path},
+    };
+
+    let (mut state, _, server) = setup("discord_3176_unlink_relink").await;
+    let _server = tokio_util::task::AbortOnDropHandle::new(server);
+    let (calls, gateway) = mock_gateway(&mut state, Arc::new(AtomicBool::new(false))).await;
+    let _gateway = tokio_util::task::AbortOnDropHandle::new(gateway);
+    crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+    enable_gateway_for(&state, "discord", OWNER).await;
+
+    let mut bot = bot_doc("discord", "Recovery bot");
+    bot.insert("platform_bot_id", "100");
+    bot.insert(
+        "diagnostics",
+        doc! {"failure_reason": "discord_gateway_intents_required"},
+    );
+    let bot_id = bot.get_str("_id").unwrap().to_owned();
+    state
+        .db
+        .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
+        .insert_one(bot)
+        .await
+        .unwrap();
+    let update = BotSecret::update(
+        &state.encryption_keys,
+        &bot_id,
+        OWNER,
+        doc! {},
+        &[(BotSecret::Token, b"test-discord-token")],
+    )
+    .await;
+    state
+        .db
+        .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
+        .update_one(doc! {"_id": &bot_id}, update)
+        .await
+        .unwrap();
+
+    let discord_http = MockServer::start().await;
+    crate::services::nyxbot_gateway_source::TEST_DISCORD_BASES
+        .lock()
+        .unwrap()
+        .insert(bot_id.clone(), discord_http.uri());
+    let _guard = NativeDiscordFixtureGuard(bot_id.clone());
+    discord_application(&discord_http, 1 << 19).await;
+    Mock::given(path("/users/@me"))
+        .and(header("authorization", "Bot test-discord-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "100", "bot": true})))
+        .mount(&discord_http)
+        .await;
+
+    let agent = crate::services::assistant_team_service::ensure_nyxbot(&state.db, OWNER)
+        .await
+        .unwrap();
+
+    // 1. Initial native link creates record 1 and clears any stale relay discord_gateway_* failure.
+    let (first, _) = Box::pin(connect(&state, OWNER, None, &bot_id, &agent))
+        .await
+        .unwrap();
+    assert_eq!(first.transport, "gateway");
+    assert_eq!(first.gateway_native_phase.as_deref(), Some("ready"));
+    assert!(matches!(
+        first.gateway_source,
+        Some(GatewaySource::Discord { ref bot_id }) if bot_id == "100"
+    ));
+    let first_record_id = first.gateway_record_id.clone().expect("first record id");
+    let first_channel_id = first.gateway_channel_id.clone().expect("first channel id");
+    let first_binding_id = first.binding_id.clone().expect("first binding id");
+    let bot_after_adopt = channel_bot_service::get_bot(&state.db, &bot_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        bot_after_adopt.diagnostics.failure_reason, None,
+        "native hand-over should clear stale discord_gateway_* relay failure reason"
+    );
+
+    // Simulate a parked 4014 attempt observation on the first channel before unlinking.
+    state
+        .db
+        .collection::<NyxbotChannel>(CHANNELS)
+        .update_one(
+            doc! {"_id": &first.id},
+            doc! {"$set": {"gateway_discord_attempt": {
+                "binding_id": &first_binding_id,
+                "gateway_channel_id": &first_channel_id,
+                "bot_id": "100",
+                "failure_code": "disallowed_intents",
+                "at": bson::DateTime::now(),
+            }}},
+        )
+        .await
+        .unwrap();
+
+    // 2. Unlink deletes the remote channel and starts the 90-second drain guard.
+    let unlinked = disconnect(&state, OWNER, &first.id).await.unwrap();
+    assert_eq!(unlinked["gateway_released"], true);
+    assert!(!gateway_released(&state.db, &bot_id).await.unwrap());
+
+    // 3. Relinking during the drain is refused from native with gateway_native_draining and
+    //    makes no CMA POST request.
+    calls.lock().await.clear();
+    let (during_drain, _) = Box::pin(connect(&state, OWNER, None, &bot_id, &agent))
+        .await
+        .unwrap();
+    assert_eq!(during_drain.transport, "direct");
+    assert_eq!(
+        during_drain.gateway_native_activation.as_deref(),
+        Some("gateway_native_draining")
+    );
+    assert!(during_drain.gateway_record_id.is_none());
+    assert!(
+        !calls.lock().await.iter().any(|c| c.0 == "POST"),
+        "relink during drain must not create a remote gateway channel"
+    );
+
+    // 4. Once the 90-second drain settles, the active relinked row clears gateway_native_draining.
+    settle_native_drains(&state.db).await.unwrap();
+    assert!(!gateway_released(&state.db, &bot_id).await.unwrap());
+    let changed = state
+        .db
+        .collection::<bson::Document>(crate::models::nyxbot_gateway_release::COLLECTION_NAME)
+        .update_many(
+            doc! {
+                "channel_bot_id": &bot_id,
+                "native_drain_for": {"$exists": true},
+                "native_not_before": {"$type": "date"},
+            },
+            doc! {"$set": {"native_not_before": bson::DateTime::from_chrono(Utc::now() - ChronoDuration::seconds(1))}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.modified_count, 1);
+    settle_native_drains(&state.db).await.unwrap();
+    assert!(gateway_released(&state.db, &bot_id).await.unwrap());
+    let settled_fallback = load_channel(&state, OWNER, &during_drain.id).await.unwrap();
+    assert_eq!(
+        settled_fallback.gateway_native_activation.as_deref(),
+        Some("relay_ready"),
+        "settling a prior connection's drain must clear gateway_native_draining on the new active relinked row"
+    );
+
+    // 5. Unlink the direct fallback and relink: selects native with a fresh gateway record.
+    disconnect(&state, OWNER, &during_drain.id).await.unwrap();
+    calls.lock().await.clear();
+    let (recovered, _) = Box::pin(connect(&state, OWNER, None, &bot_id, &agent))
+        .await
+        .unwrap();
+    assert_eq!(recovered.transport, "gateway");
+    assert_eq!(recovered.gateway_native_phase.as_deref(), Some("ready"));
+    assert!(matches!(
+        recovered.gateway_source,
+        Some(GatewaySource::Discord { ref bot_id }) if bot_id == "100"
+    ));
+    assert_ne!(
+        recovered.gateway_record_id.as_deref(),
+        Some(first_record_id.as_str())
+    );
+    assert_ne!(
+        recovered.gateway_channel_id.as_deref(),
+        Some(first_channel_id.as_str())
+    );
+    assert_ne!(
+        recovered.binding_id.as_deref(),
+        Some(first_binding_id.as_str())
+    );
+    assert!(recovered.gateway_discord_attempt.is_none());
+    assert_eq!(
+        calls.lock().await.iter().filter(|c| c.0 == "POST").count(),
+        1
+    );
+
     state.db.drop().await.unwrap();
 }

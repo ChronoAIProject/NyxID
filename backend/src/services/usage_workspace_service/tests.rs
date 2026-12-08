@@ -254,6 +254,18 @@ async fn workspace_handlers_enforce_admin_writes_and_usage_reader_reads() {
         )
         .await;
         assert_eq!(analytics.is_ok(), can_read, "{role} analytics");
+        let analytics_batch = crate::handlers::admin_usage::get_analytics_batch(
+            axum::extract::State(state.clone()),
+            test_auth_user(&uid),
+            axum::extract::Query(
+                crate::services::admin_usage_service::analytics::AnalyticsBatchQuery {
+                    panels: Some("cost:tokens:service:5".to_string()),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await;
+        assert_eq!(analytics_batch.is_ok(), can_read, "{role} analytics batch");
         let identities = crate::handlers::admin_usage::get_identities(
             axum::extract::State(state.clone()),
             test_auth_user(&uid),

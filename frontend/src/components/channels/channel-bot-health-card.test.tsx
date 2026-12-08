@@ -208,6 +208,27 @@ it("keeps interactions-only Discord bots healthy without requesting relay verifi
   expect(screen.queryByText("Needs attention")).not.toBeInTheDocument();
 });
 
+it("3176 shows blocked native Discord activation and Message Content refusal as needing attention", async () => {
+  mockGet.mockResolvedValueOnce(health({
+    platform: "discord",
+    recommended_action: "contact_admin",
+    recommended_action_text: "The Agent Event Gateway did not start native Discord intake because its native Discord capacity is full (capacity_exceeded).",
+    discord_intake: {
+      receiving_side: "native_gateway",
+      state: "not_started",
+      code: "discord_native_intake_blocked",
+      block_reason: "capacity_exceeded",
+      handed_over_at: "2026-11-07T00:00:00Z",
+      last_inbound_at: null,
+    },
+  }));
+  renderCard();
+  expect(await screen.findByText("not_started (discord_native_intake_blocked)")).toBeInTheDocument();
+  expect(screen.getByText("capacity_exceeded")).toBeInTheDocument();
+  expect(screen.getByText("Needs attention")).toBeInTheDocument();
+  expect(screen.queryByText("Healthy", { exact: true })).not.toBeInTheDocument();
+});
+
 it("keeps inbound counters in one collapsed disclosure while showing the latest outcome", async () => {
   const user = userEvent.setup();
   const base = health();

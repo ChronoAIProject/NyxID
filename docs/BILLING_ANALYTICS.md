@@ -216,6 +216,12 @@ fixture renderer. The production build assertion rejects the fixture-data marker
 
 ## Workspace behavior
 
+The Usage heading and Dashboard, List and NyxBot tabs remain available while the
+workspace loads or fails. Initial loading and retryable errors occupy the workspace
+panel. A background refresh retains the loaded workspace and unsaved edits,
+including after a refresh error. NyxBot remains accessible independently of the
+billing workspace request.
+
 Filters and time ranges belong to the persisted workspace. The URL retains the
 active tab and List sorting/pagination; obsolete time/user/service parameters are
 removed so the address does not disagree with the saved filters.
@@ -393,13 +399,20 @@ axis. Standard-width panels follow their layout's grid; full-width panels span i
 | --- | --- |
 | `GET /api/v1/admin/usage` | Existing List report, including the same optional `services`, `actors`, and `owners` multi-selection filters. |
 | `GET /api/v1/admin/usage/analytics` | Query a bounded usage snapshot; returns totals, UTC buckets, globally ranked slices and series, units, and freshness. |
+| `GET /api/v1/admin/usage/analytics/batch` | Query up to 12 panels for one shared window and filter selection; runs one snapshot aggregation per distinct effective bucket interval and returns shared `window`, `freshness`, and `results` in request order. |
 | `GET /api/v1/admin/usage/identities` | Actor/owner picker options (`kind=actors` or `kind=owners`, `search`) or labels for saved filters (`ids`, at most 100); returns id, label and detail only. Usage-only readers are limited to identities recorded in the usage rollups (new usage appears after the next rollup sweep). |
 | `GET /api/v1/admin/usage/workspace` | Read the authenticated user's private workspace and revision. |
 | `PUT /api/v1/admin/usage/workspace` | Validate and conditionally save the authenticated admin's workspace. |
 
 Analytics accepts `period=24h|7d|30d` or RFC 3339 `from` and `to`, plus optional
 comma-separated `services`, `actors`, and `owners`. `measure`, `metric`,
-`breakdown`, and `top` match the panel contract. `actors` and `owners` are separate
+`breakdown`, and `top` match the panel contract. The batch endpoint accepts the
+same window and filter parameters plus `panels`, a comma-separated list of 1 to
+12 panel specifications encoded as `measure:metric:breakdown:top[:interval]`
+(omitting `:interval` uses `auto`), and rejects unknown query parameters. Each
+entry in `results` has the exact same shape as the single analytics response,
+and panels sharing an effective bucket interval evaluate against one shared
+snapshot aggregation. `actors` and `owners` are separate
 UUID filters combined with AND. Owners can be personal or organization accounts.
 Service filters accept catalog IDs or slugs. The service picker lists the visible
 active catalog; chart legends also support filtering historical service identities.
@@ -420,14 +433,17 @@ use exact decimal strings for totals and labels; only chart coordinates convert 
 entities named Other are disambiguated in both slices and series.
 
 There is no fixed panel-count limit. The server limits each filter to 20 values,
-each workspace to 20 saved views and 1 MiB of configuration, and titles to 100 UTF-8
-bytes. The frontend shows validation feedback if the overall configuration exceeds
-that size. Charts first mount as their panels approach the viewport; offscreen
-panels suspend query refreshes, and identical queries share cached results.
-Operations also uses CSS content visibility to avoid rendering offscreen contents.
-Queries use the existing 20-second database deadline and an outer timeout. Errors
-are shown per panel with a retry action. Every chart includes a table with its
-plotted values and units.
+each analytics batch request to 12 panels, each workspace to 20 saved views and
+1 MiB of configuration, and titles to 100 UTF-8 bytes. The frontend shows
+validation feedback if the overall configuration exceeds that size. Dashboard
+views load all panels and the summary through batched requests (deduplicating
+identical panel specs and splitting only above 12 distinct specs per request),
+and analytics queries do not refetch on window focus; identical queries share
+cached results and Refresh invalidates them. Charts mount as their panels
+approach the viewport, and Operations uses CSS content visibility to avoid
+rendering offscreen contents. Queries use the existing 20-second database
+deadline and an outer timeout. Errors are shown per panel with a retry action.
+Every chart includes a table with its plotted values and units.
 
 ## Verification
 

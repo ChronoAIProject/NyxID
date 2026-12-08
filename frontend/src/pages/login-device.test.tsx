@@ -1,3 +1,4 @@
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import {
   act,
   cleanup,
@@ -703,7 +704,7 @@ describe("three-step device approval", () => {
       screen.getByRole("button", { name: "January 31, 2026" }),
     ).toBeVisible();
     expect(
-      screen.getByText(new Date("2026-01-31T23:59:59.000Z").toLocaleString()),
+      screen.getByText(new Date("2026-01-31T23:59:59.000Z").toLocaleString(getFormattingLocale())),
     ).toBeVisible();
     expect(screen.getByLabelText("GitHub access")).toHaveAttribute("open");
     expect(

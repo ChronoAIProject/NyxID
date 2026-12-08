@@ -418,7 +418,9 @@ pub(super) fn native_sender(activity: &Value) -> Sender<'_> {
             _ => Kind::Unknown,
         }),
         id: activity["actor"]["id"].as_str().unwrap_or_default(),
-        display_name: None,
+        display_name: activity["actor"]["display_name"]
+            .as_str()
+            .filter(|name| !name.trim().is_empty()),
         // Preserve the deployed native-chat behavior. Permission enrollment
         // separately requires the provider's positive human classification.
         kind: Kind::Human,

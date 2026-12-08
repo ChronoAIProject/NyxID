@@ -153,9 +153,6 @@ fn classify(method: &str, path: &str, body: &[u8]) -> AppResult<Operation> {
             if value.get("conversation").is_some() && conversation != Some(*agent) {
                 return Err(invalid());
             }
-            if value.get("stream").and_then(Value::as_bool) != Some(true) {
-                return Err(AppError::BadRequest("CMA tasks require stream=true".into()));
-            }
             Ok(Operation::Agent {
                 id: (*agent).into(),
                 admission: true,
@@ -186,9 +183,6 @@ fn classify(method: &str, path: &str, body: &[u8]) -> AppResult<Operation> {
                 .and_then(|v| v.as_str().or_else(|| v.get("id")?.as_str()))
                 .ok_or_else(unsupported)?;
             validate_remote_id(agent)?;
-            if value.get("stream").and_then(Value::as_bool) != Some(true) {
-                return Err(AppError::BadRequest("CMA tasks require stream=true".into()));
-            }
             Ok(Operation::Agent {
                 id: agent.into(),
                 admission: true,
@@ -1968,6 +1962,11 @@ mod tests {
         mod trust_confirmation {
             use super::*;
             include!("assistant_cma_trust_tests.rs");
+        }
+
+        mod responses_proxy {
+            use super::*;
+            include!("assistant_cma_responses_proxy_tests.rs");
         }
     }
 

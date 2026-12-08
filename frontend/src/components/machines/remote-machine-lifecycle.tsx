@@ -132,7 +132,7 @@ export function RemoteMachineOperationCard({
   return (
     <DetailSection
       title={translateUi("{{value1}} operation", { value1: translateUi(readable(operation.action)) })}
-      className="text-14 max-sm:[&_div.flex.text-14]:flex-col max-sm:[&_div.flex.text-14]:items-start max-sm:[&_div.flex.text-14]:gap-1 max-sm:[&_div.flex.text-14>div]:max-w-full max-sm:[&_.text-right]:text-left"
+      className="text-14 @max-[640px]/machine:[&_div.flex.text-14]:flex-col @max-[640px]/machine:[&_div.flex.text-14]:items-start @max-[640px]/machine:[&_div.flex.text-14]:gap-1 @max-[640px]/machine:[&_div.flex.text-14>div]:max-w-full @max-[640px]/machine:[&_.text-right]:text-left"
       action={
         <Badge
           variant={
@@ -176,7 +176,7 @@ export function RemoteMachineOperationCard({
         pending(operation) && ["provisioning", "resuming", "reconciling", "degraded"].includes(machine.resource_state) && (
           <CreateActions machine={machine} operation={operation} />
         )}
-      <dl className="grid gap-3 px-4 py-3 sm:grid-cols-3">
+      <dl className="grid gap-3 px-4 py-3 @min-[640px]/machine:grid-cols-3">
         {operation.action === "delete" && (
           <div className="min-w-0 space-y-1">
             <dt className="text-13 text-muted-foreground">{translateUi("Attempts this round")}</dt>

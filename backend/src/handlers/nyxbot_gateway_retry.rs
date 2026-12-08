@@ -72,9 +72,6 @@ pub(crate) async fn retry(state: &AppState, owner: &str, id: &str) -> AppResult<
     if row.platform != "discord" || row.status != "active" || row.transport != "direct" {
         return Err(refused("native_gateway_retry_not_available"));
     }
-    if row.owner_sender_ids.is_empty() {
-        return Err(refused("owner_verification_required"));
-    }
     transport::ready_to_swap(state, &row, true)
         .await
         .map_err(refused)?;

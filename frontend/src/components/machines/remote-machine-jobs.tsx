@@ -243,7 +243,7 @@ export function RemoteMachineJobs({
       {!query.isPending && !query.error && (
         <p className="text-14 text-muted-foreground">{translateUi("Loaded ")}{jobs.length} {jobs.length === 1 ? translateUi("job") : translateUi("jobs")}{translateUi(" on this page.")}</p>
       )}
-      <div className="flex flex-col gap-3 md:hidden">
+      <div className="flex flex-col gap-3 @min-[768px]/machine:hidden">
         {jobs.map((job) => (
           <article
             key={job.id}
@@ -278,7 +278,7 @@ export function RemoteMachineJobs({
         ))}
       </div>
       {!!jobs.length && (
-        <div className="hidden overflow-hidden rounded-xl border border-border/50 bg-card md:block">
+        <div className="hidden overflow-hidden rounded-xl border border-border/50 bg-card @min-[768px]/machine:block">
           <Table>
             <TableHeader>
               <TableRow>

@@ -5,6 +5,7 @@ use crate::services::discord_gateway::valid_message_id as snowflake;
 pub(super) struct Evidence {
     pub addressed: bool,
     pub source_message: Option<String>,
+    pub sender_display_name: Option<String>,
     pub guest_sender_verified: bool,
     pub guest_shared_room_verified: bool,
 }
@@ -87,6 +88,7 @@ pub(super) async fn evidence(
     let mut result = Evidence {
         addressed: mentioned,
         source_message: None,
+        sender_display_name: None,
         guest_sender_verified: false,
         guest_shared_room_verified: false,
     };
@@ -156,9 +158,11 @@ pub(super) async fn evidence(
                 channel["type"].as_u64(),
                 &channel["guild_id"],
             );
-        Ok(Some((facts, shared_room_verified)))
+        let sender_display_name =
+            crate::services::channel_adapters::discord::user_display_name(&message["author"]);
+        Ok(Some((facts, shared_room_verified, sender_display_name)))
     };
-    let (facts, shared_room_verified) = match read.await {
+    let (facts, shared_room_verified, sender_display_name) = match read.await {
         Ok(Some(facts)) => facts,
         Ok(None) => {
             // Conflicting authenticated platform evidence overrides a gateway
@@ -176,6 +180,7 @@ pub(super) async fn evidence(
     // Native thread/reply-chain metadata reuses the existing follow selector,
     // including members, reply_mode, limits, stop, expiry and turn-time fences.
     let follow_supported = matches!(facts.kind, ThreadKind::Native | ThreadKind::ReplyChain);
+    result.sender_display_name = sender_display_name;
     result.guest_sender_verified = activity["actor"]["kind"] == "human"
         && facts.sender_kind == crate::models::channel_thread::ThreadSenderKind::Human;
     result.guest_shared_room_verified = result.guest_sender_verified && shared_room_verified;
@@ -193,9 +198,15 @@ pub(super) async fn evidence(
         return Ok(result);
     };
     let source_id = response.id;
+    let stored_display_name = result.sender_display_name.as_deref().or_else(|| {
+        activity["actor"]["display_name"]
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+    });
     let source = doc! {"_id":&source_id,"channel_bot_id":&bot.id,"conversation_id":&row.route_id,
     "platform_conversation_id":chat,"user_id":&bot.user_id,"direction":"inbound","platform":"discord",
     "platform_message_id":id,"sender_platform_id":activity["actor"]["id"].as_str().unwrap_or_default(),
+    "sender_display_name":stored_display_name,
     "content_type":"text","thread_id":&facts.native_thread_id,"agent_api_key_id":&row.route_api_key_id,
     "thread_context":bson::to_bson(&facts).map_err(|_|AppError::OAuthAuthorityUnavailable)?,
     "guest_transport_audience":result.guest_sender_verified.then_some("shared"),

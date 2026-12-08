@@ -455,6 +455,18 @@ pub(crate) async fn adopt_in_session(
             db.collection::<Document>(CHANNELS).update_one(doc! {"_id":&row.id,"binding_id":&row.binding_id},
                 doc! {"$set":{"gateway_intake":{"binding_id":&row.binding_id,"handed_over_at":bson::DateTime::now(),"last_inbound_at":bson::Bson::Null},
                     "delivery_status":"unconfirmed","delivery_error":"discord_native_intake_unconfirmed"}}).session(&mut *session).await?;
+            // Clear any stale NyxID relay discord_gateway_* failure reason once
+            // native intake owns the bot; preserve unrelated failures.
+            db.collection::<Document>(crate::models::channel_bot::COLLECTION_NAME)
+                .update_one(
+                    doc! {
+                        "_id": &row.channel_bot_id,
+                        "diagnostics.failure_reason": doc! {"$regex": "^discord_gateway_"},
+                    },
+                    doc! {"$set": {"diagnostics.failure_reason": bson::Bson::Null}},
+                )
+                .session(&mut *session)
+                .await?;
         }
         super::discord_gateway::transport::retire_resume(db, &row.channel_bot_id, session).await?;
     }
@@ -2427,8 +2439,9 @@ pub(crate) async fn settle_native_drains(db: &Database) -> AppResult<()> {
                 if db.collection::<Document>(RELEASES).update_one(due.clone(),vec![doc! {"$set":{
                     "state":"settled","resolution":"released","settled_at":"$$NOW",
                 }}]).session(&mut *session).await?.modified_count != 1 {return Ok(());}
+                let bot_id = guard.get_str("channel_bot_id").map_err(|_| conflict())?;
                 let released=super::discord_gateway::transport::gateway_released_in_session(
-                    &db,guard.get_str("channel_bot_id").map_err(|_|conflict())?,session).await?;
+                    &db,bot_id,session).await?;
                 // A pre-native writer can swap to direct without clearing
                 // fields it does not know. The same transaction that releases
                 // ingress clears that captured source, so a crash cannot leave
@@ -2443,6 +2456,24 @@ pub(crate) async fn settle_native_drains(db: &Database) -> AppResult<()> {
                     ],
                 },doc! {"$inc":{"execution_policy_revision":1_i64},"$set":{"gateway_native_activation":if released {"relay_ready"} else {"relay_draining"}},
                     "$unset":{"gateway_source":"","gateway_native_phase":""}}).session(&mut *session).await?;
+                // If the user unlinked and relinked this bot during the drain,
+                // the new active channel has a different _id than guard.channel_id;
+                // clear its gateway_native_draining marker once all drains settle.
+                if released {
+                    db.collection::<Document>(CHANNELS).update_one(doc! {
+                        "channel_bot_id": bot_id,
+                        "status": "active",
+                        "transport": "direct",
+                        "pending_agent_api_key_id": bson::Bson::Null,
+                        "pending_route_api_key_id": bson::Bson::Null,
+                        "gateway_setup_release_id": bson::Bson::Null,
+                        "gateway_source": bson::Bson::Null,
+                        "gateway_native_activation": "gateway_native_draining",
+                    }, doc! {
+                        "$inc": {"execution_policy_revision": 1_i64},
+                        "$set": {"gateway_native_activation": "relay_ready"},
+                    }).session(&mut *session).await?;
+                }
                 Ok(())
             }.await;
             transactions::transaction_result(work)
