@@ -120,9 +120,11 @@ test("pending real benefits, allowance and usage survive bounded pause, reentry 
   await login(page, fixture.benefits_pending);
   const existing = await json<{ allowances: { allowance: { id: string; service_slug: string; quantity: number } }[] }>(page.request.get(`${base}/api/v1/billing/allowances`));
   const administrator = await json<{ access_token: string }>(request.post(`${base}/api/v1/auth/login`, { data: { email: fixture.admin.email, password: fixture.admin.password, client: "cli" } }));
-  const allowance = existing.allowances.find(row => row.allowance.service_slug === "remote-machine-runtime" && row.allowance.quantity === 3600)?.allowance ?? await json<{ id: string }>(request.post(`${base}/api/v1/admin/credits/allowances`, {
+  const catalog = await json<{ entries: { slug: string; name: string }[] }>(page.request.get(`${base}/api/v1/catalog`));
+  const targetService = catalog.entries[0]!;
+  const allowance = existing.allowances.find(row => row.allowance.service_slug === targetService.slug && row.allowance.quantity === 3600)?.allowance ?? await json<{ id: string }>(request.post(`${base}/api/v1/admin/credits/allowances`, {
     headers: { Authorization: `Bearer ${administrator.access_token}` },
-    data: { service_ref: "remote-machine-runtime", metric: "machine_running_seconds", quantity: 3600, recurrence: "daily", target_kind: "selected_users", target_user_ids: [fixture.benefits_pending.user_id] },
+    data: { service_ref: targetService.slug, metric: "requests", quantity: 3600, recurrence: "daily", target_kind: "selected_users", target_user_ids: [fixture.benefits_pending.user_id] },
   }));
   await page.clock.install();
   const rows = traffic(page);
@@ -135,8 +137,8 @@ test("pending real benefits, allowance and usage survive bounded pause, reentry 
   await expect(page.getByText("Free allowances", { exact: true }).filter({ visible: true }).first()).toBeVisible();
   const data = await json<{ allowances: { allowance: { id: string } }[] }>(page.request.get(`${base}/api/v1/billing/allowances`));
   expect(data.allowances.some(row => row.allowance.id === allowance.id)).toBe(true);
-  await expect(page.getByText("remote machine runtime", { exact: true }).filter({ visible: true }).first()).toBeVisible();
-  await expect(page.getByRole("list", { name: "Remaining free usage" })).toContainText("Machine running seconds");
+  await expect(page.getByText(targetService.name, { exact: true }).filter({ visible: true }).first()).toBeVisible();
+  await expect(page.getByRole("list", { name: "Remaining free usage" })).toContainText("Requests");
   await evidence(page, "pending-benefits-allowance");
   const freeUsage = page.getByRole("list", { name: "Remaining free usage" });
   await freeUsage.scrollIntoViewIfNeeded();

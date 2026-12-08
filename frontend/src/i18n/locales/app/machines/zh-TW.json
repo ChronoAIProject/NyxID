@@ -179,6 +179,7 @@
   "Connect a VM you already manage by running the setup command inside it.": "在你管理的現有虛擬機器中執行設定指令即可連線。",
   "Connect existing clients": "連線現有用戶端",
   "Connect this computer by running the setup command on it.": "在這台電腦上執行設定指令即可連線。",
+  "Connect your own computers, VMs or Docker containers for your agents to work on.": "連線您自己的電腦、虛擬機器或 Docker 容器，供您的代理程式使用。",
   "Connected, but computer permissions are missing. Run nyxid node machine status on the machine.": "已連線，但缺少電腦權限。請在機器上執行 nyxid node machine status。",
   "Connected, but machine access requires an owner separation choice. Review Assistant → Machines, or rerun setup with an explicit choice.": "已連線，但機器存取需要擁有者選擇隔離模式。請查看「助手 → 機器」，或使用明確選擇重新執行安裝。",
   "Connected. NyxBot can verify the machine and continue.": "已連線。NyxBot 可以驗證機器並繼續。",

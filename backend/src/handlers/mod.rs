@@ -9,7 +9,6 @@ pub mod admin_feature_flags;
 pub mod admin_groups;
 pub mod admin_helpers;
 pub(crate) mod admin_key_lifecycle;
-pub mod admin_machine_runtime_billing;
 pub mod admin_nodes;
 pub mod admin_ownership;
 pub mod admin_personal_erasure;
@@ -222,9 +221,7 @@ pub mod assistant_voice;
 
 pub mod machine_access;
 pub mod machine_external_execution;
-pub mod remote_machine;
-pub mod remote_machine_bootstrap;
-pub mod remote_machine_usage;
+pub mod remote_machine_compat;
 
 pub mod admin_utility_inference;
 
@@ -239,7 +236,6 @@ pub mod catalog_icons;
 
 pub mod machine_external_grant;
 
-pub mod admin_remote_machine_platform;
 #[cfg(test)]
 mod tools_manager_tests;
 

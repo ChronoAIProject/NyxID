@@ -568,7 +568,7 @@ backend/src/models/machine_external_grant.rs: COLLECTION_NAME=machine_external_g
 backend/src/models/machine_free_slot.rs: COLLECTION_NAME=machine_free_slots | owner_id
 backend/src/models/machine_job.rs: COLLECTION_NAME=machine_jobs | user_id
 backend/src/models/machine_oauth_consent_request.rs: COLLECTION_NAME=machine_oauth_consent_requests | user_id
-backend/src/models/machine_runtime_billing.rs: RATE_COLLECTION=machine_runtime_rates, QUOTE_COLLECTION=machine_runtime_quotes, RUN_COLLECTION=machine_runtime_runs, INTERVAL_COLLECTION=machine_runtime_intervals, HEAD_COLLECTION=machine_runtime_heads | owner_id
+backend/src/models/machine_runtime_billing.rs: RATE_COLLECTION=machine_runtime_rates | (platform-owned)
 backend/src/models/machine_setup.rs: COLLECTION_NAME=machine_setups | owner_id, user_id
 backend/src/models/machine_update.rs: ATTEMPTS_COLLECTION_NAME=machine_update_attempts, COLLECTION_NAME=machine_updates | user_id
 backend/src/models/managed_execution.rs: COLLECTION_NAME=managed_executions | actor_user_id, billing_owner_id
@@ -610,10 +610,6 @@ backend/src/models/platform_public_turn.rs: COLLECTION_NAME=platform_public_turn
 backend/src/models/platform_setup.rs: COLLECTION_NAME=platform_setups | initiating_actor_id, owner_user_id
 backend/src/models/provider_config.rs: COLLECTION_NAME=provider_configs | created_by
 backend/src/models/refresh_token.rs: COLLECTION_NAME=refresh_tokens | user_id
-backend/src/models/remote_machine.rs: COLLECTION_NAME=managed_machines | owner_id
-backend/src/models/remote_machine_event.rs: COLLECTION_NAME=machine_lifecycle_events | owner_id
-backend/src/models/remote_machine_operation.rs: COLLECTION_NAME=machine_operations | owner_id
-backend/src/models/remote_machine_outbox.rs: COLLECTION_NAME=machine_effect_outbox | owner_id
 backend/src/models/saved_login.rs: COLLECTION_NAME=saved_logins | user_id
 backend/src/models/service_account.rs: COLLECTION_NAME=service_accounts | created_by, owner_user_id
 backend/src/models/service_account_key_read_grant.rs: COLLECTION_NAME=service_account_key_read_grants | owner_id
@@ -922,7 +918,7 @@ exports still retain their query timeouts and report unavailable subsections.
 | `invite_codes.usages.user_id` | **SmallOrResourceBounded**: invite_code_service stores signup invite configuration with embedded usage entries, not a separate per-request stream; max_uses controls redeemable uses. |
 | `invocation_diagnostics.actor_user_id` | **ShortTtl**: invocation_diagnostic_service::HANDLE_TTL_SECS=60; diagnostic handles expire from creation. |
 | `login_approvals.user_id` | **ShortTtl**: login_approval_service::begin caps request-bound approval expiry at ten minutes. |
-| `machine_orphan_inventory.owner_id` | **SmallOrResourceBounded**: remote_machine_events::record_investigation upserts one finding per controlled-resource identity; recurring sweeps refresh last_seen_at rather than append events. No TTL is claimed for unresolved findings. |
+| `machine_orphan_inventory.owner_id` | **SmallOrResourceBounded**: machine_orphan_inventory is read-only after hosted Remote Machines retirement; no code writes new findings, and existing investigation rows stay bounded to historical records. |
 | `mfa_challenges.user_id` | **ShortTtl**: token_service::insert_mfa_pending_session_with_method writes a five-minute pending session. |
 | `oauth_consent_requests.user_id` | **ShortTtl**: oauth_consent_request_service::create fixes expires_at at 24 hours. |
 | `openclaw_channel_mappings.nyxid_user_id` | **SmallOrResourceBounded**: openclaw_channel_service::upsert_mapping updates the current channel/external-user binding instead of creating a row per message. |
@@ -985,3 +981,39 @@ are retained. Base local inventory revision 7 covers these stores. The
 [effective revision and repair contract](#upgrade-compatibility-and-repair-cadence)
 reconciles completed revision-6 and revision-7 jobs under the surviving admission
 barrier. The production source scan includes all six collections.
+
+## Retired hosted Remote Machine collections
+
+Hosted Remote Machines are retired, and no application code reads or writes the
+eight retired collections removed from `personal_data_registry::ENTRIES`:
+
+- Financial billing evidence (retained, excluded from personal export):
+  `machine_runtime_quotes`, `machine_runtime_runs`, `machine_runtime_intervals`,
+  and `machine_runtime_heads`.
+- Machine lifecycle and bootstrap evidence (retained, excluded from personal
+  export): `machine_effect_outbox`, `machine_lifecycle_events`,
+  `machine_operations`, and `managed_machine_bootstrap_deliveries`.
+
+Existing rows in these eight collections stay untouched in MongoDB with their
+retained disposition; no migration or collection drop is performed.
+
+### Operator resolution for `machine_lifecycle_reconciliation_required`
+
+`personal_erasure_service::machine` inspects retained `managed_machines` rows
+read-only in bounded pages. Accounts with no rows—or only rows already marked
+`resource_state: "deleted"`, `cleanup_state: "complete"`,
+`authorization_state: "revoked"`, `writer_admitted: false`, and a non-empty
+`cleanup_evidence_digest`—complete cleanly. Admin-initiated deletion completes
+with the retained-workspace exception. Owner-initiated deletion stops in
+`operator_action` (`machine_lifecycle_reconciliation_required`) when a retained
+row is not deleted and complete.
+
+To resolve `machine_lifecycle_reconciliation_required`:
+
+1. Inspect the owner's remaining non-deleted `managed_machines` row(s) and
+   manually remove the machine's storage volume.
+2. Record completion on the `managed_machines` row (`resource_state: "deleted"`,
+   `cleanup_state: "complete"`, `authorization_state: "revoked"`,
+   `writer_admitted: false`, and a non-empty `cleanup_evidence_digest`).
+3. Retry the `machine` erasure domain using the job ID, current retry
+   generation, and a fresh idempotency key.

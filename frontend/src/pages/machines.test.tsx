@@ -45,7 +45,6 @@ vi.mock("@tanstack/react-router", () => ({
   ),
 }));
 vi.mock("@/hooks/use-machines", () => ({
-  useRemoteMachines: () => ({ data: remoteMachines, refetch: vi.fn() }),
   useVerifiedUpdaterImage: () => ({
     data: {
       version: "0.41.0",
@@ -56,39 +55,6 @@ vi.mock("@/hooks/use-machines", () => ({
   }),
   useMachineUpdates: () => ({ data: [] }),
 }));
-vi.mock("@/components/machines/remote-machine-create", () => ({
-  RemoteMachineCreate: ({ open }: { open: boolean }) =>
-    open ? <p>Review remote machine preflight</p> : null,
-}));
-vi.mock("@/components/machines/remote-machine-detail", () => ({
-  RemoteMachineDetail: ({
-    machineId,
-    onClose,
-  }: {
-    machineId: string;
-    onClose?: () => void;
-  }) => (
-    <div>
-      <p>Hosted details for {machineId}</p>
-      <button onClick={onClose}>Back to machines</button>
-    </div>
-  ),
-}));
-vi.mock("@/components/machines/remote-machine-paid-start", () => ({
-  RemoteMachinePaidStart: () => null,
-}));
-const remoteMachines = [
-  {
-    node_id: "hosted-machine",
-    name: "Remote work",
-    sandbox_name: "machine-hosted-uuid",
-    resource_state: "reconciling",
-    billing_state: "pending",
-    authorization_state: "revoked",
-    runtime_generation: 4,
-    profile: { workspace_gib: 20 },
-  },
-];
 vi.mock("@/hooks/use-nodes", () => ({ useNodes: () => ({ data: nodes }) }));
 vi.mock("@/hooks/use-orgs", () => ({
   useOrg: () => ({ data: undefined }),
@@ -170,13 +136,13 @@ afterEach(() => {
   state.section = undefined;
   vi.clearAllMocks();
 });
-function show(enabled = true) {
+function show() {
   useAuthStore.setState({
     user: {
       ...auth.user!,
       id: "me",
       capabilities: {
-        enabled_features: enabled ? ["experimental:remote-machines"] : [],
+        enabled_features: [],
       },
     },
     isAuthenticated: true,
@@ -272,74 +238,15 @@ it("opens a guided-update machine link even when the machines page is already mo
   ).toBeInTheDocument();
 });
 
-it("keeps hosted resource, billing and authorization state separate and opens the real Machines detail", async () => {
+it("lists connected machines with personal and organization labels and a shared setup entry", async () => {
   show();
-  expect(screen.getAllByText("Remote work").length).toBeGreaterThan(0);
-  expect(screen.getAllByText("Reconciling").length).toBeGreaterThan(0);
-  expect(
-    screen.getAllByText(/Billing: Pending · Authorization: Revoked/).length,
-  ).toBeGreaterThan(0);
-  await userEvent.click(
-    screen.getByRole("button", { name: "Details for Remote work" }),
-  );
-  expect(
-    screen.getByText("Hosted details for hosted-machine"),
-  ).toBeInTheDocument();
-  expect(state.navigate).toHaveBeenCalledWith({
-    to: "/assistant/machines",
-    search: { machine: "hosted-machine", operation: undefined },
-  });
-});
-
-it("resolves a deleted machine deep link after it leaves the active list", () => {
-  state.machine = "deleted-machine";
-  show();
-  expect(
-    screen.getByText("Hosted details for deleted-machine"),
-  ).toBeInTheDocument();
-});
-
-it("returns from hosted detail to the machine list and clears the deep-link selection", async () => {
-  state.machine = "hosted-machine";
-  show();
-  await userEvent.click(
-    screen.getByRole("button", { name: "Back to machines" }),
-  );
-  expect(state.navigate).toHaveBeenLastCalledWith({
-    to: "/assistant/machines",
-    search: {},
-  });
-});
-
-it("lists both hosting types as machine cards with a shared setup entry", async () => {
-  show();
-  const hosted = screen.getByRole("article", { name: "Remote work" });
   const personal = screen.getByRole("article", { name: "My VM" });
-  expect(hosted.parentElement).toBe(personal.parentElement);
-  expect(within(hosted).getByText("Managed by NyxID")).toBeVisible();
   expect(within(personal).getByText("Personal connection")).toBeVisible();
   expect(within(screen.getByRole("article", { name: "Team VM" })).getByText("Organization connection")).toBeVisible();
-  expect(within(hosted).getByRole("button", { name: "Details for Remote work" })).toBeVisible();
   expect(within(personal).getByRole("button", { name: "Details for My VM" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Create remote machine" })).not.toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Add a machine" }));
   expect(state.navigate).toHaveBeenCalledWith({ to: "/assistant/machines/new" });
-});
-
-it("hides hosted creation when OFF while existing hosted and self-hosted management remains", async () => {
-  show(false);
-  expect(
-    screen.queryByRole("button", { name: "Create remote machine" }),
-  ).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Add a machine" })).toBeEnabled();
-  expect(screen.getAllByText("Remote work").length).toBeGreaterThan(0);
-  expect(screen.getByText("My VM")).toBeInTheDocument();
-  await userEvent.click(
-    screen.getByRole("button", { name: "Details for Remote work" }),
-  );
-  expect(
-    screen.getByText("Hosted details for hosted-machine"),
-  ).toBeInTheDocument();
 });
 
 it("uses a disabled desktop button for a disconnected machine and keeps its name in the identity row", () => {
@@ -351,10 +258,9 @@ it("uses a disabled desktop button for a disconnected machine and keeps its name
   expect(within(card).getByRole("heading", { name: "Team VM" }).parentElement).not.toHaveTextContent("Sharing set per agent");
 });
 
-it("does not mistake a known self-hosted organization member node for a remote tombstone", () => {
+it("shows a permission status message for an organization member node without opening a settings dialog", () => {
   state.machine = "member";
   show();
   expect(screen.getByText("This machine is available to you, but its settings require the owner or an organization admin.")).toHaveAttribute("role", "status");
-  expect(screen.queryByText("Hosted details for member")).toBeNull();
-  expect(screen.queryByRole("dialog", { name: "Remote machine details" })).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
 });

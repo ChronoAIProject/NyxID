@@ -13,9 +13,8 @@ import {
 import { useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { Monitor, History, Plus } from "lucide-react";
-import { useMachineUpdates, useRemoteMachines } from "@/hooks/use-machines";
-import type { MachineUpdateStatus, RemoteMachine } from "@/schemas/machines";
-import { RemoteMachineDetail } from "@/components/machines/remote-machine-detail";
+import { useMachineUpdates } from "@/hooks/use-machines";
+import type { MachineUpdateStatus } from "@/schemas/machines";
 import { ErrorBanner } from "@/components/shared/error-banner";
 import { useNodes } from "@/hooks/use-nodes";
 import { useOrgs } from "@/hooks/use-orgs";
@@ -62,22 +61,6 @@ function MachineCard({ name, hosting, status, onOpen, actions, children }: {
         {actions}
       </div>
     </article>
-  );
-}
-
-function HostedMachineCard({ machine, onOpen }: { readonly machine: RemoteMachine; readonly onOpen: () => void }) {
-  const label = (value: string) => value.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
-  const state = machine.resource_state;
-  return (
-    <MachineCard
-      name={machine.name ?? machine.sandbox_name}
-      hosting={translateUi("Managed by NyxID")}
-      status={<Badge variant={state === "ready" ? "success" : state === "failed" ? "destructive" : "secondary"}>{translateUi(label(state))}</Badge>}
-      onOpen={onOpen}
-    >
-      <p>{translateUi("Billing: ")}{translateUi(label(machine.billing_state))}{translateUi(" · Authorization:")}{" "}{translateUi(label(machine.authorization_state))}</p>
-      <p>{translateUi("Generation {{value1}}", { value1: machine.runtime_generation })} · {translateUi("{{value1}} GiB workspace", { value1: machine.profile.workspace_gib })}</p>
-    </MachineCard>
   );
 }
 
@@ -184,7 +167,6 @@ function MachinesContent() {
   );
   const nodes = useNodes({ pollIntervalMs: 5000 });
   const updates = useMachineUpdates();
-  const remote = useRemoteMachines();
   const orgs = useOrgs();
   const userId = useAuthStore((state) => state.user?.id);
   const [selectedId, setSelectedId] = useState<string | undefined>(
@@ -198,32 +180,21 @@ function MachinesContent() {
   const adminOrgs = new Set(
     orgs.data?.filter((org) => org.your_role === "admin").map((org) => org.id),
   );
-  const hostedMachines = remote.data ?? [];
-  const hostedIds = new Set(hostedMachines.map((machine) => machine.node_id));
+  const isSelfHostedMachine = (node: NodeInfo) =>
+    Boolean(node.machine) &&
+    !["remote_machine", "managed_machine", "agent_sandbox"].includes(
+      node.metadata?.provisioning_source ?? "",
+    );
   const machines = (nodes.data ?? []).filter(
     (node) =>
-      node.machine &&
-      node.metadata?.provisioning_source !== "remote_machine" &&
-      !hostedIds.has(node.id) &&
+      isSelfHostedMachine(node) &&
       (node.owner.id === userId ||
         (node.owner.kind === "org" && adminOrgs.has(node.owner.id))),
   );
   const selected = machines.find((node) => node.id === selectedId);
-  const selectedRemote = hostedMachines.find(
-    (machine) => machine.node_id === selectedId,
+  const knownSelfHosted = (nodes.data ?? []).some(
+    (node) => node.id === selectedId && isSelfHostedMachine(node),
   );
-  // Deleted resources leave the active list but retain an owner-readable
-  // tombstone. Resolve direct links independently so cleanup stays reviewable.
-  const knownSelfHosted = (nodes.data ?? []).some(node => node.id === selectedId && node.machine && node.metadata?.provisioning_source !== "remote_machine" && !hostedIds.has(node.id));
-  const remoteDetailId =
-    selectedRemote?.node_id ??
-    (selectedId &&
-    selectedId === search.machine &&
-    !knownSelfHosted &&
-    !selected &&
-    !nodes.isPending
-      ? selectedId
-      : undefined);
   function openMachine(machineId: string, section?: MachineDetailSection) {
     setSelectedId(machineId);
     void navigate({
@@ -246,7 +217,7 @@ function MachinesContent() {
             {translateUi("Computers your agents")} <em>{translateUi("can use")}</em>.
           </h1>
           <p className="mt-3 max-w-[58ch] type-assistant-intro text-muted-foreground">
-            {translateUi("Computers your agents can work on: ours in the cloud, or your own.")}
+            {translateUi("Connect your own computers, VMs or Docker containers for your agents to work on.")}
           </p>
         </div>
         {search.tab !== "logins" && (
@@ -269,16 +240,7 @@ function MachinesContent() {
           <TabsTrigger value="logins">{translateUi("Saved logins")}</TabsTrigger>
         </TabsList>
         <TabsContent value="machines" className="mt-6 space-y-6">
-          {remote.error && (
-            <ErrorBanner
-              message={translateUi("Remote machine management could not be loaded. This deployment may not expose it yet.")}
-              onRetry={() => void remote.refetch()}
-            />
-          )}
-          {!remote.isPending && !remote.error && !remote.discoveryComplete && (
-            <p role="status" className="text-14 text-muted-foreground">{translateUi("Complete remote Machine discovery is not confirmed by this server.")}</p>
-          )}
-          {remote.isPending || nodes.isPending || orgs.isPending ? (
+          {nodes.isPending || orgs.isPending ? (
             <p role="status">{translateUi("Loading machines…")}</p>
           ) : null}
           {nodes.error || orgs.error ? <ErrorBanner message={translateUi("Could not load machines.")} onRetry={() => { void nodes.refetch(); void orgs.refetch(); }} /> : null}
@@ -287,14 +249,10 @@ function MachinesContent() {
           !orgs.isPending &&
           !nodes.error &&
           !orgs.error &&
-          !remote.isPending && !remote.error && remote.discoveryComplete &&
-          !hostedMachines.length && !machines.length ? (
+          !machines.length ? (
             <p className="rounded-xl border border-border/50 p-6 text-14 text-muted-foreground">{translateUi("No machines yet.")}</p>
           ) : null}
           <div className="grid gap-4 xl:grid-cols-2">
-            {!remote.error && hostedMachines.map((machine) => (
-              <HostedMachineCard key={machine.node_id} machine={machine} onOpen={() => openMachine(machine.node_id)} />
-            ))}
             {machines.map((node) => (
               <SelfHostedMachineCard
                 key={node.id}
@@ -311,7 +269,7 @@ function MachinesContent() {
         </TabsContent>
       </Tabs>
       <Sheet
-        open={Boolean(selected || remoteDetailId)}
+        open={Boolean(selected)}
         onOpenChange={(open) => { if (!open) closeMachine(); }}
       >
         <SheetContent side="panel" overlayClassName={ASSISTANT_PANEL_SCRIM} className="min-w-0 overflow-y-auto p-[18px]">
@@ -328,25 +286,6 @@ function MachinesContent() {
               initialSection={search.section}
               update={updates.data?.find((row) => row.node_id === selected.id)}
               onClose={closeMachine}
-              inSheet
-            />
-          ) : remoteDetailId ? (
-            <RemoteMachineDetail
-              key={`${userId}:${remoteDetailId}:${search.section ?? ""}:${search.operation ?? ""}:${search.confirmation ?? ""}`}
-              initialSection={search.section}
-              operationId={search.operation}
-              confirmationId={search.confirmation}
-              machineId={remoteDetailId}
-              onClose={closeMachine}
-              initialMachine={selectedRemote}
-              node={
-                nodes.error
-                  ? undefined
-                  : nodes.data?.find(
-                      (node) =>
-                        node.id === remoteDetailId && node.owner.id === userId,
-                    )
-              }
               inSheet
             />
           ) : null}

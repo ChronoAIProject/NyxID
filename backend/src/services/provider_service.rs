@@ -5980,6 +5980,45 @@ fn seeded_header_to_model(seed: &SeededHeader) -> DefaultRequestHeader {
     }
 }
 
+async fn stored_seeded_headers(
+    keys: &EncryptionKeys,
+    record: &str,
+    owner: &str,
+    seeded: &[SeededHeader],
+) -> AppResult<Vec<DefaultRequestHeader>> {
+    for seed in seeded {
+        assert!(
+            !seed.sensitive,
+            "Static catalog seeds cannot contain sensitive header values"
+        );
+    }
+    if !keys.contextual_record_writes() {
+        return Ok(seeded.iter().map(seeded_header_to_model).collect());
+    }
+    let input = seeded
+        .iter()
+        .map(
+            |seed| crate::models::default_request_header::DefaultRequestHeader {
+                name: seed.name.into(),
+                value: seed.value.to_string().into(),
+                overridable: seed.overridable,
+                sensitive: seed.sensitive,
+            },
+        )
+        .collect();
+    Ok(
+        super::default_header_service::encode(
+            Some(keys),
+            DOWNSTREAM_SERVICES,
+            record,
+            owner,
+            input,
+        )
+        .await?
+        .unwrap_or_default(),
+    )
+}
+
 /// Seeded services with no hosted overlay and no machine-readable spec:
 /// point agents at the find-or-author meta-skill so the catalog entry
 /// itself says what to do instead of leaving a dead end. Null-guarded --
@@ -6132,6 +6171,7 @@ async fn ensure_seeded_required_permissions(
 /// Idempotent: a second run on a reconciled row is a no-op.
 async fn ensure_seeded_default_request_headers(
     service_col: &mongodb::Collection<DownstreamService>,
+    encryption_keys: &EncryptionKeys,
     now: chrono::DateTime<Utc>,
 ) -> AppResult<()> {
     let raw = service_col.clone_with_type::<bson::Document>();
@@ -6145,7 +6185,9 @@ async fn ensure_seeded_default_request_headers(
                 reconciled = true;
                 break;
             };
-            let Some((filter, update)) = seeded_header_update(&source, seeded, now)? else {
+            let Some((filter, update)) =
+                seeded_header_update(&source, seeded, encryption_keys, now).await?
+            else {
                 reconciled = true;
                 break;
             };
@@ -6168,9 +6210,10 @@ async fn ensure_seeded_default_request_headers(
 /// Preserve opaque storage, including unknown additive fields. The predicate
 /// binds BOTH ownership representation and the exact BSON array (not a model
 /// reserialization, which can add absent fields).
-fn seeded_header_update(
+async fn seeded_header_update(
     source: &bson::Document,
     seeded: &[SeededHeader],
+    encryption_keys: &EncryptionKeys,
     now: chrono::DateTime<Utc>,
 ) -> AppResult<Option<(bson::Document, bson::Document)>> {
     use crate::models::default_request_header::MAX_DEFAULT_HEADERS;
@@ -6183,25 +6226,45 @@ fn seeded_header_update(
         bson::Bson::Array(values) => values.clone(),
         _ => return Err(AppError::Internal("Invalid seeded header storage".into())),
     };
-    let original_len = values.len();
-    for entry in seeded {
-        if !values.iter().any(|value| {
-            value
-                .as_document()
-                .and_then(|h| h.get_str("name").ok())
-                .is_some_and(|name| name.eq_ignore_ascii_case(entry.name))
-        }) {
-            values.push(
-                bson::to_bson(&seeded_header_to_model(entry))
-                    .map_err(|_| AppError::Internal("Seeded header encoding failed".into()))?,
-            );
-        }
-    }
-    if values.len() > MAX_DEFAULT_HEADERS {
+    let missing: Vec<_> = seeded
+        .iter()
+        .filter(|entry| {
+            !values.iter().any(|value| {
+                value
+                    .as_document()
+                    .and_then(|h| h.get_str("name").ok())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(entry.name))
+            })
+        })
+        .collect();
+    if values.len() + missing.len() > MAX_DEFAULT_HEADERS {
         return Err(AppError::Conflict("Required seeded headers exceed the 16-header limit; remove custom headers before reconciliation".into()));
     }
-    if values.len() == original_len {
+    if missing.is_empty() {
         return Ok(None);
+    }
+    for entry in missing {
+        let stored = if encryption_keys.contextual_record_writes() {
+            let invalid = || AppError::Internal("Invalid seeded service identity".into());
+            let record = source.get_str("_id").map_err(|_| invalid())?;
+            let owner = match source.get("owner_user_id") {
+                None | Some(bson::Bson::Null) => {
+                    source.get_str("created_by").map_err(|_| invalid())?
+                }
+                Some(bson::Bson::String(owner)) => owner.as_str(),
+                Some(_) => return Err(invalid()),
+            };
+            stored_seeded_headers(encryption_keys, record, owner, std::slice::from_ref(entry))
+                .await?
+                .pop()
+                .ok_or_else(invalid)?
+        } else {
+            seeded_header_to_model(entry)
+        };
+        values.push(
+            bson::to_bson(&stored)
+                .map_err(|_| AppError::Internal("Seeded header encoding failed".into()))?,
+        );
     }
     let mut filter = doc! {"_id":source.get("_id").cloned().ok_or_else(|| AppError::Internal("Missing seeded service identity".into()))?,
     "default_request_headers":original};
@@ -6777,7 +6840,7 @@ pub async fn seed_default_services(
     // non-empty lists keep admin edits and only gain entries whose names
     // are absent. See `ensure_seeded_default_request_headers` for the
     // full policy.
-    ensure_seeded_default_request_headers(&service_col, now).await?;
+    ensure_seeded_default_request_headers(&service_col, encryption_keys, now).await?;
 
     // Keep the least-privilege baseline used by the hosted Lark/Feishu
     // Bitable read tools present on existing system catalog rows. The
@@ -6870,9 +6933,12 @@ pub async fn seed_default_services(
             crate::services::catalog_spec_registry::spec_path_for_slug(seed.service_slug)
                 .map(|path| hosted_spec_url(&path));
 
-        let default_request_headers = seed
-            .default_request_headers
-            .map(|entries| entries.iter().map(seeded_header_to_model).collect());
+        let default_request_headers = match seed.default_request_headers {
+            Some(entries) => {
+                Some(stored_seeded_headers(encryption_keys, &service_id, "system", entries).await?)
+            }
+            None => None,
+        };
 
         let service = DownstreamService {
             secret_context_versions: Default::default(),
@@ -12857,7 +12923,18 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let headers = service.default_request_headers.unwrap_or_default();
+        let headers = crate::services::default_header_service::decode(
+            Some(&enc),
+            DOWNSTREAM_SERVICES,
+            &service.id,
+            service
+                .owner_user_id
+                .as_deref()
+                .unwrap_or(&service.created_by),
+            service.default_request_headers.as_deref(),
+        )
+        .await
+        .unwrap();
         assert!(headers.iter().any(|h| {
             h.name.eq_ignore_ascii_case("x-restli-protocol-version") && h.value.as_str() == "2.0.0"
         }));
@@ -14752,6 +14829,245 @@ mod tests {
 #[cfg(test)]
 mod opaque_seeded_header_tests {
     use super::*;
+    fn compatible_keys() -> EncryptionKeys {
+        let mut keys = crate::test_utils::test_encryption_keys();
+        keys.set_contextual_record_writes(false);
+        keys
+    }
+
+    #[tokio::test]
+    async fn compatible_startup_preserves_plaintext_seed_shape() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("seed_headers_compatible").await;
+        let keys = compatible_keys();
+        seed_default_providers(&db, &keys).await.unwrap();
+        seed_default_services(&db, &keys).await.unwrap();
+        let col = db.collection::<bson::Document>(DOWNSTREAM_SERVICES);
+        for seed in DEFAULT_SERVICE_SEEDS {
+            let Some(entries) = seed.default_request_headers else {
+                continue;
+            };
+            let source = col
+                .find_one(doc! {"slug":seed.service_slug})
+                .await
+                .unwrap()
+                .unwrap();
+            let expected: Vec<bson::Bson> = entries
+                .iter()
+                .map(|entry| {
+                    bson::Bson::Document(doc! {
+                        "name":entry.name, "value":entry.value, "overridable":entry.overridable,
+                        "sensitive":entry.sensitive, "value_encrypted":bson::Bson::Null,
+                        "value_context_version":bson::Bson::Null,
+                    })
+                })
+                .collect();
+            assert_eq!(
+                source.get_array("default_request_headers").unwrap(),
+                &expected
+            );
+            let custom = doc! {"name":"X-Custom","value":"kept","additive_unknown":"opaque"};
+            col.update_one(
+                doc! {"_id":source.get("_id").unwrap()},
+                doc! {"$set":{"default_request_headers":[custom.clone()]}},
+            )
+            .await
+            .unwrap();
+            ensure_seeded_default_request_headers(&col.clone_with_type(), &keys, Utc::now())
+                .await
+                .unwrap();
+            let reconciled = col
+                .find_one(doc! {"_id":source.get("_id").unwrap()})
+                .await
+                .unwrap()
+                .unwrap();
+            let mut reconciled_expected = vec![bson::Bson::Document(custom)];
+            reconciled_expected.extend(expected);
+            assert_eq!(
+                reconciled.get_array("default_request_headers").unwrap(),
+                &reconciled_expected
+            );
+        }
+        db.drop().await.unwrap();
+    }
+
+    async fn assert_strict_seed(
+        keys: &EncryptionKeys,
+        source: &bson::Document,
+        owner: &str,
+        seeded: &[SeededHeader],
+    ) {
+        let stored: Vec<DefaultRequestHeader> =
+            bson::from_bson(source.get("default_request_headers").unwrap().clone()).unwrap();
+        let resolved = super::super::default_header_service::decode(
+            Some(keys),
+            DOWNSTREAM_SERVICES,
+            source.get_str("_id").unwrap(),
+            owner,
+            Some(&stored),
+        )
+        .await
+        .expect("Strict seeded default headers must decode");
+        assert!(stored.iter().all(|h| h.value.is_empty()
+            && h.value_context_version == Some(4)
+            && h.value_encrypted.is_some()));
+        for seed in seeded {
+            assert!(resolved.iter().any(|h| h.name == seed.name
+                && h.value.as_str() == seed.value
+                && h.overridable == seed.overridable
+                && h.sensitive == seed.sensitive));
+        }
+        super::super::default_header_service::verify_current_snapshot(
+            keys,
+            DOWNSTREAM_SERVICES,
+            source,
+            owner,
+        )
+        .await
+        .unwrap();
+        assert!(
+            super::super::default_header_service::verify_current_snapshot(
+                keys,
+                DOWNSTREAM_SERVICES,
+                source,
+                "wrong-owner"
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_startup_fresh_seeds_authenticate_and_repeat_without_rewrite() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("seed_headers_strict_fresh").await;
+        let mut keys = crate::test_utils::test_encryption_keys();
+        keys.set_allow_legacy_record_reads(false);
+        seed_default_providers(&db, &keys).await.unwrap();
+        seed_default_services(&db, &keys).await.unwrap();
+        let col = db.collection::<bson::Document>(DOWNSTREAM_SERVICES);
+        let mut sources = Vec::new();
+        for seed in DEFAULT_SERVICE_SEEDS {
+            let Some(entries) = seed.default_request_headers else {
+                continue;
+            };
+            let source = col
+                .find_one(doc! {"slug":seed.service_slug})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_strict_seed(&keys, &source, "system", entries).await;
+            sources.push(source);
+        }
+        seed_default_services(&db, &keys).await.unwrap();
+        for source in sources {
+            let actual = col
+                .find_one(doc! {"_id":source.get("_id").unwrap()})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                actual.get("default_request_headers"),
+                source.get("default_request_headers")
+            );
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn strict_reconciliation_uses_effective_owner_preserves_opaque_entries_and_is_idempotent()
+    {
+        let db =
+            crate::test_utils::connect_transaction_test_database("seed_headers_strict_reconcile")
+                .await;
+        let mut keys = crate::test_utils::test_encryption_keys();
+        keys.set_allow_legacy_record_reads(false);
+        seed_default_providers(&db, &keys).await.unwrap();
+        seed_default_services(&db, &keys).await.unwrap();
+        let col = db.collection::<bson::Document>(DOWNSTREAM_SERVICES);
+        let service = col
+            .find_one(doc! {"slug":"llm-anthropic"})
+            .await
+            .unwrap()
+            .unwrap();
+        let id = service.get_str("_id").unwrap();
+        for (index, owner_field) in [
+            Some(bson::Bson::String("owner".into())),
+            Some(bson::Bson::Null),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let owner = if index == 0 { "owner" } else { "creator" };
+            let mut input: Vec<_> = ANTHROPIC_DEFAULT_HEADERS
+                .iter()
+                .map(
+                    |seed| crate::models::default_request_header::DefaultRequestHeader {
+                        name: seed.name.into(),
+                        value: seed.value.to_string().into(),
+                        overridable: seed.overridable,
+                        sensitive: seed.sensitive,
+                    },
+                )
+                .collect();
+            input.push(
+                crate::models::default_request_header::DefaultRequestHeader {
+                    name: "X-Custom".into(),
+                    value: "keep-custom".to_string().into(),
+                    overridable: true,
+                    sensitive: true,
+                },
+            );
+            let stored = super::super::default_header_service::encode(
+                Some(&keys),
+                DOWNSTREAM_SERVICES,
+                id,
+                owner,
+                input,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let mut values: Vec<_> = stored
+                .iter()
+                .map(|header| bson::to_document(header).unwrap())
+                .collect();
+            let opaque = values.last_mut().unwrap();
+            opaque.insert("additive_unknown", doc! {"nested":"retained"});
+            let opaque = opaque.clone();
+            let mut source = service.clone();
+            source.insert("created_by", "creator");
+            source.insert("default_request_headers", values);
+            match owner_field {
+                Some(value) => {
+                    source.insert("owner_user_id", value);
+                }
+                None => {
+                    source.remove("owner_user_id");
+                }
+            }
+            col.replace_one(doc! {"_id":id}, source).await.unwrap();
+            col.update_one(doc! {"_id":id}, doc! {"$pull":{"default_request_headers":{"name":ANTHROPIC_DEFAULT_HEADERS[0].name}}}).await.unwrap();
+            let before = col.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+            let existing = before.get_array("default_request_headers").unwrap();
+            seed_default_services(&db, &keys).await.unwrap();
+            let actual = col.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+            let actual_headers = actual.get_array("default_request_headers").unwrap();
+            assert_eq!(&actual_headers[..existing.len()], existing.as_slice());
+            assert_eq!(
+                actual_headers[existing.len() - 1],
+                bson::Bson::Document(opaque)
+            );
+            assert_strict_seed(&keys, &actual, owner, ANTHROPIC_DEFAULT_HEADERS).await;
+            seed_default_services(&db, &keys).await.unwrap();
+            assert_eq!(
+                col.find_one(doc! {"_id":id}).await.unwrap().unwrap(),
+                actual
+            );
+        }
+        db.drop().await.unwrap();
+    }
     #[tokio::test]
     async fn seed_reconciliation_cas_preserves_encrypted_edit_migration_and_transfer() {
         let db = crate::test_utils::connect_transaction_test_database("seeded_header_cas").await;
@@ -14761,60 +15077,81 @@ mod opaque_seeded_header_tests {
             "value_encrypted":bson::Binary {subtype:bson::spec::BinarySubtype::Generic,bytes:vec![7;40]},
             "value_context_version":3,"additive_unknown":"preserved"}]};
         col.insert_one(original.clone()).await.unwrap();
-        let (filter, update) =
-            seeded_header_update(&original, ANTHROPIC_DEFAULT_HEADERS, Utc::now())
+        for keys in [compatible_keys(), crate::test_utils::test_encryption_keys()] {
+            let (filter, update) =
+                seeded_header_update(&original, ANTHROPIC_DEFAULT_HEADERS, &keys, Utc::now())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let appended = update
+                .get_document("$set")
                 .unwrap()
+                .get_array("default_request_headers")
                 .unwrap();
-        for change in [
-            doc! {"owner_user_id":"next-owner"},
-            doc! {"default_request_headers":[{"name":"X-Replacement","value":"new"}]},
-            doc! {"default_request_headers.0.value_context_version":4},
-        ] {
+            for header in &appended[1..] {
+                let header: DefaultRequestHeader = bson::from_bson(header.clone()).unwrap();
+                if keys.contextual_record_writes() {
+                    assert!(header.value.is_empty());
+                    assert_eq!(header.value_context_version, Some(4));
+                    assert!(header.value_encrypted.is_some());
+                } else {
+                    assert!(header.value_encrypted.is_none());
+                }
+            }
+            for change in [
+                doc! {"owner_user_id":"next-owner"},
+                doc! {"default_request_headers":[{"name":"X-Replacement","value":"new"}]},
+                doc! {"default_request_headers.0.value_context_version":4},
+            ] {
+                col.replace_one(doc! {"_id":"row"}, original.clone())
+                    .await
+                    .unwrap();
+                col.update_one(doc! {"_id":"row"}, doc! {"$set":change})
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    col.update_one(filter.clone(), update.clone())
+                        .await
+                        .unwrap()
+                        .matched_count,
+                    0
+                );
+            }
             col.replace_one(doc! {"_id":"row"}, original.clone())
                 .await
                 .unwrap();
-            col.update_one(doc! {"_id":"row"}, doc! {"$set":change})
-                .await
-                .unwrap();
             assert_eq!(
-                col.update_one(filter.clone(), update.clone())
+                col.update_one(filter, update).await.unwrap().matched_count,
+                1
+            );
+            let actual = col.find_one(doc! {"_id":"row"}).await.unwrap().unwrap();
+            assert_eq!(
+                actual.get_array("default_request_headers").unwrap()[0],
+                original.get_array("default_request_headers").unwrap()[0]
+            );
+            assert!(
+                seeded_header_update(&actual, ANTHROPIC_DEFAULT_HEADERS, &keys, Utc::now())
                     .await
                     .unwrap()
-                    .matched_count,
-                0
+                    .is_none()
             );
         }
-        col.replace_one(doc! {"_id":"row"}, original.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            col.update_one(filter, update).await.unwrap().matched_count,
-            1
-        );
-        let actual = col.find_one(doc! {"_id":"row"}).await.unwrap().unwrap();
-        assert_eq!(
-            actual.get_array("default_request_headers").unwrap()[0],
-            original.get_array("default_request_headers").unwrap()[0]
-        );
-        assert!(
-            seeded_header_update(&actual, ANTHROPIC_DEFAULT_HEADERS, Utc::now())
-                .unwrap()
-                .is_none()
-        );
         db.drop().await.unwrap();
     }
-    #[test]
-    fn required_headers_reserve_capacity_and_never_install_seventeen() {
+    #[tokio::test]
+    async fn required_headers_reserve_capacity_and_never_install_seventeen() {
         let names: Vec<String> = (0..16).map(|n| format!("X-Custom-{n}")).collect();
         assert!(
             validate_seeded_header_capacity("llm-anthropic", names.iter().map(String::as_str))
                 .is_err()
         );
         let mut row = doc! {"_id":"row","default_request_headers":names.iter().map(|name|doc! {"name":name,"value":"v"}).collect::<Vec<_>>()};
-        assert!(matches!(
-            seeded_header_update(&row, ANTHROPIC_DEFAULT_HEADERS, Utc::now()),
-            Err(AppError::Conflict(_))
-        ));
+        for keys in [compatible_keys(), crate::test_utils::test_encryption_keys()] {
+            assert!(matches!(
+                seeded_header_update(&row, ANTHROPIC_DEFAULT_HEADERS, &keys, Utc::now()).await,
+                Err(AppError::Conflict(_))
+            ));
+        }
         row.insert(
             "default_request_headers",
             names[..14]
@@ -14822,9 +15159,15 @@ mod opaque_seeded_header_tests {
                 .map(|name| doc! {"name":name,"value":"v"})
                 .collect::<Vec<_>>(),
         );
-        let (_, update) = seeded_header_update(&row, ANTHROPIC_DEFAULT_HEADERS, Utc::now())
-            .unwrap()
-            .unwrap();
+        let (_, update) = seeded_header_update(
+            &row,
+            ANTHROPIC_DEFAULT_HEADERS,
+            &compatible_keys(),
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             update
                 .get_document("$set")
