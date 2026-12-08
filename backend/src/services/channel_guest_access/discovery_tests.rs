@@ -365,7 +365,7 @@ async fn enrolled_sheets_discovery_guides_both_catalogs_and_preserves_ordinary_t
     db.collection::<Document>(crate::models::notification_channel::COLLECTION_NAME)
         .update_one(
             doc! {"user_id":&f.owner},
-            doc! {"$unset":{"approval_required":""}},
+            doc! {"$unset":{"approval_required":""},"$set":{"approval_writes_only":true}},
         )
         .await
         .unwrap();

@@ -206,7 +206,7 @@ and both credential bindings. NyxBot receives the status and successful file
 token. Denial, a stopped turn and changed authority prevent dispatch.
 
 The mandatory archive card preserves ordinary personal service approval policy.
-With the absent/default Writes-only preference in Nyxmode, Allow on that card
+With an explicit Writes only preference in Nyxmode, Allow on that card
 can be followed by separate ordinary approvals for Lark `upload_prepare` and
 `upload_all`. Each request evaluates its own policy once through the normal
 proxy pipeline. Explicit deny effects, grants and live user/turn gates still
