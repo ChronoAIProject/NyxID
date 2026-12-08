@@ -269,8 +269,8 @@ export function SkillDraftPage({
   const files = proposal?.draft ? skillDraftFiles(proposal.draft) : [];
   return (
     <WorkspacePage
-      title={t("Edit skill draft")}
-      subtitle={proposal?.draft?.name}
+      title={proposal?.draft?.name ?? t("Edit skill draft")}
+      showHeading={Boolean(proposal?.draft?.name)}
     >
       {!isConnected && (
         <Notice message={t("Reconnect to load or save this skill draft.")} />
