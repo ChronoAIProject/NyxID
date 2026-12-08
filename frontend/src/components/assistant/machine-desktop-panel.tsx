@@ -232,24 +232,33 @@ export function MachineDesktopPanel({
     return () => clearTimeout(timer);
   }, [pane, turnActive, activityAt, controls, controller, collapse]);
   const needsUser = linkedToConversation && (Boolean(reason) || controller === "requested");
+  const controlTransition = controller === "taking" || controller === "returning";
+  const taking = pendingControls.includes("take_control");
+  const handingBack = pendingControls.includes("hand_back");
+  const switchingControl = taking || handingBack || controlTransition;
+  const controlStatus = taking ? controlCopy.take_control.pending
+    : handingBack ? controlCopy.hand_back.pending
+    : controller === "taking" ? "Takeover awaiting confirmation"
+    : controller === "returning" ? "Release awaiting confirmation"
+    : undefined;
   const status: DesktopStatus = !connected
     ? error
       ? "offline"
       : "attention"
-    : error || needsUser || controller === "owner"
+    : error || needsUser || controller === "owner" || switchingControl
       ? "attention"
       : "live";
   const statusText = !connected
     ? error
       ? "Disconnected"
       : "Connecting…"
-    : controls
+    : controlStatus ?? (controls
       ? "You are in control"
       : controller === "owner"
         ? "Owner in control in another tab"
         : needsUser
           ? "Needs you"
-          : linkedToConversation ? "Watching the agent" : "Viewing only";
+          : linkedToConversation ? "Watching the agent" : "Viewing only");
   useEffect(() => {
     onStatus?.(status);
   }, [onStatus, status]);
@@ -624,18 +633,13 @@ export function MachineDesktopPanel({
     target.addEventListener("wheel", wheel, { passive: false });
     return () => target.removeEventListener("wheel", wheel);
   }, [controls, input]);
-  const switchingControl =
-    pendingControls.includes("take_control") ||
-    pendingControls.includes("hand_back") ||
-    controller === "taking" ||
-    controller === "returning";
   const desktopControls = (
     <DesktopControls
       key={JSON.stringify([nodeId, display, contextId])}
       linkedToConversation={linkedToConversation}
       connected={connected}
       controls={controls}
-      controller={controller}
+      retryTakeover={controlTransition}
       control={control}
       pending={pendingControls}
       feedback={controlFeedback}
@@ -788,7 +792,7 @@ export function MachineDesktopPanel({
       {!linkedToConversation && (
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            {!controls && !switchingControl && (
+            {!controls && !taking && !handingBack && (
               <Button asChild size="sm" variant="ghost">
                 <Link to="/assistant/machines">{translateUi("Back to machines")}</Link>
               </Button>
@@ -1073,7 +1077,7 @@ function DesktopControls({
   linkedToConversation,
   connected,
   controls,
-  controller,
+  retryTakeover,
   control,
   pending,
   feedback,
@@ -1082,7 +1086,7 @@ function DesktopControls({
   readonly linkedToConversation: boolean;
   readonly connected: boolean;
   readonly controls: boolean;
-  readonly controller: string;
+  readonly retryTakeover: boolean;
   readonly control: (type: ControlAction, note?: string) => void;
   readonly pending: readonly ControlAction[];
   readonly feedback: DesktopFeedback;
@@ -1106,13 +1110,15 @@ function DesktopControls({
           size="sm"
           className="shrink-0"
           variant="primary"
-          disabled={!connected || controller === "taking" || controller === "returning" || taking}
+          disabled={!connected || taking}
           aria-busy={taking}
           onClick={() => control("take_control")}
         >
           {taking
             ? translateUi(CONTROL_COPY.take_control.pending)
-            : linkedToConversation ? translateUi("Take control") : translateUi("Control this computer")}
+            : retryTakeover
+              ? translateUi("Retry takeover")
+              : linkedToConversation ? translateUi("Take control") : translateUi("Control this computer")}
         </Button>
       ) : linkedToConversation ? (
         <form
@@ -1152,6 +1158,11 @@ function DesktopControls({
         onClick={() => control("stop")}
       >{stopping ? translateUi(CONTROL_COPY.stop.pending) : translateUi("Stop agent")}</Button>}
       </div>
+      {connected && retryTakeover && !taking && !showHandBack && (
+        <p role="status" className="type-secondary text-muted-foreground">
+          {translateUi("Try taking control again. If the previous request is still active, wait a moment and retry.")}
+        </p>
+      )}
       {Object.entries(feedback).map(([key, notice]) => notice && (
         <p
           key={key}

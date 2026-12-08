@@ -674,6 +674,10 @@ logging to a website and then hand back the control to nyxbot".
   On the web, click inside the picture to use the mouse and physical keyboard.
   On touch screens, tap to click and swipe to scroll. Use **Keyboard** to enter
   text into the field selected on the remote desktop.
+- When the server still reports an unconfirmed takeover or release, the web
+  viewer shows that state and offers **Retry takeover**. The server can accept
+  the retry after the previous controller lease expires. Desktop input
+  requires confirmed ownership of the current viewer.
 - A desktop linked to a conversation uses **Take control** and **Hand back**.
   Hand back accepts an optional note such as “logged in”. **Stop agent**
   requests cancellation of work in the linked conversation.

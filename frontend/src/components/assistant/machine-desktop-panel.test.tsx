@@ -84,6 +84,41 @@ it("offers reconnect immediately on an error and cancels the stall timer on conn
   act(() => vi.advanceTimersByTime(9000));
   expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
 });
+it.each([
+  ["taking", "Takeover awaiting confirmation"],
+  ["returning", "Release awaiting confirmation"],
+])("can retry a pending server control change (%s)", (controller, label) => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() => socket.message({
+    type: "connected", session_id: "id", controller, control_results: true,
+  }));
+  expect(screen.getByText(label)).toBeVisible();
+  expect(screen.getByRole("img", { name: label })).toHaveClass("bg-warning");
+  expect(screen.queryByText("Viewing only")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Dev browser" })).toBeDisabled();
+  expect(screen.getByRole("link", { name: "Back to machines" })).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "Retry takeover" }));
+  const first = socket.lastControl();
+  expect(first).toMatchObject({ type: "take_control", request_id: expect.any(String) });
+  expect(screen.getByRole("button", { name: "Taking control…" })).toBeDisabled();
+  fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
+  expect(socket.send).toHaveBeenCalledOnce();
+  act(() => socket.message({
+    type: "control_result", action: "take_control", request_id: first.request_id, ok: false,
+  }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Could not take desktop control.");
+  fireEvent.click(screen.getByRole("button", { name: "Retry takeover" }));
+  const second = socket.lastControl();
+  expect(second.request_id).not.toEqual(first.request_id);
+  act(() => {
+    socket.message({ type: "state", controller: "owner", controls: true });
+    socket.message({ type: "control_result", action: "take_control", request_id: second.request_id, ok: true });
+  });
+  expect(screen.getByText("You are in control")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Exit control" })).toBeEnabled();
+});
 it("watches, requests control, protects owner input, and hands back with a note", async () => {
   const view = render(
     <MachineDesktopPanel
