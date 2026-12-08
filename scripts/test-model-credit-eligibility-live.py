@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from bson.decimal128 import Decimal128
 from pymongo import MongoClient
 
@@ -157,6 +157,31 @@ def run():
     assert snapshot() == before
     assert provider_calls and all(method == 'GET' for method, _ in provider_calls)
     checks.append('all observations preserve state and only read provider entitlements')
+    # An exact service ceiling on a grant cannot be replaced by its global total.
+    grant_id = str(uuid.uuid4())
+    db.billing_wallet.update_one({'owner_id': owner}, {'$set': {'balance_credits': Decimal128('0'), 'reserved_credits': Decimal128('0')}})
+    db.credit_grants.insert_one({'_id': grant_id, 'batch_id': grant_id, 'recipient_user_id': owner,
+        'target_kind': 'selected_users', 'amount_credits': 2, 'amount': Decimal128('2'), 'remaining': Decimal128('2'),
+        'reserved': Decimal128('0'), 'scope': {'service_ids': [service]}, 'granted_by': owner, 'status': 'active',
+        'service_limits': [{'key': 'bounded', 'service_ids': [service], 'service_slugs': [], 'limit': Decimal128('0.1'),
+                            'consumed': Decimal128('0'), 'reserved': Decimal128('0')}],
+        'issued_ledgered_at': now, 'created_at': now, 'updated_at': now})
+    grant_before = snapshot()
+    query['maximum_credits'] = '0.25'
+    assert call('POST', '/api/v1/llm/credit-eligibility', query, key)['status'] == 'insufficient'
+    query['maximum_credits'] = '0.1'
+    assert call('POST', '/api/v1/llm/credit-eligibility', query, key)['status'] == 'eligible'
+    assert snapshot() == grant_before
+    checks.append('grant-only funding honors exact allocation service ceilings without writes')
+    db.credit_grants.delete_one({'_id': grant_id})
+    db.billing_wallet.update_one({'owner_id': owner}, {'$set': {'balance_credits': Decimal128('10'), 'reserved_credits': Decimal128('1')}})
+    db.billing_tax_profiles.update_one({'owner_id': owner}, {'$set': {'fetched_at': now - timedelta(days=1)}})
+    query['maximum_credits'] = '0.25'
+    stale_before = snapshot()
+    assert call('POST', '/api/v1/llm/credit-eligibility', query, key)['status'] == 'temporarily_unverifiable'
+    assert snapshot() == stale_before
+    db.billing_tax_profiles.update_one({'owner_id': owner}, {'$set': {'fetched_at': datetime.utcnow()}})
+    checks.append('stale tax remains temporarily unverifiable without a provider refresh')
     # Dispatch uses the same scoped connection and exact cached lane rate.
     call('PUT', '/api/v1/approvals/service-configs/' + connection, {'approval_required': False}, human)
     proxy = '/api/v1/proxy/s/' + slug + '/v1/chat/completions'
