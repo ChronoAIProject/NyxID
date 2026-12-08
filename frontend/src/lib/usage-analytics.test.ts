@@ -1,11 +1,16 @@
 import { expect, it } from "vitest";
 import {
+  ANALYTICS_BATCH_MAX_PANELS,
+  analyticsBatchPath,
+  analyticsPanelSpecKey,
   analyticsPath,
+  buildAnalyticsBatchPlan,
   EMPTY_FILTERS,
   filterError,
   formatAnalyticsValue,
   newPanel,
   newView,
+  summaryPanelSpec,
   TEMPLATE_COPY,
   duplicatePanel,
   panelSpan,
@@ -217,4 +222,45 @@ it("supports model breakdowns in persisted views and conserves their token total
   expect(models.total).toBe(
     sampleAnalytics(filters, { ...panel, breakdown: "service" }).total,
   );
+});
+
+it("deduplicates, canonically orders, and chunks batch panel specs across the cap", () => {
+  const view = newView("operations");
+  const summary = summaryPanelSpec(view);
+  expect(analyticsPanelSpecKey(summary)).toBe("cost:tokens:service:5");
+
+  const plan = buildAnalyticsBatchPlan([summary, ...view.panels]);
+  // Default Operations has 8 panels + Summary, where Cost & traffic, Service
+  // spend, and Summary all share cost:tokens:service:5 -> 7 unique specs in 1 chunk.
+  expect(plan.chunks).toHaveLength(1);
+  expect(plan.chunks[0]).toHaveLength(7);
+
+  // Reordering panels produces the exact same batch URL (no cache bust).
+  const reversed = buildAnalyticsBatchPlan([
+    summary,
+    ...[...view.panels].reverse(),
+  ]);
+  expect(analyticsBatchPath(EMPTY_FILTERS, plan.chunks[0]!)).toBe(
+    analyticsBatchPath(EMPTY_FILTERS, reversed.chunks[0]!),
+  );
+
+  // Exceeding the cap splits cleanly while grouping intervals together.
+  const many = [
+    ...Array.from({ length: ANALYTICS_BATCH_MAX_PANELS }, (_, i) =>
+      newPanel({
+        measure: i < 6 ? "cost" : "requests",
+        breakdown: (["service", "model", "user", "owner", "credential_class"] as const)[
+          i % 5
+        ],
+        top: i >= 5 && i < 6 ? 10 : i >= 11 ? 10 : 5,
+      }),
+    ),
+    newPanel({ measure: "cost", breakdown: "service", top: 0, interval: "hour" }),
+    newPanel({ measure: "requests", breakdown: "model", top: 20, interval: "hour" }),
+  ];
+  const split = buildAnalyticsBatchPlan(many);
+  expect(split.chunks).toHaveLength(2);
+  expect(split.chunks[0]).toHaveLength(ANALYTICS_BATCH_MAX_PANELS);
+  expect(split.chunks[1]).toHaveLength(2);
+  expect(split.chunks[1]!.every((spec) => spec.endsWith(":hour"))).toBe(true);
 });

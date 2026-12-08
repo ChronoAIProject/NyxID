@@ -22,15 +22,16 @@ import {
   FormLabel,
   FormMessage,
 } from "@/components/ui/form";
-import { Input } from "@/components/ui/input";
-import { Button } from "@/components/ui/button";
+import { AssistantButton } from "@/components/assistant/ui/button";
+import { ASSISTANT_FIELD } from "@/components/assistant/grant-pills";
 import { toast } from "sonner";
-import { Mail } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Check, Lock, Mail } from "lucide-react";
 import { usePublicConfig } from "@/hooks/use-public-config";
 import { AUTH_PROVIDER_ICONS } from "@/components/auth/provider-icons";
 import { LoginMethods } from "@/components/auth/login-methods";
+import { LoginProviderRow, SIGNIN_LIST_CLASS } from "@/components/auth/login-provider-row";
+import { useLoginAppearance } from "@/components/auth/signin-look";
 import { beginSkillSetupSso } from "@/lib/assistant/skill-template-handoff";
-import { LoginProviderRow } from "@/components/auth/login-provider-row";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -49,12 +50,30 @@ function getPasswordStrength(password: string): {
   if (/[0-9]/.test(password)) score += 1;
   if (/[^A-Za-z0-9]/.test(password)) score += 1;
 
-  if (score <= 2) return { score, label: "Weak", color: "bg-destructive" };
-  if (score <= 4) return { score, label: "Fair", color: "bg-warning" };
-  return { score, label: "Strong", color: "bg-success" };
+  if (score <= 2) return { score, label: "Weak", color: "bg-stop" };
+  if (score <= 4) return { score, label: "Fair", color: "bg-ask-dot" };
+  return { score, label: "Strong", color: "bg-done" };
 }
 
 const INVITE_PATTERN = /^NYX-[A-Z0-9]{8,}$/;
+
+// Sign-in pages (DESIGN.md "Sign-in pages"): the New agent window's calm form language.
+const FIELD = ASSISTANT_FIELD;
+const FIELD_LABEL_CLASS = "text-foreground";
+const NOTICE_CLASS = "flex items-start gap-2.5 rounded-[12px] bg-stop-soft px-3.5 py-2.5 type-body text-stop";
+const TEXT_LINK_CLASS =
+  "-mr-[9px] inline-flex h-7 items-center rounded-lg px-[9px] type-secondary-emphasis text-muted-foreground transition-colors duration-150 hover:bg-overlay hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep";
+const INLINE_LINK_CLASS =
+  "cursor-pointer font-medium text-foreground underline decoration-line-strong underline-offset-[3px] hover:decoration-current";
+
+function Notice({ children, testId }: { readonly children: React.ReactNode; readonly testId?: string }) {
+  return (
+    <div role="alert" data-testid={testId} className={NOTICE_CLASS}>
+      <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+      <span className="min-w-0">{children}</span>
+    </div>
+  );
+}
 
 /** Map backend social-auth error keys to user-friendly messages. */
 const SOCIAL_ERROR_MESSAGES: Record<string, string> = {
@@ -121,6 +140,7 @@ export function AuthFlow({
   useUiTranslation();
   const normalizedInitialInviteCode =
     initialInviteCode?.trim().toUpperCase() ?? "";
+  const signinLook = useLoginAppearance() === "signin";
   const { data: publicConfig } = usePublicConfig({ refetchInterval: 30_000 });
   const inviteRequired = publicConfig?.invite_code_required ?? true;
   const emailAuthEnabled = publicConfig?.email_auth_enabled ?? false;
@@ -320,27 +340,25 @@ export function AuthFlow({
            Login View
            ================================================================ */
         <div>
-          <div className="mb-8">
-            <h1 className="type-page-title tracking-tight" style={{ letterSpacing: "-0.03em" }}>{translateUi("Welcome back")}</h1>
-            <p className="mt-1 text-15 text-muted-foreground">{translateUi("Sign in to your account")}</p>
+          <div className="mb-[var(--signin-head,28px)]">
+            <h1 className="type-assistant-dialog-title">{translateUi("Welcome back")}</h1>
+            <p className="mt-2 type-assistant-intro text-muted-foreground">{translateUi("Sign in to your account")}</p>
           </div>
 
           {socialError && (
-            <div
-              role="alert"
-              data-testid="social-error"
-              className="mb-4 rounded-lg bg-destructive/10 p-3 text-14 text-destructive"
-            >
-              {translateUi(SOCIAL_ERROR_MESSAGES[socialError] ?? "Social sign-in failed. Please try again.")}
+            <div className="mb-4">
+              <Notice testId="social-error">
+                {translateUi(SOCIAL_ERROR_MESSAGES[socialError] ?? "Social sign-in failed. Please try again.")}
+              </Notice>
             </div>
           )}
 
           {publicConfig?.browser_sso_enabled && (
-            <Button asChild variant="outline" className="mb-3 w-full">
+            <AssistantButton asChild variant="quiet" className="mb-3 w-full">
               <a href={`/api/v1/auth/browser-sso/start${returnTo ? `?return_to=${encodeURIComponent(returnTo)}` : ""}`}>
                 {translateUi("Continue with NyxID production")}
               </a>
-            </Button>
+            </AssistantButton>
           )}
 
           <LoginMethods
@@ -360,15 +378,12 @@ export function AuthFlow({
             <Form {...loginForm}>
               <form
                 onSubmit={loginForm.handleSubmit(onLoginSubmit)}
-                className="flex flex-col gap-4"
+                className="flex flex-col gap-[var(--signin-gap,16px)]"
               >
                 {loginForm.formState.errors.root && (
-                  <div
-                    role="alert"
-                    className="rounded-lg bg-destructive/10 p-3 text-14 text-destructive"
-                  >
+                  <Notice>
                     {translateUi(loginForm.formState.errors.root.message ?? "")}
-                  </div>
+                  </Notice>
                 )}
 
                 <FormField
@@ -376,10 +391,11 @@ export function AuthFlow({
                   name="email"
                   render={({ field }) => (
                     <FormItem>
-                      <FormLabel>{translateUi("Email")}</FormLabel>
+                      <FormLabel data-label-size="assistant" className={FIELD_LABEL_CLASS}>{translateUi("Email")}</FormLabel>
                       <FormControl>
-                        <Input
+                        <input
                           type="email"
+                          className={FIELD}
                           placeholder={translateUi("you@example.com")}
                           autoComplete="email"
                           {...field}
@@ -402,15 +418,16 @@ export function AuthFlow({
                   render={({ field }) => (
                     <FormItem>
                       <div className="flex items-center justify-between">
-                        <FormLabel>{translateUi("Password")}</FormLabel>
+                        <FormLabel data-label-size="assistant" className={FIELD_LABEL_CLASS}>{translateUi("Password")}</FormLabel>
                         <Link
                           to={"/forgot-password" as string}
-                          className="type-row-title text-nyx-secondary-400 hover:text-nyx-300"
+                          className={TEXT_LINK_CLASS}
                         >{translateUi("Forgot password?")}</Link>
                       </div>
                       <FormControl>
-                        <Input
+                        <input
                           type="password"
+                          className={FIELD}
                           placeholder={translateUi("Enter your password")}
                           autoComplete="current-password"
                           {...field}
@@ -421,12 +438,11 @@ export function AuthFlow({
                   )}
                 />
 
-                <Button
+                <AssistantButton
                   type="submit"
-                  variant="primary"
-                  className="mt-1 h-[44px] w-full text-14 shadow-[0_2px_12px_rgba(90,42,241,0.25)] hover:opacity-90 hover:shadow-[0_4px_20px_rgba(90,42,241,0.35)]"
+                  className="mt-1 w-full"
                   isLoading={loginMutation.isPending}
-                >{translateUi("Sign in")}</Button>
+                >{translateUi("Sign in")}</AssistantButton>
               </form>
             </Form>
           </LoginMethods>
@@ -444,57 +460,37 @@ export function AuthFlow({
         <div
           className={`w-1/2 shrink-0 transition-[visibility] duration-300 ${showEmailForm ? "invisible" : "visible"}`}
         >
-          <div className="mb-8">
-            <h1 className="type-page-title tracking-tight" style={{ letterSpacing: "-0.03em" }}>{translateUi("Create your account")}</h1>
-            <p className="mt-1 text-15 text-muted-foreground">{translateUi("Start securing your digital identity")}</p>
+          <div className="mb-[var(--signin-head,28px)]">
+            <h1 className="type-assistant-dialog-title">{translateUi("Create your account")}</h1>
+            <p className="mt-2 type-assistant-intro text-muted-foreground">{translateUi("Start securing your digital identity")}</p>
           </div>
 
           {/* Step 1: Invite Code (only when invite gate is enabled) */}
           {inviteRequired && (
           <Form {...registerForm}>
-            <div className="relative mb-6 pl-9">
-              <div className="absolute left-[11px] top-7 bottom-[-12px] w-px bg-gradient-to-b from-nyx-500/10 to-transparent" />
+            <div className="relative mb-[calc(var(--signin-gap,16px)+6px)] pl-9">
               <div
-                className={`absolute left-0 top-0 flex h-6 w-6 items-center justify-center rounded-full border type-secondary-strong transition-colors duration-300 ${
+                className={`absolute left-0 top-0 flex size-6 items-center justify-center rounded-full type-secondary-strong tabular-nums transition-colors duration-200 ${
                   isInviteValid
-                    ? "border-transparent nyx-gradient-vivid text-white"
-                    : "border-nyx-500/15 bg-nyx-500/10 text-nyx-secondary-400"
+                    ? "bg-done text-white"
+                    : "bg-lilac-soft text-violet-deep"
                 }`}
               >
-                {isInviteValid ? (
-                  <svg
-                    width="12"
-                    height="12"
-                    viewBox="0 0 16 16"
-                    fill="none"
-                  >
-                    <path
-                      d="M3 8.5L6.5 12L13 4"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                ) : (
-                  "1"
-                )}
+                {isInviteValid ? <Check className="size-3" strokeWidth={2.6} aria-hidden="true" /> : "1"}
               </div>
-              <p className="mb-3 type-card-title text-muted-foreground">{translateUi("Enter your invite code")}</p>
+              <p className="mb-2 type-assistant-row-title text-foreground">{translateUi("Enter your invite code")}</p>
               <FormField
                 control={registerForm.control}
                 name="inviteCode"
                 render={({ field }) => (
                   <FormItem>
                     <FormControl>
-                      <Input
+                      <input
                         placeholder="NYX-XXXXXXXX"
                         autoComplete="off"
                         spellCheck={false}
-                        className={`h-12 font-mono text-14 tracking-wider ${
-                          isInviteValid
-                            ? "border-success/40 shadow-[0_0_0_3px_rgba(52,211,153,0.08)]"
-                            : ""
+                        className={`${FIELD} font-mono tracking-[0.04em] ${
+                          isInviteValid ? "border-done/55" : ""
                         }`}
                         {...field}
                         ref={(el) => {
@@ -514,14 +510,14 @@ export function AuthFlow({
                 )}
               />
               {inviteError && (
-                <p className="mt-2 type-row-title text-destructive">{translateUi("An invite code is required to use NyxID at this time.")}</p>
+                <p className="mt-2 type-secondary text-stop">{translateUi("An invite code is required to use NyxID at this time.")}</p>
               )}
-              <p className="mt-2 text-13 text-muted-foreground">{translateUi("NyxID is in closed beta.")}{" "}
+              <p className="mt-2 type-secondary text-faint">{translateUi("NyxID is in closed beta.")}{" "}
                 <a
                   href="https://discord.gg/QMvcs8UQBW"
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="cursor-pointer font-medium text-nyx-secondary-400 hover:text-nyx-300"
+                  className="cursor-pointer font-medium text-violet-deep underline decoration-transparent underline-offset-[3px] hover:decoration-current"
                 >{translateUi("Join our Discord")}</a>{" "}{translateUi("to request an invite code.")}</p>
             </div>
           </Form>
@@ -531,14 +527,14 @@ export function AuthFlow({
           <div className={`relative ${inviteRequired ? "pl-9" : ""}`}>
             {inviteRequired && (
             <>
-            <div className="absolute left-0 top-0 flex h-6 w-6 items-center justify-center rounded-full border border-nyx-500/15 bg-nyx-500/10 type-secondary-strong text-nyx-secondary-400">
+            <div className="absolute left-0 top-0 flex size-6 items-center justify-center rounded-full bg-lilac-soft type-secondary-strong tabular-nums text-violet-deep">
               2
             </div>
-            <p className="mb-3 type-card-title text-muted-foreground">{translateUi("Choose how to sign up")}</p>
+            <p className="mb-2 type-assistant-row-title text-foreground">{translateUi("Choose how to sign up")}</p>
             </>
             )}
 
-            <div className="flex flex-col gap-2.5">
+            <div className={signinLook ? SIGNIN_LIST_CLASS : "flex flex-col gap-2.5"}>
               {enabledProviders.map((provider) => (
                 <LoginProviderRow
                   key={provider.id}
@@ -560,11 +556,11 @@ export function AuthFlow({
           </div>
 
           {/* Footer */}
-          <div className="mt-8 text-center text-15 text-muted-foreground">{translateUi("Already have an account?")}{" "}
+          <div className="mt-[calc(var(--signin-gap,16px)+8px)] text-center type-body text-muted-foreground">{translateUi("Already have an account?")}{" "}
             <button
               type="button"
               onClick={() => slideToPanel(0)}
-              className="cursor-pointer font-medium text-foreground underline underline-offset-2 hover:text-nyx-secondary-400"
+              className={INLINE_LINK_CLASS}
             >{translateUi("Sign in")}</button>
           </div>
         </div>
@@ -577,53 +573,32 @@ export function AuthFlow({
           }}
         >
           {/* Header with back button */}
-          <div className="mb-6 flex items-center gap-3">
+          <div className="mb-[calc(var(--signin-gap,16px)+4px)] flex items-center gap-3">
             <button
               type="button"
               onClick={() => slideToPanel(1)}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-transparent text-muted-foreground transition-colors duration-300 hover:border-border/80 hover:bg-overlay hover:text-foreground"
+              className="assistant-ui flex size-8 shrink-0 items-center justify-center rounded-lg border border-line-strong text-muted-foreground transition-colors duration-150 hover:bg-overlay hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
               aria-label={translateUi("Back to sign-up methods")}
             >
-              <svg
-                className="h-4 w-4"
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <path d="M10 3L5 8l5 5" />
-              </svg>
+              <ArrowLeft className="size-4" aria-hidden="true" />
             </button>
             <div>
-              <h2 className="type-card-title tracking-tight">{translateUi("Email registration")}</h2>
-              <p className="text-13 text-muted-foreground">{translateUi("Create your account with email and password")}</p>
+              <h2 className="type-assistant-row-title">{translateUi("Email registration")}</h2>
+              <p className="type-secondary text-faint">{translateUi("Create your account with email and password")}</p>
             </div>
           </div>
 
           {/* Invite code mirror (only when invite gate is enabled) */}
           {inviteRequired && (
-          <div className="mb-5 flex items-center gap-2.5 rounded-lg border border-nyx-500/10 bg-nyx-500/10 px-3.5 py-2.5">
-            <svg
-              className="h-3.5 w-3.5 shrink-0 text-nyx-secondary-400"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <rect x="3" y="7" width="10" height="7" rx="1.5" />
-              <path d="M5 7V5a3 3 0 016 0v2" />
-            </svg>
-            <span className="font-mono type-card-title tracking-wider text-nyx-secondary-400">
+          <div className="mb-[var(--signin-gap,16px)] flex items-center gap-2.5 rounded-[12px] bg-lilac-soft px-3 py-1.5 text-violet-deep">
+            <Lock className="size-4 shrink-0" aria-hidden="true" />
+            <span className="font-mono type-body-strong tracking-[0.06em]">
               {inviteCode.trim().toUpperCase() || "NYX-XXXXXXXX"}
             </span>
             <button
               type="button"
               onClick={() => slideToPanel(1)}
-              className="ml-auto border-0 bg-transparent type-secondary-emphasis text-muted-foreground transition-colors duration-300 hover:text-foreground"
+              className="assistant-ui -mr-1.5 ml-auto inline-flex h-7 items-center rounded-lg px-[9px] type-secondary-emphasis text-muted-foreground transition-colors duration-150 hover:bg-overlay hover:text-foreground"
             >{translateUi("Edit")}</button>
           </div>
           )}
@@ -635,15 +610,10 @@ export function AuthFlow({
                 // eslint-disable-next-line react-hooks/refs -- handleSubmit only invokes onRegisterSubmit on submit events, never during render
                 registerForm.handleSubmit(onRegisterSubmit)
               }
-              className="flex flex-col gap-3.5"
+              className="flex flex-col gap-[var(--signin-gap,16px)]"
             >
               {registerForm.formState.errors.root && (
-                <div
-                  role="alert"
-                  className="rounded-lg bg-destructive/10 p-3 text-14 text-destructive"
-                >
-                  {registerForm.formState.errors.root.message}
-                </div>
+                <Notice>{registerForm.formState.errors.root.message}</Notice>
               )}
 
               <FormField
@@ -651,12 +621,12 @@ export function AuthFlow({
                 name="name"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>{translateUi("Full Name")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className={FIELD_LABEL_CLASS}>{translateUi("Full Name")}</FormLabel>
                     <FormControl>
-                      <Input
+                      <input
                         placeholder={translateUi("John Doe")}
                         autoComplete="name"
-                        className="h-[42px] text-14"
+                        className={FIELD}
                         {...field}
                         ref={(el) => {
                           field.ref(el);
@@ -676,13 +646,13 @@ export function AuthFlow({
                 name="email"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>{translateUi("Email")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className={FIELD_LABEL_CLASS}>{translateUi("Email")}</FormLabel>
                     <FormControl>
-                      <Input
+                      <input
                         type="email"
                         placeholder={translateUi("you@example.com")}
                         autoComplete="email"
-                        className="h-[42px] text-14"
+                        className={FIELD}
                         {...field}
                       />
                     </FormControl>
@@ -691,18 +661,19 @@ export function AuthFlow({
                 )}
               />
 
+              <div className="signin-pair">
               <FormField
                 control={registerForm.control}
                 name="password"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>{translateUi("Password")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className={FIELD_LABEL_CLASS}>{translateUi("Password")}</FormLabel>
                     <FormControl>
-                      <Input
+                      <input
                         type="password"
                         placeholder={translateUi("Min 8 characters")}
                         autoComplete="new-password"
-                        className="h-[42px] text-14"
+                        className={FIELD}
                         {...field}
                       />
                     </FormControl>
@@ -722,12 +693,12 @@ export function AuthFlow({
                               className={`h-[2.5px] flex-1 rounded-full ${
                                 i < strength.score
                                   ? strength.color
-                                  : "bg-overlay-strong"
+                                  : "bg-quiet"
                               }`}
                             />
                           ))}
                         </div>
-                        <p className="text-13 text-muted-foreground">
+                        <p className="type-secondary text-faint">
                           {strength.label}
                         </p>
                       </div>
@@ -742,13 +713,13 @@ export function AuthFlow({
                 name="confirmPassword"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>{translateUi("Confirm Password")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className={FIELD_LABEL_CLASS}>{translateUi("Confirm Password")}</FormLabel>
                     <FormControl>
-                      <Input
+                      <input
                         type="password"
                         placeholder={translateUi("Re-enter your password")}
                         autoComplete="new-password"
-                        className="h-[42px] text-14"
+                        className={FIELD}
                         {...field}
                       />
                     </FormControl>
@@ -756,22 +727,22 @@ export function AuthFlow({
                   </FormItem>
                 )}
               />
+              </div>
 
-              <Button
+              <AssistantButton
                 type="submit"
-                variant="primary"
-                className="mt-1 h-[44px] w-full text-14 shadow-[0_2px_12px_rgba(90,42,241,0.25)] hover:opacity-90 hover:shadow-[0_4px_20px_rgba(90,42,241,0.35)]"
+                className="mt-1 w-full"
                 isLoading={registerMutation.isPending}
-              >{translateUi("Create Account")}</Button>
+              >{translateUi("Create Account")}</AssistantButton>
             </form>
           </Form>
 
           {/* Footer */}
-          <div className="mt-8 text-center text-15 text-muted-foreground">{translateUi("Already have an account?")}{" "}
+          <div className="mt-[calc(var(--signin-gap,16px)+8px)] text-center type-body text-muted-foreground">{translateUi("Already have an account?")}{" "}
             <button
               type="button"
               onClick={() => slideToPanel(0)}
-              className="cursor-pointer font-medium text-foreground underline underline-offset-2 hover:text-nyx-secondary-400"
+              className={INLINE_LINK_CLASS}
             >{translateUi("Sign in")}</button>
           </div>
         </div>

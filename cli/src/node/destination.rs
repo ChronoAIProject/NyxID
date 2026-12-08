@@ -187,4 +187,55 @@ mod tests {
             assert!(!binding.permits("https://example.test", "/", false));
         }
     }
+
+    #[test]
+    fn binding_allows_colons_and_percent_encoded_utf8_while_rejecting_escapes() {
+        let root = DestinationBinding::new(["https://sheets.googleapis.com"]).unwrap();
+        let scoped = DestinationBinding::new(["https://example.test/api"]).unwrap();
+        for path in [
+            "/v4/spreadsheets/book/values/A1:E2",
+            "/v4/spreadsheets/book/values/A1%3AE2",
+            "/v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8%21A1%3AQ3",
+            "/v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B",
+            "/v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+            "/v4/spreadsheets/book/values/Sheet1!A1:append",
+            "/v4/spreadsheets/book/values/Sheet1%21A1:append",
+        ] {
+            assert!(
+                root.permits("https://sheets.googleapis.com", path, false),
+                "root {path}"
+            );
+            assert!(
+                scoped.permits("https://example.test/api", path, false),
+                "scoped {path}"
+            );
+        }
+        for bad in [
+            "/v4/spreadsheets/book/values/a\nb",
+            "/v4/spreadsheets/book/values/a\\b",
+            "/v4/spreadsheets/book/values/a#frag",
+        ] {
+            assert!(
+                !root.permits("https://sheets.googleapis.com", bad, false),
+                "root {bad:?}"
+            );
+            assert!(
+                !scoped.permits("https://example.test/api", bad, false),
+                "scoped {bad:?}"
+            );
+        }
+        for scoped_bad in [
+            "/v4/spreadsheets/book/values/a%2fb",
+            "/v4/spreadsheets/book/values/a%5cb",
+            "/v4/spreadsheets/book/values/a%252fb",
+            "/%2e%2e/outside",
+            "/v4/spreadsheets/book/values/%252e%252e",
+            "/v4/spreadsheets/book/values/a%00b",
+        ] {
+            assert!(
+                !scoped.permits("https://example.test/api", scoped_bad, false),
+                "scoped {scoped_bad}"
+            );
+        }
+    }
 }

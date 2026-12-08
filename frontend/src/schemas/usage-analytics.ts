@@ -148,10 +148,16 @@ export const analyticsResponseSchema = z.object({
     }),
   ),
 });
+export const analyticsBatchResponseSchema = z.object({
+  window: analyticsResponseSchema.shape.window,
+  freshness: analyticsResponseSchema.shape.freshness,
+  results: z.array(analyticsResponseSchema),
+});
 export type AnalyticsFilters = z.infer<typeof analyticsFiltersSchema>;
 export type AnalyticsPanel = z.infer<typeof analyticsPanelSchema>;
 export type AnalyticsView = z.infer<typeof analyticsViewSchema>;
 export type WorkspaceConfig = z.infer<typeof workspaceConfigSchema>;
 export type WorkspaceResponse = z.infer<typeof workspaceResponseSchema>;
 export type AnalyticsResult = z.infer<typeof analyticsResponseSchema>;
+export type AnalyticsBatchResult = z.infer<typeof analyticsBatchResponseSchema>;
 export type AnalyticsLayout = AnalyticsView["layout"];

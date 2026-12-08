@@ -1027,7 +1027,7 @@ describe("NyxBot agents in the sidebar", () => {
       );
     expect(agentRows.map((button) => button.getAttribute("aria-label"))).toEqual([
       "NyxBot — your personal agent",
-      "researcher, specialist, Running, 2 pending requests",
+      "researcher, specialist, Working, 2 pending requests",
     ]);
     const nyxbot = within(nav).getByRole("button", { name: "NyxBot — your personal agent" });
     expect(nyxbot).toHaveAttribute("aria-expanded", "true");
@@ -1319,7 +1319,7 @@ describe("NyxBot agents in the sidebar", () => {
     const user = userEvent.setup();
     const { onSelectAgent, onNewAgent } = renderAgents();
     const researcher = screen.getByRole("button", {
-      name: "researcher, specialist, Running, 2 pending requests",
+      name: "researcher, specialist, Working, 2 pending requests",
     });
     expect(researcher).toHaveAttribute("aria-expanded", "false");
     expect(researcher).toHaveTextContent("2");
@@ -1427,9 +1427,9 @@ describe("NyxBot agents in the sidebar", () => {
     await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent("@writer"));
   });
 
-  it("drops the generic New chat and the earlier engines' Chats list", () => {
+  it("starts new chats with NyxBot and omits the earlier engines' Chats list", () => {
     renderAgents({}, { conversations: [CONVERSATION] });
-    expect(screen.queryByRole("button", { name: "New chat" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "New chat" })).toBeVisible();
     expect(screen.queryByText("Chats")).not.toBeInTheDocument();
     expect(screen.queryByText("Quarterly digest")).not.toBeInTheDocument();
   });
@@ -1631,8 +1631,6 @@ describe("AssistantSidebar account menu", () => {
       );
       expect(screen.getByRole("button", { name: "Account menu" })).toHaveClass(
         "bg-overlay-strong",
-        "font-medium",
-        "text-foreground",
       );
     },
   );

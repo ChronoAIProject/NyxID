@@ -144,11 +144,72 @@
   --chart-4: #B388FF;
   --chart-5: #6200EA;
 
+  /* ── Assistant (DESIGN.md "Assistant themes") ──
+     Named colours the assistant uses beyond the semantic set.
+     Defaults are the day theme; `html.assistant-display.theme-dark` below
+     swaps in night. Only assistant components use these names. */
+  --color-violet: #9775FA;
+  --color-violet-deep: #6541D8;
+  --color-lilac: #C9BBFE;
+  --color-lilac-soft: #ECE6FE;
+  --color-done: #0B7A55;
+  --color-done-soft: #DDF3E9;
+  --color-ask: #9A4508;
+  --color-ask-dot: #E2650B;
+  --color-ask-soft: #FFE8D4;
+  --color-stop: #C23B3B;
+  --color-stop-soft: #F9DEDC;
+  --color-faint: #6A707C;
+  --color-line: rgba(20, 30, 50, 0.09);
+  --color-line-strong: rgba(20, 30, 50, 0.17);
+  --color-tint: #E9E2FE;
+  --color-tint-hover: color-mix(in srgb, #E9E2FE, #6541D8 12%);
+  --color-tint-foreground: #5434C4;
+  --color-tint-edge: transparent;
+  --color-quiet: rgba(20, 30, 50, 0.075);
+  --color-quiet-hover: color-mix(in srgb, rgba(20, 30, 50, 0.075), #1D2026 6%);
+  --color-quiet-edge: transparent;
+  --color-box: #FFFFFF;
+  --color-panel: #FFFFFF;
+  --color-slab: #FFFFFF;
+  --color-field: #FFFFFF;
+  --ease-out-strong: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-soft: cubic-bezier(0.2, 0.7, 0.2, 1);
+
   /* ── Landing Page Surfaces ── */
   --color-landing-bg: #0D0D0D;
   --color-landing-surface: #171717;
   --color-landing-surface-raised: #262626;
   --color-landing-border-subtle: rgba(90, 42, 241, 0.15);
+}
+
+/* Assistant shadows (DESIGN.md "Assistant themes"). They live
+   outside @theme on purpose: Tailwind copies a theme shadow's value into its
+   class when it builds the CSS, so the night values set under
+   `html.assistant-display.theme-dark` would never apply. These utilities read
+   the variable when the page renders instead. */
+:root {
+  --shadow-box: 0 0 0 1px rgba(20, 30, 50, 0.03), 0 1px 3px rgba(20, 30, 50, 0.06), 0 10px 28px -10px rgba(20, 30, 50, 0.16);
+  --shadow-lift: 0 1px 2px rgba(20, 30, 50, 0.05), 0 6px 16px -10px rgba(20, 30, 50, 0.18);
+  --shadow-tint: none;
+  --shadow-quiet: none;
+}
+@utility shadow-box { box-shadow: var(--shadow-box); }
+@utility shadow-lift { box-shadow: var(--shadow-lift); }
+@utility shadow-tint { box-shadow: var(--shadow-tint); }
+@utility shadow-quiet { box-shadow: var(--shadow-quiet); }
+
+/* New agent window (DESIGN.md "New agent window"): the
+   page behind eases back to 98.6 % while it is open. #root has no height of
+   its own, so the 40 % origin is measured on the viewport. */
+@media (min-width: 48rem) and (prefers-reduced-motion: no-preference) {
+  html[data-page-push] #root {
+    transform-origin: 50% 40vh;
+    transition: scale 200ms var(--ease-out-strong);
+  }
+  html[data-page-push="open"] #root {
+    scale: 0.986;
+  }
 }
 
 /* Keep every canonical size available to runtime canvas and audit consumers. */
@@ -170,7 +231,11 @@
   --text-22: 1.375rem;
   --text-24: 1.5rem;
   --text-28: 1.75rem;
+  --text-34: 2.125rem;
   --text-36: 2.25rem;
+  --text-38: 2.375rem;
+  --text-46: 2.875rem;
+  --text-54: 3.375rem;
 }
 
 /* ───────────────────────────────────────────────────────────────────────
@@ -274,6 +339,129 @@ html.theme-dark {
   --color-chat-bubble-foreground: #EFEFF1;
 }
 
+/* ───────────────────────────────────────────────────────────────────────
+   Assistant themes (DESIGN.md "Assistant themes"). `useApplyTheme
+   ("assistant")` adds `assistant-display` to <html>, so these remaps reach
+   only the assistant and its portals; Studio keeps the blocks above.
+   Day is "Cool clean", night is "Glow". (0,2,1) ties the user's custom
+   colour sheet, which is appended later and so still wins.
+   ─────────────────────────────────────────────────────────────────────── */
+html.assistant-display {
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Host Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+html.assistant-display.theme-light {
+  --color-background: #F5F6F8;
+  --color-foreground: #1D2026;
+  --color-card: #FFFFFF;
+  --color-card-foreground: #1D2026;
+  --color-popover: #FFFFFF;
+  --color-popover-foreground: #1D2026;
+  --color-sidebar: color-mix(in srgb, #F5F6F8 74%, transparent);
+  --color-sidebar-hover: rgba(20, 30, 50, 0.045);
+  --color-surface: #FFFFFF;
+  --color-primary: #6541D8;
+  --color-primary-text: #6541D8;
+  --color-ring: #6541D8;
+  --color-secondary: #ECE6FE;
+  --color-secondary-foreground: #4A505C;
+  --color-accent: #ECE6FE;
+  --color-accent-foreground: #1D2026;
+  --color-muted: #ECEEF2;
+  --color-muted-foreground: #4A505C;
+  --color-destructive: #C23B3B;
+  --color-border: rgba(20, 30, 50, 0.09);
+  --color-input: rgba(20, 30, 50, 0.17);
+  --color-input-focus: #6541D8;
+  --color-success: #0B7A55;
+  --color-warning: #9A4508;
+  --color-error: #C23B3B;
+  --color-text-tertiary: #6A707C;
+  --color-hairline: rgba(20, 30, 50, 0.09);
+  --color-hairline-strong: rgba(20, 30, 50, 0.17);
+  --color-overlay: rgba(20, 30, 50, 0.045);
+  --color-overlay-strong: rgba(20, 30, 50, 0.075);
+  --color-chat-bubble: #EEEAFD;
+  --color-chat-bubble-foreground: #1D2026;
+}
+
+html.assistant-display.theme-dark {
+  --color-background: #0B0A12;
+  --color-foreground: #EEEBF5;
+  --color-card: rgba(220, 205, 255, 0.075);
+  --color-card-foreground: #EEEBF5;
+  /* Menus, dialogs and side panels stay solid so text over them stays readable. */
+  --color-popover: #17151F;
+  --color-popover-foreground: #EEEBF5;
+  --color-sidebar: rgba(11, 10, 18, 0.55);
+  --color-sidebar-hover: rgba(220, 205, 255, 0.06);
+  --color-surface: rgba(255, 255, 255, 0.045);
+  --color-primary: #A98DFF;
+  --color-primary-text: #A98DFF;
+  --color-primary-foreground: #120F1C;
+  --color-ring: #A98DFF;
+  --color-secondary: rgba(169, 141, 255, 0.16);
+  --color-secondary-foreground: #BAB5C9;
+  --color-accent: rgba(169, 141, 255, 0.16);
+  --color-accent-foreground: #EEEBF5;
+  --color-muted: #15131F;
+  --color-muted-foreground: #BAB5C9;
+  --color-destructive: #F07272;
+  --color-border: rgba(220, 205, 255, 0.1);
+  --color-input: rgba(220, 205, 255, 0.2);
+  --color-input-focus: #A98DFF;
+  --color-success: #22B07D;
+  --color-warning: #FFB070;
+  --color-error: #F07272;
+  --color-text-tertiary: #9690A8;
+  --color-hairline: rgba(220, 205, 255, 0.1);
+  --color-hairline-strong: rgba(220, 205, 255, 0.2);
+  --color-overlay: rgba(220, 205, 255, 0.06);
+  --color-overlay-strong: rgba(220, 205, 255, 0.1);
+  --color-chat-bubble: #2D2550;
+  --color-chat-bubble-foreground: #EEEBF5;
+
+  --color-violet-deep: #A98DFF;
+  --color-lilac-soft: rgba(169, 141, 255, 0.16);
+  --color-done: #22B07D;
+  --color-done-soft: rgba(34, 176, 125, 0.14);
+  --color-ask: #FFB070;
+  --color-ask-dot: #FF9A3C;
+  --color-ask-soft: rgba(255, 154, 60, 0.14);
+  --color-stop: #F07272;
+  --color-stop-soft: rgba(240, 114, 114, 0.14);
+  --color-faint: #9690A8;
+  --color-line: rgba(220, 205, 255, 0.1);
+  --color-line-strong: rgba(220, 205, 255, 0.2);
+  --color-tint: rgba(169, 141, 255, 0.13);
+  --color-tint-hover: rgba(169, 141, 255, 0.19);
+  --color-tint-foreground: #E4DCFF;
+  --color-tint-edge: rgba(205, 190, 255, 0.2);
+  --color-quiet: rgba(255, 255, 255, 0.04);
+  --color-quiet-hover: rgba(255, 255, 255, 0.08);
+  --color-quiet-edge: rgba(255, 255, 255, 0.1);
+  --color-box: rgba(220, 205, 255, 0.075);
+  --color-panel: #17151F;
+  --color-slab: rgba(255, 255, 255, 0.015);
+  --color-field: rgba(255, 255, 255, 0.06);
+  --shadow-box: none;
+  --shadow-lift: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 20px 40px -24px rgba(0, 0, 0, 0.9);
+  --shadow-tint: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 6px 16px -10px rgba(151, 117, 250, 0.35);
+  --shadow-quiet: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  /* The night sky behind the sidebar and the slab (see .assistant-sky). */
+  --sky-light: rgba(169, 141, 255, 0.08);
+  --sky-violet: rgba(151, 117, 250, 0.24);
+  --sky-lilac: rgba(96, 165, 250, 0.11);
+  --sky-swirl-a: rgba(169, 141, 255, 0.13);
+  --sky-swirl-b: rgba(101, 65, 216, 0.16);
+  --sky-floor: #0A0910;
+}
+
+html.assistant-display body {
+  -webkit-font-smoothing: antialiased;
+}
+
 html:is(.theme-light, .theme-dark) body {
   @apply type-body;
 }
@@ -290,8 +478,10 @@ html:is(.theme-light, .theme-dark) :where(button:not([role="switch"]):not([role=
 }
 
 /* Compact spacing must still leave room for enlarged labels and usable
-   pointer targets. The tab strip must contain the same padding as its tabs. */
-html:is(.theme-light, .theme-dark) :where(button:not([role="switch"]):not([role="checkbox"]), [role="button"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="tablist"], input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+   pointer targets. The tab strip must contain the same padding as its tabs.
+   `.assistant-ui` controls (the assistant's own controls) set fixed heights that
+   already clear the 24 px floor above, so they keep them. */
+html:is(.theme-light, .theme-dark) :where(button:not([role="switch"]):not([role="checkbox"]):not(.assistant-ui), [role="button"]:not(.assistant-ui), [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="tablist"]:not(.assistant-ui), input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
   height: auto;
   min-height: max(24px, 1.5rem, calc(1lh + var(--spacing) * 2));
 }
@@ -379,7 +569,7 @@ html:is(.theme-light, .theme-dark) .shell-nav-item > svg:is(.lucide, [data-ui-ic
   color: var(--color-text-tertiary);
 }
 
-html:is(.theme-light, .theme-dark) :where(button, a, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]):not(:where([data-icon-button], .ui-icon-button, [data-grouped-row], [data-thread-title], .shell-user-block)):has(> :is(svg.lucide, svg[data-ui-icon])) {
+html:is(.theme-light, .theme-dark) :where(button, a, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]):not(:where([data-icon-button], .ui-icon-button, [data-grouped-row], [data-thread-title], .shell-user-block, .assistant-ui)):has(> :is(svg.lucide, svg[data-ui-icon])) {
   column-gap: calc(0.5em * var(--display-density));
   padding-inline: calc(0.75em * var(--display-density));
   padding-block: calc(0.375em * var(--display-density));
@@ -439,7 +629,7 @@ html:is(.theme-light, .theme-dark) [data-grouped-list] [data-slot="grouped-selec
 
 html:is(.theme-light, .theme-dark) [data-grouped-row] > * { margin-block: 0; }
 
-html:is(.theme-light, .theme-dark) button:has(> svg.lucide):not([data-icon-button]):not([data-thread-title]):not(.shell-nav-item):not([data-composer-settings-trigger]):not([data-composer-settings] button) {
+html:is(.theme-light, .theme-dark) button:has(> svg.lucide):not([data-icon-button]):not([data-thread-title]):not(.shell-nav-item):not(.assistant-ui):not([data-composer-settings-trigger]):not([data-composer-settings] button) {
   flex-wrap: wrap;
 }
 
@@ -1199,56 +1389,6 @@ html.theme-dark .assistant-halo--visible {
   }
 }
 
-/* Workspace glyphs play one activation cycle, then restore lucide's rest
-   frame. A negative delay resumes the same timeline after SPA navigation. */
-.nav-glyph-chimney { transform: translateY(5px); }
-[data-playing] .nav-glyph-chimney {
-  animation: nav-glyph-chimney var(--nav-glyph-duration) ease-out 1 both;
-  animation-delay: var(--nav-glyph-offset);
-}
-@keyframes nav-glyph-chimney {
-  0%, 100% { transform: translateY(5px); }
-  13% { transform: translateY(-0.5px); }
-  21%, 86% { transform: translateY(0); }
-}
-.nav-glyph-smoke-puff {
-  transform-box: fill-box;
-  transform-origin: center;
-  opacity: 0;
-  animation: nav-glyph-smoke 1.5s ease-out 1 both;
-}
-@keyframes nav-glyph-smoke {
-  0% { opacity: 0; transform: translate(0, 0) scale(0.6); }
-  15% { opacity: 0.9; }
-  50% { transform: translate(0.6px, -3.5px) scale(1.1); }
-  100% { opacity: 0; transform: translate(2.5px, -7px) scale(1.6); }
-}
-.nav-glyph-heartbeat {
-  opacity: 0;
-  stroke-dasharray: 28 200;
-  stroke-dashoffset: 28;
-}
-[data-playing] > .nav-glyph-heartbeat {
-  opacity: 1;
-  animation: nav-glyph-heartbeat var(--nav-glyph-duration) linear 1 both;
-  animation-delay: var(--nav-glyph-offset);
-}
-@keyframes nav-glyph-heartbeat {
-  0% { stroke-dashoffset: 28; }
-  70%, 100% { stroke-dashoffset: -100; }
-}
-[data-playing] .nav-glyph-minute-hand,
-[data-playing] .nav-glyph-hour-hand {
-  transform-origin: 16px 16.2px;
-  animation: nav-glyph-hand var(--nav-glyph-duration) ease-in-out 1 both;
-  animation-delay: var(--nav-glyph-offset);
-}
-[data-playing] .nav-glyph-minute-hand { --nav-glyph-hand-turn: 720deg; }
-[data-playing] .nav-glyph-hour-hand { --nav-glyph-hand-turn: 360deg; }
-@keyframes nav-glyph-hand {
-  to { transform: rotate(var(--nav-glyph-hand-turn)); }
-}
-
 /* ── Card hover glow ── */
 .hover-glow {
   transition:
@@ -1481,11 +1621,8 @@ html.assistant-display [data-chat-index-target] {
 [data-chat-index-rail][data-scroll-edges~="top"] { --scroll-fade-top: min(calc(var(--chat-index-pitch) * 4), 20%); }
 [data-chat-index-rail][data-scroll-edges~="bottom"] { --scroll-fade-bottom: min(calc(var(--chat-index-pitch) * 4), 20%); }
 
-@media (min-width: 768px) {
-  [data-chat-content-layout]:has([data-chat-index-rail]) {
-    --chat-index-width: var(--chat-index-track-width);
-  }
-}
+/* The index sits in the transcript's 40px right gutter (it shows from 768px,
+   where that gutter applies), so the reading column keeps its centre. */
 
 /* A chat transcript fades only its text: the scrollbar strip on its right
    (mid-slab beside the machine column) stays fully drawn. */
@@ -1500,6 +1637,31 @@ html.assistant-display [data-chat-index-target] {
   mask-position: left top, right top;
   mask-repeat: no-repeat;
   mask-composite: add;
+}
+
+/* Under the floating composer (DESIGN.md "Composer"): instead of an
+   opaque band, the transcript fades out behind the frosted composer.
+   `--composer-fade` is the composer dock's height. Layers: the scrollbar strip
+   stays drawn (add), the edge fades and the composer fade both apply
+   (intersect). */
+[data-chat-transcript][data-scroll-fade][data-composer-mask] {
+  mask-image:
+    linear-gradient(black, black),
+    linear-gradient(to bottom,
+      transparent, rgb(0 0 0 / 65%) calc(var(--scroll-fade-top) * .4),
+      black var(--scroll-fade-top),
+      black calc(100% - var(--scroll-fade-bottom)), transparent),
+    linear-gradient(to bottom,
+      black calc(100% - var(--composer-fade, 0px) - 60px),
+      rgb(0 0 0 / 35%) calc(100% - var(--composer-fade, 0px) - 20px),
+      transparent calc(100% - var(--composer-fade, 0px) + 14px));
+  mask-size:
+    var(--assistant-scrollbar-width, 0px) 100%,
+    calc(100% - var(--assistant-scrollbar-width, 0px)) 100%,
+    calc(100% - var(--assistant-scrollbar-width, 0px)) 100%;
+  mask-position: right top, left top, left top;
+  mask-repeat: no-repeat;
+  mask-composite: add, intersect, add;
 }
 
 /* While the open agent's row is pinned to the top of the list, rows slide
@@ -1584,4 +1746,7 @@ html:is(.theme-light, .theme-dark) [data-icon-button] {
 /* Field-label role is identical for shared and manually authored forms. */
 html:is(.theme-light, .theme-dark) [data-field-label] {
   @apply type-field-label;
+}
+html:is(.theme-light, .theme-dark) [data-field-label][data-label-size="assistant"] {
+  @apply type-field-label-assistant;
 }

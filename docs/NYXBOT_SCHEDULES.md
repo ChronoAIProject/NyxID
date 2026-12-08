@@ -297,6 +297,27 @@ instructions, tool arguments and delivery content stay out of the export.
     each part from `nyxid__read_tool_result(ref, part=next_part)` in the same
     turn. Pass the assembled page's `next_cursor` as `cursor` with the same
     filters until `next_cursor` is null.
+  - **Update confirmation review and staleness binding.** When
+    `nyxid__update_schedule` requires an owner confirmation card, the server
+    validates the requested change against the live automation first and attaches
+    a structured `automation_update` review snapshot to the card
+    (`changed_fields`, `unchanged_fields`, `current` and `proposed` authored
+    states including the full proposed instruction, plus an internal
+    `base_state_digest` over the automation's authored fields, status and
+    `updated_at` millisecond timestamp, and any newly selected target
+    `proposed_agent_id`). The card's bounded `summary` stays metadata-only
+    (`Change a scheduled automation: id <id>`) so instruction text never reaches
+    push notifications, notification feeds, channel reply notices, group lists,
+    voice readback/classifiers, audit logs, account exports or debug logs. Only
+    the authenticated owner conversation API projects `automation_update` (with
+    a live `stale` indicator, omitting internal binding fields) for the web
+    confirmation card. Approving a stale card fails with `409 Conflict` (denial
+    remains allowed); retrying execution after the automation changes or is
+    removed, or after a newly targeted specialist is destroyed, expires the card
+    as stale and refuses with `acknowledgement_stale` without consuming or
+    applying the change. Existing `arguments_digest`, one-time consumption,
+    access-mode, webhook-floor, specialist and guest rules remain unchanged, and
+    the field is additive for mixed-version replicas.
   - `nyxid__run_schedule_now`: run once now, to test.
 - **Webhook triggers to agents.** Creating one needs its inbound secret shown
   exactly once. Secrets never pass through chat, so NyxBot hands out a

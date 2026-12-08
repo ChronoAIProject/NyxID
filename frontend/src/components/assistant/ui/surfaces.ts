@@ -1,0 +1,26 @@
+/*
+ * Shared assistant surfaces (DESIGN.md "Assistant buttons and boxes").
+ * Class strings rather than components, so lists, links and buttons can all
+ * take the same surface without an extra wrapper element.
+ */
+
+/** A box: white with a soft lift by day, violet-tinted glass by night. */
+export const ASSISTANT_BOX =
+  "rounded-[14px] border border-transparent bg-box shadow-box dark:backdrop-blur-[18px] dark:backdrop-saturate-[1.4]";
+
+/** A list box: a box whose rows are separated by hairlines. */
+export const ASSISTANT_LIST = `${ASSISTANT_BOX} overflow-hidden [&>*+*]:border-t [&>*+*]:border-line`;
+
+/** A dashed hint box for empty states ("Nothing yet…"). */
+export const ASSISTANT_QUIET_BOX =
+  "rounded-xl border border-dashed border-line-strong px-4 py-3.5 type-secondary text-muted-foreground";
+
+/** Rows inside a box press to 98.5 % and draw their focus ring inside the row. */
+export const ASSISTANT_ROW_PRESS =
+  "transition-[background-color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep";
+
+/** The light scrim behind an assistant side panel (no blur), shared by every right-hand panel. */
+export const ASSISTANT_PANEL_SCRIM = "backdrop-blur-none bg-[rgba(23,23,26,0.16)]";
+
+/** Page width for list pages (Automations, Machines, Plugins, Approvals). */
+export const ASSISTANT_PAGE_WIDTH = "max-w-[1000px]";
