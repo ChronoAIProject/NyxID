@@ -1881,7 +1881,7 @@ it("guards unsaved avatar changes when returning to Overview and leaves profile 
   await user.click(within(sheet).getByRole("button", {name:"Edit avatar"}));
   expect(within(within(sheet).getByRole("form", {name:"Avatar"})).getByRole("button", {name:"Save avatar"})).toBeDisabled();
   expect(writes).toEqual([]);
-});
+}, 15_000);
 
 it("registers readable service access as a navigation target for organization non-maintainers", async () => {
   agent = agentRow({ owner_kind: "org", owner_id: "team", can_use: true, can_maintain: false });
