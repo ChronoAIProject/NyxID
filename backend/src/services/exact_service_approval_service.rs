@@ -661,15 +661,28 @@ pub async fn redeem_request(
                     }
                 }
             }
-            Ok(mcp_service::McpToolExecutionOutcome::ProviderOutcomeUnknown(_)) => {
-                ExactServiceApprovalRedemption {
-                    status: ExactServiceRedemptionStatus::Failed,
-                    admitted_at: now,
-                    completed_at: Some(completed_at),
-                    receipt: None,
-                    failure_code: Some(PROVIDER_OUTCOME_UNKNOWN.to_string()),
-                }
-            }
+            Ok(
+                mcp_service::McpToolExecutionOutcome::ProviderOutcomeUnknown(_)
+                | mcp_service::McpToolExecutionOutcome::ProviderResponseBodyError {
+                    error_code: "response_body_read_failed",
+                    ..
+                },
+            ) => ExactServiceApprovalRedemption {
+                status: ExactServiceRedemptionStatus::Failed,
+                admitted_at: now,
+                completed_at: Some(completed_at),
+                receipt: None,
+                failure_code: Some(PROVIDER_OUTCOME_UNKNOWN.to_string()),
+            },
+            Ok(mcp_service::McpToolExecutionOutcome::ProviderResponseBodyError {
+                error, ..
+            }) => ExactServiceApprovalRedemption {
+                status: ExactServiceRedemptionStatus::Failed,
+                admitted_at: now,
+                completed_at: Some(completed_at),
+                receipt: None,
+                failure_code: Some(safe_execution_failure_code(&error).to_string()),
+            },
             Ok(mcp_service::McpToolExecutionOutcome::ProviderUnreachable(_)) => {
                 ExactServiceApprovalRedemption {
                     status: ExactServiceRedemptionStatus::Failed,

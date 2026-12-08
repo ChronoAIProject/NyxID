@@ -578,7 +578,7 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     ),
     (
         "handlers/mcp_transport.rs",
-        "content_result_with_notifications_and_diagnostic",
+        "content_result_with_notifications_and_outcome_and_diagnostic",
         "sse",
         1,
         "Work (a): bounded result/transfer body; middleware retains work through EOF/Drop.",

@@ -119,6 +119,33 @@ struct MemoryRecoveryResponse {
 }
 
 #[derive(Serialize)]
+pub struct ServiceToolOutcomeResponse {
+    stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    downstream_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection_id: Option<String>,
+}
+
+impl From<crate::models::assistant_conversation::ServiceToolOutcome>
+    for ServiceToolOutcomeResponse
+{
+    fn from(row: crate::models::assistant_conversation::ServiceToolOutcome) -> Self {
+        Self {
+            stage: row.stage,
+            downstream_status: row.downstream_status,
+            error_code: row.error_code,
+            operation: row.operation,
+            connection_id: row.connection_id,
+        }
+    }
+}
+
+#[derive(Serialize)]
 pub struct ActivityResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<ActivityDecisionResponse>,
@@ -130,6 +157,8 @@ pub struct ActivityResponse {
     ended_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<crate::models::assistant_conversation::ActivityFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_outcome: Option<ServiceToolOutcomeResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_recovery: Option<MemoryRecoveryResponse>,
 }
@@ -148,6 +177,7 @@ impl From<crate::models::assistant_conversation::TurnActivity> for ActivityRespo
             started_at: row.started_at,
             ended_at: row.ended_at,
             failure: row.failure,
+            service_outcome: row.service_outcome.map(Into::into),
             memory_recovery: row
                 .memory_recovery
                 .filter(|part| !part.unlinked)

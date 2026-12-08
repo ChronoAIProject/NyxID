@@ -322,6 +322,27 @@ impl std::fmt::Debug for PlatformTurnOrigin {
     }
 }
 
+/// Metadata-only outcome of one service tool call.
+/// Never carries credentials, assertions, headers, arguments, URLs, or response bodies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceToolOutcome {
+    /// Closed stage string written through `ServiceToolStage::as_str()`.
+    pub stage: String,
+    /// Exact downstream HTTP status when a wire status line was received.
+    /// Always `None` for pre-dispatch refusals and no-response transport errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downstream_status: Option<u16>,
+    /// Closed, server-owned safe error code (never arbitrary provider body text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Published operation name (`endpoint.name`, or `"request"` for generic proxy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// Exact `UserService._id` when visible to this caller; always omitted on guest turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+}
+
 /// One tool call made with the chat's key during a live turn. Metadata only:
 /// the label is a tool identifier, never arguments, results, or secrets.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -345,6 +366,8 @@ pub struct TurnActivity {
     pub status: String,
     #[serde(default)]
     pub failure: Option<ActivityFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_outcome: Option<ServiceToolOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_recovery: Option<MemoryRecovery>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]

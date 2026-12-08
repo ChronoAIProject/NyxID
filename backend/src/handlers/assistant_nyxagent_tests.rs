@@ -5165,6 +5165,7 @@ fn activity_response_failure_contract_omits_absent_http_status() {
                 },
                 provider_detail: None,
             }),
+            service_outcome: None,
             started_at: Utc::now(),
             ended_at: None,
         }
