@@ -1045,22 +1045,36 @@ can release them. A concurrent human hold wins over evaluation error handling.
 Readiness publishes the exact effective-tax snapshot validated against the live
 Lago country policy, replacing even a TTL-fresh cache. Publication transactionally
 fences the captured wallet tax generation, plan epoch and previous profile
-revision; an ordering loss cannot certify another cached or provider snapshot.
+revision. The final Ready transaction write-fences that published snapshot,
+wallet generation and plan epoch again; intervening invalidation publishes
+`provider_retry_pending` with no certified fingerprint, including periodic Ready
+verification. A concurrent human revision or hold retains precedence.
 New wallet-funded reservations require current canonical version/country/customer
 and the verified effective-tax fingerprint. Ordinary, managed, public, pool,
 Sandbox and machine funding all check after allowance/grant allocation; a zero
 wallet share remains eligible during provider failure. Machine funds estimates
 with a positive wallet share and `/billing/bill` quotes fail closed while
-unresolved. Previously admitted work settles from its stored tax snapshot.
+unresolved. Quotes and positive-wallet machine estimates read readiness,
+canonical buyer details and the matching tax snapshot in one database snapshot
+transaction, reject expired or invalidated tax rows, and compute from that exact
+certified snapshot. Previously admitted work settles from its stored tax snapshot.
 
 The bounded sweep evaluates at most 64 owners within 20 seconds. Status-equality
 queries prioritize pending evaluations and provider retries, then discover
 legacy wallets without a country-tax state, then evaluate long-backoff unsupported
 or misconfigured policy and due Ready verification. Legacy discovery requires a
-nonempty subscription and a live owner without accepted erasure; indexed owner
-lookups exclude existing states and a process-local round-robin wallet-ID cursor
-prevents contended wallets from starving later owners. All three tiers share the
-64-owner and 20-second budget. Missing-country,
+nonempty subscription and a live owner without accepted erasure. It first reads
+at most 128 raw wallet IDs through the primary ID index, then filters their
+subscriptions and uses bounded indexed owner-ID queries for existing states,
+live users and accepted erasure. Fully evaluated steady-state pages perform no
+user or erasure query. A process-local round-robin cursor advances across filtered
+rows and attempted owners, retains the position before an unattempted eligible
+owner, and wraps after a completed short page. Discovery query timeouts retain
+the cursor and continue to lower tiers. Legacy work reserves 16 owner slots and
+five seconds for lower tiers, uses at most eight seconds, and bounds discovery
+queries to three seconds; when at most five seconds remain it consumes at most
+one third of that time. All three tiers share the 64-owner and 20-second budget.
+Missing-country,
 non-SG-review, pending-capture and held states are event-driven and do not consume
 the periodic page. Ready verification runs no more often than the configured tax
 TTL or 900 seconds, whichever is longer, and detects managed-tax removal or rate

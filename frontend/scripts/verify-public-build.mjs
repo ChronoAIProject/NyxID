@@ -11,11 +11,8 @@ import { createHash } from "node:crypto";
 import { verifyMarkdownContract } from "./public-markdown-contract.mjs";
 import { semanticMarkdown } from "./public-content.mjs";
 import { Window } from "happy-dom";
-import { verifyFontBuild } from "./font-contract.mjs";
 const root = path.resolve(import.meta.dirname, ".."),
   dist = path.join(root, "dist");
-const fontProof = await verifyFontBuild(root, dist);
-console.log("Local font proof:", JSON.stringify(fontProof));
 const release = JSON.parse(
   await fs.readFile(path.join(dist, "public-release.json"), "utf8"),
 );
@@ -64,14 +61,22 @@ const sitemap = await fs.readFile(path.join(dist, "sitemap.xml"), "utf8");
 const llms = await fs.readFile(path.join(dist, "llms.txt"), "utf8");
 const failures = [];
 const googleFontImport = /@import\s*(?:url\(\s*)?["']?(?:https?:)?\/\/fonts\.googleapis\.com\b/i;
+const expectedFontFamilies = [
+  "Host Grotesk:wght@300..800",
+  "JetBrains Mono:wght@400;500",
+  "Mona Sans:wght@400;500;600;700",
+  "Noto Sans SC:wght@400;500;700",
+];
 function verifyFontLoading(doc, label) {
-  for (const link of doc.head.querySelectorAll("link[href]")) {
+  const families = new Set();
+  for (const link of doc.head.querySelectorAll('link[rel="stylesheet"][href]')) {
     const url = new URL(link.getAttribute("href"), PUBLIC_ORIGIN);
-    assert.ok(!["fonts.googleapis.com", "fonts.gstatic.com"].includes(url.hostname),
-      `${label}: fonts must load from the same origin`);
-    if (link.rel === "stylesheet")
-      assert.ok(!link.hasAttribute("onload"), `${label}: font loading must not use inline onload`);
+    if (url.origin !== "https://fonts.googleapis.com") continue;
+    assert.ok(!link.hasAttribute("onload"), `${label}: font loading must not use inline onload`);
+    for (const family of url.searchParams.getAll("family")) families.add(family);
   }
+  assert.deepEqual([...families].sort(), [...expectedFontFamilies].sort(),
+    `${label}: load the existing fonts through ordinary HTML stylesheets`);
   for (const style of doc.querySelectorAll("style"))
     assert.ok(!googleFontImport.test(style.textContent),
       `${label}: external fonts must not be imported into application CSS`);

@@ -6,6 +6,7 @@ use crate::{
             BillingCountryTaxState as State, COLLECTION_NAME, CountryTaxReadiness as Status,
         },
         billing_profile::BillingProfile,
+        billing_tax_profile::BillingTaxProfile,
         billing_topup_session::{BillingTopUpSession, StripeCheckoutParamsVersion},
         billing_wallet::BillingWallet,
     },
@@ -275,7 +276,7 @@ pub(crate) async fn require_ready_in_session(
     db: &Database,
     tx: &mut ClientSession,
     wallet: &BillingWallet,
-) -> AppResult<()> {
+) -> AppResult<BillingTaxProfile> {
     let state = db
         .collection::<State>(COLLECTION_NAME)
         .find_one(doc! {"owner_id":&wallet.owner_id})
@@ -301,27 +302,29 @@ pub(crate) async fn require_ready_in_session(
     if state.effective_tax_fingerprint.as_deref() != Some(tax.fingerprint.as_str()) {
         return Err(claim::unavailable());
     }
-    Ok(())
+    Ok(tax)
 }
+#[cfg(test)]
 pub(crate) async fn require_ready(db: &Database, wallet: &BillingWallet) -> AppResult<()> {
-    let state = db
-        .collection::<State>(COLLECTION_NAME)
-        .find_one(doc! {"owner_id":&wallet.owner_id})
-        .await?
-        .ok_or_else(claim::unavailable)?;
-    let profile = super::super::profile::get(db, &wallet.owner_id).await?;
-    if !matches(&state, profile.as_ref(), wallet) {
+    let context = (db, wallet);
+    transaction_service::run_db_only(db, &context, |tx, c| {
+        Box::pin(async move { require_ready_in_session(c.0, tx, c.1).await.map(|_| ()) })
+    })
+    .await
+}
+
+pub(crate) async fn require_ready_profile(
+    db: &Database,
+    wallet: &BillingWallet,
+    ttl: u64,
+) -> AppResult<BillingTaxProfile> {
+    let context = (db, wallet);
+    let tax = transaction_service::run_db_only(db, &context, |tx, c| {
+        Box::pin(async move { require_ready_in_session(c.0, tx, c.1).await })
+    })
+    .await?;
+    if !super::super::taxes::is_fresh(&tax, wallet, ttl) {
         return Err(claim::unavailable());
     }
-    let tax = db
-        .collection::<crate::models::billing_tax_profile::BillingTaxProfile>(
-            crate::models::billing_tax_profile::COLLECTION_NAME,
-        )
-        .find_one(doc! {"owner_id":&wallet.owner_id})
-        .await?
-        .ok_or_else(claim::unavailable)?;
-    if state.effective_tax_fingerprint.as_deref() != Some(tax.fingerprint.as_str()) {
-        return Err(claim::unavailable());
-    }
-    Ok(())
+    Ok(tax)
 }

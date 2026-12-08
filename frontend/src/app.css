@@ -1,7 +1,6 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "./typography.css";
-@import "./fonts.css";
 
 /* Class-based `dark:` variant. By default Tailwind v4 binds `dark:` to
    `@media (prefers-color-scheme: dark)`; we rebind it to the dashboard's

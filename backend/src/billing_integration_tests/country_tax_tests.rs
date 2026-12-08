@@ -113,6 +113,11 @@ impl Fixture {
                 return s.receipts.get(id).filter(|r|req.url.query_pairs().any(|(k,v)|k=="customer_external_id"&&Some(v.as_ref())==r["customer_external_id"].as_str()))
                     .map_or(ResponseTemplate::new(404),|r|ResponseTemplate::new(200).set_body_json(json!({"customer_tax_assignment":r,"draft_refresh_pending":s.draft_refresh_pending})));
             }
+            if path.ends_with("/current_usage") {return ResponseTemplate::new(200).set_body_json(json!({"customer_usage":{
+                "currency":"USD","from_datetime":"2026-12-01T00:00:00Z","to_datetime":"2026-12-31T23:59:59Z",
+                "amount_cents":100,"taxes_amount_cents":9,"total_amount_cents":109,
+                "charges_usage":[{"billable_metric":{"code":"metric","name":"Fixture requests"},"amount_cents":100,"units":"1","charge":{}}]
+            }}));}
             if path.ends_with("/taxes/sg_gst_new") {return ResponseTemplate::new(200).set_body_json(json!({"tax":{"code":"sg_gst_new","name":"Changed configured GST","rate":"9","applied_to_organization":false}}));}
             if path.ends_with("/taxes/sg_gst_9") {return ResponseTemplate::new(200).set_body_json(json!({"tax":tax}));}
             if path.ends_with(&format!("/customers/{customer}"))||path.ends_with("/customers") {
@@ -2224,10 +2229,382 @@ async fn country_due_discovers_legacy_personal_and_org_wallets_behind_inactive_a
             .await
             .unwrap(),
         2,
-        "inactive/deleting/erased prefixes are excluded before the bounded page"
+        "inactive/deleting/erased prefixes are filtered within the bounded raw page"
     );
     server.abort();
     let _ = server.await;
     personal.db.drop().await.unwrap();
     org.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_due_timeout_and_filtered_raw_pages_preserve_lower_tier_and_progress_in_three_ticks()
+ {
+    use crate::models::billing_tax_profile::BillingTaxProfile;
+    use country_tax::{SweepLimits, reconcile_due_with_limits};
+    let mut f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.remote.lock().unwrap().entity_taxes =
+        vec![json!({"code":"sg_gst_9","name":"GST","rate":"9"})];
+    f.run().await;
+    create_usage_index(&f.db).await;
+    insert_fresh_rates(&f.db).await;
+    // Sorted raw IDs make the first full page entirely ineligible. Independent
+    // local owners share this fixture's synthetic provider configuration.
+    f.db.collection::<BillingWallet>(BILLING_WALLET)
+        .delete_one(doc! {"_id":&f.wallet.id})
+        .await
+        .unwrap();
+    f.wallet.id = "0000-000".into();
+    f.wallet.balance_credits = Credits::from_whole(100);
+    f.db.collection::<BillingWallet>(BILLING_WALLET)
+        .insert_one(&f.wallet)
+        .await
+        .unwrap();
+    let canonical = profile::get(&f.db, &f.owner).await.unwrap().unwrap();
+    let certified =
+        f.db.collection::<BillingTaxProfile>("billing_tax_profiles")
+            .find_one(doc! {"owner_id":&f.owner})
+            .await
+            .unwrap()
+            .unwrap();
+    let baseline = f.state().await;
+    let mut owners = Vec::new();
+    for index in 1..=5 {
+        let owner = insert_owner(&f.db).await;
+        let mut wallet = f.wallet.clone();
+        wallet.id = if index == 5 {
+            "zzzz-ready".into()
+        } else {
+            format!("0000-{index:03}")
+        };
+        wallet.owner_id.clone_from(&owner);
+        f.db.collection::<BillingWallet>(BILLING_WALLET)
+            .insert_one(wallet)
+            .await
+            .unwrap();
+        let mut saved = canonical.clone();
+        saved.id = Uuid::new_v4().to_string();
+        saved.owner_id.clone_from(&owner);
+        f.db.collection::<BillingProfile>("billing_profiles")
+            .insert_one(saved)
+            .await
+            .unwrap();
+        owners.push(owner);
+    }
+    f.db.collection::<bson::Document>("users")
+        .update_one(doc! {"_id":&owners[0]}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    f.db.collection::<bson::Document>("users")
+        .update_one(
+            doc! {"_id":&owners[1]},
+            doc! {"$set":{"credit_funding_deleting":true}},
+        )
+        .await
+        .unwrap();
+    f.db.collection::<bson::Document>(crate::services::erasure_admission::COLLECTION)
+        .insert_one(doc! {"_id":&owners[2],"erasure_accepted":true})
+        .await
+        .unwrap();
+    let legacy = &owners[3];
+    let lower = &owners[4];
+    let mut lower_tax = certified;
+    lower_tax.id = Uuid::new_v4().to_string();
+    lower_tax.owner_id.clone_from(lower);
+    f.db.collection::<BillingTaxProfile>("billing_tax_profiles")
+        .insert_one(lower_tax)
+        .await
+        .unwrap();
+    let mut lower_state = baseline;
+    lower_state.id = "zzzz-ready".into();
+    lower_state.owner_id.clone_from(lower);
+    lower_state.next_retry_at = Some(chrono::DateTime::UNIX_EPOCH);
+    f.db.collection::<TaxState>("billing_country_tax_states")
+        .insert_one(lower_state)
+        .await
+        .unwrap();
+    let limits = SweepLimits {
+        legacy_page_size: 4,
+        ..Default::default()
+    };
+    let states = f.db.collection::<TaxState>("billing_country_tax_states");
+    let query_lower = || states.find_one(doc! {"owner_id":lower});
+    let legacy_absent = || states.find_one(doc! {"owner_id":legacy});
+    // Tick 1: no legacy query can run; lower-tier verification still commits.
+    assert_eq!(
+        reconcile_due_with_limits(
+            &f.db,
+            &f.lago,
+            &f.policy,
+            &f.key,
+            900,
+            SweepLimits {
+                legacy_query_timeout: std::time::Duration::ZERO,
+                ..limits
+            }
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert!(query_lower().await.unwrap().unwrap().next_retry_at.unwrap() > Utc::now());
+    assert!(legacy_absent().await.unwrap().is_none());
+    assert_eq!(country_tax::legacy_cursor(f.db.name()), None);
+    f.db.collection::<bson::Document>("billing_country_tax_states")
+        .update_one(
+            doc! {"owner_id":lower},
+            doc! {"$set":{"next_retry_at":bson::DateTime::from_millis(0)}},
+        )
+        .await
+        .unwrap();
+    // Tick 2: exactly four filtered raw rows advance the cursor, while the
+    // reserved lower-tier budget verifies the existing Ready payer again.
+    assert_eq!(
+        reconcile_due_with_limits(&f.db, &f.lago, &f.policy, &f.key, 900, limits)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(query_lower().await.unwrap().unwrap().next_retry_at.unwrap() > Utc::now());
+    assert!(legacy_absent().await.unwrap().is_none());
+    assert_eq!(
+        country_tax::legacy_cursor(f.db.name()).as_deref(),
+        Some("0000-003")
+    );
+    // Tick 3: the next short page discovers the live legacy payer and wraps.
+    assert_eq!(
+        reconcile_due_with_limits(&f.db, &f.lago, &f.policy, &f.key, 900, limits)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        legacy_absent().await.unwrap().unwrap().status,
+        Status::Ready
+    );
+    assert_eq!(country_tax::legacy_cursor(f.db.name()), None);
+    assert_eq!(
+        reserve_country_wallet(&f.db, legacy)
+            .await
+            .unwrap()
+            .unwrap()
+            .total_reserved_credits,
+        "1.09".parse().unwrap()
+    );
+    f.db.drop().await.unwrap();
+}
+
+fn country_gate(
+    phase: country_tax::TestPhase,
+) -> (
+    country_tax::TestGate,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+) {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    (
+        country_tax::TestGate {
+            phase,
+            entered: entered.clone(),
+            resume: resume.clone(),
+        },
+        entered,
+        resume,
+    )
+}
+
+#[tokio::test]
+async fn country_quote_and_machine_estimate_use_certified_snapshot_after_switch_and_refuse_invalidation()
+ {
+    use crate::{
+        models::machine_runtime_billing::MachineRuntimeRate,
+        services::billing::{bill, taxes},
+    };
+    for machine in [false, true] {
+        for invalidate in [false, true] {
+            let f = Fixture::new().await;
+            f.save(Some("SG")).await;
+            f.remote.lock().unwrap().customer_taxes =
+                vec![json!({"code":"operator_zero","name":"Exempt","rate":"0"})];
+            f.run().await;
+            let initial = f.state().await;
+            assert_eq!(initial.status, Status::Ready);
+            f.db.collection::<bson::Document>(BILLING_WALLET)
+                .update_one(
+                    doc! {"owner_id":&f.owner},
+                    doc! {"$set":{"balance_credits":Credits::from_whole(100)}},
+                )
+                .await
+                .unwrap();
+            {
+                let mut remote = f.remote.lock().unwrap();
+                remote.customer_taxes.clear();
+                remote.entity_taxes = vec![json!({"code":"sg_gst_9","name":"GST","rate":"9"})];
+            }
+            let (gate, entered, resume) = country_gate(country_tax::TestPhase::AfterEnsureFresh);
+            let db = f.db.clone();
+            let owner = f.owner.clone();
+            let quoted_wallet = f.wallet.clone();
+            let lago = LagoClient::new(f.provider.uri(), "synthetic-quote-key".into()).unwrap();
+            let mut config = test_app_config();
+            config.billing_country_tax = f.policy.clone();
+            let task = tokio::spawn(country_tax::TEST_GATE.scope(gate, async move {
+                if machine {
+                    let rate = MachineRuntimeRate {
+                        id: Uuid::new_v4().to_string(),
+                        profile_version: "remote-machine".into(),
+                        metric: BillingMetric::MachineRunningSeconds,
+                        lago_metric_code: "metric".into(),
+                        plan_code: "usage".into(),
+                        credits_per_second: Credits::from_whole(1),
+                        sync_status: crate::models::service_billing::PricingSyncStatus::Synced,
+                        retired: false,
+                        verified_at: Some(Utc::now()),
+                        created_at: Utc::now(),
+                    };
+                    BillingService::new_with_lago(db, Arc::new(config), Arc::new(lago))
+                        .runtime_funds_estimate(&owner, &rate)
+                        .await
+                        .map(|value| value.estimated_seconds)
+                } else {
+                    bill::current_with_country(&db, &lago, &quoted_wallet, 900, true)
+                        .await
+                        .map(|value| {
+                            assert!(value.tax_breakdown_available);
+                            assert_eq!(value.taxes.len(), 1);
+                            assert_eq!(value.taxes[0].amount, "0.09".parse().unwrap());
+                            value.taxes[0].rate_percent.to_string()
+                        })
+                }
+            }));
+            tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
+                .await
+                .unwrap();
+            if invalidate {
+                taxes::invalidate_owner(&f.db, &f.owner).await.unwrap();
+            } else {
+                f.db.collection::<bson::Document>("billing_country_tax_states")
+                    .update_one(
+                        doc! {"owner_id":&f.owner},
+                        doc! {"$set":{"next_retry_at":bson::DateTime::from_millis(0)}},
+                    )
+                    .await
+                    .unwrap();
+                f.run().await;
+                assert_ne!(
+                    f.state().await.effective_tax_fingerprint,
+                    initial.effective_tax_fingerprint
+                );
+            }
+            resume.notify_one();
+            let result = task.await.unwrap();
+            if invalidate {
+                assert!(
+                    matches!(result, Err(AppError::BillingProviderUnavailable(_))),
+                    "{result:?}"
+                );
+            } else {
+                assert_eq!(result.unwrap(), if machine { "91" } else { "9" });
+            }
+            assert_eq!(
+                wallet(&f.db, &f.owner).await.reserved_credits,
+                Credits::ZERO
+            );
+            f.db.drop().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn country_ready_commit_refuses_post_publication_owner_and_plan_invalidation_initial_and_periodic()
+ {
+    use crate::services::billing::taxes;
+    for periodic in [false, true] {
+        for plan in [false, true] {
+            let f = Fixture::new().await;
+            f.save(Some("SG")).await;
+            create_usage_index(&f.db).await;
+            insert_fresh_rates(&f.db).await;
+            f.db.collection::<bson::Document>(BILLING_WALLET)
+                .update_one(
+                    doc! {"owner_id":&f.owner},
+                    doc! {"$set":{"balance_credits":Credits::from_whole(100)}},
+                )
+                .await
+                .unwrap();
+            f.remote.lock().unwrap().entity_taxes =
+                vec![json!({"code":"sg_gst_9","name":"GST","rate":"9"})];
+            if periodic {
+                f.run().await;
+                assert_eq!(f.state().await.status, Status::Ready);
+                f.db.collection::<bson::Document>("billing_country_tax_states")
+                    .update_one(
+                        doc! {"owner_id":&f.owner},
+                        doc! {"$set":{"next_retry_at":bson::DateTime::from_millis(0)}},
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                assert_eq!(f.state().await.status, Status::PendingEvaluation);
+            }
+            let (gate, entered, resume) =
+                country_gate(country_tax::TestPhase::AfterTaxCachePublished);
+            let db = f.db.clone();
+            let owner = f.owner.clone();
+            let key = f.key.clone();
+            let policy = f.policy.clone();
+            let lago = LagoClient::new(f.provider.uri(), "synthetic-ready-key".into()).unwrap();
+            let task = tokio::spawn(country_tax::TEST_GATE.scope(gate, async move {
+                country_tax::reconcile_owner(&db, &lago, &owner, &policy, &key, 900).await
+            }));
+            tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
+                .await
+                .unwrap();
+            if plan {
+                taxes::invalidate_plan(&f.db, "usage").await.unwrap();
+            } else {
+                taxes::invalidate_owner(&f.db, &f.owner).await.unwrap();
+            }
+            resume.notify_one();
+            assert!(matches!(
+                task.await.unwrap(),
+                Err(AppError::BillingProviderUnavailable(_))
+            ));
+            let retry = f.state().await;
+            assert_eq!(retry.status, Status::ProviderRetryPending);
+            assert_eq!(retry.effective_tax_fingerprint, None);
+            assert!(matches!(
+                country_tax::require_ready(&f.db, &f.wallet).await,
+                Err(AppError::BillingProviderUnavailable(_))
+            ));
+            assert!(reserve_country_wallet(&f.db, &f.owner).await.is_err());
+            assert_eq!(
+                f.db.collection::<bson::Document>("billing_lago_customer_claims")
+                    .count_documents(doc! {"claim_until":{"$gt":bson::DateTime::now()}})
+                    .await
+                    .unwrap(),
+                0
+            );
+            f.db.collection::<bson::Document>("billing_country_tax_states")
+                .update_one(
+                    doc! {"owner_id":&f.owner},
+                    doc! {"$set":{"next_retry_at":bson::DateTime::from_millis(0)}},
+                )
+                .await
+                .unwrap();
+            f.run().await;
+            assert_eq!(f.state().await.status, Status::Ready);
+            assert_eq!(
+                reserve_country_wallet(&f.db, &f.owner)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .total_reserved_credits,
+                "1.09".parse().unwrap()
+            );
+            f.db.drop().await.unwrap();
+        }
+    }
 }

@@ -169,7 +169,7 @@ impl BillingService {
         Ok(view)
     }
 
-    pub(super) async fn runtime_funds_estimate(
+    pub(crate) async fn runtime_funds_estimate(
         &self,
         owner_id: &str,
         rate: &MachineRuntimeRate,
@@ -251,9 +251,21 @@ impl BillingService {
                 self.config.billing_rate_cache_ttl_secs,
             )
             .await?;
-            if self.config.billing_country_tax.enabled {
-                super::super::country_tax::require_ready(&self.db, &wallet).await?;
-            }
+            #[cfg(test)]
+            super::super::country_tax::test_point(
+                super::super::country_tax::TestPhase::AfterEnsureFresh,
+            )
+            .await;
+            let profile = if self.config.billing_country_tax.enabled {
+                super::super::country_tax::require_ready_profile(
+                    &self.db,
+                    &wallet,
+                    self.config.billing_rate_cache_ttl_secs,
+                )
+                .await?
+            } else {
+                profile
+            };
             let applied = super::super::taxes::snapshot(&profile, &rate.lago_metric_code)?;
             wallet_funds.pico()
                 / super::super::taxes::gross_ceiling(rate.credits_per_second, applied.rate_percent)?

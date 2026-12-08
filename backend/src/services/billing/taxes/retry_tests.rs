@@ -92,7 +92,7 @@ async fn inline_retry_succeeds(existing: bool, owner_invalidation: bool) {
     assert_eq!(rate(&accepted), "9".parse().unwrap());
     let saved = saved.unwrap();
     assert_eq!(rate(&saved), rate(&accepted));
-    assert!(fresh(&saved, &wallet, 900));
+    assert!(is_fresh(&saved, &wallet, 900));
     assert!(saved.refresh_failed_at.is_none());
 }
 

@@ -110,6 +110,15 @@ async fn publish(
 ) -> AppResult<bool> {
     publish_with_actor(db, c, next, quiet, key, None).await
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublishOutcome {
+    Committed,
+    ClaimOrRevisionLost,
+    TaxFenceLost,
+}
+#[derive(Debug)]
+struct TaxFenceLost;
+
 async fn publish_with_actor(
     db: &Database,
     c: &mut Claim,
@@ -118,9 +127,24 @@ async fn publish_with_actor(
     key: &[u8],
     actor: Option<(&crate::services::audit_service::AuditActor, &str)>,
 ) -> AppResult<bool> {
-    let context = (db, &c.token, &c.state, &next, key, actor);
+    Ok(
+        publish_with_fence(db, c, next, quiet, key, actor, None).await?
+            == PublishOutcome::Committed,
+    )
+}
+
+async fn publish_with_fence(
+    db: &Database,
+    c: &mut Claim,
+    next: State,
+    quiet: bool,
+    key: &[u8],
+    actor: Option<(&crate::services::audit_service::AuditActor, &str)>,
+    ready_fence: Option<(&taxes::TaxCapture, &BillingTaxProfile)>,
+) -> AppResult<PublishOutcome> {
+    let context = (db, &c.token, &c.state, &next, key, actor, ready_fence);
     let written=transaction_service::run_db_only(db,&context,|tx,x|Box::pin(async move {
-        let (db,token,old,next,key,actor)=x;
+        let (db,token,old,next,key,actor,ready_fence)=x;
         crate::services::erasure_admission::fence_in_session(db,&old.owner_id,tx).await?;
         // An actual token-qualified common write fences late completions and
         // competes with expiry/reacquisition. Reading the claim alone is unsafe.
@@ -131,6 +155,12 @@ async fn publish_with_actor(
         if current.as_ref().is_some_and(|s|s.revision!=old.revision){return Ok(None)}
         let live=db.collection::<Document>("users").update_one(doc! {"_id":&old.owner_id,"is_active":{"$ne":false},"credit_funding_deleting":{"$ne":true}},doc! {"$inc":{"billing_profile_fence":1_i64}}).session(&mut *tx).await?;
         if live.matched_count!=1{return Ok(None)}
+        if let Some((capture,published))=ready_fence
+            && !taxes::fence_published_in_session(db,tx,capture,published).await? {
+            // A typed error aborts all writes in this transaction; the caller
+            // publishes the retry state in a separate token-qualified transaction.
+            return Err(AppError::DatabaseError(mongodb::error::Error::custom(TaxFenceLost)));
+        }
         let stored=state::save_state(db,tx,(*next).clone(),key).await?;
         if let Some((actor,reason))=actor {
             crate::services::audit_service::log_actor_event_in_session(db,tx,key,actor,"billing_country_tax_reverify_requested",
@@ -138,15 +168,21 @@ async fn publish_with_actor(
         }
         if !quiet{claim::release_in_session(db,tx,&old.owner_id,token).await?;}
         Ok(Some(stored))
-    })).await?;
+    })).await;
+    let written = match written {
+        Err(AppError::DatabaseError(error)) if error.get_custom::<TaxFenceLost>().is_some() => {
+            return Ok(PublishOutcome::TaxFenceLost);
+        }
+        result => result?,
+    };
     if let Some(stored) = written {
         c.state = stored;
-        return Ok(true);
+        return Ok(PublishOutcome::Committed);
     }
     if !quiet {
         claim::release(db, &c.wallet.owner_id, &c.token).await?;
     }
-    Ok(false)
+    Ok(PublishOutcome::ClaimOrRevisionLost)
 }
 fn status(c: &Claim, value: Status, reason: &str) -> State {
     let mut next = c.state.clone();
@@ -317,10 +353,12 @@ async fn ready(
     if capture.wallet.stripe_enrollment.is_some() {
         super::super::purchases::ensure_usage_period(db, lago, &capture.wallet).await?;
     }
+    #[cfg(test)]
+    super::test_point(super::TestPhase::AfterTaxCachePublished).await;
     let mut next = status(c, Status::Ready, reason);
     next.pending_operation = None;
     next.verified_country = next.country.clone();
-    next.effective_tax_fingerprint = Some(profile.fingerprint);
+    next.effective_tax_fingerprint = Some(profile.fingerprint.clone());
     next.next_retry_at = Some(
         Utc::now()
             .checked_add_signed(
@@ -340,8 +378,17 @@ async fn ready(
             .as_ref()
             .map(|p| p.tax_code.clone());
     }
-    publish(db, c, next, false, key).await?;
-    Ok(())
+    match publish_with_fence(db, c, next, false, key, None, Some((capture, &profile))).await? {
+        PublishOutcome::Committed => Ok(()),
+        PublishOutcome::ClaimOrRevisionLost => Err(claim::unavailable()),
+        PublishOutcome::TaxFenceLost => {
+            let mut retry = status(c, Status::ProviderRetryPending, "provider_retry_pending");
+            retry.effective_tax_fingerprint = None;
+            retry.next_retry_at = Some(Utc::now() + Duration::seconds(60));
+            publish(db, c, retry, false, key).await?;
+            Err(claim::unavailable())
+        }
+    }
 }
 fn held(status: Status) -> bool {
     matches!(
@@ -907,6 +954,157 @@ async fn reconcile_before(
         _ => Err(claim::unavailable()),
     }
 }
+const MAX_SWEEP_OWNERS: i64 = 64;
+const TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+const LEGACY_SCAN_PAGE_SIZE: i64 = 128;
+const LOWER_TIER_OWNER_RESERVE: i64 = 16;
+const LOWER_TIER_TIME_RESERVE: std::time::Duration = std::time::Duration::from_secs(5);
+const LEGACY_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[derive(Clone, Copy)]
+pub(crate) struct SweepLimits {
+    pub(crate) max_owners: i64,
+    pub(crate) total_budget: std::time::Duration,
+    pub(crate) legacy_page_size: i64,
+    pub(crate) lower_tier_owner_reserve: i64,
+    pub(crate) lower_tier_time_reserve: std::time::Duration,
+    pub(crate) legacy_max_time: std::time::Duration,
+    pub(crate) legacy_query_timeout: std::time::Duration,
+}
+impl Default for SweepLimits {
+    fn default() -> Self {
+        Self {
+            max_owners: MAX_SWEEP_OWNERS,
+            total_budget: TOTAL_BUDGET,
+            legacy_page_size: LEGACY_SCAN_PAGE_SIZE,
+            lower_tier_owner_reserve: LOWER_TIER_OWNER_RESERVE,
+            lower_tier_time_reserve: LOWER_TIER_TIME_RESERVE,
+            legacy_max_time: LEGACY_MAX_TIME,
+            legacy_query_timeout: std::time::Duration::from_secs(3),
+        }
+    }
+}
+static CURSORS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+enum DiscoveryError {
+    Timeout,
+    Hard(AppError),
+}
+impl From<mongodb::error::Error> for DiscoveryError {
+    fn from(error: mongodb::error::Error) -> Self {
+        if matches!(error.kind.as_ref(), mongodb::error::ErrorKind::Command(command)
+            if command.code == 50 || command.code_name == "MaxTimeMSExpired")
+        {
+            Self::Timeout
+        } else {
+            Self::Hard(error.into())
+        }
+    }
+}
+
+async fn legacy_page(
+    db: &Database,
+    last: Option<String>,
+    size: i64,
+    timeout: std::time::Duration,
+) -> Result<(Vec<Document>, std::collections::HashSet<String>), DiscoveryError> {
+    // A zero timeout is also the deterministic test boundary: no query runs.
+    if timeout.is_zero() {
+        return Err(DiscoveryError::Timeout);
+    }
+    let query = async {
+        let filter = last.map_or_else(Document::new, |last| doc! {"_id":{"$gt":last}});
+        // Bound raw primary-index work before inspecting subscription eligibility.
+        let page: Vec<Document> = db
+            .collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME)
+            .find(filter)
+            .sort(doc! {"_id":1})
+            .hint(mongodb::options::Hint::Name("_id_".into()))
+            .projection(doc! {"_id":1,"owner_id":1,"lago_subscription_id":1})
+            .limit(size)
+            .max_time(timeout)
+            .await?
+            .try_collect()
+            .await?;
+        let candidates: Vec<String> = page
+            .iter()
+            .filter(|row| {
+                row.get_str("lago_subscription_id")
+                    .is_ok_and(|id| !id.is_empty())
+            })
+            .filter_map(|row| row.get_str("owner_id").ok().map(str::to_owned))
+            .collect();
+        let mut eligible = std::collections::HashSet::new();
+        if candidates.is_empty() {
+            return Ok((page, eligible));
+        }
+        let existing: Vec<Document> = db
+            .collection::<Document>(COLLECTION_NAME)
+            .find(doc! {"owner_id":{"$in":&candidates}})
+            .projection(doc! {"owner_id":1,"_id":0})
+            .max_time(timeout)
+            .await?
+            .try_collect()
+            .await?;
+        let existing: std::collections::HashSet<&str> = existing
+            .iter()
+            .filter_map(|row| row.get_str("owner_id").ok())
+            .collect();
+        let missing: Vec<&str> = candidates
+            .iter()
+            .map(String::as_str)
+            .filter(|owner| !existing.contains(owner))
+            .collect();
+        // The normal steady-state page ends here, without owner/erasure reads.
+        if missing.is_empty() {
+            return Ok((page, eligible));
+        }
+        let live: Vec<Document> = db.collection::<Document>(crate::models::user::COLLECTION_NAME)
+            .find(doc! {"_id":{"$in":missing},"is_active":{"$ne":false},"credit_funding_deleting":{"$ne":true}})
+            .projection(doc! {"_id":1}).max_time(timeout).await?.try_collect().await?;
+        let live: Vec<&str> = live
+            .iter()
+            .filter_map(|row| row.get_str("_id").ok())
+            .collect();
+        if live.is_empty() {
+            return Ok((page, eligible));
+        }
+        let erased: Vec<Document> = db
+            .collection::<Document>(crate::services::erasure_admission::COLLECTION)
+            .find(doc! {"_id":{"$in":&live},"erasure_accepted":true})
+            .projection(doc! {"_id":1})
+            .max_time(timeout)
+            .await?
+            .try_collect()
+            .await?;
+        let erased: std::collections::HashSet<&str> = erased
+            .iter()
+            .filter_map(|row| row.get_str("_id").ok())
+            .collect();
+        let live: std::collections::HashSet<&str> =
+            live.into_iter().filter(|id| !erased.contains(id)).collect();
+        for row in &page {
+            if row
+                .get_str("lago_subscription_id")
+                .is_ok_and(|id| !id.is_empty())
+                && row
+                    .get_str("owner_id")
+                    .is_ok_and(|owner| live.contains(owner))
+            {
+                let id = row
+                    .get_str("_id")
+                    .map_err(|_| DiscoveryError::Hard(claim::unavailable()))?;
+                eligible.insert(id.to_owned());
+            }
+        }
+        Ok::<_, DiscoveryError>((page, eligible))
+    };
+    tokio::time::timeout(timeout, query)
+        .await
+        .map_err(|_| DiscoveryError::Timeout)?
+}
+
 pub(crate) async fn reconcile_due(
     db: &Database,
     lago: &dyn LagoApi,
@@ -914,14 +1112,23 @@ pub(crate) async fn reconcile_due(
     key: &[u8],
     ttl: u64,
 ) -> AppResult<u64> {
+    reconcile_due_with_limits(db, lago, p, key, ttl, SweepLimits::default()).await
+}
+
+pub(crate) async fn reconcile_due_with_limits(
+    db: &Database,
+    lago: &dyn LagoApi,
+    p: &CountryTaxPolicy,
+    key: &[u8],
+    ttl: u64,
+    limits: SweepLimits,
+) -> AppResult<u64> {
     if !p.enabled {
         return Ok(0);
     }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + limits.total_budget;
     let mut visited = 0_i64;
     let mut count = 0_u64;
-    // Equality prefixes use billing_country_tax_due. Human-action states never
-    // enter this queue; lower tiers consume only unused actionable capacity.
     for status in [
         "pending_evaluation",
         "provider_retry_pending",
@@ -930,66 +1137,82 @@ pub(crate) async fn reconcile_due(
         "policy_misconfigured",
         "ready",
     ] {
-        if visited >= 64
+        if visited >= limits.max_owners
             || tokio::time::Instant::now() >= deadline
             || !super::super::reconcile::continue_reconcile()
         {
             break;
         }
         if status == "legacy_wallets" {
-            // Keep independent databases' walks separate (including isolated test
-            // databases). The cursor is scheduling only, never financial state.
-            static CURSORS: std::sync::OnceLock<
-                std::sync::Mutex<std::collections::HashMap<String, String>>,
-            > = std::sync::OnceLock::new();
+            let visit_cap = (limits.max_owners - limits.lower_tier_owner_reserve).max(0);
+            if visited >= visit_cap {
+                continue;
+            }
+            let now = tokio::time::Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
+            let budget = if remaining <= limits.lower_tier_time_reserve {
+                remaining / 3
+            } else {
+                remaining
+                    .saturating_sub(limits.lower_tier_time_reserve)
+                    .min(limits.legacy_max_time)
+            };
+            let legacy_deadline = now + budget;
+            let query_timeout = budget.min(limits.legacy_query_timeout);
             let cursors = CURSORS.get_or_init(Default::default);
-            let last = cursors.lock().unwrap().get(db.name()).cloned();
-            let mut wallet_match = doc! {"lago_subscription_id":{"$type":"string","$ne":""}};
-            if let Some(last) = last {
-                wallet_match.insert("_id", doc! {"$gt":last});
-            }
-            let remaining = 64 - visited;
-            let rows: Vec<Document> = db.collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME)
-                .aggregate(vec![
-                    doc! {"$match":wallet_match},
-                    doc! {"$sort":{"_id":1}},
-                    doc! {"$lookup":{"from":COLLECTION_NAME,"localField":"owner_id","foreignField":"owner_id","as":"country_tax"}},
-                    doc! {"$match":{"country_tax":{"$eq":[]}}},
-                    doc! {"$lookup":{"from":crate::models::user::COLLECTION_NAME,"localField":"owner_id","foreignField":"_id","as":"owner_doc"}},
-                    doc! {"$match":{"owner_doc.0":{"$exists":true},"owner_doc.0.is_active":{"$ne":false},"owner_doc.0.credit_funding_deleting":{"$ne":true}}},
-                    doc! {"$lookup":{"from":crate::services::erasure_admission::COLLECTION,"localField":"owner_id","foreignField":"_id","as":"erasure_fence"}},
-                    doc! {"$match":{"erasure_fence.erasure_accepted":{"$ne":true}}},
-                    doc! {"$project":{"_id":1,"owner_id":1}},
-                    doc! {"$limit":remaining},
-                ])
-                .max_time(deadline.saturating_duration_since(tokio::time::Instant::now()))
-                .await?.try_collect().await?;
-            let exhausted = rows.len() < remaining as usize;
-            let mut completed = true;
-            for row in rows {
-                if visited >= 64
-                    || tokio::time::Instant::now() >= deadline
-                    || !super::super::reconcile::continue_reconcile()
-                {
-                    completed = false;
-                    break;
+            let last = cursors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(db.name())
+                .cloned();
+            let (page, eligible) = match legacy_page(
+                db,
+                last,
+                limits.legacy_page_size,
+                query_timeout,
+            )
+            .await
+            {
+                Ok(page) => page,
+                Err(DiscoveryError::Timeout) => {
+                    tracing::warn!(
+                        database = db.name(),
+                        "Country tax legacy discovery timed out; lower tiers retain their budget"
+                    );
+                    continue;
                 }
+                Err(DiscoveryError::Hard(error)) => return Err(error),
+            };
+            let exhausted = page.len() < limits.legacy_page_size as usize;
+            let mut cursor_id = None;
+            let mut completed_page = true;
+            for row in &page {
                 let id = row.get_str("_id").map_err(|_| claim::unavailable())?;
-                let owner = row.get_str("owner_id").map_err(|_| claim::unavailable())?;
-                cursors
-                    .lock()
-                    .unwrap()
-                    .insert(db.name().to_owned(), id.to_owned());
-                visited += 1;
-                if reconcile_before(db, lago, owner, p, key, ttl, deadline)
-                    .await
-                    .is_ok()
-                {
-                    count += 1;
+                if eligible.contains(id) {
+                    if visited >= visit_cap
+                        || tokio::time::Instant::now() >= legacy_deadline
+                        || !super::super::reconcile::continue_reconcile()
+                    {
+                        completed_page = false;
+                        break;
+                    }
+                    visited += 1;
+                    let owner = row.get_str("owner_id").map_err(|_| claim::unavailable())?;
+                    if reconcile_before(db, lago, owner, p, key, ttl, legacy_deadline)
+                        .await
+                        .is_ok()
+                    {
+                        count += 1;
+                    }
                 }
+                // Filtered rows advance too; an unattempted eligible row never does.
+                cursor_id = Some(id);
             }
-            if exhausted && completed {
-                cursors.lock().unwrap().remove(db.name());
+            let mut cursors = cursors.lock().unwrap_or_else(|e| e.into_inner());
+            if completed_page && exhausted {
+                cursors.remove(db.name());
+            } else if let Some(id) = cursor_id {
+                cursors.insert(db.name().to_owned(), id.to_owned());
             }
             continue;
         }
@@ -1009,9 +1232,9 @@ pub(crate) async fn reconcile_due(
             .collection::<State>(COLLECTION_NAME)
             .find(filter)
             .sort(doc! {"next_retry_at":1,"_id":1})
-            .limit(64 - visited)
+            .limit(limits.max_owners - visited)
             .await?;
-        while visited < 64
+        while visited < limits.max_owners
             && tokio::time::Instant::now() < deadline
             && super::super::reconcile::continue_reconcile()
         {
@@ -1019,8 +1242,6 @@ pub(crate) async fn reconcile_due(
                 break;
             };
             visited += 1;
-            // Timeout includes evaluation, then token-qualified cleanup runs;
-            // dropping the entire owner future would leak read-only claims.
             if reconcile_before(db, lago, &value.owner_id, p, key, ttl, deadline)
                 .await
                 .is_ok()
@@ -1218,4 +1439,14 @@ pub(crate) async fn reverify(
         claim::release(db, owner, &c.token).await?;
     }
     result
+}
+
+#[cfg(test)]
+pub(crate) fn legacy_cursor(database: &str) -> Option<String> {
+    CURSORS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(database)
+        .cloned()
 }

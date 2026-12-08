@@ -147,7 +147,7 @@ they reach the assistant and its portals while Studio keeps the values above. Th
 - **UI/Labels:** Mona Sans 500 — button labels and form labels; navigation uses 400 at rest and 500 when active.
 - **Data/Tables:** JetBrains Mono 400 — timestamps, log entries, API paths, code snippets. Supports tabular-nums.
 - **Logo:** Playfair Display 400 — NyxID wordmark only (used on landing/legal pages and the assistant's mobile drawer). Studio chrome shows only the icon; the assistant sidebar shows the icon with a Host Grotesk wordmark (`type-assistant-logo`). Letterspace: 1px. Color: `#c4b5fd`.
-- **Loading:** Bundled same-origin WOFF2 for Mona Sans (400/500/600/700), Host Grotesk (300–800), JetBrains Mono (400/500), and Noto Sans SC (400/500/700), with `font-display: swap` and the complete source Unicode-range subsets. `frontend/public/fonts/manifest.json` records the Google Fonts CSS responses, asset hashes, and OFL-1.1 licenses; `frontend/src/fonts.css` supplies the shared app/public/legal faces.
+- **Loading:** Google Fonts CDN
 - **Assistant:** the assistant workspace uses the device's system font for text and Host Grotesk for
   headlines instead of Mona Sans; see [Assistant type](#assistant-type).
 
