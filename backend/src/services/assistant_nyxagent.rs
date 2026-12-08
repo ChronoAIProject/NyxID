@@ -31,6 +31,12 @@ use crate::{
     },
 };
 
+// Keep large future construction out of the caller's debug poll frame.
+#[inline(never)]
+fn box_engine_future<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 pub const SERVICE_SLUG: &str = "llm-nyx";
 pub const DEFAULT_MODEL: &str = "nyxagent/chat";
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
@@ -4180,12 +4186,9 @@ pub(crate) async fn begin_owner_turn_in_session(
         };
         group::admit(db, &row, &work, turn_id, admission, session).await?;
     }
-    Box::pin(super::supervisor_write::assign(
-        db,
-        session,
-        &mut row,
-        start.supervisor_parent.as_ref(),
-    ))
+    box_engine_future(|| {
+        super::supervisor_write::assign(db, session, &mut row, start.supervisor_parent.as_ref())
+    })
     .await?;
     Box::pin(super::assistant_delegated_images::assign_in_session(
         db, session, &mut row,
@@ -4360,12 +4363,14 @@ pub(crate) async fn begin_owner_turn_in_session(
                             event.bound && event.report_to.as_deref() == Some(report_to.as_str())
                         })
                 })
-                && super::assistant_access_policy::nyxbot_destination(
-                    db,
-                    user_id,
-                    card.routing.as_ref(),
-                    Some(&mut *session),
-                )
+                && box_engine_future(|| {
+                    super::assistant_access_policy::nyxbot_destination(
+                        db,
+                        user_id,
+                        card.routing.as_ref(),
+                        Some(&mut *session),
+                    )
+                })
                 .await?
                     == Some(report_to.clone())
             {
