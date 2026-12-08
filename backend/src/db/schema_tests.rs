@@ -11,7 +11,12 @@ use crate::test_utils::connect_transaction_test_database;
 
 async fn inventory(db: &Database) -> BTreeMap<String, BTreeMap<String, IndexModel>> {
     let mut result = BTreeMap::new();
-    for collection in db.list_collection_names().await.unwrap() {
+    for collection in db
+        .list_collection_names()
+        .filter(doc! {"type": "collection"})
+        .await
+        .unwrap()
+    {
         let indexes = db
             .collection::<Document>(&collection)
             .list_indexes()
@@ -36,6 +41,16 @@ async fn service_pool_schema_matches_production_indexes_and_excludes_unrelated_d
     let full = connect_transaction_test_database("pool_schema_full").await;
     Box::pin(crate::db::ensure_indexes(&full)).await.unwrap();
     let production = inventory(&full).await;
+    let views = full
+        .list_collection_names()
+        .filter(doc! {"type": "view"})
+        .await
+        .unwrap();
+    assert!(views.iter().any(|name| name == "usage_api_key_lineage"));
+    full.collection::<Document>("usage_api_key_lineage")
+        .find_one(doc! {})
+        .await
+        .expect("production lineage view remains readable");
     let scoped = connect_transaction_test_database("pool_schema_scoped").await;
     Box::pin(ensure_service_pool_test_indexes(&scoped))
         .await

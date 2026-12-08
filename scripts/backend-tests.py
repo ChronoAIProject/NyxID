@@ -26,7 +26,7 @@ IMAGE = "mongo:8.0@sha256:4968f22d0c6c10ef29952f3e807f62872ba22b3312f25803564fbf
 FILTERS = {
     "pool": "test(handlers::service_pool_proxy_tests::) | test(handlers::service_pool_ai_tests::)",
     "schema": "test(db::tests::) | test(db::index_tests::) | test(db::schema::tests::) | test(startup_signal_tests::)",
-    "capacity": "test(services::account_export_query_tests::)",
+    "capacity": "test(services::account_export_service::query_tests::)",
     "full": "all()",
 }
 

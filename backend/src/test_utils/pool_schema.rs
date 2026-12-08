@@ -2,7 +2,10 @@
 use std::time::Instant;
 
 use futures::TryStreamExt;
-use mongodb::{Database, bson::Document};
+use mongodb::{
+    Database,
+    bson::{Document, doc},
+};
 
 pub(crate) async fn connect_service_pool_test_database(label: &str) -> Database {
     let started = Instant::now();
@@ -24,7 +27,11 @@ pub(crate) async fn connect_service_pool_test_database(label: &str) -> Database 
     if std::env::var("NYXID_TEST_FIXTURE_METRICS").as_deref() == Ok("1") {
         // Counting indexes is intentionally outside the timed setup window and
         // is only done for explicitly requested benchmark evidence.
-        let collections = db.list_collection_names().await.unwrap();
+        let collections = db
+            .list_collection_names()
+            .filter(doc! {"type": "collection"})
+            .await
+            .unwrap();
         let mut indexes = 0;
         for name in &collections {
             indexes += db
