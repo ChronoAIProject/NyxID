@@ -28,7 +28,7 @@ the downstream service directly. To figure out what to send:
 3. If no documentation URL is available, **search the web** for "<service name> API documentation"
    (e.g., "OpenAI API documentation", "Twitter API v2 documentation")
 4. Use the provider's docs to determine the correct path, method, headers, and body format
-5. Use `-H "Content-Type: ..."` if the service expects something other than JSON
+5. Set the request Content-Type required by the service. For a JSON body, use `--header 'Content-Type:application/json'`
 
 ## Important: paths are relative to the service's base URL
 
@@ -48,22 +48,22 @@ to see the `endpoint_url` if you're unsure.
 ```bash
 nyxid proxy request <slug> <path> -m <METHOD> -d '<body>'
 
-# Custom content type (default is application/json)
+# XML request body
 nyxid proxy request <slug> <path> -m POST -H "Content-Type: application/xml" -d '<xml>...</xml>'
 
 # Stream responses (SSE, video, audio, large files)
 nyxid proxy request <slug> <path> -m POST --stream -d '<body>'
 
 # Read body from file (uploads up to 100 MB supported on proxy routes)
-nyxid proxy request <slug> <path> -m POST -d @request.json
+nyxid proxy request <slug> <path> -m POST --header 'Content-Type:application/json' --data @request.json
 
 # Read body from stdin
-echo '{"prompt":"hello"}' | nyxid proxy request <slug> <path> -m POST -d -
+echo '{"prompt":"hello"}' | nyxid proxy request <slug> <path> -m POST --header 'Content-Type:application/json' --data -
 
 # Explicit credential selection: when the user has both a personal and
 # an org credential for the same slug, use --via-service to pick which
 # one the proxy uses. Get the UserService ID from `nyxid service list`.
-nyxid proxy request <slug> <path> -m POST --via-service <USER_SERVICE_ID> -d '<body>'
+nyxid proxy request <slug> <path> -m POST --via-service <USER_SERVICE_ID> --header 'Content-Type:application/json' --data @request.json
 ```
 
 ## Optional failure diagnostics

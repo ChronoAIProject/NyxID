@@ -31,3 +31,10 @@ Send a request to `<service>` (slug or UUID) at `path` (e.g. `models`, `v1/chat/
 - `--stream` — stream the response (SSE, audio/video, large downloads).
 - `--by-id` — treat `<service>` as a service ID rather than a slug.
 - `--via-service <user-service-id>` — pin a specific service instance when the same slug exists in more than one scope (e.g. personal vs. org). Get the ID from `nyxid service list --output json`.
+
+For a service that accepts JSON, send the document from a file with its media type. Set `service`, `path` and `connection_id` to the selected service slug, downstream route and user service ID. `--output json` selects the response format.
+
+```sh
+nyxid proxy request "$service" "$path" --via-service "$connection_id" \
+  --method POST --header 'Content-Type:application/json' --data @request.json --output json
+```
