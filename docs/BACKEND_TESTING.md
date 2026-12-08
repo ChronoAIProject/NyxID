@@ -72,6 +72,21 @@ container and data volume so the scoped RSS/FD peak cannot inherit the full-site
 run's files/cache. Repeat the comparison on the same otherwise idle machine to
 assess variance. Compilation is outside the measured test wall time.
 
+On a constrained Docker VM, use a bounded explicit selection with a fresh
+container for each comparison. For example, this pilot includes retry/body
+replay, exhaustion, and billing across both attempts:
+
+```sh
+python3 scripts/backend-tests.py --benchmark --filter \
+  'test(=handlers::service_pool_proxy_tests::pool_proxy_retries_429_replays_body_and_respects_cooldown) | test(=handlers::service_pool_proxy_tests::pool_proxy_exhaustion_preserves_the_last_upstream_response) | test(=handlers::service_pool_proxy_tests::billing::pool_proxy_billing_preserves_reported_consumption_from_both_attempts)'
+```
+
+The result applies to those three identities. Run the remaining regression
+identities in separate fresh-container batches and check their union against
+the full selected inventory. Preserve an interrupted batch as failed even if
+its unfinished identities pass later. This bounds accumulated physical files
+without sharing mutable databases or changing the complete CI inventory.
+
 Evidence includes:
 
 - `inventory.json`, `identities.json` and an identity SHA-256. Fresh JUnit must
