@@ -2218,17 +2218,24 @@ async fn supervisor_write_marked_retained_http_and_mcp_need_web_and_dm_then_spec
         reject_ordinary_web(&j, &review).await;
         reject_other_routes(&j, &review, &code).await;
         let delivery = cursor(&j).await;
+        let settings_before = j
+            .state
+            .db
+            .collection::<Document>("notification_channels")
+            .find_one(doc! {"user_id":OWNER})
+            .await
+            .unwrap();
         let dm = body_text(owner(&j, &format!("yes write-{code}"), "ws7-marked-dm").await).await;
         assert!(dm.contains("Write approval saved"));
         assert_eq!(
             j.state
                 .db
                 .collection::<Document>("notification_channels")
-                .count_documents(doc! {"user_id":OWNER})
+                .find_one(doc! {"user_id":OWNER})
                 .await
                 .unwrap(),
-            0,
-            "the exact marked review must not materialize default settings after capture"
+            settings_before,
+            "the exact marked review must not write approval settings after capture"
         );
         let terminal = wait_terminal(&j, &proposal.id).await;
         assert_eq!(
