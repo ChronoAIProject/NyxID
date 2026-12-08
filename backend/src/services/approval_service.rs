@@ -83,13 +83,11 @@ pub async fn user_approval_mode(
     db: &Database,
     user_id: &str,
 ) -> AppResult<approval_policy::GlobalApprovalMode> {
-    Ok(approval_policy::GlobalApprovalMode::from_stored(
-        user_global_approval_setting(db, user_id).await?,
-    ))
+    user_global_approval_setting(db, user_id).await
 }
 
 /// Notification delivery never authorizes an otherwise gated effect. The
-/// unset preference allows reads and requires approval for writes/destruction.
+/// unset preference is Off; Writes only gates writes and destruction.
 #[cfg(test)]
 pub async fn user_requires_approval(
     db: &Database,
@@ -718,12 +716,19 @@ pub async fn approval_notification_recipients(
     Ok(admins)
 }
 
-async fn user_global_approval_setting(db: &Database, user_id: &str) -> AppResult<Option<bool>> {
+async fn user_global_approval_setting(
+    db: &Database,
+    user_id: &str,
+) -> AppResult<approval_policy::GlobalApprovalMode> {
     let channel = db
         .collection::<NotificationChannel>(CHANNELS)
         .find_one(doc! { "user_id": user_id })
         .await?;
-    Ok(channel.and_then(|c| c.approval_required))
+    Ok(
+        channel.map_or(approval_policy::GlobalApprovalMode::Off, |c| {
+            approval_policy::GlobalApprovalMode::of_channel(&c)
+        }),
+    )
 }
 
 /// Pure resolution helper kept for unit-testable semantics. Used to be the
@@ -732,7 +737,7 @@ async fn user_global_approval_setting(db: &Database, user_id: &str) -> AppResult
 #[cfg(test)]
 fn resolve_approval_requirement(per_service: Option<bool>, global: Option<bool>) -> bool {
     per_service.unwrap_or_else(|| {
-        approval_policy::GlobalApprovalMode::from_stored(global)
+        approval_policy::GlobalApprovalMode::from_stored(global, None)
             .requires(&crate::models::service_approval_config::ApprovalVerb::Write)
     })
 }
@@ -4900,8 +4905,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writes_only_default_survives_lazy_tool_request_and_preserves_guest_org_and_deny_controls()
-     {
+    async fn unset_default_is_off_and_writes_only_preserves_guest_org_and_deny_controls() {
         use crate::models::service_approval_config::ApprovalVerb;
         use approval_policy::GlobalApprovalMode;
         let db = crate::test_utils::connect_test_database("writes_only_policy_controls")
@@ -4918,6 +4922,43 @@ mod tests {
             .await
             .unwrap();
         let state = crate::test_utils::test_app_state(db.clone());
+        // Nothing stored means Off: every verb runs without approval.
+        assert_eq!(
+            user_approval_mode(&db, &owner).await.unwrap(),
+            GlobalApprovalMode::Off
+        );
+        for verb in [ApprovalVerb::Write, ApprovalVerb::Destructive] {
+            let mut operation = test_operation();
+            operation.verb = verb;
+            assert!(matches!(
+                evaluate_and_check(
+                    &db,
+                    &owner,
+                    &owner,
+                    &service,
+                    &operation,
+                    Some("api_key"),
+                    "guest",
+                    false,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap(),
+                ApprovalOutcome::Allowed { required: false }
+            ));
+        }
+        // An explicit Writes only choice gates writes and destruction.
+        notification_service::get_or_create_channel(&db, &owner)
+            .await
+            .unwrap();
+        db.collection::<Document>(CHANNELS)
+            .update_one(
+                doc! {"user_id":&owner},
+                doc! {"$set":{"approval_writes_only":true}},
+            )
+            .await
+            .unwrap();
         for verb in [
             ApprovalVerb::Read,
             ApprovalVerb::Write,
@@ -4999,8 +5040,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!raw.contains_key("approval_required"));
-        // Existing stored booleans keep their exact meaning, even for rows
-        // lazily created by the unreleased W9.3 build (no provenance marker).
+        // Stored booleans keep their exact meaning and win over the Writes
+        // only marker, even for rows lazily created by the unreleased W9.3
+        // build (no provenance marker).
         for (stored, mode) in [
             (true, GlobalApprovalMode::All),
             (false, GlobalApprovalMode::Off),
@@ -6320,6 +6362,7 @@ mod tests {
             approval_timeout_secs: 30,
             grant_expiry_days: 30,
             approval_required: Some(approval_required),
+            approval_writes_only: None,
             group_mentions_enabled: true,
             push_enabled: false,
             push_devices: vec![],

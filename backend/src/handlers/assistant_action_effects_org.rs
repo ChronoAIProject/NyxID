@@ -3557,7 +3557,7 @@ mod wave4_effect_tests {
             .unwrap();
             assert_eq!(
                 applied.global_approval_mode,
-                mode.unwrap_or_else(|| GlobalApprovalMode::from_stored(legacy))
+                mode.unwrap_or_else(|| GlobalApprovalMode::from_stored(legacy, None))
             );
             let Json(replayed) = update_notifications_action(
                 State(state.clone()),

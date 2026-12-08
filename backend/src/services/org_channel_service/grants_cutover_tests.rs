@@ -925,9 +925,8 @@ async fn applied_guest_grants_execute_workspace_sheets_read_and_append() {
         ApprovalEffect, ApprovalMode, ApprovalRule, ApprovalVerb,
     };
     use crate::services::{
-        approval_policy::GlobalApprovalMode, approval_service,
-        assistant_agent_credential_service as credentials, destination_routing::tests as google,
-        proxy_service::TARGET_HTTP_CLIENT_BUILDER,
+        approval_service, assistant_agent_credential_service as credentials,
+        destination_routing::tests as google, proxy_service::TARGET_HTTP_CLIENT_BUILDER,
     };
     use axum::{
         body::{Body, to_bytes},
@@ -986,12 +985,7 @@ async fn applied_guest_grants_execute_workspace_sheets_read_and_append() {
             .guests
             .follows_agent_grants
     );
-    assert_eq!(
-        approval_service::user_approval_mode(&db, &f.org.org)
-            .await
-            .unwrap(),
-        GlobalApprovalMode::WritesOnly
-    );
+    crate::test_utils::set_test_writes_only_approval(&db, &f.org.org).await;
 
     let origin = f.guest("visitor").await;
     let row = channel_turn(&f, &origin, "Read the event and record a question").await;
@@ -1252,12 +1246,7 @@ async fn applied_guest_grants_execute_workspace_sheets_read_and_append() {
         )
         .await
         .unwrap();
-        assert_eq!(
-            approval_service::user_approval_mode(&db, &f.org.org)
-                .await
-                .unwrap(),
-            GlobalApprovalMode::WritesOnly
-        );
+        crate::test_utils::set_test_writes_only_approval(&db, &f.org.org).await;
         for (method, path, body, status) in [
             (
                 "POST",
@@ -1506,9 +1495,9 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
     };
     use crate::services::credential_record_service as key_record;
     use crate::services::{
-        approval_policy::GlobalApprovalMode, approval_service,
-        assistant_agent_credential_service as credentials, destination_routing::tests as google,
-        feature_flag_service as flags, proxy_service::TARGET_HTTP_CLIENT_BUILDER,
+        approval_service, assistant_agent_credential_service as credentials,
+        destination_routing::tests as google, feature_flag_service as flags,
+        proxy_service::TARGET_HTTP_CLIENT_BUILDER,
     };
     use axum::{
         body::{Body, to_bytes},
@@ -1736,7 +1725,7 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
         .await;
     };
     TARGET_HTTP_CLIENT_BUILDER.scope(echo.client_builder.clone(), async {
-        assert_eq!(approval_service::user_approval_mode(&db, &f.org.org).await.unwrap(), GlobalApprovalMode::WritesOnly);
+        crate::test_utils::set_test_writes_only_approval(&db, &f.org.org).await;
         owner_calls().await;
         let values = json!({"values":[["guest question"]]});
         let append = "/v4/spreadsheets/event/values/Questions%21A%3AH:append";
