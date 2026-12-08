@@ -10,14 +10,16 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::assistant_cma_gateway::{
-    CmaAgent, CmaDesktopDescriptor, CmaGateway, CmaGatewayError, validate_remote_id,
+    CmaAgent, CmaDesktopDescriptor, CmaGateway, CmaGatewayError, CmaSandbox, validate_remote_id,
 };
-use super::assistant_cma_sandbox_service::NYXID_CREATED_SOURCE;
+use super::assistant_cma_sandbox_service::{self as sandboxes, NYXID_CREATED_SOURCE};
 use crate::{
     errors::{AppError, AppResult},
     models::{
         assistant_cma_agent::{AgentObservationState, AssistantCmaAgent, COLLECTION_NAME},
-        assistant_cma_sandbox::{AssistantCmaSandbox, SandboxAdmissionState},
+        assistant_cma_sandbox::{
+            AssistantCmaSandbox, SandboxAdmissionState, SandboxObservationState,
+        },
     },
 };
 
@@ -114,7 +116,12 @@ fn dto(
                 .clone()
                 .unwrap_or_else(|| row.observation_state.as_str().into())
         },
-        sandbox_id: parent.map(|parent| parent.id.clone()),
+        sandbox_id: parent.map(|parent| parent.id.clone()).or_else(|| {
+            row.sandbox_generation
+                .is_none()
+                .then(|| row.cma_sandbox_id.clone())
+                .flatten()
+        }),
         cma_sandbox_id: row.cma_sandbox_id.clone(),
         cma_workspace_id: row.cma_workspace_id.clone(),
         cma_worktree_id: row.cma_worktree_id.clone(),
@@ -192,13 +199,21 @@ async fn parent_ref(
     let Some(remote) = &row.cma_sandbox_id else {
         return Err(AppError::NotFound("CMA Agent parent not found".into()));
     };
-    let parent = db.collection::<AssistantCmaSandbox>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
-        .find_one(doc! {"user_id":&row.user_id,"cma_service_id":&row.cma_service_id,"cma_sandbox_id":remote,"source":NYXID_CREATED_SOURCE}).await?
-        .ok_or_else(|| AppError::NotFound("CMA Agent parent not found".into()))?;
-    if row.sandbox_generation != Some(parent.generation) {
-        return Err(AppError::Conflict("cma_sandbox_generation_changed".into()));
+    let parent = db
+        .collection::<AssistantCmaSandbox>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
+        .find_one(doc! {
+            "user_id": &row.user_id,
+            "cma_service_id": &row.cma_service_id,
+            "cma_sandbox_id": remote,
+            "source": NYXID_CREATED_SOURCE,
+        })
+        .await?;
+    match (parent, row.sandbox_generation) {
+        (Some(parent), Some(generation)) if generation == parent.generation => Ok(Some(parent)),
+        (Some(_), _) => Err(AppError::Conflict("cma_sandbox_generation_changed".into())),
+        (None, Some(_)) => Err(AppError::NotFound("CMA Agent parent not found".into())),
+        (None, None) => Ok(None),
     }
-    Ok(Some(parent))
 }
 
 fn verify_observation(row: &AssistantCmaAgent, remote: &CmaAgent) -> AppResult<()> {
@@ -240,7 +255,11 @@ pub async fn require_bound(
     Ok((row, parent))
 }
 
-async fn verify_parent(gateway: &dyn CmaGateway, owner: &str, remote: &CmaAgent) -> AppResult<()> {
+async fn verify_parent(
+    gateway: &dyn CmaGateway,
+    owner: &str,
+    remote: &CmaAgent,
+) -> AppResult<CmaSandbox> {
     let parent_id = remote
         .sandbox_id
         .as_deref()
@@ -248,26 +267,30 @@ async fn verify_parent(gateway: &dyn CmaGateway, owner: &str, remote: &CmaAgent)
     verify_parent_id(gateway, owner, parent_id).await
 }
 
-async fn verify_parent_id(gateway: &dyn CmaGateway, owner: &str, parent_id: &str) -> AppResult<()> {
+async fn verify_parent_id(
+    gateway: &dyn CmaGateway,
+    owner: &str,
+    parent_id: &str,
+) -> AppResult<CmaSandbox> {
     let parent = gateway.get_sandbox_authority(owner, parent_id).await?;
     if parent.id != parent_id || parent.owner_id.as_deref() != Some(owner) {
         return Err(AppError::Forbidden("CMA Agent owner mismatch".into()));
     }
-    Ok(())
+    Ok(parent)
 }
 
 async fn read_verified_agent(
     gateway: &dyn CmaGateway,
     owner: &str,
     row: &AssistantCmaAgent,
-) -> AppResult<CmaAgent> {
+) -> AppResult<(CmaAgent, CmaSandbox)> {
     // The persisted parent is immutable and already bound to this owner and
     // generation. Its live read need not wait for another Agent GET.
     let parent_id = row
         .cma_sandbox_id
         .as_deref()
         .ok_or_else(|| AppError::Conflict("cma_agent_parent_unavailable".into()))?;
-    let (remote, ()) = tokio::try_join!(
+    let (remote, remote_parent) = tokio::try_join!(
         async {
             gateway
                 .get_agent(owner, &row.cma_agent_id)
@@ -277,7 +300,7 @@ async fn read_verified_agent(
         verify_parent_id(gateway, owner, parent_id),
     )?;
     verify_observation(row, &remote)?;
-    Ok(remote)
+    Ok((remote, remote_parent))
 }
 
 fn observation_fields(remote: &CmaAgent, now: DateTime<Utc>) -> Document {
@@ -295,9 +318,18 @@ fn observation_fields(remote: &CmaAgent, now: DateTime<Utc>) -> Document {
     fields
 }
 
+fn conceal_unowned(error: CmaGatewayError) -> AppError {
+    match error {
+        CmaGatewayError::NotFound
+        | CmaGatewayError::ResourceNotOwned
+        | CmaGatewayError::UpstreamAuthorizationUnavailable => sandboxes::missing_creation(),
+        other => other.into(),
+    }
+}
+
 /// Register only a resource observed through the owner-authenticated boundary.
-/// This is shared by tool receipts, discovery and watch completion; no browser
-/// endpoint accepts caller-selected catalog or remote owner identifiers.
+/// Accepts Agents in NyxID-created Sandboxes and live-verified personal linked
+/// CMA Sandboxes. Foreign, shared, org, and missing parents stay concealed.
 pub async fn register_live(
     db: &Database,
     gateway: &dyn CmaGateway,
@@ -307,26 +339,25 @@ pub async fn register_live(
 ) -> AppResult<AssistantCmaAgent> {
     validate_remote_id(remote_id)?;
     let service_id = gateway.service_id(owner).await?;
-    let remote = gateway.get_agent(owner, remote_id).await?;
+    let remote = gateway
+        .get_agent(owner, remote_id)
+        .await
+        .map_err(conceal_unowned)?;
     if remote.id != remote_id
         || remote
             .owner_id
             .as_deref()
             .is_some_and(|value| value != owner)
     {
-        return Err(AppError::Forbidden("CMA Agent owner mismatch".into()));
+        return Err(sandboxes::missing_creation());
     }
-    verify_parent(gateway, owner, &remote).await?;
     let parent_id = remote
         .sandbox_id
         .as_deref()
         .ok_or_else(|| AppError::Conflict("cma_agent_parent_unavailable".into()))?;
+    sandboxes::verify_linked_sandbox(gateway, owner, parent_id).await?;
     let db = super::transaction_service::durable_database(db);
     ensure_indexes(&db).await?;
-    db.collection::<AssistantCmaSandbox>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
-        .find_one(doc! {"user_id":owner,"cma_service_id":&service_id,"cma_sandbox_id":parent_id,"source":NYXID_CREATED_SOURCE})
-        .await?
-        .ok_or(AppError::CmaSandboxProvenanceRequired)?;
     let now = Utc::now();
     let mut set = observation_fields(&remote, now);
     if remote.status == "deleted" {
@@ -362,22 +393,36 @@ pub async fn register_live(
         Box::pin(async move {
             super::erasure_admission::fence_in_session(db,owner,tx).await?;
             let parent_id=remote.sandbox_id.as_deref().ok_or_else(||AppError::Conflict("cma_agent_parent_unavailable".into()))?;
-            // A real parent write serializes this insert with receipt folding,
-            // so a late registration cannot recreate a discarded generation.
-            let parent=db.collection::<AssistantCmaSandbox>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
-                .find_one_and_update(doc! {"user_id":owner,"cma_service_id":service,"cma_sandbox_id":parent_id,"source":NYXID_CREATED_SOURCE},doc! {"$inc":{"agent_reference_version":1}})
-                .return_document(ReturnDocument::After).session(&mut *tx).await?
-                .ok_or_else(||AppError::Conflict("cma_agent_parent_unavailable".into()))?;
+            // For NyxID-created parents, a real parent write serializes this insert
+            // with receipt folding so a late registration cannot recreate a discarded
+            // generation. Linked CMA parents have no local row and bind generation=None.
+            let parent_generation = db
+                .collection::<AssistantCmaSandbox>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
+                .find_one_and_update(
+                    doc! {"user_id":owner,"cma_service_id":service,"cma_sandbox_id":parent_id,"source":NYXID_CREATED_SOURCE},
+                    doc! {"$inc":{"agent_reference_version":1}},
+                )
+                .return_document(ReturnDocument::After)
+                .session(&mut *tx)
+                .await?
+                .map(|parent| parent.generation);
             let identity=doc! {"user_id":owner,"cma_service_id":service,"cma_agent_id":&remote.id};
             if let Some(existing)=db.collection::<AssistantCmaAgent>(COLLECTION_NAME).find_one(identity.clone()).session(&mut *tx).await? {
                 verify_observation(&existing,remote)?;
-                if existing.sandbox_generation!=Some(parent.generation) {return Err(AppError::Conflict("cma_sandbox_generation_changed".into()));}
+                if existing.sandbox_generation != parent_generation {
+                    return Err(AppError::Conflict("cma_sandbox_generation_changed".into()));
+                }
             }
-            let mut filter=identity;filter.insert("cma_sandbox_id",parent_id);filter.insert("sandbox_generation",parent.generation);
-            let insert=doc! {"_id":local_id,"user_id":owner,"cma_service_id":service,
-                "cma_agent_id":&remote.id,"cma_sandbox_id":parent_id,"sandbox_generation":parent.generation,
+            let mut filter=identity;
+            filter.insert("cma_sandbox_id", parent_id);
+            filter.insert("sandbox_generation", parent_generation);
+            let mut insert=doc! {"_id":local_id,"user_id":owner,"cma_service_id":service,
+                "cma_agent_id":&remote.id,"cma_sandbox_id":parent_id,
                 "cma_workspace_id":&remote.workspace_id,"cma_worktree_id":&remote.worktree_id,
                 "created_at":bson::DateTime::from_chrono(*now)};
+            if let Some(generation) = parent_generation {
+                insert.insert("sandbox_generation", generation);
+            }
             db.collection::<AssistantCmaAgent>(COLLECTION_NAME).find_one_and_update(filter,doc! {"$set":set,"$setOnInsert":insert})
                 .upsert(true).return_document(ReturnDocument::After).session(tx).await?
                 .ok_or_else(||AppError::Conflict("cma_agent_registration_changed".into()))
@@ -423,9 +468,10 @@ pub async fn detail(
     Ok(dto(&updated, parent.as_ref(), None))
 }
 
-pub fn desktop_reason(
+fn desktop_reason(
     remote: &CmaAgent,
     parent: Option<&AssistantCmaSandbox>,
+    remote_parent: Option<&CmaSandbox>,
 ) -> Option<&'static str> {
     if remote.desktop != Some(true) {
         return Some("desktop_not_enabled");
@@ -443,6 +489,15 @@ pub fn desktop_reason(
     }
     if parent.is_some_and(|parent| parent.retire_requested_at.is_some()) {
         return Some("sandbox_retiring");
+    }
+    if let Some(remote_parent) = remote_parent {
+        match remote_parent.state {
+            SandboxObservationState::Paused => return Some("sandbox_paused"),
+            SandboxObservationState::Retiring => return Some("sandbox_retiring"),
+            SandboxObservationState::Retired => return Some("sandbox_retired"),
+            SandboxObservationState::Failed => return Some("sandbox_unavailable"),
+            _ => {}
+        }
     }
     match remote.sandbox_status.as_deref() {
         Some("active" | "ready" | "running") => None,
@@ -469,13 +524,16 @@ pub async fn desktop(
         }
     };
     verify_observation(&row, &remote)?;
-    if let Err(error) = verify_parent(gateway, owner, &remote).await {
-        return match unavailable_parent(&error) {
-            Some(reason) => Ok(unavailable_desktop(reason)),
-            None => Err(error),
-        };
-    }
-    if let Some(reason) = desktop_reason(&remote, parent.as_ref()) {
+    let remote_parent = match verify_parent(gateway, owner, &remote).await {
+        Ok(parent) => parent,
+        Err(error) => {
+            return match unavailable_parent(&error) {
+                Some(reason) => Ok(unavailable_desktop(reason)),
+                None => Err(error),
+            };
+        }
+    };
+    if let Some(reason) = desktop_reason(&remote, parent.as_ref(), Some(&remote_parent)) {
         return Ok(unavailable_desktop(reason));
     }
     let mut descriptor = match gateway.desktop_descriptor(owner, &row.cma_agent_id).await {
@@ -556,7 +614,7 @@ async fn stream_observation(
     response: Option<&str>,
     desktop: bool,
 ) -> AppResult<()> {
-    let (remote, (), desktop_available) = tokio::try_join!(
+    let ((remote, remote_parent), (), desktop_available) = tokio::try_join!(
         read_verified_agent(gateway, owner, row),
         async {
             if let Some(response_id) = response {
@@ -582,7 +640,9 @@ async fn stream_observation(
             }
         },
     )?;
-    if desktop && (!desktop_available || desktop_reason(&remote, parent).is_some()) {
+    if desktop
+        && (!desktop_available || desktop_reason(&remote, parent, Some(&remote_parent)).is_some())
+    {
         return Err(AppError::Forbidden("CMA desktop is unavailable".into()));
     }
     Ok(())
@@ -626,21 +686,24 @@ mod tests {
     #[test]
     fn desktop_requires_exact_live_agent_capability_and_available_parent() {
         let mut agent = remote();
-        assert_eq!(desktop_reason(&agent, None), None);
+        assert_eq!(desktop_reason(&agent, None, None), None);
         for (status, reason) in [
             ("stopped", "agent_stopped"),
             ("deleted", "agent_deleted"),
             ("unknown", "agent_state_unknown"),
         ] {
             agent.status = status.into();
-            assert_eq!(desktop_reason(&agent, None), Some(reason));
+            assert_eq!(desktop_reason(&agent, None, None), Some(reason));
         }
         agent.status = "ready".into();
         agent.desktop = Some(false);
-        assert_eq!(desktop_reason(&agent, None), Some("desktop_not_enabled"));
+        assert_eq!(
+            desktop_reason(&agent, None, None),
+            Some("desktop_not_enabled")
+        );
         agent.desktop = Some(true);
         agent.sandbox_status = Some("paused".into());
-        assert_eq!(desktop_reason(&agent, None), Some("sandbox_paused"));
+        assert_eq!(desktop_reason(&agent, None, None), Some("sandbox_paused"));
     }
     #[test]
     fn flag_off_and_unknown_states_fail_closed() {
@@ -829,6 +892,9 @@ mod stream_authority_tests {
                     memory_mib: None,
                     capacity_source: None,
                     last_activity_at: None,
+                    created_at: None,
+                    updated_at: None,
+                    retired_at: None,
                 },
                 response: CmaResponse {
                     id: "response".into(),

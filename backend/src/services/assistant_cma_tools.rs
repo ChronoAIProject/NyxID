@@ -1,7 +1,7 @@
 //! CMA-native bridges. These never select/create an Agent or alter its lifecycle.
 use super::{
     assistant_acknowledgement_service as acks, assistant_cma_agent_service as agents,
-    assistant_cma_gateway::{CatalogCmaGateway, CmaFileWrite, CmaGateway},
+    assistant_cma_gateway::{CatalogCmaGateway, CmaFileWrite, CmaGateway, CmaGatewayError},
     assistant_cma_sandbox_service as sandboxes,
 };
 use crate::{
@@ -92,7 +92,7 @@ pub fn schema(name: &str) -> Value {
 }
 pub fn description(name: &str) -> String {
     match name {
-        "list_cma_resources" => "Read the personal allocation of Sandboxes created through NyxID and their live Agent facts with bounded pagination. Returns a fresh new_creation_idempotency_key: copy it into Idempotency-Key for one NEW creation intent; never replace an existing creation's key during confirmation or recovery. This does not allocate, reserve or select an Agent; Agents can share an environment and context across chats. Read nyxid__cma_guide first.",
+        "list_cma_resources" => "Read the personal allocation of NyxID-created Sandboxes, active personal Sandboxes linked from CMA (distinguished by created_via: nyxid or cma), and their live Agent facts with bounded pagination. Only NyxID-created Sandboxes use the one-per-account NyxID creation slot. Returns a fresh new_creation_idempotency_key: copy it into Idempotency-Key for one NEW creation intent; never replace an existing creation's key during confirmation or recovery. This does not allocate, reserve or select an Agent; Agents can share an environment and context across chats. Read nyxid__cma_guide first.",
         "cma_save_attachment" => "Copy an original attachment from this conversation to a path relative to the CMA filesystem API root /home/. Returns path, absolute_path, size and SHA256. Use the returned absolute_path in Agent commands regardless of the Agent's working directory. A different existing file is not overwritten. Requires the current CMA grant and action policy. Read nyxid__cma_guide first.",
         "cma_guide" => "Read the CMA Worker Guide to check whether an authorized cloud worker can make a short video from images, add captions or subtitles, and export an MP4 (你能做视频吗、制作短视频、图片加字幕、导出 MP4). Also read it for cloud environments, cloud assistants, or shared desktops (云端环境、云端助手、共享桌面、带共享桌面的环境), including creating an assistant without running a task. Read before using CMA. Reading the guide returns local instructions only.",
         _ => "",
@@ -485,33 +485,51 @@ pub async fn execute(
         // detail read and effect, including requests made during registration.
         let sandbox_list = sandboxes::list_live(tools.db, &gateway, &chat.user_id, None).await?;
         let parents = sandboxes::active_created(tools.db, &chat.user_id).await?;
-        let parent_ids: std::collections::HashSet<&str> = parents
-            .iter()
-            .filter(|parent| parent.cma_service_id == catalog.id)
-            .filter_map(|parent| parent.cma_sandbox_id.as_deref())
-            .collect();
+        let mut parent_origins: std::collections::HashMap<String, sandboxes::SandboxOrigin> =
+            parents
+                .iter()
+                .filter(|parent| parent.cma_service_id == catalog.id)
+                .filter_map(|parent| {
+                    parent
+                        .cma_sandbox_id
+                        .as_ref()
+                        .map(|id| (id.clone(), sandboxes::SandboxOrigin::Nyxid))
+                })
+                .collect();
+        for sandbox in &sandbox_list.sandboxes {
+            if sandbox.created_via == sandboxes::SandboxOrigin::Cma
+                && sandbox.retired_at.is_none()
+                && sandbox.status
+                    != crate::models::assistant_cma_sandbox::SandboxObservationState::Retired
+                && let Some(remote_id) = &sandbox.cma_sandbox_id
+            {
+                parent_origins
+                    .entry(remote_id.clone())
+                    .or_insert(sandboxes::SandboxOrigin::Cma);
+            }
+        }
         let mut rows = Vec::new();
         let mut next_cursor = None;
-        if !parent_ids.is_empty() {
+        if !parent_origins.is_empty() {
             let page = gateway
                 .list_agents(&chat.user_id, args.get("cursor").and_then(Value::as_str))
                 .await?;
             for remote in &page.items {
-                if remote
+                if let Some(origin) = remote
                     .sandbox_id
                     .as_deref()
-                    .is_some_and(|id| parent_ids.contains(id))
+                    .and_then(|id| parent_origins.get(id).copied())
                 {
-                    rows.push(
+                    let registered =
                         agents::register_live(tools.db, &gateway, &chat.user_id, &remote.id, None)
-                            .await?,
-                    );
+                            .await?;
+                    rows.push((registered, origin));
                 }
             }
             next_cursor = page.next_cursor;
         }
         let value = resource_list_result(&sandbox_list, &rows, next_cursor);
-        if value.to_string().len() > 64 * 1024 {
+        if value.to_string().len() > MAX_TOOL_PAGE_BYTES {
             return Err(AppError::Conflict("cma_resource_page_too_large".into()));
         }
         return Ok(ToolResult {
@@ -588,8 +606,9 @@ fn attachment_receipt(saved: &CmaFileWrite) -> Value {
     json!({"path":saved.path,"absolute_path":format!("/home/{}", saved.path),"size":saved.size_bytes,"sha256":saved.sha256})
 }
 
-/// Recheck the exact created parent immediately before the native file effect.
-/// The native gateway does not pass through the generic dispatch admission.
+/// Recheck the exact parent immediately before the native file effect.
+/// Accepts both NyxID-created Sandboxes and live-verified personal linked CMA
+/// Sandboxes. The native gateway does not pass through generic dispatch admission.
 pub(super) async fn write_attachment_to_created_parent(
     db: &Database,
     gateway: &dyn CmaGateway,
@@ -602,34 +621,132 @@ pub(super) async fn write_attachment_to_created_parent(
         return Err(refused());
     }
     let parent = agent.cma_sandbox_id.as_deref().ok_or_else(refused)?;
-    let sandbox = sandboxes::resolve_created(db, gateway, owner, parent).await?;
-    if sandbox.cma_service_id != agent.cma_service_id
-        || agent.sandbox_generation != Some(sandbox.generation)
-    {
-        return Err(AppError::Conflict("cma_sandbox_generation_changed".into()));
+    if let Some(row) = sandboxes::find_created(db, gateway, owner, parent).await? {
+        let sandbox = sandboxes::observe(db, gateway, owner, &row.id, row.generation).await?;
+        if sandbox.cma_service_id != agent.cma_service_id
+            || agent.sandbox_generation != Some(sandbox.generation)
+        {
+            return Err(AppError::Conflict("cma_sandbox_generation_changed".into()));
+        }
+        super::assistant_cma_admission::require_available_parent(&sandbox)?;
+    } else {
+        if agent.sandbox_generation.is_some() {
+            return Err(AppError::Conflict("cma_sandbox_generation_changed".into()));
+        }
+        let service_id = gateway.service_id(owner).await?;
+        if service_id != agent.cma_service_id {
+            return Err(AppError::Conflict("cma_deployment_changed".into()));
+        }
+        let remote_agent = gateway
+            .get_agent(owner, &agent.cma_agent_id)
+            .await
+            .map_err(|error| match error {
+                CmaGatewayError::NotFound
+                | CmaGatewayError::ResourceNotOwned
+                | CmaGatewayError::UpstreamAuthorizationUnavailable => {
+                    sandboxes::missing_creation()
+                }
+                other => other.into(),
+            })?;
+        if remote_agent.id != agent.cma_agent_id
+            || remote_agent
+                .owner_id
+                .as_deref()
+                .is_some_and(|value| value != owner)
+            || remote_agent.sandbox_id.as_deref() != Some(parent)
+        {
+            return Err(sandboxes::missing_creation());
+        }
+        let remote_parent = sandboxes::verify_linked_sandbox(gateway, owner, parent).await?;
+        if matches!(
+            remote_parent.state,
+            crate::models::assistant_cma_sandbox::SandboxObservationState::Retiring
+                | crate::models::assistant_cma_sandbox::SandboxObservationState::Retired
+        ) {
+            return Err(AppError::Conflict(
+                "cma_sandbox_retiring: new Agents and tasks are closed".into(),
+            ));
+        }
     }
-    super::assistant_cma_admission::require_available_parent(&sandbox)?;
     Ok(gateway
         .write_agent_file(owner, &agent.cma_agent_id, path, bytes)
         .await?)
 }
 
-fn agent_summary(row: &AssistantCmaAgent) -> Value {
-    json!({"id":row.id,"agent_id":row.cma_agent_id,"label":row.label,"sandbox_id":row.cma_sandbox_id,"workspace_id":row.cma_workspace_id,"status":row.resource_state,"last_observed":row.last_observed,"last_known_response_id":row.source_response_id})
+const MAX_TOOL_PAGE_BYTES: usize = 64 * 1024;
+
+fn tool_sandbox_summary(sandbox: &sandboxes::SandboxDto) -> Value {
+    if sandbox.created_via == sandboxes::SandboxOrigin::Cma {
+        json!({
+            "id": sandbox.id,
+            "label": sandbox.label,
+            "cma_sandbox_id": sandbox.cma_sandbox_id,
+            "occupies_account_slot": sandbox.occupies_account_slot,
+            "created_via": sandbox.created_via,
+            "status": sandbox.status,
+            "resource_state": sandbox.resource_state,
+            "last_observed": sandbox.last_observed,
+            "last_activity_at": sandbox.last_activity_at,
+            "created_at": sandbox.created_at,
+            "updated_at": sandbox.updated_at,
+        })
+    } else {
+        json!(sandbox)
+    }
 }
+
+fn agent_summary(row: &AssistantCmaAgent, origin: sandboxes::SandboxOrigin) -> Value {
+    json!({"id":row.id,"agent_id":row.cma_agent_id,"label":row.label,"sandbox_id":row.cma_sandbox_id,"workspace_id":row.cma_workspace_id,"created_via":origin,"status":row.resource_state,"last_observed":row.last_observed,"last_known_response_id":row.source_response_id})
+}
+
 fn resource_list_result(
     sandbox_list: &sandboxes::SandboxListDto,
-    rows: &[AssistantCmaAgent],
+    rows: &[(AssistantCmaAgent, sandboxes::SandboxOrigin)],
     next_cursor: Option<String>,
 ) -> Value {
-    json!({
-        "sandboxes": sandbox_list,
-        "agents": rows.iter().map(agent_summary).collect::<Vec<_>>(),
-        "next_cursor": next_cursor,
-        // Supply entropy at the producer. Date/ordinal keys invented by a model
-        // collide across chats because creation identities are account-scoped.
-        "new_creation_idempotency_key": uuid::Uuid::new_v4().to_string(),
-    })
+    let tracked: Vec<Value> = sandbox_list
+        .sandboxes
+        .iter()
+        .filter(|sandbox| sandbox.created_via == sandboxes::SandboxOrigin::Nyxid)
+        .map(tool_sandbox_summary)
+        .collect();
+    let mut linked: Vec<Value> = sandbox_list
+        .sandboxes
+        .iter()
+        .filter(|sandbox| sandbox.created_via == sandboxes::SandboxOrigin::Cma)
+        .map(tool_sandbox_summary)
+        .collect();
+    let agents: Vec<Value> = rows
+        .iter()
+        .map(|(row, origin)| agent_summary(row, *origin))
+        .collect();
+    // Supply entropy at the producer. Date/ordinal keys invented by a model
+    // collide across chats because creation identities are account-scoped.
+    let key = uuid::Uuid::new_v4().to_string();
+    let mut inventory_complete = sandbox_list.inventory_complete;
+    loop {
+        let mut sandboxes_out = Vec::with_capacity(tracked.len() + linked.len());
+        sandboxes_out.extend(tracked.iter().cloned());
+        sandboxes_out.extend(linked.iter().cloned());
+        let value = json!({
+            "sandboxes": {
+                "sandboxes": sandboxes_out,
+                "next_cursor": sandbox_list.next_cursor,
+                "occupied": sandbox_list.occupied,
+                "limit": sandbox_list.limit,
+                "conflict": sandbox_list.conflict,
+                "inventory_complete": inventory_complete,
+            },
+            "agents": agents,
+            "next_cursor": next_cursor,
+            "new_creation_idempotency_key": key,
+        });
+        if value.to_string().len() <= MAX_TOOL_PAGE_BYTES || linked.is_empty() {
+            return value;
+        }
+        linked.pop();
+        inventory_complete = false;
+    }
 }
 
 const GUIDE: &str = include_str!("../../../docs/assistant/CMA_WORKER_GUIDE.md");
@@ -731,9 +848,10 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };
-        let summary = agent_summary(&row);
+        let summary = agent_summary(&row, sandboxes::SandboxOrigin::Nyxid);
         assert_eq!(summary["label"], "状态提示复验 1105");
         assert_eq!(summary["agent_id"], "agt_test");
+        assert_eq!(summary["created_via"], "nyxid");
         assert_eq!(summary["status"], "ready");
         assert_eq!(summary["last_known_response_id"], "resp_known");
         assert!(summary.get("current_response_id").is_none());
@@ -741,7 +859,13 @@ mod tests {
         assert!(summary.get("profile_snapshot").is_none());
         assert!(summary.get("source_conversation_id").is_none());
         row.source_response_id = None;
-        assert!(agent_summary(&row)["last_known_response_id"].is_null());
+        assert!(
+            agent_summary(&row, sandboxes::SandboxOrigin::Cma)["last_known_response_id"].is_null()
+        );
+        assert_eq!(
+            agent_summary(&row, sandboxes::SandboxOrigin::Cma)["created_via"],
+            "cma"
+        );
     }
 
     #[test]
@@ -943,5 +1067,161 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn list_cma_resources_worst_case_page_fits_within_64_kib_and_marks_truncation() {
+        use crate::models::assistant_cma_sandbox::{
+            SandboxAdmissionState, SandboxCapacitySource, SandboxObservationState,
+        };
+        let now = chrono::Utc::now();
+        let long_label = "L".repeat(120);
+        let tracked_dto = |idx: usize| sandboxes::SandboxDto {
+            id: uuid::Uuid::new_v4().to_string(),
+            label: format!("{}{idx:02}", "T".repeat(118)),
+            cma_sandbox_id: Some(format!("sbx_{idx:032x}")),
+            generation: 1,
+            occupies_account_slot: idx == 0,
+            created_via: sandboxes::SandboxOrigin::Nyxid,
+            cancel_creation_available: false,
+            admission_state: SandboxAdmissionState::Associated,
+            status: SandboxObservationState::Ready,
+            observation_state: SandboxObservationState::Ready,
+            resource_state: "running".into(),
+            machine_included: Some(true),
+            cpu_millis: Some(4000),
+            memory_mib: Some(8192),
+            capacity: sandboxes::SandboxCapacityDto {
+                cpu_millis: Some(4000),
+                memory_mib: Some(8192),
+                source: Some(SandboxCapacitySource::ProfileRevision),
+            },
+            last_observed: Some(now),
+            last_activity_at: Some(now),
+            retire_requested_at: Some(now),
+            retired_at: Some(now),
+            created_at: now,
+            updated_at: now,
+            billing: sandboxes::SandboxBillingDto {
+                provider: "cma",
+                cost_status: "unknown",
+                cost: None,
+                currency: None,
+                note: "Resource charges are managed by CMA. Pausing an environment or deleting an Agent does not confirm that all charges have stopped.",
+            },
+        };
+        let linked_dto = |id: String| {
+            let remote = super::super::assistant_cma_gateway::CmaSandbox {
+                id,
+                owner_id: Some("owner".into()),
+                state: SandboxObservationState::Ready,
+                resource_state: Some("running".into()),
+                name: Some(long_label.clone()),
+                machine_included: Some(true),
+                cpu_millis: Some(4000),
+                memory_mib: Some(8192),
+                capacity_source: Some(SandboxCapacitySource::ProfileRevision),
+                last_activity_at: Some(now),
+                created_at: Some(now),
+                updated_at: Some(now),
+                retired_at: None,
+            };
+            sandboxes::SandboxDto::from_linked(&remote, now)
+        };
+        let make_agent = |idx: usize, id_len: usize| {
+            let suffix = format!("{idx:02}");
+            let pad = "a".repeat(id_len.saturating_sub(6));
+            (
+                AssistantCmaAgent {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    user_id: "owner".into(),
+                    cma_service_id: uuid::Uuid::new_v4().to_string(),
+                    cma_agent_id: format!("agt_{pad}{suffix}"),
+                    cma_sandbox_id: Some(format!("sbx_{pad}{suffix}")),
+                    cma_workspace_id: Some(format!("wsp_{pad}{suffix}")),
+                    cma_worktree_id: Some(format!("wtr_{pad}{suffix}")),
+                    sandbox_generation: None,
+                    label: long_label.clone(),
+                    profile_snapshot: None,
+                    observation_state: Default::default(),
+                    resource_state: Some("working".into()),
+                    phase: Some("running".into()),
+                    last_observed: Some(now),
+                    last_observed_revision: Some(42),
+                    source_conversation_id: None,
+                    source_role: None,
+                    source_agent_id: None,
+                    source_turn_id: None,
+                    source_watch_id: None,
+                    source_response_id: Some(format!("rsp_{pad}{suffix}")),
+                    callback_url: None,
+                    creation_operation_id: None,
+                    deletion_operation_id: None,
+                    retired_at: None,
+                    deleted_at: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+                sandboxes::SandboxOrigin::Cma,
+            )
+        };
+
+        // Worst-case realistic page: 1 tracked Sandbox + 50 linked Sandboxes with
+        // 120-byte names and all optional timestamps + 8 full Agents with 120-byte labels.
+        let mut sandboxes_in = vec![tracked_dto(0)];
+        for idx in 0..50 {
+            sandboxes_in.push(linked_dto(format!("sbx_{idx:032x}")));
+        }
+        let inventory = sandboxes::SandboxListDto {
+            sandboxes: sandboxes_in,
+            next_cursor: Some("cur_sandbox_next".into()),
+            occupied: 1,
+            limit: 1,
+            conflict: false,
+            inventory_complete: true,
+        };
+        let agents_in: Vec<_> = (0..8).map(|idx| make_agent(idx, 36)).collect();
+        let result = resource_list_result(&inventory, &agents_in, Some("cur_agents_next".into()));
+        let bytes = result.to_string().len();
+        assert!(
+            bytes <= MAX_TOOL_PAGE_BYTES,
+            "realistic worst-case page must fit in 64 KiB (got {bytes} bytes)"
+        );
+        assert_eq!(
+            result["sandboxes"]["sandboxes"].as_array().unwrap().len(),
+            51
+        );
+        assert_eq!(result["agents"].as_array().unwrap().len(), 8);
+        assert_eq!(result["sandboxes"]["inventory_complete"], true);
+
+        // Pathological max-field-length page (20 tracked Sandboxes + 50 max-ID linked
+        // Sandboxes + 8 max-ID Agents): truncates trailing linked Sandboxes to stay
+        // within 64 KiB and marks inventory_complete = false.
+        let mut huge_sandboxes: Vec<_> = (0..20).map(tracked_dto).collect();
+        for idx in 0..50 {
+            huge_sandboxes.push(linked_dto(format!("sbx_{}{idx:02}", "x".repeat(250))));
+        }
+        let huge_inventory = sandboxes::SandboxListDto {
+            sandboxes: huge_sandboxes,
+            next_cursor: Some("cur_sandbox_next".into()),
+            occupied: 1,
+            limit: 1,
+            conflict: false,
+            inventory_complete: true,
+        };
+        let huge_agents: Vec<_> = (0..8).map(|idx| make_agent(idx, 256)).collect();
+        let trimmed = resource_list_result(
+            &huge_inventory,
+            &huge_agents,
+            Some("cur_agents_next".into()),
+        );
+        let trimmed_bytes = trimmed.to_string().len();
+        assert!(
+            trimmed_bytes <= MAX_TOOL_PAGE_BYTES,
+            "oversized page must trim linked Sandboxes to <= 64 KiB (got {trimmed_bytes} bytes)"
+        );
+        let returned_sandboxes = trimmed["sandboxes"]["sandboxes"].as_array().unwrap();
+        assert!(returned_sandboxes.len() >= 20 && returned_sandboxes.len() < 70);
+        assert_eq!(trimmed["sandboxes"]["inventory_complete"], false);
     }
 }
