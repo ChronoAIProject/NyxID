@@ -35,7 +35,15 @@ struct Claim {
 }
 async fn acquire(db: &Database, owner: &str, force: bool) -> AppResult<Option<Claim>> {
     let token = uuid::Uuid::new_v4().to_string();
-    let context = (db, owner, &token);
+    acquire_with_token(db, owner, force, &token).await
+}
+async fn acquire_with_token(
+    db: &Database,
+    owner: &str,
+    force: bool,
+    token: &str,
+) -> AppResult<Option<Claim>> {
+    let context = (db, owner, token);
     let result = transaction_service::run_db_only(db, &context, |tx, c| {
         Box::pin(async move {
             let (db, owner, token) = c;
@@ -86,7 +94,7 @@ async fn acquire(db: &Database, owner: &str, force: bool) -> AppResult<Option<Cl
             });
             let existing_uncertain_operation = value.pending_operation.is_some() && !receipt_known;
             Ok(Some(Claim {
-                token: (*token).clone(),
+                token: (*token).to_owned(),
                 state: value,
                 profile,
                 wallet,
@@ -901,57 +909,99 @@ async fn reconcile_before(
     if !p.enabled {
         return Ok(());
     }
-    let Some(mut c) = acquire(db, owner, false).await? else {
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return Err(claim::unavailable());
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    // Cleanup shares the caller's deadline; a stalled database cannot spend
+    // the time reserved for later sweep tiers. The claim TTL bounds uncertainty.
+    let cleanup_reserve = (remaining / 4).min(std::time::Duration::from_secs(1));
+    let work_deadline = deadline - cleanup_reserve;
+    let token = uuid::Uuid::new_v4().to_string();
+    let acquired = tokio::time::timeout_at(work_deadline, async {
+        #[cfg(test)]
+        super::test_point_for_owner(super::TestPhase::DuringAcquire, owner).await;
+        acquire_with_token(db, owner, false, &token).await
+    })
+    .await;
+    let Some(mut c) = (match acquired {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => return Err(error),
+        Err(_) => {
+            // The dropped acquisition may have committed on the wire. Retain
+            // its token so cleanup can never release a successor's claim.
+            let _ = tokio::time::timeout_at(deadline, claim::release(db, owner, &token)).await;
+            return Err(claim::unavailable());
+        }
+    }) else {
         return Ok(());
     };
-    let result = tokio::time::timeout_at(deadline, evaluate(db, lago, &mut c, p, key, ttl)).await;
+    let result =
+        tokio::time::timeout_at(work_deadline, evaluate(db, lago, &mut c, p, key, ttl)).await;
     if matches!(result, Ok(Ok(()))) {
         return Ok(());
     }
-    let current = db
-        .collection::<State>(COLLECTION_NAME)
-        .find_one(doc! {"owner_id":owner})
-        .await?;
-    if current.as_ref().map_or(0, |value| value.revision) != c.state.revision {
-        // A human save/hold won after acquisition. Never replace its decision
-        // with this evaluation's error; publication also checks revision/token.
-        if !c.uncertain_write {
-            claim::release(db, owner, &c.token).await?;
+    let recovery = tokio::time::timeout_at(deadline, async {
+        #[cfg(test)]
+        super::test_point_for_owner(super::TestPhase::DuringRecovery, owner).await;
+        let current = db
+            .collection::<State>(COLLECTION_NAME)
+            .find_one(doc! {"owner_id":owner})
+            .await?;
+        if current.as_ref().map_or(0, |value| value.revision) != c.state.revision {
+            // A human save/hold won after acquisition. Never replace its decision
+            // with this evaluation's error; publication also checks revision/token.
+            if !c.uncertain_write {
+                claim::release(db, owner, &c.token).await?;
+            }
+            return match result {
+                Ok(Err(error)) => Err(error),
+                _ => Err(claim::unavailable()),
+            };
         }
-        return match result {
-            Ok(Err(error)) => Err(error),
-            _ => Err(claim::unavailable()),
-        };
-    }
-    // Reads cannot acquire an uncertain-write quiet window. Held state is
-    // never released by ordinary error handling; publication also fences a
-    // concurrent human/admin revision change.
-    if held(c.state.status) {
-        if !c.uncertain_write {
-            claim::release(db, owner, &c.token).await?;
-        }
-    } else {
-        let mut next = if c.state.status == Status::Ready
-            && c.state.pending_operation.is_none()
-            && !c.uncertain_write
-        {
-            c.state.clone()
+        // Reads cannot acquire an uncertain-write quiet window. Held state is
+        // never released by ordinary error handling; publication also fences a
+        // concurrent human/admin revision change.
+        if held(c.state.status) {
+            if !c.uncertain_write {
+                claim::release(db, owner, &c.token).await?;
+            }
         } else {
-            status(&c, Status::ProviderRetryPending, "provider_retry_pending")
-        };
-        next.next_retry_at =
-            Some(Utc::now() + Duration::seconds(if c.uncertain_write { 120 } else { 60 }));
-        let quiet = c.uncertain_write;
-        publish(db, &mut c, next, quiet, key).await?;
-        // A lost publication (for example a concurrent human hold) must not
-        // leave a read-only claim active until its120s expiry.
-        if !quiet {
-            claim::release(db, owner, &c.token).await?;
+            let mut next = if c.state.status == Status::Ready
+                && c.state.pending_operation.is_none()
+                && !c.uncertain_write
+            {
+                c.state.clone()
+            } else {
+                status(&c, Status::ProviderRetryPending, "provider_retry_pending")
+            };
+            next.next_retry_at =
+                Some(Utc::now() + Duration::seconds(if c.uncertain_write { 120 } else { 60 }));
+            let quiet = c.uncertain_write;
+            publish(db, &mut c, next, quiet, key).await?;
+            // A lost publication (for example a concurrent human hold) must not
+            // leave a read-only claim active until its120s expiry.
+            if !quiet {
+                claim::release(db, owner, &c.token).await?;
+            }
         }
-    }
-    match result {
-        Ok(Err(e)) => Err(e),
-        _ => Err(claim::unavailable()),
+        match result {
+            Ok(Err(e)) => Err(e),
+            _ => Err(claim::unavailable()),
+        }
+    })
+    .await;
+    match recovery {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!(
+                owner_id = owner,
+                uncertain_write = c.uncertain_write,
+                "Country tax recovery reached its deadline; claim TTL preserves fail-closed ordering"
+            );
+            Err(claim::unavailable())
+        }
     }
 }
 const MAX_SWEEP_OWNERS: i64 = 64;

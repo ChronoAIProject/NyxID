@@ -1071,9 +1071,16 @@ user or erasure query. A process-local round-robin cursor advances across filter
 rows and attempted owners, retains the position before an unattempted eligible
 owner, and wraps after a completed short page. Discovery query timeouts retain
 the cursor and continue to lower tiers. Legacy work reserves 16 owner slots and
-five seconds for lower tiers, uses at most eight seconds, and bounds discovery
-queries to three seconds; when at most five seconds remain it consumes at most
-one third of that time. All three tiers share the 64-owner and 20-second budget.
+five seconds for lower tiers and uses at most eight seconds for discovery, claim
+acquisition, evaluation and timeout/error recovery cleanup. Discovery queries
+are bounded to three seconds. Each owner deadline reserves cleanup headroom of
+one quarter of its remaining time, capped at one second; acquisition and
+evaluation stop before that reserve, and token-qualified retry publication and
+claim release stop at the owner deadline. If recovery itself reaches that
+deadline, the bounded 120-second claim TTL remains the fail-closed backstop;
+uncertain provider writes retain their quiet claim and persisted operation.
+When at most five seconds remain, legacy work consumes at most one third of that
+time. All three tiers share the 64-owner and 20-second budget.
 Missing-country,
 non-SG-review, pending-capture and held states are event-driven and do not consume
 the periodic page. Ready verification runs no more often than the configured tax

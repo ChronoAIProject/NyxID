@@ -2407,6 +2407,7 @@ fn country_gate(
     (
         country_tax::TestGate {
             phase,
+            owner: None,
             entered: entered.clone(),
             resume: resume.clone(),
         },
@@ -2606,5 +2607,211 @@ async fn country_ready_commit_refuses_post_publication_owner_and_plan_invalidati
             );
             f.db.drop().await.unwrap();
         }
+    }
+}
+
+#[tokio::test]
+async fn country_full_billing_pass_releases_lease_and_runs_downstream_on_two_ticks() {
+    use crate::services::billing::reconcile::BillingReconciler;
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    f.remote.lock().unwrap().entity_taxes =
+        vec![json!({"code":"sg_gst_9","name":"GST","rate":"9"})];
+    Mock::given(wiremock::matchers::path("/api/v1/plans/usage"))
+        .with_priority(1)
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"plan":{
+            "code":"usage","charges":[{"billable_metric_code":"metric","charge_model":"standard","properties":{"amount":"1"}}]
+        }})))
+        .mount(&f.provider).await;
+    Mock::given(wiremock::matchers::path("/api/v1/wallets"))
+        .with_priority(1)
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"wallets":[{
+            "lago_id":"full-pass-wallet","status":"active","credits_balance":"100"
+        }]})))
+        .mount(&f.provider)
+        .await;
+    let config = crate::config::AppConfig {
+        billing_enabled: true,
+        billing_country_tax: f.policy.clone(),
+        lago_plan_code: "usage".into(),
+        ..crate::test_utils::test_app_config()
+    };
+    assert!(crate::services::audit_service::audit_chain_hmac_key().is_some());
+    let reconciler = BillingReconciler::new(
+        f.db.clone(),
+        Some(Arc::new(f.lago.clone())),
+        Arc::new(config),
+    );
+    let mut previous_generation = 0;
+    for tick in 1..=2 {
+        let stats = reconciler.run_once().await.unwrap();
+        assert_eq!(f.state().await.status, Status::Ready, "tick {tick}");
+        assert!(
+            stats.rate_cache_refreshes > 0,
+            "downstream rates must run on tick {tick}"
+        );
+        let generation =
+            f.db.collection::<bson::Document>("billing_rate_epoch")
+                .find_one(doc! {})
+                .await
+                .unwrap()
+                .unwrap()
+                .get_i64("generation")
+                .unwrap();
+        assert!(
+            generation > previous_generation,
+            "full pass must advance downstream epoch"
+        );
+        previous_generation = generation;
+        assert!(
+            crate::services::billing::startup_diagnostics(&f.db)
+                .await
+                .unwrap()
+                .iter()
+                .all(|d| d.code != "billing_reconcile_steps")
+        );
+        let lease =
+            f.db.collection::<bson::Document>("coordination_leases")
+                .find_one(doc! {"_id":"billing:reconcile"})
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(lease.get_datetime("expires_at").unwrap() <= &bson::DateTime::now());
+        assert!(
+            lease
+                .get_document("checkpoint")
+                .unwrap()
+                .get_document("failures")
+                .unwrap()
+                .is_empty()
+        );
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_due_slow_acquire_and_recovery_preserve_lower_tier_deadline_and_retry() {
+    use country_tax::{SweepLimits, TestPhase, reconcile_due_with_limits};
+    use std::time::Duration as StdDuration;
+    for phase in [TestPhase::DuringAcquire, TestPhase::DuringRecovery] {
+        let f = Fixture::new().await;
+        f.save(Some("SG")).await;
+        f.remote.lock().unwrap().entity_taxes =
+            vec![json!({"code":"sg_gst_9","name":"GST","rate":"9"})];
+        f.run().await;
+        let lower = insert_owner(&f.db).await;
+        let lower_customer = format!("lower-{lower}");
+        let lower_subscription = format!("lower-sub-{lower}");
+        let mut lower_wallet = f.wallet.clone();
+        lower_wallet.id = "zzzz-ready".into();
+        lower_wallet.owner_id.clone_from(&lower);
+        lower_wallet.lago_customer_id.clone_from(&lower_customer);
+        lower_wallet.lago_subscription_id = Some(lower_subscription.clone());
+        f.db.collection::<BillingWallet>(BILLING_WALLET)
+            .insert_one(&lower_wallet)
+            .await
+            .unwrap();
+        let mut lower_profile = profile::get(&f.db, &f.owner).await.unwrap().unwrap();
+        lower_profile.id = Uuid::new_v4().to_string();
+        lower_profile.owner_id.clone_from(&lower);
+        f.db.collection::<BillingProfile>("billing_profiles")
+            .insert_one(lower_profile)
+            .await
+            .unwrap();
+        Mock::given(wiremock::matchers::path(format!("/api/v1/customers/{lower_customer}")))
+            .with_priority(1)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"customer":{
+                "external_id":lower_customer,"lago_id":Uuid::new_v4().to_string(),
+                "billing_entity_code":"seller_sg","country":"SG","currency":"USD","timezone":"UTC","taxes":[]
+            }}))).mount(&f.provider).await;
+        Mock::given(wiremock::matchers::path(format!("/api/v1/subscriptions/{lower_subscription}")))
+            .with_priority(1)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"subscription":{
+                "external_id":lower_subscription,"external_customer_id":lower_customer,
+                "plan":{"code":"usage","taxes":[],"charges":[{"billable_metric_code":"metric","taxes":[]}]}
+            }}))).mount(&f.provider).await;
+        country_tax::reconcile_owner(&f.db, &f.lago, &lower, &f.policy, &f.key, 900)
+            .await
+            .unwrap();
+        f.db.collection::<TaxState>("billing_country_tax_states")
+            .delete_one(doc! {"owner_id":&f.owner})
+            .await
+            .unwrap();
+        f.db.collection::<bson::Document>("billing_country_tax_states")
+            .update_one(
+                doc! {"owner_id":&lower},
+                doc! {"$set":{"next_retry_at":bson::DateTime::from_millis(0)}},
+            )
+            .await
+            .unwrap();
+        if phase == TestPhase::DuringRecovery {
+            // Only the legacy owner's read fails; the lower tier's loopback
+            // customer response remains healthy throughout the same tick.
+            f.remote.lock().unwrap().customer_status = Some(503);
+        }
+        let limits = SweepLimits {
+            total_budget: StdDuration::from_secs(10),
+            lower_tier_time_reserve: StdDuration::from_secs(5),
+            legacy_max_time: StdDuration::from_millis(250),
+            legacy_query_timeout: StdDuration::from_millis(250),
+            ..Default::default()
+        };
+        let (mut gate, entered, _resume) = country_gate(phase);
+        gate.owner = Some(f.owner.clone());
+        let started = tokio::time::Instant::now();
+        let sweep = country_tax::TEST_GATE.scope(
+            gate,
+            reconcile_due_with_limits(&f.db, &f.lago, &f.policy, &f.key, 900, limits),
+        );
+        let (result, ()) = tokio::time::timeout(StdDuration::from_secs(2), async {
+            tokio::join!(sweep, entered.notified())
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), 1);
+        assert!(started.elapsed() < StdDuration::from_secs(2));
+        let lower_state =
+            f.db.collection::<TaxState>("billing_country_tax_states")
+                .find_one(doc! {"owner_id":&lower})
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(lower_state.status, Status::Ready);
+        assert!(lower_state.next_retry_at.unwrap() > Utc::now());
+        assert!(country_tax::require_ready(&f.db, &f.wallet).await.is_err());
+        let claims =
+            f.db.collection::<bson::Document>("billing_lago_customer_claims");
+        let claim = claims
+            .find_one(doc! {"_id":&f.owner})
+            .await
+            .unwrap()
+            .unwrap();
+        if phase == TestPhase::DuringRecovery {
+            assert!(claim.get_str("token").is_ok());
+            let until = claim.get_datetime("claim_until").unwrap().to_chrono();
+            assert!(until > Utc::now() && until <= Utc::now() + chrono::Duration::seconds(120));
+            // Advance only the persisted TTL boundary; no sleeps or weakened
+            // provider readback are used to admit the subsequent clean tick.
+            f.expire_retry().await;
+            f.remote.lock().unwrap().customer_status = None;
+        } else {
+            f.claim_released().await;
+        }
+        assert_eq!(
+            reconcile_due_with_limits(
+                &f.db,
+                &f.lago,
+                &f.policy,
+                &f.key,
+                900,
+                SweepLimits::default()
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(f.state().await.status, Status::Ready);
+        f.claim_released().await;
+        f.db.drop().await.unwrap();
     }
 }

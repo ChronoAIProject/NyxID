@@ -23,10 +23,13 @@ pub enum TaxAssignmentError {
 pub(crate) enum TestPhase {
     AfterEnsureFresh,
     AfterTaxCachePublished,
+    DuringAcquire,
+    DuringRecovery,
 }
 #[cfg(test)]
 pub(crate) struct TestGate {
     pub(crate) phase: TestPhase,
+    pub(crate) owner: Option<String>,
     pub(crate) entered: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) resume: std::sync::Arc<tokio::sync::Notify>,
 }
@@ -39,6 +42,20 @@ pub(crate) async fn test_point(phase: TestPhase) {
     {
         entered.notify_one();
         resume.notified().await;
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_point_for_owner(phase: TestPhase, owner: &str) {
+    if TEST_GATE
+        .try_with(|gate| {
+            gate.owner
+                .as_deref()
+                .is_none_or(|expected| expected == owner)
+        })
+        .unwrap_or(false)
+    {
+        test_point(phase).await;
     }
 }
 
