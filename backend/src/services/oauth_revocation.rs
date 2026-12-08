@@ -836,6 +836,7 @@ mod tests {
         provider.token_endpoint_auth_method = "none".into();
         let mut creds = credentials();
         creds.client_secret = None;
+        provider.oauth_resource = Some("https://aspire-mcp.aspireapp.com/mcp".into());
         let outcome = revoke_remote(request(
             &provider,
             RevocationScope::Token,
@@ -852,6 +853,7 @@ mod tests {
                 .contains_key(reqwest::header::AUTHORIZATION)
         );
         let fields = form_fields(&captured.body);
+        assert!(!fields.contains_key("resource"));
         assert_eq!(fields["client_id"], "client-id");
         assert!(!fields.contains_key("client_secret"));
     }
@@ -866,6 +868,7 @@ mod tests {
             false,
         );
 
+        provider.oauth_resource = Some("https://aspire-mcp.aspireapp.com/mcp".into());
         let outcome = revoke_remote(request(
             &provider,
             RevocationScope::Token,
@@ -883,6 +886,7 @@ mod tests {
             "Basic Y2xpZW50LWlkOmNsaWVudC1zZWNyZXQ="
         );
         let fields = form_fields(&captured.body);
+        assert!(!fields.contains_key("resource"));
         assert_eq!(fields["token"], "access-secret");
         assert_eq!(fields["token_type_hint"], "access_token");
         assert!(!fields.contains_key("client_id"));
@@ -905,6 +909,7 @@ mod tests {
         );
         assert!(!captured.uri.contains("post-secret"));
         let fields = form_fields(&captured.body);
+        assert!(!fields.contains_key("resource"));
         assert_eq!(fields["client_id"], "client-id");
         assert_eq!(fields["client_secret"], "client-secret");
 
@@ -920,6 +925,7 @@ mod tests {
         .await;
         let captured = server.receiver.recv().await.expect("client-id request");
         let fields = form_fields(&captured.body);
+        assert!(!fields.contains_key("resource"));
         assert_eq!(fields["client_key"], "client-id");
         assert!(!fields.contains_key("client_secret"));
 
@@ -934,6 +940,7 @@ mod tests {
         .await;
         let captured = server.receiver.recv().await.expect("no-auth request");
         let fields = form_fields(&captured.body);
+        assert!(!fields.contains_key("resource"));
         assert_eq!(fields.len(), 2);
         assert_eq!(fields["token"], "no-auth-secret");
 
@@ -954,6 +961,7 @@ mod tests {
                 .is_none()
         );
         let fields = form_fields(&captured.body);
+        assert!(!fields.contains_key("resource"));
         assert_eq!(fields.len(), 2);
         assert_eq!(fields["token"], "degraded-secret");
 

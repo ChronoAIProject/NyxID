@@ -251,7 +251,13 @@ pub(crate) async fn configure_update(
             .token_url
             .as_ref()
             .is_some_and(|v| Some(v) != existing.token_url.as_ref())
-        || updates.oauth_resource.is_some()
+        || updates.oauth_resource.as_ref().is_some_and(|value| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                != existing.oauth_resource.as_deref()
+        })
         || updates.revocation.is_some()
         || updates.revocation_url.is_some()
         || updates

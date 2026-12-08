@@ -5680,6 +5680,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oauth_resource_hosted_authorize_callback_and_aspire_shared_scopes() {
+        crate::test_utils::init_test_audit_chain_hmac_key();
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let db = connect_test_database("resource_callback")
+            .await
+            .expect("Mongo required");
+        let enc = test_encryption_keys();
+        let server = MockServer::start().await;
+        let mut provider = make_test_provider(
+            &Uuid::new_v4().to_string(),
+            &format!("{}/token", server.uri()),
+            Some(b"client-id"),
+            None,
+        )
+        .await;
+        provider.slug = "aspire".into();
+        provider.supports_pkce = true;
+        provider.token_endpoint_auth_method = "none".into();
+        provider.authorization_url = Some(format!("{}/authorize?prompt=consent", server.uri()));
+        provider.oauth_resource = Some("https://aspire-mcp.aspireapp.com/mcp".into());
+        provider.default_scopes = Some(
+            ["openid", "profile", "email", "offline_access"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
+            .insert_one(&provider)
+            .await
+            .unwrap();
+        let result = super::initiate_oauth_connect(
+            &db,
+            &enc,
+            "https://nyxid.example",
+            "actor",
+            &provider.id,
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let url = url::Url::parse(&result.authorization_url).unwrap();
+        let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(query["resource"], "https://aspire-mcp.aspireapp.com/mcp");
+        assert_eq!(query["prompt"], "consent");
+        assert_eq!(query["code_challenge_method"], "S256");
+        assert_eq!(
+            url.query_pairs()
+                .filter(|(name, _)| name == "resource")
+                .count(),
+            1
+        );
+        let scopes: std::collections::HashSet<_> = query["scope"].split_whitespace().collect();
+        assert_eq!(
+            scopes,
+            ["openid", "profile", "email", "offline_access"]
+                .into_iter()
+                .collect()
+        );
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"access_token":"fixture","refresh_token":"fixture-refresh"}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        super::handle_oauth_callback(
+            &db,
+            &enc,
+            "https://nyxid.example",
+            &provider.id,
+            "code",
+            &query["state"],
+        )
+        .await
+        .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let params: HashMap<String, String> = url::form_urlencoded::parse(&requests[0].body)
+            .into_owned()
+            .collect();
+        assert_eq!(params["resource"], query["resource"]);
+        assert!(params.contains_key("code_verifier"));
+        assert!(!params.contains_key("client_secret"));
+        let before = db
+            .collection::<OAuthState>(OAUTH_STATES)
+            .count_documents(doc! {})
+            .await
+            .unwrap();
+        assert!(
+            super::initiate_oauth_connect(
+                &db,
+                &enc,
+                "https://nyxid.example",
+                "actor",
+                &provider.id,
+                None,
+                None,
+                &["payments.write".into()],
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            db.collection::<OAuthState>(OAUTH_STATES)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            before
+        );
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn authorization_nonce_is_unique_persisted_and_independent_for_hosted_attempts() {
         use base64::Engine;
         let db = connect_test_database("auth_nonce_attempts")

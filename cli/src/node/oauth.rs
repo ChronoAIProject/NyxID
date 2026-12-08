@@ -49,6 +49,29 @@ pub(crate) fn validate_oauth_resource(resource: &str) -> Result<()> {
         .unwrap_or_default()
         .trim_end_matches('.')
         .to_ascii_lowercase();
+    let metadata_v4 = |ip: std::net::Ipv4Addr| {
+        matches!(
+            ip.octets(),
+            [169, 254, 169, 254] | [169, 254, 170, 2] | [100, 100, 100, 200] | [168, 63, 129, 16]
+        )
+    };
+    let encoded_metadata_ip = match url.host() {
+        Some(url::Host::Ipv4(ip)) => metadata_v4(ip),
+        Some(url::Host::Ipv6(ip)) => {
+            let bytes = ip.octets();
+            let embedded = match ip.segments() {
+                [0x64, 0xff9b, 0, 0, 0, 0, ..] => Some(std::net::Ipv4Addr::new(
+                    bytes[12], bytes[13], bytes[14], bytes[15],
+                )),
+                [0x64, 0xff9b, 1, ..] if bytes[8] == 0 && bytes[11..] == [0; 5] => Some(
+                    std::net::Ipv4Addr::new(bytes[6], bytes[7], bytes[9], bytes[10]),
+                ),
+                _ => ip.to_ipv4(),
+            };
+            embedded.is_some_and(metadata_v4)
+        }
+        _ => false,
+    };
     if matches!(
         host.as_str(),
         "metadata"
@@ -60,7 +83,8 @@ pub(crate) fn validate_oauth_resource(resource: &str) -> Result<()> {
             | "100.100.100.200"
             | "168.63.129.16"
             | "[fd00:ec2::254]"
-    ) {
+    ) || encoded_metadata_ip
+    {
         return Err(Error::Config(
             "oauth_resource must not identify a cloud metadata endpoint".into(),
         ));
@@ -95,17 +119,12 @@ impl OAuthRequestOptions {
         params: &[(String, String)],
     ) -> Result<reqwest::RequestBuilder> {
         self.validate()?;
-        let mut params = zeroize::Zeroizing::new(params.to_vec());
-        if let Some(resource) = &self.oauth_resource {
-            params.retain(|(name, _)| name != "resource");
-            params.push(("resource".into(), resource.clone()));
-        }
         request = request.header(reqwest::header::ACCEPT, "application/json");
         for (name, value) in &self.oauth_request_headers {
             request = request.header(name, value);
         }
         Ok(match self.token_request_encoding.unwrap_or_default() {
-            OAuthRequestEncoding::Form => request.form(params.as_slice()),
+            OAuthRequestEncoding::Form => request.form(params),
             OAuthRequestEncoding::Json => request.json(
                 &params
                     .iter()
@@ -113,6 +132,18 @@ impl OAuthRequestOptions {
                     .collect::<std::collections::BTreeMap<_, _>>(),
             ),
         })
+    }
+    fn encode_token_request(
+        &self,
+        request: reqwest::RequestBuilder,
+        params: &[(String, String)],
+    ) -> Result<reqwest::RequestBuilder> {
+        let mut params = zeroize::Zeroizing::new(params.to_vec());
+        if let Some(resource) = &self.oauth_resource {
+            params.retain(|(name, _)| name != "resource");
+            params.push(("resource".into(), resource.clone()));
+        }
+        self.encode(request, params.as_slice())
     }
 }
 
@@ -521,7 +552,7 @@ pub async fn refresh_token(
     match auth_method {
         "client_secret_basic" => {
             req = req.basic_auth(client_id, client_secret);
-            req = request_options.encode(
+            req = request_options.encode_token_request(
                 req,
                 &[
                     ("grant_type".into(), "refresh_token".into()),
@@ -539,7 +570,7 @@ pub async fn refresh_token(
             if let Some(secret) = client_secret {
                 form.push(("client_secret".to_string(), secret.to_string()));
             }
-            req = request_options.encode(req, &form)?;
+            req = request_options.encode_token_request(req, &form)?;
         }
     }
 
@@ -739,7 +770,7 @@ async fn exchange_authorization_code(
             if let Some(verifier) = code_verifier {
                 form.push(("code_verifier".to_string(), verifier.to_string()));
             }
-            req = config.request_options.encode(req, &form)?;
+            req = config.request_options.encode_token_request(req, &form)?;
         }
         _ => {
             let mut form = vec![
@@ -754,7 +785,7 @@ async fn exchange_authorization_code(
             if let Some(verifier) = code_verifier {
                 form.push(("code_verifier".to_string(), verifier.to_string()));
             }
-            req = config.request_options.encode(req, &form)?;
+            req = config.request_options.encode_token_request(req, &form)?;
         }
     }
 
@@ -811,6 +842,51 @@ mod tests {
     };
     use wiremock::matchers::{body_string, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn oauth_resource_rejects_metadata_ip_encodings() {
+        for resource in [
+            "https://169.254.170.2",
+            "https://[::ffff:169.254.169.254]",
+            "https://[64:ff9b::a9fe:a9fe]",
+            "https://[fd00:ec2::254]",
+        ] {
+            assert!(
+                super::validate_oauth_resource(resource).is_err(),
+                "{resource}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_resource_is_not_sent_by_device_code_flow() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/device"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"device_code":"fixture","user_code":"fixture","verification_uri":"https://example.com/verify","expires_in":60,"interval":1}))).expect(1).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"access_token":"fixture","token_type":"Bearer"}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = oauth_config_from_catalog_value(&serde_json::json!({"device_code_url":format!("{}/device",server.uri()),"token_url":format!("{}/token",server.uri()),"oauth_resource":"https://example.com/mcp"})).unwrap();
+        super::run_device_code_flow(&config, "client", None, "openid")
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            let fields: std::collections::HashMap<String, String> =
+                url::form_urlencoded::parse(&request.body)
+                    .into_owned()
+                    .collect();
+            assert!(!fields.contains_key("resource"));
+        }
+    }
 
     #[tokio::test]
     async fn oauth_resource_survives_node_storage_and_all_token_auth_methods() {

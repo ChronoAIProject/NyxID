@@ -424,6 +424,24 @@ async fn notion_oauth_catalog_response_carries_node_protocol_options() {
 }
 
 #[test]
+fn catalog_entry_response_resource_omits_legacy_none_and_projects_explicit_value() {
+    let config = crate::test_utils::test_app_config();
+    let value = serde_json::to_value(super::catalog_entry_response(
+        &config,
+        minimal_catalog_entry(),
+    ))
+    .unwrap();
+    assert!(value.get("oauth_resource").is_none());
+    let mut entry = minimal_catalog_entry();
+    entry.oauth_resource = Some("https://aspire-mcp.aspireapp.com/mcp".into());
+    let value = serde_json::to_value(super::catalog_entry_response(&config, entry)).unwrap();
+    assert_eq!(
+        value["oauth_resource"],
+        "https://aspire-mcp.aspireapp.com/mcp"
+    );
+}
+
+#[test]
 fn catalog_entry_response_maps_basic_fields() {
     let entry = minimal_catalog_entry();
     let resp = super::catalog_entry_response(&crate::test_utils::test_app_config(), entry);

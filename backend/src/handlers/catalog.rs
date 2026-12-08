@@ -95,6 +95,7 @@ pub struct CatalogEntryResponse {
     pub device_code_format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_endpoint_auth_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth_resource: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_request_encoding: Option<String>,

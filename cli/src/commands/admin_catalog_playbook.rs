@@ -96,10 +96,12 @@ pub(super) fn validate_oauth_resource(provider: &Value) -> Result<()> {
     if provider["slug"] == "ifttt-mcp" && resource != nyxid_service_adapters::ifttt_mcp::BASE_URL {
         bail!("IFTTT requires its fixed MCP oauth_resource");
     }
-    if provider["authorization_url"].as_str().is_some_and(|value| {
-        url::Url::parse(value).is_ok_and(|url| {
-            url.fragment().is_some() || url.query_pairs().any(|(key, _)| key == "resource")
-        })
+    let authorization = provider["authorization_url"]
+        .as_str()
+        .map(|value| url::Url::parse(value).context("Invalid authorization_url"))
+        .transpose()?;
+    if authorization.is_some_and(|url| {
+        url.fragment().is_some() || url.query_pairs().any(|(key, _)| key == "resource")
     }) || provider["extra_auth_params"].get("resource").is_some()
         || provider["client_id_param_name"]
             .as_str()
