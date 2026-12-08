@@ -125,7 +125,11 @@ impl BillingService {
             result.reason = "wallet_unavailable";
             return Ok(result);
         }
-        let Some(subscription) = wallet.lago_subscription_id.as_deref().filter(|id| !id.is_empty()) else {
+        let Some(subscription) = wallet
+            .lago_subscription_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+        else {
             return Ok(result);
         };
         let entitlements = match self
