@@ -15089,16 +15089,13 @@ mod opaque_seeded_header_tests {
                 .get_array("default_request_headers")
                 .unwrap();
             for header in &appended[1..] {
-                let header = header.as_document().unwrap();
+                let header: DefaultRequestHeader = bson::from_bson(header.clone()).unwrap();
                 if keys.contextual_record_writes() {
-                    assert_eq!(header.get_str("value").unwrap(), "");
-                    assert_eq!(header.get_i32("value_context_version").unwrap(), 4);
-                    assert!(header.get_binary_generic("value_encrypted").is_ok());
+                    assert!(header.value.is_empty());
+                    assert_eq!(header.value_context_version, Some(4));
+                    assert!(header.value_encrypted.is_some());
                 } else {
-                    assert!(matches!(
-                        header.get("value_encrypted"),
-                        Some(bson::Bson::Null)
-                    ));
+                    assert!(header.value_encrypted.is_none());
                 }
             }
             for change in [
