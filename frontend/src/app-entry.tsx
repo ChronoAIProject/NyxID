@@ -7,7 +7,7 @@ import { StrictMode, useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
-import { router, VERIFY_EMAIL_PATH } from "./router";
+import { isVerifyEmailPath, router } from "./router";
 import { useAuthStore } from "./stores/auth-store";
 import { useConsentStore } from "./stores/consent-store";
 import { usePublicConfig } from "./hooks/use-public-config";
@@ -46,7 +46,7 @@ const queryClient = new QueryClient({
 });
 
 function isPublicBrowserEntry(path: string): boolean {
-  return path === VERIFY_EMAIL_PATH || isPublicPath(path);
+  return isVerifyEmailPath(path) || isPublicPath(path);
 }
 subscribeCrashPermission(queryClient);
 
