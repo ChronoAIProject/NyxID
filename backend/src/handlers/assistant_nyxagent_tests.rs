@@ -5762,7 +5762,7 @@ async fn proxy_model_billing_refusals_settle_with_specific_code_and_original_ups
             &model.id,
             "v1/responses",
             request,
-            vec![],
+            vec![].into(),
             &mut String::new(),
         ))
         .await

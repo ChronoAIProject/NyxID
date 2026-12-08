@@ -1629,7 +1629,7 @@ pub async fn attachment(
         engine::AttachmentRead::Legacy(kind, bytes) => (kind, bytes),
         engine::AttachmentRead::Generated(read) => return generated_response(read),
     };
-    let mut response = bytes.into_response();
+    let mut response = bytes::Bytes::from_owner(bytes).into_response();
     let headers = response.headers_mut();
     for (name, value) in [
         ("content-type", content_type.as_str()),
@@ -2675,7 +2675,11 @@ async fn proxy_raw(
             .extensions_mut()
             .insert(super::proxy::NyxAgentAdmission);
     }
-    let mut headers = vec![("authorization".into(), format!("Bearer {}", raw_key))];
+    let mut headers = crate::models::default_request_header::SecretHeaders::default();
+    headers.push_secret((
+        "authorization".into(),
+        nyxid_service_adapters::SecretText::concat(&["Bearer ", raw_key]).into_zeroizing(),
+    ));
     if let Some(turn_id) = turn_id {
         headers.push(("idempotency-key".into(), turn_id.into()));
     }

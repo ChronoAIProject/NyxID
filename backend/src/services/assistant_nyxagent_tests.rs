@@ -4898,7 +4898,10 @@ async fn turn_images_are_bounded_copied_to_the_reply_and_deleted_with_the_chat()
         read_attachment(&db, keys, &owner, &row.id, &reply.attachments[0].id)
             .await
             .unwrap();
-    assert_eq!((content_type.as_str(), bytes), ("image/png", png.clone()));
+    assert_eq!(
+        (content_type.as_str(), bytes.as_slice()),
+        ("image/png", png.as_slice())
+    );
     assert!(matches!(
         read_attachment(&db, keys, "someone-else", &row.id, &reply.attachments[0].id).await,
         Err(AppError::NotFound(_))

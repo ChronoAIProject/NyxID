@@ -7462,7 +7462,7 @@ async fn execute_tool_resolved_inner(
         )?;
 
         // Build identity headers if configured on the service (CR-8)
-        let mut identity_headers = Vec::new();
+        let mut identity_headers = crate::models::default_request_header::SecretHeaders::default();
         if target.service.identity_propagation_mode != "none" {
             // Resolve the propagation principal — a human user OR a service account.
             // MCP tool calls are reachable by SA tokens (authenticate_mcp accepts
@@ -7505,7 +7505,7 @@ async fn execute_tool_resolved_inner(
                     .await
                     {
                         Ok(assertion) => {
-                            identity_headers.push(("X-NyxID-Identity-Token".to_string(), assertion));
+                            identity_headers.push_secret(("X-NyxID-Identity-Token".to_string(), assertion));
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -7570,7 +7570,7 @@ async fn execute_tool_resolved_inner(
                 catalog_service_slug,
                 Some(&exec_ctx.delegation_restrictions),
             ) {
-                Ok(token) => identity_headers.push(("X-NyxID-Delegation-Token".into(), token)),
+                Ok(token) => identity_headers.push_secret(("X-NyxID-Delegation-Token".into(), token)),
                 Err(_) => tracing::warn!(service_id = %service.service_id,
                     "Failed to generate delegation token for MCP tool"),
             }
@@ -7959,7 +7959,7 @@ async fn execute_tool_resolved_inner(
         if let Some(ref nr) = node_route {
             let method_str = method.to_string();
 
-            let base_headers = req_headers
+            let base_headers: crate::models::default_request_header::SecretHeaders = req_headers
                 .iter()
                 .filter_map(|(name, value)| {
                     value
@@ -7967,7 +7967,8 @@ async fn execute_tool_resolved_inner(
                         .ok()
                         .map(|value| (name.to_string(), value.to_string()))
                 })
-                .collect();
+                .collect::<Vec<_>>()
+                .into();
             super::destination_routing::validate_node_outbound_destination(
                 &target,
                 method.as_str(),
@@ -8329,7 +8330,7 @@ async fn execute_tool_resolved_inner(
             caller_bearer,
             token_exchange_cache,
             cloud_response_cache,
-            server_owned_headers,
+            server_owned_headers.into(),
             billing_egress_permit,
             egress_guard.as_ref(),
             resource_proof.as_ref(),

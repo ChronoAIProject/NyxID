@@ -717,3 +717,19 @@ mod tests {
         assert!(!preview.to_string().contains("api_key"));
     }
 }
+
+#[cfg(test)]
+#[path = "secret_trait_tests.rs"]
+pub(crate) mod secret_trait_tests;
+
+#[cfg(test)]
+#[test]
+fn guarded_agent_key_credential_schema_remains_a_string() {
+    use utoipa::OpenApi;
+    let document = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    assert_eq!(
+        document["components"]["schemas"]["AgentKeyLoginDeliveryResponse"]["properties"]["credential"]
+            ["type"],
+        "string"
+    );
+}

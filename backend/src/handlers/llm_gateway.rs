@@ -1100,12 +1100,12 @@ async fn llm_proxy_request_inner(
                 query.as_deref(),
                 reqwest_headers,
                 proxy_service::ProxyBody::Buffered(body),
-                vec![], // no identity headers for LLM proxy
+                vec![].into(), // no identity headers for LLM proxy
                 delegated,
                 None,
                 &state.token_exchange_cache,
                 &state.cloud_response_cache,
-                vec![llm_usage_service::identity_encoding_header()],
+                vec![llm_usage_service::identity_encoding_header()].into(),
                 billing_egress_permit,
                 egress_guard.as_ref(),
             )
@@ -2106,12 +2106,12 @@ async fn gateway_provider_request(
                 query.as_deref(),
                 reqwest_headers,
                 proxy_service::ProxyBody::Buffered(final_body_bytes),
-                vec![],
+                vec![].into(),
                 delegated,
                 None,
                 &state.token_exchange_cache,
                 &state.cloud_response_cache,
-                vec![llm_usage_service::identity_encoding_header()],
+                vec![llm_usage_service::identity_encoding_header()].into(),
                 billing_egress_permit,
                 egress_guard.as_ref(),
             )

@@ -719,7 +719,9 @@ impl CatalogCmaGateway {
                 url,
             )
             .timeout(Duration::from_secs(20))
-            .body(body.to_vec());
+            .body(bytes::Bytes::from_owner(zeroize::Zeroizing::new(
+                body.to_vec(),
+            )));
         for (name, value) in headers.iter() {
             let mut value = reqwest::header::HeaderValue::from_str(value)
                 .map_err(|_| CmaGatewayError::InvalidRequest)?;
@@ -776,11 +778,11 @@ impl CatalogCmaGateway {
         headers.insert("x-nyxid-identity-token", value);
         if service.identity_propagation_mode == "both" {
             for (name, value) in
-                super::identity_service::build_identity_headers(&principal, service)
+                &super::identity_service::build_identity_headers(&principal, service)
             {
                 let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
                     .map_err(|_| CmaGatewayError::ConfigurationRequired)?;
-                let mut value = reqwest::header::HeaderValue::from_str(&value)
+                let mut value = reqwest::header::HeaderValue::from_str(value)
                     .map_err(|_| CmaGatewayError::ConfigurationRequired)?;
                 value.set_sensitive(true);
                 headers.insert(name, value);
@@ -1103,7 +1105,7 @@ impl CatalogCmaGateway {
             .header("X-NyxID-Identity-Token", assertion.as_str());
         if service.identity_propagation_mode == "both" {
             for (name, value) in
-                super::identity_service::build_identity_headers(&principal, &service)
+                &super::identity_service::build_identity_headers(&principal, &service)
             {
                 request = request.header(name, value);
             }

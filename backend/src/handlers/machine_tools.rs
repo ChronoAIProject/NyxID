@@ -968,7 +968,7 @@ async fn save_attachment(
         node,
         Operation::SaveAttachment,
         parameters,
-        axum::body::Body::from(bytes),
+        axum::body::Body::from(bytes::Bytes::from_owner(bytes)),
         4096,
         authority,
     )

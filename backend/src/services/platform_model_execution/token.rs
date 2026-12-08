@@ -385,3 +385,8 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(Cached, std::fmt::Debug);
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(Cached, std::fmt::Display);
