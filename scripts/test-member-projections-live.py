@@ -101,6 +101,23 @@ def run():
     for role in ('viewer', 'outsider'):
         call('GET', settings, token=callers[role], statuses=(403, 404))
     checks.append('Viewer and outsider specialist settings ACLs remain enforced')
+    # A transport row can outlive its creator's former Admin role. Its separate
+    # personal inventory must apply the current organization rights as well.
+    db.feature_flag_overrides.update_one(
+        {'flag_key': 'assistant:nyxagent-engine', 'target_kind': 'global'},
+        {'$set': {'enabled': True, 'updated_at': now, 'updated_by': admin_id},
+         '$setOnInsert': {'_id': str(uuid.uuid4()), 'created_at': now}}, upsert=True)
+    inventory = '/api/v1/assistant/nyxagent/channels'
+    admin_rows = call('GET', inventory, token=admin)['channel_agents']
+    admin_row = next(row for row in admin_rows if row['id'] == channel_id)
+    assert admin_row['can_manage'] is True
+    assert 'default_daily_credits' in admin_row['org_specialist']
+    db.nyxbot_channels.update_one({'_id': channel_id}, {'$set': {'user_id': members['viewer']}})
+    viewer_rows = call('GET', inventory, token=callers['viewer'])['channel_agents']
+    viewer_row = next(row for row in viewer_rows if row['id'] == channel_id)
+    assert viewer_row['can_manage'] is False
+    assert not amounts.intersection(viewer_row['org_specialist'])
+    checks.append('downgraded transport creator cannot read amounts through personal channel inventory')
     db.org_memberships.update_one({'org_user_id': org, 'member_user_id': members['member']}, {'$set': {'revoked_at': datetime.utcnow()}})
     call('GET', path, token=callers['member'], statuses=(403, 404))
     call('GET', settings, token=callers['member'], statuses=(403, 404))
