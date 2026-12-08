@@ -190,7 +190,7 @@ pub fn snapshot(profile: &BillingTaxProfile, metric: &str) -> AppResult<AppliedU
     })
 }
 
-fn fresh(profile: &BillingTaxProfile, wallet: &BillingWallet, ttl: u64) -> bool {
+pub(super) fn fresh(profile: &BillingTaxProfile, wallet: &BillingWallet, ttl: u64) -> bool {
     !profile.fingerprint.is_empty()
         && wallet.lago_subscription_id.as_deref() == Some(profile.subscription_id.as_str())
         && profile.fetched_at

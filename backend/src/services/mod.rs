@@ -192,6 +192,7 @@ mod mcp_session_admission;
 pub(crate) mod mcp_session_storage;
 pub mod mfa_service;
 pub mod mobile_social_service;
+pub mod model_credit_eligibility;
 pub mod node_credential_delivery;
 pub mod node_dispatch;
 #[cfg(test)]

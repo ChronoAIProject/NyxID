@@ -655,6 +655,83 @@ unchanged.
 
 ## D6. API and clients
 
+### Model credit eligibility v1
+
+`POST /api/v1/llm/credit-eligibility` is an authenticated read-only funding
+observation for a proposed bounded model phase. It accepts `version: 1`, an
+existing `connection_id`, `protocol: "openai_chat"`, a nonempty `model` label and
+`maximum_credits`. The amount is a net monetary ceiling supplied by the caller,
+not a prediction of token usage. It is an exact decimal string in Credits,
+greater than zero and at most 1,000,000, with at most twelve nonzero fractional
+digits. A supplied payer, wallet, pool, credential or tariff is rejected.
+
+The first supported route is a person's own active direct HTTP inference
+connection using the OpenAI Chat Completions protocol, a legacy Lago prepaid
+wallet without Stripe usage-period enrollment, and one positive synced
+token-price lane. The route is the same connection's
+`POST /api/v1/proxy/s/{slug}/v1/chat/completions`. Its live resource owner,
+credential class, billing rollout, price-cache selection, entitlement and
+funding rules select the personal payer and tariff. Existing scoped monetary
+grants are applied before the remaining wallet share, with exact service limits,
+holds and tax. The ceiling must cover the proxy's existing one-unit admission floor; smaller
+ceilings return `unsupported` with `ceiling_below_admission_minimum`.
+Any active unit allowance on the selected service (including
+definitions for other recipients), resale, multiple price components, organization
+resources, pooled/node/managed routes, assistant and durable credentials, and
+agent credential overrides and operation-scoped keys return `unsupported`; they are never guessed to be
+unfunded. A missing or stale dependency returns `temporarily_unverifiable`.
+
+Session callers and ordinary access tokens or General Agent Keys need the
+existing proxy capability. Delegated callers need `proxy` or `proxy:*`, with
+their effective service restrictions intact. Authorization precedes all funding
+reads. There is no caller-selected owner, and the response contains no wallet
+balance, grant inventory, provider account or other owner's identity.
+
+The response includes `version`, `status` (`eligible`, `insufficient`,
+`unsupported`, `temporarily_unverifiable`), a stable `reason`, `observed_at`,
+`maximum_credits` and nullable `pricing_revision`. The revision binds the selected
+catalog, credential lane, model and current exact rate-cache identity. Funding
+balances and applicable tax are observed in a read-only MongoDB snapshot. Busy
+settlement states are temporarily unverifiable; the query does not finish them.
+An eligible result means this ceiling fits the observed supported funding
+context. It does not reserve credits, promise future dispatch or validate a
+provider's model availability. Other spending and policy changes can invalidate
+the result immediately.
+
+The query creates no usage row, allowance period, wallet, hold, charge, dispatch
+permission or model call. It neither decrypts nor refreshes a credential and
+does not refresh tax or price caches. Dispatch repeats its ordinary authorization,
+pricing and funding checks. Atomic phase reservation is a separate contract.
+
+```json
+{
+  "version": 1,
+  "connection_id": "3490fb26-7299-4c33-ae51-f30ec0243578",
+  "protocol": "openai_chat",
+  "model": "example-model",
+  "maximum_credits": "0.25"
+}
+```
+
+```json
+{
+  "version": 1,
+  "status": "eligible",
+  "reason": "funded",
+  "observed_at": "2026-12-08T00:00:00Z",
+  "maximum_credits": "0.25",
+  "pricing_revision": "sha256:example"
+}
+```
+
+Confirmed lack of funds returns `status: "insufficient"` and
+`reason: "insufficient_credits"` with the same observation and price fields.
+A stale rate returns `status: "temporarily_unverifiable"`,
+`reason: "pricing_unavailable"` and a null revision. A node route returns
+`status: "unsupported"` and `reason: "route_unsupported"`. Authentication or
+service-scope failures use the normal HTTP 401/403/404 responses and expose no
+funding result.
+
 Remote Machine runtime rates additionally bind immutable `profile_version` to the controlled resource spec. New staging accepts only the approved `remote-machine` profile and exact 0.000040 Credits/second; historical settlement reads retain their accepted exact prices. Quote and preflight share the profile/plan/sync/verification/retirement selector, while pinned quotes and active runs validate their original rate/profile/price/terms without repricing. Missing `profile_version` only in historical rates (including embedded run snapshots) means literal `remote-machine`, established by the original sole-profile constructor; explicit null and unknown bindings do not admit. No migration, ledger rewrite or recharge is performed. Upgrade every backend replica and runtime billing worker before enabling any additional profile's rates. See [Remote Machine API contracts](REMOTE_NYX_MACHINE_FINAL_READ_CONTRACTS.md#controlled-profile-and-runtime-rate-contract-2026-10-15).
 
 Exact API amounts are additive Credits fields encoded as decimal strings. Wallets

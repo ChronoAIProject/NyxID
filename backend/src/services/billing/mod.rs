@@ -6,6 +6,7 @@ mod contention;
 #[cfg(test)]
 mod diagnostic_tests;
 mod diagnostic_text;
+mod eligibility;
 pub mod funding;
 pub mod funding_links;
 pub mod grants;

@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Exercise the running Docker server and replica set with disposable data.
+
+Start the server with BILLING_ENABLED=true, CHAIN_VERIFY_INTERVAL_SECS=0,
+NYXID_PROXY_ALLOW_DEV_LOOPBACK=true and LAGO_API_URL pointing to this driver's
+GET-only fixture at http://127.0.0.1:18080/api/v1. Provide its normal
+admin setup secret/password via environment. No external provider is contacted.
+Run inside the backend container with the distribution python3-pymongo package.
+"""
+import http.server
+import json
+import os
+import secrets
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime
+from bson.decimal128 import Decimal128
+from pymongo import MongoClient
+
+BASE = os.environ.get('NYXID_LIVE_BASE_URL', 'http://127.0.0.1:3001').rstrip('/')
+DATABASE = os.environ.get('NYXID_LIVE_DATABASE', 'nyxid_issue3262')
+db = MongoClient(os.environ.get('NYXID_LIVE_MONGO_URL', 'mongodb://mongo:27019/?replicaSet=rs0&directConnection=true'))[DATABASE]
+if urllib.parse.urlsplit(BASE).hostname not in ('127.0.0.1', 'localhost') or not DATABASE.startswith('nyxid_issue'):
+    raise SystemExit('Only the named disposable local issue databases are accepted')
+provider_calls = []
+model_calls = []
+fail_entitlement = False
+
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        provider_calls.append(('GET', self.path))
+        if fail_entitlement:
+            self.send_response(503)
+            self.end_headers()
+            return
+        payload = json.dumps({'entitlements': [{'code': 'all_services'}]}).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self):
+        provider_calls.append(('POST', self.path))
+        self.send_response(405)
+        self.end_headers()
+
+    def log_message(self, *_args):
+        pass
+
+
+class Model(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        model_calls.append(self.path)
+        self.rfile.read(int(self.headers.get('Content-Length', '0')))
+        payload = json.dumps({'id': 'local', 'choices': [{'message': {'role': 'assistant', 'content': 'ok'}, 'finish_reason': 'stop'}],
+                              'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2}}).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *_args):
+        pass
+
+
+def call(method, path, body=None, token=None, statuses=(200,)):
+    headers = {'Content-Type': 'application/json'}
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    req = urllib.request.Request(BASE + path, None if body is None else json.dumps(body).encode(), headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as response:
+            status, raw = response.status, response.read()
+    except urllib.error.HTTPError as response:
+        status, raw = response.code, response.read()
+    assert status in statuses, f'{method} {path}: HTTP {status}'
+    return json.loads(raw) if raw else None
+
+
+def snapshot():
+    names = ['billing_wallet', 'billing_rate_cache', 'billing_tax_profiles', 'credit_grants',
+             'usage_allowances', 'usage_allowance_periods', 'usage_meter', 'billing_ledger', 'user_api_keys']
+    return {name: list(db[name].find({}).sort('_id', 1)) for name in names}
+
+
+def run():
+    global fail_entitlement
+    provider = http.server.ThreadingHTTPServer(('0.0.0.0', 18080), Provider)
+    threading.Thread(target=provider.serve_forever, daemon=True).start()
+    downstream = http.server.ThreadingHTTPServer(('127.0.0.1', 18081), Model)
+    threading.Thread(target=downstream.serve_forever, daemon=True).start()
+    suffix = secrets.token_hex(4)
+    password = os.environ['NYXID_LIVE_PASSWORD']
+    email = os.environ.get('NYXID_LIVE_EMAIL', 'org-key-live@example.test')
+    call('POST', '/api/v1/auth/setup', {'email': email, 'password': password, 'display_name': 'Local fixture'}, os.environ['NYXID_ADMIN_SETUP_SECRET'], (200, 403))
+    human = call('POST', '/api/v1/auth/login', {'email': email, 'password': password, 'client': 'cli'})['access_token']
+    owner = call('GET', '/api/v1/users/me', token=human)['id']
+    slug = 'eligibility-' + suffix
+    service = call('POST', '/api/v1/services', {'name': 'Eligibility fixture', 'slug': slug,
+                   'base_url': 'http://127.0.0.1:18081', 'auth_method': 'bearer', 'visibility': 'public',
+                   'requires_user_credential': True, 'inference': {'wire_protocol': 'openai_completions', 'model_list': False, 'realtime': False}}, human, (200, 201))['id']
+    connection = call('POST', '/api/v1/keys', {'service_slug': slug, 'label': 'Eligibility model', 'credential': secrets.token_urlsafe(24)}, human, (200, 201))['id']
+    key = call('POST', '/api/v1/api-keys', {'name': 'Eligibility scope', 'scopes': 'proxy', 'allowed_service_ids': [connection], 'allow_all_services': False, 'allow_all_nodes': False}, human, (200, 201))['full_key']
+    wrong_key = call('POST', '/api/v1/api-keys', {'name': 'Wrong service', 'scopes': 'proxy', 'allowed_service_ids': [], 'allow_all_services': False, 'allow_all_nodes': False}, human, (200, 201))['full_key']
+    code = 'platform_svc_' + slug + '_byok'
+    now = datetime.utcnow()
+    wallet_id = str(uuid.uuid4())
+    db.downstream_services.update_one({'_id': service}, {'$set': {'billing': {'platform_billable': True, 'byok_pricing': {
+        'metric': 'tokens', 'credits_per_unit': '0.000001', 'lago_metric_code': code, 'sync_status': 'synced',
+        'components': [], 'operations': [], 'model_prices': []}}}})
+    db.billing_rate_cache.replace_one({'_id': code + ':*'}, {'_id': code + ':*', 'lago_metric_code': code,
+        'credits_per_unit_micros': 1, 'credits_per_unit_pico': 1000000, 'synced_at': now}, upsert=True)
+    db.billing_wallet.replace_one({'owner_id': owner}, {'_id': wallet_id, 'owner_id': owner, 'lago_customer_id': owner,
+        'lago_wallet_id': wallet_id, 'lago_subscription_id': 'eligibility-plan', 'plan_kind': 'prepaid',
+        'balance_credits': Decimal128('10'), 'reserved_credits': Decimal128('1'), 'pending_lago_debits': Decimal128('0'),
+        'pending_topup_expiry_credits': Decimal128('0'), 'pending_transfer_out_credits': Decimal128('0'),
+        'overdraft_cap_credits': Decimal128('0'), 'has_payment_instrument': False, 'suspended': False,
+        'collection_state': 'good', 'balance_synced_at': now, 'created_at': now, 'updated_at': now}, upsert=True)
+    db.billing_tax_profiles.replace_one({'owner_id': owner}, {'_id': wallet_id, 'owner_id': owner,
+        'subscription_id': 'eligibility-plan', 'plan_code': 'test', 'billing_entity_code': 'test',
+        'default_taxes': [], 'metric_taxes': {}, 'fingerprint': 'local-zero-tax', 'fetched_at': now, 'revision': 0}, upsert=True)
+    db.feature_flag_overrides.replace_one({'flag_key': 'experimental:billing', 'target_kind': 'global'},
+        {'_id': wallet_id, 'flag_key': 'experimental:billing', 'target_kind': 'global', 'enabled': True,
+         'created_at': now, 'updated_at': now, 'updated_by': owner}, upsert=True)
+    db.billing_migrations.update_one({'_id': 'exact-v2'}, {'$set': {'completed_at': now}}, upsert=True)
+    query = {'version': 1, 'connection_id': connection, 'protocol': 'openai_chat', 'model': 'fixture-model', 'maximum_credits': '0.25'}
+    before = snapshot()
+    checks = []
+    first = call('POST', '/api/v1/llm/credit-eligibility', query, key)
+    assert first['status'] == 'eligible' and first['pricing_revision'].startswith('sha256:')
+    assert set(first) == {'version', 'status', 'reason', 'observed_at', 'maximum_credits', 'pricing_revision'}
+    checks.append('eligible scoped query exposes no balance, payer or credential')
+    assert snapshot() == before
+    checks.append('eligible query leaves financial, request and credential state byte-equivalent')
+    query['maximum_credits'] = '10'
+    insufficient = call('POST', '/api/v1/llm/credit-eligibility', query, key)
+    assert insufficient['status'] == 'insufficient' and insufficient['pricing_revision'] == first['pricing_revision']
+    assert snapshot() == before
+    checks.append('confirmed insufficiency subtracts existing hold and makes no writes')
+    call('POST', '/api/v1/llm/credit-eligibility', query, wrong_key, (403,))
+    checks.append('ungranted service has no funding response')
+    query['protocol'] = 'unknown'
+    assert call('POST', '/api/v1/llm/credit-eligibility', query, key)['status'] == 'unsupported'
+    query['protocol'] = 'openai_chat'
+    fail_entitlement = True
+    assert call('POST', '/api/v1/llm/credit-eligibility', query, key)['status'] == 'temporarily_unverifiable'
+    fail_entitlement = False
+    checks.append('unsupported routes and provider outages are distinct from insufficiency')
+    # Raw JSON rejects payer selectors; no query grants dispatch authority.
+    call('POST', '/api/v1/llm/credit-eligibility', {**query, 'payer_id': owner}, key, (400, 422))
+    assert snapshot() == before
+    assert provider_calls and all(method == 'GET' for method, _ in provider_calls)
+    checks.append('all observations preserve state and only read provider entitlements')
+    # Dispatch uses the same scoped connection and exact cached lane rate.
+    call('PUT', '/api/v1/approvals/service-configs/' + connection, {'approval_required': False}, human)
+    proxy = '/api/v1/proxy/s/' + slug + '/v1/chat/completions'
+    message = {'model': 'fixture-model', 'messages': [{'role': 'user', 'content': 'hello'}]}
+    assert call('POST', proxy, message, key)['choices'][0]['message']['content'] == 'ok'
+    rows = list(db.usage_meter.find({'user_service_id': connection}))
+    assert rows and all(row['billing_owner_id'] == owner and row['lago_metric_code'] == code for row in rows)
+    assert any(row.get('funding', {}).get('credits_per_unit_pico') == 1000000 for row in rows)
+    query['maximum_credits'] = '0.25'
+    assert call('POST', '/api/v1/llm/credit-eligibility', query, key)['pricing_revision'] == first['pricing_revision']
+    checks.append('actual model proxy uses the same personal payer, connection and exact price')
+    # Confirm a genuinely empty wallet with no grants is refused before dispatch.
+    db.billing_wallet.update_one({'owner_id': owner}, {'$set': {'balance_credits': Decimal128('0'), 'reserved_credits': Decimal128('0')}})
+    empty_before = snapshot()
+    assert call('POST', '/api/v1/llm/credit-eligibility', query, key)['status'] == 'insufficient'
+    assert snapshot() == empty_before
+    calls_before = len(model_calls)
+    call('POST', proxy, message, key, (402,))
+    assert len(model_calls) == calls_before
+    checks.append('confirmed empty-wallet result agrees with actual proxy refusal without model dispatch')
+    print(json.dumps({'passed': len(checks), 'checks': checks, 'model_calls': len(model_calls)}, indent=2))
+    provider.shutdown()
+    downstream.shutdown()
+
+
+if __name__ == '__main__':
+    run()
