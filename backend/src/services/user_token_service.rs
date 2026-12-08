@@ -5802,6 +5802,39 @@ mod tests {
                 .unwrap(),
             before
         );
+        db.collection::<bson::Document>(PROVIDER_CONFIGS)
+            .update_one(
+                doc! {"_id":&provider.id},
+                doc! {"$set":{"oauth_resource":"https://example.com/#invalid"}},
+            )
+            .await
+            .unwrap();
+        assert!(
+            super::initiate_oauth_connect(
+                &db,
+                &enc,
+                "https://nyxid.example",
+                "actor",
+                &provider.id,
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            db.collection::<OAuthState>(OAUTH_STATES)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            before
+        );
         db.drop().await.unwrap();
     }
 
