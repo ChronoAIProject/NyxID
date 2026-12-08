@@ -10,7 +10,6 @@ use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
-use zeroize::Zeroize;
 
 use crate::crypto::secret_json::{SecretJson, to_secret_string};
 
@@ -172,16 +171,13 @@ where
     else {
         return Failure::Protocol;
     };
-    let mut identify = authentication_payload(token, resume);
+    let identify = authentication_payload(token, resume);
     let message = match authentication_message(&identify) {
         Ok(message) => message,
         Err(failure) => return failure,
     };
-    let sent = matches!(timeout(IO_TIMEOUT, ws.send(message)).await, Ok(Ok(())));
-    if let Some(Value::String(secret)) = identify.pointer_mut("/d/token") {
-        secret.zeroize();
-    }
     drop(identify);
+    let sent = matches!(timeout(IO_TIMEOUT, ws.send(message)).await, Ok(Ok(())));
     if !sent {
         return Failure::Transport;
     }
