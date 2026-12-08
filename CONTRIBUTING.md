@@ -113,8 +113,10 @@ Run these Cargo aliases from the repository root:
 
 The aliases select `nyxid` / `nyxid-server` or `nyxid-cli` / `nyxid` explicitly
 and pass `--locked`. Bare `cargo build` at the virtual workspace root selects
-all workspace members. Start with the relevant check command and build only
-when an executable is needed. Ordinary Cargo options still work, for example
+all workspace members. Use the relevant check command for edit-time validation.
+If an executable is already needed, use build/run directly: they also check the
+code, so immediately running check followed by build adds duplicate work.
+Ordinary Cargo options still work, for example
 `cargo check-server --features gcp-kms` and `cargo build-cli --timings`.
 Application arguments follow `--`, as in `cargo run-cli -- node --help`.
 
