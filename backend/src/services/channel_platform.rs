@@ -884,6 +884,11 @@ pub trait PlatformAdapter: Send + Sync {
         Err(super::channel_managed::unavailable())
     }
 
+    #[cfg(test)]
+    fn test_api_base(&self) -> Option<&str> {
+        None
+    }
+
     /// Read-only check of the platform's live webhook subscription for this
     /// bot. `None` means the platform has no such check.
     async fn connection_webhook_status(

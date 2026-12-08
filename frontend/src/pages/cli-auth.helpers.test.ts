@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { buildCliAuthReturnPath, cliCallbackUrl, validateCliAuthUrl } from "./cli-auth.helpers";
+import { buildCliAuthReturnPath, cliCallbackUrl, validCliAuthDelivery, validateCliAuthUrl } from "./cli-auth.helpers";
 
 describe("buildCliAuthReturnPath", () => {
   it("preserves the CLI user agent across the login redirect", () => {
@@ -9,8 +9,9 @@ describe("buildCliAuthReturnPath", () => {
         port: "43123",
         state: "deadbeef",
         client_ua: "nyxid-cli/0.1.0",
+        code_challenge: "A".repeat(43),
       }),
-    ).toBe("/cli-auth?port=43123&state=deadbeef&client_ua=nyxid-cli%2F0.1.0");
+    ).toBe(`/cli-auth?port=43123&state=deadbeef&client_ua=nyxid-cli%2F0.1.0&code_challenge=${"A".repeat(43)}`);
   });
 
   it("omits empty query parameters", () => {
@@ -32,4 +33,16 @@ describe("CLI callback port", () => {
       expect(cliCallbackUrl(port)?.href).toBe(`http://127.0.0.1:${port}/callback`);
     }
   });
+});
+
+it("requires unique binding parameters and rejects legacy callbacks", () => {
+  const challenge = "A".repeat(43);
+  expect(validCliAuthDelivery({state: "deadbeef", code_challenge: challenge})).toBe(true);
+  expect(validCliAuthDelivery({state: "deadbeef"})).toBe(false);
+  expect(validCliAuthDelivery({code_challenge: challenge})).toBe(false);
+  for (const name of ["state", "code_challenge"]) {
+    const url = new URL(`http://localhost/cli-auth?port=5555&state=deadbeef&code_challenge=${challenge}`);
+    url.searchParams.append(name, url.searchParams.get(name)!);
+    expect(validateCliAuthUrl(url).searchParams.has(name)).toBe(false);
+  }
 });

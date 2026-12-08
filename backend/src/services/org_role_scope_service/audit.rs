@@ -1,7 +1,10 @@
 use crate::{
+    errors::AppError,
     errors::AppResult,
     models::{
-        org_membership::OrgRole,
+        org_membership::{
+            COLLECTION_NAME as MEMBERSHIPS, MemberScopeSource, OrgMembership, OrgRole,
+        },
         org_role_scope::{COLLECTION_NAME, OrgRoleScope},
     },
     services::{
@@ -46,12 +49,67 @@ pub(super) fn clear_intent(
     )
 }
 
+/// Whether a role-scope change must stay within the acting admin's own scope.
+/// Every production write is delegated; only test fixtures seed unchecked rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Delegation {
+    Bounded,
+    #[cfg(test)]
+    Unchecked,
+}
+
+/// Inside the write transaction, fence the actor and the organization, then
+/// re-read the actor's live admin membership and effective scope. Membership
+/// and role-scope writers fence the same organization row, so a concurrent
+/// demotion or narrowing conflicts with this write instead of racing it.
+/// `requested` is the scope the role will have afterwards; `None` is
+/// unrestricted, which a scoped admin cannot grant (CASA 3.1.1).
+async fn require_delegable_in_session(
+    db: &Database,
+    org: &str,
+    actor_user_id: &str,
+    requested: &Option<Vec<String>>,
+    tx: &mut ClientSession,
+) -> AppResult<()> {
+    org_membership_authority::fence_live_member(db, actor_user_id, tx).await?;
+    org_membership_authority::fence_org(db, org, tx).await?;
+    let membership = db
+        .collection::<OrgMembership>(MEMBERSHIPS)
+        .find_one(doc! {"org_user_id":org,"member_user_id":actor_user_id,"revoked_at":Bson::Null})
+        .session(&mut *tx)
+        .await?
+        .filter(|membership| membership.role.can_admin())
+        .ok_or_else(|| {
+            AppError::OrgRoleInsufficient("admin role required for this operation".into())
+        })?;
+    let held = match membership.scope_source {
+        MemberScopeSource::Override => membership.allowed_service_ids,
+        MemberScopeSource::Inherit => db
+            .collection::<OrgRoleScope>(COLLECTION_NAME)
+            .find_one(doc! {"org_user_id":org,"role":membership.role.as_str()})
+            .session(&mut *tx)
+            .await?
+            .and_then(|scope| scope.allowed_service_ids),
+    };
+    match (held, requested) {
+        (None, _) => Ok(()),
+        (Some(_), None) => Err(AppError::OrgRoleInsufficient(
+            "a scoped admin cannot grant unrestricted service authority".into(),
+        )),
+        (Some(held), Some(requested)) if requested.iter().all(|id| held.contains(id)) => Ok(()),
+        (Some(_), Some(_)) => Err(AppError::OrgRoleInsufficient(
+            "cannot grant service authority outside your own scope".into(),
+        )),
+    }
+}
+
 pub(super) async fn set(
     db: &Database,
     org: &str,
     role: OrgRole,
     allowed_service_ids: Option<Vec<String>>,
     actor: &AuditActor,
+    delegation: Delegation,
 ) -> AppResult<OrgRoleScope> {
     let row = OrgRoleScope {
         id: uuid::Uuid::new_v4().to_string(),
@@ -65,7 +123,20 @@ pub(super) async fn set(
     tx.start_transaction()
         .write_concern(mongodb::options::WriteConcern::majority())
         .await?;
-    let result = set_in_session(db, row, actor, &mut tx).await;
+    let result = async {
+        if delegation == Delegation::Bounded {
+            require_delegable_in_session(
+                db,
+                org,
+                &actor.user_id,
+                &row.allowed_service_ids,
+                &mut tx,
+            )
+            .await?;
+        }
+        set_in_session(db, row, actor, &mut tx).await
+    }
+    .await;
     org_membership_authority::finish(tx, result).await
 }
 async fn set_in_session(
@@ -123,12 +194,20 @@ pub(super) async fn clear(
     org: &str,
     role: OrgRole,
     actor: &AuditActor,
+    delegation: Delegation,
 ) -> AppResult<()> {
     let mut tx = db.client().start_session().await?;
     tx.start_transaction()
         .write_concern(mongodb::options::WriteConcern::majority())
         .await?;
-    let result = clear_in_session(db, org, role, actor, &mut tx).await;
+    let result = async {
+        // Clearing restores the unrestricted default scope.
+        if delegation == Delegation::Bounded {
+            require_delegable_in_session(db, org, &actor.user_id, &None, &mut tx).await?;
+        }
+        clear_in_session(db, org, role, actor, &mut tx).await
+    }
+    .await;
     org_membership_authority::finish(tx, result).await
 }
 async fn clear_in_session(

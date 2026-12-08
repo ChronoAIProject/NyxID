@@ -1,4 +1,24 @@
 import type { ApprovalRequestItem } from "@/types/approvals";
+import type { ApprovalPresentation } from "@/types/assistant";
+
+export function formatApprovalHeadline({
+  serviceName,
+  presentation,
+  fallback,
+}: {
+  readonly serviceName?: string | null;
+  readonly presentation?: ApprovalPresentation | null;
+  readonly fallback: string;
+}): string {
+  const operation = presentation?.operation?.trim();
+  if (!operation) return fallback;
+  const parts = [
+    serviceName?.trim(),
+    operation,
+    presentation?.target?.trim(),
+  ].filter((part): part is string => Boolean(part));
+  return parts.join(" · ");
+}
 
 /** A bound review's deadline never creates another decision surface. */
 export function approvalStatus(request: ApprovalRequestItem, now = Date.now()): ApprovalRequestItem["status"] {
@@ -84,6 +104,12 @@ export function humanizeOperation(
 }
 
 export function primaryActionLabel(request: ApprovalRequestItem): string {
+  if (request.presentation?.operation?.trim()) {
+    return formatApprovalHeadline({
+      presentation: request.presentation,
+      fallback: request.presentation.operation.trim(),
+    });
+  }
   if (isToolApproval(request)) {
     return request.tool_arguments ?? "Tool execution approval";
   }

@@ -1784,6 +1784,38 @@ async fn execute_authorized_tool_impl(
         let group_delegation = if name=="manage_collaboration_group" {
             super::collaboration_group::guest_widening(state,&chat.user_id,args).await?
         } else {false};
+        let schedule_update = if name == "update_schedule" {
+            match Box::pin(super::assistant_schedules::prepare_update(
+                state,
+                &chat.user_id,
+                args,
+            ))
+            .await
+            {
+                Ok(prepared) => Some(prepared),
+                Err(error)
+                    if matches!(
+                        error,
+                        AppError::TriggerNotFound
+                            | AppError::NotFound(_)
+                            | AppError::ValidationError(_)
+                    ) =>
+                {
+                    if let Some(ack_id) = args["acknowledgement_id"].as_str()
+                        && let Some(refusal) = Box::pin(acks::expire_stale_automation_update_card(
+                            &state.db, chat, ack_id, tool_name, args,
+                        ))
+                        .await?
+                    {
+                        return Ok((refusal, true));
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         if !matches!(
             name,
             "set_agent_operations"
@@ -1842,16 +1874,31 @@ async fn execute_authorized_tool_impl(
                     )
                     .await?;
                 }
-                if !delegation_approved
-                    && let Some(mut refusal) =
+                if !delegation_approved {
+                    let refusal = if let Some(prepared) = schedule_update.as_ref() {
+                        Box::pin(acks::confirm_action_for_automation_update(
+                            &state.db,
+                            chat,
+                            tool_name,
+                            args,
+                            &need,
+                            &summary,
+                            prepared.review.clone(),
+                        ))
+                        .await?
+                    } else {
                         acks::confirm_action(&state.db, chat, tool_name, args, &need, &summary)
                             .await?
-                {
-                    if let Some(preview) = &channel_preview { refusal["channel_preview"] = json!(preview); }
-                    if let Some(facts) = &audience_readiness {
-                        refusal["audience_readiness"] = json!(facts);
+                    };
+                    if let Some(mut refusal) = refusal {
+                        if let Some(preview) = &channel_preview {
+                            refusal["channel_preview"] = json!(preview);
+                        }
+                        if let Some(facts) = &audience_readiness {
+                            refusal["audience_readiness"] = json!(facts);
+                        }
+                        return Ok((refusal, true));
                     }
-                    return Ok((refusal, true));
                 }
                 if recovery.is_some() {
                     // Reaching here consumed the exact action confirmation.
@@ -1883,6 +1930,16 @@ async fn execute_authorized_tool_impl(
                     }
                 },
             )).await
+        } else if let Some(prepared) = schedule_update {
+            (
+                Box::pin(super::assistant_schedules::apply_prepared_update(
+                    state,
+                    &chat.user_id,
+                    prepared,
+                ))
+                .await?,
+                false,
+            )
         } else {
             dispatch(state, chat, name, args, delegation_approved).await?
         };
@@ -2405,9 +2462,9 @@ async fn dispatch_operation_scopes(
                     "A specialist may request only its own operation scope".into(),
                 ));
             }
-            let selection: crate::models::agent_operation_scope::OperationSelection =
-                serde_json::from_value(args["selection"].clone())
-                    .map_err(|_| AppError::ValidationError("Invalid operation selection".into()))?;
+            let selection = crate::services::agent_operation_scope_service::parse_selection_value(
+                args["selection"].clone(),
+            )?;
             let service = text_arg(args, "service_id");
             if !agent
                 .grants
@@ -2495,9 +2552,8 @@ async fn dispatch_operation_scopes(
                 return Err(crate::errors::operation_scope::ScopeReason::SelectionMixed
                     .invalid("Use read_only with expected_revision and no explicit selection."));
             }
-            let selection: crate::models::agent_operation_scope::OperationSelection =
-                serde_json::from_value(payload)
-                    .map_err(|_| AppError::ValidationError("Invalid operation selection".into()))?;
+            let selection =
+                crate::services::agent_operation_scope_service::parse_selection_value(payload)?;
             let edit = crate::services::agent_operation_scope_service::SpecialistSelection {
                 input: &selection,
                 read_only,
@@ -2768,10 +2824,27 @@ async fn dispatch_agent_settings(
                     ));
                 }
                 let id = levels.keys().next().expect("one service").clone();
-                let mut selection: crate::models::agent_operation_scope::OperationSelection =
-                    serde_json::from_value(args["selection"].clone()).map_err(|_| AppError::ValidationError(
-                        "Provide selection.expected_revision from get_agent_operations with guests=true".into()))?;
+                let mut selection =
+                    crate::services::agent_operation_scope_service::parse_selection_value(
+                        args["selection"].clone(),
+                    )
+                    .map_err(|error| match error {
+                        AppError::OperationScope {
+                            reason:
+                                crate::errors::operation_scope::ScopeReason::InputsInvalid
+                                | crate::errors::operation_scope::ScopeReason::RulesInvalid,
+                            ..
+                        } => error,
+                        _ => AppError::ValidationError(
+                            "Provide selection.expected_revision from get_agent_operations with guests=true"
+                                .into(),
+                        ),
+                    })?;
                 if none {
+                    if !selection.inputs.is_empty() {
+                        return Err(crate::errors::operation_scope::ScopeReason::SelectionMixed
+                            .invalid("Guest access level none cannot include input limits."));
+                    }
                     selection.all_operations = false;
                     selection.endpoint_ids.clear();
                     selection.rules.clear();
@@ -5364,6 +5437,16 @@ pub async fn agent_operations(
     ))
 }
 
+pub async fn set_agent_operations_http(
+    state: State<AppState>,
+    auth: AuthUser,
+    path: Path<(String, String)>,
+    payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> AppResult<Json<Value>> {
+    let body = crate::services::agent_operation_scope_service::parse_selection_json(payload)?;
+    set_agent_operations(state, auth, path, Json(body)).await
+}
+
 pub async fn set_agent_operations(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -5447,6 +5530,16 @@ pub async fn guest_operations(
         )
         .await?,
     ))
+}
+
+pub async fn set_guest_operations_http(
+    state: State<AppState>,
+    auth: AuthUser,
+    path: Path<(String, String)>,
+    payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> AppResult<Json<Value>> {
+    let selection = crate::services::agent_operation_scope_service::parse_selection_json(payload)?;
+    set_guest_operations(state, auth, path, Json(selection)).await
 }
 
 pub async fn set_guest_operations(

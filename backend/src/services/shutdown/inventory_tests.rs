@@ -784,7 +784,7 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "server_run",
         "services::skill_template_catalog_service::spawn_worker",
         1,
-        "Catalog reconciliation wrapper enters the shutdown Runtime; its worker spawn is independently inventoried.",
+        "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
     ),
     (
         "main.rs",
@@ -1043,7 +1043,7 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "spawn_worker",
         "method::spawn_worker",
         1,
-        "The cloned process shutdown Runtime tracks this worker and stops its ticks on drain; projection writes check drain, the live cluster lease and curator revision.",
+        "runtime is shutdown::process(); each tick retains Work through leased reconciliation and stops taking work during drain.",
     ),
     (
         "services/voice/grok_runtime.rs",

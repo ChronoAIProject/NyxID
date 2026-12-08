@@ -4876,6 +4876,9 @@ async fn mock_gateway_with_creator_auth(
                 "endpoints":{"nyxid_callback_url":format!("{callback_base}/callbacks/{channel_id}")},"provider":{"slug":"nyxbot","binding_id":binding},
                 "definition":{"owner":{"kind":"human","subject":claims.sub},"sources":body["sources"],
                     "reply":body["reply"],"partition":body["partition"],"profile":body["profile"]}});
+                if create_behavior.mutation_custody.load(Ordering::SeqCst) {
+                    response["version"] = json!(2);
+                }
                 if body["sources"][0]["type"] == "discord" {
                     response["native_discord_activation"] = json!({"state":"pending_discovery"});
                     // Creation seeds its own default-only policy, not NyxID's policy.
@@ -4894,6 +4897,7 @@ async fn mock_gateway_with_creator_auth(
     };
     let attach = {
         let (calls, remote) = (calls.clone(), remote.clone());
+        let behavior = routing_behavior.clone();
         move |Path(id): Path<String>, Json(body): Json<Value>| async move {
             if !routing_tests::request_matches_schema("ChannelUpdateRequest", &body) {
                 return (
@@ -4924,11 +4928,25 @@ async fn mock_gateway_with_creator_auth(
             if current["version"] != expected {
                 return (StatusCode::CONFLICT, Json(json!({"code":"conflict"})));
             }
-            current["version"] = json!(expected + 1);
+            current["version"] = json!(
+                expected
+                    + if behavior.mutation_custody.load(Ordering::SeqCst) {
+                        4
+                    } else {
+                        1
+                    }
+            );
             for field in ["sources", "reply", "profile", "partition"] {
                 current["definition"][field] = body[field].clone();
             }
-            (StatusCode::OK, Json(current.clone()))
+            if behavior.channel_unacknowledged.load(Ordering::SeqCst) {
+                current["definition"]["reply"]["ack_after_ms"] = json!(100);
+            }
+            let mut response = current.clone();
+            if let Some(version) = behavior.channel_response_version.lock().unwrap().as_ref() {
+                response["version"] = version.clone();
+            }
+            (StatusCode::OK, Json(response))
         }
     };
     let routing = {

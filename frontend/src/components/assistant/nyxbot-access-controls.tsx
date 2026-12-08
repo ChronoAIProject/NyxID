@@ -1,3 +1,4 @@
+import { NyxBotPricing } from "./nyxbot-pricing";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { GroupedSelectTrigger } from "@/components/ui/grouped-list";
@@ -95,7 +96,8 @@ export function AccessModeSwitcher({
             });
         }}
       >
-        <SelectTrigger aria-label={translateUi("Access mode")} className="h-7 w-auto gap-1 px-2 text-14">
+        {/* A quiet text pill, like the chat composer's "Auto" menu. */}
+        <SelectTrigger aria-label={translateUi("Access mode")} className="h-8 w-auto gap-1.5 border-0 px-2 text-14 hover:bg-overlay focus-visible:ring-2 focus-visible:ring-ring">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -158,6 +160,7 @@ export function ModelSelect({
   const models = useNyxAgentModels(true, { agentId, conversationId });
   const options = modelOptions(models.data, value);
   return (
+    <>
     <Select
       value={value ?? ""}
       disabled={disabled || models.isPending}
@@ -186,6 +189,8 @@ export function ModelSelect({
         ))}
       </SelectContent>
     </Select>
+    <NyxBotPricing modelId={value} />
+    </>
   );
 }
 

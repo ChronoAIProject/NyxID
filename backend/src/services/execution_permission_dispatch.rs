@@ -474,6 +474,40 @@ fn encoding(_: impl std::fmt::Display) -> AppError {
 fn refused() -> AppError {
     AppError::Forbidden("Execution permission is no longer valid for this operation".into())
 }
+fn refused_policy_denied() -> AppError {
+    AppError::Forbidden(
+        "Execution permission is no longer valid for this operation: an approval rule denies this operation".into(),
+    )
+}
+pub(super) fn refused_task_unsupported() -> AppError {
+    AppError::Forbidden(
+        "Execution permission is no longer valid for this operation: this task record uses an unsupported version".into(),
+    )
+}
+pub(super) fn refused_task_inactive() -> AppError {
+    AppError::Forbidden(
+        "Execution permission is no longer valid for this operation: this task is no longer active; start a new message or task".into(),
+    )
+}
+fn refused_prohibited(reason: contract::Prohibition) -> AppError {
+    let detail = match reason {
+        contract::Prohibition::Revoked => {
+            "a matching execution permission for this operation was revoked"
+        }
+        contract::Prohibition::Task => "this task is no longer active; start a new message or task",
+        contract::Prohibition::ClaimUsed => "this one-use permission was already consumed",
+        contract::Prohibition::Resource => "this operation is outside the allowed resource policy",
+        contract::Prohibition::UnsupportedVersion | contract::Prohibition::InvalidContract => {
+            "an existing execution permission record is incompatible with this server version"
+        }
+        contract::Prohibition::Guest
+        | contract::Prohibition::Ceiling
+        | contract::Prohibition::IneligibleDecider => return refused(),
+    };
+    AppError::Forbidden(format!(
+        "Execution permission is no longer valid for this operation: {detail}"
+    ))
+}
 fn uncertain() -> AppError {
     AppError::Conflict("Execution outcome is uncertain; the operation will not be repeated".into())
 }
@@ -968,20 +1002,41 @@ pub(crate) fn prepare<'a>(
         if context.resume().is_none() && proposals::v2::eligible(context, chat) {
             proposals::v2::existing(state, context, chat, &effect, &digest, &authority).await?;
         }
-        // A completed one-operation permission belongs to its occurrence, not
-        // to the next status poll or external request. Still evaluate unknown
-        // versions and revocations of reusable/current-occurrence permissions.
-        let channel_request = chat
+        // When no eligible approval floor applies on a fresh call, do not
+        // evaluate historical execution grants or enter proposal authoring.
+        // Ceilings, live task/authority/binding checks, explicit Deny rules,
+        // and existing-effect deduplication above have already run.
+        if effect.floors.is_empty() && context.resume().is_none() {
+            let _ = context.decision.set(Resolution::Gap);
+            return Ok(None);
+        }
+        // A completed one-operation permission belongs to its occurrence, and a
+        // task-scoped permission belongs to its task; neither may prohibit a
+        // different occurrence or a brand-new live task. Still evaluate unknown
+        // versions and revocations of reusable or current-scope permissions.
+        let current_task = chat
             .and_then(|chat| chat.execution_task.as_ref())
-            .is_some_and(|task| task.channel_source.is_some());
-        let mut candidates: Vec<_> = rows.iter().filter(|grant| {
-            !(context.resume().is_none() && (proposals::v2::eligible(context, chat) || channel_request)
-                && grant.execution.as_ref().is_some_and(|permission| {
-                    permission.version == VERSION && permission.v1.as_ref().is_some_and(|contract| {
-                        matches!(&contract.validity, Validity::Operation { operation_id, .. } if operation_id != &context.operation_id)
-                    })
-                }))
-        }).collect();
+            .map(|task| &task.task);
+        let mut candidates: Vec<_> = rows
+            .iter()
+            .filter(|grant| {
+                !(context.resume().is_none()
+                    && grant.execution.as_ref().is_some_and(|permission| {
+                        permission.version == VERSION
+                            && permission.v1.as_ref().is_some_and(|contract| {
+                                match &contract.validity {
+                                    Validity::Operation { operation_id, .. } => {
+                                        operation_id != &context.operation_id
+                                    }
+                                    Validity::Task { task, .. } => {
+                                        current_task.is_some_and(|active| task != active)
+                                    }
+                                    _ => false,
+                                }
+                            })
+                    }))
+            })
+            .collect();
         candidates.sort_by_key(|row| {
             match row
                 .execution
@@ -1164,7 +1219,7 @@ pub(crate) fn prepare<'a>(
             context
                 .observation
                 .decide(diagnostics::Decision::prohibited(reason));
-            return Err(refused());
+            return Err(refused_prohibited(reason));
         }
         if context.resume().is_some() {
             return Err(refused());
@@ -1187,12 +1242,6 @@ pub(crate) fn prepare<'a>(
                 .copied()
                 .unwrap_or(contract::Gap::MissingPermission),
         ));
-        // Voice can continue through ordinary dispatch when there is no
-        // outstanding approval to request, even without an execution grant.
-        if effect.floors.is_empty() && chat.is_some_and(|c| c.execution_voice_task) {
-            let _ = context.decision.set(Resolution::Gap);
-            return Ok(None);
-        }
         context.observation.stage(diagnostics::Stage::Proposal);
         super::assistant_model_observer::before_approval_request(None).await?;
         chat.map_or_else(super::approval_service::ApprovalOptions::default, |c| {
@@ -2134,7 +2183,7 @@ pub(crate) fn admit_http<'a>(
             context
                 .observation
                 .decide(diagnostics::Decision::new("hard_denial", "policy_denied"));
-            return Err(refused());
+            return Err(refused_policy_denied());
         }
         let fresh_supervisor_decision = context.supervisor().is_some()
             && matches!(&outcome, super::approval_service::ApprovalOutcome::NeedsApproval(p)

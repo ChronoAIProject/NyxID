@@ -1,3 +1,4 @@
+import { ServicePricingIndicator } from "@/components/services/service-pricing";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useNavigate } from "@tanstack/react-router";
@@ -107,6 +108,8 @@ export function ServiceCard({
           )}
         </div>
       </div>
+
+      <div><ServicePricingIndicator billing={service.billing} /></div>
 
       {/* Description (if exists) */}
       {service.description && (

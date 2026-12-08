@@ -222,6 +222,28 @@ blocks automatic restoration. An ambiguous PATCH stops the sequence. Inspect
 the reported disposition before rerunning a failed deployment since a rerun
 can redeploy the failed candidate.
 
+### Staging board status
+
+After a staging deploy in `Publish Dev Images` (`.github/workflows/publish-dev-images.yml`),
+the `board-status` job moves closing issues from merged `dev` pull requests in
+the deployed commit range to **Stage Review** on the `ChronoAIProject` Launch
+Readiness board (project 10). The job runs only when `deploy-staging` outputs
+`deployed=true` and `outcome` is `passed` or `skipped`; it never runs after a
+failed deployment check, and it skips cleanly with a notice when the optional
+`BOARD_STATUS_TOKEN` repository secret is empty or with a warning when the
+commit range is empty or unusable. Configure `BOARD_STATUS_TOKEN` with
+organization **Projects** read and write permission and repository read access
+to **Pull requests**, **Issues** and **Contents** (the default `GITHUB_TOKEN`
+cannot write organization projects). The job only moves existing board items
+whose **Status** is **Todo**, **In Progress** or unset, or is **Done** on a
+closed issue whose latest close came from one of that issue's closing pull
+requests in the range (`dev` is the default branch, so merging the pull
+request closes the issue and the board's "Item closed" workflow sets **Done**
+before the deploy). It leaves items in any other status untouched, never adds
+issues to the board, never edits, closes or reopens issues, and
+uses `continue-on-error: true` so a board failure does not fail a staging
+deploy.
+
 ### Rolling back a production release
 
 Coordinate the rollback with any active or queued Publish Images deploys.
@@ -831,7 +853,7 @@ db.audit_log.aggregate([
 | `JWT_PRIVATE_KEY_PATH` | `keys/private.pem` | `/etc/nyxid/keys/private.pem`     |
 | `JWT_PUBLIC_KEY_PATH`  | `keys/public.pem`  | `/etc/nyxid/keys/public.pem`      |
 | `JWT_ISSUER`           | Same as `BASE_URL` | Leave unset (uses `BASE_URL`)     |
-| `JWT_ACCESS_TTL_SECS`  | `900` (15 min)     | `900` or lower                    |
+| `JWT_ACCESS_TTL_SECS`  | `900` (15 min)     | `1`–`900`; startup maximum `86400` |
 | `JWT_REFRESH_TTL_SECS` | `604800` (7 days)  | `604800` or lower                 |
 
 ### Rate Limiting

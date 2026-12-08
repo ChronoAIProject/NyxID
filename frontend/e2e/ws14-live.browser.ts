@@ -48,7 +48,7 @@ try {
     await expect(allow).toHaveCount(1, { timeout: 30_000 });
     await allow.click();
     // A separate legacy service approval is raised by the continued model call.
-    const approveWrite = page.getByRole("main").getByRole("button", { name: "Approve and send", exact: true });
+    const approveWrite = page.getByRole("main").getByRole("button", { name: "Approve", exact: true });
     await expect(approveWrite).toHaveCount(1, { timeout: 30_000 });
     await approveWrite.click();
     await expect(page.getByText("Acceptance!A1 independently reads 42", { exact: true })).toBeVisible({ timeout: 45_000 });

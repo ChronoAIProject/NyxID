@@ -152,6 +152,9 @@ pub struct ChannelTurnContext {
     /// mutable reply preferences and revalidated before rendering model input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_origin: Option<Box<ChannelOrigin>>,
+    /// Stable, keyed, bot-scoped opaque sender identifier (`sender_<24 hex>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]

@@ -196,6 +196,35 @@ with `--password`, `--callback`, `--code` and `login resume`; scoped preferences
 conflict with `--login-type full`. Hinted requests never fall back to the full-account
 browser callback if the backend lacks the requested protocol.
 
+The explicit `--callback` full-account path uses a CLI-held random PKCE verifier
+and sends only its S256 challenge, a random state, the loopback port and CLI user
+agent to `/cli-auth`. After human confirmation and any required MFA step-up,
+`POST /api/v1/auth/cli-token` with `code_challenge` and
+`code_challenge_method: "S256"` returns only a 60-second single-use code. The
+prepared access/refresh/session delivery is encrypted in the existing native
+sign-in delivery store; session and refresh rows are installed transactionally
+only on redemption. The browser navigates to the exact
+`http://127.0.0.1:<port>/callback?code=…&state=…`; bearer tokens never enter a URL.
+The CLI checks the exact callback path and unique code/state, then posts the code
+and private verifier in the body to `/api/v1/auth/cli-code/redeem`. That route
+shares the native sign-in redemption implementation (S256, expiry, one-time
+transactional claim), with an encrypted purpose discriminator that prevents CLI
+and mobile-social cross-redemption. Mobile-social writers omit the default purpose
+to preserve the existing BSON payload; readers treat an absent purpose as
+mobile-social. CLI writers include the explicit purpose inside the authenticated
+ciphertext. Credential-bearing HTTP requests forbid redirects and
+require HTTPS except literal loopback development targets. The callback reader
+bounds headers to 4 KiB and each connection to five seconds within the overall
+120-second wait. Invalid requests do not finish login.
+
+The page rejects callback requests lacking state or a valid S256 challenge before
+issuance, so older CLI callback clients fail closed and can use ordinary device
+login. A newer page also rejects an older backend response containing tokens
+instead of a code. Direct JSON callers of `/auth/cli-token` without challenge
+parameters retain the body-only token response and the same first-party human
+and derived-MFA requirements. The SPA keeps `form-action 'self'`; no loopback
+form or browser connection allowlist expansion is required.
+
 The CLI prints `request_id`, `user_code`, the unchanged bare `verification_uri`,
 **`verification_uri_complete`**, `expires_at`, `interval`, `profile` and `auth_kind`.
 Share the URL and `user_code` separately. The CLI retains the

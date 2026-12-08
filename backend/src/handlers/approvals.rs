@@ -37,6 +37,8 @@ pub struct ApprovalRequestItem {
     pub operation_summary: String,
     pub action_description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<crate::services::approval_presentation::ApprovalPresentation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub http_method: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
@@ -253,6 +255,7 @@ pub struct CreateApprovalResponse {
 fn to_approval_request_item(
     request: crate::models::approval_request::ApprovalRequest,
     org_name: Option<String>,
+    presentation: Option<crate::services::approval_presentation::ApprovalPresentation>,
 ) -> ApprovalRequestItem {
     let from_org_policy = request.from_org_policy;
     let org_id = if from_org_policy {
@@ -277,6 +280,7 @@ fn to_approval_request_item(
         requester_label: request.requester_label,
         operation_summary: request.operation_summary,
         action_description: request.action_description,
+        presentation,
         http_method: request.http_method,
         resource: request.resource,
         verb: request.verb,
@@ -635,6 +639,8 @@ pub async fn list_requests(
         .map(|r| r.user_id.clone())
         .collect();
     let org_names = resolve_org_names(&state.db, org_ids).await;
+    let mut presentations =
+        crate::services::approval_presentation::present_requests(&state.db, &requests).await;
 
     let items: Vec<ApprovalRequestItem> = requests
         .into_iter()
@@ -644,7 +650,8 @@ pub async fn list_requests(
             } else {
                 None
             };
-            to_approval_request_item(r, name)
+            let presentation = presentations.remove(&r.id);
+            to_approval_request_item(r, name, presentation)
         })
         .collect();
 
@@ -688,7 +695,9 @@ pub async fn get_request_by_id(
         &state, &request,
     )
     .await?;
-    let mut item = to_approval_request_item(request, org_name);
+    let presentation =
+        crate::services::approval_presentation::present_request(&state.db, &request).await;
+    let mut item = to_approval_request_item(request, org_name, presentation);
     if let Some(proposal) = item.execution_proposal.as_mut() {
         proposal.result_text = result;
     }
@@ -2175,7 +2184,9 @@ pub async fn decide_execution_request(
             super::assistant_team::wake(&wake_state, &wake_owner, &conversation).await;
         });
     }
-    Ok(Json(to_approval_request_item(row, None)))
+    let presentation =
+        crate::services::approval_presentation::present_request(&state.db, &row).await;
+    Ok(Json(to_approval_request_item(row, None, presentation)))
 }
 
 #[cfg(test)]
@@ -2335,7 +2346,7 @@ mod tests {
         let expected_service = request.service_name.clone();
         let expected_status = request.status.clone();
 
-        let item = to_approval_request_item(request, None);
+        let item = to_approval_request_item(request, None, None);
 
         assert_eq!(item.id, expected_id);
         assert_eq!(item.service_name, expected_service);
@@ -2354,7 +2365,7 @@ mod tests {
         request.tool_arguments = Some(r#"{"service_id":"svc_1"}"#.to_string());
         request.is_destructive = Some(true);
 
-        let item = to_approval_request_item(request, None);
+        let item = to_approval_request_item(request, None, None);
 
         assert_eq!(item.tool_name.as_deref(), Some("invoke_service"));
         assert_eq!(item.tool_call_id.as_deref(), Some("call_abc"));
@@ -2367,7 +2378,7 @@ mod tests {
         let mut request = sample_request("org_abc");
         request.from_org_policy = true;
 
-        let item = to_approval_request_item(request, Some("Acme Inc.".to_string()));
+        let item = to_approval_request_item(request, Some("Acme Inc.".to_string()), None);
 
         assert!(item.from_org_policy);
         assert_eq!(item.org_id.as_deref(), Some("org_abc"));
@@ -2380,7 +2391,7 @@ mod tests {
         // Even if a caller mistakenly passes an org_name for a personal
         // request, the mapper must not stamp org fields — from_org_policy
         // is the authoritative signal.
-        let item = to_approval_request_item(request, Some("Irrelevant".to_string()));
+        let item = to_approval_request_item(request, Some("Irrelevant".to_string()), None);
 
         assert!(!item.from_org_policy);
         assert!(item.org_id.is_none());
@@ -2593,7 +2604,7 @@ mod tests {
         request.decided_at = Some(Utc::now());
         request.decision_channel = Some("push".to_string());
 
-        let item = to_approval_request_item(request, None);
+        let item = to_approval_request_item(request, None, None);
 
         assert!(item.decided_at.is_some());
         assert!(item.decided_at.unwrap().contains('T'));

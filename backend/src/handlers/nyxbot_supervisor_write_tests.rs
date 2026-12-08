@@ -1207,8 +1207,12 @@ async fn setup_transport_journey(slug: &str, proxy: bool, transport: &str) -> Jo
             .mount(&chat)
             .await;
     }
+    let readiness_heartbeat =
+        crate::services::security_readiness_service::controlled_ready_test_replica(&state.db).await;
     Journey {
-        _readiness_heartbeat: None,
+        _readiness_heartbeat: Some(tokio_util::task::AbortOnDropHandle::new(
+            readiness_heartbeat,
+        )),
         _enrollment_snapshot_worker: None,
         telegram_provider_ids: Default::default(),
         state,
@@ -2685,6 +2689,251 @@ async fn supervisor_write_native_new_reply_event_decides_original_write_and_pres
         assert_eq!(ledger.control, "Untouched");
         assert_eq!(ledger.reads, ["Pending", "Pending", "Approved"]);
     }
+    crate::handlers::channel_relay::TEST_REPLY_ADAPTERS
+        .lock()
+        .unwrap()
+        .remove(&j.channel.channel_bot_id);
+}
+
+/// An unsupported decision writer keeps new unmarked work on the ordinary route.
+#[tokio::test]
+async fn supervisor_write_unmarked_unactivated_and_mixed_fleets_use_ordinary_inbox() {
+    use crate::services::{
+        approval_service as approvals, security_readiness_service as readiness, supervisor_write,
+    };
+    for fleet in ["unactivated", "mixed"] {
+        let j = setup_journey("api-feishu", false).await;
+        if fleet == "unactivated" {
+            readiness::stop_test_replica(&j.state.db).await;
+            j.state
+                .db
+                .collection::<Document>("security_rollouts")
+                .delete_many(doc! {"capability":supervisor_write::READINESS})
+                .await
+                .unwrap();
+        } else {
+            let peer = readiness::overlapping_test_replica(&j.state.db).await;
+            readiness::remove_test_replica_capability(
+                &j.state.db,
+                &peer,
+                supervisor_write::READINESS,
+            )
+            .await;
+        }
+        assert!(
+            !readiness::serving_report(&j.state.db, supervisor_write::READINESS)
+                .await
+                .unwrap()
+                .serving_ready
+        );
+        let waiting = start(&j, 1).await;
+        let request = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(row) = j
+                    .state
+                    .db
+                    .collection::<ApprovalRequest>("approval_requests")
+                    .find_one(doc! {"user_id":OWNER,"status":"pending"})
+                    .await
+                    .unwrap()
+                {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("ordinary pending review");
+        assert!(request.supervisor_write.is_none(), "{fleet}");
+        assert!(approvals::decision_destination(&request).is_none());
+        approvals::process_decision(
+            &j.state.db,
+            &j.state.config,
+            &j.state.http_client,
+            None,
+            None,
+            &request.id,
+            false,
+            None,
+            None,
+            "web",
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(25), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(j.ledger.lock().unwrap().writes.is_empty());
+        assert_eq!(
+            j.state
+                .db
+                .collection::<Document>("approval_grants")
+                .count_documents(doc! {"user_id":OWNER})
+                .await
+                .unwrap(),
+            0
+        );
+        crate::handlers::channel_relay::TEST_REPLY_ADAPTERS
+            .lock()
+            .unwrap()
+            .remove(&j.channel.channel_bot_id);
+    }
+}
+
+#[tokio::test]
+async fn supervisor_write_unmarked_activation_ordinary_decision_fences_and_rollback() {
+    use crate::services::{
+        approval_service as approvals, security_readiness_service as readiness, supervisor_write,
+    };
+    let j = setup_journey("api-feishu", false).await;
+    // Re-record a capability after it has not yet activated, using the production
+    // fixture's clean all-writer observation and durable activation path.
+    readiness::stop_test_replica(&j.state.db).await;
+    j.state
+        .db
+        .collection::<Document>("security_rollouts")
+        .delete_many(doc! {"capability":supervisor_write::READINESS})
+        .await
+        .unwrap();
+    assert!(
+        !readiness::serving_report(&j.state.db, supervisor_write::READINESS)
+            .await
+            .unwrap()
+            .serving_ready
+    );
+    let heartbeat = tokio_util::task::AbortOnDropHandle::new(
+        readiness::controlled_ready_test_replica(&j.state.db).await,
+    );
+    assert!(
+        readiness::serving_report(&j.state.db, supervisor_write::READINESS)
+            .await
+            .unwrap()
+            .serving_ready
+    );
+    let waiting = start(&j, 1).await;
+    let (review, code) = wait_review(&j).await;
+    assert_eq!(review.supervisor_write.as_ref().unwrap().version, 1);
+    for channel in ["web", "mobile", "push", "telegram"] {
+        for approved in [true, false] {
+            let result = approvals::process_decision(
+                &j.state.db,
+                &j.state.config,
+                &j.state.http_client,
+                None,
+                None,
+                &review.id,
+                approved,
+                None,
+                None,
+                channel,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(crate::errors::AppError::Forbidden(_))),
+                "{channel}: {approved}"
+            );
+        }
+    }
+    // Race a stale ordinary decision snapshot against an added supervisor marker.
+    let mut raced = review.clone();
+    raced.id = Uuid::new_v4().to_string();
+    raced.idempotency_key = Uuid::new_v4().to_string();
+    raced.supervisor_write = None;
+    let rows = j
+        .state
+        .db
+        .collection::<ApprovalRequest>("approval_requests");
+    rows.insert_one(&raced).await.unwrap();
+    let snapshot = approvals::read_decision_request(&j.state.db, &raced.id)
+        .await
+        .unwrap();
+    j.state
+        .db
+        .collection::<Document>("approval_requests")
+        .update_one(
+            doc! {"_id":&raced.id},
+            doc! {"$set":{"supervisor_write":bson::to_bson(&review.supervisor_write).unwrap()}},
+        )
+        .await
+        .unwrap();
+    let result = approvals::process_decision_with_access(
+        &j.state.db,
+        &j.state.config,
+        &j.state.http_client,
+        None,
+        None,
+        snapshot,
+        true,
+        None,
+        None,
+        approvals::DecisionSource::Web(crate::services::audit_service::AuditActor {
+            user_id: OWNER.into(),
+            ip_address: None,
+            user_agent: None,
+            api_key_id: None,
+            api_key_name: None,
+        }),
+        None,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(
+        rows.find_one(doc! {"_id":&raced.id})
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending"
+    );
+    rows.delete_one(doc! {"_id":&raced.id}).await.unwrap();
+
+    let peer = readiness::overlapping_test_replica(&j.state.db).await;
+    readiness::remove_test_replica_capability(&j.state.db, &peer, supervisor_write::READINESS)
+        .await;
+    assert!(matches!(
+        supervisor_write::before_review(&j.state.db, &review).await,
+        Err(crate::errors::AppError::SecurityReadinessUnavailable)
+    ));
+    assert!(matches!(
+        supervisor_write::confirm_review(&j.state.db, &review).await,
+        Err(crate::errors::AppError::SecurityReadinessUnavailable)
+    ));
+    let _ = body_text(owner(&j, &format!("yes write-{code}"), "ws7-rollback-refused").await).await;
+    assert_eq!(
+        rows.find_one(doc! {"_id":&review.id})
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending"
+    );
+    assert!(j.ledger.lock().unwrap().writes.is_empty());
+    assert_eq!(
+        j.state
+            .db
+            .collection::<Document>("approval_grants")
+            .count_documents(doc! {"user_id":OWNER})
+            .await
+            .unwrap(),
+        0
+    );
+    // Restoring support releases only the exact original DM decision.
+    j.state
+        .db
+        .collection::<Document>("security_replicas")
+        .delete_one(doc! {"_id":&peer.id})
+        .await
+        .unwrap();
+    let decision =
+        body_text(owner(&j, &format!("yes write-{code}"), "ws7-rollback-restored").await).await;
+    assert!(decision.contains("Write approval saved"), "{decision}");
+    tokio::time::timeout(Duration::from_secs(25), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j.ledger.lock().unwrap().writes.len(), 1);
+    drop(heartbeat);
     crate::handlers::channel_relay::TEST_REPLY_ADAPTERS
         .lock()
         .unwrap()

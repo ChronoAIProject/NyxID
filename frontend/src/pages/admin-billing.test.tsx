@@ -1,3 +1,4 @@
+vi.mock("@/components/admin-billing/fx-rates", () => ({ BillingFxRates: () => <div>Invoice exchange rates</div> }));
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useSyncExternalStore } from "react";
@@ -95,6 +96,12 @@ vi.mock("@/hooks/use-admin-billing", () => ({
     isPending: false,
     error: null,
   }),
+}));
+
+vi.mock("@/hooks/use-machine-runtime-rates", () => ({
+  useMachineRuntimeRates: () => ({ data: { rates: [] }, isLoading: false, error: null }),
+  useStageMachineRuntimeRate: () => ({ mutate: vi.fn(), isPending: false }),
+  useMachineRuntimeRateAction: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
 const service: BillingService = {

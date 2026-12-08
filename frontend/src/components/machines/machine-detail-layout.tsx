@@ -2,9 +2,9 @@ import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { PageHeader } from "@/components/shared/page-header";
-import { Button } from "@/components/ui/button";
+import { AssistantButton as Button } from "@/components/assistant/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { AssistantTabs as Tabs, AssistantTabPanel as TabsContent, AssistantTabList as TabsList, AssistantTab as TabsTrigger } from "@/components/assistant/ui/tab-switcher";
 import { useUiTranslation, translateUi } from "@/i18n/use-ui-translation";
 import { useGroupedDraftGuard } from "@/lib/grouped-drafts";
 import type { MachineDetailSection } from "@/lib/machine-search";
@@ -62,12 +62,12 @@ export function MachineDetailLayout({
     tabList.current?.querySelector<HTMLElement>("[data-state=active]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [tab]);
   return (
-    <div className="min-w-0 space-y-6 [&_h2]:break-words max-sm:[&_div.flex.text-14]:flex-col max-sm:[&_div.flex.text-14]:items-start max-sm:[&_div.flex.text-14]:gap-1 max-sm:[&_div.flex.text-14>div]:max-w-full max-sm:[&_.text-right]:text-left">
+    <div className="@container/machine min-w-0 space-y-6 [&_h2]:break-words @max-[640px]/machine:[&_div.flex.text-14]:flex-col @max-[640px]/machine:[&_div.flex.text-14]:items-start @max-[640px]/machine:[&_div.flex.text-14]:gap-1 @max-[640px]/machine:[&_div.flex.text-14>div]:max-w-full @max-[640px]/machine:[&_.text-right]:text-left">
       <div className="space-y-3">
         <PageHeader className="pr-8" title={name} description={hosting} actions={
           <>
             {onClose && !inSheet && (
-              <Button variant="ghost" onClick={async () => {
+              <Button variant="text" onClick={async () => {
                 if (!guard || await guard.confirmDiscard()) onClose();
               }}>{translateUi("Back to machines")}</Button>
             )}
@@ -90,12 +90,12 @@ export function MachineDetailLayout({
         if (!guard || await guard.confirmDiscard()) onTabChange(value);
       }} className="min-w-0">
         <div className="relative min-w-0">
-        <TabsList ref={tabList} className="w-full justify-start pr-5" aria-label={translateUi("Machine detail sections")}>
+        <TabsList ref={tabList} className="flex w-full justify-start overflow-x-auto pr-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label={translateUi("Machine detail sections")}>
           {sections.map(([key, label]) => panels[key] && (
             <TabsTrigger key={key} value={key}>{label}</TabsTrigger>
           ))}
         </TabsList>
-        {moreTabs ? <span aria-hidden className="pointer-events-none absolute inset-y-0 right-0 w-5 bg-gradient-to-l from-background to-transparent" /> : null}
+        {moreTabs ? <span aria-hidden className={`pointer-events-none absolute inset-y-px right-px w-5 rounded-r-full bg-gradient-to-l to-transparent ${inSheet ? "from-panel" : "from-background"}`} /> : null}
         </div>
         {sections.map(([key]) => panels[key] && (
           <TabsContent key={key} value={key} className="mt-6 space-y-6">{panels[key]}</TabsContent>

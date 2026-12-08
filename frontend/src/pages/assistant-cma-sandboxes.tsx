@@ -109,7 +109,7 @@ export function AssistantCmaSandboxesPage() {
         <div>
           <p className="mb-2 type-secondary text-text-tertiary">{translateUi("Workspace")}</p>
           <h1 className="type-compact-page-title sm:type-page-title tracking-tight">{translateUi("Sandboxes")}</h1>
-          <p className="mt-2 text-13 text-text-tertiary">{translateUi("Only Sandboxes created through NyxID appear here and use this allocation.")}</p>
+          <p className="mt-2 text-13 text-text-tertiary">{translateUi("Your NyxID-created Sandbox and personal Sandboxes linked from CMA appear here. Only Sandboxes created through NyxID use this allocation.")}</p>
         </div>
         <div className="flex gap-2">
           <Button
@@ -192,6 +192,7 @@ export function CmaSandboxCard({
 }) {
   useUiTranslation();
   const [action, setAction] = useState<Action>();
+  const linked = sandbox.created_via === "cma";
   const status = stateOf(sandbox);
   const pending = [
     "reserved",
@@ -205,13 +206,19 @@ export function CmaSandboxCard({
   const unknown = status === "unknown";
   const retired = status === "retired" || Boolean(sandbox.retired_at);
   const actionable =
-    Boolean(sandbox.cma_sandbox_id) && !pending && !unknown && !retired;
+    !linked &&
+    Boolean(sandbox.cma_sandbox_id) &&
+    !pending &&
+    !unknown &&
+    !retired;
   const recoveryAvailable =
+    !linked &&
     !sandbox.cma_sandbox_id &&
     sandbox.occupies_account_slot &&
     !sandbox.retire_requested_at &&
     !retired;
   const retirementRetry =
+    !linked &&
     Boolean(sandbox.cma_sandbox_id && sandbox.retire_requested_at) &&
     sandbox.occupies_account_slot &&
     !retired;
@@ -261,30 +268,43 @@ export function CmaSandboxCard({
                 >
                   {statusLabels[status] ?? translateUi("Not confirmed")}
                 </span>
+                <span className="rounded-full border border-hairline bg-overlay px-2 py-0.5 type-badge text-text-tertiary">
+                  {linked
+                    ? translateUi("Created at CMA")
+                    : translateUi("Created in NyxID")}
+                </span>
               </div>
               <p className="mt-1 break-all font-mono type-secondary text-text-tertiary">
                 {sandbox.cma_sandbox_id ?? translateUi("Environment identity pending")}
               </p>
             </div>
           </div>
-          <Button
-            size="icon"
-            variant="ghost"
-            aria-label={translateUi("Rename environment")}
-            onClick={() => setAction("rename")}
-            disabled={retired}
-          >
-            <Pencil className="size-4" />
-          </Button>
+          {!linked && (
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label={translateUi("Rename environment")}
+              onClick={() => setAction("rename")}
+              disabled={retired}
+            >
+              <Pencil className="size-4" />
+            </Button>
+          )}
         </div>
         {(pending || unknown) && (
           <div className="mx-5 mb-5 sm:mx-6">
             <Notice>
-              {unknown
-                ? translateUi("We haven’t confirmed the resource state. This allocation remains reserved. Check the existing request before starting a new environment.")
-                : status === "retiring"
-                  ? translateUi("Retirement requested. Waiting for confirmation. Your allocation stays in use until retirement is confirmed.")
-                  : translateUi("Preparing your environment. This allocation stays in use while the request is being confirmed.")}
+              {linked
+                ? unknown
+                  ? translateUi("We haven’t confirmed this Sandbox’s live state.")
+                  : status === "retiring"
+                    ? translateUi("This Sandbox is retiring in CMA.")
+                    : translateUi("This Sandbox is updating in CMA.")
+                : unknown
+                  ? translateUi("We haven’t confirmed the resource state. This allocation remains reserved. Check the existing request before starting a new environment.")
+                  : status === "retiring"
+                    ? translateUi("Retirement requested. Waiting for confirmation. Your allocation stays in use until retirement is confirmed.")
+                    : translateUi("Preparing your environment. This allocation stays in use while the request is being confirmed.")}
             </Notice>
           </div>
         )}
@@ -307,6 +327,11 @@ export function CmaSandboxCard({
             </div>
           </dl>
         </div>
+        <div className="space-y-2 border-b border-border/50 px-5 py-4 sm:px-6 type-secondary text-muted-foreground">
+          <p>{translateUi("Sandbox billing measures allocated CPU in millicore-seconds, RAM in MiB-seconds and retained disk in GiB-seconds. Retained disk can accrue charges while compute is paused.")}</p>
+          <p>{translateUi("This Sandbox reports unknown cost. Its accepted rate and total are not available here; unknown does not mean free. Review the CMA quote and Billing & Usage.")}</p>
+          <Link to="/billing" className="type-action-link text-primary-text">{translateUi("Open Billing & Usage")}</Link>
+        </div>
         <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 sm:px-6">
           <div className="space-y-1 type-meta text-text-tertiary">
             <p className="flex items-center gap-1.5">
@@ -314,7 +339,12 @@ export function CmaSandboxCard({
             </p>
             <p>{translateUi("Last observed ")}{dateLabel(sandbox.last_observed)}</p>
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {linked && (
+              <p className="type-meta text-text-tertiary">
+                {translateUi("This Sandbox was created at CMA and does not use your NyxID Sandbox allocation. Manage it in CMA.")}
+              </p>
+            )}
             {recoveryAvailable && (
               <Button onClick={() => setAction("recover_creation")}>
                 <RefreshCw />{translateUi("Recover creation")}</Button>
@@ -324,15 +354,17 @@ export function CmaSandboxCard({
                 {translateUi("Cancel creation")}
               </Button>
             )}
-            <Button
-              disabled={!actionable || !["ready", "paused"].includes(status)}
-              onClick={() =>
-                setAction(status === "paused" ? "revive" : "pause")
-              }
-            >
-              {status === "paused" ? <Play /> : <Pause />}
-              {status === "paused" ? translateUi("Resume") : translateUi("Pause")}
-            </Button>
+            {!linked && (
+              <Button
+                disabled={!actionable || !["ready", "paused"].includes(status)}
+                onClick={() =>
+                  setAction(status === "paused" ? "revive" : "pause")
+                }
+              >
+                {status === "paused" ? <Play /> : <Pause />}
+                {status === "paused" ? translateUi("Resume") : translateUi("Pause")}
+              </Button>
+            )}
             {!detail && (
               <Button asChild>
                 <Link
@@ -342,14 +374,16 @@ export function CmaSandboxCard({
                 </Link>
               </Button>
             )}
-            <Button
-              variant="destructive"
-              disabled={!actionable && !retirementRetry}
-              onClick={() => setAction("retire")}
-            >
-              <Trash2 />
-              {retirementRetry ? translateUi("Retry retirement") : translateUi("Retire environment")}
-            </Button>
+            {!linked && (
+              <Button
+                variant="destructive"
+                disabled={!actionable && !retirementRetry}
+                onClick={() => setAction("retire")}
+              >
+                <Trash2 />
+                {retirementRetry ? translateUi("Retry retirement") : translateUi("Retire environment")}
+              </Button>
+            )}
           </div>
         </div>
       </section>

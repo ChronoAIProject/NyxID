@@ -650,7 +650,6 @@ async fn personal_group_member_takeover_and_publication() {
 
 #[tokio::test]
 async fn team_lane_command_costs_and_rollout() {
-    let mut warm_lanes = Vec::new();
     for lane in [Lane::Assignment, Lane::Member] {
         for warm in [false, true] {
             let off = exercise(lane, Cut::None, false, true, warm).await;
@@ -658,27 +657,23 @@ async fn team_lane_command_costs_and_rollout() {
             let mixed = exercise(lane, Cut::None, true, false, warm).await;
             assert_eq!(off, mixed);
             if warm {
-                warm_lanes.push((lane, off, on));
+                // Enrolled settlement replaces one legacy marker insert with
+                // two fenced updates and one read/commit of its durable turn.
+                // Every other command retains the exact foreground budget.
+                let mut expected = off.clone();
+                for (command, extra) in [
+                    ("commitTransaction:", 1),
+                    ("find:assistant_conversations", 1),
+                    ("update:assistant_service_execution", 2),
+                ] {
+                    *expected.entry(command.into()).or_default() += extra;
+                }
+                *expected
+                    .get_mut("insert:assistant_service_execution")
+                    .unwrap() -= 1;
+                assert_eq!(on, expected, "{lane:?}: enrolled settlement command budget");
             }
         }
-    }
-    for (lane, off, on) in warm_lanes {
-        let mut expected = off;
-        // begin_model_attempt replaces its insert with an enrolled marker upsert.
-        // assistant_turn_observability::attempt reads the live conversation and
-        // binds that marker's window_key in a transaction with one extra commit.
-        *expected
-            .get_mut("insert:assistant_service_execution")
-            .unwrap() -= 1;
-        *expected
-            .entry("update:assistant_service_execution".into())
-            .or_default() += 2;
-        *expected.get_mut("commitTransaction:").unwrap() += 1;
-        *expected.get_mut("find:assistant_conversations").unwrap() += 1;
-        assert_eq!(
-            on, expected,
-            "{lane:?}: only retained-window fences add commands"
-        );
     }
 }
 

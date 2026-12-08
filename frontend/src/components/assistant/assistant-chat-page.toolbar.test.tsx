@@ -29,6 +29,8 @@ const state = vi.hoisted(() => ({
   override: null as NyxAgentAccessMode | null,
   staleCard: false,
   approvalDeadline: "2099-01-01T00:00:00Z",
+  approvalDestination: undefined as "originating_owner_chat" | undefined,
+  approvalOperation: "Update sheet",
   approvalStatus: undefined as "pending" | "approved" | "cancelled" | undefined,
   expiredCard: false,
   liveCards: [] as NyxAgentAcknowledgement[],
@@ -109,6 +111,8 @@ vi.mock("@/hooks/use-assistant-nyxagent", () => ({ useNyxAgentAssistantChat: () 
   isStreaming: state.streaming, waiting: [], acknowledgements: state.liveCards.length ? state.liveCards : state.staleCard ? [{ ...staleCard, status: state.expiredCard ? "expired" : staleCard.status }] : [], approvals: state.approvalStatus ? [{
     id: "append", status: state.approvalStatus, summary: approvalMessage.content, service_name: "Sheets",
     approval_mode: "per_request", expires_at: state.approvalDeadline,
+    decision_destination: state.approvalDestination,
+    presentation: { operation: state.approvalOperation, target: "A1", raw_request: "PUT /sheet/A1", agent_note: "Please review" },
   }] : [], conversations: [], threadsLoaded: false,
   send: state.send, decideAcknowledgement: state.decideAcknowledgement, stop: vi.fn(), refreshHistory: state.refreshHistory, deleteConversation: vi.fn(),
 }) }));
@@ -161,6 +165,8 @@ beforeEach(() => {
   state.override = null;
   state.staleCard = false;
   state.approvalStatus = undefined;
+  state.approvalDestination = undefined;
+  state.approvalOperation = "Update sheet";
   state.approvalDeadline = "2099-01-01T00:00:00Z";
   state.expiredCard = false;
   state.liveCards = [];
@@ -221,15 +227,15 @@ it("updates the same approval row when history reports a decision mid-turn", () 
   const client = new QueryClient();
   const thread = () => <QueryClientProvider client={client}><NyxAgentAssistantChatPage /></QueryClientProvider>;
   const view = render(thread());
-  expect(screen.getByRole("button", { name: "Approve and send" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
   state.approvalDeadline = "2000-01-01T00:00:00Z";
   view.rerender(thread());
-  expect(screen.queryByRole("button", { name: "Approve and send" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
   expect(screen.getByText("Request expired")).toBeVisible();
   state.approvalStatus = "approved";
   view.rerender(thread());
   expect(screen.getByText("Approved")).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Approve and send" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
 });
 
 
@@ -580,7 +586,7 @@ it("expires an open pending approval on its deadline without a history reload", 
   expect(screen.getByRole("region", { name: "Needs your decision" })).toBeVisible();
   await waitFor(() => expect(screen.getByText("Request expired")).toBeVisible());
   expect(screen.queryByRole("region", { name: "Needs your decision" })).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Approve and send" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /Approve/ })).not.toBeInTheDocument();
   expect(state.refreshHistory).not.toHaveBeenCalled();
 });
 
@@ -590,5 +596,39 @@ it("renders a cancelled proxy approval as a terminal receipt", () => {
   mount();
   expect(screen.getByText("Request cancelled")).toBeVisible();
   expect(screen.queryByRole("region", { name: "Needs your decision" })).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Approve and send" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /Approve/ })).not.toBeInTheDocument();
+});
+
+it("refreshes a mounted transcript when only owner-chat presentation changes", () => {
+  state.search = { c: conversation.id };
+  state.approvalStatus = "pending";
+  state.approvalDestination = "originating_owner_chat";
+  const client = new QueryClient();
+  const thread = () => <QueryClientProvider client={client}><NyxAgentAssistantChatPage /></QueryClientProvider>;
+  const view = render(thread());
+  expect(screen.getByText(/Sheets.*Update sheet.*A1/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Approve|Deny|Request again/ })).toBeNull();
+  state.approvalOperation = "Update ledger values";
+  view.rerender(thread());
+  expect(screen.getByText(/Sheets.*Update ledger values.*A1/)).toBeVisible();
+  expect(screen.queryByText(/Sheets.*Update sheet.*A1/)).toBeNull();
+});
+
+it("settles an owner-chat deadline locally and then accepts authoritative history", () => {
+  state.search = { c: conversation.id };
+  state.approvalStatus = "pending";
+  state.approvalDestination = "originating_owner_chat";
+  const client = new QueryClient();
+  const thread = () => <QueryClientProvider client={client}><NyxAgentAssistantChatPage /></QueryClientProvider>;
+  const view = render(thread());
+  expect(screen.getByText("Decide in the original owner chat")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Approve|Deny|Request again/ })).toBeNull();
+  state.approvalDeadline = "2000-01-01T00:00:00Z";
+  view.rerender(thread());
+  expect(screen.getByText("Request expired")).toBeVisible();
+  expect(screen.queryByText("Decide in the original owner chat")).toBeNull();
+  state.approvalStatus = "approved";
+  view.rerender(thread());
+  expect(screen.getByText("Approved")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Approve|Deny|Request again/ })).toBeNull();
 });

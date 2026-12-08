@@ -1,4 +1,5 @@
 import type { ExecutionProposal } from "@/schemas/execution-proposal";
+import type { ApprovalPresentation } from "@/types/assistant";
 export type GlobalApprovalMode = "writes_only" | "all" | "off";
 
 export interface NotificationSettings {
@@ -67,6 +68,7 @@ export interface ApprovalRequestItem {
   readonly requester_label: string | null;
   readonly operation_summary: string;
   readonly action_description: string | null;
+  readonly presentation?: ApprovalPresentation | null;
   readonly http_method?: string | null;
   readonly resource?: string | null;
   readonly verb?: ApprovalVerb | string | null;

@@ -846,3 +846,111 @@ async fn staged_node_writes_preserve_legacy_registration_rotation_transfer_and_m
     );
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn secondary_fan_out_target_transfer_and_delete_retire_the_pending_enrollment() {
+    use crate::models::node_pending_credential::{COLLECTION_NAME as PENDING, InjectionMethod};
+    use crate::models::node_service_binding::{COLLECTION_NAME as BINDINGS, NodeServiceBinding};
+    use crate::services::node_pending_credential_service::{
+        self as pending, CreateFanOutPendingCredentialInput,
+    };
+    let db =
+        crate::test_utils::connect_transaction_test_database("secondary_node_retirement").await;
+    let keys = test_encryption_keys();
+    let (actor, org) = transfer_fixture(&db).await;
+    for transfer in [true, false] {
+        let primary = make_node(&actor, "primary");
+        let secondary = make_node(&actor, "secondary");
+        db.collection::<Node>(NODES)
+            .insert_many([primary.clone(), secondary.clone()])
+            .await
+            .unwrap();
+        let catalog = uuid::Uuid::new_v4().to_string();
+        let now = Utc::now();
+        for (index, node) in [&primary, &secondary].iter().enumerate() {
+            db.collection::<NodeServiceBinding>(BINDINGS)
+                .insert_one(NodeServiceBinding {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    node_id: node.id.clone(),
+                    user_id: actor.clone(),
+                    service_id: catalog.clone(),
+                    is_active: true,
+                    priority: index as i32,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+        }
+        let result = pending::create_fan_out_pending_credential(
+            &db,
+            &actor,
+            CreateFanOutPendingCredentialInput {
+                owner_user_id: actor.clone(),
+                service_id: catalog,
+                service_slug: "test-service".into(),
+                injection_method: InjectionMethod::Header,
+                field_name: "X-API-Key".into(),
+                target_url: None,
+                label: None,
+                ttl_secs: 300,
+                remote_crypto: true,
+            },
+        )
+        .await
+        .unwrap();
+        let before = db
+            .collection::<mongodb::bson::Document>(PENDING)
+            .find_one(doc! {"_id":&result.pending.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.get_str("node_id").unwrap(), primary.id);
+        if transfer {
+            let changed = transfer_node_owner(&db, &keys, &actor, &secondary.id, &org, 10)
+                .await
+                .unwrap();
+            assert_eq!(changed.deactivated_pending_credentials_count, 1);
+            let after = db
+                .collection::<mongodb::bson::Document>(PENDING)
+                .find_one(doc! {"_id":&result.pending.id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!after.get_bool("is_active").unwrap());
+            assert_eq!(
+                after.get_array("fan_out_nodes").unwrap(),
+                before.get_array("fan_out_nodes").unwrap(),
+                "completed and pending node evidence stays intact"
+            );
+        } else {
+            delete_node(&db, &actor, &secondary.id).await.unwrap();
+            assert!(
+                db.collection::<mongodb::bson::Document>(PENDING)
+                    .find_one(doc! {"_id":&result.pending.id})
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            pending::get_fan_out_pending_credential_for_admin(
+                &db,
+                &actor,
+                &result.pending.id,
+                false
+            )
+            .await
+            .is_err(),
+            "stale pending ciphertext cannot be accepted"
+        );
+        assert!(
+            db.collection::<Node>(NODES)
+                .find_one(doc! {"_id":&primary.id,"is_active":true})
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    db.drop().await.unwrap();
+}

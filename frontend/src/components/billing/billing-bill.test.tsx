@@ -1,3 +1,4 @@
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import "@/i18n";
 import { appI18n } from "@/i18n/instance";
 import { ApiError } from "@/lib/api-client";
@@ -89,7 +90,7 @@ describe("BillingBill", () => {
     render(<BillingBill enabled />);
     expect(
       screen.getByText(
-        new Intl.NumberFormat("en-US", {
+        new Intl.NumberFormat(getFormattingLocale(), {
           style: "currency",
           currency: "USD",
         }).format(10.91),

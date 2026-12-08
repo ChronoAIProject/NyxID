@@ -2064,6 +2064,7 @@ pub async fn create_binding(
         .await?
         .ok_or_else(|| AppError::NotFound("Service not found".to_string()))?;
 
+    super::services_helpers::require_catalog_row_read(&state, &auth_user, &service).await?;
     let binding =
         node_service::create_binding(&state.db, &user_id_str, &node_id, &body.service_id).await?;
 
@@ -2857,6 +2858,103 @@ mod tests {
         let token = access_token(&state, &actor_id);
         let app = api_app(state.clone());
         (db, state, app, token, node, pending)
+    }
+
+    #[tokio::test]
+    async fn node_binding_hides_private_and_model_catalog_rows() {
+        use crate::models::downstream_service::{
+            DownstreamService, PlatformKeyConfig, PlatformKeyPurpose,
+        };
+        let db = connect_test_database("casa_node_catalog_binding")
+            .await
+            .expect("MongoDB required");
+        let state = test_app_state(db.clone());
+        let owner = Uuid::new_v4().to_string();
+        let stranger = Uuid::new_v4().to_string();
+        db.collection::<User>(USERS)
+            .insert_many([
+                test_user(&owner, UserType::Person),
+                test_user(&stranger, UserType::Person),
+            ])
+            .await
+            .unwrap();
+        crate::services::role_service::seed_system_roles(&db)
+            .await
+            .unwrap();
+        let node = test_node(&stranger, "catalog-node");
+        db.collection::<Node>(NODES)
+            .insert_one(&node)
+            .await
+            .unwrap();
+        let mut service = crate::test_utils::test_auto_connected_catalog_service();
+        service.visibility = "private".into();
+        service.created_by = owner;
+        db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+            .insert_one(&service)
+            .await
+            .unwrap();
+        for id in [&service.id, &Uuid::new_v4().to_string()] {
+            assert!(matches!(
+                create_binding(
+                    State(state.clone()),
+                    test_auth_user(&stranger),
+                    Path(node.id.clone()),
+                    Json(CreateBindingRequest {
+                        service_id: id.clone()
+                    })
+                )
+                .await,
+                Err(AppError::NotFound(_))
+            ));
+        }
+        assert_eq!(
+            db.collection::<NodeServiceBinding>(NODE_SERVICE_BINDINGS)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            0
+        );
+        db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+            .update_one(
+                doc! {"_id":&service.id},
+                doc! {"$set":{"visibility":"public"}},
+            )
+            .await
+            .unwrap();
+        let Json(binding) = create_binding(
+            State(state.clone()),
+            test_auth_user(&stranger),
+            Path(node.id.clone()),
+            Json(CreateBindingRequest {
+                service_id: service.id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(binding.service_id, service.id);
+        service.id = Uuid::new_v4().to_string();
+        service.slug = "model-binding".into();
+        service.platform_key = Some(PlatformKeyConfig {
+            purpose: PlatformKeyPurpose::ModelRoute,
+            enabled: true,
+            ..Default::default()
+        });
+        db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+            .insert_one(&service)
+            .await
+            .unwrap();
+        assert!(matches!(
+            create_binding(
+                State(state),
+                test_auth_user(&stranger),
+                Path(node.id),
+                Json(CreateBindingRequest {
+                    service_id: service.id
+                })
+            )
+            .await,
+            Err(AppError::NotFound(_))
+        ));
     }
 
     #[tokio::test]

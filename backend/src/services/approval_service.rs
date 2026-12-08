@@ -1730,6 +1730,7 @@ pub(crate) async fn process_decision_with_access(
         "user_id": &current.user_id,
         "service_id": &current.service_id,
         "execution_proposal": bson::Bson::Null,
+        "supervisor_write": bson::Bson::Null,
     };
     if let Some(binding) = &current.assistant_group {
         filter.extend(doc! {
@@ -7591,6 +7592,152 @@ mod tests {
         assert_eq!(resolution.mode, ApprovalMode::Grant);
         assert_eq!(resolution.primary_owner_user_id, org_user_id);
         assert!(resolution.from_org_policy);
+    }
+
+    #[tokio::test]
+    async fn org_dominant_policy_concrete_camera_rule_matches_templated_spec_operation() {
+        let Some(db) = connect_test_database("appr_svc_org_templated_camera_rule").await else {
+            eprintln!("skipping: no MongoDB");
+            return;
+        };
+        let actor_id = uuid::Uuid::new_v4().to_string();
+        let org_user_id = uuid::Uuid::new_v4().to_string();
+        let service_id = uuid::Uuid::new_v4().to_string();
+
+        db.collection::<User>(USERS)
+            .insert_one(test_user(&org_user_id, UserType::Org))
+            .await
+            .unwrap();
+
+        // Mirrors `nyxid approval set-config <service> --org <org>
+        // --rule 'effect=auto_allow;methods=GET;path=/api/front_door/latest.jpg'
+        // --default-effect require_approval`.
+        let mut org_config =
+            make_service_config(&org_user_id, &service_id, true, ApprovalMode::PerRequest);
+        org_config.rules = vec![ApprovalRule {
+            mandatory_review: false,
+            methods: vec!["GET".into()],
+            resource_pattern: "/api/front_door/latest.jpg".into(),
+            verbs: vec![],
+            effect: ApprovalEffect::AutoAllow,
+            mode: ApprovalMode::PerRequest,
+            api_key_ids: vec![],
+        }];
+        org_config.default_effect = Some(ApprovalEffect::RequireApproval);
+        insert_config(&db, &org_config).await;
+
+        let endpoint = crate::services::mcp_service::McpToolEndpoint {
+            endpoint_id: "spec-op-snapshot".into(),
+            name: "camera_snapshot".into(),
+            description: Some("Fetch latest camera snapshot".into()),
+            method: "GET".into(),
+            path: "/api/{camera}/latest.jpg".into(),
+            parameters: Some(serde_json::json!([{
+                "name": "camera",
+                "in": "path",
+                "required": true,
+                "schema": {"type": "string"}
+            }])),
+            ..Default::default()
+        };
+        let service = crate::services::mcp_service::McpToolService {
+            service_id: service_id.clone(),
+            service_slug: "cameras".into(),
+            service_name: "Cameras".into(),
+            service_category: "custom".into(),
+            description: None,
+            endpoints: vec![endpoint.clone()],
+            durable_endpoint_metadata: Default::default(),
+            source: crate::services::mcp_service::McpToolSource::UserManaged {
+                user_service_id: service_id.clone(),
+                catalog_service_id: None,
+                effective_owner_id: org_user_id.clone(),
+                node_id: None,
+                has_server_credential: true,
+            },
+            executable: true,
+            is_generic_proxy: false,
+            invalid_openapi_contract: false,
+            workspace_destinations_pending: false,
+            recommended_skills: vec![],
+            recommended_skill_refs: None,
+            skills_revision: None,
+            proxy_operation_policy: Some(crate::models::downstream_service::ProxyOperationPolicy {
+                rules: vec![crate::models::downstream_service::ProxyOperationRule {
+                    method: "GET".into(),
+                    path_template: "/api/{camera}/latest.jpg".into(),
+                    ..Default::default()
+                }],
+            }),
+        };
+
+        let allowed_descriptor = crate::services::mcp_service::build_mcp_operation_descriptor(
+            &service,
+            &endpoint,
+            &serde_json::json!({"camera": "front_door"}),
+        )
+        .unwrap();
+        assert_eq!(
+            allowed_descriptor.resource.as_deref(),
+            Some("/api/front_door/latest.jpg")
+        );
+        let allowed = resolve_org_aware_approval(
+            &db,
+            &actor_id,
+            &org_user_id,
+            &service_id,
+            &allowed_descriptor,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(allowed.from_org_policy);
+        assert_eq!(allowed.effect, ApprovalEffect::AutoAllow);
+        assert!(!allowed.required);
+
+        let other_camera_descriptor = crate::services::mcp_service::build_mcp_operation_descriptor(
+            &service,
+            &endpoint,
+            &serde_json::json!({"camera": "back_door"}),
+        )
+        .unwrap();
+        let other = resolve_org_aware_approval(
+            &db,
+            &actor_id,
+            &org_user_id,
+            &service_id,
+            &other_camera_descriptor,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(other.from_org_policy);
+        assert_eq!(other.effect, ApprovalEffect::RequireApproval);
+        assert!(other.required);
+
+        let post_same_camera = crate::services::operation_descriptor::build_mcp_descriptor(
+            "POST",
+            "/api/front_door/latest.jpg",
+            None,
+        );
+        let post = resolve_org_aware_approval(
+            &db,
+            &actor_id,
+            &org_user_id,
+            &service_id,
+            &post_same_camera,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(post.from_org_policy);
+        assert_eq!(post.effect, ApprovalEffect::RequireApproval);
+        assert!(post.required);
+
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]

@@ -5133,6 +5133,8 @@ mod tests {
             "/api/v1/platform-personal-bindings/id",
             "/api/v1/platform-personal-links",
             "/api/v1/platform-personal-links/id/status",
+            "/api/v1/admin/usage/analytics",
+            "/api/v1/admin/usage/analytics/batch",
         ] {
             assert!(delegated_read_denied_path(path), "{path}");
             assert!(!delegated_request_allowed(

@@ -1268,6 +1268,7 @@ async fn post_turn_result_meta_reply_keeps_grant_and_claims_destination_once() {
             meta_grant: Some(grant.clone()),
             text_completeness: None,
             org_origin: None,
+            sender_id: None,
             display_name: None,
             conversation_label: None,
             followed: false,

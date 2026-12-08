@@ -108,6 +108,8 @@ values. They configure the public landing's app and API destinations together;
 both unset hides that section. See [catalog listing and launch](SKILL_TEMPLATES.md#listing-and-launch-fence)
 for origin validation, anonymous fetch bounds, CORS and cache behavior. Add the
 public site's exact origin to the backend's existing `CORS_ALLOWED_ORIGINS`.
+The dev image workflow supplies both build arguments as `https://staging.nyxid.ai`
+for the frontend image; staging serves the app and public catalog API on that origin.
 
 ## Request-bound resource reads
 
@@ -424,6 +426,11 @@ prices with `nyxid admin billing service show <slug>` and
 [native billing reference](../skills/nyxid/references/billing.md).
 
 ## JWT
+
+Access, relay and service-account lifetimes accept integer seconds from 1 to
+86,400. Stateful refresh accepts positive, representable integer seconds. Empty
+variables use defaults and numeric values are trimmed; invalid values fail startup.
+See [Token lifecycle security](SECURITY.md#credential-lifetime-configuration-and-explicit-client-logout).
 
 | Variable | Default | Description |
 |----------|---------|-------------|

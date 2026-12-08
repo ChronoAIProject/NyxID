@@ -918,6 +918,15 @@ pub(crate) async fn prepare(
         .as_ref()
         .and_then(|c| c.supervisor())
         .map(|origin| Box::new(origin.marked.clone()));
+    // Every decision writer must understand the owner-chat fence before an
+    // unmarked request leaves the ordinary approval route.
+    if marked.is_none()
+        && !super::security_readiness_service::serving_report(db, READINESS)
+            .await?
+            .serving_ready
+    {
+        return Ok(None);
+    }
     let binding = Box::new(SupervisorWrite {
         version: if marked.is_some() { 2 } else { 1 },
         marked,
@@ -1016,8 +1025,8 @@ async fn fence_in_session(
     if !matches!((b.version, b.marked.is_some()), (1, false) | (2, true)) {
         return Err(refused());
     }
+    super::security_readiness_service::require_serving(db, READINESS).await?;
     if let Some(marked) = &b.marked {
-        super::security_readiness_service::require_serving(db, READINESS).await?;
         super::execution_permission_dispatch::tasks::fence(db, tx, &marked.task).await?;
     }
     let snapshot = super::execution_permission_dispatch::authority::Snapshot::load(
@@ -1101,6 +1110,7 @@ pub(crate) fn review_text(request: &ApprovalRequest, review: &PreparedReview) ->
 }
 
 pub(crate) async fn confirm_review(db: &Database, request: &ApprovalRequest) -> AppResult<()> {
+    before_review(db, request).await?;
     let b = request.supervisor_write.as_deref().ok_or_else(refused)?;
     if db.collection::<Document>("approval_requests").update_one(doc! {
         "_id":&request.id,"status":"pending","expires_at":{"$gt":bson::DateTime::now()},

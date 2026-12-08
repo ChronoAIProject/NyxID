@@ -271,7 +271,7 @@ fn operation_access_failure(
     request_id: Option<serde_json::Value>,
     error: &crate::errors::AppError,
 ) -> Response {
-    let response = tool_result(request_id, &error.to_string(), true);
+    let response = tool_result(request_id, &error.public_message(), true);
     if matches!(error, crate::errors::AppError::ApiKeyScopeForbidden(_)) {
         guest_service_failure(auth, GuestServiceFailure::GuestOperationDenied, response)
     } else {
@@ -284,7 +284,12 @@ fn concurrency_limited_response(id: Option<serde_json::Value>) -> Response {
     let mut response = rpc_error(
         id,
         -32000,
-        &format!("{} ({}): {error}", error.error_key(), error.error_code()),
+        &format!(
+            "{} ({}): {}",
+            error.error_key(),
+            error.error_code(),
+            error.public_message()
+        ),
     );
     *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
     response.headers_mut().insert(
@@ -298,7 +303,12 @@ fn request_body_too_large_tool_result(
     id: Option<serde_json::Value>,
     error: &crate::errors::AppError,
 ) -> Response {
-    let message = format!("{} ({}): {error}", error.error_key(), error.error_code());
+    let message = format!(
+        "{} ({}): {}",
+        error.error_key(),
+        error.error_code(),
+        error.public_message()
+    );
     tool_result(id, &message, true)
 }
 
@@ -405,6 +415,7 @@ pub(crate) enum ImageNoteDestination {
     App,
     Group { group_id: String },
     Chat { platform: String, threads: usize },
+    ExecutionChannel,
     Trigger { run_id: String },
     TriggerChat { platform: String },
     AppViaTrigger,
@@ -431,6 +442,7 @@ pub(crate) fn image_destination(
                 }
             })
         }
+        PrimaryDestination::ExecutionChannel { .. } => ImageNoteDestination::ExecutionChannel,
         PrimaryDestination::Trigger { run_id } => ImageNoteDestination::Trigger {
             run_id: run_id.clone(),
         },
@@ -445,8 +457,11 @@ pub(crate) fn image_note(
 ) -> String {
     const TAIL: &str = " NyxID shows the image to you after this response when this agent can view images; do not describe its contents before you have seen it.";
     let mut note = match destination {
-        ImageNoteDestination::App | ImageNoteDestination::Group { .. }
-        | ImageNoteDestination::AppViaTrigger | ImageNoteDestination::Trigger { .. } =>
+        ImageNoteDestination::App
+        | ImageNoteDestination::Group { .. }
+        | ImageNoteDestination::ExecutionChannel
+        | ImageNoteDestination::AppViaTrigger
+        | ImageNoteDestination::Trigger { .. } =>
             " NyxID shows this image to the user under your reply in the NyxID app. Do not say it could not be displayed, was sent as base64, or was truncated.".to_owned(),
         ImageNoteDestination::Chat { platform, threads } => {
             let name = crate::services::channel_platform::platform_name(platform);
@@ -503,11 +518,20 @@ pub(crate) async fn resolved_image_destination(
                 destination = ImageNoteDestination::TriggerChat {
                     platform: platform.clone(),
                 };
+            } else if matches!(destination, ImageNoteDestination::ExecutionChannel) {
+                destination = ImageNoteDestination::Chat {
+                    platform: platform.clone(),
+                    threads: 1,
+                };
             }
             (Some(platform), public)
         }
         _ => match &destination {
             ImageNoteDestination::Chat { platform, .. } => (Some(platform.clone()), false),
+            ImageNoteDestination::ExecutionChannel => {
+                destination = ImageNoteDestination::App;
+                (None, false)
+            }
             ImageNoteDestination::Trigger { .. } => {
                 destination = ImageNoteDestination::AppViaTrigger;
                 (None, false)
@@ -1933,17 +1957,11 @@ pub async fn mcp_post(
         }
 
         "notifications/initialized" => {
-            if let Ok(sid) = require_session(&headers) {
-                match state.mcp_sessions.touch(&sid).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return session_not_found(request.id);
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "Failed to persist MCP session activity");
-                        return rpc_error(request.id, -32603, "Internal error");
-                    }
-                }
+            if let Ok(sid) = require_session(&headers)
+                && let Err(response) =
+                    validate_session(&state, &sid, &user_id, request.id.clone()).await
+            {
+                return response;
             }
             StatusCode::ACCEPTED.into_response()
         }
@@ -3835,7 +3853,7 @@ async fn handle_resource_get(
     .await
     {
         Ok(row) => row,
-        Err(error) => return tool_result(request_id, &error.to_string(), true),
+        Err(error) => return tool_result(request_id, &error.public_message(), true),
     };
     let tool_name = row.source.tool_name.clone();
     let mut source_arguments = row.arguments.clone();
@@ -4217,7 +4235,9 @@ fn dispatch_service_tool<'a>(
                 .await
                 {
                     Ok(watch) => Some(watch),
-                    Err(error) => return tool_result(request.id.clone(), &error.to_string(), true),
+                    Err(error) => {
+                        return tool_result(request.id.clone(), &error.public_message(), true);
+                    }
                 }
             } else {
                 None
@@ -4232,7 +4252,7 @@ fn dispatch_service_tool<'a>(
             if let Err(error) =
                 crate::services::assistant_resource_service::require_live(&state.db, chat).await
             {
-                return tool_result(request.id.clone(), &error.to_string(), true);
+                return tool_result(request.id.clone(), &error.public_message(), true);
             }
             prepared.bind_resource(row.source.clone());
         }
@@ -4317,7 +4337,7 @@ fn dispatch_service_tool<'a>(
                 }
                 return tool_failure_with_diagnostic(
                     request.id.clone(),
-                    &format!("Tool execution failed: {e}"),
+                    &format!("Tool execution failed: {}", e.public_message()),
                     diagnostic.as_ref(),
                 );
             }
@@ -4380,7 +4400,7 @@ fn dispatch_service_tool<'a>(
             match result {
                 Ok(content) => (content, false, None),
                 Err(error) => (
-                    vec![serde_json::json!({"type":"text","text":error.to_string()})],
+                    vec![serde_json::json!({"type":"text","text":error.public_message()})],
                     true,
                     Some(crate::models::assistant_conversation::ToolFailure {
                         reason: None,
@@ -4584,7 +4604,7 @@ async fn authorize_mcp_tool_operation(
     .map_err(|e| {
         tool_result(
             request_id.clone(),
-            &format!("Approval check failed: {e}"),
+            &format!("Approval check failed: {}", e.public_message()),
             true,
         )
     })?;
@@ -4636,7 +4656,7 @@ async fn authorize_mcp_operation(
     .map_err(|e| {
         tool_result(
             request_id.clone(),
-            &format!("Approval check failed: {e}"),
+            &format!("Approval check failed: {}", e.public_message()),
             true,
         )
     })?;
@@ -4718,6 +4738,11 @@ async fn authorize_mcp_operation(
     Ok(None)
 }
 
+/// Public MCP result text must never include internal database/crypto details.
+fn approval_wait_error(context: &str, error: AppError) -> String {
+    format!("{context}{}", error.public_message())
+}
+
 async fn wait_for_mcp_approval(
     state: &AppState,
     auth: &McpAuthContext,
@@ -4733,7 +4758,7 @@ async fn wait_for_mcp_approval(
         pending,
     )
     .await
-    .map_err(|e| format!("Approval check failed: {e}"))?;
+    .map_err(|e| approval_wait_error("Approval check failed: ", e))?;
     let timeout_recipient = notify_user_ids
         .first()
         .cloned()
@@ -4745,11 +4770,11 @@ async fn wait_for_mcp_approval(
     {
         notification_service::approval_timeout_secs(&state.db, &timeout_recipient)
             .await
-            .map_err(|e| format!("Approval timeout lookup failed: {e}"))?
+            .map_err(|e| approval_wait_error("Approval timeout lookup failed: ", e))?
     } else {
         notification_service::get_or_create_channel(&state.db, &timeout_recipient)
             .await
-            .map_err(|e| format!("Approval channel lookup failed: {e}"))?
+            .map_err(|e| approval_wait_error("Approval channel lookup failed: ", e))?
             .approval_timeout_secs
     };
     let mut request_operation = approval_service::ApprovalRequestOperation::from_descriptor(
@@ -4776,7 +4801,7 @@ async fn wait_for_mcp_approval(
         timeout_secs,
     )
     .await
-    .map_err(|e| format!("Approval check failed: {e}"))?;
+    .map_err(|e| approval_wait_error("Approval check failed: ", e))?;
     let supervisor = if pending.resolution.from_org_policy {
         None
     } else {
@@ -4874,7 +4899,7 @@ async fn wait_for_mcp_approval(
         &approval_request.approval_mode,
     )
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| approval_wait_error("", error))?;
 
     if let Some(chat) = auth.chat.as_ref() {
         crate::services::assistant_activity_decision::approval(
@@ -5372,7 +5397,7 @@ fn permission_admission_failure(
         );
         tool_result(id, &result.to_string(), true)
     } else {
-        tool_result(id, &error.to_string(), true)
+        tool_result(id, &error.public_message(), true)
     }
 }
 
@@ -6373,7 +6398,9 @@ async fn handle_meta_call_tool(
             .await
             {
                 Ok(watch) => Some(watch),
-                Err(error) => return tool_result(request_id.clone(), &error.to_string(), true),
+                Err(error) => {
+                    return tool_result(request_id.clone(), &error.public_message(), true);
+                }
             }
         } else {
             None
@@ -6458,7 +6485,7 @@ async fn handle_meta_call_tool(
             }
             return tool_failure_with_diagnostic(
                 request_id,
-                &format!("Tool execution failed: {e}"),
+                &format!("Tool execution failed: {}", e.public_message()),
                 diagnostic.as_ref(),
             );
         }
@@ -6864,7 +6891,7 @@ async fn unavailable_tool_result(
         .await
         .ok()?;
     Some(tool_result(request_id, &serde_json::json!({
-        "error": error.error_key(), "error_code": error.error_code(), "message": error.to_string(),
+        "error": error.error_key(), "error_code": error.error_code(), "message": error.public_message(),
     }).to_string(), true))
 }
 
@@ -7192,7 +7219,7 @@ async fn handle_meta_connect(
     }
     let catalog = match resolved {
         Some(Ok(catalog)) => Some(catalog),
-        Some(Err(error)) => return tool_result(request_id, &error.to_string(), true),
+        Some(Err(error)) => return tool_result(request_id, &error.public_message(), true),
         None => None,
     };
     let service_id = match catalog.as_ref() {
@@ -7223,7 +7250,7 @@ async fn handle_meta_connect(
     let credential_label = arguments.get("credential_label").and_then(|l| l.as_str());
     let scopes = match mcp_service::parse_connect_scopes(arguments.get("scopes")) {
         Ok(scopes) => scopes,
-        Err(error) => return tool_result(request_id, &error.to_string(), true),
+        Err(error) => return tool_result(request_id, &error.public_message(), true),
     };
 
     if credential.is_none_or(|value| value.trim().is_empty()) {
@@ -7644,7 +7671,7 @@ async fn handle_mcp_ssh_exec(
         .await
         {
             Ok(row) => row,
-            Err(error) => return tool_result(request_id, &error.to_string(), true),
+            Err(error) => return tool_result(request_id, &error.public_message(), true),
         }
     } else {
         let id = match resolve_ssh_service_id(&state.db, &auth.user_id, service_ref).await {
@@ -7663,7 +7690,13 @@ async fn handle_mcp_ssh_exec(
     // Get SSH config
     let ssh_svc = match ssh_service::get_ssh_service(&state.db, &service_id).await {
         Ok(svc) => svc,
-        Err(e) => return tool_result(request_id, &format!("SSH service error: {e}"), true),
+        Err(e) => {
+            return tool_result(
+                request_id,
+                &format!("SSH service error: {}", e.public_message()),
+                true,
+            );
+        }
     };
 
     if auth.chat.is_some()
@@ -7718,7 +7751,13 @@ async fn handle_mcp_ssh_exec(
 
     let service = match fetch_service(state, &service_id).await {
         Ok(service) => service,
-        Err(e) => return tool_result(request_id, &format!("SSH service error: {e}"), true),
+        Err(e) => {
+            return tool_result(
+                request_id,
+                &format!("SSH service error: {}", e.public_message()),
+                true,
+            );
+        }
     };
     let operation = operation_descriptor::build_ssh_descriptor(
         operation_descriptor::SshOperationKind::Exec,
@@ -7754,12 +7793,12 @@ async fn handle_mcp_ssh_exec(
     };
 
     if let Err(error) = super::ssh_exec::check_dangerous_command(command) {
-        return tool_result(request_id, &error.to_string(), true);
+        return tool_result(request_id, &error.public_message(), true);
     }
     let decision=match crate::services::assistant_native_execution::ssh_gate(state,auth.chat.as_ref(),&connection,&ssh_svc,
         &serde_json::json!({"command":command,"principal":resolved_principal,"timeout_secs":timeout_secs,
             "acknowledgement_id":arguments.get("acknowledgement_id")})).await {
-        Ok(value)=>value,Err(error)=>return tool_result(request_id,&error.to_string(),true),
+        Ok(value)=>value,Err(error)=>return tool_result(request_id,&error.public_message(),true),
     };
     if let Some(refusal) = decision.refusal {
         return tool_result(request_id, &refusal.to_string(), true);
@@ -7828,7 +7867,11 @@ async fn handle_mcp_ssh_exec(
         Err(crate::errors::AppError::ServiceConcurrencyLimited) => {
             return concurrency_limited_response(request_id);
         }
-        Err(e) => tool_result(request_id, &format!("SSH exec failed: {e}"), true),
+        Err(e) => tool_result(
+            request_id,
+            &format!("SSH exec failed: {}", e.public_message()),
+            true,
+        ),
     };
     match concurrency {
         Some(lease) => lease.hold_response(response),
@@ -7951,7 +7994,7 @@ async fn resolve_ssh_service_id(
         let user_service =
             user_service_service::find_by_catalog_service_id(db, user_id, service_ref)
                 .await
-                .map_err(|e| format!("Database error: {e}"))?
+                .map_err(|e| format!("Service lookup failed: {}", e.public_message()))?
                 .ok_or_else(|| format!("SSH service not found: {service_ref}"))?;
 
         if user_service.service_type != "ssh" {
@@ -7963,7 +8006,7 @@ async fn resolve_ssh_service_id(
 
     let service = user_service_service::find_by_slug(db, user_id, service_ref)
         .await
-        .map_err(|e| format!("Database error: {e}"))?
+        .map_err(|e| format!("Service lookup failed: {}", e.public_message()))?
         .ok_or_else(|| format!("SSH service not found: {service_ref}"))?;
 
     if service.service_type != "ssh" {
@@ -8136,7 +8179,7 @@ async fn execute_ssh_command_internal(
                         error = %error,
                         "MCP SSH exec node signing secret resolution failed"
                     );
-                    last_error = Some(format!("Signing secret error: {error}"));
+                    last_error = Some(format!("Signing secret error: {}", error.public_message()));
                     continue;
                 }
             }
@@ -8276,6 +8319,159 @@ async fn execute_ssh_command_internal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::AppError;
+
+    #[tokio::test]
+    async fn initialized_notification_cannot_touch_another_users_session() {
+        use axum::extract::ConnectInfo;
+        use tower::ServiceExt;
+        let db = crate::test_utils::connect_transaction_test_database("casa_mcp_touch_owner").await;
+        let mut state = crate::test_utils::test_app_state(db.clone());
+        state.mcp_sessions = std::sync::Arc::new(
+            crate::models::mcp_session::McpSessionStore::with_db(db.clone()),
+        );
+        let owner = uuid::Uuid::new_v4().to_string();
+        let stranger = uuid::Uuid::new_v4().to_string();
+        db.collection::<User>(USERS)
+            .insert_many([
+                crate::test_utils::test_user(&owner, crate::models::user::UserType::Person),
+                crate::test_utils::test_user(&stranger, crate::models::user::UserType::Person),
+            ])
+            .await
+            .unwrap();
+        let login = crate::services::token_service::create_session_and_issue_tokens(
+            &db,
+            &state.config,
+            &state.jwt_keys,
+            &owner,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let other = crate::services::token_service::create_session_and_issue_tokens(
+            &db,
+            &state.config,
+            &state.jwt_keys,
+            &stranger,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let sid = state
+            .mcp_sessions
+            .create_with_parent_session(&owner, true, true, Some(&login.session_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let records =
+            db.collection::<bson::Document>(crate::models::mcp_session::MCP_SESSION_COLLECTION);
+        let earlier =
+            bson::DateTime::from_chrono(chrono::Utc::now() + chrono::Duration::seconds(60));
+        records
+            .update_one(
+                doc! {"user_id":&owner},
+                doc! {"$set":{"expires_at":earlier}},
+            )
+            .await
+            .unwrap();
+        for (token, allowed) in [(&other.access_token, false), (&login.access_token, true)] {
+            let (_, router) = crate::routes::build_router_with_state(state.clone());
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("mcp-session-id", &sid)
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                ))
+                .unwrap();
+            request.extensions_mut().insert(ConnectInfo(
+                "127.0.0.1:41000".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            let response = router
+                .with_state(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status() == StatusCode::ACCEPTED, allowed);
+            let row = records
+                .find_one(doc! {"user_id":&owner})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(*row.get_datetime("expires_at").unwrap() > earlier, allowed);
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_crypto_and_database_details_are_hidden_from_tool_results() {
+        use axum::body::to_bytes;
+        for error in [
+            AppError::Internal("AES decryption failed: CASA_SECRET".into()),
+            AppError::DatabaseError(mongodb::error::Error::custom(
+                "CASA_SECRET database detail".to_owned(),
+            )),
+        ] {
+            let response = tool_result(Some(serde_json::json!(1)), &error.public_message(), true);
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(text.contains("An internal error occurred"), "{text}");
+            assert!(
+                !text.contains("CASA_SECRET")
+                    && !text.contains("AES")
+                    && !text.contains("database detail")
+            );
+            assert!(
+                error.to_string().contains("CASA_SECRET"),
+                "protected diagnostic remains available"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_wait_surfaces_redact_internal_errors_in_mcp_results() {
+        // Recipient and ConnectedWait failures share the check context; timeout,
+        // channel and post-decision checks use their own public result surfaces.
+        for context in [
+            "Approval check failed: ",
+            "Approval timeout lookup failed: ",
+            "Approval channel lookup failed: ",
+            "Approval check failed: ",
+            "",
+        ] {
+            for error in [
+                AppError::DatabaseError(mongodb::error::Error::custom(
+                    "mongodb://user:SECRET_SENTINEL@internal-host token=SECRET_SENTINEL".to_owned(),
+                )),
+                AppError::Internal("AES transport SECRET_SENTINEL".into()),
+            ] {
+                let response = tool_result(
+                    Some(serde_json::json!("approval-wait")),
+                    &approval_wait_error(context, error),
+                    true,
+                );
+                let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(result["result"]["isError"], true);
+                assert_eq!(result["id"], "approval-wait");
+                let text = result["result"]["content"][0]["text"].as_str().unwrap();
+                assert_eq!(text, format!("{context}An internal error occurred"));
+                assert!(!text.contains("SECRET_SENTINEL") && !text.contains("internal-host"));
+            }
+        }
+        assert_eq!(
+            approval_wait_error(
+                "Approval check failed: ",
+                AppError::Forbidden("Review denied".into())
+            ),
+            "Approval check failed: Forbidden: Review denied",
+        );
+    }
 
     #[test]
     fn guest_turns_cannot_use_invocation_diagnostics() {

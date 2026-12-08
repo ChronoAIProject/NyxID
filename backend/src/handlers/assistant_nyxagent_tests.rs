@@ -3186,6 +3186,122 @@ async fn approval_wait_2705_history_surfaces_every_linked_proxy_card() {
     assert_eq!(approvals[0]["summary"], "GET /user");
     assert_eq!(approvals[0]["approval_mode"], "per_request");
     assert_eq!(approvals[0]["agent_key_prefix"], key.key_prefix);
+    assert!(
+        approvals[0]["presentation"]["operation"]
+            .as_str()
+            .is_some_and(|op| !op.is_empty() && !op.contains("/user")),
+        "expected plain-language GitHub operation presentation: {}",
+        approvals[0]
+    );
+    assert_eq!(approvals[0]["presentation"]["raw_request"], "GET /user");
+    server.abort();
+}
+
+#[tokio::test]
+async fn history_returns_plain_language_presentation_for_sheets_approval() {
+    use crate::models::{
+        approval_request::{ApprovalRequest, COLLECTION_NAME as APPROVALS},
+        service_approval_config::ApprovalMode,
+    };
+    let (state, _, server) = setup(None, Duration::ZERO).await;
+    let row = engine::begin_turn(
+        &state.db,
+        OWNER,
+        &engine::TurnRequest {
+            acknowledgement_id: None,
+            retry_of: None,
+            attachment_ids: Vec::new(),
+            agent_id: None,
+            conversation_id: None,
+            text: "update expense sheet".into(),
+            model: None,
+            access_mode: None,
+        },
+        &state.encryption_keys,
+    )
+    .await
+    .unwrap();
+    let key =
+        crate::services::key_service::get_api_key(&state.db, OWNER, &row.credential_api_key_id)
+            .await
+            .unwrap();
+    let raw = "PUT /v4/spreadsheets/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/values/%27%E8%B4%B9%E7%94%A8%27%21L5%3AP5";
+    let sheet_req = ApprovalRequest {
+        fresh_decision: false,
+        caller_api_key_id: None,
+        approval_protocol: None,
+        grant_expiry_days_snapshot: None,
+        org_policy: None,
+        activity_outcome: None,
+        activity_execution: None,
+        execution_proposal: None,
+        supervisor_write: None,
+        assistant_group: None,
+        id: uuid::Uuid::new_v4().to_string(),
+        user_id: OWNER.to_string(),
+        service_id: uuid::Uuid::new_v4().to_string(),
+        service_name: "Google Drive".to_string(),
+        service_slug: "google-drive".to_string(),
+        requester_type: "user".to_string(),
+        requester_id: OWNER.to_string(),
+        requester_label: Some(key.name.clone()),
+        operation_summary: format!("proxy:{raw}"),
+        action_description: Some(raw.to_string()),
+        http_method: Some("PUT".to_string()),
+        resource: Some(
+            "/v4/spreadsheets/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/values/%27%E8%B4%B9%E7%94%A8%27%21L5%3AP5"
+                .to_string(),
+        ),
+        verb: Some("write".to_string()),
+        grant_scope: None,
+        tool_name: None,
+        tool_call_id: None,
+        tool_arguments: None,
+        is_destructive: None,
+        approval_mode: ApprovalMode::PerRequest,
+        status: "approved".to_string(),
+        idempotency_key: uuid::Uuid::new_v4().to_string(),
+        notification_channel: None,
+        telegram_message_id: None,
+        telegram_chat_id: None,
+        expires_at: Utc::now() + chrono::Duration::minutes(5),
+        decided_at: Some(Utc::now()),
+        decision_channel: Some("web".to_string()),
+        decision_idempotency_key: None,
+        notify_user_ids: vec![OWNER.to_string()],
+        from_org_policy: false,
+        exact_service: None,
+        created_at: Utc::now(),
+    };
+    state
+        .db
+        .collection::<ApprovalRequest>(APPROVALS)
+        .insert_one(&sheet_req)
+        .await
+        .unwrap();
+
+    let Json(page) = history(
+        State(state),
+        test_auth_user(OWNER),
+        Path(row.id),
+        Query(HistoryQuery::default()),
+    )
+    .await
+    .unwrap();
+    let history_json = serde_json::to_value(&page.approval_history).unwrap();
+    let entry = history_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|card| card["id"] == sheet_req.id)
+        .expect("sheets approval in history");
+    assert_eq!(entry["summary"], raw);
+    assert_eq!(
+        entry["presentation"]["operation"],
+        "Write values to an A1 or named range, replacing existing cells"
+    );
+    assert_eq!(entry["presentation"]["target"], "'费用'!L5:P5");
+    assert_eq!(entry["presentation"]["raw_request"], raw);
     server.abort();
 }
 
@@ -3233,6 +3349,7 @@ async fn cards_decided_during_a_turn_are_reported_to_the_next_turn_exactly_once(
         requester_agent_id: None,
         confirmation: None,
         authored_skill: None,
+        automation_update: None,
         voice_request_id: None,
         continuation_receipt_id: None,
         skill_selection: None,

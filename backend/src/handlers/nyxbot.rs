@@ -1041,7 +1041,7 @@ async fn connect_gateway(
         Ok(response) if response.status == 200 => {
             if row.gateway_source.is_some()
                 && (!chats::gateway_policy_acknowledged(&response.body, &update)
-                    || crate::services::nyxbot_gateway_policy::next_version(
+                    || crate::services::nyxbot_gateway_policy::committed_version(
                         &response.body,
                         version,
                     )
@@ -1605,7 +1605,7 @@ async fn move_to_gateway(state: &AppState, row: &NyxbotChannel) -> Result<(), &'
         Ok(response) if response.status == 200 => {
             if next.gateway_source.is_some()
                 && (!chats::gateway_policy_acknowledged(&response.body, &update)
-                    || crate::services::nyxbot_gateway_policy::next_version(
+                    || crate::services::nyxbot_gateway_policy::committed_version(
                         &response.body,
                         version,
                     )
@@ -2748,7 +2748,10 @@ async fn channel_listing(state: &AppState, owner: &str, with_readiness: bool) ->
                 });
                 value["delivery_error"] = json!(intake.code);
                 value["delivery_reason"] = json!(advice.text);
-                if row.transport == "direct" {
+                if row.transport == "direct"
+                    && row.gateway_native_activation.as_deref()
+                        != Some(crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED)
+                {
                     value["gateway_fallback_reason"] = json!(
                         "NyxID relay selected; intake is not confirmed. Check channel health."
                     );
@@ -3962,16 +3965,33 @@ async fn start_chat_turn(
         }
     }
     let original_bytes = sender.truncated_original_bytes.unwrap_or(text.len());
-    let unnamed = (!private && guest && sender.display_name.is_none())
+    let attribution_name = sender.display_name.and_then(chats::plain_name);
+    let unnamed = (!private && guest && attribution_name.is_none())
         .then(|| chats::unnamed_sender(&row.platform, sender.id));
-    let attributed = (!private)
-        .then(|| chats::attributed(sender.display_name.or(unnamed.as_deref()), text, guest));
+    let attributed = (!private).then(|| {
+        chats::attributed(
+            attribution_name.as_deref().or(unnamed.as_deref()),
+            text,
+            guest,
+        )
+    });
     let (message, completeness) = crate::services::channel_turn_context::bounded_message(
         attributed.as_deref().unwrap_or(text),
         engine::MAX_MESSAGE_CHARS,
         original_bytes,
         sender.truncated_original_bytes.is_some(),
     );
+    let sender_id = (sender.owner_eligible
+        || sender.kind != crate::models::channel_thread::ThreadSenderKind::Human
+        || sender.id != "custom-event")
+        .then(|| {
+            crate::services::channel_turn_context::sender_identity(
+                &row.platform,
+                &row.channel_bot_id,
+                sender.id,
+            )
+        })
+        .flatten();
     let mut source_context = crate::models::assistant_conversation::ChannelTurnContext {
         source_message: sender.source_message.clone(),
         source_attachment_ids: Vec::new(),
@@ -3979,14 +3999,13 @@ async fn start_chat_turn(
         text_completeness: Some(completeness),
         channel_guest: channel_guest.clone(),
         org_origin: execution.is_some().then(|| Box::new(origin.clone())),
+        sender_id,
         source_event_id: event_key.to_owned(),
         channel_id: row.id.clone(),
         channel_bot_id: row.channel_bot_id.clone(),
         conversation_kind: chats::chat_kind(chat.kind.as_deref().unwrap_or("group")).into(),
         followed: origin.thread.is_some(),
-        display_name: sender
-            .display_name
-            .map(crate::services::channel_turn_context::display),
+        display_name: sender.display_name.and_then(chats::clean_title),
         conversation_label: chat
             .title
             .as_deref()
@@ -6405,6 +6424,7 @@ async fn dispatch_relay_response(
         .to_owned();
     let display = activity["actor"]["display_name"]
         .as_str()
+        .filter(|name| !name.trim().is_empty())
         .map(str::to_owned);
     let sender_kind = match activity["actor"]["kind"].as_str() {
         Some("human") => crate::models::channel_thread::ThreadSenderKind::Human,
@@ -6809,12 +6829,16 @@ async fn gateway_inbound_inner(
     } else {
         None
     };
+    let display_name = native_evidence
+        .as_ref()
+        .and_then(|evidence| evidence.sender_display_name.as_deref())
+        .or_else(|| sender.display_name.filter(|name| !name.trim().is_empty()));
     if let Some(evidence) = &native_evidence
         && let Some(message) = evidence.source_message.as_deref()
         && let Some(result) = Box::pin(thread_follow::inbound_impl(
             state,
             row,
-            &json!({"conversation":{"type":kind}}),
+            &json!({"conversation":{"type":kind},"sender":{"display_name":display_name}}),
             message,
             text,
             None,
@@ -6874,7 +6898,7 @@ async fn gateway_inbound_inner(
                 thread_id: thread_id.map(str::to_owned),
                 owner: human && row.owner_sender_ids.iter().any(|id| id == sender.id),
                 title: (kind == "private")
-                    .then(|| chats::private_title(row, sender.id, sender.display_name)),
+                    .then(|| chats::private_title(row, sender.id, display_name)),
             },
             None,
             relay_message_id.as_deref(),
@@ -6954,6 +6978,7 @@ async fn gateway_inbound_inner(
         )
     };
     let mut sender = sender.clone();
+    sender.display_name = display_name;
     sender.source_message = if activity["source"]["type"] == "nyxid_relay"
         && activity["source"]["route_id"].as_str() == row.route_id.as_deref()
         && activity["source"]["platform"]

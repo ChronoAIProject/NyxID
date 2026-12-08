@@ -55,10 +55,22 @@ pub const STOP_SETTLEMENT_GRACE_SECS: u64 = 5;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrimaryDestination {
     App,
-    Group { group_id: String },
-    ChannelEvent { origin: ChannelOrigin },
-    ChatUpdate { origins: Vec<ChannelOrigin> },
-    Trigger { run_id: String },
+    Group {
+        group_id: String,
+    },
+    ChannelEvent {
+        origin: ChannelOrigin,
+    },
+    ChatUpdate {
+        origins: Vec<ChannelOrigin>,
+    },
+    ExecutionChannel {
+        channel_id: String,
+        thread_id: String,
+    },
+    Trigger {
+        run_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +81,7 @@ pub struct AnswerRouting {
 
 pub fn answer_routing(row: &AssistantConversation, turn: &ActiveTurn) -> AnswerRouting {
     answer_routing_parts(
+        &row.id,
         row.collaboration
             .as_ref()
             .map(|b| b.group_id.as_str())
@@ -80,6 +93,7 @@ pub fn answer_routing(row: &AssistantConversation, turn: &ActiveTurn) -> AnswerR
 }
 
 fn answer_routing_parts(
+    conversation_id: &str,
     group_id: Option<&str>,
     channel: Option<&ChannelOrigin>,
     reply_channel: Option<&ChannelOrigin>,
@@ -97,6 +111,19 @@ fn answer_routing_parts(
         }
     } else if let Some(run_id) = turn.trigger_run_id.clone() {
         PrimaryDestination::Trigger { run_id }
+    } else if turn.report_to.is_none()
+        && let Some(source) = turn
+            .execution_task
+            .as_ref()
+            .and_then(|task| task.channel_source.as_ref())
+            .filter(|source| {
+                source.original_turn_id != turn.turn_id && source.conversation_id == conversation_id
+            })
+    {
+        PrimaryDestination::ExecutionChannel {
+            channel_id: source.channel_id.clone(),
+            thread_id: source.thread_id.clone(),
+        }
     } else if matches!(turn.origin, TurnOrigin::Channel) {
         turn.asked_from
             .clone()
@@ -178,6 +205,29 @@ pub async fn image_chat(
             .find_one(doc! {"channel_id": &origin.nyxbot_channel_id, "partition": &origin.partition, "user_id": owner})
             .await?;
         (origin.platform.clone(), thread)
+    } else if let PrimaryDestination::ExecutionChannel {
+        channel_id,
+        thread_id,
+    } = primary
+    {
+        let Some(channel) = db
+            .collection::<NyxbotChannel>(CHANNELS)
+            .find_one(doc! {"_id": channel_id, "user_id": owner})
+            .await?
+        else {
+            return Ok(None);
+        };
+        let thread = db
+            .collection::<NyxbotThread>(THREADS)
+            .find_one(doc! {"_id": thread_id, "channel_id": channel_id, "user_id": owner})
+            .await?;
+        let public = channel.gateway_source.is_some()
+            || (channel.platform == "x"
+                && thread
+                    .as_ref()
+                    .and_then(|thread| thread.platform_chat_id.as_deref())
+                    .is_some_and(super::channel_adapters::x::is_public_conversation));
+        return Ok(Some((channel.platform, public)));
     } else if let PrimaryDestination::Trigger { run_id } = primary {
         let Some(run) = db
             .collection::<TriggerRun>(RUNS)
@@ -696,6 +746,17 @@ pub fn channel_note(row: &AssistantConversation) -> String {
             applies their answer. When a result has review_url instead of confirm_phrase, send \
             review_url as a full URL so the owner can review all files in NyxID; chat replies cannot approve it. Images your tools return are sent to this chat by NyxID as image messages before your reply when the platform supports them (the tool result says so); never paste base64 and never claim an image is visible unless the tool result says NyxID sends it."
         ));
+    } else if matches!(routing.primary, PrimaryDestination::ExecutionChannel { .. }) {
+        prompt.push_str(
+            "\n\nThe user is reading this reply in their original chat app. Replies are delivered as \
+            plain text messages: keep them short, avoid tables and wide code blocks, and \
+            never paste secrets. The user cannot see NyxID's cards or buttons here: give every \
+            link (connect links, setup links) as a full URL in your text, and only when a tool result \
+            includes acknowledgement_required and confirm_phrase ask them to reply with its \
+            confirm_phrase (for example \"yes 4821\") or \"no\" with the same code; NyxID \
+            applies their answer. When a result has review_url instead of confirm_phrase, send \
+            review_url as a full URL so the owner can review all files in NyxID; chat replies cannot approve it. Images your tools return are sent to this chat by NyxID as image messages before your reply when the platform supports them (the tool result says so); never paste base64 and never claim an image is visible unless the tool result says NyxID sends it.",
+        );
     } else if let Some(channel) = row.channel.as_ref()
         && matches!(routing.primary, PrimaryDestination::App)
     {
@@ -6725,6 +6786,7 @@ pub struct ChatApproval {
     pub service_slug: String,
     pub service_name: String,
     pub summary: String,
+    pub presentation: Option<super::approval_presentation::ApprovalPresentation>,
     pub approval_mode: crate::models::service_approval_config::ApprovalMode,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -6841,14 +6903,19 @@ async fn chat_approvals(
         }
         rows.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
     }
+    let mut presentations = super::approval_presentation::present_requests(db, &rows).await;
     Ok(rows
         .into_iter()
-        .map(|row| chat_approval(row, &key.key_prefix))
+        .map(|row| {
+            let presentation = presentations.remove(&row.id);
+            chat_approval(row, &key.key_prefix, presentation)
+        })
         .collect())
 }
 fn chat_approval(
     row: crate::models::approval_request::ApprovalRequest,
     key_prefix: &str,
+    presentation: Option<super::approval_presentation::ApprovalPresentation>,
 ) -> ChatApproval {
     let proposal = super::execution_permission_dispatch::proposals::view(&row);
     ChatApproval {
@@ -6863,6 +6930,7 @@ fn chat_approval(
         service_slug: row.service_slug,
         service_name: row.service_name,
         summary: row.action_description.unwrap_or(row.operation_summary),
+        presentation,
         approval_mode: row.approval_mode,
         created_at: row.created_at,
         expires_at: row.expires_at,
@@ -6880,7 +6948,8 @@ pub(crate) async fn include_execution_card(
         return Ok(());
     }
     if let Some(row)=db.collection::<crate::models::approval_request::ApprovalRequest>("approval_requests").find_one(super::execution_permission_dispatch::proposals::v3::source_selector(doc!{"_id":id,"user_id":actor,"execution_proposal.v1.conversation_id":&conversation.id,"execution_proposal.v1.key_id":&conversation.credential_api_key_id})).await? {
-        rows.push(chat_approval(row,""));
+        let presentation = super::approval_presentation::present_request(db, &row).await;
+        rows.push(chat_approval(row, "", presentation));
     }
     Ok(())
 }
@@ -7100,6 +7169,7 @@ pub async fn attach_routed_image(
     };
     let turn_id = claimed.active_turn.turn_id.clone();
     let routing = answer_routing_parts(
+        conversation_id,
         claimed.group_id.as_deref(),
         claimed.channel.as_ref(),
         claimed.reply_channel.as_ref(),
@@ -7325,6 +7395,7 @@ pub(crate) async fn attach_resource_image(
                 Ok(AttachedImage {
                     attachment,
                     routing: answer_routing_parts(
+                        &chat.conversation_id,
                         claimed.group_id.as_deref(),
                         claimed.channel.as_ref(),
                         claimed.reply_channel.as_ref(),

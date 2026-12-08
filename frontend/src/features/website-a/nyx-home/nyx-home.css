@@ -372,7 +372,16 @@ html.lenis,html.lenis body{height:auto}
 
 /* desktop: the box also starts at the very top of the section (--art-top is the lead-in's height), so the picture can
    carry on upward and blend into the section above */
-@media (min-width:901px){.nyx-home .close{--art-top:var(--fade)}}
+/* desktop: the picture fades on into the footer (--art-extra, a plain px value: the script reads it as a number).
+   The section reaches that far down behind the footer's top (padding), and pulls the footer back up over it by the
+   same amount (negative margin), so the footer does not move. The footer's top is see-through for that stretch, so
+   her last dots and this section's floor show through it, under the footer's divider line; the footer's logo and
+   links start lower than that, so nothing is drawn behind them. The script keeps her size and place as they were
+   (it leaves --art-extra out of both) and uses the stretch only for her bottom fade. */
+@media (min-width:901px){
+  .nyx-home .close{--art-top:var(--fade);--art-extra:56px;padding-bottom:var(--art-extra);margin-bottom:calc(-1 * var(--art-extra))}
+  .nyx-home .public-footer{background:linear-gradient(to bottom,transparent 0,var(--site-footer) 56px)}
+}
 .nyx-home .close-art{position:absolute;left:0;right:0;top:calc(var(--fade) - var(--art-top,0px));bottom:calc(var(--foot-space) - var(--art-extra,0px));pointer-events:none;
   /* faded at the top as well as the bottom: the larger painting and its halo reach past the box, and a hard cut there would show as a line */
   -webkit-mask-image:linear-gradient(transparent 0,#000 9%,#000 94%,transparent 100%);mask-image:linear-gradient(transparent 0,#000 9%,#000 94%,transparent 100%)}
@@ -382,26 +391,22 @@ html.lenis,html.lenis body{height:auto}
    its end. The fade runs over exactly those two stretches (--top-fade): nothing at the section's very top, everything
    at the line where the top of the screen sits at the end of the page. So while you scroll in, the picture rises out
    of the section above over a long soft edge, and at the end of the page it is whole right up to the top of the screen. */
-@media (min-width:901px){.nyx-home .close-art{--top-fade:calc(var(--art-top,0px) + var(--art-extra,0px));
+/* (desktop: the box ends at the section's own bottom, which already includes the stretch behind the footer; the top
+   fade stays the lead-in's height alone, as it was before that stretch was added) */
+@media (min-width:901px){.nyx-home .close-art{bottom:var(--foot-space);--top-fade:var(--art-top,0px);
   -webkit-mask-image:linear-gradient(to bottom,transparent 0,rgb(0 0 0 / .1) calc(var(--top-fade)*.25),rgb(0 0 0 / .5) calc(var(--top-fade)*.5),rgb(0 0 0 / .9) calc(var(--top-fade)*.75),#000 var(--top-fade),#000 calc(100% - 64px),transparent 100%);
   mask-image:linear-gradient(to bottom,transparent 0,rgb(0 0 0 / .1) calc(var(--top-fade)*.25),rgb(0 0 0 / .5) calc(var(--top-fade)*.5),rgb(0 0 0 / .9) calc(var(--top-fade)*.75),#000 var(--top-fade),#000 calc(100% - 64px),transparent 100%)}}
-/* the halo: a soft band of the painting's own edge colour behind the canvas, clear in the oval's middle, strongest just
-   inside its rim (66% of the gradient is 0.86 of the oval's radius) and gone by 1.3 radii.
-   Where the dots thin out toward the rim the halo takes over, so the painting melts into the ground with no outline.
-   It is a background only: the image and its dots are untouched. The script places it (--hx --hy --hw --hh); it is the
-   canvas's own background, so it fades in with the dots. */
 /* desktop, night: the panel's ground. The picture fills a rectangle, but at night the dark parts of the painting are
    tiny dots on a black page, so the rectangle could not be seen and the picture's edge looked like whatever bright
    patch happened to be nearest. This is one even tint of the painting's own edge colour (--halo at --ga) under the
    dots, across the whole rectangle. It is solid from the left up to --fs, then fades to nothing over --fw, on a
    straight vertical line; the script sets both (the same line the dots fade on). On a phone the script sets no --fw,
-   so there is no ground there and the oval's halo is used instead. */
-.nyx-home .close-art canvas{--halo:88 88 66;--ha:.15;--ga:.2;
+   so there is no ground there. */
+.nyx-home .close-art canvas{--halo:88 88 66;--ga:.2;
   background:
-    linear-gradient(to right,rgb(var(--halo) / var(--ga)) var(--fs,0px),rgb(var(--halo) / calc(var(--ga)*.84)) calc(var(--fs,0px) + var(--fw,0px)*.25),rgb(var(--halo) / calc(var(--ga)*.5)) calc(var(--fs,0px) + var(--fw,0px)*.5),rgb(var(--halo) / calc(var(--ga)*.16)) calc(var(--fs,0px) + var(--fw,0px)*.75),transparent calc(var(--fs,0px) + var(--fw,0px))),
-    radial-gradient(ellipse var(--hw,0px) var(--hh,0px) at var(--hx,50%) var(--hy,50%),transparent 38%,rgb(var(--halo) / var(--ha)) 66%,rgb(var(--halo) / calc(var(--ha)*.45)) 82%,transparent 100%)}
+    linear-gradient(to right,rgb(var(--halo) / var(--ga)) var(--fs,0px),rgb(var(--halo) / calc(var(--ga)*.84)) calc(var(--fs,0px) + var(--fw,0px)*.25),rgb(var(--halo) / calc(var(--ga)*.5)) calc(var(--fs,0px) + var(--fw,0px)*.5),rgb(var(--halo) / calc(var(--ga)*.16)) calc(var(--fs,0px) + var(--fw,0px)*.75),transparent calc(var(--fs,0px) + var(--fw,0px)))}
 /* day: no halo, no ground and no glow of any kind. The section keeps one flat background colour (see --close-bg for the light theme). */
-.nyx-home[data-theme="light"] .close-art canvas{--ha:0;--ga:0}
+.nyx-home[data-theme="light"] .close-art canvas{--ga:0}
 /* hidden until the script reveals it: the whole canvas fades in as you scroll into the section (the script sets its
    opacity), while the dots swell from nothing. There is no moving edge and no line anywhere in the reveal.
    The mask is the picture's bottom edge on a desktop: dots and ground fade out together between --bs and --be, on a
@@ -509,9 +514,23 @@ html.lenis,html.lenis body{height:auto}
   .nyx-home .slot--wait{padding-bottom:8px}
   .nyx-home .slot-act button{height:34px}
 }
-/* phone and tablet: the painting sits above the closing line, not behind it, so the words stay readable */
+/* phone and tablet: the painting is the closing section's background. It starts 40px below the Solutions bar and
+   fills the height down to the headline (--pic-h: 1.62 screen widths, at most one screen less 200px), so it is wider
+   than a phone and its sky runs off both sides. Its top melts into the page through a veil: the dots stay whole and
+   the box's mask thins them from nothing to full over 210px in eased steps, over the section's own 210px lead-in
+   (--fade). Behind the headline the section's colour (--wash) lies over the painting so the words read. The script
+   sizes and places her from the headline's position (see nyxDots). */
 @media (max-width:900px){
-  .nyx-home .close-art{bottom:auto;height:calc(100svh - 310px)} /* one screen minus the room the headline and buttons take; measured from the top, so the footer's height cannot push it into the words */
+  .nyx-home .jobs{padding-bottom:40px}
+  .nyx-home .close{--fade:210px;--pic-h:min(100vw * 1.62,100svh - 200px);--wash:var(--close-bg);padding-top:40px}
+  .nyx-home[data-theme="dark"] .close{--wash:var(--paper)} /* at night the close has no colour of its own (--close-bg is transparent) */
+  .nyx-home .close-in{min-height:0;padding-top:var(--pic-h)}
+  .nyx-home .close-art{top:0;bottom:0;
+    -webkit-mask-image:linear-gradient(to bottom,transparent 0,rgb(0 0 0 / .08) 30px,rgb(0 0 0 / .3) 75px,rgb(0 0 0 / .56) 120px,rgb(0 0 0 / .8) 165px,rgb(0 0 0 / .94) 195px,#000 210px);
+    mask-image:linear-gradient(to bottom,transparent 0,rgb(0 0 0 / .08) 30px,rgb(0 0 0 / .3) 75px,rgb(0 0 0 / .56) 120px,rgb(0 0 0 / .8) 165px,rgb(0 0 0 / .94) 195px,#000 210px)}
+  /* the wash starts 60px above where the painting ends (20px above the headline) and is mostly there 80px below it */
+  .nyx-home .close-art::after{content:"";position:absolute;inset:0;pointer-events:none;
+    background:linear-gradient(to bottom,transparent 0,transparent calc(var(--pic-h) - 40px),color-mix(in srgb,var(--wash) 72%,transparent) calc(var(--pic-h) + 100px),color-mix(in srgb,var(--wash) 88%,transparent) 100%)}
 }
 
 /* ---------- reduced motion: everything rests in its finished state ---------- */

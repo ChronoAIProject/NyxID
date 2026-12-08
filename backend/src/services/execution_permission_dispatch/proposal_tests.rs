@@ -1903,5 +1903,400 @@ async fn expired_retained_request_is_not_reraised_by_same_turn_retry() {
     f.cleanup().await;
 }
 
+#[tokio::test]
+async fn web_chat_completed_one_use_grant_does_not_prohibit_later_read_or_write_calls() {
+    let (f, row) = assistant("web_chat_one_use_later_calls_3249").await;
+    // Mirror normal NyxBot Auto access mode with no service approval rule on reads.
+    assistant_settings_service::update(
+        &f.state.db,
+        &f.owner,
+        assistant_settings_service::Update {
+            access_mode: Some(AccessMode::Nyxmode),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    f.state
+        .db
+        .collection::<Document>("service_approval_configs")
+        .update_many(
+            doc! {},
+            doc! {"$set":{
+                "approval_required": false,
+                "rules": [{
+                    "methods": ["POST"],
+                    "resource_pattern": "*",
+                    "verbs": [],
+                    "effect": "require_approval",
+                    "mode": "grant"
+                }]
+            }},
+        )
+        .await
+        .unwrap();
+
+    // First write creates a v1 execution proposal; owner approves "This operation".
+    let (status, body) = write_call(&f).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let request = proposal(&f).await;
+    let decided = proposals::decide(
+        &f.state,
+        &f.owner,
+        &request.id,
+        &decision(&request, "operation"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(decided.status, "approved");
+    finish(&f, &row, "Waiting for approval").await;
+    let resumed = event_turn(&f, &row).await;
+    let _ = resume(&f, &resumed).await;
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    finish(&f, &resumed, "First write done").await;
+
+    // Confirm the completed one-use grant is stored as revoked with 30-day retention.
+    let retired = f
+        .state
+        .db
+        .collection::<ApprovalGrant>("approval_grants")
+        .find_one(doc! {"approval_request_id": &request.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(retired.revoked);
+
+    // Start a fresh owner turn in the same web chat.
+    let next_req = engine::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: None,
+        conversation_id: Some(row.id.clone()),
+        text: "Now list the folder and try again".into(),
+        model: None,
+        access_mode: None,
+    };
+    let mut start: engine::TurnStart = (&next_req).into();
+    start.execution_enrollment = true;
+    let next = engine::begin_turn(&f.state.db, &f.owner, start, &f.state.encryption_keys)
+        .await
+        .unwrap();
+
+    // 1. A read-only GET (zero floors) must succeed, not fail with 403.
+    let (status, body) = f.call("/proxy/s/execution-fixture/status").await;
+    assert_eq!(status, StatusCode::OK, "read after one-use grant: {body}");
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 2);
+
+    // 2. A fresh write (AccessModeRisk floor) must create a new proposal, not 403.
+    let (status, body) = write_call(&f).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        count(&f, "approval_requests").await,
+        2,
+        "completed one-use grant must not block a fresh proposal: {body}"
+    );
+
+    // 3. Even if a reusable grant was explicitly revoked, a zero-floor read still succeeds.
+    let mut revoked_reusable = retired.clone();
+    revoked_reusable.id = Uuid::new_v4().to_string();
+    revoked_reusable.approval_request_id = Uuid::new_v4().to_string();
+    revoked_reusable
+        .execution
+        .as_mut()
+        .unwrap()
+        .v1
+        .as_mut()
+        .unwrap()
+        .validity = Validity::Persistent;
+    f.store(&revoked_reusable).await;
+    let (status, body) = f.call("/proxy/s/execution-fixture/status").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "zero-floor read must succeed despite revoked reusable grant: {body}"
+    );
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 3);
+
+    // 4. With that revoked persistent grant for POST /status, an UNRELATED approval-gated
+    // POST /other must still raise a fresh approval proposal (not 403).
+    let response = f
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/proxy/s/execution-fixture/other")
+                .header("x-api-key", &f.raw)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"title":"Note"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        count(&f, "approval_requests").await,
+        3,
+        "revoked persistent grant for POST /status must not block unrelated POST /other: {body}"
+    );
+
+    finish(&f, &next, "Done").await;
+
+    // 5. In a fresh turn, repeating the EXACT revoked POST /status operation fails with 403
+    // and states the revocation accurately (without a false Approvals re-approve hint).
+    let repeat_req = engine::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: None,
+        conversation_id: Some(row.id.clone()),
+        text: "Retry the revoked operation".into(),
+        model: None,
+        access_mode: None,
+    };
+    let mut repeat_start: engine::TurnStart = (&repeat_req).into();
+    repeat_start.execution_enrollment = true;
+    let repeat_turn = engine::begin_turn(
+        &f.state.db,
+        &f.owner,
+        repeat_start,
+        &f.state.encryption_keys,
+    )
+    .await
+    .unwrap();
+    let (status, body) = write_call(&f).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.contains(
+            "Execution permission is no longer valid for this operation: a matching execution permission for this operation was revoked"
+        ),
+        "revoked matching operation should report accurate revocation reason: {body}"
+    );
+    assert_eq!(count(&f, "approval_requests").await, 3);
+    finish(&f, &repeat_turn, "Done").await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn revoked_persistent_grant_for_one_operation_does_not_block_unrelated_operation_with_prior_task_grant()
+ {
+    let (f, row) = assistant("revoked_persistent_and_prior_task_3249").await;
+    assistant_settings_service::update(
+        &f.state.db,
+        &f.owner,
+        assistant_settings_service::Update {
+            access_mode: Some(AccessMode::Nyxmode),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    f.state
+        .db
+        .collection::<Document>("service_approval_configs")
+        .update_many(
+            doc! {},
+            doc! {"$set":{
+                "approval_required": false,
+                "rules": [{
+                    "methods": ["POST"],
+                    "resource_pattern": "*",
+                    "verbs": [],
+                    "effect": "require_approval",
+                    "mode": "grant"
+                }]
+            }},
+        )
+        .await
+        .unwrap();
+
+    // Task 1: approve POST /status with "This task" (Validity::Task).
+    let (status, body) = write_call(&f).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let request = proposal(&f).await;
+    proposals::decide(&f.state, &f.owner, &request.id, &decision(&request, "task"))
+        .await
+        .unwrap();
+    finish(&f, &row, "Waiting for task approval").await;
+    let resumed = event_turn(&f, &row).await;
+    let _ = resume(&f, &resumed).await;
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    finish(&f, &resumed, "Task 1 done").await;
+
+    // Also store a revoked persistent grant covering POST /status (30-day terminal retention).
+    let task_grant = f
+        .state
+        .db
+        .collection::<ApprovalGrant>("approval_grants")
+        .find_one(doc! {"approval_request_id": &request.id})
+        .await
+        .unwrap()
+        .unwrap();
+    let mut revoked_persistent = task_grant.clone();
+    revoked_persistent.id = Uuid::new_v4().to_string();
+    revoked_persistent.approval_request_id = Uuid::new_v4().to_string();
+    revoked_persistent.revoked = true;
+    revoked_persistent.expires_at = contract::terminal_expiry(Utc::now());
+    revoked_persistent
+        .execution
+        .as_mut()
+        .unwrap()
+        .v1
+        .as_mut()
+        .unwrap()
+        .validity = Validity::Persistent;
+    f.store(&revoked_persistent).await;
+
+    // Task 2: a fresh owner message starts a new live task T2 != T1.
+    let next_req = engine::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: None,
+        conversation_id: Some(row.id.clone()),
+        text: "Run an unrelated POST in Task 2".into(),
+        model: None,
+        access_mode: None,
+    };
+    let mut start: engine::TurnStart = (&next_req).into();
+    start.execution_enrollment = true;
+    let next = engine::begin_turn(&f.state.db, &f.owner, start, &f.state.encryption_keys)
+        .await
+        .unwrap();
+
+    // Even with T1's task grant filtered out, the revoked persistent grant for POST /status
+    // must NOT turn unrelated POST /other into a 403 — it must raise a fresh approval proposal.
+    let response = f
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/proxy/s/execution-fixture/other")
+                .header("x-api-key", &f.raw)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"title":"Different"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        count(&f, "approval_requests").await,
+        2,
+        "unrelated POST /other in Task 2 must raise a new approval proposal instead of 403: {body}"
+    );
+    assert!(
+        body.contains("approval_required"),
+        "expected ApprovalRequired for unrelated operation, got: {body}"
+    );
+
+    // Repeating the exact revoked POST /status still fails with 403 Prohibited(Revoked).
+    let (status, body) = write_call(&f).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.contains(
+            "Execution permission is no longer valid for this operation: a matching execution permission for this operation was revoked"
+        ),
+        "exact revoked POST /status must remain prohibited: {body}"
+    );
+    assert_eq!(count(&f, "approval_requests").await, 2);
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+
+    finish(&f, &next, "Done").await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn web_chat_prior_task_grant_does_not_prohibit_same_operation_in_new_live_task() {
+    let (f, row) = assistant("web_chat_prior_task_grant_3249").await;
+    assistant_settings_service::update(
+        &f.state.db,
+        &f.owner,
+        assistant_settings_service::Update {
+            access_mode: Some(AccessMode::Nyxmode),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    f.state
+        .db
+        .collection::<Document>("service_approval_configs")
+        .update_many(
+            doc! {},
+            doc! {"$set":{
+                "approval_required": false,
+                "rules": [{
+                    "methods": ["POST"],
+                    "resource_pattern": "*",
+                    "verbs": [],
+                    "effect": "require_approval",
+                    "mode": "grant"
+                }]
+            }},
+        )
+        .await
+        .unwrap();
+
+    // Task 1: approve a write with "This task" (Validity::Task).
+    let (status, body) = write_call(&f).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let request = proposal(&f).await;
+    proposals::decide(&f.state, &f.owner, &request.id, &decision(&request, "task"))
+        .await
+        .unwrap();
+    finish(&f, &row, "Waiting for task approval").await;
+    let resumed = event_turn(&f, &row).await;
+    let _ = resume(&f, &resumed).await;
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    finish(&f, &resumed, "Task 1 finished").await;
+
+    // Task 2: a brand-new user message starts a new live task root.
+    let next_req = engine::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: None,
+        conversation_id: Some(row.id.clone()),
+        text: "Run the same write again in a new task".into(),
+        model: None,
+        access_mode: None,
+    };
+    let mut start: engine::TurnStart = (&next_req).into();
+    start.execution_enrollment = true;
+    let next = engine::begin_turn(&f.state.db, &f.owner, start, &f.state.encryption_keys)
+        .await
+        .unwrap();
+
+    // The same write in Task 2 must raise a fresh proposal, not fail with 403 Prohibited(Task).
+    let (status, body) = write_call(&f).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        count(&f, "approval_requests").await,
+        2,
+        "prior task grant must not prohibit a new live task: {body}"
+    );
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+
+    finish(&f, &next, "Done").await;
+    f.cleanup().await;
+}
+
 #[path = "proposal_record_tests.rs"]
 mod mixed_records;

@@ -327,3 +327,83 @@ async fn enrolled_billing_failures_never_use_the_unbilled_exclusion_contract() {
     }
     assert_eq!(wallet(&f).await.reserved_credits, Credits::ZERO);
 }
+
+#[tokio::test]
+async fn sandbox_billing_quotes_and_windows_are_independent_of_sandbox_origin() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    let f = fixture("cma_billing_origin_independent").await;
+    // Confirm no NyxID-created sandbox row exists for this direct CMA Sandbox.
+    assert_eq!(
+        f.db.collection::<Document>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    let touched = Arc::new(Mutex::new(Vec::new()));
+    let recorded = touched.clone();
+    let uri = std::env::var("NYXID_TEST_DATABASE_URL").unwrap();
+    let mut options = mongodb::options::ClientOptions::parse(&uri).await.unwrap();
+    options.command_event_handler = Some(EventHandler::callback(move |event| {
+        if let CommandEvent::Started(event) = event {
+            for kind in [
+                "find",
+                "aggregate",
+                "count",
+                "insert",
+                "update",
+                "findAndModify",
+                "delete",
+            ] {
+                if let Ok(collection) = event.command.get_str(kind) {
+                    recorded.lock().unwrap().push(collection.to_owned());
+                }
+            }
+        }
+    }));
+    let monitored_db = mongodb::Client::with_options(options)
+        .unwrap()
+        .database(f.db.name());
+    let monitored_billing =
+        BillingService::new_with_lago(monitored_db, f.billing.config.clone(), f.provider.clone());
+
+    let direct_sandbox_id = format!("sbx_{}", Uuid::new_v4().simple());
+    let quote = monitored_billing
+        .quote_sandbox(&f.producer, &f.owner, &direct_sandbox_id, allocation())
+        .await
+        .expect("quote_sandbox must succeed for a Sandbox absent from assistant_cma_sandboxes");
+    assert_eq!(quote.sandbox_id, direct_sandbox_id);
+
+    let window = monitored_billing
+        .reserve_sandbox_window(
+            &f.producer,
+            ReserveSandboxWindow {
+                request_id: Uuid::new_v4().to_string(),
+                quote_id: quote.id,
+                owner_id: f.owner.clone(),
+                sandbox_id: direct_sandbox_id.clone(),
+                runtime_generation: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                previous_window_id: None,
+                seconds: 60,
+                allocation: allocation(),
+            },
+        )
+        .await
+        .expect(
+            "reserve_sandbox_window must succeed for a Sandbox absent from assistant_cma_sandboxes",
+        );
+    assert_eq!(window.sandbox_id, direct_sandbox_id);
+    assert_eq!(window.owner_id, f.owner);
+    assert_eq!(window.components.len(), 3);
+
+    let collections = touched.lock().unwrap().clone();
+    assert!(!collections.is_empty());
+    assert!(
+        !collections
+            .iter()
+            .any(|name| name == crate::models::assistant_cma_sandbox::COLLECTION_NAME),
+        "billing must never read assistant_cma_sandboxes: {collections:?}"
+    );
+    f.db.drop().await.unwrap();
+}
