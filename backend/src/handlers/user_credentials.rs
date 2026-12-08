@@ -280,6 +280,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "admin".to_string(),
             revocation_seed_version: 0,

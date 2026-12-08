@@ -88,6 +88,76 @@ pub fn validate_authorization_nonce_config(
     Ok(())
 }
 
+/// Validate the opt-in RFC 8707 contract without changing legacy providers.
+pub fn validate_oauth_resource_config(
+    provider_type: &str,
+    slug: &str,
+    resource: Option<&str>,
+    authorization_url: Option<&str>,
+    extra_auth_params: Option<&std::collections::HashMap<String, String>>,
+    client_id_param: Option<&str>,
+) -> AppResult<()> {
+    let Some(resource) = resource else {
+        return Ok(());
+    };
+    let invalid = || {
+        AppError::ValidationError("oauth_resource must be an absolute HTTPS resource URL without userinfo or fragment (HTTP loopback is allowed for development)".into())
+    };
+    if provider_type != "oauth2" {
+        return Err(AppError::ValidationError(
+            "oauth_resource is only supported for oauth2 providers".into(),
+        ));
+    }
+    super::url_validation::validate_advisory_http_url(
+        resource,
+        "oauth_resource",
+        super::url_validation::MAX_URL_LEN,
+    )?;
+    let url = url::Url::parse(resource).map_err(|_| invalid())?;
+    if resource.is_empty()
+        || resource.trim() != resource
+        || url.fragment().is_some()
+        || (url.scheme() != "https"
+            && !(url.scheme() == "http"
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+    {
+        return Err(invalid());
+    }
+    if slug == super::ifttt_oauth_service::PROVIDER_SLUG
+        && resource != nyxid_service_adapters::ifttt_mcp::BASE_URL
+    {
+        return Err(AppError::ValidationError(
+            "IFTTT requires its fixed MCP oauth_resource".into(),
+        ));
+    }
+    let authorization = authorization_url
+        .and_then(|value| url::Url::parse(value).ok())
+        .ok_or_else(|| {
+            AppError::ValidationError(
+                "A valid authorization_url is required for oauth_resource".into(),
+            )
+        })?;
+    if authorization.fragment().is_some()
+        || authorization
+            .query_pairs()
+            .any(|(key, _)| key == "resource")
+        || extra_auth_params.is_some_and(|params| params.contains_key("resource"))
+        || client_id_param.is_some_and(|name| name.trim() == "resource")
+    {
+        return Err(AppError::ValidationError("oauth_resource conflicts with a static resource parameter, URL fragment or client-ID parameter named resource".into()));
+    }
+    Ok(())
+}
+
+/// IFTTT retains its fixed destination even for legacy rows without metadata.
+pub fn effective_oauth_resource(provider: &ProviderConfig) -> Option<&str> {
+    if provider.slug == super::ifttt_oauth_service::PROVIDER_SLUG {
+        Some(nyxid_service_adapters::ifttt_mcp::BASE_URL)
+    } else {
+        provider.oauth_resource.as_deref()
+    }
+}
+
 pub fn expect_json_response(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     request.header(reqwest::header::ACCEPT, "application/json")
 }
@@ -179,7 +249,7 @@ pub fn token_request(
             }
         });
     }
-    apply_token_resource(provider, &mut params);
+    apply_token_resource(provider, &mut params)?;
     if is_stripe_apps(provider) {
         params.retain_mut(|(name, value)| {
             let keep = !matches!(
@@ -230,14 +300,23 @@ pub fn token_expires_in(provider: &ProviderConfig, payload: &serde_json::Value) 
         .or_else(|| is_stripe_apps(provider).then_some(3600))
 }
 
-fn apply_token_resource(provider: &ProviderConfig, params: &mut Vec<(String, String)>) {
-    if provider.slug == super::ifttt_oauth_service::PROVIDER_SLUG {
+fn apply_token_resource(
+    provider: &ProviderConfig,
+    params: &mut Vec<(String, String)>,
+) -> AppResult<()> {
+    validate_oauth_resource_config(
+        &provider.provider_type,
+        &provider.slug,
+        provider.oauth_resource.as_deref(),
+        provider.authorization_url.as_deref(),
+        provider.extra_auth_params.as_ref(),
+        provider.client_id_param_name.as_deref(),
+    )?;
+    if let Some(resource) = effective_oauth_resource(provider) {
         params.retain(|(name, _)| name != "resource");
-        params.push((
-            "resource".into(),
-            nyxid_service_adapters::ifttt_mcp::BASE_URL.into(),
-        ));
+        params.push(("resource".into(), resource.into()));
     }
+    Ok(())
 }
 
 pub fn client_id_param_name(provider: &ProviderConfig) -> &str {
@@ -363,7 +442,7 @@ pub async fn refresh_oauth_token(
     ]);
     method.append(&provider, &resolved, &mut params)?;
     // Legacy refresh preserves its historic form default.
-    apply_token_resource(&provider, &mut params);
+    apply_token_resource(&provider, &mut params)?;
     let request = encode_oauth_request(
         expect_json_response(token_exchange_client().post(token_url)),
         &provider,
@@ -663,6 +742,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "test".to_string(),
             revocation_seed_version: 0,
@@ -779,6 +859,203 @@ mod tests {
         assert_eq!(
             request.headers()[reqwest::header::AUTHORIZATION],
             "Basic Y2xpZW50OnNlY3JldA=="
+        );
+    }
+
+    #[test]
+    fn oauth_resource_uri_and_cross_field_validation() {
+        let validate = |kind, slug, resource, authorize, extra, client_param| {
+            validate_oauth_resource_config(
+                kind,
+                slug,
+                Some(resource),
+                Some(authorize),
+                extra,
+                client_param,
+            )
+        };
+        for resource in [
+            "https://aspire-mcp.aspireapp.com/mcp",
+            "http://127.0.0.1:1234/mcp",
+            "http://localhost/mcp",
+            "http://[::1]/mcp",
+        ] {
+            assert!(
+                validate(
+                    "oauth2",
+                    "aspire",
+                    resource,
+                    "https://example.com/auth?prompt=consent",
+                    None,
+                    None
+                )
+                .is_ok()
+            );
+        }
+        for resource in [
+            "relative",
+            "http://example.com/mcp",
+            "https://example.com/#",
+            "https://user:pass@example.com",
+            "https://metadata.google.internal",
+            "https://169.254.169.254",
+            " https://example.com",
+        ] {
+            assert!(
+                validate(
+                    "oauth2",
+                    "aspire",
+                    resource,
+                    "https://example.com/auth",
+                    None,
+                    None
+                )
+                .is_err(),
+                "{resource}"
+            );
+        }
+        assert!(
+            validate(
+                "api_key",
+                "aspire",
+                "https://example.com",
+                "https://example.com/auth",
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                "oauth2",
+                "aspire",
+                "https://example.com",
+                "https://example.com/auth?resource=other",
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                "oauth2",
+                "aspire",
+                "https://example.com",
+                "https://example.com/auth",
+                None,
+                Some("resource")
+            )
+            .is_err()
+        );
+        let extra = std::collections::HashMap::from([("resource".into(), "other".into())]);
+        assert!(
+            validate(
+                "oauth2",
+                "aspire",
+                "https://example.com",
+                "https://example.com/auth",
+                Some(&extra),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                "oauth2",
+                "ifttt-mcp",
+                "https://other.example",
+                "https://ifttt.com/oauth/authorize",
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_oauth_resource_config(
+                "oauth2",
+                "ifttt-mcp",
+                None,
+                Some("https://ifttt.com/oauth/authorize"),
+                Some(&extra),
+                None
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn oauth_resource_token_grants_encoding_public_and_revocation() {
+        let mut provider = test_provider();
+        provider.oauth_resource = Some("https://aspire-mcp.aspireapp.com/mcp".into());
+        for auth in ["none", "client_secret_post", "client_secret_basic"] {
+            provider.token_endpoint_auth_method = auth.into();
+            provider.supports_pkce = auth == "none";
+            for encoding in ["form", "json"] {
+                provider.token_request_encoding = Some(encoding.into());
+                for grant in ["authorization_code", "refresh_token"] {
+                    let request = token_request(
+                        &provider,
+                        "https://example.com/token",
+                        &[
+                            ("grant_type".into(), grant.into()),
+                            ("resource".into(), "https://wrong.example".into()),
+                            ("client_id".into(), "fixture".into()),
+                            ("client_secret".into(), "fixture".into()),
+                        ],
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                    let bytes = request.body().unwrap().as_bytes().unwrap();
+                    let fields: std::collections::HashMap<String, String> = if encoding == "json" {
+                        serde_json::from_slice(bytes).unwrap()
+                    } else {
+                        url::form_urlencoded::parse(bytes).into_owned().collect()
+                    };
+                    assert_eq!(
+                        fields["resource"],
+                        provider.oauth_resource.as_deref().unwrap()
+                    );
+                    assert_eq!(fields["grant_type"], grant);
+                    if auth == "none" {
+                        assert!(!fields.contains_key("client_secret"));
+                    }
+                }
+                let revoke = encode_oauth_request(
+                    reqwest::Client::new().post("https://example.com/revoke"),
+                    &provider,
+                    encoding,
+                    &[("token".into(), "fixture".into())],
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+                assert!(
+                    !String::from_utf8_lossy(revoke.body().unwrap().as_bytes().unwrap())
+                        .contains("resource")
+                );
+            }
+        }
+        provider.oauth_resource = Some("https://example.com/#fragment".into());
+        assert!(token_request(&provider, "https://example.com/token", &[]).is_err());
+    }
+
+    #[test]
+    fn oauth_resource_legacy_bson_roundtrip_and_xero_default() {
+        let mut provider = test_provider();
+        provider.slug = "xero".into();
+        let mut document = bson::to_document(&provider).unwrap();
+        document.remove("oauth_resource");
+        let mut restored: ProviderConfig = bson::from_document(document).unwrap();
+        assert!(restored.oauth_resource.is_none());
+        assert!(effective_oauth_resource(&restored).is_none());
+        restored.oauth_resource = Some("https://example.com/mcp".into());
+        let roundtrip: ProviderConfig =
+            bson::from_document(bson::to_document(&restored).unwrap()).unwrap();
+        assert_eq!(roundtrip.oauth_resource, restored.oauth_resource);
+        assert_eq!(
+            super::super::scope_catalog::platform_scope_allowlist("aspire").unwrap(),
+            &["openid", "profile", "email", "offline_access"]
         );
     }
 

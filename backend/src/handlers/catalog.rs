@@ -95,6 +95,7 @@ pub struct CatalogEntryResponse {
     pub device_code_format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_endpoint_auth_method: Option<String>,
+    pub oauth_resource: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_request_encoding: Option<String>,
     pub oauth_request_headers: HashMap<String, String>,
@@ -377,6 +378,7 @@ pub(crate) fn catalog_entry_response(
         supports_pkce,
         device_code_format: entry.device_code_format,
         token_endpoint_auth_method: entry.token_endpoint_auth_method,
+        oauth_resource: entry.oauth_resource,
         token_request_encoding: entry.token_request_encoding,
         oauth_request_headers: entry.oauth_request_headers,
         extra_auth_params: entry.extra_auth_params,

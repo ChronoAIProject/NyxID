@@ -178,6 +178,7 @@ pub(crate) fn validate_method(provider: &ProviderConfig) -> AppResult<()> {
                 .as_deref()
                 .is_some_and(|encoding| encoding != "form")
             || provider.token_endpoint_auth_method != "private_key_jwt"
+            || provider.oauth_resource.is_some()
             || provider.requires_gateway_url
             || provider.client_secret_encrypted.is_some()
             || provider.client_id_param_name.is_some()
@@ -250,6 +251,7 @@ pub(crate) async fn configure_update(
             .token_url
             .as_ref()
             .is_some_and(|v| Some(v) != existing.token_url.as_ref())
+        || updates.oauth_resource.is_some()
         || updates.revocation.is_some()
         || updates.revocation_url.is_some()
         || updates
@@ -302,6 +304,9 @@ pub(crate) async fn configure_update(
         .unwrap_or(next.token_endpoint_auth_method);
     if let Some(url) = &updates.authorization_url {
         next.authorization_url = Some(url.clone());
+    }
+    if let Some(resource) = &updates.oauth_resource {
+        next.oauth_resource = resource.clone().filter(|value| !value.trim().is_empty());
     }
     if let Some(url) = &updates.token_url {
         next.token_url = Some(url.clone());

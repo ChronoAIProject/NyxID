@@ -85,6 +85,7 @@ export function ProviderListPage() {
       authorization_url: "",
       token_url: "",
       revocation_url: "",
+      oauth_resource: "",
       default_scopes: "",
       client_id: "",
       client_secret: "",
@@ -358,6 +359,19 @@ export function ProviderListPage() {
                               {...field}
                             />
                           </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+
+                    <FormField
+                      control={form.control}
+                      name="oauth_resource"
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>{translateUi("OAuth resource URL")}</FormLabel>
+                          <FormControl><Input placeholder="https://…" {...field} /></FormControl>
+                          <p className="text-13 text-muted-foreground">{translateUi("Optional. Resource requested during OAuth authorization and token refresh.")}</p>
                           <FormMessage />
                         </FormItem>
                       )}

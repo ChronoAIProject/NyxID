@@ -408,6 +408,7 @@ fn provider_update_fields(body: &UpdateProviderRequest) -> ProviderUpdateFields 
         client_secret: _,
         supports_pkce,
         authorization_nonce_required,
+        oauth_resource,
         device_code_url,
         device_token_url,
         device_verification_url,
@@ -450,6 +451,7 @@ fn provider_update_fields(body: &UpdateProviderRequest) -> ProviderUpdateFields 
         revocation_url.as_ref().map(|_| "revocation_url"),
         revocation.as_ref().map(|_| "revocation"),
         supports_pkce.map(|_| "supports_pkce"),
+        oauth_resource.as_ref().map(|_| "oauth_resource"),
         authorization_nonce_required.map(|_| "authorization_nonce_required"),
         device_code_url.as_ref().map(|_| "device_code_url"),
         device_token_url.as_ref().map(|_| "device_token_url"),
@@ -914,6 +916,21 @@ fn forbid_tool_fields(fields: Vec<&'static str>) -> AppResult<()> {
 #[cfg(test)]
 mod authorization_nonce_tests {
     use super::*;
+
+    #[test]
+    fn oauth_resource_is_client_bound_including_clear() {
+        for value in [
+            serde_json::json!("https://example.com/mcp"),
+            serde_json::Value::Null,
+            serde_json::json!(""),
+        ] {
+            let request: super::UpdateProviderRequest =
+                serde_json::from_value(serde_json::json!({"oauth_resource":value})).unwrap();
+            let fields = super::provider_update_fields(&request);
+            assert_eq!(fields.client_bound, ["oauth_resource"]);
+            assert!(fields.admin_only.is_empty());
+        }
+    }
 
     #[test]
     fn proxy_destination_approval_requires_platform_admin() {

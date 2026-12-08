@@ -38,8 +38,41 @@ pub struct OAuthConfig {
     pub request_options: OAuthRequestOptions,
 }
 
+/// Resource identifiers are protocol metadata, never fetched as endpoints.
+pub(crate) fn validate_oauth_resource(resource: &str) -> Result<()> {
+    let url = ProviderEndpoint::parse_address(resource)?;
+    if resource.is_empty() || resource.len() > 2048 || resource.trim() != resource {
+        return Err(Error::Config("Invalid oauth_resource".into()));
+    }
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+            | "169.254.169.254"
+            | "100.100.100.200"
+            | "168.63.129.16"
+            | "[fd00:ec2::254]"
+    ) {
+        return Err(Error::Config(
+            "oauth_resource must not identify a cloud metadata endpoint".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl OAuthRequestOptions {
     fn validate(&self) -> Result<()> {
+        if let Some(resource) = &self.oauth_resource {
+            validate_oauth_resource(resource)?;
+        }
         for (name, value) in &self.oauth_request_headers {
             if !matches!(
                 name.to_ascii_lowercase().as_str(),
@@ -62,12 +95,17 @@ impl OAuthRequestOptions {
         params: &[(String, String)],
     ) -> Result<reqwest::RequestBuilder> {
         self.validate()?;
+        let mut params = zeroize::Zeroizing::new(params.to_vec());
+        if let Some(resource) = &self.oauth_resource {
+            params.retain(|(name, _)| name != "resource");
+            params.push(("resource".into(), resource.clone()));
+        }
         request = request.header(reqwest::header::ACCEPT, "application/json");
         for (name, value) in &self.oauth_request_headers {
             request = request.header(name, value);
         }
         Ok(match self.token_request_encoding.unwrap_or_default() {
-            OAuthRequestEncoding::Form => request.form(params),
+            OAuthRequestEncoding::Form => request.form(params.as_slice()),
             OAuthRequestEncoding::Json => request.json(
                 &params
                     .iter()
@@ -415,6 +453,20 @@ fn build_authorization_url(
         .ok_or_else(|| Error::Config("No authorization_url available".to_string()))?;
     let mut url = Url::parse(authorization_url)
         .map_err(|e| Error::Config(format!("Invalid authorization URL: {e}")))?;
+    config.request_options.validate()?;
+    if config.request_options.oauth_resource.is_some()
+        && (url.fragment().is_some()
+            || url.query_pairs().any(|(key, _)| key == "resource")
+            || config
+                .extra_auth_params
+                .as_ref()
+                .is_some_and(|params| params.contains_key("resource"))
+            || config.client_id_param_name() == "resource")
+    {
+        return Err(Error::Config(
+            "oauth_resource conflicts with authorization parameters".into(),
+        ));
+    }
     if !config.request_options.supports_oauth_scopes {
         let pairs: Vec<_> = url
             .query_pairs()
@@ -429,6 +481,9 @@ fn build_authorization_url(
         pairs.append_pair("redirect_uri", redirect_uri);
         pairs.append_pair("response_type", "code");
         pairs.append_pair("state", state);
+        if let Some(resource) = &config.request_options.oauth_resource {
+            pairs.append_pair("resource", resource);
+        }
         if config.request_options.supports_oauth_scopes && !scopes.is_empty() {
             pairs.append_pair("scope", scopes);
         }
@@ -756,6 +811,81 @@ mod tests {
     };
     use wiremock::matchers::{body_string, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn oauth_resource_survives_node_storage_and_all_token_auth_methods() {
+        let server = MockServer::start().await;
+        for auth in ["none", "client_secret_post", "client_secret_basic"] {
+            let config = oauth_config_from_catalog_value(&serde_json::json!({
+                "authorization_url": format!("{}/authorize?prompt=consent", server.uri()),
+                "token_url": format!("{}/token", server.uri()),
+                "token_endpoint_auth_method": auth,
+                "supports_pkce": true,
+                "oauth_resource": "https://aspire-mcp.aspireapp.com/mcp"
+            }))
+            .unwrap();
+            let persisted = toml::to_string(&config.request_options).unwrap();
+            let restored: super::OAuthRequestOptions = toml::from_str(&persisted).unwrap();
+            assert!(restored == config.request_options);
+            let url = super::build_authorization_url(
+                &config,
+                "client",
+                "http://127.0.0.1/callback",
+                "state-fixture",
+                "openid",
+                Some("challenge"),
+            )
+            .unwrap();
+            let parsed = url::Url::parse(&url).unwrap();
+            let pairs: Vec<_> = parsed
+                .query_pairs()
+                .filter(|(key, _)| key == "resource")
+                .collect();
+            assert_eq!(pairs.len(), 1);
+            assert_eq!(pairs[0].1, "https://aspire-mcp.aspireapp.com/mcp");
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"access_token":"fixture","token_type":"Bearer"}),
+                ))
+                .mount(&server)
+                .await;
+            let secret = (auth != "none").then_some("fixture-secret");
+            exchange_authorization_code(
+                &config,
+                "client",
+                secret,
+                "fixture-code",
+                "http://127.0.0.1/callback",
+                Some("verifier"),
+            )
+            .await
+            .unwrap();
+            refresh_token(
+                &config.token_url,
+                "client",
+                secret,
+                "fixture-refresh",
+                auth,
+                None,
+                &restored,
+            )
+            .await
+            .unwrap();
+            let requests = server.received_requests().await.unwrap();
+            for request in requests.iter().rev().take(2) {
+                let fields: std::collections::HashMap<String, String> =
+                    url::form_urlencoded::parse(&request.body)
+                        .into_owned()
+                        .collect();
+                assert_eq!(fields["resource"], "https://aspire-mcp.aspireapp.com/mcp");
+                if auth == "none" {
+                    assert!(!fields.contains_key("client_secret"));
+                    assert!(!request.headers.contains_key("authorization"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn parses_catalog_oauth_config_with_provider_specific_fields() {

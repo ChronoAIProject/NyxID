@@ -362,6 +362,7 @@ fn minimal_catalog_entry() -> crate::services::catalog_service::CatalogEntry {
         supports_pkce: false,
         device_code_format: None,
         token_endpoint_auth_method: None,
+        oauth_resource: None,
         token_request_encoding: None,
         oauth_request_headers: Default::default(),
         extra_auth_params: None,

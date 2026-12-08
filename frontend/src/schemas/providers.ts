@@ -119,6 +119,16 @@ const baseProviderFields = {
   credential_mode: z.enum(CREDENTIAL_MODES).optional(),
   supports_pkce: z.boolean().optional(),
   authorization_nonce_required: z.boolean().optional(),
+  oauth_resource: z.string().trim().max(2048, "URL must be at most 2048 characters")
+    .refine((value) => {
+      if (!value) return true;
+      try {
+        const url = new URL(value);
+        return !url.username && !url.password && !value.includes("#") &&
+          (url.protocol === "https:" || url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname));
+      } catch { return false; }
+    }, "Must be an HTTPS resource URL without userinfo or fragment (HTTP loopback is allowed)")
+    .optional().or(z.literal("")),
   device_code_url: z
     .string()
     .refine(isValidHttpUrl, "Must be a valid URL")

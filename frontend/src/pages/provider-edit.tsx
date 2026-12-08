@@ -353,6 +353,19 @@ function ProviderEditForm({ source }: { readonly source: ProviderConfig }) {
 
                 <FormField
                   control={form.control}
+                  name="oauth_resource"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{translateUi("OAuth resource URL")}</FormLabel>
+                      <FormControl><Input placeholder="https://…" {...field} /></FormControl>
+                      <p className="text-13 text-muted-foreground">{translateUi("Optional. Resource requested during OAuth authorization and token refresh.")}</p>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+
+                <FormField
+                  control={form.control}
                   name="revocation_url"
                   render={({ field }) => (
                     <FormItem>

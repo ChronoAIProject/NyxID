@@ -180,6 +180,9 @@ export function ProviderDetailPage() {
                 value={provider.authorization_nonce_required ? translateUi("Yes (hosted OAuth)") : translateUi("No")}
               />
             )}
+            {provider.oauth_resource && (
+              <DetailRow label={translateUi("OAuth resource URL")} value={provider.oauth_resource} />
+            )}
             {provider.default_scopes && provider.default_scopes.length > 0 && (
               <div className="flex items-start justify-between px-4 py-2.5 text-14">
                 <span className="text-muted-foreground">{translateUi("Default Scopes")}</span>

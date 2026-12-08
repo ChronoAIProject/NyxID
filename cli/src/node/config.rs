@@ -208,6 +208,8 @@ fn default_supports_oauth_scopes() -> bool {
 /// Public protocol metadata retained with node credentials for later refreshes.
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct OAuthRequestOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_resource: Option<String>,
     #[serde(default)]
     pub token_request_encoding: Option<OAuthRequestEncoding>,
     #[serde(default)]
@@ -219,6 +221,7 @@ pub struct OAuthRequestOptions {
 impl Default for OAuthRequestOptions {
     fn default() -> Self {
         Self {
+            oauth_resource: None,
             token_request_encoding: None,
             oauth_request_headers: HashMap::new(),
             supports_oauth_scopes: true,

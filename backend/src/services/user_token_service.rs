@@ -920,6 +920,15 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
         provider.client_id_param_name.as_deref(),
     )?;
 
+    oauth_flow::validate_oauth_resource_config(
+        &provider.provider_type,
+        &provider.slug,
+        provider.oauth_resource.as_deref(),
+        provider.authorization_url.as_deref(),
+        provider.extra_auth_params.as_ref(),
+        provider.client_id_param_name.as_deref(),
+    )?;
+
     let provider =
         super::ifttt_oauth_service::ensure_registered(db, encryption_keys, base_url, provider)
             .await?;
@@ -1165,7 +1174,9 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
     let cid_param = oauth_flow::client_id_param_name(&provider);
     // Keep the historic unconditional '?' byte construction when disabled.
     // Enabled URLs have already been checked for nonce conflicts and fragments.
-    let separator = if provider.authorization_nonce_required && authorization_url.contains('?') {
+    let separator = if (provider.authorization_nonce_required || provider.oauth_resource.is_some())
+        && authorization_url.contains('?')
+    {
         if authorization_url.ends_with(['?', '&']) {
             ""
         } else {
@@ -1220,7 +1231,7 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
             "nonce",
         ];
         for (key, value) in extra {
-            if provider.slug == super::ifttt_oauth_service::PROVIDER_SLUG && key == "resource" {
+            if oauth_flow::effective_oauth_resource(&provider).is_some() && key == "resource" {
                 continue;
             }
             if !BLOCKLIST.contains(&key.as_str()) && key != cid_param {
@@ -1233,11 +1244,8 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
         }
     }
 
-    if provider.slug == super::ifttt_oauth_service::PROVIDER_SLUG {
-        auth_url.push_str(&format!(
-            "&resource={}",
-            urlencoding::encode(nyxid_service_adapters::ifttt_mcp::BASE_URL)
-        ));
+    if let Some(resource) = oauth_flow::effective_oauth_resource(&provider) {
+        auth_url.push_str(&format!("&resource={}", urlencoding::encode(resource)));
     }
 
     if let Some(nonce) = authorization_nonce {
@@ -4087,6 +4095,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: Some("NyxIdBot".to_string()),
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -5130,16 +5139,31 @@ mod tests {
             ("feishu", "json", false),
             ("ordinary", "form", false),
             ("ordinary-basic", "form", true),
+            ("resource-form", "form", false),
+            ("resource-json", "json", true),
+            ("resource-public", "form", false),
         ] {
             server.reset().await;
             let mut provider = make_test_provider(
                 &Uuid::new_v4().to_string(),
                 &format!("{}/token", server.uri()),
                 Some(b"client-id"),
-                Some(b"client-secret"),
+                if slug == "resource-public" {
+                    None
+                } else {
+                    Some(b"client-secret")
+                },
             )
             .await;
             provider.slug = slug.into();
+            if slug.starts_with("resource-") {
+                provider.oauth_resource = Some("https://aspire-mcp.aspireapp.com/mcp".into());
+                provider.token_request_encoding = Some(encoding.into());
+                if slug == "resource-public" {
+                    provider.token_endpoint_auth_method = "none".into();
+                    provider.supports_pkce = true;
+                }
+            }
             provider.authorization_nonce_required = true;
             if slug == "stripe" {
                 provider.authorization_url =
@@ -5286,9 +5310,15 @@ mod tests {
                 let mut expected = serde_json::json!({ "grant_type": "refresh_token", "refresh_token": "stored-refresh-token" });
                 if !basic {
                     expected["client_id"] = "client-id".into();
-                    expected["client_secret"] = "client-secret".into();
+                    if slug != "resource-public" {
+                        expected["client_secret"] = "client-secret".into();
+                    }
                 }
-                if encoding == "json" && (index == 0 || slug == "notion") {
+                if slug.starts_with("resource-") {
+                    expected["resource"] = "https://aspire-mcp.aspireapp.com/mcp".into();
+                }
+                if encoding == "json" && (index == 0 || matches!(slug, "notion" | "resource-json"))
+                {
                     assert_eq!(request.headers["content-type"], "application/json");
                     assert_eq!(request.body_json::<serde_json::Value>().unwrap(), expected);
                 } else {
@@ -6178,6 +6208,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,

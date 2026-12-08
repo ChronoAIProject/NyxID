@@ -252,6 +252,9 @@ pub struct ProviderConfig {
     /// refresh retain the Lark/Feishu JSON fallback.
     #[serde(default)]
     pub token_request_encoding: Option<String>,
+    /// RFC 8707 resource indicator, shared by authorize, code exchange and refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_resource: Option<String>,
     /// Non-secret headers sent to OAuth token and revocation endpoints.
     #[serde(default, with = "public_oauth_headers")]
     pub oauth_request_headers: HashMap<String, String>,
@@ -356,6 +359,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: true,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "admin".to_string(),
             revocation_seed_version: 1,
@@ -413,6 +417,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "admin".to_string(),
             revocation_seed_version: 0,

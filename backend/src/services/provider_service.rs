@@ -538,6 +538,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -601,6 +602,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".into(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".into(),
             revocation_seed_version: 0,
@@ -654,6 +656,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -777,6 +780,7 @@ pub async fn seed_default_providers(
             device_code_format: "openai".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -832,6 +836,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -886,6 +891,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -940,6 +946,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -997,6 +1004,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -1051,6 +1059,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -1105,6 +1114,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -1163,6 +1173,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -1227,6 +1238,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: true,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -1332,6 +1344,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: i32::from(slug == "cloudflare"),
@@ -1390,6 +1403,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -1450,6 +1464,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -1508,6 +1523,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -1566,6 +1582,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -1636,6 +1653,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 1,
@@ -1813,6 +1831,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 1,
@@ -1877,6 +1896,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 1,
@@ -1942,6 +1962,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -2003,6 +2024,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 1,
@@ -2064,6 +2086,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 1,
@@ -2121,6 +2144,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -2191,6 +2215,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 1,
@@ -2253,6 +2278,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 1,
@@ -2317,6 +2343,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -2395,6 +2422,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: Some("client_key".to_string()),
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 1,
@@ -2454,6 +2482,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 1,
@@ -2516,6 +2545,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 1,
@@ -2618,6 +2648,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -2678,6 +2709,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -2733,6 +2765,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -2790,6 +2823,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -2857,6 +2891,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -2921,6 +2956,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -2988,6 +3024,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -3056,6 +3093,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -3110,6 +3148,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -3172,6 +3211,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: true,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -3230,6 +3270,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -3300,6 +3341,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 1,
@@ -3379,6 +3421,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 1,
@@ -3480,6 +3523,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -3561,6 +3605,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 1,
@@ -3652,6 +3697,7 @@ pub async fn seed_default_providers(
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: seed.client_id_param_name.map(str::to_string),
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -7660,6 +7706,7 @@ pub struct ProviderUpdateInput {
     pub client_secret: Option<String>,
     pub supports_pkce: Option<bool>,
     pub authorization_nonce_required: Option<bool>,
+    pub oauth_resource: Option<Option<String>>,
     pub device_code_url: Option<String>,
     pub device_token_url: Option<String>,
     pub device_verification_url: Option<String>,
@@ -7771,6 +7818,7 @@ pub async fn create_provider(
         HashMap::new(),
         true,
         false,
+        None,
     )
     .await
 }
@@ -7800,7 +7848,21 @@ pub async fn create_provider_with_revocation(
     oauth_request_headers: HashMap<String, String>,
     supports_oauth_scopes: bool,
     authorization_nonce_required: bool,
+    oauth_resource: Option<String>,
 ) -> AppResult<ProviderConfig> {
+    let oauth_resource = oauth_resource
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    super::oauth_flow::validate_oauth_resource_config(
+        provider_type,
+        slug,
+        oauth_resource.as_deref(),
+        oauth_config
+            .as_ref()
+            .map(|config| config.authorization_url.as_str()),
+        extra_auth_params.as_ref(),
+        client_id_param_name,
+    )?;
     if authorization_nonce_required && provider_type != "oauth2" {
         return Err(AppError::ValidationError(
             "authorization_nonce_required is only supported for hosted oauth2 providers"
@@ -8087,6 +8149,7 @@ pub async fn create_provider_with_revocation(
         device_code_format: device_code_format.unwrap_or("rfc8628").to_string(),
         client_id_param_name: normalized_client_id_param_name,
         authorization_nonce_required,
+        oauth_resource,
         requires_gateway_url: false,
         created_by: created_by.to_string(),
         revocation_seed_version: i32::from(has_admin_revocation),
@@ -8268,6 +8331,30 @@ async fn update_provider_with_observation(
                 .or(existing.client_id_param_name.as_deref()),
         )?;
     }
+    let resource_update = updates.oauth_resource.as_ref().map(|value| {
+        value
+            .as_ref()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    });
+    let resource = resource_update.as_ref().unwrap_or(&existing.oauth_resource);
+    super::oauth_flow::validate_oauth_resource_config(
+        &existing.provider_type,
+        &existing.slug,
+        resource.as_deref(),
+        updates
+            .authorization_url
+            .as_deref()
+            .or(existing.authorization_url.as_deref()),
+        updates
+            .extra_auth_params
+            .as_ref()
+            .or(existing.extra_auth_params.as_ref()),
+        updates
+            .client_id_param_name
+            .as_deref()
+            .or(existing.client_id_param_name.as_deref()),
+    )?;
     let revocation_update = match updates.revocation.clone() {
         Some(explicit) => Some(explicit),
         None => updates.revocation_url.as_ref().map(|url| {
@@ -8482,6 +8569,13 @@ async fn update_provider_with_observation(
             },
         );
     }
+    if let Some(value) = resource_update {
+        if let Some(value) = value {
+            set_doc.insert("oauth_resource", value);
+        } else {
+            unset_doc.insert("oauth_resource", "");
+        }
+    }
     if let Some(required) = updates.authorization_nonce_required {
         set_doc.insert("authorization_nonce_required", required);
     }
@@ -8632,7 +8726,12 @@ async fn update_provider_with_observation(
     }
     // Every writer observes absence; activation also binds every validated raw field,
     // including absent fields and exact ciphertext shape. Timestamps alone are not CAS.
+    let resource_config_edit = updates.oauth_resource.is_some()
+        || updates.authorization_url.is_some()
+        || updates.extra_auth_params.is_some()
+        || updates.client_id_param_name.is_some();
     let mut filter = if authorized_snapshot.is_some()
+        || resource_config_edit
         || existing.apex_profile.is_none() && updates.apex_profile.is_some()
     {
         super::record_storage::exact_document_predicate(&observed_raw)
@@ -9686,6 +9785,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -10825,6 +10925,7 @@ mod tests {
                 client_secret: None,
                 supports_pkce: None,
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: None,
                 device_token_url: None,
                 device_verification_url: None,
@@ -10909,6 +11010,7 @@ mod tests {
                 client_secret: None,
                 supports_pkce: None,
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: None,
                 device_token_url: None,
                 device_verification_url: None,
@@ -10964,6 +11066,7 @@ mod tests {
                 client_secret: None,
                 supports_pkce: None,
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: None,
                 device_token_url: None,
                 device_verification_url: None,
@@ -11051,6 +11154,7 @@ mod tests {
                 client_secret: None,
                 supports_pkce: None,
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: None,
                 device_token_url: None,
                 device_verification_url: None,
@@ -11130,6 +11234,7 @@ mod tests {
                 client_secret: None,
                 supports_pkce: None,
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: None,
                 device_token_url: None,
                 device_verification_url: None,
@@ -11194,6 +11299,7 @@ mod tests {
                 client_secret: None,
                 supports_pkce: None,
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: None,
                 device_token_url: None,
                 device_verification_url: None,
@@ -11273,6 +11379,7 @@ mod tests {
                 client_secret: None,
                 supports_pkce: None,
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: None,
                 device_token_url: None,
                 device_verification_url: None,
@@ -11352,6 +11459,7 @@ mod tests {
                 client_secret: None,
                 supports_pkce: None,
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: None,
                 device_token_url: None,
                 device_verification_url: None,
@@ -11440,6 +11548,7 @@ mod tests {
                 client_secret: Some("my-secret".to_string()),
                 supports_pkce: None,
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: None,
                 device_token_url: None,
                 device_verification_url: None,
@@ -11534,6 +11643,7 @@ mod tests {
                 client_secret: None,
                 supports_pkce: Some(true),
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: Some("https://new.example.com/device".to_string()),
                 device_token_url: Some("https://new.example.com/devtoken".to_string()),
                 device_verification_url: Some("https://new.example.com/verify".to_string()),
@@ -11781,6 +11891,7 @@ mod tests {
                 Default::default(),
                 true,
                 required,
+                None,
             )
             .await;
             assert_eq!(
@@ -11984,6 +12095,7 @@ mod tests {
             Default::default(),
             true,
             false,
+            None,
         )
         .await
         .expect("provider should be created")
@@ -13116,6 +13228,123 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn oauth_resource_updates_preserve_clear_and_reject_conflicts() {
+        let db = connect_test_database("oauth_resource_updates")
+            .await
+            .expect("Mongo required");
+        let enc = test_encryption_keys();
+        let provider = create_bare_oauth2_provider(&db, &enc, "resource").await;
+        let resource = "https://aspire-mcp.aspireapp.com/mcp";
+        for clear in [None, Some("".to_owned()), Some("   ".to_owned())] {
+            let saved = super::update_provider(
+                &db,
+                &enc,
+                &provider.id,
+                super::ProviderUpdateInput {
+                    oauth_resource: Some(Some(format!(" {resource} "))),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(saved.oauth_resource.as_deref(), Some(resource));
+            let preserved = super::update_provider(
+                &db,
+                &enc,
+                &provider.id,
+                super::ProviderUpdateInput {
+                    name: Some("Resource renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(preserved.oauth_resource.as_deref(), Some(resource));
+            let rejected = super::update_provider(
+                &db,
+                &enc,
+                &provider.id,
+                super::ProviderUpdateInput {
+                    extra_auth_params: Some(std::collections::HashMap::from([(
+                        "resource".into(),
+                        "other".into(),
+                    )])),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(matches!(
+                rejected,
+                Err(crate::errors::AppError::ValidationError(_))
+            ));
+            let cleared = super::update_provider(
+                &db,
+                &enc,
+                &provider.id,
+                super::ProviderUpdateInput {
+                    oauth_resource: Some(clear),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(cleared.oauth_resource.is_none());
+            let raw = db
+                .collection::<bson::Document>(COLLECTION_NAME)
+                .find_one(doc! {"_id":&provider.id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!raw.contains_key("oauth_resource"));
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oauth_resource_update_fences_concurrent_conflicting_authorization_changes() {
+        let db = connect_test_database("oauth_resource_cas")
+            .await
+            .expect("Mongo required");
+        let enc = test_encryption_keys();
+        let provider = create_bare_oauth2_provider(&db, &enc, "resource-cas").await;
+        let gate = super::apex_update_test_gate::hold(&provider.id);
+        let (task_db, task_keys, task_id) =
+            (db.clone(), test_encryption_keys(), provider.id.clone());
+        let task = tokio::spawn(async move {
+            super::update_provider(
+                &task_db,
+                &task_keys,
+                &task_id,
+                super::ProviderUpdateInput {
+                    oauth_resource: Some(Some("https://aspire-mcp.aspireapp.com/mcp".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
+            .await
+            .unwrap();
+        let winner = super::update_provider(
+            &db,
+            &enc,
+            &provider.id,
+            super::ProviderUpdateInput {
+                authorization_url: Some("https://example.com/auth?resource=other".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        gate.release.notify_one();
+        assert!(matches!(task.await.unwrap(), Err(AppError::Conflict(_))));
+        let stored = super::get_provider(&db, &provider.id).await.unwrap();
+        assert_eq!(stored.authorization_url, winner.authorization_url);
+        assert!(stored.oauth_resource.is_none());
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]
@@ -14260,6 +14489,7 @@ mod tests {
                 client_secret: None,
                 supports_pkce: None,
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: None,
                 device_token_url: None,
                 device_verification_url: None,
@@ -14351,6 +14581,7 @@ mod tests {
                 client_secret: None,
                 supports_pkce: None,
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: None,
                 device_token_url: None,
                 device_verification_url: None,
@@ -14399,6 +14630,7 @@ mod tests {
                 client_secret: None,
                 supports_pkce: None,
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: None,
                 device_token_url: None,
                 device_verification_url: None,
@@ -14482,6 +14714,7 @@ mod tests {
                     client_secret: None,
                     supports_pkce: None,
                     authorization_nonce_required: None,
+                    oauth_resource: None,
                     device_code_url: None,
                     device_token_url: None,
                     device_verification_url: None,
@@ -14673,6 +14906,7 @@ mod tests {
                 client_secret: None,
                 supports_pkce: None,
                 authorization_nonce_required: None,
+                oauth_resource: None,
                 device_code_url: None,
                 device_token_url: None,
                 device_verification_url: None,
