@@ -29,9 +29,11 @@ use crate::services::platform_settings_service::BrokerPolicy;
 use crate::services::provider_token_exchange_service::TokenExchangeCache;
 use crate::services::ssh_service::SshSessionManager;
 
+mod dns;
 mod mongo_readiness;
 mod pool_schema;
 
+pub(crate) use dns::{with_public_test_dns, with_test_dns};
 pub(crate) use pool_schema::connect_service_pool_test_database;
 
 // MongoDB uses real sockets. Suppress Tokio's automatic clock jumps while I/O
