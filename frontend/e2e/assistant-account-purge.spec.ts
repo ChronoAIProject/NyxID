@@ -79,7 +79,6 @@ test.beforeEach(async ({ context }) => {
         if (localStorage.getItem("fixture-cookie") === "signed-out") return Response.json({}, { status: 401 });
         return Response.json({ ...body as object, id: owner(), email: owner() + "@example.test" });
       }
-      if (path.startsWith("/remote-machines")) return Response.json({ machines: [], next_cursor: null });
       if (path === "/machines" || path.startsWith("/assistant/nyxagent/machines?")) return Response.json([]);
       return Response.json(body ?? {});
     };

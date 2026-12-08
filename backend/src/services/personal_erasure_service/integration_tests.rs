@@ -1080,20 +1080,15 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
                     format!("registry-retained-{index}-{field_index}-{person}")
                 };
                 let mut row = if entry.collection == "managed_machines" {
-                    use crate::models::remote_machine::{AuthorizationState, ResourceState};
-                    let mut machine =
-                        crate::services::remote_machine_service::CreateMachineInput::fixed(
-                            person,
-                            true,
-                            "sha256:fixture",
-                        )
-                        .preview(&id, chrono::Utc::now());
-                    machine.resource_state = ResourceState::Deleted;
-                    machine.authorization_state = AuthorizationState::Revoked;
-                    machine.writer_admitted = false;
-                    machine.cleanup_state = "complete".into();
-                    machine.cleanup_evidence_digest = Some("verified-cleanup".into());
-                    bson::to_document(&machine).unwrap()
+                    doc! {
+                        "_id": &id,
+                        "owner_id": person,
+                        "resource_state": "deleted",
+                        "authorization_state": "revoked",
+                        "writer_admitted": false,
+                        "cleanup_state": "complete",
+                        "cleanup_evidence_digest": "verified-cleanup",
+                    }
                 } else {
                     doc! {"_id": &id}
                 };
