@@ -652,9 +652,9 @@ async fn personal_group_member_takeover_and_publication() {
 async fn team_lane_command_costs_and_rollout() {
     for lane in [Lane::Assignment, Lane::Member] {
         for warm in [false, true] {
-            let off = exercise(lane, Cut::None, false, true, warm).await;
-            let on = exercise(lane, Cut::None, true, true, warm).await;
-            let mixed = exercise(lane, Cut::None, true, false, warm).await;
+            let off = Box::pin(exercise(lane, Cut::None, false, true, warm)).await;
+            let on = Box::pin(exercise(lane, Cut::None, true, true, warm)).await;
+            let mixed = Box::pin(exercise(lane, Cut::None, true, false, warm)).await;
             assert_eq!(off, mixed);
             if warm {
                 // Enrolled settlement replaces one legacy marker insert with

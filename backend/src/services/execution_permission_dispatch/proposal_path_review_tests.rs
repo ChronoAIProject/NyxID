@@ -972,8 +972,8 @@ async fn cma_sandbox_api_key_sheets_paths_forward_over_slug_and_uuid_routes() {
         let mut f = Fixture::new("cma_sandbox_sheets_paths").await;
         f.enroll(true).await;
         configure(&mut f, "api-google-drive", GoogleProduct::Drive).await;
-        // Remove the fixture's all-requests config so the implicit Writes-only
-        // default applies (identical to the #3197 CMA sandbox account).
+        // Remove the fixture's all-requests config and choose Writes only, so
+        // reads pass and writes reach approval (the #3197 CMA sandbox account).
         f.state
             .db
             .collection::<Document>("service_approval_configs")
@@ -989,7 +989,7 @@ async fn cma_sandbox_api_key_sheets_paths_forward_over_slug_and_uuid_routes() {
             .collection::<Document>("notification_channels")
             .update_one(
                 doc! {"_id": channel.id},
-                doc! {"$set": {"approval_timeout_secs": 1_i32}},
+                doc! {"$set": {"approval_timeout_secs": 1_i32, "approval_writes_only": true}},
             )
             .await
             .unwrap();
