@@ -5180,7 +5180,7 @@ mod tests {
             }
             // Round-trip a pre-field BSON document for the legacy providers.
             let mut document = bson::to_document(&provider).unwrap();
-            if slug != "notion" {
+            if slug != "notion" && !slug.starts_with("resource-") {
                 document.remove("token_request_encoding");
                 document.remove("oauth_request_headers");
                 document.remove("supports_oauth_scopes");
