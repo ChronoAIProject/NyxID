@@ -98,9 +98,12 @@ impl BillingService {
         result.pricing_revision = Some(format!("sha256:{}", hex::encode(Sha256::digest(identity))));
         // Legacy single-token lanes retain the proxy's one-unit admission
         // floor. A smaller proposed phase cannot honestly predict admission.
+        // As in open_with_requirement, the authenticated rollout and selected
+        // billable lane enable platform charging before estimating its layers.
+        let priced = ctx.clone().with_platform_metering(true);
         let admission = super::reservation::estimate_layer_reservations(
             &self.db,
-            ctx,
+            &priced,
             self.config.billing_rate_cache_ttl_secs,
         )
         .await?;
@@ -122,7 +125,7 @@ impl BillingService {
             result.reason = "wallet_unavailable";
             return Ok(result);
         }
-        let Some(subscription) = wallet.lago_subscription_id.as_deref() else {
+        let Some(subscription) = wallet.lago_subscription_id.as_deref().filter(|id| !id.is_empty()) else {
             return Ok(result);
         };
         let entitlements = match self
