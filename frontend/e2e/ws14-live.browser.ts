@@ -130,7 +130,7 @@ try {
     const observedEvents = () => page.evaluate(() => (window as typeof window & { ws14Events: string[] }).ws14Events);
     await expect.poll(async () => (await observedEvents()).some((data) => JSON.parse(data).type === "ready")).toBe(true);
     await fs.writeFile(path.join(info.evidence, "fallback-mounted"), "mounted");
-    await expect.poll(async () => fs.access(path.join(info.evidence, "fallback-armed")).then(() => true, () => false)).toBe(true);
+    await expect.poll(async () => fs.access(path.join(info.evidence, "fallback-armed")).then(() => true, () => false), { timeout: 20_000 }).toBe(true);
     await page.bringToFront();
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await expect(page.getByRole("main").getByRole("button", { name: "Deny", exact: true })).toHaveCount(1, { timeout: 20_000 });
@@ -138,11 +138,31 @@ try {
     await expect.poll(async () => (await observedEvents()).some((data) => JSON.parse(data).type === "approvals")).toBe(true);
     const events = await observedEvents();
     expect(events.filter((data) => JSON.parse(data).type === "approvals").every((data) => Object.keys(JSON.parse(data)).join() === "type")).toBe(true);
+    await fs.writeFile(path.join(info.evidence, "settlement-mounted"), "mounted");
+    await expect.poll(async () => fs.access(path.join(info.evidence, "settlement-armed")).then(() => true, () => false), { timeout: 20_000 }).toBe(true);
+    let staleHistoryArrived = false;
+    const staleHistory = page.waitForResponse((response) => {
+      const request = response.request();
+      const timing = request.timing();
+      return request.method() === "GET" &&
+        new URL(response.url()).pathname === `/api/v1/assistant/nyxagent/conversations/${info.specialist}` &&
+        timing.responseStart - timing.requestStart >= 4_500;
+    }, { timeout: 30_000 }).then((response) => {
+      staleHistoryArrived = true;
+      return response;
+    });
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await expect.poll(async () => fs.access(path.join(info.evidence, "settlement-captured")).then(() => true, () => false), { timeout: 20_000 }).toBe(true);
+    expect(staleHistoryArrived).toBe(false);
     await page.getByRole("main").getByRole("button", { name: "Deny", exact: true }).click();
     await expect(page.getByRole("status").filter({ hasText: "Request denied" }).first()).toBeVisible({ timeout: 15_000 });
+    expect(staleHistoryArrived).toBe(false);
+    expect((await staleHistory).status()).toBe(200);
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await expect(page.getByRole("status").filter({ hasText: "Request denied" }).first()).toBeVisible();
     await expect(page.getByRole("main").getByRole("button", { name: "Deny", exact: true })).toHaveCount(0);
     await page.screenshot({ path: path.join(info.evidence, "fallback-terminal-receipt.png"), fullPage: true });
-    Object.assign(evidence, { fallbackWithoutReload: true, slowHistoryResponse: true, metadataOnlyApprovals: true, terminalReceipt: true, sseEvents: events });
+    Object.assign(evidence, { fallbackWithoutReload: true, slowHistoryResponse: true, stalePendingHistoryAfterDecision: true, metadataOnlyApprovals: true, terminalReceipt: true, sseEvents: events });
     await approvals.close();
   } else throw new Error(`Unknown live browser case ${info.case}`);
   evidence.requests = requests;

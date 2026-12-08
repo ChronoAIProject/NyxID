@@ -151,6 +151,9 @@ async fn ws14_live_proven_unsent_fallback_and_settlement_chromium() {
     let evidence = std::path::PathBuf::from(std::env::var_os("WS14_EVIDENCE_DIR").unwrap());
     let mounted = evidence.join("fallback-mounted");
     let armed = evidence.join("fallback-armed");
+    let settlement_mounted = evidence.join("settlement-mounted");
+    let settlement_armed = evidence.join("settlement-armed");
+    let settlement_captured = evidence.join("settlement-captured");
     let db = j.state.db.clone();
     let state = j.state.clone();
     let delayed = live.delay_history.clone();
@@ -183,6 +186,16 @@ async fn ws14_live_proven_unsent_fallback_and_settlement_chromium() {
                 .unwrap()
                 .unwrap();
             assert!(stored.supervisor_write.is_none());
+            while !settlement_mounted.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            captured.store(false, Ordering::SeqCst);
+            delayed.store(true, Ordering::SeqCst);
+            std::fs::write(settlement_armed, "armed").unwrap();
+            while !captured.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            std::fs::write(settlement_captured, "captured").unwrap();
         })
         .await
         .expect("mounted browser drives the real unsent fallback");

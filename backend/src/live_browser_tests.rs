@@ -82,7 +82,7 @@ impl LiveBrowser {
                             let response = next.run(request).await;
                             if history && delay.swap(false, std::sync::atomic::Ordering::SeqCst) {
                                 captured.store(true, std::sync::atomic::Ordering::SeqCst);
-                                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                             }
                             response
                         }
