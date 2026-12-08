@@ -657,6 +657,9 @@ unchanged.
 
 ### Model credit eligibility v1
 
+The versioned request/response shapes are published in
+[`model-credit-eligibility.v1.schema.json`](../backend/specs/model-credit-eligibility.v1.schema.json).
+
 `POST /api/v1/llm/credit-eligibility` is an authenticated read-only funding
 observation for a proposed bounded model phase. It accepts `version: 1`, an
 existing `connection_id`, `protocol: "openai_chat"`, a nonempty `model` label and

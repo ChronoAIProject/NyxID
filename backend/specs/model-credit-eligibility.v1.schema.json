@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:nyxid:model-credit-eligibility:v1",
+  "title": "Model credit eligibility v1",
+  "$defs": {
+    "credits": {
+      "type": "string",
+      "description": "Exact Credits, positive and at most 1000000, representable in picocredits (10^-12 Credits). Extra trailing fractional zeros and exact decimal exponent notation are accepted."
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "connection_id", "protocol", "model", "maximum_credits"],
+      "properties": {
+        "version": { "const": 1 },
+        "connection_id": { "type": "string", "format": "uuid" },
+        "protocol": { "const": "openai_chat" },
+        "model": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "maximum_credits": { "$ref": "#/$defs/credits" }
+      }
+    },
+    "response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "status", "reason", "observed_at", "maximum_credits", "pricing_revision"],
+      "properties": {
+        "version": { "const": 1 },
+        "status": { "enum": ["eligible", "insufficient", "unsupported", "temporarily_unverifiable"] },
+        "reason": { "type": "string", "minLength": 1 },
+        "observed_at": { "type": "string", "format": "date-time" },
+        "maximum_credits": { "$ref": "#/$defs/credits" },
+        "pricing_revision": { "type": ["string", "null"], "pattern": "^sha256:[a-f0-9]{64}$" }
+      }
+    }
+  }
+}
