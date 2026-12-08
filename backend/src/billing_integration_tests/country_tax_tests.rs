@@ -2629,6 +2629,16 @@ async fn country_full_billing_pass_releases_lease_and_runs_downstream_on_two_tic
         .with_priority(1)
         .mount(&f.provider)
         .await;
+    Mock::given(wiremock::matchers::path(format!(
+        "/api/v1/wallets/{}/wallet_transactions",
+        urlencoding::encode(f.wallet.lago_wallet_id.as_deref().unwrap())
+    )))
+    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        "wallet_transactions":[],"meta":{"total_count":0,"total_pages":1}
+    })))
+    .with_priority(1)
+    .mount(&f.provider)
+    .await;
     let config = crate::config::AppConfig {
         billing_enabled: true,
         billing_country_tax: f.policy.clone(),
