@@ -89,6 +89,12 @@ try {
       await expect(page).toHaveURL(new RegExp(`card=${info.request}`));
       await page.goto(`${info.base}${info.ownerReviewPath}`);
       await expect(page.getByText(/original owner chat|original private chat/).first()).toBeVisible({ timeout: 30_000 });
+      const ownerReview = page.locator("section").filter({
+        has: page.getByRole("heading", { name: "Decide in the original owner chat", exact: true }),
+      }).last();
+      await expect(ownerReview.locator("p").first()).toContainText(/Update/i);
+      await expect(ownerReview.locator("details")).toHaveCount(1);
+      await expect(ownerReview.locator("details")).not.toHaveAttribute("open", "");
       await expect(page.getByRole("main").getByRole("button", { name: /^(Allow|Deny|Approve(?: and send)?|Reject)$/ })).toHaveCount(0);
       await page.screenshot({ path: path.join(info.evidence, `owner-chat-exact-review-${viewport.width}.png`), fullPage: true });
     }
