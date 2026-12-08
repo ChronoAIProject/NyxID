@@ -15101,8 +15101,6 @@ pub(crate) mod proxy_resolution_integration_tests {
                 .await
                 .unwrap();
             let default = defaults
-                .as_ref()
-                .unwrap()
                 .iter()
                 .find(|header| header.name.eq_ignore_ascii_case(header_name))
                 .unwrap();

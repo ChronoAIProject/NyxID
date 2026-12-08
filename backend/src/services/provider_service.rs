@@ -6226,42 +6226,45 @@ async fn seeded_header_update(
         bson::Bson::Array(values) => values.clone(),
         _ => return Err(AppError::Internal("Invalid seeded header storage".into())),
     };
-    let original_len = values.len();
-    for entry in seeded {
-        if !values.iter().any(|value| {
-            value
-                .as_document()
-                .and_then(|h| h.get_str("name").ok())
-                .is_some_and(|name| name.eq_ignore_ascii_case(entry.name))
-        }) {
-            let stored = if encryption_keys.contextual_record_writes() {
-                let invalid = || AppError::Internal("Invalid seeded service identity".into());
-                let record = source.get_str("_id").map_err(|_| invalid())?;
-                let owner = match source.get("owner_user_id") {
-                    None | Some(bson::Bson::Null) => {
-                        source.get_str("created_by").map_err(|_| invalid())?
-                    }
-                    Some(bson::Bson::String(owner)) => owner.as_str(),
-                    Some(_) => return Err(invalid()),
-                };
-                stored_seeded_headers(encryption_keys, record, owner, std::slice::from_ref(entry))
-                    .await?
-                    .pop()
-                    .ok_or_else(invalid)?
-            } else {
-                seeded_header_to_model(entry)
-            };
-            values.push(
-                bson::to_bson(&stored)
-                    .map_err(|_| AppError::Internal("Seeded header encoding failed".into()))?,
-            );
-        }
-    }
-    if values.len() > MAX_DEFAULT_HEADERS {
+    let missing: Vec<_> = seeded
+        .iter()
+        .filter(|entry| {
+            !values.iter().any(|value| {
+                value
+                    .as_document()
+                    .and_then(|h| h.get_str("name").ok())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(entry.name))
+            })
+        })
+        .collect();
+    if values.len() + missing.len() > MAX_DEFAULT_HEADERS {
         return Err(AppError::Conflict("Required seeded headers exceed the 16-header limit; remove custom headers before reconciliation".into()));
     }
-    if values.len() == original_len {
+    if missing.is_empty() {
         return Ok(None);
+    }
+    for entry in missing {
+        let stored = if encryption_keys.contextual_record_writes() {
+            let invalid = || AppError::Internal("Invalid seeded service identity".into());
+            let record = source.get_str("_id").map_err(|_| invalid())?;
+            let owner = match source.get("owner_user_id") {
+                None | Some(bson::Bson::Null) => {
+                    source.get_str("created_by").map_err(|_| invalid())?
+                }
+                Some(bson::Bson::String(owner)) => owner.as_str(),
+                Some(_) => return Err(invalid()),
+            };
+            stored_seeded_headers(encryption_keys, record, owner, std::slice::from_ref(entry))
+                .await?
+                .pop()
+                .ok_or_else(invalid)?
+        } else {
+            seeded_header_to_model(entry)
+        };
+        values.push(
+            bson::to_bson(&stored)
+                .map_err(|_| AppError::Internal("Seeded header encoding failed".into()))?,
+        );
     }
     let mut filter = doc! {"_id":source.get("_id").cloned().ok_or_else(|| AppError::Internal("Missing seeded service identity".into()))?,
     "default_request_headers":original};
@@ -15074,57 +15077,68 @@ mod opaque_seeded_header_tests {
             "value_encrypted":bson::Binary {subtype:bson::spec::BinarySubtype::Generic,bytes:vec![7;40]},
             "value_context_version":3,"additive_unknown":"preserved"}]};
         col.insert_one(original.clone()).await.unwrap();
-        let (filter, update) = seeded_header_update(
-            &original,
-            ANTHROPIC_DEFAULT_HEADERS,
-            &compatible_keys(),
-            Utc::now(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        for change in [
-            doc! {"owner_user_id":"next-owner"},
-            doc! {"default_request_headers":[{"name":"X-Replacement","value":"new"}]},
-            doc! {"default_request_headers.0.value_context_version":4},
-        ] {
+        for keys in [compatible_keys(), crate::test_utils::test_encryption_keys()] {
+            let (filter, update) =
+                seeded_header_update(&original, ANTHROPIC_DEFAULT_HEADERS, &keys, Utc::now())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let appended = update
+                .get_document("$set")
+                .unwrap()
+                .get_array("default_request_headers")
+                .unwrap();
+            for header in &appended[1..] {
+                let header = header.as_document().unwrap();
+                if keys.contextual_record_writes() {
+                    assert_eq!(header.get_str("value").unwrap(), "");
+                    assert_eq!(header.get_i32("value_context_version").unwrap(), 4);
+                    assert!(header.get_binary_generic("value_encrypted").is_ok());
+                } else {
+                    assert!(matches!(
+                        header.get("value_encrypted"),
+                        Some(bson::Bson::Null)
+                    ));
+                }
+            }
+            for change in [
+                doc! {"owner_user_id":"next-owner"},
+                doc! {"default_request_headers":[{"name":"X-Replacement","value":"new"}]},
+                doc! {"default_request_headers.0.value_context_version":4},
+            ] {
+                col.replace_one(doc! {"_id":"row"}, original.clone())
+                    .await
+                    .unwrap();
+                col.update_one(doc! {"_id":"row"}, doc! {"$set":change})
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    col.update_one(filter.clone(), update.clone())
+                        .await
+                        .unwrap()
+                        .matched_count,
+                    0
+                );
+            }
             col.replace_one(doc! {"_id":"row"}, original.clone())
                 .await
                 .unwrap();
-            col.update_one(doc! {"_id":"row"}, doc! {"$set":change})
-                .await
-                .unwrap();
             assert_eq!(
-                col.update_one(filter.clone(), update.clone())
+                col.update_one(filter, update).await.unwrap().matched_count,
+                1
+            );
+            let actual = col.find_one(doc! {"_id":"row"}).await.unwrap().unwrap();
+            assert_eq!(
+                actual.get_array("default_request_headers").unwrap()[0],
+                original.get_array("default_request_headers").unwrap()[0]
+            );
+            assert!(
+                seeded_header_update(&actual, ANTHROPIC_DEFAULT_HEADERS, &keys, Utc::now())
                     .await
                     .unwrap()
-                    .matched_count,
-                0
+                    .is_none()
             );
         }
-        col.replace_one(doc! {"_id":"row"}, original.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            col.update_one(filter, update).await.unwrap().matched_count,
-            1
-        );
-        let actual = col.find_one(doc! {"_id":"row"}).await.unwrap().unwrap();
-        assert_eq!(
-            actual.get_array("default_request_headers").unwrap()[0],
-            original.get_array("default_request_headers").unwrap()[0]
-        );
-        assert!(
-            seeded_header_update(
-                &actual,
-                ANTHROPIC_DEFAULT_HEADERS,
-                &compatible_keys(),
-                Utc::now()
-            )
-            .await
-            .unwrap()
-            .is_none()
-        );
         db.drop().await.unwrap();
     }
     #[tokio::test]
@@ -15135,16 +15149,12 @@ mod opaque_seeded_header_tests {
                 .is_err()
         );
         let mut row = doc! {"_id":"row","default_request_headers":names.iter().map(|name|doc! {"name":name,"value":"v"}).collect::<Vec<_>>()};
-        assert!(matches!(
-            seeded_header_update(
-                &row,
-                ANTHROPIC_DEFAULT_HEADERS,
-                &compatible_keys(),
-                Utc::now()
-            )
-            .await,
-            Err(AppError::Conflict(_))
-        ));
+        for keys in [compatible_keys(), crate::test_utils::test_encryption_keys()] {
+            assert!(matches!(
+                seeded_header_update(&row, ANTHROPIC_DEFAULT_HEADERS, &keys, Utc::now()).await,
+                Err(AppError::Conflict(_))
+            ));
+        }
         row.insert(
             "default_request_headers",
             names[..14]
