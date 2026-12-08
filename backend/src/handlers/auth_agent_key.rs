@@ -856,3 +856,6 @@ pub(super) mod guarded_delivery_tests {
         assert_eq!(serde_json::to_value(fixture()).unwrap(), decoded);
     }
 }
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(DeliveryResponse, std::fmt::Display);

@@ -79,3 +79,15 @@ pub fn render_credential_frame(template: &str, credential: &str) -> Zeroizing<Ve
     }
     bytes
 }
+
+#[cfg(test)]
+#[test]
+fn zeroizing_debug_redacts_owned_secret_buffers() {
+    let dummy = "nyx1955-dummy-guarded-buffer";
+    let text = zeroize::Zeroizing::new(dummy.to_owned());
+    let bytes = zeroize::Zeroizing::new(dummy.as_bytes().to_vec());
+    assert!(!format!("{text:?} {text:#?}").contains(dummy));
+    assert!(!format!("{bytes:?} {bytes:#?}").contains(&format!("{:?}", dummy.as_bytes())));
+    let secret = SecretText::from(dummy);
+    assert!(!format!("{secret:?} {secret:#?}").contains(dummy));
+}

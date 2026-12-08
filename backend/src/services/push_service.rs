@@ -1332,3 +1332,21 @@ mod guarded_push_cache_1955_tests {
         assert_eq!(header.kid.as_deref(), Some("fixture"));
     }
 }
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(FcmAuth, std::fmt::Debug);
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(FcmAuth, std::fmt::Display);
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(ApnsAuth, std::fmt::Debug);
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(ApnsAuth, std::fmt::Display);
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(CachedToken, std::fmt::Debug);
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(CachedToken, std::fmt::Display);

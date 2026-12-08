@@ -1006,3 +1006,34 @@ mod guarded_identity_header_tests {
         assert!(!format!("{headers:?}").contains("nyx1955-dummy"));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn resolved_and_legacy_stored_header_debug_redact_plaintext() {
+    let dummy = "nyx1955-dummy-stored-header";
+    let resolved = ResolvedDefaultRequestHeader {
+        name: "x-private".into(),
+        value: dummy.to_owned().into(),
+        overridable: false,
+        sensitive: false,
+    };
+    let stored: StoredDefaultRequestHeader =
+        serde_json::from_value(serde_json::json!({"name":"x-private","value":dummy})).unwrap();
+    assert!(!format!("{resolved:?} {stored:?}").contains(dummy));
+    assert_eq!(serde_json::to_value(stored).unwrap()["value"], dummy);
+}
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(
+    ResolvedDefaultRequestHeader,
+    std::fmt::Display
+);
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(
+    StoredDefaultRequestHeader,
+    std::fmt::Display
+);
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(SecretHeaders, std::fmt::Display);
