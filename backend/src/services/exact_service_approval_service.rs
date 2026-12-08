@@ -661,15 +661,28 @@ pub async fn redeem_request(
                     }
                 }
             }
-            Ok(mcp_service::McpToolExecutionOutcome::ProviderOutcomeUnknown(_)) => {
-                ExactServiceApprovalRedemption {
-                    status: ExactServiceRedemptionStatus::Failed,
-                    admitted_at: now,
-                    completed_at: Some(completed_at),
-                    receipt: None,
-                    failure_code: Some(PROVIDER_OUTCOME_UNKNOWN.to_string()),
-                }
-            }
+            Ok(
+                mcp_service::McpToolExecutionOutcome::ProviderOutcomeUnknown(_)
+                | mcp_service::McpToolExecutionOutcome::ProviderResponseBodyError {
+                    error_code: "response_body_read_failed",
+                    ..
+                },
+            ) => ExactServiceApprovalRedemption {
+                status: ExactServiceRedemptionStatus::Failed,
+                admitted_at: now,
+                completed_at: Some(completed_at),
+                receipt: None,
+                failure_code: Some(PROVIDER_OUTCOME_UNKNOWN.to_string()),
+            },
+            Ok(mcp_service::McpToolExecutionOutcome::ProviderResponseBodyError {
+                error, ..
+            }) => ExactServiceApprovalRedemption {
+                status: ExactServiceRedemptionStatus::Failed,
+                admitted_at: now,
+                completed_at: Some(completed_at),
+                receipt: None,
+                failure_code: Some(safe_execution_failure_code(&error).to_string()),
+            },
             Ok(mcp_service::McpToolExecutionOutcome::ProviderUnreachable(_)) => {
                 ExactServiceApprovalRedemption {
                     status: ExactServiceRedemptionStatus::Failed,
@@ -2369,6 +2382,7 @@ mod tests {
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
+            supervisor_write: None,
             assistant_group: None,
             id: id.to_string(),
             user_id: "user-alpha".to_string(),
@@ -2424,6 +2438,7 @@ mod tests {
             "client-alpha",
             None,
             approval_service::ApprovalRequestOperation {
+                supervisor_write: None,
                 fresh_decision: false,
                 caller_api_key_id: None,
                 protocol: None,

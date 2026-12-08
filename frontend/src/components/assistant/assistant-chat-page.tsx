@@ -12,7 +12,7 @@ import { useConnectionDown } from "@/hooks/use-connection-down";
 import { SharedConsentDecision } from "./shared-consent-decision";
 import { DecisionStack } from "./decision-stack";
 import { useChatDecisions } from "@/hooks/use-chat-decisions";
-import { decisionMessageId, type PendingChatDecision } from "@/lib/assistant/pending-decisions";
+import { chatApprovalDecision, decisionMessageId, pendingChatApproval, type PendingChatDecision } from "@/lib/assistant/pending-decisions";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import type { PreparedMicrophone } from "@/lib/microphone-capture";
 import { navigateWithBuildUpdate } from "@/lib/build-update-navigation";
@@ -1097,7 +1097,7 @@ function NyxAgentThreadPage() {
   const canMaintainAgent = selectedAgent?.owner_kind !== "org" || selectedAgent.can_maintain !== false;
   const decisionScope = `${user?.id}:${selectedId ?? "draft"}`;
   const [decisionReveal, setDecisionReveal] = useState({ scope: "", id: "", card: "", revision: 0 });
-  const { decisions, consentError } = useChatDecisions({
+  const { decisions, consentError, now: decisionNow = Date.now() } = useChatDecisions({
     acknowledgements: chat.acknowledgements.filter((row) => canMaintainAgent || row.kind === "action"),
     approvals: chat.approvals,
     accessMode,
@@ -1158,7 +1158,7 @@ function NyxAgentThreadPage() {
         decisions.length > 0 ||
         (conversation?.pending_acknowledgements ?? 0) > 0 ||
         chat.acknowledgements.some((row) => row.status === "pending") ||
-        chat.approvals.some((row) => !row.status || row.status === "pending"),
+        chat.approvals.some((row) => pendingChatApproval(row, decisionNow)),
     }),
     settledReplyOf(chat.session.messages),
   );
@@ -1202,12 +1202,17 @@ function NyxAgentThreadPage() {
         block={{
           type: "approval_card", block_id: `nyxagent-approval:${approval.id}`,
           approval_request_id: approval.id, execution_proposal: approval.execution_proposal,
-          body: `${approval.service_name}: ${approval.summary}`, service_slug: approval.service_slug,
+          decision_destination: approval.decision_destination,
+          body: `${approval.service_name}: ${approval.summary}`,
+          service_slug: approval.service_slug,
+          service_name: approval.service_name,
+          presentation: approval.presentation ?? undefined,
           agent_key_prefix: approval.agent_key_prefix, approval_mode: approval.approval_mode,
           grant_duration_sec: null, expires_at: approval.expires_at,
-          decision: approval.status === "approved" ? "approved" : approval.status === "rejected" ? "denied" : approval.status === "expired" ? "expired" : null,
+          decision: chatApprovalDecision(approval, decisionNow),
           decision_channel: null,
         }}
+        serviceName={approval.service_name}
         reviewPath={approval.review_path}
         onRequestAgain={!chat.isStreaming && !destroyed ? () => requestConfirmationAgain(approval.id, "proxy approval") : undefined}
         onDecide={(approved) => chat.decideApproval(approval.id, approved)}
@@ -1550,7 +1555,7 @@ function NyxAgentThreadPage() {
                   (row) => message.id === `nyxagent-approval:${row.id}`,
                 );
                 if (approval) {
-                  return renderDecision({ id: `approval:${approval.id}`, kind: "approval", request: approval });
+                  return <div className="ml-[30px]">{renderDecision({ id: `approval:${approval.id}`, kind: "approval", request: approval })}</div>;
                 }
                 const acknowledgement = chat.acknowledgements.find(
                   (row) => message.id === `nyxagent-acknowledgement:${row.id}`,
@@ -1570,7 +1575,7 @@ function NyxAgentThreadPage() {
                 ...chat.acknowledgements.map(
                   (row) => `${row.id}:${row.status}`,
                 ),
-                ...chat.approvals.map((row) => `approval:${row.id}:${row.status ?? "pending"}:${row.expires_at}`),
+                ...chat.approvals.map((row) => `approval:${row.id}:${row.status ?? "pending"}:${chatApprovalDecision(row, decisionNow) ?? "pending"}:${row.decision_destination ?? ""}:${row.execution_proposal?.state ?? ""}:${row.expires_at}:${row.presentation?.operation ?? ""}:${row.presentation?.target ?? ""}:${row.presentation?.raw_request ?? ""}:${row.presentation?.agent_note ?? ""}`),
               ].join(",")}
               bottomInset={composerHeight}
               // A linked review card may sit outside the mounted window.

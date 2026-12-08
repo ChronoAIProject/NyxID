@@ -811,6 +811,15 @@ full PUT omits routing and uses the routing response version; full PUT preserves
 saved routing. Native WhatsApp uses the same split. Relay definitions keep their
 existing requests and do not call the routing endpoint.
 
+Successful full `PUT /v1/channels/{id}` responses carry an opaque, positive
+committed version strictly greater than `expected_version`. Mutation custody
+can advance the record through several writes, so the committed version need
+not be `expected_version + 1`. NyxID requires the intended native source and
+saved policy acknowledgement before retaining that exact returned version;
+missing, non-positive or non-advancing versions do not acknowledge the write.
+`PUT /v1/channels/{id}/routing` retains its single-write contract: a successful
+acknowledgement carries exactly `expected_version + 1`.
+
 Setup and direct-to-native handoff require the final intended source **and**
 saved routing acknowledgement before committing `ready`. Each acknowledged
 setup version is retained in the provisional release; the final response version
@@ -861,7 +870,13 @@ DMs have kind `private`; guild channels and threads have kind `group`. A thread'
 `thread_id` equals its channel ID. The separate relay validation is retained.
 DMs preserve the relay conversation mapping; group members share one partition
 and each thread remains separate. Human owner verification, guests, `members`
-and `reply_mode` all pass through shared admission.
+and `reply_mode` all pass through shared admission. Sender display names pass
+through from `activity.actor.display_name` (and on guild/thread reads, from the
+authenticated Discord message `author.global_name` falling back to
+`author.username`) into private-chat titles, shared-thread attribution, and
+structured turn context alongside the keyed, bot-scoped opaque `sender.id` (see
+[Channel Bot Relay](./CHANNEL_BOT_RELAY.md#callback-acknowledgment)); legacy
+events without a display name fall back to `Discord user …<last 4>`.
 
 For guild messages NyxID makes bounded authenticated reads of the original
 Discord message and channel, and, when needed, the exact reply reference.
@@ -884,11 +899,28 @@ derived from the change. Private native WhatsApp notifications use the same
 completion under live callback custody.
 
 CMA routes a dispatch with a valid acceptance prefix to response GET and SSE
-replay. A 400 validation_error before acceptance can instead leave a FIFO head
-in `unknown` without a response ID. The routed CMA adapter at `01e30c8e`
-disables exact-body re-POST. Existing heads in that state require CMA-side
-resolution. During rollout, an old NyxID replica can still refuse a new
+replay. NyxID refuses an unrecognized native dispatch before admission with
+HTTP 400, `application/json`, no `X-CMA-Response-ID`, and
+`{"error":"validation_error","error_code":1008,"message":"…"}`. CMA at or
+after `d05f1671` settles exactly this refusal as `provider_validation_refused`
+and dispatches the partition's next event; the body is valid JSON of at most
+64 KiB, `error_code` is a number, `message` is a string, and neither `code` nor
+`error.code` selects CMA's preceding `invalid_json` branch. Unmatched HTTP 400
+refusal shapes in this classifier leave the head `unknown`; HTTP 400
+`invalid_json` and HTTP 429 `conversation_not_ready` are classified separately
+as definite refusals. Older CMA builds without this HTTP 400 validation
+classifier can also leave the NyxID validation refusal `unknown` without a
+response ID. Historical heads already in `unknown` require CMA-side resolution.
+The routed CMA adapter at `01e30c8e` disables
+exact-body re-POST. During rollout, an old NyxID replica can still refuse a new
 notification. See [CMA's dispatcher](https://github.com/ChronoAIProject/cma/blob/01e30c8e9eb9ad2805ea6ba3d03a9a7070499d00/api/crates/cmaeg/src/turns/routed/dispatcher.rs).
+The refusal persists `gateway_native_delivery = "intake_validation_refused"`
+on channel status. For active, ready native Discord/WhatsApp channels without
+a higher-precedence bot failure, setup release or pending key rotation, Bot
+Health maps it on read to `recommended_action: "contact_admin"` with guidance
+to the `nyxbot_provider_refused` audit and gateway Activity. Subsequent
+`response_ready`, `response_failed`, `reply_*`, `cma_receipt_*`, `intake_refused`
+or `intake_unavailable` transitions overwrite this delivery value.
 
 Status exposes `gateway_native_phase`, `gateway_native_activation` and
 `gateway_native_delivery`. A rejected native setup also exposes the optional

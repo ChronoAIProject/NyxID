@@ -620,6 +620,7 @@ function AgentRow({
   activeThreadId,
   renderThread,
   threadColumnEnabled = true,
+  resetVersion,
 }: {
   readonly agent: AssistantAgent;
   readonly selected: boolean;
@@ -627,6 +628,7 @@ function AgentRow({
   readonly activeThreadId: string | undefined;
   readonly renderThread: (conversation: Conversation, showDetails?: boolean) => ReactNode;
   readonly threadColumnEnabled?: boolean;
+  readonly resetVersion: number;
 }) {
   useUiTranslation();
   const activity = useAgentAvatarsEnabled()
@@ -648,6 +650,15 @@ function AgentRow({
     : { own: [], bots: [] };
   const ordered = pinnedConversationsFirst(threads.own, pinnedIds);
   const [showAllThreads, setShowAllThreads] = useState(false);
+  const [wasSelected, setWasSelected] = useState(selected);
+  const [lastResetVersion, setLastResetVersion] = useState(resetVersion);
+  // Reset disclosure before rendering a new selection, keeping the row mounted.
+  if (wasSelected !== selected || lastResetVersion !== resetVersion) {
+    setWasSelected(selected);
+    setLastResetVersion(resetVersion);
+    setFolded(undefined);
+    setShowAllThreads(false);
+  }
   const threadListId = useId();
   const ownerUserId = useAuthStore((state) => state.user?.id ?? null);
   const draftedConversationIds = useAssistantDraftStore(
@@ -752,15 +763,7 @@ function AgentRow({
               agent.status === "destroyed" && "opacity-50",
             )}
           >
-            <span
-              className={cn(
-                // -my-1/py-1 grow the masked box past the avatar, so the fade
-                // never clips the status dot that overhangs it.
-                "-my-1 flex min-w-0 flex-1 items-center gap-2.5 py-1",
-                hasMenu && "[@media(hover:none)]:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))] group-hover:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))]",
-                menuOpen && TITLE_FADE,
-              )}
-            >
+            <span className="-my-1 flex min-w-0 flex-1 items-center gap-2.5 py-1">
               <span className="relative flex shrink-0">
                 <AgentAvatar agent={agent} size="sm" mood={activity} />
                 {nyxbot || (activity && activity !== "idle") ? null : (
@@ -774,6 +777,12 @@ function AgentRow({
                   />
                 )}
               </span>
+              {/* Keep the avatar outside the text fade's compositing layer. */}
+              <span className={cn(
+                "flex min-w-0 flex-1 items-center gap-2.5",
+                hasMenu && "[@media(hover:none)]:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))] group-hover:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))]",
+                menuOpen && TITLE_FADE,
+              )}>
               <span className="flex min-w-0 flex-1 items-center gap-1">
                 <span className="min-w-0 truncate">{name}</span>
                 {!threadsColumn ? <ChevronRight
@@ -799,6 +808,7 @@ function AgentRow({
                   {pending}
                 </span>
               ) : null}
+              </span>
             </span>
           </button>
         </HandleTooltip>
@@ -844,6 +854,7 @@ function AgentRow({
       {expanded && (agent.can_use !== false || canReadGuestHistory) ? (
         // The guide line runs down from the avatar's centre.
         <div
+          key={resetVersion}
           role="group"
           aria-label={translateUi("Threads with {{value1}}", { value1: name })}
           className="mb-1 ml-[22px] mt-0.5 space-y-px border-l border-border/60 pl-1"
@@ -902,6 +913,7 @@ function AgentsSection({
   renderThread,
   threadColumnEnabled = true,
   createMenu,
+  resetVersion,
 }: {
   readonly model: SidebarAgents;
   /** The + beside the AGENTS label (personal agent, organization agent, crew). */
@@ -909,9 +921,15 @@ function AgentsSection({
   readonly activeThreadId: string | undefined;
   readonly renderThread: (conversation: Conversation, showDetails?: boolean) => ReactNode;
   readonly threadColumnEnabled?: boolean;
+  readonly resetVersion: number;
 }) {
   useUiTranslation();
   const [showDestroyed, setShowDestroyed] = useState(false);
+  const [lastResetVersion, setLastResetVersion] = useState(resetVersion);
+  if (lastResetVersion !== resetVersion) {
+    setLastResetVersion(resetVersion);
+    setShowDestroyed(false);
+  }
   const destroyed = model.agents.filter((agent) => agent.status === "destroyed");
   const visible = model.agents
     .filter((agent) => showDestroyed || agent.status !== "destroyed")
@@ -923,13 +941,14 @@ function AgentsSection({
       <AgentsLoadState model={model} />
       {visible.map((agent) => (
         <AgentRow
-          key={`${agent.id}:${agent.id === model.selectedAgentId}`}
+          key={agent.id}
           agent={agent}
           selected={agent.id === model.selectedAgentId}
           model={model}
           activeThreadId={activeThreadId}
           renderThread={renderThread}
           threadColumnEnabled={threadColumnEnabled}
+          resetVersion={resetVersion}
         />
       ))}
       {destroyed.length ? (
@@ -1385,7 +1404,8 @@ export function AssistantSidebar({
           <>
             <AgentsSection
               createMenu={<CreateAgentMenu agents={agents} onNewCrew={groups?.onNewGroup} />}
-              key={`${user?.id}:${activeView}:${threadPreviewVersion}`}
+              key={`${user?.id}:${activeView}`}
+              resetVersion={threadPreviewVersion}
               model={agents}
               activeThreadId={activeConversationId}
               renderThread={renderRow}

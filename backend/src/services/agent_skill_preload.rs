@@ -24,6 +24,10 @@ pub const MAX_PRELOAD_FILES: usize = 8;
 /// The HTTP composition supplies Ornn transport without coupling the runtime
 /// or preload business rules to handlers.
 #[async_trait::async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait ContextProvider: Send + Sync {
     async fn prepare(
         &self,

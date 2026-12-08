@@ -30,6 +30,20 @@ use crate::services::operation_descriptor::OperationDescriptor;
 use crate::services::push_service::{ApnsAuth, FcmAuth};
 use crate::telemetry::{TelemetryClient, TelemetryContext, TelemetryEvent, emit_event};
 
+/// Public decision boundary only; never includes source identity or review material.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionDestination {
+    OriginatingOwnerChat,
+}
+
+pub(crate) fn decision_destination(request: &ApprovalRequest) -> Option<DecisionDestination> {
+    request
+        .supervisor_write
+        .as_ref()
+        .map(|_| DecisionDestination::OriginatingOwnerChat)
+}
+
 /// Caller interaction capability, independent of authorization and transport.
 /// Disabling requests never bypasses policy or invalidates an existing grant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -891,6 +905,7 @@ async fn check_grant(
 /// mint an org-scoped grant on approval (see ChronoAIProject/NyxID#364).
 #[derive(Clone, Debug)]
 pub struct ApprovalRequestOperation {
+    pub(crate) supervisor_write: Option<Box<crate::models::approval_request::SupervisorWrite>>,
     pub fresh_decision: bool,
     pub caller_api_key_id: Option<String>,
     pub protocol: Option<String>,
@@ -911,6 +926,7 @@ pub struct ApprovalRequestOperation {
 impl ApprovalRequestOperation {
     pub fn from_descriptor(descriptor: &OperationDescriptor, grant_scope: Option<String>) -> Self {
         Self {
+            supervisor_write: None,
             fresh_decision: false,
             caller_api_key_id: None,
             protocol: Some(descriptor.protocol.summary_prefix().into()),
@@ -936,6 +952,29 @@ impl ApprovalRequestOperation {
                     .map_or(deadline, |existing| existing.min(deadline)),
             );
         }
+    }
+
+    /// Both transports bind the same connected occurrence without extending
+    /// the caller's budget, configured timeout or original channel source.
+    pub(crate) fn bind_supervisor_review(
+        &mut self,
+        binding: Box<crate::models::approval_request::SupervisorWrite>,
+        timeout_secs: u32,
+    ) {
+        let received = CALLBACK_INGRESS
+            .try_with(|at| *at)
+            .unwrap_or_else(|_| approval_now());
+        let mut deadline = (received
+            + Duration::seconds(i64::from(timeout_secs.min(NYXBOT_CONNECTED_WRITE_SECS))))
+        .min(binding.source.channel.expires_at);
+        if let Some(marked) = &binding.marked {
+            deadline = deadline.min(marked.task.hard_deadline);
+        }
+        self.connected_deadline = Some(
+            self.connected_deadline
+                .map_or(deadline, |current| current.min(deadline)),
+        );
+        self.supervisor_write = Some(binding);
     }
 
     pub fn with_exact_service(mut self, binding: ExactServiceApprovalBinding) -> Self {
@@ -1116,6 +1155,7 @@ pub async fn create_approval_request(
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
+            supervisor_write: operation.supervisor_write.clone(),
             assistant_group: operation.assistant_group.clone(),
             id: operation
                 .connected_request_id
@@ -1183,6 +1223,10 @@ pub async fn create_approval_request(
         }
     })?;
 
+    if request.supervisor_write.is_some() {
+        return Ok(request);
+    }
+
     let notify = || {
         notify_service_approval(
             db,
@@ -1207,6 +1251,42 @@ pub async fn create_approval_request(
         notify().await?
     };
     Ok(updated.unwrap_or(request))
+}
+
+/// Only a positively unsent review can return to the preexisting inbox path.
+/// Unknown or partially dispatched reviews keep their dedicated fences.
+pub(crate) async fn fallback_supervisor_review(
+    state: &crate::AppState,
+    request: &ApprovalRequest,
+) -> AppResult<ApprovalRequest> {
+    if request
+        .supervisor_write
+        .as_ref()
+        .is_some_and(|b| b.version != 1 || b.marked.is_some())
+    {
+        return Err(AppError::Forbidden(
+            "The required original-chat review was not delivered; no write is authorized".into(),
+        ));
+    }
+    let updated=state.db.collection::<ApprovalRequest>(REQUESTS).find_one_and_update(doc! {
+        "_id":&request.id,"user_id":&request.user_id,"status":"pending",
+        "expires_at":{"$gt":bson::DateTime::now()},"supervisor_write.review_confirmed":false,
+        "supervisor_write.dm_decision_receipt":null,"supervisor_write.dispatching":false,
+        "supervisor_write.version":1,"supervisor_write.marked":null
+    },doc! {"$unset":{"supervisor_write":""}})
+        .return_document(ReturnDocument::After).await?
+        .ok_or_else(|| AppError::Conflict("Review source changed".into()))?;
+    let notified = notify_service_approval(
+        &state.db,
+        &state.config,
+        &state.http_client,
+        state.fcm_auth.as_deref(),
+        state.apns_auth.as_deref(),
+        &updated.notify_user_ids,
+        &updated,
+    )
+    .await?;
+    Ok(notified.unwrap_or(updated))
 }
 
 async fn notify_service_approval(
@@ -1410,6 +1490,7 @@ pub async fn create_tool_approval_request(
         activity_outcome: None,
         activity_execution: None,
         execution_proposal: None,
+        supervisor_write: None,
         assistant_group: None,
         id: uuid::Uuid::new_v4().to_string(),
         user_id: user_id.to_string(),
@@ -1493,6 +1574,7 @@ pub async fn create_tool_approval_request(
 }
 
 pub(crate) enum DecisionSource {
+    SupervisorOwnerDm(AuditActor),
     Web(AuditActor),
     Telegram(i64),
 }
@@ -1504,12 +1586,13 @@ enum DecisionActor {
 impl DecisionSource {
     fn actor_identity(&self) -> DecisionActor {
         match self {
-            Self::Web(a) => DecisionActor::Web(a.user_id.clone()),
+            Self::Web(a) | Self::SupervisorOwnerDm(a) => DecisionActor::Web(a.user_id.clone()),
             Self::Telegram(id) => DecisionActor::Telegram(*id),
         }
     }
     fn channel(&self) -> &'static str {
         match self {
+            Self::SupervisorOwnerDm(_) => "supervisor_owner_dm",
             Self::Web(_) => "web",
             Self::Telegram(_) => "telegram",
         }
@@ -1524,7 +1607,7 @@ impl DecisionSource {
     ) -> AppResult<SecurityEffectIntent> {
         let owner;
         let actor = match self {
-            Self::Web(actor) => actor,
+            Self::Web(actor) | Self::SupervisorOwnerDm(actor) => actor,
             Self::Telegram(_) => {
                 owner = AuditActor {
                     user_id: owner_id.to_string(),
@@ -1609,6 +1692,11 @@ pub(crate) async fn process_decision_with_access(
         mut session,
     } = decision_request;
     super::execution_permission_dispatch::proposals::legacy_refusal(&current)?;
+    if current.supervisor_write.is_some() {
+        return Err(AppError::Forbidden(
+            "Review this exact write in its originating owner chat".into(),
+        ));
+    }
     if let Some(binding) = &current.assistant_group {
         super::org_group_service::authorize_approval(
             db,
@@ -1642,6 +1730,7 @@ pub(crate) async fn process_decision_with_access(
         "user_id": &current.user_id,
         "service_id": &current.service_id,
         "execution_proposal": bson::Bson::Null,
+        "supervisor_write": bson::Bson::Null,
     };
     if let Some(binding) = &current.assistant_group {
         filter.extend(doc! {
@@ -1717,6 +1806,49 @@ pub(crate) async fn process_decision_with_access(
     });
 
     Ok(updated)
+}
+
+/// The supervisor's source transaction supplies the verified owner and exact
+/// occurrence; the normal mutation retains atomic approval audit intents.
+pub(crate) async fn decide_supervisor_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    request: &ApprovalRequest,
+    approved: bool,
+    receipt: &str,
+) -> AppResult<()> {
+    let b = request
+        .supervisor_write
+        .as_deref()
+        .ok_or_else(|| AppError::Forbidden("Supervisor review required".into()))?;
+    let source = DecisionSource::SupervisorOwnerDm(AuditActor {
+        user_id: request.user_id.clone(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    });
+    let mutation = DecisionMutation {
+        authority: None,
+        collaboration: None,
+        approved,
+        duration_sec: None,
+        now: approval_now(),
+        grant_id: uuid::Uuid::new_v4().to_string(),
+        intent: source.intent(&request.id, &request.service_id, &request.user_id, approved)?,
+        filter: doc! {"_id":&request.id,"user_id":&request.user_id,"status":"pending",
+        "approval_mode":"per_request","execution_proposal":null,"exact_service":null,
+        "assistant_group":null,"from_org_policy":false,"supervisor_write.version":b.version as i32,
+        "supervisor_write.code_digest":&b.code_digest,"supervisor_write.review_confirmed":true,
+        "supervisor_write.dispatching":false,"supervisor_write.dm_decision_receipt":null},
+        update: doc! {"status":if approved {"approved"} else {"rejected"},
+        "decided_at":bson::DateTime::from_chrono(approval_now()),"decision_channel":source.channel(),
+        "supervisor_write.dm_decision_receipt":receipt},
+    };
+    match mutation.apply(db, session).await? {
+        DecisionOutcome::Applied(_) => Ok(()),
+        _ => Err(AppError::Conflict("already_decided".into())),
+    }
 }
 
 enum DecisionOutcome {
@@ -2506,7 +2638,10 @@ async fn poll_for_decision(db: &Database, request_id: &str, timeout_secs: u32) -
             return Err(AppError::Forbidden("Approval request expired".into()));
         }
         match request.status.as_str() {
-            "approved" => return Ok(()),
+            "approved" => {
+                super::supervisor_write::approved_receipt(&request)?;
+                return Ok(());
+            }
             "rejected" => {
                 return Err(AppError::Forbidden(
                     "Approval request was rejected".to_string(),
@@ -5110,6 +5245,7 @@ mod tests {
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
+            supervisor_write: None,
             assistant_group: None,
             id: id.to_string(),
             user_id: "user-1".to_string(),
@@ -6398,6 +6534,7 @@ mod tests {
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
+            supervisor_write: None,
             assistant_group: None,
             id: uuid::Uuid::new_v4().to_string(),
             user_id: user_id.to_string(),
@@ -7455,6 +7592,152 @@ mod tests {
         assert_eq!(resolution.mode, ApprovalMode::Grant);
         assert_eq!(resolution.primary_owner_user_id, org_user_id);
         assert!(resolution.from_org_policy);
+    }
+
+    #[tokio::test]
+    async fn org_dominant_policy_concrete_camera_rule_matches_templated_spec_operation() {
+        let Some(db) = connect_test_database("appr_svc_org_templated_camera_rule").await else {
+            eprintln!("skipping: no MongoDB");
+            return;
+        };
+        let actor_id = uuid::Uuid::new_v4().to_string();
+        let org_user_id = uuid::Uuid::new_v4().to_string();
+        let service_id = uuid::Uuid::new_v4().to_string();
+
+        db.collection::<User>(USERS)
+            .insert_one(test_user(&org_user_id, UserType::Org))
+            .await
+            .unwrap();
+
+        // Mirrors `nyxid approval set-config <service> --org <org>
+        // --rule 'effect=auto_allow;methods=GET;path=/api/front_door/latest.jpg'
+        // --default-effect require_approval`.
+        let mut org_config =
+            make_service_config(&org_user_id, &service_id, true, ApprovalMode::PerRequest);
+        org_config.rules = vec![ApprovalRule {
+            mandatory_review: false,
+            methods: vec!["GET".into()],
+            resource_pattern: "/api/front_door/latest.jpg".into(),
+            verbs: vec![],
+            effect: ApprovalEffect::AutoAllow,
+            mode: ApprovalMode::PerRequest,
+            api_key_ids: vec![],
+        }];
+        org_config.default_effect = Some(ApprovalEffect::RequireApproval);
+        insert_config(&db, &org_config).await;
+
+        let endpoint = crate::services::mcp_service::McpToolEndpoint {
+            endpoint_id: "spec-op-snapshot".into(),
+            name: "camera_snapshot".into(),
+            description: Some("Fetch latest camera snapshot".into()),
+            method: "GET".into(),
+            path: "/api/{camera}/latest.jpg".into(),
+            parameters: Some(serde_json::json!([{
+                "name": "camera",
+                "in": "path",
+                "required": true,
+                "schema": {"type": "string"}
+            }])),
+            ..Default::default()
+        };
+        let service = crate::services::mcp_service::McpToolService {
+            service_id: service_id.clone(),
+            service_slug: "cameras".into(),
+            service_name: "Cameras".into(),
+            service_category: "custom".into(),
+            description: None,
+            endpoints: vec![endpoint.clone()],
+            durable_endpoint_metadata: Default::default(),
+            source: crate::services::mcp_service::McpToolSource::UserManaged {
+                user_service_id: service_id.clone(),
+                catalog_service_id: None,
+                effective_owner_id: org_user_id.clone(),
+                node_id: None,
+                has_server_credential: true,
+            },
+            executable: true,
+            is_generic_proxy: false,
+            invalid_openapi_contract: false,
+            workspace_destinations_pending: false,
+            recommended_skills: vec![],
+            recommended_skill_refs: None,
+            skills_revision: None,
+            proxy_operation_policy: Some(crate::models::downstream_service::ProxyOperationPolicy {
+                rules: vec![crate::models::downstream_service::ProxyOperationRule {
+                    method: "GET".into(),
+                    path_template: "/api/{camera}/latest.jpg".into(),
+                    ..Default::default()
+                }],
+            }),
+        };
+
+        let allowed_descriptor = crate::services::mcp_service::build_mcp_operation_descriptor(
+            &service,
+            &endpoint,
+            &serde_json::json!({"camera": "front_door"}),
+        )
+        .unwrap();
+        assert_eq!(
+            allowed_descriptor.resource.as_deref(),
+            Some("/api/front_door/latest.jpg")
+        );
+        let allowed = resolve_org_aware_approval(
+            &db,
+            &actor_id,
+            &org_user_id,
+            &service_id,
+            &allowed_descriptor,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(allowed.from_org_policy);
+        assert_eq!(allowed.effect, ApprovalEffect::AutoAllow);
+        assert!(!allowed.required);
+
+        let other_camera_descriptor = crate::services::mcp_service::build_mcp_operation_descriptor(
+            &service,
+            &endpoint,
+            &serde_json::json!({"camera": "back_door"}),
+        )
+        .unwrap();
+        let other = resolve_org_aware_approval(
+            &db,
+            &actor_id,
+            &org_user_id,
+            &service_id,
+            &other_camera_descriptor,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(other.from_org_policy);
+        assert_eq!(other.effect, ApprovalEffect::RequireApproval);
+        assert!(other.required);
+
+        let post_same_camera = crate::services::operation_descriptor::build_mcp_descriptor(
+            "POST",
+            "/api/front_door/latest.jpg",
+            None,
+        );
+        let post = resolve_org_aware_approval(
+            &db,
+            &actor_id,
+            &org_user_id,
+            &service_id,
+            &post_same_camera,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(post.from_org_policy);
+        assert_eq!(post.effect, ApprovalEffect::RequireApproval);
+        assert!(post.required);
+
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]

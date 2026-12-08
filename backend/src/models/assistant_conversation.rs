@@ -152,6 +152,9 @@ pub struct ChannelTurnContext {
     /// mutable reply preferences and revalidated before rendering model input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_origin: Option<Box<ChannelOrigin>>,
+    /// Stable, keyed, bot-scoped opaque sender identifier (`sender_<24 hex>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
@@ -319,6 +322,27 @@ impl std::fmt::Debug for PlatformTurnOrigin {
     }
 }
 
+/// Metadata-only outcome of one service tool call.
+/// Never carries credentials, assertions, headers, arguments, URLs, or response bodies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceToolOutcome {
+    /// Closed stage string written through `ServiceToolStage::as_str()`.
+    pub stage: String,
+    /// Exact downstream HTTP status when a wire status line was received.
+    /// Always `None` for pre-dispatch refusals and no-response transport errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downstream_status: Option<u16>,
+    /// Closed, server-owned safe error code (never arbitrary provider body text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Published operation name (`endpoint.name`, or `"request"` for generic proxy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// Exact `UserService._id` when visible to this caller; always omitted on guest turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+}
+
 /// One tool call made with the chat's key during a live turn. Metadata only:
 /// the label is a tool identifier, never arguments, results, or secrets.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -342,6 +366,8 @@ pub struct TurnActivity {
     pub status: String,
     #[serde(default)]
     pub failure: Option<ActivityFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_outcome: Option<ServiceToolOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_recovery: Option<MemoryRecovery>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
@@ -550,6 +576,12 @@ pub struct BackgroundRefusal {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActiveTurn {
+    /// Personal supervisor source captured transactionally at delegation admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_source: Option<Box<super::approval_request::SupervisorSource>>,
+    /// Irreversible exact-effect send markers for this delegated turn only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supervisor_sends: Vec<String>,
     /// Server-authored scope survives event drift and an authorized foreground downgrade.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub execution_permission_resume: bool,
@@ -561,6 +593,7 @@ pub struct ActiveTurn {
     /// Only an observed, fenced whole-batch expiry makes delivery exclusive.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub execution_local_only: bool,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_task_source: Option<super::assistant_group_task::ProposalSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

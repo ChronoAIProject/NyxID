@@ -55,10 +55,22 @@ pub const STOP_SETTLEMENT_GRACE_SECS: u64 = 5;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrimaryDestination {
     App,
-    Group { group_id: String },
-    ChannelEvent { origin: ChannelOrigin },
-    ChatUpdate { origins: Vec<ChannelOrigin> },
-    Trigger { run_id: String },
+    Group {
+        group_id: String,
+    },
+    ChannelEvent {
+        origin: ChannelOrigin,
+    },
+    ChatUpdate {
+        origins: Vec<ChannelOrigin>,
+    },
+    ExecutionChannel {
+        channel_id: String,
+        thread_id: String,
+    },
+    Trigger {
+        run_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +81,7 @@ pub struct AnswerRouting {
 
 pub fn answer_routing(row: &AssistantConversation, turn: &ActiveTurn) -> AnswerRouting {
     answer_routing_parts(
+        &row.id,
         row.collaboration
             .as_ref()
             .map(|b| b.group_id.as_str())
@@ -80,6 +93,7 @@ pub fn answer_routing(row: &AssistantConversation, turn: &ActiveTurn) -> AnswerR
 }
 
 fn answer_routing_parts(
+    conversation_id: &str,
     group_id: Option<&str>,
     channel: Option<&ChannelOrigin>,
     reply_channel: Option<&ChannelOrigin>,
@@ -97,6 +111,19 @@ fn answer_routing_parts(
         }
     } else if let Some(run_id) = turn.trigger_run_id.clone() {
         PrimaryDestination::Trigger { run_id }
+    } else if turn.report_to.is_none()
+        && let Some(source) = turn
+            .execution_task
+            .as_ref()
+            .and_then(|task| task.channel_source.as_ref())
+            .filter(|source| {
+                source.original_turn_id != turn.turn_id && source.conversation_id == conversation_id
+            })
+    {
+        PrimaryDestination::ExecutionChannel {
+            channel_id: source.channel_id.clone(),
+            thread_id: source.thread_id.clone(),
+        }
     } else if matches!(turn.origin, TurnOrigin::Channel) {
         turn.asked_from
             .clone()
@@ -178,6 +205,29 @@ pub async fn image_chat(
             .find_one(doc! {"channel_id": &origin.nyxbot_channel_id, "partition": &origin.partition, "user_id": owner})
             .await?;
         (origin.platform.clone(), thread)
+    } else if let PrimaryDestination::ExecutionChannel {
+        channel_id,
+        thread_id,
+    } = primary
+    {
+        let Some(channel) = db
+            .collection::<NyxbotChannel>(CHANNELS)
+            .find_one(doc! {"_id": channel_id, "user_id": owner})
+            .await?
+        else {
+            return Ok(None);
+        };
+        let thread = db
+            .collection::<NyxbotThread>(THREADS)
+            .find_one(doc! {"_id": thread_id, "channel_id": channel_id, "user_id": owner})
+            .await?;
+        let public = channel.gateway_source.is_some()
+            || (channel.platform == "x"
+                && thread
+                    .as_ref()
+                    .and_then(|thread| thread.platform_chat_id.as_deref())
+                    .is_some_and(super::channel_adapters::x::is_public_conversation));
+        return Ok(Some((channel.platform, public)));
     } else if let PrimaryDestination::Trigger { run_id } = primary {
         let Some(run) = db
             .collection::<TriggerRun>(RUNS)
@@ -696,6 +746,17 @@ pub fn channel_note(row: &AssistantConversation) -> String {
             applies their answer. When a result has review_url instead of confirm_phrase, send \
             review_url as a full URL so the owner can review all files in NyxID; chat replies cannot approve it. Images your tools return are sent to this chat by NyxID as image messages before your reply when the platform supports them (the tool result says so); never paste base64 and never claim an image is visible unless the tool result says NyxID sends it."
         ));
+    } else if matches!(routing.primary, PrimaryDestination::ExecutionChannel { .. }) {
+        prompt.push_str(
+            "\n\nThe user is reading this reply in their original chat app. Replies are delivered as \
+            plain text messages: keep them short, avoid tables and wide code blocks, and \
+            never paste secrets. The user cannot see NyxID's cards or buttons here: give every \
+            link (connect links, setup links) as a full URL in your text, and only when a tool result \
+            includes acknowledgement_required and confirm_phrase ask them to reply with its \
+            confirm_phrase (for example \"yes 4821\") or \"no\" with the same code; NyxID \
+            applies their answer. When a result has review_url instead of confirm_phrase, send \
+            review_url as a full URL so the owner can review all files in NyxID; chat replies cannot approve it. Images your tools return are sent to this chat by NyxID as image messages before your reply when the platform supports them (the tool result says so); never paste base64 and never claim an image is visible unless the tool result says NyxID sends it.",
+        );
     } else if let Some(channel) = row.channel.as_ref()
         && matches!(routing.primary, PrimaryDestination::App)
     {
@@ -830,6 +891,7 @@ pub struct TurnStart {
     pub(crate) automation_parent: Option<super::trigger_schedule::direct::Parent>,
     /// Copied from a verified person's already-loaded enrollment. Not a client field.
     pub(crate) execution_enrollment: bool,
+    pub(crate) supervisor_parent: Option<super::supervisor_write::Parent>,
     pub(crate) execution_parent: Option<super::execution_permission_dispatch::tasks::Parent>,
     pub channel_context: Option<crate::models::assistant_conversation::ChannelTurnContext>,
     pub owner_instruction_source: Option<OwnerInstructionSource>,
@@ -1031,6 +1093,7 @@ impl From<&TurnRequest> for TurnStart {
             automation_work: None,
             automation_parent: None,
             execution_enrollment: false,
+            supervisor_parent: None,
             execution_parent: None,
             media_event_ids: Vec::new(),
             channel_uploads: Vec::new(),
@@ -3987,12 +4050,15 @@ pub(crate) async fn begin_owner_turn_in_session(
         )
     };
     row.active_turn = Some(ActiveTurn {
+        supervisor_source: None,
+        supervisor_sends: Vec::new(),
         execution_permission_resume: events
             .iter()
             .any(|event| event.id.starts_with("execution-decision:")),
         background_refusal: None,
         execution_local_retirements: None,
         execution_local_only: false,
+
         group_task_source: None,
         restart_offer: None,
         restart_eligibility: None,
@@ -4114,6 +4180,13 @@ pub(crate) async fn begin_owner_turn_in_session(
         };
         group::admit(db, &row, &work, turn_id, admission, session).await?;
     }
+    Box::pin(super::supervisor_write::assign(
+        db,
+        session,
+        &mut row,
+        start.supervisor_parent.as_ref(),
+    ))
+    .await?;
     Box::pin(super::assistant_delegated_images::assign_in_session(
         db, session, &mut row,
     ))
@@ -4271,6 +4344,32 @@ pub(crate) async fn begin_owner_turn_in_session(
                     use super::trigger_schedule::group::{self, Admission};
                     group::admit(db, &row, work, turn_id, Admission::Continuation, session).await?;
                 }
+            }
+            if card.kind == "action"
+                && let Some(crate::models::assistant_acknowledgement::CardRouting::Assigned {
+                    report_to,
+                }) = card.routing.as_ref()
+                && row.is_subagent()
+                && !row.guest_turn
+                && row.group_id.is_none()
+                && row.collaboration.is_none()
+                && row.report_to.as_deref() == Some(report_to.as_str())
+                && row.active_turn.as_ref().is_some_and(|turn| {
+                    turn.automation_work.is_none()
+                        && turn.events.iter().all(|event| {
+                            event.bound && event.report_to.as_deref() == Some(report_to.as_str())
+                        })
+                })
+                && super::assistant_access_policy::nyxbot_destination(
+                    db,
+                    user_id,
+                    card.routing.as_ref(),
+                    Some(&mut *session),
+                )
+                .await?
+                    == Some(report_to.clone())
+            {
+                row.active_turn.as_mut().expect("turn").report_to = Some(report_to.clone());
             }
         }
         if card.is_none() {
@@ -6676,9 +6775,10 @@ where
     Ok(settled)
 }
 
-/// A pending proxy approval request raised by this chat's key. The chat renders
-/// it as a card; the decision itself goes through the ordinary approvals API.
+/// A proxy approval raised by this chat's key. Cards retain their public decision
+/// destination; the original-owner-chat boundary also applies in thread history.
 pub struct ChatApproval {
+    pub decision_destination: Option<super::approval_service::DecisionDestination>,
     pub execution_proposal: Option<super::execution_permission_dispatch::proposals::ProposalView>,
     pub status: String,
     pub review_path: String,
@@ -6686,6 +6786,7 @@ pub struct ChatApproval {
     pub service_slug: String,
     pub service_name: String,
     pub summary: String,
+    pub presentation: Option<super::approval_presentation::ApprovalPresentation>,
     pub approval_mode: crate::models::service_approval_config::ApprovalMode,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -6695,7 +6796,8 @@ pub struct ChatApproval {
 /// Pending approval requests the conversation's key is waiting on. Requests
 /// carry the key's name as `requester_label` (proxy approvals record the API
 /// key name), and the owner is either the request owner or a notified
-/// approver for org-policy requests.
+/// approver for org-policy requests. Public decision destinations distinguish
+/// original-owner-chat reviews; presence in history never grants web authority.
 #[cfg(test)]
 pub async fn pending_approvals(
     db: &Database,
@@ -6735,7 +6837,8 @@ async fn chat_approvals(
         "$or":[
             {"execution_proposal":null,"requester_type":"user", "requester_id":user_id,"requester_label":&key.name,"$or":[{"user_id":user_id},{"notify_user_ids":user_id}]},
             {"user_id":user_id,"execution_proposal.v1.key_id":credential_api_key_id},
-            {"user_id":user_id,"execution_proposal.v2.key_id":credential_api_key_id}
+            {"user_id":user_id,"execution_proposal.v2.key_id":credential_api_key_id},
+            {"user_id":user_id,"execution_proposal.v3.key_id":credential_api_key_id}
         ],
     };
     let now = Utc::now();
@@ -6800,17 +6903,23 @@ async fn chat_approvals(
         }
         rows.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
     }
+    let mut presentations = super::approval_presentation::present_requests(db, &rows).await;
     Ok(rows
         .into_iter()
-        .map(|row| chat_approval(row, &key.key_prefix))
+        .map(|row| {
+            let presentation = presentations.remove(&row.id);
+            chat_approval(row, &key.key_prefix, presentation)
+        })
         .collect())
 }
 fn chat_approval(
     row: crate::models::approval_request::ApprovalRequest,
     key_prefix: &str,
+    presentation: Option<super::approval_presentation::ApprovalPresentation>,
 ) -> ChatApproval {
     let proposal = super::execution_permission_dispatch::proposals::view(&row);
     ChatApproval {
+        decision_destination: super::approval_service::decision_destination(&row),
         review_path: proposal.as_ref().map_or_else(
             || super::assistant_links::AssistantPage::Approvals.path(),
             |p| p.review_path.clone(),
@@ -6821,6 +6930,7 @@ fn chat_approval(
         service_slug: row.service_slug,
         service_name: row.service_name,
         summary: row.action_description.unwrap_or(row.operation_summary),
+        presentation,
         approval_mode: row.approval_mode,
         created_at: row.created_at,
         expires_at: row.expires_at,
@@ -6838,7 +6948,8 @@ pub(crate) async fn include_execution_card(
         return Ok(());
     }
     if let Some(row)=db.collection::<crate::models::approval_request::ApprovalRequest>("approval_requests").find_one(super::execution_permission_dispatch::proposals::v3::source_selector(doc!{"_id":id,"user_id":actor,"execution_proposal.v1.conversation_id":&conversation.id,"execution_proposal.v1.key_id":&conversation.credential_api_key_id})).await? {
-        rows.push(chat_approval(row,""));
+        let presentation = super::approval_presentation::present_request(db, &row).await;
+        rows.push(chat_approval(row, "", presentation));
     }
     Ok(())
 }
@@ -7058,6 +7169,7 @@ pub async fn attach_routed_image(
     };
     let turn_id = claimed.active_turn.turn_id.clone();
     let routing = answer_routing_parts(
+        conversation_id,
         claimed.group_id.as_deref(),
         claimed.channel.as_ref(),
         claimed.reply_channel.as_ref(),
@@ -7283,6 +7395,7 @@ pub(crate) async fn attach_resource_image(
                 Ok(AttachedImage {
                     attachment,
                     routing: answer_routing_parts(
+                        &chat.conversation_id,
                         claimed.group_id.as_deref(),
                         claimed.channel.as_ref(),
                         claimed.reply_channel.as_ref(),
@@ -7305,7 +7418,7 @@ pub async fn read_group_tool_attachment(
     user: &str,
     group_id: &str,
     id: &str,
-) -> AppResult<(String, Vec<u8>)> {
+) -> AppResult<(String, zeroize::Zeroizing<Vec<u8>>)> {
     use crate::models::{
         assistant_attachment::{AssistantAttachment, COLLECTION_NAME as ATTACHMENTS},
         assistant_group::MESSAGES_COLLECTION_NAME as GROUP_MESSAGES,
@@ -7374,8 +7487,8 @@ pub async fn read_group_tool_attachment(
     if !attachment.content_type.starts_with("image/") {
         return Err(missing());
     }
-    let mut protected = super::assistant_record_service::decrypt_image(keys, &attachment).await?;
-    let bytes = std::mem::take(&mut *protected);
+    let protected = super::assistant_record_service::decrypt_image(keys, &attachment).await?;
+    let bytes = protected;
     Box::pin(super::assistant_upload_retention::require_available(
         db, filter,
     ))
@@ -7385,7 +7498,7 @@ pub async fn read_group_tool_attachment(
 
 /// Decrypt an attachment for its owner. Other owners and conversations are not found.
 pub enum AttachmentRead {
-    Legacy(String, Vec<u8>),
+    Legacy(String, zeroize::Zeroizing<Vec<u8>>),
     Generated(super::generated_artifacts::GeneratedRead),
 }
 pub async fn read_attachment(
@@ -7394,14 +7507,12 @@ pub async fn read_attachment(
     user_id: &str,
     conversation_id: &str,
     attachment_id: &str,
-) -> AppResult<(String, Vec<u8>)> {
+) -> AppResult<(String, zeroize::Zeroizing<Vec<u8>>)> {
     match read_attachment_for_caller(db, keys, user_id, conversation_id, attachment_id, None)
         .await?
     {
         AttachmentRead::Legacy(kind, bytes) => Ok((kind, bytes)),
-        AttachmentRead::Generated(mut read) => {
-            Ok((read.content_type.clone(), std::mem::take(&mut *read.bytes)))
-        }
+        AttachmentRead::Generated(read) => Ok((read.content_type.clone(), read.bytes)),
     }
 }
 pub async fn read_attachment_for_caller(
@@ -7461,8 +7572,8 @@ pub async fn read_attachment_for_caller(
         .await?;
         return Err(not_found());
     };
-    let mut protected = super::assistant_tool_files::payload(db, keys, &row).await?;
-    let bytes = std::mem::take(&mut *protected);
+    let protected = super::assistant_tool_files::payload(db, keys, &row).await?;
+    let bytes = protected;
     Box::pin(super::assistant_upload_retention::require_available(
         db, filter,
     ))
@@ -8198,6 +8309,7 @@ pub async fn retry_duplicate_any(
 /// the action did complete, in the retried turn, and a later retry of this
 /// turn inherits the fence through it.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn record_retry_duplicate(
     db: &Database,
     user_id: &str,
@@ -8208,9 +8320,35 @@ pub async fn record_retry_duplicate(
     retry_identity: Option<&str>,
     business_identity: Option<&str>,
 ) -> AppResult<()> {
+    record_retry_duplicate_with_outcome(
+        db,
+        user_id,
+        conversation_id,
+        turn_id,
+        label,
+        digest,
+        retry_identity,
+        business_identity,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn record_retry_duplicate_with_outcome(
+    db: &Database,
+    user_id: &str,
+    conversation_id: &str,
+    turn_id: &str,
+    label: &str,
+    digest: &str,
+    retry_identity: Option<&str>,
+    business_identity: Option<&str>,
+    service_outcome: Option<&crate::models::assistant_conversation::ServiceToolOutcome>,
+) -> AppResult<()> {
     let now = bson::DateTime::now();
     let label: String = label.chars().take(MAX_ACTIVITY_LABEL_CHARS).collect();
-    let entry = doc! {
+    let mut entry = doc! {
         "id": Uuid::new_v4().to_string(),
         "label": label,
         "digest": digest,
@@ -8223,6 +8361,12 @@ pub async fn record_retry_duplicate(
         "started_at": now,
         "ended_at": now,
     };
+    if let Some(outcome) = service_outcome {
+        entry.insert(
+            "service_outcome",
+            bson::to_bson(outcome).expect("service tool outcome"),
+        );
+    }
     db.collection::<AssistantConversation>(CONVERSATIONS)
         .update_one(
             doc! {
@@ -8238,6 +8382,7 @@ pub async fn record_retry_duplicate(
 }
 
 /// Settle a recorded tool call. A missing entry (turn settled or evicted) is a no-op.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn activity_finished_for_turn(
     db: &Database,
     user_id: &str,
@@ -8247,6 +8392,46 @@ pub async fn activity_finished_for_turn(
     ok: bool,
     failure: Option<crate::models::assistant_conversation::ActivityFailure>,
 ) -> AppResult<()> {
+    activity_finished_for_turn_with_outcome(
+        db,
+        user_id,
+        conversation_id,
+        turn_id,
+        activity_id,
+        ok,
+        failure,
+        None,
+    )
+    .await
+}
+
+/// Settle a recorded tool call with optional metadata-only service tool outcome.
+#[allow(clippy::too_many_arguments)]
+pub async fn activity_finished_for_turn_with_outcome(
+    db: &Database,
+    user_id: &str,
+    conversation_id: &str,
+    turn_id: &str,
+    activity_id: &str,
+    ok: bool,
+    failure: Option<crate::models::assistant_conversation::ActivityFailure>,
+    service_outcome: Option<&crate::models::assistant_conversation::ServiceToolOutcome>,
+) -> AppResult<()> {
+    let mut merged = doc! {
+        "status": if ok { "completed" } else { "error" },
+        "ended_at": "$$NOW",
+        "failure": {
+            "$literal": failure
+                .map(|v| bson::to_bson(&v).expect("tool failure"))
+                .unwrap_or(bson::Bson::Null),
+        },
+    };
+    if let Some(outcome) = service_outcome {
+        merged.insert(
+            "service_outcome",
+            doc! { "$literal": bson::to_bson(outcome).expect("service tool outcome") },
+        );
+    }
     let recorded = db.collection::<bson::Document>(CONVERSATIONS)
         .find_one_and_update(
             doc! {
@@ -8261,8 +8446,7 @@ pub async fn activity_finished_for_turn(
                         "in":{"$max":[0,{"$subtract":["$$NOW","$$a.started_at"]}]}}}}]},
                 "active_turn.activities":{"$map":{"input":{"$ifNull":["$active_turn.activities",[]]},"as":"a","in":{
                     "$cond":[{"$eq":["$$a.id",activity_id]},
-                        {"$mergeObjects":["$$a",{"status":if ok {"completed"} else {"error"},"ended_at":"$$NOW",
-                            "failure":{"$literal":failure.map(|v| bson::to_bson(&v).expect("tool failure")).unwrap_or(bson::Bson::Null)}}]},"$$a"]}}},
+                        {"$mergeObjects":["$$a", merged]},"$$a"]}}},
             }}],
         )
         .projection(doc! {"active_turn.stop_requested":1,"active_turn.activities.id":1,"active_turn.activities.decision":1,"active_turn.activities.machine":1})

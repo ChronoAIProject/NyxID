@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { NyxAgentAcknowledgement, NyxAgentApproval } from "@/schemas/assistant-nyxagent";
 import { authoredSkillPreviewSchema } from "@/schemas/agent-skills";
-import { nextActiveDecision, pendingChatDecisions } from "./pending-decisions";
+import { chatApprovalDecision, nextActiveDecision, pendingChatApproval, pendingChatDecisions } from "./pending-decisions";
 
 const now = Date.parse("2026-11-26T00:00:00Z");
 const ack: NyxAgentAcknowledgement = {
@@ -83,4 +83,16 @@ it("keeps the active identity on arrivals and advances to a surviving successor 
   expect(nextActiveDecision("b", ["a", "b", "c"], ["new", "a", "c"])).toBe("c");
   expect(nextActiveDecision("c", ["a", "b", "c"], ["new", "a", "b"])).toBe("b");
   expect(nextActiveDecision("a", ["a"], [])).toBeUndefined();
+});
+
+
+it("settles elapsed DB-pending and cancelled cards and excludes completed proposals from the pending tail", () => {
+  const elapsed = { ...approval, expires_at: new Date(now).toISOString() };
+  expect(chatApprovalDecision(elapsed, now)).toBe("expired");
+  expect(pendingChatApproval(elapsed, now)).toBe(false);
+  expect(chatApprovalDecision({ ...approval, status: "cancelled" }, now)).toBe("cancelled");
+  expect(chatApprovalDecision({ ...elapsed, status: "approved" }, now)).toBe("approved");
+  const execution = { version: 3, supported: true, revision: 1, state: "completed", can_decide: false, review_path: "/assistant?c=chat&card=proxy", review: null, choices: [], grant_id: null, failure_code: null };
+  expect(pendingChatApproval({ ...approval, execution_proposal: execution }, now)).toBe(false);
+  expect(select({ acknowledgements: [], approvals: [elapsed, { ...approval, execution_proposal: execution }] })).toEqual([]);
 });

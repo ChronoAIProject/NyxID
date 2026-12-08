@@ -485,12 +485,12 @@ pub(super) async fn send_model_request(
         None,
         headers,
         proxy_service::ProxyBody::Buffered(Some(bytes::Bytes::copy_from_slice(body))),
-        vec![],
+        vec![].into(),
         vec![],
         None,
         &state.token_exchange_cache,
         &state.cloud_response_cache,
-        vec![usage::identity_encoding_header()],
+        vec![usage::identity_encoding_header()].into(),
         permit,
     )
     .await
@@ -940,19 +940,25 @@ pub(crate) async fn dispatch_nyxagent(
         None,
         headers,
         proxy_service::ProxyBody::Buffered(Some(bytes::Bytes::copy_from_slice(&body))),
-        vec![],
+        vec![].into(),
         vec![],
         None,
         &state.token_exchange_cache,
         &state.cloud_response_cache,
-        vec![
-            (
+        {
+            let mut headers = crate::models::default_request_header::SecretHeaders::default();
+            headers.push_secret((
                 "authorization".into(),
-                format!("Bearer {}", credential.raw_key.as_str()),
-            ),
-            ("idempotency-key".into(), request.idempotency_key),
-            ("x-nyxid-public-authority".into(), assertion.to_string()),
-        ],
+                nyxid_service_adapters::SecretText::concat(&[
+                    "Bearer ",
+                    credential.raw_key.as_str(),
+                ])
+                .into_zeroizing(),
+            ));
+            headers.push(("idempotency-key".into(), request.idempotency_key));
+            headers.push_secret(("x-nyxid-public-authority".into(), assertion));
+            headers
+        },
         permit,
     )
     .await

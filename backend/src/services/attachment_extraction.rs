@@ -1040,3 +1040,9 @@ mod pdf_classification_tests {
         assert!(parse(&pdf_fixture(&vec![None; 201], 0), "pdf").is_err());
     }
 }
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(Extracted, std::fmt::Debug);
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(Extracted, std::fmt::Display);

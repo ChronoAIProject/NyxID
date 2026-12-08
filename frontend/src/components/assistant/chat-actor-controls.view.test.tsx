@@ -60,7 +60,7 @@ describe("ChatActorControls state fence", () => {
     expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
   });
 
-  it("keeps the approval card through accepted and committed states", () => {
+  it("keeps the approval card while submitted and removes it once committed", () => {
     const pending = pendingApprovalProjection();
     const { rerender } = render(
       <ChatActorControls projection={pending} disabled={false} {...callbacks} />,
@@ -94,6 +94,7 @@ describe("ChatActorControls state fence", () => {
     rerender(
       <ChatActorControls projection={committed} disabled={false} {...callbacks} />,
     );
-    expect(screen.getByText("Approved")).toBeVisible();
+    expect(screen.queryByText("Approved")).toBeNull();
+    expect(screen.queryByText("Decision sent")).toBeNull();
   });
 });

@@ -106,7 +106,7 @@ pub(crate) async fn published_image(
     actor: &str,
     group: &str,
     id: &str,
-) -> AppResult<(String, Vec<u8>)> {
+) -> AppResult<(String, zeroize::Zeroizing<Vec<u8>>)> {
     get(db, actor, group).await?;
     let published=db.collection::<crate::models::assistant_group::GroupMessage>(crate::models::assistant_group::MESSAGES_COLLECTION_NAME)
         .find_one(doc! {"group_id":group,"collaboration.version":1,"role":"agent","attachments":{"$elemMatch":{"id":id,"origin":"tool","chat_delivery":true}}}).await?.ok_or_else(missing)?;
@@ -122,10 +122,10 @@ pub(crate) async fn published_image(
     if !image.content_type.starts_with("image/") {
         return Err(missing());
     }
-    let mut bytes = super::super::assistant_record_service::decrypt_image(keys, &image).await?;
+    let bytes = super::super::assistant_record_service::decrypt_image(keys, &image).await?;
     get(db, actor, group).await?;
     super::super::assistant_upload_retention::require_available(db, filter).await?;
-    Ok((image.content_type, std::mem::take(&mut *bytes)))
+    Ok((image.content_type, bytes))
 }
 
 /// Model discovery is limited to this request's published uploads. Other

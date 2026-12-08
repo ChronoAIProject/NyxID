@@ -281,4 +281,71 @@ describe("ApprovalsView", () => {
     expect(await screen.findByRole("tab", { name: /Waiting \(1\)/ })).toBeInTheDocument();
     toastSpy.mockRestore();
   });
+
+  it("uses server-computed plain-language presentation on pending cards and history rows without stuttering service names", async () => {
+    const rawPath =
+      "PUT /v4/spreadsheets/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/values/%27%E8%B4%B9%E7%94%A8%27%21L5%3AP5";
+    const presentation = {
+      operation: "Write values to an A1 or named range, replacing existing cells",
+      target: "'费用'!L5:P5",
+      raw_request: rawPath,
+    };
+    const pendingSheet = request({
+      id: "req-sheet-pending",
+      service_name: "Google Drive",
+      service_slug: "google-drive",
+      action_description: rawPath,
+      presentation,
+    });
+    const decidedSheet = request({
+      id: "req-sheet-done",
+      status: "approved",
+      service_name: "Google Drive",
+      service_slug: "google-drive",
+      action_description: rawPath,
+      presentation,
+      decided_at: new Date().toISOString(),
+      decision_channel: "web",
+    });
+    mockGet.mockImplementation((url: string) => {
+      if (url.startsWith("/notifications/settings")) {
+        return Promise.resolve({ grant_expiry_days: 7 });
+      }
+      if (url.includes("status=pending")) {
+        return Promise.resolve(listResponse([pendingSheet]));
+      }
+      return Promise.resolve(listResponse([pendingSheet, decidedSheet]));
+    });
+
+    const user = userEvent.setup();
+    render(<ApprovalsView />, { wrapper: createWrapper() });
+    const pendingArticle = await screen.findByRole("article", { name: "Google Drive request" });
+    expect(
+      within(pendingArticle).getByRole("heading", {
+        name: "Write values to an A1 or named range, replacing existing cells · '费用'!L5:P5",
+      }),
+    ).toBeVisible();
+    const details = pendingArticle.querySelector("details");
+    expect(details).not.toBeNull();
+    expect(details).not.toHaveAttribute("open");
+    expect(details).toHaveTextContent(rawPath);
+
+    await user.click(screen.getByRole("tab", { name: "History" }));
+    expect(
+      await screen.findByText(
+        "Write values to an A1 or named range, replacing existing cells · '费用'!L5:P5",
+      ),
+    ).toBeVisible();
+  });
+});
+
+
+it("keeps an original-owner-chat request visible without web mutations", async () => {
+  mockApi({pending: [request({decision_destination: "originating_owner_chat"})]});
+  render(<ApprovalsView />, {wrapper: createWrapper()});
+  expect(await screen.findByText("Review this request in your original private chat with NyxBot.")).toBeInTheDocument();
+  expect(screen.getByText(PENDING.action_description!, { selector: "p" })).toBeVisible();
+  expect(screen.queryByRole("button", {name: /Approve/})).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", {name: "Deny"})).not.toBeInTheDocument();
+  expect(mockPost).not.toHaveBeenCalled();
 });

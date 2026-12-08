@@ -15,6 +15,7 @@ from codeql_rust_scope import LANGUAGES, WORKFLOW_FILE, prepare_config, select_l
 from workflow_test_helpers import USES_WITH_TAG, load_workflow_with_action_tags
 
 REPO = Path(__file__).resolve().parents[2]
+EVENTS = ("pull_request", "push", "schedule", "workflow_dispatch", "unknown", "")
 
 
 def glob_match(pattern: str, path: str) -> bool:
@@ -56,7 +57,7 @@ class LanguageSelectionTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
-    def test_only_prs_append_proven_test_files_and_preserve_query_settings(self):
+    def test_all_events_append_proven_test_files_and_preserve_query_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             base_path = root / ".github/codeql/codeql-config.yml"
@@ -70,25 +71,43 @@ class ConfigTests(unittest.TestCase):
             (root / "src/lib.rs").write_text('#[cfg(test)] mod cases; mod tests;')
             (root / "src/cases.rs").write_text('fn test_only() {}')
             (root / "src/tests.rs").write_text('pub fn shipped_despite_name() {}')
-            for event in ("pull_request", "push", "schedule", "workflow_dispatch", "unknown"):
+            for event in EVENTS:
                 with self.subTest(event=event):
                     dest = root / f"{event}.yml"
                     paths = prepare_config(root, event, dest)
                     expected = copy.deepcopy(base)
-                    if event == "pull_request":
-                        expected["paths-ignore"].append("src/cases.rs")
+                    expected["paths-ignore"].append("src/cases.rs")
                     self.assertEqual(yaml.safe_load(dest.read_text()), expected)
-                    self.assertEqual(paths, ["src/cases.rs"] if event == "pull_request" else [])
+                    self.assertEqual(paths, ["src/cases.rs"])
                     self.assertEqual(dest.with_suffix('.excluded.txt').read_text().splitlines(), paths)
+
+    def test_uncertain_production_references_keep_files_on_every_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_path = root / ".github/codeql/codeql-config.yml"
+            base_path.parent.mkdir(parents=True)
+            base = {"paths-ignore": ["vendor/**"]}
+            base_path.write_text(yaml.safe_dump(base))
+            (root / "Cargo.toml").write_text('[package]\nname="fixture"\nversion="0.1.0"\n')
+            (root / "src").mkdir()
+            (root / "src/lib.rs").write_text('include!(concat!("shared", ".rs")); #[cfg(test)] mod cases;')
+            (root / "src/cases.rs").write_text('pub fn potentially_shipped() {}')
+            for event in EVENTS:
+                with self.subTest(event=event):
+                    dest = root / f"{event}.yml"
+                    self.assertEqual(prepare_config(root, event, dest), [])
+                    self.assertEqual(yaml.safe_load(dest.read_text()), base)
+                    self.assertEqual(dest.with_suffix('.excluded.txt').read_text(), "")
 
     def test_generator_failure_propagates_without_publishing_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "config.yml"
-            with patch("codeql_rust_scope.analyze_tree", side_effect=RuntimeError("fixture failure")):
-                with self.assertRaisesRegex(RuntimeError, "fixture failure"):
-                    prepare_config(REPO, "pull_request", output)
-            self.assertFalse(output.exists())
-            self.assertFalse(output.with_suffix('.excluded.txt').exists())
+            for event in EVENTS:
+                with self.subTest(event=event), patch("codeql_rust_scope.analyze_tree", side_effect=RuntimeError("fixture failure")):
+                    with self.assertRaisesRegex(RuntimeError, "fixture failure"):
+                        prepare_config(REPO, event, output)
+                    self.assertFalse(output.exists())
+                    self.assertFalse(output.with_suffix('.excluded.txt').exists())
             # An actual CLI/config error must also produce a failed step.
             result = subprocess.run([sys.executable, str(REPO / ".github/scripts/codeql_rust_scope.py"),
                                      "config", "--root", tmp, "--event", "pull_request", "--output", str(output)],
@@ -106,6 +125,28 @@ class WorkflowTests(unittest.TestCase):
 
     def matches(self, paths):
         return any(glob_match(pattern, path) for path in paths for pattern in self.patterns)
+
+    def test_pushes_refresh_both_branch_baselines(self):
+        self.assertEqual(self.workflow["on"]["push"]["branches"], ["main", "dev"])
+        self.assertEqual(self.workflow["on"]["pull_request"]["branches"], ["main", "dev", "rollup-*"])
+
+    def test_matrix_uses_buildless_extraction_with_test_cfg_disabled(self):
+        steps = self.workflow["jobs"]["codeql"]["steps"]
+        init = next(step for step in steps if step.get(USES_WITH_TAG) == "github/codeql-action/init@v3")
+        self.assertEqual(init["with"]["build-mode"], "none")
+        self.assertNotIn("if", init)
+        # Rust extraction runs in Analyze with its own Cargo configuration.
+        analyze = next(step for step in steps if step.get(USES_WITH_TAG) == "github/codeql-action/analyze@v3")
+        self.assertEqual(analyze["env"]["CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES"], "-test")
+        self.assertNotIn("continue-on-error", analyze)
+
+    def test_buildless_analysis_has_no_redundant_build_or_setup_steps(self):
+        steps = self.workflow["jobs"]["codeql"]["steps"]
+        self.assertFalse(any(step.get("uses", "").startswith(
+            ("github/codeql-action/autobuild@", "dtolnay/rust-toolchain@")) for step in steps))
+        commands = "\n".join(step.get("run", "") for step in steps)
+        self.assertNotRegex(commands, r"\bcargo\s+(check|build|test|clippy)\b")
+        self.assertNotIn("install-linux-build-deps.sh", commands)
 
     def test_workflow_uses_uncapped_git_detection_and_fails_open(self):
         events = self.workflow["on"]

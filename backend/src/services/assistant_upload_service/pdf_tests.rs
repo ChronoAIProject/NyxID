@@ -436,7 +436,8 @@ async fn pdf_fallbacks_and_original_images_share_one_budget_and_report_unread_pa
         payload(&state.db, &state.encryption_keys, &parent)
             .await
             .unwrap()
-            .1,
+            .1
+            .as_slice(),
         pdf_fixture(&[None; 10], 90)
     );
     flags

@@ -119,7 +119,7 @@ async fn execute_public_proxy(
         } else {
             Some(body_bytes)
         }),
-        Vec::new(),
+        Vec::new().into(),
         Vec::new(),
         None,
         &state.token_exchange_cache,

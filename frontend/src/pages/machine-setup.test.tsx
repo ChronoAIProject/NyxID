@@ -9,11 +9,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { MachinePairPage, MachineSetupPage } from "./machine-setup";
 import userEvent from "@testing-library/user-event";
-import { useAuthStore } from "@/stores/auth-store";
-import {
-  remoteMachineFixture,
-  remoteMachinePlatformFixture,
-} from "@/test/remote-machine-fixture";
 import { machineSetupCommand, SHARED_LEGACY_WARNING } from "@/schemas/machines";
 const mock = vi.hoisted(() => ({
   issue: vi.fn(),
@@ -21,8 +16,6 @@ const mock = vi.hoisted(() => ({
   preview: vi.fn(),
   decide: vi.fn(),
   navigate: vi.fn(),
-  quote: vi.fn(),
-  createRemote: vi.fn(),
   setup: undefined as unknown,
   pairDecision: undefined as unknown,
   pairPending: false,
@@ -57,28 +50,6 @@ vi.mock("@/hooks/use-billing", () => ({
   }),
 }));
 vi.mock("@/hooks/use-machines", () => ({
-  useRemoteMachineEntitlement: () => ({
-    data: {
-      eligible: true,
-      free_slot_available: true,
-      platform: remoteMachinePlatformFixture,
-    },
-    refetch: vi.fn(),
-  }),
-  useRemoteMachineQuote: () => ({
-    mutate: mock.quote,
-    data: {
-      free_slot_requested: true,
-      profile: remoteMachineFixture.profile,
-      platform: remoteMachinePlatformFixture,
-      valid_until: "2099-01-01T00:00:00Z",
-      policy: {
-        policy_version: "remote-machine-mvp",
-        data_policy_version: "remote-machine-data",
-      },
-    },
-  }),
-  useCreateRemoteMachine: () => ({ mutateAsync: mock.createRemote }),
   useVerifiedUpdaterImage: () => ({
     data: {
       version: "0.39.0",
@@ -265,61 +236,21 @@ it("renders a browser-only setup without broad computer access", () => {
   expect(command).not.toContain("--shell");
 });
 
-it("renders Managed by NyxID first and selected by default with its creation form and inline actions", async () => {
-  useAuthStore.setState({
-    user: {
-      ...useAuthStore.getState().user!,
-      id: "owner",
-      capabilities: { enabled_features: ["experimental:remote-machines"] },
-    },
-    isAuthenticated: true,
-    isLoading: false,
-  });
-  mock.createRemote.mockResolvedValue({
-    machine: { ...remoteMachineFixture, name: "my-remote-machine" },
-    operation: { id: "operation-1" },
-  });
+it("renders This computer, Remote VM and Docker tabs with This computer selected by default", () => {
   render(<MachineSetupPage />);
   const tabs = screen.getAllByRole("tab");
-  expect(tabs).toHaveLength(4);
-  expect(tabs[0]).toHaveAccessibleName("Managed by NyxID");
-  expect(tabs[0]).toHaveAttribute(
-    "aria-selected",
-    "true",
-  );
-  expect(
-    screen.getByRole("region", { name: "Form actions" }),
-  ).toHaveClass("static");
-  expect(
-    screen.getByRole("form", { name: "NyxID hosted machine configuration" }),
-  ).toBeInTheDocument();
-  expect(
-    screen.queryByRole("button", { name: "Create my setup command" }),
-  ).not.toBeInTheDocument();
-  expect(screen.queryByText(/Run on your machine/)).not.toBeInTheDocument();
-  expect(
-    screen.queryByText(/Docker command downloads/),
-  ).not.toBeInTheDocument();
-  await userEvent.click(
-    screen.getByRole("switch", { name: /I accept the shared environment/ }),
-  );
-  await userEvent.click(
-    screen.getByRole("button", { name: "Create free remote machine" }),
-  );
-  await waitFor(() => expect(mock.createRemote).toHaveBeenCalledTimes(1));
-  expect(mock.createRemote.mock.calls[0]![0].body).toMatchObject({
-    name: "my-remote-machine",
-    capabilities: ["browser"],
-    specialist_id: null,
-  });
-  expect(mock.navigate).toHaveBeenCalledWith({
-    to: "/assistant/machines",
-    search: { machine: "machine-1", operation: "operation-1" },
-  });
-  expect(mock.issue).not.toHaveBeenCalled();
+  expect(tabs).toHaveLength(3);
+  expect(tabs.map((tab) => tab.textContent)).toEqual([
+    "This computer",
+    "Remote VM",
+    "Docker",
+  ]);
+  expect(tabs[0]).toHaveAttribute("aria-selected", "true");
+  expect(screen.queryByRole("tab", { name: "Managed by NyxID" })).not.toBeInTheDocument();
 });
+
 it.each(["This computer", "Remote VM", "Docker"])(
-  "preserves the %s command setup on the actual four-option page",
+  "preserves the %s command setup on the three-option page",
   async (mode) => {
     mock.create.mockResolvedValue({ id: "setup-1" });
     mock.issue.mockResolvedValue({ token: `nyx_nreg_${"a".repeat(64)}` });
@@ -353,51 +284,10 @@ it.each(["This computer", "Remote VM", "Docker"])(
         mode === "Docker" ? /docker run -d/ : /command -v nyxid/,
       ),
     ).toBeInTheDocument();
-    expect(mock.createRemote).not.toHaveBeenCalled();
   },
 );
 
-// useFeature still reads the actual auth store; its inactive org query is a double.
 vi.mock("@/hooks/use-orgs", () => ({ useOrg: () => ({ data: undefined }) }));
-
-it.each(["absent", "off", "loading"])(
-  "direct hosted URL cannot mount or quote when %s; self-host choices remain",
-  (mode) => {
-    useAuthStore.setState({
-      user: {
-        id: "owner",
-        ...(mode === "absent"
-          ? {}
-          : {
-              capabilities: {
-                enabled_features:
-                  mode === "loading" ? ["experimental:remote-machines"] : [],
-              },
-            }),
-      } as never,
-      isAuthenticated: true,
-      isLoading: mode === "loading",
-    });
-    mock.search = { where: "hosted" };
-    render(<MachineSetupPage />);
-    expect(screen.getAllByRole("tab")).toHaveLength(3);
-    for (const name of ["This computer", "Remote VM", "Docker"])
-      expect(screen.getByRole("tab", { name })).toBeInTheDocument();
-    expect(
-      screen.queryByRole("tab", { name: "Managed by NyxID" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("form", {
-        name: "NyxID hosted machine configuration",
-      }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Create my setup command" }),
-    ).toBeInTheDocument();
-    expect(mock.quote).not.toHaveBeenCalled();
-    expect(mock.createRemote).not.toHaveBeenCalled();
-  },
-);
 
 it("shows actionable separation selection when the node reports no owner choice", () => {
   const client = new QueryClient();
@@ -407,36 +297,6 @@ it("shows actionable separation selection when the node reports no owner choice"
   expect(screen.getByText(/machine access requires an owner separation choice/)).toBeInTheDocument();
   expect(screen.getByText("Upgrade the old node or explicitly choose legacy.")).toBeInTheDocument();
   expect(screen.getByRole("link", { name: "Review machine separation" })).toBeInTheDocument();
-});
-
-it("guards switching to hosted setup and retains the self-hosted draft after Keep editing", async () => {
-  useAuthStore.setState({
-    user: {
-      ...useAuthStore.getState().user!,
-      id: "owner",
-      capabilities: { enabled_features: ["experimental:remote-machines"] },
-    },
-    isAuthenticated: true,
-    isLoading: false,
-  });
-  const user = userEvent.setup();
-  render(<QueryClientProvider client={new QueryClient()}><MachineSetupPage /></QueryClientProvider>);
-  expect(screen.getByRole("tab", { name: "Managed by NyxID" })).toHaveAttribute("data-state", "active");
-  await user.click(screen.getByRole("tab", { name: "This computer" }));
-  expect(screen.getByRole("tab", { name: "This computer" })).toHaveAttribute("data-state", "active");
-  const name = screen.getByRole("textbox", { name: "Machine name" });
-  await user.clear(name);
-  await user.type(name, "draft-machine");
-  await user.click(screen.getByRole("tab", { name: "Managed by NyxID" }));
-  expect(await screen.findByRole("dialog", { name: "Discard unsaved changes?" })).toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "Keep editing" }));
-  expect(name).toHaveValue("draft-machine");
-  expect(screen.getByRole("tab", { name: "This computer" })).toHaveAttribute("data-state", "active");
-  await user.click(screen.getByRole("tab", { name: "Managed by NyxID" }));
-  await user.click(screen.getByRole("button", { name: "Discard" }));
-  await waitFor(() => expect(screen.getByRole("tab", { name: "Managed by NyxID" })).toHaveAttribute("data-state", "active"));
-  expect(mock.issue).not.toHaveBeenCalled();
-  expect(mock.createRemote).not.toHaveBeenCalled();
 });
 
 it.each((["vm", "docker"] as const).flatMap(where => [
@@ -533,25 +393,6 @@ it("requires Browser for Computer and clears Computer when Browser is removed", 
   expect(computer).toBeDisabled();
 });
 
-it("retains the unsaved-draft guard across self-hosted tab switches before switching to hosted", async () => {
-  useAuthStore.setState({
-    user: { ...useAuthStore.getState().user!, id: "owner", capabilities: { enabled_features: ["experimental:remote-machines"] } },
-    isAuthenticated: true,
-    isLoading: false,
-  });
-  const user = userEvent.setup();
-  render(<QueryClientProvider client={new QueryClient()}><MachineSetupPage /></QueryClientProvider>);
-  await user.click(screen.getByRole("tab", { name: "This computer" }));
-  const name = screen.getByRole("textbox", { name: "Machine name" });
-  await user.clear(name);
-  await user.type(name, "draft-machine");
-  await user.click(screen.getByRole("tab", { name: "Remote VM" }));
-  expect(screen.getByRole("tab", { name: "Remote VM" })).toHaveAttribute("data-state", "active");
-  expect(screen.getByRole("textbox", { name: "Machine name" })).toHaveValue("draft-machine");
-  await user.click(screen.getByRole("tab", { name: "Managed by NyxID" }));
-  expect(await screen.findByRole("dialog", { name: "Discard unsaved changes?" })).toBeInTheDocument();
-});
-
 it("retains the unsaved-draft guard across self-hosted tab switches before Cancel", async () => {
   mock.search = { where: "this_computer" };
   const user = userEvent.setup();
@@ -565,38 +406,12 @@ it("retains the unsaved-draft guard across self-hosted tab switches before Cance
   expect(mock.navigate).not.toHaveBeenCalled();
 });
 
-it("resets a discarded self-hosted draft to the pristine baseline after a hosted round trip", async () => {
-  useAuthStore.setState({
-    user: { ...useAuthStore.getState().user!, id: "owner", capabilities: { enabled_features: ["experimental:remote-machines"] } },
-    isAuthenticated: true,
-    isLoading: false,
-  });
+it("switches across self-hosted tabs without prompting when untouched", async () => {
   const user = userEvent.setup();
   render(<QueryClientProvider client={new QueryClient()}><MachineSetupPage /></QueryClientProvider>);
-  await user.click(screen.getByRole("tab", { name: "This computer" }));
-  const name = screen.getByRole("textbox", { name: "Machine name" });
-  await user.clear(name);
-  await user.type(name, "draft-machine");
-  await user.click(screen.getByRole("tab", { name: "Remote VM" }));
-  await user.click(screen.getByRole("tab", { name: "Managed by NyxID" }));
-  await user.click(await screen.findByRole("button", { name: "Discard" }));
-  await waitFor(() => expect(screen.getByRole("tab", { name: "Managed by NyxID" })).toHaveAttribute("data-state", "active"));
-  await user.click(screen.getByRole("tab", { name: "This computer" }));
-  expect(screen.getByRole("textbox", { name: "Machine name" })).toHaveValue("my-machine");
-});
-
-it("switches across self-hosted and hosted tabs without prompting when untouched", async () => {
-  useAuthStore.setState({
-    user: { ...useAuthStore.getState().user!, id: "owner", capabilities: { enabled_features: ["experimental:remote-machines"] } },
-    isAuthenticated: true,
-    isLoading: false,
-  });
-  const user = userEvent.setup();
-  render(<QueryClientProvider client={new QueryClient()}><MachineSetupPage /></QueryClientProvider>);
-  await user.click(screen.getByRole("tab", { name: "This computer" }));
   await user.click(screen.getByRole("tab", { name: "Remote VM" }));
   await user.click(screen.getByRole("tab", { name: "Docker" }));
-  await user.click(screen.getByRole("tab", { name: "Managed by NyxID" }));
+  await user.click(screen.getByRole("tab", { name: "This computer" }));
   expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
-  await waitFor(() => expect(screen.getByRole("tab", { name: "Managed by NyxID" })).toHaveAttribute("data-state", "active"));
+  expect(screen.getByRole("tab", { name: "This computer" })).toHaveAttribute("data-state", "active");
 });
