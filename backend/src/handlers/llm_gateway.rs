@@ -3432,8 +3432,9 @@ mod tests {
             );
         }
 
-        // The ordinary read above is safe, but a caller-supplied method
-        // override must require write approval before any provider work.
+        // The ordinary read above is safe. Under Writes only, a caller-supplied
+        // method override must require write approval before any provider work.
+        crate::test_utils::set_test_writes_only_approval(&db, &owner).await;
         db.collection::<crate::models::user::User>("users")
             .insert_one(crate::test_utils::test_user(
                 &owner,

@@ -10762,6 +10762,7 @@ mod tests {
                 approval_timeout_secs: 0,
                 grant_expiry_days: 30,
                 approval_required: Some(false),
+                approval_writes_only: None,
                 group_mentions_enabled: true,
                 push_enabled: false,
                 push_devices: vec![],

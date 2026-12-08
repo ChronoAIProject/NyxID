@@ -14178,6 +14178,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             approval_timeout_secs: timeout_secs,
             grant_expiry_days: 30,
             approval_required: Some(false),
+            approval_writes_only: None,
             group_mentions_enabled: true,
             push_enabled: false,
             push_devices: vec![],

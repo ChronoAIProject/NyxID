@@ -1207,6 +1207,8 @@ async fn setup_transport_journey(slug: &str, proxy: bool, transport: &str) -> Jo
             .mount(&chat)
             .await;
     }
+    // These journeys exercise write approval; an unset global setting is Off.
+    crate::test_utils::set_test_writes_only_approval(&state.db, OWNER).await;
     let readiness_heartbeat =
         crate::services::security_readiness_service::controlled_ready_test_replica(&state.db).await;
     Journey {
