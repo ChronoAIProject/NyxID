@@ -408,7 +408,7 @@ async fn send_fcm_notification_to(
 
             let retry_resp = http_client
                 .post(url)
-                .bearer_auth(&new_token)
+                .bearer_auth(new_token.as_str())
                 .json(&payload)
                 .send()
                 .await
@@ -672,7 +672,7 @@ async fn send_apns_notification_to(
 
             let retry_resp = http_client
                 .post(url)
-                .bearer_auth(&new_jwt)
+                .bearer_auth(new_jwt.as_str())
                 .header("apns-topic", topic)
                 .header("apns-push-type", "alert")
                 .header("apns-priority", "10")

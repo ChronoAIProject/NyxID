@@ -7959,7 +7959,7 @@ async fn execute_tool_resolved_inner(
         if let Some(ref nr) = node_route {
             let method_str = method.to_string();
 
-            let base_headers = req_headers
+            let base_headers: crate::models::default_request_header::SecretHeaders = req_headers
                 .iter()
                 .filter_map(|(name, value)| {
                     value
@@ -7967,7 +7967,8 @@ async fn execute_tool_resolved_inner(
                         .ok()
                         .map(|value| (name.to_string(), value.to_string()))
                 })
-                .collect();
+                .collect::<Vec<_>>()
+                .into();
             super::destination_routing::validate_node_outbound_destination(
                 &target,
                 method.as_str(),
