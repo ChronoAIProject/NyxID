@@ -128,7 +128,7 @@ async fn check_step(step: &str, second: bool, args: Option<&str>) {
         ])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("RUST_MIN_STACK", "8388608")
+        .env("RUST_MIN_STACK", "33554432")
         .env("NYXID_TEST_STARTUP_STEP", step)
         .env("DATABASE_URL", url.as_str())
         .env("ENCRYPTION_KEY", "11".repeat(32))
