@@ -122,8 +122,6 @@ def delegated_fixture(reference, scope, services):
 
 def run():
     global fail_entitlement
-    provider = http.server.ThreadingHTTPServer(('0.0.0.0', 18080), Provider)
-    threading.Thread(target=provider.serve_forever, daemon=True).start()
     downstream = http.server.ThreadingHTTPServer(('127.0.0.1', 18081), Model)
     threading.Thread(target=downstream.serve_forever, daemon=True).start()
     suffix = secrets.token_hex(4)
@@ -162,8 +160,17 @@ def run():
         'subscription_id': 'eligibility-plan', 'plan_code': 'test', 'billing_entity_code': 'test',
         'default_taxes': [], 'metric_taxes': {}, 'fingerprint': 'local-zero-tax', 'fetched_at': now, 'revision': 0}, upsert=True)
     db.feature_flag_overrides.replace_one({'flag_key': 'experimental:billing', 'target_kind': 'global'},
-        {'_id': flag_id, 'flag_key': 'experimental:billing', 'target_kind': 'global', 'enabled': True,
+        {'_id': flag_id, 'flag_key': 'experimental:billing', 'target_kind': 'global', 'enabled': False,
          'created_at': now, 'updated_at': now, 'updated_by': owner}, upsert=True)
+    # Enable only the fixture's already-provisioned owner. A global rollout
+    # admits unrelated wallet-setup jobs from earlier acceptance journeys and
+    # makes their provider POSTs race the query's read-only GET assertion.
+    db.feature_flag_overrides.update_one(
+        {'flag_key': 'experimental:billing', 'target_kind': 'user', 'target_key': owner, 'org_user_id': None},
+        {'$set': {'enabled': True, 'updated_at': now, 'updated_by': owner},
+         '$setOnInsert': {'_id': str(uuid.uuid4()), 'created_at': now}}, upsert=True)
+    provider = http.server.ThreadingHTTPServer(('0.0.0.0', 18080), Provider)
+    threading.Thread(target=provider.serve_forever, daemon=True).start()
     db.billing_migrations.update_one({'_id': 'exact-v2'}, {'$set': {'completed_at': now}}, upsert=True)
     query = {'version': 1, 'connection_id': connection, 'protocol': 'openai_chat', 'model': 'fixture-model', 'maximum_credits': '0.25'}
     before = snapshot()
