@@ -253,21 +253,13 @@ pub async fn list_endpoints(
     let items: Vec<EndpointResponse> = endpoints
         .into_iter()
         .filter(|endpoint| {
-            crate::services::agent_operation_scope_service::applicable(
+            crate::services::agent_operation_scope_service::service_endpoint_visible(
                 &auth_user.assistant_operation_scopes,
                 &service_id,
-                None,
+                &endpoint.id,
+                &endpoint.method,
+                &endpoint.path,
             )
-            .all(|scope| {
-                scope.operations.iter().any(|operation| {
-                    operation
-                        .endpoint_id
-                        .as_ref()
-                        .is_none_or(|id| id == &endpoint.id)
-                        && operation.rule.method == endpoint.method
-                        && operation.rule.path_template == endpoint.path
-                })
-            })
         })
         .map(endpoint_to_response)
         .collect();
@@ -912,6 +904,84 @@ mod tests {
             .expect("other service endpoint remains intact");
         assert_eq!(persisted.path, "/original");
         assert_eq!(persisted.operation_generation, 1);
+    }
+
+    #[tokio::test]
+    async fn list_endpoints_reveals_templated_endpoint_for_literal_scope_rule() {
+        use crate::models::{
+            agent_operation_scope::{AgentOperationScope, OperationScopes, ScopedOperation},
+            downstream_service::ProxyOperationRule,
+        };
+        let Some(db) = connect_test_database("endpoint_list_literal_scope_rule").await else {
+            return;
+        };
+        let owner_id = uuid::Uuid::new_v4().to_string();
+        let mut service = dummy_service();
+        service.id = uuid::Uuid::new_v4().to_string();
+        service.created_by = owner_id.clone();
+        db.collection::<crate::models::downstream_service::DownstreamService>(DOWNSTREAM_SERVICES)
+            .insert_one(&service)
+            .await
+            .unwrap();
+
+        for (name, method, path) in [
+            ("camera_snapshot", "GET", "/api/{camera}/latest.jpg"),
+            ("camera_reboot", "POST", "/api/{camera}/reboot"),
+        ] {
+            service_endpoint_service::test_support::create_endpoint(
+                &db,
+                &service.id,
+                EndpointInput {
+                    data_scope: None,
+                    cost_class: None,
+                    execution: Default::default(),
+                    async_operation: None,
+                    target_id: None,
+                    name: name.into(),
+                    description: None,
+                    method: method.into(),
+                    path: path.into(),
+                    parameters: None,
+                    request_body_schema: None,
+                    request_content_type: None,
+                    request_body_required: false,
+                    response_description: None,
+                    response: OperationResponseContract::default(),
+                    risk: None,
+                    supports_idempotency_key: false,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let state = test_app_state(db.clone());
+        let mut auth = test_auth_user(&owner_id);
+        auth.assistant_operation_scopes = OperationScopes::from([(
+            service.id.clone(),
+            AgentOperationScope {
+                revision: 1,
+                catalog_service_id: None,
+                operations: vec![ScopedOperation {
+                    endpoint_id: None,
+                    rule: ProxyOperationRule {
+                        method: "GET".into(),
+                        path_template: "/api/front_door/latest.jpg".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+            },
+        )]);
+
+        let listed = list_endpoints(State(state), auth, Path(service.id.clone()))
+            .await
+            .unwrap()
+            .0
+            .endpoints;
+        assert_eq!(listed.len(), 1, "literal scope rule should reveal snapshot");
+        assert_eq!(listed[0].name, "camera_snapshot");
+        assert_eq!(listed[0].path, "/api/{camera}/latest.jpg");
     }
 }
 

@@ -34,7 +34,11 @@ endpoint ID and its method/path contract at selection time; changing an endpoint
 cannot silently widen a saved selection. Where no endpoint rows exist, explicit
 `ProxyOperationPolicy` rules are permitted: exact method, root-anchored
 template, one segment per variable, no globs, no targets, no credential
-injection, and no rule-level `inputs` or unknown fields.
+injection, and no rule-level `inputs` or unknown fields. An explicit rule may
+replace one or more single-use `{variable}` segments of a templated spec path
+with literals accepted by the default single-segment grammar (same method and
+segment count; repeated variables, parameter grammars and targets never match
+this way).
 
 Each selected endpoint may also carry **input limits** (`ScopedOperation.inputs`,
 type `nyxid_permissions::values::InputRules`), keyed by selected `endpoint_id`
@@ -126,8 +130,13 @@ webhook automation policy.
 - Voice resolves the selected BYOK connection's identity first, like proxy/LLM.
 - MCP endpoint tools enforce stored endpoint identity and the final method/path;
   dynamic instance-spec and generic calls enforce the selected method/path
-  contract. Search, list and discovery omit out-of-scope operations. Refusals
-  name at most 20 allowed operations within 2 KiB and never echo arguments.
+  contract. Search, list and discovery omit out-of-scope operations. A
+  literal-narrowed explicit rule (for example `GET /api/front_door/latest.jpg`)
+  reveals the matching templated spec operation (`GET /api/{camera}/latest.jpg`)
+  in discovery when every applicable scope allows it, while execution stays
+  limited to the saved literal path and refuses any other value before
+  downstream dispatch. Refusals name at most 20 allowed operations within 2 KiB
+  and never echo arguments.
 - Canonicalization reuses `proxy_authorization::CanonicalPath` and the raw URI
   guard on REST routes; LLM routes canonicalize the Axum-decoded path (decoded
   separators, percent signs and controls are rejected). Path case is
