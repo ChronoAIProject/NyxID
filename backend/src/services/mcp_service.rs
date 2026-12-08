@@ -37,6 +37,7 @@ use crate::services::{
 // ---------------------------------------------------------------------------
 
 /// How the service was resolved -- carries enough identity for unambiguous execution.
+#[derive(Clone)]
 #[allow(dead_code)]
 pub enum McpToolSource {
     /// Native account tools dispatched through the service layer.
@@ -207,6 +208,7 @@ pub struct McpExecContext<'a> {
 }
 
 /// A downstream service with its active endpoints, ready for MCP tool generation.
+#[derive(Clone)]
 pub struct McpToolService {
     pub workspace_destinations_pending: bool,
     pub service_id: String,
@@ -900,7 +902,7 @@ pub enum ServiceScope<'a> {
 }
 
 impl ServiceScope<'_> {
-    fn permits(&self, service: &McpToolService) -> bool {
+    pub(crate) fn permits(&self, service: &McpToolService) -> bool {
         match self {
             ServiceScope::Unrestricted => true,
             ServiceScope::Allowed(ids) => {
@@ -6189,11 +6191,16 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
                     endpoint.attachment_input,
                     Some(super::lark_attachment_tool::Projection::Stored(_))
                 ) && matches!(response.origin, ToolResponseOrigin::Downstream)
-                {
-                    super::lark_attachment_tool::validate_response(
+                    && let Err(error) = super::lark_attachment_tool::validate_response(
                         response.status,
                         &response.text,
-                    )?;
+                    )
+                {
+                    return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
+                        status: response.wire_downstream_status().unwrap_or(response.status),
+                        error_code: "response_validation_failed",
+                        error,
+                    });
                 }
                 Ok(McpToolExecutionOutcome::Response(response))
             }
@@ -6246,6 +6253,9 @@ pub struct ToolResponse {
     html_error_page: bool,
     origin: ToolResponseOrigin,
     body_error: Option<ToolResponseBodyError>,
+    raw_downstream_status: Option<u16>,
+    product_error_code: Option<&'static str>,
+    receipt_body_error_code: Option<&'static str>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -6273,6 +6283,9 @@ impl ToolResponse {
             html_error_page: false,
             origin: ToolResponseOrigin::Downstream,
             body_error: None,
+            raw_downstream_status: Some(status),
+            product_error_code: None,
+            receipt_body_error_code: None,
         }
     }
 
@@ -6289,6 +6302,20 @@ impl ToolResponse {
             html_error_page: false,
             origin: ToolResponseOrigin::AssistantPolicy,
             body_error: None,
+            raw_downstream_status: None,
+            product_error_code: None,
+            receipt_body_error_code: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_policy_refusal_for_test(
+        status: u16,
+        refusal: impl std::fmt::Display,
+    ) -> Self {
+        Self {
+            status,
+            ..Self::policy_refusal(refusal)
         }
     }
 
@@ -6307,6 +6334,47 @@ impl ToolResponse {
     pub(crate) fn is_supervisor_write_unconfirmed(&self) -> bool {
         self.body_error == Some(ToolResponseBodyError::SupervisorWriteUnconfirmed)
     }
+
+    /// Exact HTTP wire status received from the downstream service, kept
+    /// independent of synthetic receipt overrides and always `None` for
+    /// server-authored policy refusals.
+    pub(crate) fn wire_downstream_status(&self) -> Option<u16> {
+        if self.is_policy_refusal() {
+            None
+        } else {
+            self.raw_downstream_status
+        }
+    }
+
+    /// Closed allowlisted product error code extracted from the raw non-2xx
+    /// downstream JSON body before any response-text projection.
+    pub(crate) fn product_error_code(&self) -> Option<&'static str> {
+        if self.is_policy_refusal() {
+            None
+        } else {
+            self.product_error_code
+        }
+    }
+
+    /// Closed body-handling failure code when a wire status line was received
+    /// but the response body failed size, UTF-8, or receipt checks.
+    pub(crate) fn response_body_error_code(&self) -> Option<&'static str> {
+        if self.is_policy_refusal() {
+            return None;
+        }
+        if let Some(code) = self.receipt_body_error_code {
+            return Some(code);
+        }
+        match self.body_error {
+            Some(ToolResponseBodyError::TooLarge) => Some("response_body_too_large"),
+            Some(ToolResponseBodyError::MalformedUtf8) => Some("response_body_malformed"),
+            Some(ToolResponseBodyError::SupervisorWriteUnconfirmed) => {
+                Some("response_validation_failed")
+            }
+            None => None,
+        }
+    }
+
     fn has_html_error_page(&self) -> bool {
         let body = self
             .text
@@ -6391,6 +6459,9 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 }
 
 pub(crate) fn tool_response(status: u16, content_type: Option<&str>, body: &[u8]) -> ToolResponse {
+    let is_html = html_error_page(status, content_type);
+    let product_error_code =
+        super::service_tool_outcome::safe_downstream_error_code(status, is_html, body);
     ToolResponse {
         provider_detail: None,
         resources: None,
@@ -6398,9 +6469,12 @@ pub(crate) fn tool_response(status: u16, content_type: Option<&str>, body: &[u8]
         status,
         text: String::from_utf8_lossy(body).to_string(),
         media: tool_media(status, content_type, body),
-        html_error_page: html_error_page(status, content_type),
+        html_error_page: is_html,
         origin: ToolResponseOrigin::Downstream,
         body_error: None,
+        raw_downstream_status: Some(status),
+        product_error_code,
+        receipt_body_error_code: None,
     }
 }
 
@@ -6432,6 +6506,12 @@ fn owned_tool_response(
             }
         }
     };
+    let is_html = html_error_page(status, content_type);
+    let product_error_code = if body_error.is_none() {
+        super::service_tool_outcome::safe_downstream_error_code(status, is_html, text.as_bytes())
+    } else {
+        None
+    };
     ToolResponse {
         provider_detail: None,
         resources: None,
@@ -6439,14 +6519,22 @@ fn owned_tool_response(
         status,
         text,
         media: None,
-        html_error_page: html_error_page(status, content_type),
+        html_error_page: is_html,
         origin: ToolResponseOrigin::Downstream,
         body_error,
+        raw_downstream_status: Some(status),
+        product_error_code,
+        receipt_body_error_code: None,
     }
 }
 
 pub enum McpToolExecutionOutcome {
     Response(ToolResponse),
+    ProviderResponseBodyError {
+        status: u16,
+        error_code: &'static str,
+        error: AppError,
+    },
     ProviderOutcomeUnknown(AppError),
     ProviderUnreachable(AppError),
 }
@@ -6455,7 +6543,9 @@ impl McpToolExecutionOutcome {
     pub(crate) fn into_response(self) -> AppResult<ToolResponse> {
         match self {
             Self::Response(response) => Ok(response),
-            Self::ProviderOutcomeUnknown(error) | Self::ProviderUnreachable(error) => Err(error),
+            Self::ProviderResponseBodyError { error, .. }
+            | Self::ProviderOutcomeUnknown(error)
+            | Self::ProviderUnreachable(error) => Err(error),
         }
     }
 }
@@ -6494,14 +6584,25 @@ async fn read_bounded_tool_body(
     Ok((bytes, received))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn collect_node_stream_response(
     stream: impl Into<crate::services::node_ws_manager::NodeProxyStream>,
     limit: Option<usize>,
 ) -> AppResult<(u16, Vec<(String, String)>, Vec<u8>, usize)> {
+    collect_node_stream_response_with_status(stream, limit)
+        .await
+        .map_err(|(_, error)| error)
+}
+
+async fn collect_node_stream_response_with_status(
+    stream: impl Into<crate::services::node_ws_manager::NodeProxyStream>,
+    limit: Option<usize>,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>, usize), (Option<u16>, AppError)> {
     let mut stream = stream.into();
     use crate::services::node_ws_manager::StreamChunk;
 
     let mut status = 200u16;
+    let mut seen_status = None;
     let mut headers = Vec::new();
     let mut body = Vec::new();
     let mut received = 0usize;
@@ -6512,6 +6613,7 @@ async fn collect_node_stream_response(
                 headers: stream_headers,
             } => {
                 status = stream_status;
+                seen_status = Some(stream_status);
                 headers = stream_headers;
             }
             StreamChunk::Data(data) => {
@@ -6528,15 +6630,17 @@ async fn collect_node_stream_response(
             StreamChunk::End => return Ok((status, headers, body, received)),
             StreamChunk::Error(error) => {
                 tracing::error!(%error, "Node stream failed after provider dispatch");
-                return Err(AppError::Internal(
-                    "Node stream failed after provider dispatch".to_string(),
+                return Err((
+                    seen_status,
+                    AppError::Internal("Node stream failed after provider dispatch".to_string()),
                 ));
             }
         }
     }
 
-    Err(AppError::Internal(
-        "Node stream closed before its terminal frame".to_string(),
+    Err((
+        seen_status,
+        AppError::Internal("Node stream closed before its terminal frame".to_string()),
     ))
 }
 
@@ -6562,9 +6666,10 @@ struct NodeFileResponse {
 async fn collect_file_node_stream_response(
     stream: impl Into<crate::services::node_ws_manager::NodeProxyStream>,
     ordinary_limit: Option<usize>,
-) -> AppResult<NodeFileResponse> {
+) -> Result<NodeFileResponse, (Option<u16>, AppError)> {
     use crate::services::node_ws_manager::StreamChunk;
     let mut stream = stream.into();
+    let mut seen_status = None;
     let mut result = NodeFileResponse {
         received: 0,
         status: 200,
@@ -6576,6 +6681,7 @@ async fn collect_file_node_stream_response(
         match chunk {
             StreamChunk::Start { status, headers } => {
                 result.status = status;
+                seen_status = Some(status);
                 result.headers = headers;
                 let mime = header_value(&result.headers, "content-type").unwrap_or_default();
                 if super::assistant_tool_files::candidate(status, mime)
@@ -6606,14 +6712,16 @@ async fn collect_file_node_stream_response(
             StreamChunk::End => return Ok(result),
             StreamChunk::Error(error) => {
                 tracing::error!(%error,"Node stream failed after provider dispatch");
-                return Err(AppError::Internal(
-                    "Node stream failed after provider dispatch".into(),
+                return Err((
+                    seen_status,
+                    AppError::Internal("Node stream failed after provider dispatch".into()),
                 ));
             }
         }
     }
-    Err(AppError::Internal(
-        "Node stream closed before its terminal frame".into(),
+    Err((
+        seen_status,
+        AppError::Internal("Node stream closed before its terminal frame".into()),
     ))
 }
 
@@ -7864,9 +7972,9 @@ async fn execute_tool_resolved_inner(
                         admission.receipt(db, chat, assistant_auto).await;
                     }
                 }
-                Ok(McpToolExecutionOutcome::Response(tool_response(
-                    status.tool, Some("application/json"), &text,
-                )))
+                let mut response = tool_response(status.tool, Some("application/json"), &text);
+                response.raw_downstream_status = evidence.status();
+                Ok(McpToolExecutionOutcome::Response(response))
             }).await;
         }
         if let Some(base)=managed_base.as_ref() {
@@ -8119,7 +8227,7 @@ async fn execute_tool_resolved_inner(
                         let collected = if node_file_chat.is_some() {
                             collect_file_node_stream_response(rx, response_body_limit).await
                         } else {
-                            collect_node_stream_response(rx, response_body_limit).await
+                            collect_node_stream_response_with_status(rx, response_body_limit).await
                                 .map(|(status, headers, body, received)| NodeFileResponse {
                                     status, headers, body, received, reservation: None,
                                 })
@@ -8130,7 +8238,14 @@ async fn execute_tool_resolved_inner(
                                 super::llm_usage_service::warn_node_usage_encoding(&target.service.id, response.status, &response.headers);
                                 response
                             },
-                            Err(error) => return Ok(McpToolExecutionOutcome::ProviderOutcomeUnknown(error)),
+                            Err((Some(status), error)) => {
+                                return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
+                                    status,
+                                    error_code: "response_body_read_failed",
+                                    error,
+                                });
+                            }
+                            Err((None, error)) => return Ok(McpToolExecutionOutcome::ProviderOutcomeUnknown(error)),
                         };
                         box_mcp_forwarding(|| billing.settle(
                                 &metered,
@@ -8411,7 +8526,16 @@ async fn execute_tool_resolved_inner(
         }) };
         let read = if let Some((receipt_status, reason)) = cma_download_failed {
             let usage = mcp_artifact_usage(&[], 0, request_len, &target.service, &path, status);
-            Ok((ToolResponse::execution_receipt(receipt_status, super::assistant_tool_files::omitted(reason)), Some(usage)))
+            let mut receipt = ToolResponse::execution_receipt(receipt_status, super::assistant_tool_files::omitted(reason));
+            receipt.raw_downstream_status = Some(status);
+            if (200..300).contains(&status) {
+                receipt.receipt_body_error_code = Some(if reason == "file_exceeds_20_mib" {
+                    "response_body_too_large"
+                } else {
+                    "response_validation_failed"
+                });
+            }
+            Ok((receipt, Some(usage)))
         } else if let Some(agent) = cma_receipt_agent.filter(|_| (200..300).contains(&status) && is_sse) {
             match super::cma_operation::submission::read_receipt(
                 response.bytes_stream(), &agent, exec_ctx.response_body_limit.unwrap_or(64 * 1024),
@@ -8452,13 +8576,19 @@ async fn execute_tool_resolved_inner(
                     }
                 }
                 if let Some(name) = cma_mp4 {
-                    let (receipt_status, text) = if let Some(reservation) = file_reservation.take() {
-                        super::assistant_tool_files::retain_cma_mp4(db, encryption_keys, chat, &name, bytes, reservation).await
+                    let (receipt_status, text, oversized) = if let Some(reservation) = file_reservation.take() {
+                        let (receipt_status, text) = super::assistant_tool_files::retain_cma_mp4(db, encryption_keys, chat, &name, bytes, reservation).await;
+                        (receipt_status, text, false)
                     } else {
-                        (413, super::assistant_tool_files::omitted("file_exceeds_20_mib"))
+                        (413, super::assistant_tool_files::omitted("file_exceeds_20_mib"), true)
                     };
+                    let mut receipt = ToolResponse::execution_receipt(receipt_status, text);
+                    receipt.raw_downstream_status = Some(status);
+                    if oversized {
+                        receipt.receipt_body_error_code = Some("response_body_too_large");
+                    }
                     let usage = mcp_artifact_usage(&[], received, request_len, &target.service, &path, status);
-                    return Ok((ToolResponse::execution_receipt(receipt_status, text), Some(usage)));
+                    return Ok((receipt, Some(usage)));
                 }
                 if file_reservation.is_some() {
                     let legacy_text = if std::str::from_utf8(&bytes).is_ok()
@@ -8540,12 +8670,24 @@ async fn execute_tool_resolved_inner(
                     decode = error.is_decode(),
                     "Failed to read downstream response"
                 );
-                return Ok(McpToolExecutionOutcome::ProviderOutcomeUnknown(
-                    AppError::Internal("Failed to read downstream response".to_string()),
-                ));
+                return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
+                    status,
+                    error_code: "response_body_read_failed",
+                    error: AppError::Internal("Failed to read downstream response".to_string()),
+                });
             }
         };
         response.html_error_page = html_error_page(status, Some(&response_mime));
+        if response.product_error_code.is_none()
+            && response.body_error.is_none()
+            && response.receipt_body_error_code.is_none()
+        {
+            response.product_error_code = super::service_tool_outcome::safe_downstream_error_code(
+                status,
+                response.html_error_page,
+                response.text.as_bytes(),
+            );
+        }
         box_mcp_forwarding(|| billing.settle(
                 &metered,
                 raw_usage.unwrap_or_else(|| mcp_platform_usage_for_path(
@@ -8576,11 +8718,24 @@ async fn execute_tool_resolved_inner(
         }
 
         destination_audit.complete(status);
-        if lark_fields {
-            super::lark_attachment_tool::validate_field_response(status, &response.text)?;
+        if lark_fields
+            && let Err(error) = super::lark_attachment_tool::validate_field_response(status, &response.text)
+        {
+            return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
+                status,
+                error_code: "response_validation_failed",
+                error,
+            });
         }
-        if attachment_binding.is_some() && matches!(endpoint.attachment_input, Some(super::lark_attachment_tool::Projection::Stored(_))) {
-            super::lark_attachment_tool::validate_response(status, &response.text)?;
+        if attachment_binding.is_some()
+            && matches!(endpoint.attachment_input, Some(super::lark_attachment_tool::Projection::Stored(_)))
+            && let Err(error) = super::lark_attachment_tool::validate_response(status, &response.text)
+        {
+            return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
+                status,
+                error_code: "response_validation_failed",
+                error,
+            });
         }
         request_audit.response(status).await;
         if (200..300).contains(&status)
@@ -9520,6 +9675,20 @@ pub async fn unpublished_tool(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn supervisor_unconfirmed_outcome_preserves_wire_status_and_response_validation_failure() {
+        let mut response = super::tool_response(200, Some("application/json"), br#"{"code":999}"#);
+        response.body_error = Some(super::ToolResponseBodyError::SupervisorWriteUnconfirmed);
+        assert!(response.is_supervisor_write_unconfirmed());
+        assert!(!response.is_policy_refusal());
+        assert_eq!(response.wire_downstream_status(), Some(200));
+        assert_eq!(
+            response.response_body_error_code(),
+            Some("response_validation_failed")
+        );
+        assert_eq!(response.product_error_code(), None);
+    }
+
     #[test]
     fn structured_policy_origin_cannot_be_inferred_from_downstream_json() {
         let refusal = serde_json::json!({"error":"acknowledgement_required","acknowledgement_id":"server-card"});

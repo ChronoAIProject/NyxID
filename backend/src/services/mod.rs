@@ -305,6 +305,7 @@ mod service_display;
 pub mod service_endpoint_service;
 pub mod service_pool_health_service;
 pub mod service_pool_service;
+pub mod service_tool_outcome;
 pub mod shared_agent_consent;
 pub mod shared_agent_service;
 pub(crate) mod shared_agent_transport;

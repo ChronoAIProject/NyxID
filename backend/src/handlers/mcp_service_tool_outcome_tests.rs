@@ -1,0 +1,1490 @@
+//! End-to-end tests for structured per-call service tool outcomes (#3149).
+use super::*;
+use crate::{
+    models::{
+        assistant_conversation::{AssistantConversation, COLLECTION_NAME as CONVERSATIONS},
+        downstream_service::{self, DownstreamService},
+        service_endpoint::{
+            self, EndpointRisk, ExecutionKind, OperationResponseContract, PublicationState,
+            ServiceEndpoint,
+        },
+        user_service,
+    },
+    services::{
+        assistant_authority_tests::{Fixture, connected, direct_fixture, orchestrator_fixture},
+        assistant_nyxagent as engine,
+        service_endpoint_service::{self, EndpointInput},
+        user_api_key_service::{self, CreateApiKeyParams},
+    },
+};
+use axum::body::to_bytes;
+use mongodb::bson::{self, doc};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{method, path},
+};
+
+struct CmaFixture {
+    f: Fixture,
+    server: MockServer,
+    connection_id: String,
+    catalog_id: String,
+}
+
+async fn setup_cma_fixture(name: &str, specialist: bool) -> CmaFixture {
+    let f = if specialist {
+        Box::pin(direct_fixture(name)).await
+    } else {
+        Box::pin(orchestrator_fixture(name)).await
+    };
+    let server = MockServer::start().await;
+    let (catalog_id, connection_id) =
+        connect_synthetic_cma(&f.state, &f.owner, "cma", &server.uri(), true).await;
+    CmaFixture {
+        f,
+        server,
+        connection_id,
+        catalog_id,
+    }
+}
+
+async fn connect_synthetic_cma(
+    state: &AppState,
+    owner: &str,
+    slug: &str,
+    base_url: &str,
+    with_credential: bool,
+) -> (String, String) {
+    let mut catalog = downstream_service::test_helpers::dummy_service();
+    catalog.id = Uuid::new_v4().to_string();
+    catalog.slug = format!("synthetic-{slug}-{}", Uuid::new_v4().simple());
+    catalog.name = format!("Synthetic {slug}");
+    catalog.created_by = "system".into();
+    catalog.requires_user_credential = true;
+    catalog.base_url = base_url.to_owned();
+    state
+        .db
+        .collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+
+    for (ep_name, ep_path) in [
+        ("get_api_v1_agents", "/api/v1/agents"),
+        ("get_api_v1_sandboxes", "/api/v1/sandboxes"),
+    ] {
+        let row = service_endpoint_service::endpoint_from_input(
+            &catalog.id,
+            EndpointInput {
+                data_scope: None,
+                cost_class: None,
+                execution: ExecutionKind::HttpOperation,
+                async_operation: None,
+                name: ep_name.into(),
+                description: Some(format!("List {ep_name}")),
+                method: "GET".into(),
+                path: ep_path.into(),
+                target_id: None,
+                parameters: None,
+                request_body_schema: None,
+                request_content_type: None,
+                request_body_required: false,
+                response_description: None,
+                response: OperationResponseContract::default(),
+                risk: Some(EndpointRisk::Read),
+                supports_idempotency_key: false,
+            },
+            PublicationState::Published,
+        );
+        state
+            .db
+            .collection::<ServiceEndpoint>(service_endpoint::COLLECTION_NAME)
+            .insert_one(row)
+            .await
+            .unwrap();
+    }
+
+    let connection_id = connected(&state.db, owner, slug, base_url).await;
+    let mut update = doc! {
+        "catalog_service_id": &catalog.id,
+        "auth_method": "bearer",
+    };
+    if with_credential {
+        let credential = user_api_key_service::create_api_key(
+            &state.db,
+            &state.encryption_keys,
+            owner,
+            CreateApiKeyParams {
+                label: "Synthetic CMA token",
+                credential_type: "bearer",
+                credential: "cma-secret-bearer-token-do-not-leak",
+                access_token: None,
+                refresh_token: None,
+                token_scopes: None,
+                expires_at: None,
+                provider_config_id: None,
+                connection_id: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                status: "active",
+                source: None,
+                source_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        update.insert("api_key_id", &credential.id);
+    }
+    state
+        .db
+        .collection::<bson::Document>(user_service::COLLECTION_NAME)
+        .update_one(doc! { "_id": &connection_id }, doc! { "$set": update })
+        .await
+        .unwrap();
+    (catalog.id, connection_id)
+}
+
+async fn connect_generic_proxy(
+    state: &AppState,
+    owner: &str,
+    slug: &str,
+    base_url: &str,
+) -> String {
+    let connection_id = connected(&state.db, owner, slug, base_url).await;
+    let credential = user_api_key_service::create_api_key(
+        &state.db,
+        &state.encryption_keys,
+        owner,
+        CreateApiKeyParams {
+            label: "Synthetic generic proxy token",
+            credential_type: "bearer",
+            credential: "generic-secret-token-do-not-leak",
+            access_token: None,
+            refresh_token: None,
+            token_scopes: None,
+            expires_at: None,
+            provider_config_id: None,
+            connection_id: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            status: "active",
+            source: None,
+            source_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    state
+        .db
+        .collection::<bson::Document>(user_service::COLLECTION_NAME)
+        .update_one(
+            doc! { "_id": &connection_id },
+            doc! { "$set": { "api_key_id": &credential.id, "auth_method": "bearer" } },
+        )
+        .await
+        .unwrap();
+    connection_id
+}
+
+async fn chat_auth(f: &Fixture) -> McpAuthContext {
+    let key = crate::services::assistant_agent_credential_service::load_for_conversation(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &f.row.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-api-key", key.raw_key.parse().unwrap());
+    authenticate_mcp(&f.state, &headers, false).await.unwrap()
+}
+
+async fn invoke_mcp(
+    f: &Fixture,
+    auth: &McpAuthContext,
+    name: &str,
+    args: Value,
+) -> (StatusCode, Value) {
+    let response = Box::pin(handle_tools_call(
+        &f.state,
+        auth,
+        None,
+        &JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: Some(json!({ "name": name, "arguments": args })),
+        },
+        false,
+        crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+    ))
+    .await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    (status, body)
+}
+
+async fn invoke_via_call_tool(
+    f: &Fixture,
+    auth: &McpAuthContext,
+    tool_name: &str,
+    args: Value,
+) -> (StatusCode, Value) {
+    invoke_mcp(
+        f,
+        auth,
+        "nyx__call_tool",
+        json!({ "tool_name": tool_name, "arguments_json": args.to_string() }),
+    )
+    .await
+}
+
+async fn last_active_activity_json(f: &Fixture) -> Value {
+    let doc = f
+        .state
+        .db
+        .collection::<bson::Document>(CONVERSATIONS)
+        .find_one(doc! { "_id": &f.row.id, "user_id": &f.owner })
+        .await
+        .unwrap()
+        .unwrap();
+    let json = serde_json::to_value(doc).unwrap();
+    json["active_turn"]["activities"]
+        .as_array()
+        .and_then(|rows| rows.last())
+        .cloned()
+        .expect("expected active_turn activity")
+}
+
+#[tokio::test]
+async fn cma_200_empty_inventory_preserves_outcome_across_direct_universal_and_generic_proxy() {
+    let fx = setup_cma_fixture("outcome_cma_200_empty", false).await;
+    let generic_conn =
+        connect_generic_proxy(&fx.f.state, &fx.f.owner, "cma_raw", &fx.server.uri()).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"items":[]}"#))
+        .expect(3)
+        .mount(&fx.server)
+        .await;
+    let auth = chat_auth(&fx.f).await;
+
+    // 1. Direct MCP endpoint tool
+    let (http_status, direct) = invoke_mcp(&fx.f, &auth, "cma__get_api_v1_agents", json!({})).await;
+    assert_eq!(http_status, StatusCode::OK);
+    assert_eq!(direct["result"]["isError"], false, "{direct}");
+    assert_eq!(direct["result"]["content"][0]["text"], r#"{"items":[]}"#);
+    assert_eq!(
+        direct["result"]["structuredContent"]["nyxid_service_outcome"],
+        json!({
+            "stage": "downstream",
+            "downstream_status": 200,
+            "operation": "get_api_v1_agents",
+            "connection_id": fx.connection_id,
+        })
+    );
+
+    // 2. Universal nyx__call_tool wrapper
+    let (_, wrapped) =
+        invoke_via_call_tool(&fx.f, &auth, "cma__get_api_v1_agents", json!({})).await;
+    assert_eq!(wrapped["result"]["isError"], false, "{wrapped}");
+    assert_eq!(wrapped["result"]["content"][0]["text"], r#"{"items":[]}"#);
+    assert_eq!(
+        wrapped["result"]["structuredContent"]["nyxid_service_outcome"],
+        json!({
+            "stage": "downstream",
+            "downstream_status": 200,
+            "operation": "get_api_v1_agents",
+            "connection_id": fx.connection_id,
+        })
+    );
+
+    // 3. Generic proxy <slug>__request
+    let (_, generic) = invoke_via_call_tool(
+        &fx.f,
+        &auth,
+        "cma_raw__request",
+        json!({ "method": "GET", "path": "/api/v1/agents" }),
+    )
+    .await;
+    assert_eq!(generic["result"]["isError"], false, "{generic}");
+    assert_eq!(generic["result"]["content"][0]["text"], r#"{"items":[]}"#);
+    assert_eq!(
+        generic["result"]["structuredContent"]["nyxid_service_outcome"],
+        json!({
+            "stage": "downstream",
+            "downstream_status": 200,
+            "operation": "request",
+            "connection_id": generic_conn,
+        })
+    );
+
+    // Settlement + history persistence
+    let current = engine::get(&fx.f.state.db, &fx.f.owner, &fx.f.row.id)
+        .await
+        .unwrap();
+    fx.f.finish_turn(&current).await;
+    let (_, messages) = engine::history_page(&fx.f.state.db, &fx.f.owner, &fx.f.row.id, 20, None)
+        .await
+        .unwrap();
+    let assistant_msg = messages
+        .into_iter()
+        .find(|m| m.role == "assistant")
+        .expect("assistant message");
+    assert_eq!(assistant_msg.activities.len(), 3);
+    let projected: Vec<Value> = assistant_msg
+        .activities
+        .into_iter()
+        .map(|a| {
+            serde_json::to_value(super::super::assistant_nyxagent::ActivityResponse::from(a))
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        projected[0]["service_outcome"],
+        json!({
+            "stage": "downstream",
+            "downstream_status": 200,
+            "operation": "get_api_v1_agents",
+            "connection_id": fx.connection_id,
+        })
+    );
+    assert_eq!(
+        projected[2]["service_outcome"],
+        json!({
+            "stage": "downstream",
+            "downstream_status": 200,
+            "operation": "request",
+            "connection_id": generic_conn,
+        })
+    );
+}
+
+#[tokio::test]
+async fn distinguishes_downstream_401_not_authenticated_from_outer_mcp_200_and_redacts_detail() {
+    let fx = setup_cma_fixture("outcome_downstream_401", false).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(
+            json!({"code": "not_authenticated", "detail": "secret-upstream-detail"}),
+        ))
+        .expect(1)
+        .mount(&fx.server)
+        .await;
+    let auth = chat_auth(&fx.f).await;
+
+    let (http_status, body) =
+        invoke_via_call_tool(&fx.f, &auth, "cma__get_api_v1_agents", json!({})).await;
+    assert_eq!(http_status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let outcome = &body["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(
+        outcome,
+        &json!({
+            "stage": "downstream",
+            "downstream_status": 401,
+            "error_code": "not_authenticated",
+            "operation": "get_api_v1_agents",
+            "connection_id": fx.connection_id,
+        })
+    );
+    assert!(!outcome.to_string().contains("secret-upstream-detail"));
+
+    let activity = last_active_activity_json(&fx.f).await;
+    assert_eq!(&activity["service_outcome"], outcome);
+    assert!(!activity.to_string().contains("secret-upstream-detail"));
+}
+
+#[tokio::test]
+async fn distinguishes_downstream_503_temporarily_unavailable_from_401_auth_refusal() {
+    let fx = setup_cma_fixture("outcome_downstream_503", false).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(
+            json!({"code": "temporarily_unavailable", "detail": "backend overloaded"}),
+        ))
+        .expect(1)
+        .mount(&fx.server)
+        .await;
+    let auth = chat_auth(&fx.f).await;
+
+    let (http_status, body) =
+        invoke_via_call_tool(&fx.f, &auth, "cma__get_api_v1_sandboxes", json!({})).await;
+    assert_eq!(http_status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let outcome = &body["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(
+        outcome,
+        &json!({
+            "stage": "downstream",
+            "downstream_status": 503,
+            "error_code": "temporarily_unavailable",
+            "operation": "get_api_v1_sandboxes",
+            "connection_id": fx.connection_id,
+        })
+    );
+    let activity = last_active_activity_json(&fx.f).await;
+    assert_eq!(&activity["service_outcome"], outcome);
+}
+
+#[tokio::test]
+async fn distinguishes_pre_dispatch_policy_refusals_from_downstream_401() {
+    // 1. Ungranted specialist service gate (pre-dispatch policy refusal, no downstream_status)
+    let fx = setup_cma_fixture("outcome_policy_refusal", true).await;
+    let auth = chat_auth(&fx.f).await;
+
+    let (http_status, body) =
+        invoke_via_call_tool(&fx.f, &auth, "cma__get_api_v1_agents", json!({})).await;
+    assert_eq!(http_status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let outcome = &body["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(outcome["stage"], "policy_refusal", "{body}");
+    assert!(outcome.get("downstream_status").is_none(), "{outcome}");
+    assert_eq!(outcome["operation"], "get_api_v1_agents");
+    let activity = last_active_activity_json(&fx.f).await;
+    assert_eq!(activity["service_outcome"]["stage"], "policy_refusal");
+    assert!(
+        activity["service_outcome"]
+            .get("downstream_status")
+            .is_none()
+    );
+
+    // 2. Explicit Deny approval policy on orchestrator (no downstream_status)
+    let fx_deny = setup_cma_fixture("outcome_policy_approval_deny", false).await;
+    let now = chrono::Utc::now();
+    fx_deny
+        .f
+        .state
+        .db
+        .collection::<crate::models::service_approval_config::ServiceApprovalConfig>(
+            crate::models::service_approval_config::COLLECTION_NAME,
+        )
+        .insert_one(
+            crate::models::service_approval_config::ServiceApprovalConfig {
+                id: Uuid::new_v4().to_string(),
+                user_id: fx_deny.f.owner.clone(),
+                service_id: fx_deny.catalog_id.clone(),
+                service_name: "Synthetic cma".into(),
+                approval_required: true,
+                approval_mode: crate::models::service_approval_config::ApprovalMode::PerRequest,
+                rules: vec![],
+                default_effect: Some(crate::models::service_approval_config::ApprovalEffect::Deny),
+                disabled: false,
+                grant_expiry_days: None,
+                approvers: Default::default(),
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+    let auth_deny = chat_auth(&fx_deny.f).await;
+    let (_, denied) =
+        invoke_via_call_tool(&fx_deny.f, &auth_deny, "cma__get_api_v1_agents", json!({})).await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    let denied_outcome = &denied["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(denied_outcome["stage"], "policy_refusal", "{denied}");
+    assert!(denied_outcome.get("downstream_status").is_none());
+    assert_eq!(denied_outcome["error_code"], "approval_denied");
+    let denied_activity = last_active_activity_json(&fx_deny.f).await;
+    assert_eq!(&denied_activity["service_outcome"], denied_outcome);
+}
+
+#[tokio::test]
+async fn distinguishes_connection_unavailable_from_downstream_errors() {
+    let f = Box::pin(orchestrator_fixture("outcome_connection_unavailable")).await;
+    let server = MockServer::start().await;
+    let (_catalog_id, connection_id) =
+        connect_synthetic_cma(&f.state, &f.owner, "cma", &server.uri(), false).await;
+    let auth = chat_auth(&f).await;
+
+    let (http_status, body) =
+        invoke_via_call_tool(&f, &auth, "cma__get_api_v1_agents", json!({})).await;
+    assert_eq!(http_status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let outcome = &body["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(outcome["stage"], "connection_unavailable", "{body}");
+    assert!(outcome.get("downstream_status").is_none(), "{outcome}");
+    assert_eq!(outcome["connection_id"], connection_id);
+    let activity = last_active_activity_json(&f).await;
+    assert_eq!(&activity["service_outcome"], outcome);
+}
+
+#[tokio::test]
+async fn distinguishes_transport_unreachable_from_transport_unknown() {
+    // 1. Proven pre-dispatch unreachable (connection refused on closed port)
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let f_unreachable = Box::pin(orchestrator_fixture("outcome_transport_unreachable")).await;
+    let (_, unreachable_conn) = connect_synthetic_cma(
+        &f_unreachable.state,
+        &f_unreachable.owner,
+        "cma",
+        &format!("http://{closed_addr}"),
+        true,
+    )
+    .await;
+    let auth_u = chat_auth(&f_unreachable).await;
+    let (_, body_u) =
+        invoke_via_call_tool(&f_unreachable, &auth_u, "cma__get_api_v1_agents", json!({})).await;
+    assert_eq!(body_u["result"]["isError"], true, "{body_u}");
+    let outcome_u = &body_u["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(outcome_u["stage"], "transport_unreachable", "{body_u}");
+    assert!(outcome_u.get("downstream_status").is_none());
+    assert_eq!(outcome_u["connection_id"], unreachable_conn);
+    let activity_u = last_active_activity_json(&f_unreachable).await;
+    assert_eq!(&activity_u["service_outcome"], outcome_u);
+
+    // 2. Post-dispatch unknown (accepts TCP, reads HTTP request, drops before sending status line)
+    let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let drop_addr = drop_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = drop_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            drop(socket);
+        }
+    });
+
+    let f_unknown = Box::pin(orchestrator_fixture("outcome_transport_unknown")).await;
+    let (_, unknown_conn) = connect_synthetic_cma(
+        &f_unknown.state,
+        &f_unknown.owner,
+        "cma",
+        &format!("http://{drop_addr}"),
+        true,
+    )
+    .await;
+    let auth_k = chat_auth(&f_unknown).await;
+    let (_, body_k) =
+        invoke_via_call_tool(&f_unknown, &auth_k, "cma__get_api_v1_agents", json!({})).await;
+    assert_eq!(body_k["result"]["isError"], true, "{body_k}");
+    let outcome_k = &body_k["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(outcome_k["stage"], "transport_unknown", "{body_k}");
+    assert!(outcome_k.get("downstream_status").is_none());
+    assert_eq!(outcome_k["connection_id"], unknown_conn);
+    let activity_k = last_active_activity_json(&f_unknown).await;
+    assert_eq!(&activity_k["service_outcome"], outcome_k);
+}
+
+#[tokio::test]
+async fn distinguishes_response_body_read_failure_after_status_with_preserved_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"partial\":",
+                )
+                .await;
+            let _ = socket.flush().await;
+            drop(socket);
+        }
+    });
+
+    let f = Box::pin(orchestrator_fixture("outcome_response_body_read")).await;
+    let (_, conn_id) =
+        connect_synthetic_cma(&f.state, &f.owner, "cma", &format!("http://{addr}"), true).await;
+    let auth = chat_auth(&f).await;
+
+    let (_, body) = invoke_via_call_tool(&f, &auth, "cma__get_api_v1_agents", json!({})).await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let outcome = &body["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(
+        outcome,
+        &json!({
+            "stage": "response_body",
+            "downstream_status": 200,
+            "error_code": "response_body_read_failed",
+            "operation": "get_api_v1_agents",
+            "connection_id": conn_id,
+        })
+    );
+    let activity = last_active_activity_json(&f).await;
+    assert_eq!(&activity["service_outcome"], outcome);
+}
+
+#[tokio::test]
+async fn distinguishes_stopped_turn_when_call_observes_stop() {
+    let fx = setup_cma_fixture("outcome_turn_stopped", false).await;
+    let auth = chat_auth(&fx.f).await;
+    let turn_id = fx.f.row.active_turn.as_ref().unwrap().turn_id.clone();
+    // Simulate a call that already passed ingress activity recording and then
+    // observes Stop during pre-dispatch revalidation inside execution.
+    let activity_id = engine::activity_started_with_identity(
+        &fx.f.state.db,
+        &fx.f.owner,
+        &fx.f.row.id,
+        &turn_id,
+        "tool",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    fx.f.state
+        .db
+        .collection::<AssistantConversation>(CONVERSATIONS)
+        .update_one(
+            doc! { "_id": &fx.f.row.id, "user_id": &fx.f.owner },
+            doc! { "$set": { "active_turn.stop_requested": true } },
+        )
+        .await
+        .unwrap();
+
+    let request = JsonRpcRequest {
+        jsonrpc: "2.0".into(),
+        id: Some(json!(1)),
+        method: "tools/call".into(),
+        params: Some(json!({
+            "name": "cma__get_api_v1_agents",
+            "arguments": {},
+        })),
+    };
+    let response = crate::services::machine_activity_service::ACTIVITY_ID
+        .scope(
+            Some(activity_id.clone()),
+            Box::pin(dispatch_service_tool(
+                &fx.f.state,
+                &auth,
+                None,
+                &request,
+                "cma__get_api_v1_agents",
+                json!({}),
+                crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+                None,
+            )),
+        )
+        .await;
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let outcome = &body["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(outcome["stage"], "turn_stopped", "{body}");
+    assert!(outcome.get("downstream_status").is_none());
+    assert_eq!(outcome["connection_id"], fx.connection_id);
+}
+
+#[tokio::test]
+async fn cma_200_with_items_preserves_body_and_outcome_across_agents_and_sandboxes() {
+    let fx = setup_cma_fixture("outcome_cma_200_items", false).await;
+    let agents_body = r#"{"items":[{"id":"agent-1","status":"running"}]}"#;
+    let sandboxes_body = r#"{"items":[{"id":"sbx-1","status":"ready"}]}"#;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(agents_body))
+        .expect(1)
+        .mount(&fx.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(sandboxes_body))
+        .expect(1)
+        .mount(&fx.server)
+        .await;
+    let auth = chat_auth(&fx.f).await;
+
+    let (_, agents) = invoke_via_call_tool(&fx.f, &auth, "cma__get_api_v1_agents", json!({})).await;
+    assert_eq!(agents["result"]["isError"], false, "{agents}");
+    assert_eq!(agents["result"]["content"][0]["text"], agents_body);
+    assert_eq!(
+        agents["result"]["structuredContent"]["nyxid_service_outcome"],
+        json!({
+            "stage": "downstream",
+            "downstream_status": 200,
+            "operation": "get_api_v1_agents",
+            "connection_id": fx.connection_id,
+        })
+    );
+
+    let (_, sandboxes) =
+        invoke_via_call_tool(&fx.f, &auth, "cma__get_api_v1_sandboxes", json!({})).await;
+    assert_eq!(sandboxes["result"]["isError"], false, "{sandboxes}");
+    assert_eq!(sandboxes["result"]["content"][0]["text"], sandboxes_body);
+    assert_eq!(
+        sandboxes["result"]["structuredContent"]["nyxid_service_outcome"],
+        json!({
+            "stage": "downstream",
+            "downstream_status": 200,
+            "operation": "get_api_v1_sandboxes",
+            "connection_id": fx.connection_id,
+        })
+    );
+}
+
+#[test]
+fn synthetic_assistant_policy_401_classifies_as_policy_refusal_without_downstream_status() {
+    // Future-proofs against synthetic 401 AssistantPolicy refusals (e.g. PR #2933).
+    let response = mcp_service::ToolResponse::synthetic_policy_refusal_for_test(
+        401,
+        json!({
+            "error": "cma_turn_authentication_refused",
+            "message": "Stop calling CMA in this turn after 401 not_authenticated.",
+        }),
+    );
+    assert!(response.is_policy_refusal());
+    assert_eq!(response.status, 401);
+    assert_eq!(response.wire_downstream_status(), None);
+    let outcome = tool_response_service_outcome(
+        response.is_policy_refusal(),
+        &response.text,
+        response.wire_downstream_status(),
+        response.product_error_code(),
+        response.response_body_error_code(),
+        false,
+        "get_api_v1_sandboxes",
+        Some("conn-cma-1".into()),
+    );
+    assert_eq!(outcome.stage, "policy_refusal");
+    assert_eq!(outcome.downstream_status, None);
+    assert_eq!(
+        outcome.error_code.as_deref(),
+        Some("cma_turn_authentication_refused")
+    );
+    assert_eq!(outcome.operation.as_deref(), Some("get_api_v1_sandboxes"));
+    assert_eq!(outcome.connection_id.as_deref(), Some("conn-cma-1"));
+}
+
+#[tokio::test]
+async fn unknown_provider_error_code_and_html_error_page_preserve_status_without_leaking_code() {
+    let fx = setup_cma_fixture("outcome_unknown_code_html", false).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_json(json!({"code": "account_alice_secret_42", "detail": "private"})),
+        )
+        .expect(1)
+        .mount(&fx.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes"))
+        .respond_with(ResponseTemplate::new(502).set_body_raw(
+            "<!DOCTYPE html><html><body>Bad Gateway secret</body></html>",
+            "text/html",
+        ))
+        .expect(1)
+        .mount(&fx.server)
+        .await;
+    let auth = chat_auth(&fx.f).await;
+
+    let (_, unknown_code) =
+        invoke_via_call_tool(&fx.f, &auth, "cma__get_api_v1_agents", json!({})).await;
+    let outcome_401 = &unknown_code["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(
+        outcome_401,
+        &json!({
+            "stage": "downstream",
+            "downstream_status": 401,
+            "operation": "get_api_v1_agents",
+            "connection_id": fx.connection_id,
+        })
+    );
+    assert!(!outcome_401.to_string().contains("account_alice_secret_42"));
+
+    let (_, html_502) =
+        invoke_via_call_tool(&fx.f, &auth, "cma__get_api_v1_sandboxes", json!({})).await;
+    let outcome_502 = &html_502["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(
+        outcome_502,
+        &json!({
+            "stage": "downstream",
+            "downstream_status": 502,
+            "operation": "get_api_v1_sandboxes",
+            "connection_id": fx.connection_id,
+        })
+    );
+}
+
+#[tokio::test]
+async fn multi_connection_attribution_keeps_each_cma_connection_id_distinct() {
+    let f = Box::pin(orchestrator_fixture("outcome_multi_conn")).await;
+    let server_a = MockServer::start().await;
+    let server_b = MockServer::start().await;
+    let (_, conn_a) =
+        connect_synthetic_cma(&f.state, &f.owner, "cma_alpha", &server_a.uri(), true).await;
+    let (_, conn_b) =
+        connect_synthetic_cma(&f.state, &f.owner, "cma_beta", &server_b.uri(), true).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"items":["a"]}"#))
+        .expect(1)
+        .mount(&server_a)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes"))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_json(json!({"code": "not_authenticated"})),
+        )
+        .expect(1)
+        .mount(&server_b)
+        .await;
+    let auth = chat_auth(&f).await;
+
+    let (_, res_a) =
+        invoke_via_call_tool(&f, &auth, "cma_alpha__get_api_v1_agents", json!({})).await;
+    let (_, res_b) =
+        invoke_via_call_tool(&f, &auth, "cma_beta__get_api_v1_sandboxes", json!({})).await;
+
+    assert_eq!(
+        res_a["result"]["structuredContent"]["nyxid_service_outcome"],
+        json!({
+            "stage": "downstream",
+            "downstream_status": 200,
+            "operation": "get_api_v1_agents",
+            "connection_id": conn_a,
+        })
+    );
+    assert_eq!(
+        res_b["result"]["structuredContent"]["nyxid_service_outcome"],
+        json!({
+            "stage": "downstream",
+            "downstream_status": 401,
+            "error_code": "not_authenticated",
+            "operation": "get_api_v1_sandboxes",
+            "connection_id": conn_b,
+        })
+    );
+
+    let current = engine::get(&f.state.db, &f.owner, &f.row.id).await.unwrap();
+    f.finish_turn(&current).await;
+    let (_, messages) = engine::history_page(&f.state.db, &f.owner, &f.row.id, 20, None)
+        .await
+        .unwrap();
+    let assistant_msg = messages
+        .into_iter()
+        .find(|m| m.role == "assistant")
+        .expect("assistant message");
+    assert_eq!(assistant_msg.activities.len(), 2);
+    assert_eq!(
+        assistant_msg.activities[0]
+            .service_outcome
+            .as_ref()
+            .and_then(|o| o.connection_id.as_deref()),
+        Some(conn_a.as_str())
+    );
+    assert_eq!(
+        assistant_msg.activities[1]
+            .service_outcome
+            .as_ref()
+            .and_then(|o| o.connection_id.as_deref()),
+        Some(conn_b.as_str())
+    );
+    assert_eq!(
+        assistant_msg.activities[1]
+            .service_outcome
+            .as_ref()
+            .and_then(|o| o.downstream_status),
+        Some(401)
+    );
+}
+
+#[tokio::test]
+async fn retained_large_result_preserves_outcome_across_parts_and_unavailable_fallback() {
+    let fx = setup_cma_fixture("outcome_retained_large", false).await;
+    let large_body = format!(
+        "{{\"items\":[{}]}}",
+        "\"item-payload-0123456789\",".repeat(600)
+    );
+    assert!(large_body.len() > crate::services::assistant_tool_result_service::BUDGET);
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(large_body.clone()))
+        .expect(1)
+        .mount(&fx.server)
+        .await;
+    let auth = chat_auth(&fx.f).await;
+
+    let (_, part0_rpc) =
+        invoke_via_call_tool(&fx.f, &auth, "cma__get_api_v1_agents", json!({})).await;
+    assert_eq!(part0_rpc["result"]["isError"], false, "{part0_rpc}");
+    assert!(
+        part0_rpc["result"].to_string().len()
+            <= crate::services::assistant_tool_result_service::BUDGET,
+        "part 0 result with structuredContent must stay within 9,000-byte budget"
+    );
+    let expected_outcome = json!({
+        "stage": "downstream",
+        "downstream_status": 200,
+        "operation": "get_api_v1_agents",
+        "connection_id": fx.connection_id,
+    });
+    assert_eq!(
+        part0_rpc["result"]["structuredContent"]["nyxid_service_outcome"],
+        expected_outcome
+    );
+
+    let part0: Value =
+        serde_json::from_str(part0_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let reference = part0["ref"].as_str().unwrap().to_owned();
+    let total_parts = part0["parts"].as_u64().unwrap() as usize;
+    assert!(total_parts >= 2, "expected multi-part retained result");
+
+    // Verify stored AssistantToolResult carries service_outcome outside encrypted bytes.
+    let stored_result =
+        fx.f.state
+            .db
+            .collection::<crate::models::assistant_tool_result::AssistantToolResult>(
+                crate::models::assistant_tool_result::COLLECTION_NAME,
+            )
+            .find_one(doc! { "_id": &reference })
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        serde_json::to_value(&stored_result.service_outcome).unwrap(),
+        expected_outcome
+    );
+
+    // Read every remaining part via nyxid__read_tool_result and reassemble exact body.
+    let mut reconstructed = part0["content"].as_str().unwrap().to_owned();
+    for part_idx in 1..total_parts {
+        let (_, part_rpc) = invoke_via_call_tool(
+            &fx.f,
+            &auth,
+            crate::services::assistant_tool_result_service::TOOL_NAME,
+            json!({ "ref": reference, "part": part_idx }),
+        )
+        .await;
+        assert_eq!(part_rpc["result"]["isError"], false, "{part_rpc}");
+        assert_eq!(
+            part_rpc["result"]["structuredContent"]["nyxid_service_outcome"],
+            expected_outcome
+        );
+        let part_json: Value =
+            serde_json::from_str(part_rpc["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        reconstructed.push_str(part_json["content"].as_str().unwrap());
+    }
+    assert_eq!(reconstructed, large_body);
+
+    // Retention-unavailable fallback (>8 MiB body) keeps wire status 200 and moves to response_body.
+    let huge_content = vec![json!({
+        "type": "text",
+        "text": "x".repeat(crate::services::assistant_tool_result_service::MAX_BYTES + 64),
+    })];
+    let (_, _, fallback_outcome) = retained_results::project_with_outcome(
+        &fx.f.state,
+        &auth,
+        huge_content,
+        false,
+        Some(crate::services::service_tool_outcome::build(
+            crate::services::service_tool_outcome::ServiceToolStage::Downstream,
+            Some(200),
+            None,
+            Some("get_api_v1_agents"),
+            Some(fx.connection_id.clone()),
+        )),
+    )
+    .await;
+    assert_eq!(
+        serde_json::to_value(fallback_outcome).unwrap(),
+        json!({
+            "stage": "response_body",
+            "downstream_status": 200,
+            "error_code": "result_retention_unavailable",
+            "operation": "get_api_v1_agents",
+            "connection_id": fx.connection_id,
+        })
+    );
+
+    // Settlement + history reload keeps originating activity outcome.
+    let current = engine::get(&fx.f.state.db, &fx.f.owner, &fx.f.row.id)
+        .await
+        .unwrap();
+    fx.f.finish_turn(&current).await;
+    let (_, messages) = engine::history_page(&fx.f.state.db, &fx.f.owner, &fx.f.row.id, 20, None)
+        .await
+        .unwrap();
+    let assistant_msg = messages
+        .into_iter()
+        .find(|m| m.role == "assistant")
+        .expect("assistant message");
+    assert_eq!(
+        serde_json::to_value(&assistant_msg.activities[0].service_outcome).unwrap(),
+        expected_outcome
+    );
+}
+
+#[tokio::test]
+async fn digest_coexistence_and_retry_duplicate_invariants() {
+    // 1. ToolResultDigest is identical with and without nyxid_service_outcome + coexistence with diagnostic
+    let content = vec![json!({"type": "text", "text": "Error (503): unavailable"})];
+    let outcome = crate::services::service_tool_outcome::build(
+        crate::services::service_tool_outcome::ServiceToolStage::Downstream,
+        Some(503),
+        Some("temporarily_unavailable"),
+        Some("get_api_v1_sandboxes"),
+        Some("conn-503".into()),
+    );
+    let diagnostic = crate::services::invocation_diagnostic_service::IssuedHandle {
+        handle: "nyx_diag_coexist".into(),
+        expires_in: 60,
+    };
+    let (plain, plain_digest) = service_tool_result_payload(content.clone(), true, None, None);
+    let (with_outcome, outcome_digest) =
+        service_tool_result_payload(content.clone(), true, Some(&outcome), None);
+    let (with_both, both_digest) =
+        service_tool_result_payload(content, true, Some(&outcome), Some(&diagnostic));
+    assert_eq!(plain_digest.0, outcome_digest.0);
+    assert_eq!(plain_digest.0, both_digest.0);
+    assert!(plain.get("structuredContent").is_none());
+    assert_eq!(
+        with_outcome["structuredContent"]["nyxid_service_outcome"]["downstream_status"],
+        503
+    );
+    assert_eq!(
+        with_both["structuredContent"]["nyxid_service_outcome"]["downstream_status"],
+        503
+    );
+    assert_eq!(
+        with_both["structuredContent"]["nyxid_invocation_diagnostic"]["handle"],
+        "nyx_diag_coexist"
+    );
+
+    // 2. Retry duplicate refusal on a service tool emits policy_refusal in structuredContent and TurnActivity
+    let fx = setup_cma_fixture("outcome_retry_duplicate", false).await;
+    let auth = chat_auth(&fx.f).await;
+    let params = json!({
+        "name": "nyx__call_tool",
+        "arguments": {
+            "tool_name": "cma__get_api_v1_agents",
+            "arguments_json": "{}",
+        }
+    });
+    let digest = chat_activity_digest(&params);
+    let request = JsonRpcRequest {
+        jsonrpc: "2.0".into(),
+        id: Some(json!(1)),
+        method: "tools/call".into(),
+        params: Some(params.clone()),
+    };
+    let resp = refuse_retry_duplicate(
+        &fx.f.state,
+        &auth,
+        auth.chat.as_ref().unwrap(),
+        &request,
+        &params,
+        &digest,
+    )
+    .await;
+    let body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(
+        body["result"]["structuredContent"]["nyxid_service_outcome"],
+        json!({
+            "stage": "policy_refusal",
+            "error_code": "retry_duplicate_action",
+        })
+    );
+    let activity = last_active_activity_json(&fx.f).await;
+    assert_eq!(
+        activity["service_outcome"],
+        json!({
+            "stage": "policy_refusal",
+            "error_code": "retry_duplicate_action",
+        })
+    );
+}
+
+#[tokio::test]
+async fn redaction_and_connection_id_boundaries_for_guests_scoped_chat_and_non_chat() {
+    // 1. Non-chat MCP caller receives byte-identical result with NO structuredContent
+    let fx = setup_cma_fixture("outcome_boundaries", false).await;
+    let generic_conn =
+        connect_generic_proxy(&fx.f.state, &fx.f.owner, "cma_raw", &fx.server.uri()).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"items":[]}"#))
+        .expect(3)
+        .mount(&fx.server)
+        .await;
+
+    let mut non_chat_auth = McpAuthContext::user(fx.f.owner.clone(), AuthMethod::AccessToken);
+    non_chat_auth.scope = "proxy".into();
+    let (_, non_chat_body) =
+        invoke_mcp(&fx.f, &non_chat_auth, "cma__get_api_v1_agents", json!({})).await;
+    assert_eq!(
+        non_chat_body,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{ "type": "text", "text": r#"{"items":[]}"# }],
+                "isError": false,
+            }
+        })
+    );
+    assert!(non_chat_body["result"].get("structuredContent").is_none());
+
+    // 2. Redaction check: credentials, arguments, generic-proxy path never enter outcome or TurnActivity
+    let owner_auth = chat_auth(&fx.f).await;
+    let (_, generic_resp) = invoke_via_call_tool(
+        &fx.f,
+        &owner_auth,
+        "cma_raw__request",
+        json!({ "method": "GET", "path": "/api/v1/agents?secret_query=top-secret-arg" }),
+    )
+    .await;
+    let generic_outcome = &generic_resp["result"]["structuredContent"]["nyxid_service_outcome"];
+    let generic_activity = last_active_activity_json(&fx.f).await;
+    for serialized in [generic_outcome.to_string(), generic_activity.to_string()] {
+        assert!(!serialized.contains("generic-secret-token-do-not-leak"));
+        assert!(!serialized.contains("cma-secret-bearer-token-do-not-leak"));
+        assert!(!serialized.contains("top-secret-arg"));
+        assert!(!serialized.contains("/api/v1/agents"));
+    }
+    assert_eq!(generic_outcome["connection_id"], generic_conn);
+
+    // 3. Personal channel guest: omits connection_id from BOTH structuredContent and TurnActivity
+    let fx_guest = setup_cma_fixture("outcome_personal_guest", true).await;
+    fx_guest
+        .f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::api_key::COLLECTION_NAME)
+        .update_one(
+            doc! { "_id": &fx_guest.f.row.credential_api_key_id },
+            doc! { "$set": { "allowed_service_ids": [&fx_guest.connection_id] } },
+        )
+        .await
+        .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"items":[]}"#))
+        .expect(1)
+        .mount(&fx_guest.server)
+        .await;
+    let mut personal_guest_auth = chat_auth(&fx_guest.f).await;
+    personal_guest_auth.allowed_service_ids = vec![fx_guest.connection_id.clone()];
+    personal_guest_auth.chat.as_mut().unwrap().guest = true;
+    let (_, pg_resp) = invoke_via_call_tool(
+        &fx_guest.f,
+        &personal_guest_auth,
+        "cma__get_api_v1_agents",
+        json!({}),
+    )
+    .await;
+    let pg_outcome = &pg_resp["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(pg_outcome["stage"], "downstream", "{pg_resp}");
+    assert_eq!(pg_outcome["downstream_status"], 200);
+    assert!(
+        pg_outcome.get("connection_id").is_none(),
+        "personal guest structuredContent must omit connection_id: {pg_outcome}"
+    );
+    let pg_activity = last_active_activity_json(&fx_guest.f).await;
+    assert!(
+        pg_activity["service_outcome"]
+            .get("connection_id")
+            .is_none(),
+        "personal guest TurnActivity must omit connection_id: {pg_activity}"
+    );
+
+    // 4. Real organization channel guest (org_agent_access.channel().execution().guest == true)
+    //    AND hosted channel guest (channel_guest.is_some()): omit connection_id from BOTH
+    //    structuredContent.nyxid_service_outcome and stored TurnActivity.service_outcome.
+    let mut org_fx =
+        crate::services::org_channel_service::tests::Fixture::new("outcome_org_guest").await;
+    let org_server = MockServer::start().await;
+    let (_, org_cma_conn) = connect_synthetic_cma(
+        &org_fx.org.state,
+        &org_fx.org.org,
+        "cma",
+        &org_server.uri(),
+        true,
+    )
+    .await;
+    org_fx.wallet().await;
+    org_fx
+        .org
+        .state
+        .db
+        .collection::<bson::Document>("assistant_agents")
+        .update_one(
+            doc! { "_id": &org_fx.agent.id },
+            doc! { "$set": { "grants.service_ids": [&org_cma_conn] } },
+        )
+        .await
+        .unwrap();
+    org_fx.guests(vec![org_cma_conn.clone()]).await;
+    let org_origin = org_fx.guest("visitor").await;
+    let org_access = crate::services::org_channel_service::validate(
+        &org_fx.org.state.db,
+        &org_origin,
+        &org_fx.org.org,
+        &org_fx.agent.id,
+    )
+    .await
+    .unwrap();
+    let mut org_channel_guest_auth = chat_auth(&fx_guest.f).await;
+    org_channel_guest_auth.allowed_service_ids = vec![org_cma_conn.clone()];
+    org_channel_guest_auth.org_agent_access = Some(org_access.clone());
+    org_channel_guest_auth
+        .chat
+        .as_mut()
+        .unwrap()
+        .org_agent_access = Some(org_access);
+    // Even if chat.guest were false, org_agent_access.channel().execution().guest alone triggers the guest boundary.
+    org_channel_guest_auth.chat.as_mut().unwrap().guest = false;
+    assert!(is_guest_chat(&org_channel_guest_auth));
+    org_channel_guest_auth.chat.as_mut().unwrap().guest = true;
+    assert!(
+        org_channel_guest_auth
+            .chat
+            .as_ref()
+            .unwrap()
+            .is_org_channel_guest()
+    );
+    assert!(is_guest_chat(&org_channel_guest_auth));
+    // Even for an org-allowed connection, visible_connection_id_for_chat returns None for org channel guests.
+    let org_catalog = mcp_service::load_operation_catalog(
+        &org_fx.org.state.db,
+        org_fx.org.state.node_ws_manager.as_ref(),
+        &org_fx.org.org,
+        mcp_node_scope(&org_channel_guest_auth),
+        mcp_service_scope(&org_channel_guest_auth),
+    )
+    .await
+    .unwrap();
+    let org_service = org_catalog
+        .services
+        .iter()
+        .find(|s| s.service_id == org_cma_conn)
+        .expect("org guest allowed cma connection");
+    assert_eq!(
+        visible_connection_id_for_chat(&org_fx.org.state, &org_channel_guest_auth, org_service)
+            .await,
+        None,
+        "org channel guest must never receive connection_id even for an allowed org connection"
+    );
+    let (_, ocg_resp) = invoke_via_call_tool(
+        &fx_guest.f,
+        &org_channel_guest_auth,
+        "cma__get_api_v1_agents",
+        json!({}),
+    )
+    .await;
+    let ocg_outcome = &ocg_resp["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert!(
+        ocg_outcome.get("connection_id").is_none(),
+        "real org channel guest structuredContent must omit connection_id: {ocg_outcome}"
+    );
+    let ocg_activity = last_active_activity_json(&fx_guest.f).await;
+    assert!(
+        ocg_activity["service_outcome"]
+            .get("connection_id")
+            .is_none(),
+        "real org channel guest TurnActivity must omit connection_id: {ocg_activity}"
+    );
+
+    let mut org_guest_auth = chat_auth(&fx_guest.f).await;
+    org_guest_auth.chat.as_mut().unwrap().channel_guest =
+        Some(crate::models::channel_guest_access::GuestTurn {
+            bot_id: "bot-1".into(),
+            binding_id: "bind-1".into(),
+            platform: "telegram".into(),
+            conversation_id: fx_guest.f.row.id.clone(),
+            source_event_id: "evt-1".into(),
+            actor: crate::models::channel_guest_access::GuestActor {
+                id: "guest-1".into(),
+                assurance: crate::models::channel_guest_access::GuestAssurance::ProviderVerified,
+            },
+            audience: crate::models::channel_guest_access::AnswerAudience::Private,
+            shared_room_verified: false,
+            policy_revision: 1,
+            activation_epoch: 1,
+            bot_revision: 1,
+            meta_grant_id: None,
+            hosted_assignment: None,
+        });
+    assert!(is_guest_chat(&org_guest_auth));
+    let (_, og_resp) = invoke_via_call_tool(
+        &fx_guest.f,
+        &org_guest_auth,
+        "cma__get_api_v1_agents",
+        json!({}),
+    )
+    .await;
+    let og_outcome = &og_resp["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(og_outcome["stage"], "policy_refusal", "{og_resp}");
+    assert!(
+        og_outcome.get("connection_id").is_none(),
+        "org channel guest structuredContent must omit connection_id: {og_outcome}"
+    );
+    let og_activity = last_active_activity_json(&fx_guest.f).await;
+    assert!(
+        og_activity["service_outcome"]
+            .get("connection_id")
+            .is_none(),
+        "org channel guest TurnActivity must omit connection_id: {og_activity}"
+    );
+    org_fx.org.state.db.drop().await.unwrap();
+
+    // 5. Non-guest chat visibility boundary matches nyx__search_tools:
+    //    when assistant_operation_scopes hides all endpoints of a service,
+    //    nyx__search_tools hides its service_id AND outcome omits connection_id.
+    let mut hidden_scope_auth = chat_auth(&fx.f).await;
+    hidden_scope_auth.assistant_operation_scopes.insert(
+        fx.connection_id.clone(),
+        crate::models::agent_operation_scope::AgentOperationScope {
+            revision: 1,
+            catalog_service_id: Some(fx.catalog_id.clone()),
+            operations: vec![],
+        },
+    );
+    let (_, search_hidden) = invoke_mcp(
+        &fx.f,
+        &hidden_scope_auth,
+        "nyx__search_tools",
+        json!({ "query": "cma" }),
+    )
+    .await;
+    assert!(
+        !search_hidden["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&fx.connection_id),
+        "nyx__search_tools must hide connection when all endpoints are scoped out: {search_hidden}"
+    );
+    let (_, hidden_call) = invoke_via_call_tool(
+        &fx.f,
+        &hidden_scope_auth,
+        "cma__get_api_v1_agents",
+        json!({}),
+    )
+    .await;
+    let hidden_outcome = &hidden_call["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(hidden_outcome["stage"], "policy_refusal", "{hidden_call}");
+    assert!(
+        hidden_outcome.get("connection_id").is_none(),
+        "hidden connection must omit connection_id to match nyx__search_tools: {hidden_outcome}"
+    );
+
+    //    Conversely, when nyx__search_tools shows the connection's id, outcome includes the same id.
+    let (_, search_visible) = invoke_mcp(
+        &fx.f,
+        &owner_auth,
+        "nyx__search_tools",
+        json!({ "query": "cma" }),
+    )
+    .await;
+    assert!(
+        search_visible["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&fx.connection_id),
+        "nyx__search_tools should show visible connection: {search_visible}"
+    );
+    let (_, visible_call) =
+        invoke_via_call_tool(&fx.f, &owner_auth, "cma__get_api_v1_agents", json!({})).await;
+    assert_eq!(
+        visible_call["result"]["structuredContent"]["nyxid_service_outcome"]["connection_id"],
+        fx.connection_id
+    );
+}
+
+#[tokio::test]
+async fn rolling_upgrade_bson_compat_and_settlement_does_not_invent_running_outcome() {
+    use crate::models::{
+        assistant_conversation::{ServiceToolOutcome, TurnActivity},
+        assistant_tool_result::AssistantToolResult,
+    };
+
+    // 1. Legacy TurnActivity BSON without service_outcome deserializes as None
+    let legacy_activity = doc! {
+        "id": "act-legacy",
+        "label": "cma__get_api_v1_agents",
+        "status": "completed",
+        "started_at": bson::DateTime::now(),
+        "ended_at": bson::DateTime::now(),
+    };
+    let parsed_activity: TurnActivity = bson::from_document(legacy_activity).unwrap();
+    assert!(parsed_activity.service_outcome.is_none());
+
+    // 2. New TurnActivity BSON with service_outcome is ignored by a legacy reader struct
+    #[derive(serde::Deserialize)]
+    struct LegacyTurnActivity {
+        id: String,
+        label: String,
+        status: String,
+    }
+    let mut new_activity = parsed_activity.clone();
+    new_activity.service_outcome = Some(ServiceToolOutcome {
+        stage: "downstream".into(),
+        downstream_status: Some(200),
+        error_code: None,
+        operation: Some("get_api_v1_agents".into()),
+        connection_id: Some("conn-1".into()),
+    });
+    let new_doc = bson::to_document(&new_activity).unwrap();
+    let legacy_read: LegacyTurnActivity = bson::from_document(new_doc).unwrap();
+    assert_eq!(legacy_read.id, "act-legacy");
+    assert_eq!(legacy_read.label, "cma__get_api_v1_agents");
+    assert_eq!(legacy_read.status, "completed");
+
+    // 3. Legacy AssistantToolResult BSON without service_outcome deserializes as None
+    let legacy_result = doc! {
+        "_id": Uuid::new_v4().to_string(),
+        "version": 1i32,
+        "user_id": "u1",
+        "actor_id": "u1",
+        "conversation_id": "c1",
+        "turn_id": "t1",
+        "api_key_id": "k1",
+        "key_authority_fence": 0i64,
+        "agent_id": "a1",
+        "guest": false,
+        "size": 10i64,
+        "boundaries": [0i64, 10i64],
+        "data_encrypted": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: vec![1, 2, 3] },
+        "expires_at": bson::DateTime::now(),
+    };
+    let parsed_result: AssistantToolResult = bson::from_document(legacy_result).unwrap();
+    assert!(parsed_result.service_outcome.is_none());
+
+    // 4. Settling a turn while an activity is still "running" must NOT invent a service_outcome
+    let f = Box::pin(orchestrator_fixture("outcome_settle_running")).await;
+    let turn_id = f.row.active_turn.as_ref().unwrap().turn_id.clone();
+    engine::activity_started_with_identity(
+        &f.state.db,
+        &f.owner,
+        &f.row.id,
+        &turn_id,
+        "cma__get_api_v1_agents",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let current = engine::get(&f.state.db, &f.owner, &f.row.id).await.unwrap();
+    f.finish_turn(&current).await;
+    let (_, messages) = engine::history_page(&f.state.db, &f.owner, &f.row.id, 20, None)
+        .await
+        .unwrap();
+    let assistant_msg = messages
+        .into_iter()
+        .find(|m| m.role == "assistant")
+        .expect("assistant message");
+    assert_eq!(assistant_msg.activities.len(), 1);
+    assert!(
+        assistant_msg.activities[0].service_outcome.is_none(),
+        "settlement must not invent service_outcome for still-running activity: {:?}",
+        assistant_msg.activities[0].service_outcome
+    );
+}

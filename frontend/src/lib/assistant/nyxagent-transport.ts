@@ -98,6 +98,7 @@ function toolCalls(
       finishedAt: activity.ended_at ? Date.parse(activity.ended_at) : undefined,
       failure: activity.failure,
       ...(activity.memory_recovery ? { memoryRecovery: activity.memory_recovery } : {}),
+      ...(activity.service_outcome ? { serviceOutcome: activity.service_outcome } : {}),
       decision: activity.decision,
     })),
   };

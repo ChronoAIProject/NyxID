@@ -8311,6 +8311,7 @@ pub async fn retry_duplicate_any(
 /// the action did complete, in the retried turn, and a later retry of this
 /// turn inherits the fence through it.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn record_retry_duplicate(
     db: &Database,
     user_id: &str,
@@ -8321,9 +8322,35 @@ pub async fn record_retry_duplicate(
     retry_identity: Option<&str>,
     business_identity: Option<&str>,
 ) -> AppResult<()> {
+    record_retry_duplicate_with_outcome(
+        db,
+        user_id,
+        conversation_id,
+        turn_id,
+        label,
+        digest,
+        retry_identity,
+        business_identity,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn record_retry_duplicate_with_outcome(
+    db: &Database,
+    user_id: &str,
+    conversation_id: &str,
+    turn_id: &str,
+    label: &str,
+    digest: &str,
+    retry_identity: Option<&str>,
+    business_identity: Option<&str>,
+    service_outcome: Option<&crate::models::assistant_conversation::ServiceToolOutcome>,
+) -> AppResult<()> {
     let now = bson::DateTime::now();
     let label: String = label.chars().take(MAX_ACTIVITY_LABEL_CHARS).collect();
-    let entry = doc! {
+    let mut entry = doc! {
         "id": Uuid::new_v4().to_string(),
         "label": label,
         "digest": digest,
@@ -8336,6 +8363,12 @@ pub async fn record_retry_duplicate(
         "started_at": now,
         "ended_at": now,
     };
+    if let Some(outcome) = service_outcome {
+        entry.insert(
+            "service_outcome",
+            bson::to_bson(outcome).expect("service tool outcome"),
+        );
+    }
     db.collection::<AssistantConversation>(CONVERSATIONS)
         .update_one(
             doc! {
@@ -8351,6 +8384,7 @@ pub async fn record_retry_duplicate(
 }
 
 /// Settle a recorded tool call. A missing entry (turn settled or evicted) is a no-op.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn activity_finished_for_turn(
     db: &Database,
     user_id: &str,
@@ -8360,6 +8394,46 @@ pub async fn activity_finished_for_turn(
     ok: bool,
     failure: Option<crate::models::assistant_conversation::ActivityFailure>,
 ) -> AppResult<()> {
+    activity_finished_for_turn_with_outcome(
+        db,
+        user_id,
+        conversation_id,
+        turn_id,
+        activity_id,
+        ok,
+        failure,
+        None,
+    )
+    .await
+}
+
+/// Settle a recorded tool call with optional metadata-only service tool outcome.
+#[allow(clippy::too_many_arguments)]
+pub async fn activity_finished_for_turn_with_outcome(
+    db: &Database,
+    user_id: &str,
+    conversation_id: &str,
+    turn_id: &str,
+    activity_id: &str,
+    ok: bool,
+    failure: Option<crate::models::assistant_conversation::ActivityFailure>,
+    service_outcome: Option<&crate::models::assistant_conversation::ServiceToolOutcome>,
+) -> AppResult<()> {
+    let mut merged = doc! {
+        "status": if ok { "completed" } else { "error" },
+        "ended_at": "$$NOW",
+        "failure": {
+            "$literal": failure
+                .map(|v| bson::to_bson(&v).expect("tool failure"))
+                .unwrap_or(bson::Bson::Null),
+        },
+    };
+    if let Some(outcome) = service_outcome {
+        merged.insert(
+            "service_outcome",
+            doc! { "$literal": bson::to_bson(outcome).expect("service tool outcome") },
+        );
+    }
     let recorded = db.collection::<bson::Document>(CONVERSATIONS)
         .find_one_and_update(
             doc! {
@@ -8374,8 +8448,7 @@ pub async fn activity_finished_for_turn(
                         "in":{"$max":[0,{"$subtract":["$$NOW","$$a.started_at"]}]}}}}]},
                 "active_turn.activities":{"$map":{"input":{"$ifNull":["$active_turn.activities",[]]},"as":"a","in":{
                     "$cond":[{"$eq":["$$a.id",activity_id]},
-                        {"$mergeObjects":["$$a",{"status":if ok {"completed"} else {"error"},"ended_at":"$$NOW",
-                            "failure":{"$literal":failure.map(|v| bson::to_bson(&v).expect("tool failure")).unwrap_or(bson::Bson::Null)}}]},"$$a"]}}},
+                        {"$mergeObjects":["$$a", merged]},"$$a"]}}},
             }}],
         )
         .projection(doc! {"active_turn.stop_requested":1,"active_turn.activities.id":1,"active_turn.activities.decision":1,"active_turn.activities.machine":1})

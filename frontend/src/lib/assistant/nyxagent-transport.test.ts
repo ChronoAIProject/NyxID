@@ -3085,3 +3085,29 @@ it.each(["elapsed", "cancelled", "completed-proposal"])("keeps %s approvals at t
   expect(messages.findIndex((row) => row.id === "nyxagent-approval:old-write")).toBeLessThan(messages.findIndex((row) => row.id === page.messages.at(-1)!.id));
   expect(transport.isRunning(id)).toBe(false);
 });
+
+it("restores service_outcome from settled history and tolerates malformed entries", async () => {
+  const outcome = {
+    stage: "downstream",
+    downstream_status: 401,
+    error_code: "not_authenticated",
+    operation: "get_api_v1_agents",
+    connection_id: "conn-cma-1",
+  };
+  const activity = { id: "cma-read", label: "cma__get_api_v1_agents", status: "error", started_at: start, ended_at: reset };
+  globalThis.__nyxidAssistantHttpMock = () => {
+    const page = history();
+    return json({ ...page, messages: [page.messages[0], { ...page.messages[1], activities: [
+      { ...activity, service_outcome: outcome },
+      { ...activity, id: "legacy" },
+      { ...activity, id: "malformed", service_outcome: { stage: 42 } },
+    ] }] });
+  };
+  const transport = new NyxAgentTransport();
+  await transport.history(id);
+  const tools = transport.session(id).messages.at(-1)?.toolCalls;
+  expect(tools).toHaveLength(3);
+  expect(tools?.[0]?.serviceOutcome).toEqual(outcome);
+  expect(tools?.[1]?.serviceOutcome).toBeUndefined();
+  expect(tools?.[2]?.serviceOutcome).toBeUndefined();
+});

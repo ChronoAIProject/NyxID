@@ -1578,6 +1578,10 @@ async fn supervisor_write_connected_mcp_application_error_200_is_an_error_with_o
         .find(|event| event["stage"] == "write")
         .unwrap()["result"];
     assert_eq!(write["result"]["isError"], true);
+    let outcome = &write["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(outcome["stage"], "response_body");
+    assert_eq!(outcome["downstream_status"], 200);
+    assert_eq!(outcome["error_code"], "response_validation_failed");
     assert!(write.to_string().contains("provider rejected this write"));
     assert!(
         observations
