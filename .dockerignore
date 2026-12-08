@@ -1,6 +1,8 @@
 target/
 frontend/node_modules/
 frontend/dist/
+frontend/.cms-blog/
+frontend/.env.cms-blog.local
 .git/
 .env
 .env.*

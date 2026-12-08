@@ -13,6 +13,7 @@ type ChromeProps = {
   siteHref?: (path: string) => string;
   authHref?: (kind: "login" | "register") => string;
   localeHref?: (language: Language) => string;
+  availableLocales?: readonly Language[];
 };
 
 export function PublicBrand() {
@@ -36,7 +37,7 @@ export function PublicThemeToggle({ language = "en" }: { language?: Language }) 
   );
 }
 
-function PublicLanguageSelector({ language, localeHref }: { language: Language; localeHref: NonNullable<ChromeProps["localeHref"]> }) {
+function PublicLanguageSelector({ language, localeHref, availableLocales = ["en", "zh"] }: { language: Language; localeHref: NonNullable<ChromeProps["localeHref"]>; availableLocales?: readonly Language[] }) {
   const zh = language === "zh";
   return (
     <details className="public-language" name="public-header-menu" key={language}
@@ -50,7 +51,7 @@ function PublicLanguageSelector({ language, localeHref }: { language: Language; 
         if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
         if ((e.target as Element).closest("a")) e.currentTarget.closest("details")?.removeAttribute("open");
       }}>
-        {([ ["en", "English", "en"], ["zh", "中文", "zh-CN"] ] as const).map(([locale, label, lang]) => (
+        {([ ["en", "English", "en"], ["zh", "中文", "zh-CN"] ] as const).filter(([locale]) => availableLocales.includes(locale)).map(([locale, label, lang]) => (
           <SiteLink key={locale} href={localeHref(locale)} lang={lang} hrefLang={lang} aria-current={language === locale ? "true" : undefined}>
             {label}{language === locale && <Check size={15} aria-hidden="true" />}
           </SiteLink>
@@ -73,7 +74,7 @@ const morePages = [
   ["/docs", "Docs", "文档", "Setup guides and API reference.", "设置指南与 API 参考。"],
 ] as const;
 
-export function PublicHeader({ home = false, route = "", language = "en", siteHref, authHref, localeHref }: ChromeProps & { home?: boolean; route?: string }) {
+export function PublicHeader({ home = false, route = "", language = "en", siteHref, authHref, localeHref, availableLocales }: ChromeProps & { home?: boolean; route?: string }) {
   const context = useBrowserContext();
   const site = siteHref ?? ((path: string) => sitePath(path, context.search));
   const auth = authHref ?? ((kind: "login" | "register") => authPath(kind, context.search));
@@ -115,7 +116,7 @@ export function PublicHeader({ home = false, route = "", language = "en", siteHr
           <span className="public-nav-divider" aria-hidden="true" />
           <a className="public-login" href={auth("login")}>{zh ? "登录" : "Log in"}</a>
           <PublicThemeToggle language={language} />
-          {localeHref && <PublicLanguageSelector language={language} localeHref={localeHref} />}
+          {localeHref && <PublicLanguageSelector language={language} localeHref={localeHref} availableLocales={availableLocales} />}
           <a className="public-cta" href={auth("register")} aria-label={zh ? "开始使用" : "Get started"}><span className="public-label-full">{zh ? "开始使用" : "Get started"}</span><span className="public-label-short">{zh ? "开始" : "Start"}</span></a>
         </div>
       </div>
@@ -125,7 +126,7 @@ export function PublicHeader({ home = false, route = "", language = "en", siteHr
 
 const footerGroups = footerDirectory as { title: string; zh: string; links: [string, string, string][] }[];
 
-export function PublicFooter({ language = "en", siteHref, localeHref, showStatus = true }: Pick<ChromeProps, "language" | "siteHref" | "localeHref"> & { showStatus?: boolean }) {
+export function PublicFooter({ language = "en", siteHref, localeHref, availableLocales = ["en", "zh"], showStatus = true }: Pick<ChromeProps, "language" | "siteHref" | "localeHref" | "availableLocales"> & { showStatus?: boolean }) {
   const context = useBrowserContext();
   const site = siteHref ?? ((path: string) => sitePath(path, context.search));
   const zh = language === "zh";
@@ -148,7 +149,7 @@ export function PublicFooter({ language = "en", siteHref, localeHref, showStatus
             <a href={site("/terms")}>{zh ? "服务条款" : "Terms"}</a>
             <a href={site("/privacy")}>{zh ? "隐私政策" : "Privacy"}</a>
             {STATUS_ENABLED && showStatus && websiteRelease.footerStatus && <a data-website-feature="footer-status" href={websiteRelease.footerStatus} target="_blank" rel="noopener noreferrer">{zh ? "服务状态" : "Status"}</a>}
-            {localeHref && <SiteLink href={localeHref(zh ? "en" : "zh")} lang={zh ? "en" : "zh-CN"}>{zh ? "English" : "中文"}</SiteLink>}
+            {localeHref && availableLocales.includes(zh ? "en" : "zh") && <SiteLink href={localeHref(zh ? "en" : "zh")} lang={zh ? "en" : "zh-CN"}>{zh ? "English" : "中文"}</SiteLink>}
           </nav>
         </div>
       </div>

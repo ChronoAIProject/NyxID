@@ -2,7 +2,7 @@ import { render, screen, cleanup } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { SolutionActivation } from "./solution-activation";
 import { legacyDestination } from "./auth-links";
-import { publishedPages } from "../public-site/publication";
+import publishedPages from "../../../content/published.json";
 vi.mock("./website-context", () => ({
   useWebsite: () => ({ language: "en" }),
 }));

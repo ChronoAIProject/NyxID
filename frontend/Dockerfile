@@ -32,6 +32,11 @@ ARG SOURCE_DATE_EPOCH
 ARG VITE_MOBILE_APP_URL
 ARG VITE_WEBSITE_TEMPLATE_APP_ORIGIN
 ARG VITE_WEBSITE_TEMPLATE_API_ORIGIN
+ARG VITE_WEBSITE_BLOG_MENU_ENABLED=false
+ARG CMS_BLOG_BASE_URL
+ARG CMS_BLOG_WEBSITE_ID
+ARG CMS_BLOG_EXPECTED_REVISION
+ARG NYXID_PUBLIC_ORIGIN
 ENV SOURCE_COMMIT=${NYXID_GIT_HASH}
 ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
 
@@ -39,7 +44,13 @@ COPY tools/crash-artifacts/ /build/tools/crash-artifacts/
 # Optional JSON secret: build-only CRASH_ARTIFACTS_SENTRY_* configuration.
 RUN --mount=type=secret,id=crash_artifacts_sentry \
     if [ -s /run/secrets/crash_artifacts_sentry ]; then npm ci --prefix /build/tools/crash-artifacts; fi \
-    && node /build/tools/crash-artifacts/build-web.mjs
+    && if [ -n "$CMS_BLOG_BASE_URL$CMS_BLOG_WEBSITE_ID$CMS_BLOG_EXPECTED_REVISION" ]; then \
+         test -n "$CMS_BLOG_BASE_URL" && test -n "$CMS_BLOG_WEBSITE_ID" && test -n "$CMS_BLOG_EXPECTED_REVISION" \
+         && node scripts/cms-blog-sync.mjs \
+         && export CMS_BLOG_SNAPSHOT_FILE=/build/frontend/.cms-blog/current/cms-blog.json VITE_WEBSITE_BLOG_MENU_ENABLED=true; \
+       fi \
+    && node /build/tools/crash-artifacts/build-web.mjs \
+    && if [ -n "$CMS_BLOG_BASE_URL" ]; then node scripts/cms-blog-sync.mjs --check-current; fi
 
 # ── Stage 2: Runtime ─────────────────────────────────────────────────────────
 FROM nginxinc/nginx-unprivileged:1.27-alpine
