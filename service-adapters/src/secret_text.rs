@@ -11,6 +11,11 @@ impl SecretText {
         &self.0
     }
 
+    /// Transfer the same allocation to another zeroizing secret owner.
+    pub fn into_zeroizing(mut self) -> Zeroizing<String> {
+        Zeroizing::new(std::mem::take(&mut self.0))
+    }
+
     pub fn concat(parts: &[&str]) -> Self {
         Self(parts.concat())
     }

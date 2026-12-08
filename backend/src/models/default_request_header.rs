@@ -176,6 +176,10 @@ impl<'a> IntoIterator for &'a SecretHeaders {
     }
 }
 impl SecretHeaders {
+    /// Transfer a minted secret without releasing its string allocation.
+    pub fn push_secret(&mut self, (name, mut value): (String, zeroize::Zeroizing<String>)) {
+        self.0.push((name, std::mem::take(&mut *value)));
+    }
     pub fn push(&mut self, entry: (String, String)) {
         self.0.push(entry);
     }
@@ -975,5 +979,30 @@ fn default_header_debug_redacts_values_even_when_not_marked_sensitive() {
         };
         assert!(!format!("{header:?}").contains(secret));
         assert_eq!(serde_json::to_value(header).unwrap()["value"], secret);
+    }
+}
+
+#[cfg(test)]
+mod guarded_identity_header_tests {
+    use super::SecretHeaders;
+    use nyxid_service_adapters::SecretText;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn secret_header_handoff_preserves_allocation_order_duplicates_and_json() {
+        let text = SecretText::from("nyx1955-dummy-identity-header");
+        let address = text.as_ptr();
+        let value: Zeroizing<String> = text.into_zeroizing();
+        assert_eq!(value.as_ptr(), address);
+        let mut headers = SecretHeaders::default();
+        headers.push_secret(("X-Mixed-Case".into(), value));
+        headers.push(("x-mixed-case".into(), "second".into()));
+        assert_eq!(headers[0].1.as_ptr(), address);
+        let wire =
+            r#"[["X-Mixed-Case","nyx1955-dummy-identity-header"],["x-mixed-case","second"]]"#;
+        assert_eq!(serde_json::to_string(&headers).unwrap(), wire);
+        let decoded: SecretHeaders = serde_json::from_str(wire).unwrap();
+        assert_eq!(decoded, headers);
+        assert!(!format!("{headers:?}").contains("nyx1955-dummy"));
     }
 }

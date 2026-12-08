@@ -1983,7 +1983,7 @@ async fn lost_creation_fixture(path: &str) -> (AsyncFixture, wiremock::MockServe
         let request = crate::services::nyxbot_gateway_service::GATEWAY_HTTP_CLIENT
             .post(format!("{}{path}", provider.uri()))
             .header("Idempotency-Key", "lost-creation-key")
-            .header("X-NyxID-Identity-Token", assertion)
+            .header("X-NyxID-Identity-Token", assertion.as_str())
             .header("Content-Type", "application/json")
             .body(raw.to_vec())
             .build()

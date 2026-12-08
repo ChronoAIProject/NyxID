@@ -551,12 +551,12 @@ fn apply_outbound_headers(
 
 pub(crate) fn build_effective_outbound_headers(
     target: &ProxyTarget,
-    outbound_headers: Vec<(String, String)>,
+    outbound_headers: impl Into<SecretHeaders>,
     identity_headers: &[(String, String)],
     delegated_headers: &[(String, String)],
     extra_outbound_headers: &[(String, String)],
 ) -> SecretHeaders {
-    let mut outbound_headers = SecretHeaders::from(outbound_headers);
+    let mut outbound_headers = outbound_headers.into();
     if let Some(ref user_agent) = target.service.custom_user_agent {
         outbound_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("user-agent"));
         outbound_headers.push(("user-agent".to_string(), user_agent.clone()));
@@ -1383,12 +1383,13 @@ pub(crate) fn prepare_node_request(
     target: &ProxyTarget,
     path: &str,
     query: Option<&str>,
-    mut base_headers: Vec<(String, String)>,
+    base_headers: impl Into<SecretHeaders>,
     identity_headers: &[(String, String)],
     delegated: &[DelegatedCredential],
     caller_token: Option<&str>,
     extra_outbound_headers: &[(String, String)],
 ) -> AppResult<PreparedNodeRequest> {
+    let mut base_headers = base_headers.into();
     target.require_credential_materialized()?;
     if target.apex_binding.is_some() {
         return Err(super::apex_oauth_service::reconnect());
@@ -1403,7 +1404,10 @@ pub(crate) fn prepare_node_request(
         SecretText::concat(&["/", &prepared.path])
     };
     if let Some(token) = forwarded_caller_token(target, caller_token, extra_outbound_headers) {
-        base_headers.push(("authorization".to_string(), format!("Bearer {token}")));
+        base_headers.push_secret((
+            "authorization".into(),
+            nyxid_service_adapters::SecretText::concat(&["Bearer ", token]).into_zeroizing(),
+        ));
     }
     let mut headers = build_effective_outbound_headers(
         target,
@@ -4711,7 +4715,7 @@ pub async fn forward_request(
     query: Option<&str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     // The caller's raw NyxID access token, used when auth_method is "nyxid_token".
     caller_token: Option<&str>,
@@ -4734,7 +4738,7 @@ pub async fn forward_request(
         caller_token,
         token_exchange_cache,
         cloud_response_cache,
-        Vec::new(),
+        Vec::new().into(),
         _billing_egress_permit,
     )
     .await
@@ -4828,12 +4832,12 @@ pub(crate) fn forward_request_with_extra_outbound_headers<'a>(
     query: Option<&'a str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     caller_token: Option<&'a str>,
     token_exchange_cache: &'a TokenExchangeCache,
     cloud_response_cache: &'a CloudResponseCache,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     _billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
 ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ForwardRequestError>> {
     forward_request_with_egress_guard(
@@ -4864,12 +4868,12 @@ pub(crate) fn forward_request_with_egress_guard<'a>(
     query: Option<&'a str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     caller_token: Option<&'a str>,
     token_exchange_cache: &'a TokenExchangeCache,
     cloud_response_cache: &'a CloudResponseCache,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
     egress_guard: Option<&'a super::assistant_service_execution::HttpEgressGuard<'a>>,
 ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ForwardRequestError>> {
@@ -4905,12 +4909,12 @@ pub(crate) fn forward_request_with_resource_proof<'a>(
     query: Option<&'a str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     caller_token: Option<&'a str>,
     token_exchange_cache: &'a TokenExchangeCache,
     cloud_response_cache: &'a CloudResponseCache,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
     egress_guard: Option<&'a super::assistant_service_execution::HttpEgressGuard<'a>>,
     resource_proof: Option<&'a super::resource_request_proof::ReadProofIssuer<'a>>,
@@ -5052,12 +5056,12 @@ async fn forward_request_with_egress_guard_inner(
     query: Option<&str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     caller_token: Option<&str>,
     token_exchange_cache: &TokenExchangeCache,
     cloud_response_cache: &CloudResponseCache,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
     egress_guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
     resource_proof: Option<&super::resource_request_proof::ReadProofIssuer<'_>>,
@@ -5957,6 +5961,65 @@ mod tests {
     }
 
     #[test]
+    fn guarded_identity_headers_keep_direct_duplicates_and_node_bearer_bytes() {
+        let dummy = "nyx1955-dummy-proxy-identity";
+        let mut target = make_proxy_target("https://example.test".into());
+        target.auth_method = "none".into();
+        target.service.forward_access_token = true;
+        let identity = SecretHeaders::from(vec![
+            ("X-NyxID-Identity-Token".into(), "first".into()),
+            ("x-nyxid-identity-token".into(), dummy.into()),
+        ]);
+        let direct = build_effective_outbound_headers(&target, vec![], &identity, &[], &[]);
+        let request = apply_outbound_headers(Client::new().get("https://example.test"), &direct)
+            .unwrap()
+            .build()
+            .unwrap();
+        let values: Vec<_> = request
+            .headers()
+            .get_all("x-nyxid-identity-token")
+            .iter()
+            .collect();
+        assert_eq!(
+            values
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["first", dummy]
+        );
+        assert!(values.iter().all(|value| value.is_sensitive()));
+        assert!(!format!("{request:?}").contains(dummy));
+        let node = prepare_node_request(
+            &target,
+            "/operation",
+            None,
+            SecretHeaders::default(),
+            &identity,
+            &[],
+            Some(dummy),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            node.headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("x-nyxid-identity-token"))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>(),
+            ["first", dummy]
+        );
+        assert_eq!(
+            node.headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .unwrap()
+                .1,
+            "Bearer nyx1955-dummy-proxy-identity"
+        );
+        assert!(!format!("{:?}", node.headers).contains(dummy));
+    }
+
+    #[test]
     fn actual_http_request_debug_redacts_injected_defaults_and_custom_credentials() {
         let secret = "distinctive-injected-header-6ac3";
         let mut target = make_proxy_target("https://example.invalid".into());
@@ -6012,12 +6075,12 @@ mod tests {
                 None,
                 HeaderMap::new(),
                 ProxyBody::Buffered(None),
-                vec![],
+                vec![].into(),
                 vec![],
                 None,
                 &empty_token_cache(),
                 &empty_response_cache(),
-                vec![],
+                vec![].into(),
                 crate::services::billing::route_inventory::enforce_billing_egress_classification(
                     Some(
                         crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
@@ -6644,7 +6707,7 @@ mod tests {
             query,
             headers,
             body,
-            identity_headers,
+            identity_headers.into(),
             delegated_credentials,
             caller_token,
             token_exchange_cache,
@@ -9481,7 +9544,7 @@ mod tests {
                     None,
                     reqwest::header::HeaderMap::new(),
                     ProxyBody::Buffered(None),
-                    vec![],
+                    vec![].into(),
                     vec![],
                     None,
                     &empty_token_cache(),
@@ -9564,12 +9627,12 @@ mod tests {
             None,
             reqwest::header::HeaderMap::new(),
             ProxyBody::Buffered(None),
-            vec![],
+            vec![].into(),
             vec![],
             None,
             &empty_token_cache(),
             &empty_response_cache(),
-            vec![],
+            vec![].into(),
             crate::services::billing::route_inventory::internal_node_dispatch_permit(),
             None,
             None,

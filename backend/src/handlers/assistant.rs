@@ -849,7 +849,7 @@ async fn forward(
         &service.id,
         &path,
         request,
-        extra_outbound_headers,
+        extra_outbound_headers.into(),
         &mut resolved_slug,
     )
     .await;
