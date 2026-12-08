@@ -33,7 +33,7 @@ mod dns;
 mod mongo_readiness;
 mod pool_schema;
 
-pub(crate) use dns::{with_public_test_dns, with_test_dns};
+pub(crate) use dns::{test_public_url_lookup, with_public_test_dns, with_test_dns};
 pub(crate) use pool_schema::connect_service_pool_test_database;
 
 // MongoDB uses real sockets. Suppress Tokio's automatic clock jumps while I/O

@@ -104,7 +104,7 @@ async fn resolve_public_url_host(
     port: u16,
 ) -> Result<Vec<std::net::SocketAddr>, String> {
     #[cfg(test)]
-    if let Some(lookup) = super::proxy_destination::http::test_lookup(host) {
+    if let Some(lookup) = crate::test_utils::test_public_url_lookup(host) {
         return lookup
             .await
             .map(|addresses| {

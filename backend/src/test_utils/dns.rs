@@ -7,7 +7,17 @@ use std::sync::Arc;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
-use crate::services::proxy_destination::http::with_test_pools;
+use crate::services::proxy_destination::http::{test_lookup, with_test_pools};
+
+tokio::task_local! { static PUBLIC_URL_DNS: (); }
+
+/// Metadata validation opts in separately from existing HTTP transport scopes.
+pub(crate) fn test_public_url_lookup(host: &str) -> Option<Resolving> {
+    PUBLIC_URL_DNS
+        .try_with(|_| test_lookup(host))
+        .ok()
+        .flatten()
+}
 
 struct TestDns {
     answers: HashMap<String, Vec<IpAddr>>,
@@ -39,12 +49,16 @@ pub(crate) async fn with_test_dns<const N: usize, F: Future>(
             "duplicate test DNS hostname"
         );
     }
-    with_test_pools(
-        Arc::new(TestDns { answers: records }),
-        Arc::new(|| reqwest::Client::builder().no_proxy()),
-        work,
-    )
-    .await
+    PUBLIC_URL_DNS
+        .scope(
+            (),
+            with_test_pools(
+                Arc::new(TestDns { answers: records }),
+                Arc::new(|| reqwest::Client::builder().no_proxy()),
+                work,
+            ),
+        )
+        .await
 }
 
 /// Preserve a test's original domain URLs while supplying public DNS answers.
@@ -66,7 +80,7 @@ mod tests {
 
     use crate::services::proxy_destination::{Destination, http::test_lookup};
     use crate::services::url_validation::validate_public_http_url;
-    use crate::test_utils::{with_public_test_dns, with_test_dns};
+    use crate::test_utils::{test_public_url_lookup, with_public_test_dns, with_test_dns};
 
     const HOST: &str = "example.com";
     const URL: &str = "https://example.com:8443/original-path";
@@ -77,6 +91,34 @@ mod tests {
 
     async fn direct_destination_is_allowed() -> bool {
         Destination::for_request(None, URL, URL).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn existing_transport_dns_scope_does_not_enable_metadata_override() {
+        let dns = super::TestDns {
+            answers: std::collections::HashMap::from([(
+                HOST.to_owned(),
+                vec!["127.0.0.1".parse().unwrap()],
+            )]),
+        };
+        crate::services::proxy_destination::http::with_test_pools(
+            std::sync::Arc::new(dns),
+            std::sync::Arc::new(|| reqwest::Client::builder().no_proxy()),
+            async {
+                assert!(test_lookup(HOST).is_some());
+                assert!(test_public_url_lookup(HOST).is_none());
+                with_public_test_dns([HOST], async {
+                    assert!(test_public_url_lookup(HOST).is_some());
+                    assert!(public_metadata_is_allowed().await);
+                })
+                .await;
+                assert!(test_lookup(HOST).is_some());
+                assert!(test_public_url_lookup(HOST).is_none());
+            },
+        )
+        .await;
+        assert!(test_lookup(HOST).is_none());
+        assert!(test_public_url_lookup(HOST).is_none());
     }
 
     #[tokio::test]
