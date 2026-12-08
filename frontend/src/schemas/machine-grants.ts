@@ -137,9 +137,3 @@ export function readMachineConsentScope(token: string): { scope: string; expires
     return result.success ? { scope: result.data.scope, expiresAt: result.data.exp * 1000, clientId: result.data.client_id } : null;
   } catch { return null; }
 }
-
-/** Mounted owner aggregate. Rows include retained history, not a live source check. */
-export const machineGrantListSchema = z.object({
-  external_grants: z.array(machineGrantSchema),
-  next_cursor: z.string().min(1).nullable().optional(),
-});

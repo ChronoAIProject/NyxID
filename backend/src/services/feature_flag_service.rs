@@ -100,16 +100,6 @@ const CMA_SANDBOX_RATE_SYNC_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: true,
 };
 
-/// Personal rollout for new hosted Machine admission and runtime-rate writes.
-/// Existing management, runtime accounting and cleanup remain available.
-pub const REMOTE_MACHINES_FLAG_KEY: &str = "experimental:remote-machines";
-
-const REMOTE_MACHINES_FLAG: FeatureFlagDef = FeatureFlagDef {
-    key: REMOTE_MACHINES_FLAG_KEY,
-    description: "Enable hosted Remote Machine creation, resume/rekey and administrative runtime-rate writes for the acting person; existing management and accounting continue when off.",
-    default_enabled: true,
-};
-
 pub const CRASH_REPORTS_FLAG_KEY: &str = "diagnostics:crash-reports";
 const CRASH_REPORTS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: CRASH_REPORTS_FLAG_KEY,
@@ -627,7 +617,6 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ORG_CREDIT_FUNDING_FLAG,
     CMA_SANDBOX_BILLING_FLAG,
     CMA_SANDBOX_RATE_SYNC_FLAG,
-    REMOTE_MACHINES_FLAG,
     SERVICE_MONITORING_FLAG,
     CRASH_REPORTS_FLAG,
     FeatureFlagDef {
@@ -713,7 +702,6 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ORG_CREDIT_FUNDING_FLAG,
     CMA_SANDBOX_BILLING_FLAG,
     CMA_SANDBOX_RATE_SYNC_FLAG,
-    REMOTE_MACHINES_FLAG,
     SERVICE_MONITORING_FLAG,
     CRASH_REPORTS_FLAG,
     FeatureFlagDef {
@@ -2795,48 +2783,28 @@ mod tests {
     }
 
     #[test]
-    fn remote_machines_defaults_on_and_personal_overrides_stay_actor_scoped() {
-        let flag = find_flag("experimental:remote-machines")
-            .expect("Remote Machines flag is registered in test builds");
-        assert!(flag.default_enabled);
+    fn retired_remote_machines_flag_is_ignored_even_with_stored_overrides() {
+        assert!(find_flag("experimental:remote-machines").is_none());
+        let stale = [
+            override_row(
+                None,
+                "experimental:remote-machines",
+                FlagTargetKind::Global,
+                None,
+                true,
+            ),
+            override_row(
+                None,
+                "experimental:remote-machines",
+                FlagTargetKind::User,
+                Some("owner"),
+                true,
+            ),
+        ];
         assert!(
-            resolve_personal_from_overrides(&[], &[], &[], "owner")
+            resolve_personal_from_overrides(&stale, &[], &[], "owner")
                 .iter()
-                .any(|key| key == flag.key)
-        );
-        let personal_off = [override_row(
-            None,
-            flag.key,
-            FlagTargetKind::User,
-            Some("owner"),
-            false,
-        )];
-        for (actor, expected) in [("owner", false), ("other-owner", true)] {
-            assert_eq!(
-                resolve_personal_from_overrides(&personal_off, &[], &[], actor)
-                    .iter()
-                    .any(|key| key == flag.key),
-                expected,
-                "personal flag must resolve for the authenticated actor"
-            );
-        }
-        let global_off = override_row(None, flag.key, FlagTargetKind::Global, None, false);
-        let personal_on = override_row(None, flag.key, FlagTargetKind::User, Some("owner"), true);
-        assert!(
-            resolve_personal_from_overrides(
-                std::slice::from_ref(&global_off),
-                &[],
-                &[],
-                "other-owner"
-            )
-            .iter()
-            .all(|key| key != flag.key)
-        );
-        assert!(
-            resolve_personal_from_overrides(&[global_off, personal_on], &[], &[], "owner")
-                .iter()
-                .any(|key| key == flag.key),
-            "the existing personal override must retain precedence over global rollout"
+                .all(|key| key != "experimental:remote-machines")
         );
     }
 
@@ -3166,7 +3134,7 @@ mod tests {
     #[test]
     fn precedence_matrix_matches_in_personal_and_org_contexts() {
         // Exercise absent, disabled, and enabled overrides over both defaults.
-        for flag in ["example_ui", BILLING_FLAG_KEY, REMOTE_MACHINES_FLAG_KEY] {
+        for flag in ["example_ui", BILLING_FLAG_KEY] {
             for global in [None, Some(false), Some(true)] {
                 for org in [None, Some(false), Some(true)] {
                     for user in [None, Some(false), Some(true)] {
@@ -3929,7 +3897,6 @@ mod tests {
                 "experimental:org-credit-funding",
                 "experimental:cma-sandbox-billing",
                 "experimental:cma-sandbox-rate-sync",
-                "experimental:remote-machines",
                 "services:monitoring",
                 "diagnostics:crash-reports",
                 "inference:platform-models",

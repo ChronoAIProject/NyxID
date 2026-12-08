@@ -18,7 +18,6 @@ async function installWorkspaceFixtures(page: Page) {
   await page.route("**/api/v1/assistant/nyxagent/cma-sessions?**", route => route.fulfill({ json: { sessions: [] } }));
   await page.route("**/api/v1/triggers", route => route.fulfill({ json: { triggers: [] } }));
   await page.route("**/api/v1/machines/updates", route => route.fulfill({ json: [] }));
-  await page.route("**/api/v1/remote-machines", route => route.fulfill({ json: { machines: [], next_cursor: null } }));
   await page.route("**/api/v1/service-pools", route => route.fulfill({ json: { pools: [] } }));
   await page.route("**/api/v1/service-preferences", route => route.fulfill({ status: 404, json: { message: "No saved ordering" } }));
 }

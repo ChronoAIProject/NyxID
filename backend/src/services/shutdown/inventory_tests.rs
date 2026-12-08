@@ -775,13 +775,6 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "main.rs",
         "server_run",
-        "services::remote_machine_manager::spawn",
-        1,
-        "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
-    ),
-    (
-        "main.rs",
-        "server_run",
         "services::skill_template_catalog_service::spawn_worker",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
