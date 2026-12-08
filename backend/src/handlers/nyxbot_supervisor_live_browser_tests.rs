@@ -63,7 +63,8 @@ async fn ws14_live_originating_owner_chat_bitable_and_exact_review_chromium() {
 #[ignore = "requires the WS14 Mongo/browser gate and Chromium; records real TCP evidence"]
 async fn ws14_live_proven_unsent_fallback_and_settlement_chromium() {
     use crate::services::{
-        approval_service, assistant_acknowledgement_service as acks, supervisor_write,
+        approval_service, assistant_acknowledgement_service as acks,
+        assistant_activity_decision as decisions, supervisor_write,
     };
     let j = Box::pin(setup_transport_journey("api-feishu-bot", false, "native")).await;
     let live = crate::test_utils::live_browser::LiveBrowser::serve(&j.state, OWNER).await;
@@ -140,6 +141,32 @@ async fn ws14_live_proven_unsent_fallback_and_settlement_chromium() {
         .insert_one(&fallback)
         .await
         .unwrap();
+    // The separately prepared occurrence owns a real activity link, just as a
+    // normal approval gate does. API-key cards enter thread history through
+    // this authenticated linkage, including after the supervisor marker clears.
+    decisions::PROXY_ACTIVITY
+        .scope(
+            decisions::ProxyActivity::new(Uuid::new_v4().to_string()),
+            decisions::bind(&j.state.db, &chat, "approval", &fallback.id, false, None),
+        )
+        .await
+        .unwrap();
+    let linked = crate::services::assistant_nyxagent::get(&j.state.db, OWNER, &conversation.id)
+        .await
+        .unwrap();
+    assert!(
+        linked
+            .active_turn
+            .as_ref()
+            .unwrap()
+            .activities
+            .iter()
+            .any(
+                |activity| activity.decision.as_ref().is_some_and(|decision| {
+                    decision.kind == "approval" && decision.id == fallback.id
+                })
+            )
+    );
     Mock::given(method("GET"))
         .and(wiremock::matchers::path(
             "/events/opaque-native-ref/side-messages",
@@ -151,6 +178,7 @@ async fn ws14_live_proven_unsent_fallback_and_settlement_chromium() {
     let evidence = std::path::PathBuf::from(std::env::var_os("WS14_EVIDENCE_DIR").unwrap());
     let mounted = evidence.join("fallback-mounted");
     let armed = evidence.join("fallback-armed");
+    let cleared = evidence.join("fallback-cleared");
     let settlement_mounted = evidence.join("settlement-mounted");
     let settlement_armed = evidence.join("settlement-armed");
     let settlement_captured = evidence.join("settlement-captured");
@@ -186,6 +214,7 @@ async fn ws14_live_proven_unsent_fallback_and_settlement_chromium() {
                 .unwrap()
                 .unwrap();
             assert!(stored.supervisor_write.is_none());
+            std::fs::write(cleared, "cleared").unwrap();
             while !settlement_mounted.exists() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
