@@ -49,6 +49,44 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn org_key_evidence_uses_the_same_implicit_default_as_proxy_dispatch() {
+    let f = Fixture::new().await.unwrap();
+    f.connection_change(doc! {"source": "manual"}).await;
+    crate::services::notification_service::get_or_create_channel(&f.db, &f.owner)
+        .await
+        .unwrap();
+    f.db.collection::<Document>(CHANNELS)
+        .update_one(
+            doc! {"user_id": &f.owner},
+            doc! {"$unset": {"approval_required": ""}},
+        )
+        .await
+        .unwrap();
+    f.refused().await;
+    f.db.collection::<User>(USERS)
+        .update_one(doc! {"_id": &f.owner}, doc! {"$set": {"user_type": "org"}})
+        .await
+        .unwrap();
+    assert!(f.evidence().await.is_ok());
+    f.db.collection::<Document>(CHANNELS)
+        .update_one(
+            doc! {"user_id": &f.owner},
+            doc! {"$set": {"approval_required": true}},
+        )
+        .await
+        .unwrap();
+    f.refused().await;
+    f.db.collection::<Document>(CHANNELS)
+        .update_one(
+            doc! {"user_id": &f.owner},
+            doc! {"$set": {"approval_required": false}},
+        )
+        .await
+        .unwrap();
+    assert!(f.evidence().await.is_ok());
+}
+
+#[tokio::test]
 async fn effective_catalog_grant_requires_exact_catalog_and_live_owned_connection() {
     let f = Fixture::new().await.unwrap();
     f.key_change(doc! {"allowed_service_ids": [], "allowed_platform_service_ids": [&f.service]})

@@ -199,17 +199,11 @@ async fn allows_service_wide_approval(
         .await?;
     // Keep organization policy evaluation unchanged in P1a. Org key rules
     // are handled by the separate org-aware policy rollout (P1b).
-    let org_policy = if configs
-        .iter()
-        .any(|config| config.rules.iter().any(|rule| !rule.api_key_ids.is_empty()))
-    {
-        db.collection::<crate::models::user::User>(crate::models::user::COLLECTION_NAME)
-            .find_one(doc! {"_id": owner})
-            .await?
-            .is_some_and(|user| user.user_type.is_org())
-    } else {
-        false
-    };
+    let org_policy = db
+        .collection::<crate::models::user::User>(crate::models::user::COLLECTION_NAME)
+        .find_one(doc! {"_id": owner})
+        .await?
+        .is_some_and(|user| user.user_type.is_org());
     let configs: Vec<_> = configs
         .iter()
         .filter(|config| !config.disabled)
@@ -241,7 +235,13 @@ async fn allows_service_wide_approval(
         return Ok(true);
     }
     // Service-wide evidence authorizes every verb, so any gated verb refuses it.
-    let mode = super::approval_service::user_approval_mode(db, owner).await?;
+    let mode = super::approval_service::key_global_approval_mode(
+        db,
+        owner,
+        api_key_id,
+        org_policy && connection.user_id == owner,
+    )
+    .await?;
     Ok(![
         ApprovalVerb::Read,
         ApprovalVerb::Write,

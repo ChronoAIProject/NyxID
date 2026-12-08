@@ -83,7 +83,7 @@
   "No active org approval grants.": "没有生效中的组织审批授权。",
   "No developer apps owned by {{value1}}.": "{{value1}} 名下没有开发者应用。",
   "No members yet.": "还没有成员。",
-  "No org approval policies configured. Members use their personal approval settings.": "未配置组织审批策略。成员使用各自的个人审批设置。",
+  "No org approval policies configured. Ordinary organization-owned API keys proceed without approval by default. Members use their personal approval settings. Add a policy to require approval.": "未配置组织审批策略。组织拥有的普通 API Key 默认无需审批，成员使用各自的个人审批设置。如需审批，请添加策略。",
   "No org-owned services yet. Add a key to this org before configuring approval policies.": "尚无组织拥有的服务。请先为此组织添加密钥，再配置审批策略。",
   "No organizations yet": "还没有组织",
   "No pending invites.": "没有待处理的邀请。",

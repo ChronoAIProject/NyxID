@@ -79,7 +79,7 @@ graph TD
 
 ## Global approval and assistant thinking
 
-Global approval is Writes only by default, All requests when enabled, and Off
+Personal global approval is Writes only by default, All requests when enabled, and Off
 when disabled. Personal per-service rules override that fallback. Personal
 RequireApproval outcomes never gate an assistant chat key's own stateless model
 call in a live server-admitted turn: catalog inference, POST, no method override
@@ -88,6 +88,9 @@ or pool, and the existing closed model request contract. Deny and org policy
 authority, billing and rate limits are unchanged. Ordinary keys, MCP clients,
 direct human proxy calls, idle chat keys, and stateful/unknown model payloads
 retain their existing approval rules.
+
+Ordinary organization-owned API keys follow the
+[credential-specific global default](GRANULAR_APPROVALS_DESIGN.md#current-global-default-contract).
 
 ## How It Works
 

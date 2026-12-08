@@ -83,7 +83,7 @@
   "No active org approval grants.": "沒有生效中的組織核准授權。",
   "No developer apps owned by {{value1}}.": "{{value1}} 名下沒有開發者應用程式。",
   "No members yet.": "還沒有成員。",
-  "No org approval policies configured. Members use their personal approval settings.": "未設定組織核准原則。成員使用各自的個人核准設定。",
+  "No org approval policies configured. Ordinary organization-owned API keys proceed without approval by default. Members use their personal approval settings. Add a policy to require approval.": "未設定組織核准原則。組織擁有的一般 API Key 預設無需核准，成員使用各自的個人核准設定。如需核准，請新增原則。",
   "No org-owned services yet. Add a key to this org before configuring approval policies.": "尚無組織擁有的服務。請先為此組織新增金鑰，再設定核准原則。",
   "No organizations yet": "還沒有組織",
   "No pending invites.": "沒有待處理的邀請。",

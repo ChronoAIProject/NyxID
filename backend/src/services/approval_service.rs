@@ -119,10 +119,12 @@ pub async fn user_requires_approval(
 ///    The request `primary_owner_user_id` is the actor.
 /// 3. For an auto-connected `UserService`, the global setting is not an
 ///    implicit fallback. An explicit actor/org config still wins as above.
+/// 4. An ordinary organization-owned General API key calling its own org's
+///    connection defaults to Off when the global preference is absent.
+///    Assistant and durable credentials retain their existing defaults.
 ///
-/// This is the cleanest semantic: the resource owner's policy is
-/// authoritative when set, and falls back to the actor's preference when
-/// the owner has not configured one.
+/// The resource owner's policy is authoritative when set; otherwise the
+/// caller's explicit preference and credential-specific default apply.
 #[derive(Debug, Clone)]
 pub struct ApprovalResolution {
     /// The selected global mode when no service rule applied.
@@ -276,7 +278,13 @@ async fn resolve_policy(
         let required = if suppress_global_fallback {
             false
         } else {
-            let mode = user_approval_mode(db, actor_user_id).await?;
+            let mode = key_global_approval_mode(
+                db,
+                actor_user_id,
+                api_key_id,
+                service_owner_is_org && actor_user_id == service_owner_user_id,
+            )
+            .await?;
             global_mode = Some(mode);
             mode.requires(&descriptor.verb)
         };
@@ -724,6 +732,34 @@ async fn user_global_approval_setting(db: &Database, user_id: &str) -> AppResult
         .find_one(doc! { "user_id": user_id })
         .await?;
     Ok(channel.and_then(|c| c.approval_required))
+}
+
+/// The org-key default is scoped to a live ordinary credential, never inferred
+/// from the service's ownership alone or extended to guest/assistant keys.
+pub(super) async fn key_global_approval_mode(
+    db: &Database,
+    actor: &str,
+    api_key_id: Option<&str>,
+    actor_is_org_owner: bool,
+) -> AppResult<approval_policy::GlobalApprovalMode> {
+    let stored = user_global_approval_setting(db, actor).await?;
+    if stored.is_none()
+        && actor_is_org_owner
+        && let Some(key_id) = api_key_id
+        && let Some(key) = db
+            .collection::<crate::models::api_key::ApiKey>(crate::models::api_key::COLLECTION_NAME)
+            .find_one(doc! {"_id": key_id, "user_id": actor, "is_active": true})
+            .await?
+        && key.purpose == crate::models::api_key::ApiKeyPurpose::General
+        && key.assistant_agent_owner_id.is_none()
+        && key.assistant_group_id.is_none()
+        && key.platform.as_deref()
+            != Some(super::assistant_agent_credential_service::ASSISTANT_PLATFORM)
+        && key.expires_at.is_none_or(|expiry| expiry > Utc::now())
+    {
+        return Ok(approval_policy::GlobalApprovalMode::Off);
+    }
+    Ok(approval_policy::GlobalApprovalMode::from_stored(stored))
 }
 
 /// Pure resolution helper kept for unit-testable semantics. Used to be the
@@ -4056,6 +4092,10 @@ fn is_duplicate_key_error(e: &mongodb::error::Error) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "org_key_approval_default_tests.rs"]
+mod org_key_default_tests;
 
 #[cfg(test)]
 mod tests {

@@ -92,6 +92,17 @@ Existing stored booleans, including unmarked unreleased W9.3 lazy true rows,
 keep their exact semantics. Owners explicitly reset to writes-only; no automatic
 migration guesses which true rows were intentional.
 
+Ordinary organization-owned General API keys use **Off** for an unset global
+preference when calling the organization's own connection. Explicit organization
+service policies and stored global booleans retain their precedence. Administrators
+opt in by adding a service approval policy in the organization's approval settings.
+This default requires a live, active, unexpired key owned by the organization;
+assistant conversation, specialist/group, scheduled and permission-bound keys
+retain their existing defaults. A person's key accessing a shared organization
+connection continues to use that person's global preference. The default changes
+only whether to request approval after authorization; service, operation, input,
+destination, billing and explicit Deny checks still run.
+
 | Execution path | Approval verb source |
 | --- | --- |
 | HTTP proxy | GET/HEAD/OPTIONS read; DELETE destructive; other/unknown methods write. POST classification consults trusted stored catalog operation marks for read-only or destructive effects; other raw methods retain method classification without additional endpoint reads. Method overrides cannot establish a read. |

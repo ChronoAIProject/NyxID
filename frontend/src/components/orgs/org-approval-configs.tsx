@@ -317,7 +317,7 @@ export function OrgApprovalConfigs({ orgId }: OrgApprovalConfigsProps) {
           ) : orgServices.length === 0 ? (
             <div className="rounded-lg border border-dashed border-border px-4 py-3 text-14 text-muted-foreground">{translateUi("No org-owned services yet. Add a key to this org before configuring approval policies.")}</div>
           ) : serviceConfigs?.configs.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-border px-4 py-3 text-14 text-muted-foreground">{translateUi("No org approval policies configured. Members use their personal approval settings.")}</div>
+            <div className="rounded-lg border border-dashed border-border px-4 py-3 text-14 text-muted-foreground">{translateUi("No org approval policies configured. Ordinary organization-owned API keys proceed without approval by default. Members use their personal approval settings. Add a policy to require approval.")}</div>
           ) : (
             <div className="space-y-3">
               {serviceConfigs?.configs.map((config) => {

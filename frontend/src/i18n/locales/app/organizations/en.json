@@ -83,7 +83,7 @@
   "No active org approval grants.": "No active org approval grants.",
   "No developer apps owned by {{value1}}.": "No developer apps owned by {{value1}}.",
   "No members yet.": "No members yet.",
-  "No org approval policies configured. Members use their personal approval settings.": "No org approval policies configured. Members use their personal approval settings.",
+  "No org approval policies configured. Ordinary organization-owned API keys proceed without approval by default. Members use their personal approval settings. Add a policy to require approval.": "No org approval policies configured. Ordinary organization-owned API keys proceed without approval by default. Members use their personal approval settings. Add a policy to require approval.",
   "No org-owned services yet. Add a key to this org before configuring approval policies.": "No org-owned services yet. Add a key to this org before configuring approval policies.",
   "No organizations yet": "No organizations yet",
   "No pending invites.": "No pending invites.",
