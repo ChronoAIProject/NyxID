@@ -318,13 +318,17 @@ it("keeps standalone viewing neutral on a reused task desktop", () => {
 it("sends touch keyboard input only under owner control and retains text while the socket is busy", async () => {
   render(<MachineDesktopPanel nodeId="node" />);
   const socket = Socket.instances[0]!;
-  const label = "Remote keyboard";
+  const label = "Type in the selected field on the remote computer";
   expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
   act(() => socket.message({
     type: "connected", session_id: "12345678-1234-4234-8234-123456789abc",
     controller: "owner", controls: true,
   }));
+  expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Keyboard" }));
   const field = screen.getByLabelText(label);
+  expect(field).toHaveFocus();
+  expect(field).toHaveAttribute("type", "password");
   const form = field.closest("form")!;
   const sentInput = () => {
     const frame = socket.send.mock.lastCall![0] as ArrayBuffer;
@@ -339,10 +343,10 @@ it("sends touch keyboard input only under owner control and retains text while t
   await act(async () => fireEvent.submit(form));
   expect(sentInput()).toEqual({ tool: "type_text", arguments: { text: "fixture text" } });
   expect(field).toHaveValue("");
-  fireEvent.click(screen.getByRole("button", { name: "Backspace", hidden: true }));
-  expect(sentInput()).toEqual({ tool: "press_key", arguments: { key: "BACKSPACE" } });
-  fireEvent.click(screen.getByRole("button", { name: "Scroll down", hidden: true }));
-  expect(sentInput()).toEqual({ tool: "scroll", arguments: { x: 640, y: 400, direction: "down", amount: 3 } });
+  expect(screen.queryByRole("button", { name: /Backspace|Enter|Scroll down/, hidden: true })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Hide keyboard" }));
+  expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Keyboard" })).toHaveFocus();
   const canvas = screen.getByLabelText(/Machine screen/);
   fireEvent.keyDown(canvas, { key: "Escape" });
   expect(sentInput()).toEqual({ tool: "press_key", arguments: { key: "ESC" } });
@@ -355,6 +359,75 @@ it("sends touch keyboard input only under owner control and retains text while t
   act(() => socket.message({ type: "state", controller: "agent", controls: false }));
   expect(screen.queryByLabelText(label)).not.toBeInTheDocument();
 });
+
+it("uses taps and vertical swipes for touch and preserves dragging with a mouse", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() => socket.message({
+    type: "connected", session_id: "12345678-1234-4234-8234-123456789abc",
+    controller: "owner", controls: true,
+  }));
+  const canvas = screen.getByLabelText(/Machine screen/);
+  vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 640, 400));
+  const sentInput = () => {
+    const frame = socket.send.mock.lastCall![0] as ArrayBuffer;
+    return JSON.parse(new TextDecoder().decode(new Uint8Array(frame).slice(30)));
+  };
+  const start = { pointerId: 1, pointerType: "touch", button: 0, clientX: 320, clientY: 200 };
+  fireEvent.pointerDown(canvas, start);
+  fireEvent.pointerUp(canvas, { ...start, clientY: 203 });
+  expect(sentInput()).toEqual({ tool: "click", arguments: { x: 640, y: 400, button: "left", count: 1 } });
+
+  fireEvent.pointerDown(canvas, start);
+  fireEvent.pointerUp(canvas, { ...start, clientY: 80 });
+  expect(sentInput()).toEqual({ tool: "scroll", arguments: { x: 640, y: 400, direction: "down", amount: 3 } });
+  fireEvent.pointerDown(canvas, start);
+  fireEvent.pointerUp(canvas, { ...start, clientY: 280 });
+  expect(sentInput()).toEqual({ tool: "scroll", arguments: { x: 640, y: 400, direction: "up", amount: 2 } });
+
+  const mouseStart = { ...start, pointerType: "mouse" };
+  fireEvent.pointerDown(canvas, mouseStart);
+  fireEvent.pointerUp(canvas, { ...mouseStart, clientY: 80 });
+  expect(sentInput()).toEqual({
+    tool: "drag",
+    arguments: { from_x: 640, from_y: 400, to_x: 640, to_y: 160, button: "left", duration_ms: expect.any(Number) },
+  });
+});
+
+it("forwards pointer input when capture is unavailable and recovers after losing a captured pointer", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() => socket.message({
+    type: "connected", session_id: "12345678-1234-4234-8234-123456789abc",
+    controller: "owner", controls: true,
+  }));
+  const canvas = screen.getByLabelText(/Machine screen/);
+  vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 640, 400));
+  const capture = vi.spyOn(canvas, "setPointerCapture").mockImplementation(() => {
+    throw new DOMException("Pointer not active", "NotFoundError");
+  });
+  const point = { pointerId: 1, button: 0, clientX: 320, clientY: 200 };
+  fireEvent.pointerDown(canvas, point);
+  fireEvent.pointerUp(canvas, point);
+  expect(canvas).toHaveFocus();
+  const frame = socket.send.mock.lastCall![0] as ArrayBuffer;
+  expect(JSON.parse(new TextDecoder().decode(new Uint8Array(frame).slice(30)))).toEqual({
+    tool: "click",
+    arguments: { x: 640, y: 400, button: "left", count: 1 },
+  });
+
+  capture.mockImplementation(() => {});
+  fireEvent.pointerDown(canvas, point);
+  fireEvent.lostPointerCapture(canvas, point);
+  fireEvent.pointerUp(canvas, point);
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  fireEvent.pointerDown(canvas, point);
+  fireEvent.pointerUp(canvas, { ...point, pointerId: 2 });
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  fireEvent.pointerUp(canvas, point);
+  expect(socket.send).toHaveBeenCalledTimes(2);
+});
+
 it("paints ordered dirty rectangles and requests a full frame when a base is missing", async () => {
   const drawImage = vi.fn();
   vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue({
@@ -500,6 +573,10 @@ it("switches capture sockets by display and keeps owner input on its controller"
     }),
   );
   expect(screen.getByRole("button", { name: "Secure browser" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Dev browser" }));
+  expect(screen.getByRole("button", { name: "Exit control" })).toBeEnabled();
+  expect(screen.queryByText("Connecting…")).not.toBeInTheDocument();
+  expect(Socket.instances).toHaveLength(2);
   fireEvent.keyDown(screen.getByLabelText(/Machine screen/), {
     key: "ArrowLeft",
   });

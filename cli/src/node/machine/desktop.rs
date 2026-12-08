@@ -374,8 +374,7 @@ impl Runtime {
     }
 }
 
-/// The browser sends capture pixels; cua accepts display points on Retina and
-/// display pixels on Linux. The capture's own metadata is the authority.
+/// Convert streamed frame pixels to the input driver's native display pixels.
 struct Coordinates {
     image: [f64; 2],
     screen: [f64; 2],
@@ -406,7 +405,7 @@ impl Coordinates {
 mod tests {
     use super::*;
     #[test]
-    fn input_maps_downscaled_retina_frames_to_display_points() {
+    fn input_maps_downscaled_frames_to_native_display_pixels() {
         let coordinates = Coordinates {
             image: [1280.0, 800.0],
             screen: [2560.0, 1600.0],

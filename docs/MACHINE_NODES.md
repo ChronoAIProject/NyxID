@@ -39,7 +39,7 @@ For example, on a managed machine created with Browser only, you can grant a spe
 
 On the web or in the mobile app, open **Machines**. If a self-hosted machine has neither **Browser** nor **Computer** enabled, its owner or organization admin can open **Set up remote desktop** to see the steps for the target computer. To add managed-browser viewing and takeover, run `nyxid node machine enable --browser` on that computer. Add `--computer` if an agent needs desktop tools. Use the profile or configuration directory the existing node uses.
 
-On macOS, allow **Screen Recording** and **Accessibility** for the app that starts the node. Restart the existing node, wait for it to reconnect and refresh **Machines**. Open the desktop from that machine and take control when you need to send input. The phone web viewer has an on-screen keyboard and scroll controls. The native app opens its full-screen desktop viewer.
+On macOS, allow **Screen Recording** and **Accessibility** for the app that starts the node. Restart the existing node, wait for it to reconnect and refresh **Machines**. Open the desktop from that machine and take control when you need to send input. The native app opens its full-screen desktop viewer.
 
 ### Give an agent access
 
@@ -671,6 +671,9 @@ logging to a website and then hand back the control to nyxbot".
   **Control this computer** to send pointer and keyboard input. **Exit control**
   returns to watching. For a Mac capturing the display you are using, open
   the viewer from another device to avoid seeing the viewer inside its own feed.
+  On the web, click inside the picture to use the mouse and physical keyboard.
+  On touch screens, tap to click and swipe to scroll. Use **Keyboard** to enter
+  text into the field selected on the remote desktop.
 - A desktop linked to a conversation uses **Take control** and **Hand back**.
   Hand back accepts an optional note such as “logged in”. **Stop agent**
   requests cancellation of work in the linked conversation.
@@ -713,7 +716,8 @@ logging to a website and then hand back the control to nyxbot".
   - Agent actions and observations use cua MCP. The human live view uses
     in-process X11 capture on Linux and ScreenCaptureKit on macOS (the same
     Screen Recording permission). Linux owner input uses a separate XTest
-    connection; macOS uses a separate human cua session.
+    connection. On macOS, the view captures the main display and maps pointer
+    input to that display's native pixels for the separate human cua session.
   - Capture runs at 30 Hz with changed 64-pixel tile detection, merging dirty
     tiles into a JPEG rectangle. Idle screens send no frames. Each rectangle
     identifies its base sequence; missed frames request a fresh complete frame.

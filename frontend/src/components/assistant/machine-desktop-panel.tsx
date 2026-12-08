@@ -1,12 +1,11 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { Link } from "@tanstack/react-router";
 import { ChatHeaderCompactContext } from "./chat-header-context";
 import {
   ExternalLink,
-  ArrowDown,
-  ArrowUp,
   Maximize2,
   Minimize2,
   ChevronDown,
@@ -14,6 +13,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { useAppForm } from "@/components/ui/form";
 import { useMachineContexts } from "@/hooks/use-machine-access";
 import { conversationDesktopKey, type MachineDesktopMetadata } from "@/hooks/use-machines";
@@ -190,6 +190,8 @@ export function MachineDesktopPanel({
   const pointer = useRef<{
     x: number;
     y: number;
+    clientX: number;
+    clientY: number;
     at: number;
     id: number;
     button: string;
@@ -694,6 +696,7 @@ export function MachineDesktopPanel({
                 display === value ? "bg-overlay-strong text-foreground" : "text-muted-foreground",
               )}
               onClick={() => {
+                if (display === value) return;
                 setConnected(false);
                 setDisplay(value);
               }}
@@ -723,8 +726,10 @@ export function MachineDesktopPanel({
           <Select
             value={contextId ?? "legacy"}
             onValueChange={(value) => {
+              const nextContext = value === "legacy" ? undefined : value;
+              if (contextId === nextContext) return;
               setConnected(false);
-              setContextId(value === "legacy" ? undefined : value);
+              setContextId(nextContext);
             }}
             disabled={controls || switchingControl}
           >
@@ -796,9 +801,10 @@ export function MachineDesktopPanel({
             </p>
           )}
           {controls && (
-            <p className="type-secondary text-muted-foreground">
-              {translateUi("Press Alt+Shift+Esc (Option+Shift+Esc on Mac) to exit control.")}
-            </p>
+            <div className="space-y-1 type-secondary text-muted-foreground">
+              <p>{translateUi("Click or tap inside the remote picture to open apps or focus it for keyboard input. Exit control before switching views.")}</p>
+              <p>{translateUi("Press Alt+Shift+Esc (Option+Shift+Esc on Mac) to exit control.")}</p>
+            </div>
           )}
         </div>
       )}
@@ -814,6 +820,7 @@ export function MachineDesktopPanel({
             const position = point(event);
             if (
               position &&
+              event.pointerType !== "touch" &&
               !pointer.current &&
               performance.now() - lastMove.current > 40
             ) {
@@ -823,12 +830,13 @@ export function MachineDesktopPanel({
           }}
           onPointerDown={(event) => {
             const position = point(event);
-            if (!controls || !position) return;
+            if (!controls || !position || pointer.current) return;
             event.preventDefault();
             event.currentTarget.focus();
-            event.currentTarget.setPointerCapture(event.pointerId);
             pointer.current = {
               ...position,
+              clientX: event.clientX,
+              clientY: event.clientY,
               at: performance.now(),
               id: event.pointerId,
               button:
@@ -838,12 +846,31 @@ export function MachineDesktopPanel({
                     ? "middle"
                     : "left",
             };
+            try {
+              event.currentTarget.setPointerCapture?.(event.pointerId);
+            } catch {
+              // A click ending inside the picture still works without capture.
+            }
           }}
           onPointerUp={(event) => {
             const start = pointer.current;
-            pointer.current = null;
             if (!start || start.id !== event.pointerId) return;
-            event.currentTarget.releasePointerCapture(event.pointerId);
+            pointer.current = null;
+            if (event.pointerType === "touch") {
+              const deltaX = event.clientX - start.clientX;
+              const deltaY = event.clientY - start.clientY;
+              if (Math.hypot(deltaX, deltaY) < 10) {
+                input("click", { x: start.x, y: start.y, button: "left", count: 1 });
+              } else if (Math.abs(deltaY) >= Math.abs(deltaX)) {
+                input("scroll", {
+                  x: start.x,
+                  y: start.y,
+                  direction: deltaY < 0 ? "down" : "up",
+                  amount: Math.min(8, Math.max(1, Math.round(Math.abs(deltaY) / 40))),
+                });
+              }
+              return;
+            }
             const end = point(event);
             if (!end) return;
             if (Math.hypot(end.x - start.x, end.y - start.y) > 4)
@@ -860,8 +887,15 @@ export function MachineDesktopPanel({
               });
             else input("click", { ...end, button: start.button, count: 1 });
           }}
-          onPointerCancel={() => {
-            pointer.current = null;
+          onPointerCancel={(event) => {
+            if (pointer.current?.id === event.pointerId) pointer.current = null;
+          }}
+          onLostPointerCapture={(event) => {
+            if (pointer.current?.id === event.pointerId) pointer.current = null;
+          }}
+          onPointerLeave={(event) => {
+            if (pointer.current?.id === event.pointerId &&
+              !event.currentTarget.hasPointerCapture?.(event.pointerId)) pointer.current = null;
           }}
           onDoubleClick={(event) => {
             const position = point(event);
@@ -945,18 +979,7 @@ export function MachineDesktopPanel({
       ) : null}
       {linkedToConversation && desktopControls}
       {controls && !collapsed && (
-        <TouchDesktopControls
-          input={input}
-          scroll={(direction) => {
-            const target = canvas.current;
-            return !!target && input("scroll", {
-              x: Math.floor(target.width / 2),
-              y: Math.floor(target.height / 2),
-              direction,
-              amount: 3,
-            });
-          }}
-        />
+        <DesktopTouchKeyboard input={input} />
       )}
       {linkedToConversation && connected && !collapsed && (
         <div className="space-y-1 text-muted-foreground">
@@ -973,58 +996,76 @@ export function MachineDesktopPanel({
   );
 }
 
-function TouchDesktopControls({
+function DesktopTouchKeyboard({
   input,
-  scroll,
 }: {
   readonly input: (tool: string, args: Record<string, unknown>) => boolean;
-  readonly scroll: (direction: "up" | "down") => boolean;
 }) {
   const form = useAppForm({ defaultValues: { text: "" } });
+  const [open, setOpen] = useState(false);
   const [failed, setFailed] = useState(false);
-  const report = (sent: boolean) => {
-    setFailed(!sent);
-    return sent;
-  };
+  const formId = useId();
+  const toggle = useRef<HTMLButtonElement>(null);
+  const draft = useRef<HTMLInputElement>(null);
+  const field = form.register("text");
 
   return (
-    <form
-      className="hidden flex-wrap items-center gap-2 max-sm:flex pointer-coarse:flex"
-      onSubmit={form.handleSubmit(({ text }) => {
-        if (text && report(input("type_text", { text }))) form.reset();
-      })}
-    >
-      <Input
-        aria-label={translateUi("Remote keyboard")}
-        placeholder={translateUi("Type text to send")}
-        type="password"
-        autoComplete="off"
-        // Leave room in the 16 KiB input frame even for escaped JSON characters.
-        maxLength={2500}
-        className="min-w-0 flex-1 text-16"
-        {...form.register("text")}
-      />
-      <Button type="submit" size="sm" disabled={!form.watch("text")}>{translateUi("Send text")}</Button>
-      <div className="flex gap-2">
-        <Button type="button" size="sm" variant="outline" onClick={() => report(input("press_key", { key: "ENTER" }))}>
-          {translateUi("Enter")}
-        </Button>
-        <Button
-          type="button"
-          size="icon"
-          variant="outline"
-          aria-label={translateUi("Backspace")}
-          onClick={() => report(input("press_key", { key: "BACKSPACE" }))}
-        >⌫</Button>
-        <Button type="button" size="icon" variant="outline" aria-label={translateUi("Scroll up")} onClick={() => report(scroll("up"))}>
-          <ArrowUp />
-        </Button>
-        <Button type="button" size="icon" variant="outline" aria-label={translateUi("Scroll down")} onClick={() => report(scroll("down"))}>
-          <ArrowDown />
-        </Button>
+    <div className="hidden space-y-2 pointer-coarse:block">
+      <Button
+        ref={toggle}
+        type="button"
+        size="sm"
+        variant="outline"
+        aria-expanded={open}
+        aria-controls={formId}
+        onClick={() => {
+          setFailed(false);
+          if (open) {
+            setOpen(false);
+            toggle.current?.focus();
+          } else {
+            // iOS opens its keyboard only if the focus stays in the tap handler.
+            flushSync(() => setOpen(true));
+            draft.current?.focus();
+          }
+        }}
+      >
+        {open ? translateUi("Hide keyboard") : translateUi("Keyboard")}
+      </Button>
+      <div id={formId}>
+        {open && (
+          <form
+            className="flex flex-wrap items-end gap-2"
+            onSubmit={form.handleSubmit(({ text }) => {
+              if (!text) return;
+              const sent = input("type_text", { text });
+              setFailed(!sent);
+              if (sent) form.reset();
+            })}
+          >
+            <div className="min-w-0 flex-1 space-y-1">
+              <Label htmlFor={`${formId}-text`}>{translateUi("Type in the selected field on the remote computer")}</Label>
+              <Input
+                id={`${formId}-text`}
+                type="password"
+                autoComplete="off"
+                enterKeyHint="send"
+                // Leave room in the 16 KiB input frame even for escaped JSON characters.
+                maxLength={2500}
+                className="text-16"
+                {...field}
+                ref={(element) => {
+                  draft.current = element;
+                  field.ref(element);
+                }}
+              />
+            </div>
+            <Button type="submit" size="sm" disabled={!form.watch("text")}>{translateUi("Send text")}</Button>
+            {failed && <p role="status" className="basis-full text-destructive">{translateUi("Input could not be sent. Try again.")}</p>}
+          </form>
+        )}
       </div>
-      {failed && <p role="status" className="basis-full text-destructive">{translateUi("Input could not be sent. Try again.")}</p>}
-    </form>
+    </div>
   );
 }
 

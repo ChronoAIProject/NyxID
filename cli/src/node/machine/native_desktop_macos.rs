@@ -1,7 +1,19 @@
 use super::{Pixels, rgb_from_bgra};
 use anyhow::{Context, Result};
 use screencapturekit::{cv::CVPixelBufferLockFlags, prelude::*};
-use std::sync::{Arc, Mutex};
+use std::{
+    ffi::c_void,
+    sync::{Arc, Mutex},
+};
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
+    fn CGDisplayModeGetWidth(mode: *mut c_void) -> usize;
+    fn CGDisplayModeGetPixelWidth(mode: *mut c_void) -> usize;
+    fn CGDisplayModeRelease(mode: *mut c_void);
+}
 
 pub struct Capture {
     stream: SCStream,
@@ -13,15 +25,20 @@ impl Capture {
     }
     pub fn new() -> Result<Self> {
         let content = SCShareableContent::get()?;
+        // SAFETY: This function only reads the system's current main display ID.
+        let main_display_id = unsafe { CGMainDisplayID() };
         let display = content
             .displays()
             .into_iter()
-            .next()
-            .context("Screen Recording permission or display unavailable")?;
-        let screen = [f64::from(display.width()), f64::from(display.height())];
-        let scale = (1920.0 / screen[0]).min(1200.0 / screen[1]).min(1.0);
-        let width = (screen[0] * scale) as u32;
-        let height = (screen[1] * scale) as u32;
+            .find(|display| display.display_id() == main_display_id)
+            .context("Screen Recording permission or main display unavailable")?;
+        let points = [f64::from(display.width()), f64::from(display.height())];
+        // The owner CUA driver maps native screenshot pixels to logical points.
+        let backing_scale = display_backing_scale(main_display_id)?;
+        let screen = points.map(|size| size * backing_scale);
+        let scale = (1920.0 / points[0]).min(1200.0 / points[1]).min(1.0);
+        let width = (points[0] * scale) as u32;
+        let height = (points[1] * scale) as u32;
         let filter = SCContentFilter::create()
             .with_display(&display)
             .with_excluding_windows(&[])
@@ -81,4 +98,22 @@ impl Drop for Capture {
     fn drop(&mut self) {
         let _ = self.stream.stop_capture();
     }
+}
+
+fn display_backing_scale(display: u32) -> Result<f64> {
+    // SAFETY: The returned mode is retained. Check it for null before reading
+    // its dimensions and release it once both reads have finished.
+    let (point_width, pixel_width) = unsafe {
+        let mode = CGDisplayCopyDisplayMode(display);
+        anyhow::ensure!(!mode.is_null(), "main display mode unavailable");
+        let point_width = CGDisplayModeGetWidth(mode);
+        let pixel_width = CGDisplayModeGetPixelWidth(mode);
+        CGDisplayModeRelease(mode);
+        (point_width, pixel_width)
+    };
+    anyhow::ensure!(
+        point_width > 0 && pixel_width > 0,
+        "invalid main display mode"
+    );
+    Ok((pixel_width as f64 / point_width as f64).max(1.0))
 }
