@@ -1740,3 +1740,490 @@ async fn country_managed_country_change_holds_in_profile_transaction_before_read
         f.db.drop().await.unwrap();
     }
 }
+
+async fn reserve_country_wallet(
+    db: &mongodb::Database,
+    owner: &str,
+) -> AppResult<Option<crate::services::billing::reservation::BillingReservation>> {
+    let ctx = route_context(
+        &CoverageCase {
+            ingress: BillingIngress::Proxy,
+            scenario: "country-regression",
+            node_intent: NodeIntent::Direct,
+            metric: BillingMetric::Requests,
+        },
+        &Uuid::new_v4().to_string(),
+        owner,
+    );
+    crate::services::billing::reservation::gate_and_reserve_with_country(
+        db,
+        Some(&FakeLago::default()),
+        &ctx,
+        false,
+        900,
+        true,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn country_ready_replaces_fresh_zero_cache_with_exact_live_sg_gst_and_reserves_gross() {
+    let f = Fixture::new().await;
+    f.save(Some("SG")).await;
+    create_usage_index(&f.db).await;
+    insert_fresh_rates(&f.db).await;
+    f.db.collection::<bson::Document>(BILLING_WALLET)
+        .update_one(
+            doc! {"owner_id":&f.owner},
+            doc! {"$set":{"balance_credits":Credits::from_whole(100)}},
+        )
+        .await
+        .unwrap();
+    let zero_config = f
+        .lago
+        .tax_config(
+            &f.wallet.lago_customer_id,
+            f.wallet.lago_subscription_id.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+    let zero = crate::services::billing::taxes::resolve_config(
+        &f.owner,
+        f.wallet.lago_subscription_id.as_deref().unwrap(),
+        &zero_config,
+    )
+    .unwrap();
+    // Replace the cold-provisioning fixture cache with an explicitly fresh
+    // zero snapshot, independently of the country-save invalidation above.
+    f.db.collection::<bson::Document>("billing_tax_profiles")
+        .delete_one(doc! {"owner_id":&f.owner})
+        .await
+        .unwrap();
+    f.db.collection::<crate::models::billing_tax_profile::BillingTaxProfile>(
+        "billing_tax_profiles",
+    )
+    .insert_one(&zero)
+    .await
+    .unwrap();
+    f.remote.lock().unwrap().entity_taxes =
+        vec![json!({"code":"sg_gst_9","name":"Singapore GST","rate":"9"})];
+    let before = f.remote.lock().unwrap().reads.len();
+    f.run().await;
+    let ready = f.state().await;
+    assert_eq!(ready.status, Status::Ready);
+    assert_eq!(ready.reason, "sg_entity_default_already_effective");
+    let published = f
+        .db
+        .collection::<crate::models::billing_tax_profile::BillingTaxProfile>("billing_tax_profiles")
+        .find_one(doc! {"owner_id":&f.owner})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(published.fingerprint, zero.fingerprint);
+    assert_eq!(
+        ready.effective_tax_fingerprint.as_deref(),
+        Some(published.fingerprint.as_str())
+    );
+    assert_eq!(
+        f.remote.lock().unwrap().reads.len() - before,
+        3,
+        "certify the validated read, with no second unvalidated provider fetch"
+    );
+    let reservation = reserve_country_wallet(&f.db, &f.owner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reservation.total_reserved_credits, "1.09".parse().unwrap());
+    assert_eq!(
+        wallet(&f.db, &f.owner).await.reserved_credits,
+        "1.09".parse().unwrap()
+    );
+    assert_eq!(
+        reservation.layers[0]
+            .applied_tax
+            .as_ref()
+            .unwrap()
+            .rate_percent,
+        "9".parse().unwrap()
+    );
+    assert!(f.remote.lock().unwrap().posts.is_empty());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn country_snapshot_invalidation_during_live_read_cannot_publish_ready_and_retry_converges() {
+    for invalidation in ["owner", "plan"] {
+        let f = Fixture::new().await;
+        f.save(Some("SG")).await;
+        f.remote.lock().unwrap().entity_taxes =
+            vec![json!({"code":"sg_gst_9","name":"Singapore GST","rate":"9"})];
+        // Warm same-plan cache exercises the mandatory wallet/epoch guards,
+        // rather than only the existing cold-publication transaction.
+        let config = f
+            .lago
+            .tax_config(
+                &f.wallet.lago_customer_id,
+                f.wallet.lago_subscription_id.as_deref().unwrap(),
+            )
+            .await
+            .unwrap();
+        let cached = crate::services::billing::taxes::resolve_config(
+            &f.owner,
+            f.wallet.lago_subscription_id.as_deref().unwrap(),
+            &config,
+        )
+        .unwrap();
+        f.db.collection::<bson::Document>("billing_tax_profiles")
+            .delete_one(doc! {"owner_id":&f.owner})
+            .await
+            .unwrap();
+        f.db.collection::<crate::models::billing_tax_profile::BillingTaxProfile>(
+            "billing_tax_profiles",
+        )
+        .insert_one(&cached)
+        .await
+        .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let (on_enter, on_resume, upstream) = (entered.clone(), resume.clone(), f.provider.uri());
+        let app = Router::new().fallback(move |uri: axum::http::Uri| {
+            let (entered, resume, upstream) =
+                (on_enter.clone(), on_resume.clone(), upstream.clone());
+            async move {
+                let response = reqwest::get(format!("{upstream}{uri}")).await.unwrap();
+                let status = response.status();
+                let body: Value = response.json().await.unwrap();
+                if uri.path().ends_with("/billing_entities/seller_sg") {
+                    entered.notify_one();
+                    resume.notified().await;
+                }
+                (status, Json(body))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let gated =
+            LagoClient::new(format!("http://{address}"), "synthetic-gated-key".into()).unwrap();
+        let (result, ()) = tokio::join!(
+            country_tax::reconcile_owner(&f.db, &gated, &f.owner, &f.policy, &f.key, 900),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+                    .await
+                    .unwrap();
+                if invalidation == "owner" {
+                    crate::services::billing::taxes::invalidate_owner(&f.db, &f.owner)
+                        .await
+                        .unwrap();
+                } else {
+                    crate::services::billing::taxes::invalidate_plan(&f.db, "usage")
+                        .await
+                        .unwrap();
+                }
+                // The in-flight body is already captured. A subsequent read
+                // must see the operator's distinct policy, not reuse SG GST.
+                f.remote.lock().unwrap().customer_taxes =
+                    vec![json!({"code":"sg_zero_exempt","name":"Operator exemption","rate":"0"})];
+                resume.notify_one();
+            }
+        );
+        assert!(
+            result.is_err(),
+            "{invalidation}: ordering loss cannot certify Ready"
+        );
+        let pending = f.state().await;
+        assert_eq!(pending.status, Status::ProviderRetryPending);
+        assert!(pending.effective_tax_fingerprint.is_none());
+        assert!(matches!(
+            country_tax::require_ready(&f.db, &f.wallet).await,
+            Err(AppError::BillingProviderUnavailable(_))
+        ));
+        f.claim_released().await;
+        server.abort();
+        let _ = server.await;
+        f.expire_retry().await;
+        f.run().await;
+        let ready = f.state().await;
+        assert_eq!(ready.status, Status::Ready);
+        assert_eq!(ready.reason, "preserved_operator_customer_tax_override");
+        let published =
+            f.db.collection::<crate::models::billing_tax_profile::BillingTaxProfile>(
+                "billing_tax_profiles",
+            )
+            .find_one(doc! {"owner_id":&f.owner})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ready.effective_tax_fingerprint.as_deref(),
+            Some(published.fingerprint.as_str())
+        );
+        assert_eq!(
+            crate::services::billing::taxes::snapshot(&published, "metric")
+                .unwrap()
+                .rate_percent,
+            Credits::ZERO
+        );
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn country_configured_sg_wrong_rate_holds_initial_and_periodic_reads_but_preserves_overrides()
+{
+    for mode in ["initial", "periodic", "operator", "plan", "all_charges"] {
+        let f = Fixture::new().await;
+        f.save(Some("SG")).await;
+        create_usage_index(&f.db).await;
+        insert_fresh_rates(&f.db).await;
+        let gst = |rate: &str| json!({"code":"sg_gst_9","name":"Singapore GST","rate":rate});
+        f.remote.lock().unwrap().customer_taxes = vec![gst("9")];
+        if mode == "periodic" {
+            f.run().await;
+            assert_eq!(f.state().await.status, Status::Ready);
+            assert_eq!(f.state().await.reason, "sg_customer_already_assigned");
+            assert!(f.state().await.managed_tax_code.is_none());
+            f.expire_retry().await;
+        }
+        {
+            let mut remote = f.remote.lock().unwrap();
+            remote.customer_taxes = vec![gst("8")];
+            let exemption = json!({"code":"sg_zero_exempt","name":"Operator exemption","rate":"0"});
+            match mode {
+                "operator" => remote.customer_taxes = vec![exemption],
+                "plan" => remote.plan_taxes = vec![exemption],
+                "all_charges" => {
+                    remote.charges =
+                        vec![json!({"billable_metric_code":"metric","taxes":[exemption]})]
+                }
+                _ => {}
+            }
+        }
+        if mode == "periodic" {
+            country_tax::reconcile_due(&f.db, &f.lago, &f.policy, &f.key, 900)
+                .await
+                .unwrap();
+        } else {
+            f.run().await;
+        }
+        let state = f.state().await;
+        if matches!(mode, "initial" | "periodic") {
+            assert_eq!(state.status, Status::TaxConfigConflict, "{mode}");
+            assert_eq!(state.reason, "configured_tax_rate_mismatch");
+            assert!(state.effective_tax_fingerprint.is_none());
+            assert!(
+                matches!(
+                    reserve_country_wallet(&f.db, &f.owner).await,
+                    Err(AppError::BillingProviderUnavailable(_))
+                ),
+                "{mode}: wallet admission must fail closed"
+            );
+        } else {
+            assert_eq!(state.status, Status::Ready, "{mode}");
+            country_tax::require_ready(&f.db, &f.wallet).await.unwrap();
+        }
+        assert!(f.remote.lock().unwrap().posts.is_empty());
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn country_due_discovers_legacy_personal_and_org_wallets_behind_inactive_and_erased_prefix() {
+    let personal = Fixture::new().await;
+    let org = Fixture::new().await;
+    // Both wallets were provisioned with the default-off policy; save canonical
+    // country with that same flag, without creating a readiness obligation.
+    for f in [&personal, &org] {
+        profile::save_with_country(
+            &f.db,
+            &f.owner,
+            ProfileUpdate {
+                customer_type: BillingCustomerType::Individual,
+                legal_name: None,
+                registration_number: None,
+                tax_id: None,
+                address: Some(BillingAddress {
+                    line1: None,
+                    line2: None,
+                    city: None,
+                    state: None,
+                    postal_code: None,
+                    country: "SG".into(),
+                }),
+            },
+            &f.actor,
+            &f.key,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.db.collection::<TaxState>("billing_country_tax_states")
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            0
+        );
+        f.remote.lock().unwrap().entity_taxes =
+            vec![json!({"code":"sg_gst_9","name":"Singapore GST","rate":"9"})];
+    }
+    // Consolidate into one database so one bounded sweep must discover both.
+    let mut org_wallet = org.wallet.clone();
+    org_wallet.id = "zz-live-org-wallet".into();
+    personal
+        .db
+        .collection::<BillingWallet>(BILLING_WALLET)
+        .insert_one(&org_wallet)
+        .await
+        .unwrap();
+    let mut org_user = crate::test_utils::test_user(&org.owner, crate::models::user::UserType::Org);
+    org_user.is_active = true;
+    personal
+        .db
+        .collection("users")
+        .insert_one(org_user)
+        .await
+        .unwrap();
+    let org_profile = profile::get(&org.db, &org.owner).await.unwrap().unwrap();
+    personal
+        .db
+        .collection::<BillingProfile>("billing_profiles")
+        .insert_one(&org_profile)
+        .await
+        .unwrap();
+    for index in 0..70 {
+        let owner = Uuid::new_v4().to_string();
+        let mut invalid = personal.wallet.clone();
+        invalid.id = format!("0000-{index:03}");
+        invalid.owner_id = owner.clone();
+        personal
+            .db
+            .collection::<BillingWallet>(BILLING_WALLET)
+            .insert_one(&invalid)
+            .await
+            .unwrap();
+        personal
+            .db
+            .collection("users")
+            .insert_one(crate::test_utils::test_user(
+                &owner,
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        match index % 3 {
+            0 => {
+                personal
+                    .db
+                    .collection::<bson::Document>("users")
+                    .update_one(doc! {"_id":&owner}, doc! {"$set":{"is_active":false}})
+                    .await
+                    .unwrap();
+            }
+            1 => {
+                personal
+                    .db
+                    .collection::<bson::Document>("users")
+                    .update_one(
+                        doc! {"_id":&owner},
+                        doc! {"$set":{"credit_funding_deleting":true}},
+                    )
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                personal
+                    .db
+                    .collection::<bson::Document>(crate::services::erasure_admission::COLLECTION)
+                    .insert_one(doc! {"_id":&owner,"erasure_accepted":true})
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    create_usage_index(&personal.db).await;
+    insert_fresh_rates(&personal.db).await;
+    personal
+        .db
+        .collection::<bson::Document>(BILLING_WALLET)
+        .update_many(
+            doc! {},
+            doc! {"$set":{"balance_credits":Credits::from_whole(100)}},
+        )
+        .await
+        .unwrap();
+    for owner in [&personal.owner, &org.owner] {
+        assert!(matches!(
+            reserve_country_wallet(&personal.db, owner).await,
+            Err(AppError::BillingProviderUnavailable(_))
+        ));
+    }
+    // Route each live payer's real tax HTTP reads to its own provider fixture.
+    let (personal_upstream, org_upstream, org_customer, org_subscription) = (
+        personal.provider.uri(),
+        org.provider.uri(),
+        org.wallet.lago_customer_id.clone(),
+        org.wallet.lago_subscription_id.clone().unwrap(),
+    );
+    let app = Router::new().fallback(move |uri: axum::http::Uri| {
+        let upstream = if uri
+            .path()
+            .contains(&urlencoding::encode(&org_customer).to_string())
+            || uri
+                .path()
+                .contains(&urlencoding::encode(&org_subscription).to_string())
+        {
+            org_upstream.clone()
+        } else {
+            personal_upstream.clone()
+        };
+        async move {
+            let response = reqwest::get(format!("{upstream}{uri}")).await.unwrap();
+            let status = response.status();
+            (status, Json(response.json::<Value>().await.unwrap()))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let lago = LagoClient::new(format!("http://{address}"), "synthetic-legacy-key".into()).unwrap();
+    assert_eq!(
+        country_tax::reconcile_due(&personal.db, &lago, &personal.policy, &personal.key, 900)
+            .await
+            .unwrap(),
+        2
+    );
+    for owner in [&personal.owner, &org.owner] {
+        let state = personal
+            .db
+            .collection::<TaxState>("billing_country_tax_states")
+            .find_one(doc! {"owner_id":owner})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.status, Status::Ready);
+        assert_eq!(state.reason, "sg_entity_default_already_effective");
+        assert_eq!(
+            reserve_country_wallet(&personal.db, owner)
+                .await
+                .unwrap()
+                .unwrap()
+                .total_reserved_credits,
+            "1.09".parse().unwrap()
+        );
+    }
+    assert_eq!(
+        personal
+            .db
+            .collection::<TaxState>("billing_country_tax_states")
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        2,
+        "inactive/deleting/erased prefixes are excluded before the bounded page"
+    );
+    server.abort();
+    let _ = server.await;
+    personal.db.drop().await.unwrap();
+    org.db.drop().await.unwrap();
+}

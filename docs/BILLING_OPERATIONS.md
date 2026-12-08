@@ -830,8 +830,10 @@ receipt are not backfilled.
 Capture uses verified paid Checkout identity and the live enrolled wallet. It
 rechecks the initiating actor's current wallet-management authority, owner
 availability and erasure barrier. Initiating-actor wallet-management authority is
-rechecked immediately before the apply transaction; owner erasure, deletion,
-wallet binding and profile version are fenced inside it. One transaction checks the exact stored profile
+fenced inside the apply transaction after provider readback, including actor
+erasure and activity, organization ownership and the exact active admin
+membership. Owner erasure, deletion, wallet binding and profile version are
+fenced in the same transaction. One transaction checks the exact stored profile
 version (version 0 is insert-only), writes the complete validated merge, advances
 version and capture state, and appends `billing_profile_updated` with actor,
 owner, version, changed field names, `source=stripe_checkout` and purchase ID.
@@ -999,7 +1001,9 @@ implies exemption. A qualified non-SG customer policy can be preserved, but an
 empty non-SG customer inheriting SG entity GST is unresolved. Existing effective
 SG entity GST needs no customer write. Unknown entity taxes, missing/mismatched
 seller or customer context, EU automatic tax, a changed managed tax, or an
-unexpected tax rate remains held.
+unexpected tax rate remains held. For SG customer taxes without full plan/charge
+coverage, the configured SG code at a mismatched rate is a conflict, including
+on periodic Ready verification; distinct operator override codes remain valid.
 
 Assignment uses only the pinned
 [conditional Lago extension](../integrations/lago-customer-tax-assignment/README.md).
@@ -1038,6 +1042,10 @@ Every read-only administrator validation error also releases its exact claim.
 Ordinary evaluation preserves all country-change, tax-config and EU tax-guard
 holds before any receipt/provider work; only qualified administrator recovery
 can release them. A concurrent human hold wins over evaluation error handling.
+Readiness publishes the exact effective-tax snapshot validated against the live
+Lago country policy, replacing even a TTL-fresh cache. Publication transactionally
+fences the captured wallet tax generation, plan epoch and previous profile
+revision; an ordering loss cannot certify another cached or provider snapshot.
 New wallet-funded reservations require current canonical version/country/customer
 and the verified effective-tax fingerprint. Ordinary, managed, public, pool,
 Sandbox and machine funding all check after allowance/grant allocation; a zero
@@ -1046,8 +1054,13 @@ with a positive wallet share and `/billing/bill` quotes fail closed while
 unresolved. Previously admitted work settles from its stored tax snapshot.
 
 The bounded sweep evaluates at most 64 owners within 20 seconds. Status-equality
-queries prioritize pending evaluations and provider retries, then long-backoff
-unsupported or misconfigured policy, then due Ready verification. Missing-country,
+queries prioritize pending evaluations and provider retries, then discover
+legacy wallets without a country-tax state, then evaluate long-backoff unsupported
+or misconfigured policy and due Ready verification. Legacy discovery requires a
+nonempty subscription and a live owner without accepted erasure; indexed owner
+lookups exclude existing states and a process-local round-robin wallet-ID cursor
+prevents contended wallets from starving later owners. All three tiers share the
+64-owner and 20-second budget. Missing-country,
 non-SG-review, pending-capture and held states are event-driven and do not consume
 the periodic page. Ready verification runs no more often than the configured tax
 TTL or 900 seconds, whichever is longer, and detects managed-tax removal or rate

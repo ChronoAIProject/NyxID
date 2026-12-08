@@ -266,6 +266,30 @@ async fn apply(c: ApplyContext<'_>) -> AppResult<Apply> {
             if live.matched_count != 1 {
                 return Ok(Apply::Skipped(Reason::OwnerUnavailable));
             }
+            if c.actor != c.order.owner_id {
+                match crate::services::erasure_admission::fence_in_session(c.db, c.actor, tx).await {
+                    Ok(()) => {},
+                    Err(AppError::Conflict(_)) => return Ok(Apply::Skipped(Reason::AuthorityLost)),
+                    Err(error) => return Err(error),
+                }
+                let actor = c.db.collection::<Document>(USERS).update_one(
+                    doc! {"_id":c.actor,"credit_funding_deleting":{"$ne":true},"is_active":{"$ne":false}},
+                    doc! {"$inc":{"billing_profile_fence":1_i64}},
+                ).session(&mut *tx).await?;
+                let org = c.db.collection::<Document>(USERS).find_one(
+                    doc! {"_id":&c.order.owner_id,"user_type":"org"},
+                ).session(&mut *tx).await?;
+                if actor.matched_count != 1 || org.is_none() {
+                    return Ok(Apply::Skipped(Reason::AuthorityLost));
+                }
+                let admin = c.db.collection::<Document>(crate::models::org_membership::COLLECTION_NAME).update_one(
+                    doc! {"org_user_id":&c.order.owner_id,"member_user_id":c.actor,"role":"admin","revoked_at":bson::Bson::Null},
+                    doc! {"$inc":{"billing_profile_fence":1_i64}},
+                ).session(&mut *tx).await?;
+                if admin.matched_count != 1 {
+                    return Ok(Apply::Skipped(Reason::AuthorityLost));
+                }
+            }
             let wallet = c.db.collection::<BillingWallet>(WALLETS)
                 .find_one(doc! {"owner_id":&c.order.owner_id}).session(&mut *tx).await?;
             if wallet.as_ref().is_none_or(|w| !matching_wallet(w, c.order, c.stripe)) {

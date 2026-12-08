@@ -73,7 +73,28 @@ pub(super) async fn publish(
     wallet: &BillingWallet,
     captured: Option<&BillingTaxProfile>,
     epoch: i64,
+    value: BillingTaxProfile,
+) -> AppResult<Option<BillingTaxProfile>> {
+    publish_inner(db, wallet, captured, epoch, value, false).await
+}
+
+pub(super) async fn publish_fenced(
+    db: &Database,
+    wallet: &BillingWallet,
+    captured: Option<&BillingTaxProfile>,
+    epoch: i64,
+    value: BillingTaxProfile,
+) -> AppResult<Option<BillingTaxProfile>> {
+    publish_inner(db, wallet, captured, epoch, value, true).await
+}
+
+async fn publish_inner(
+    db: &Database,
+    wallet: &BillingWallet,
+    captured: Option<&BillingTaxProfile>,
+    epoch: i64,
     mut value: BillingTaxProfile,
+    always_fenced: bool,
 ) -> AppResult<Option<BillingTaxProfile>> {
     value.revision = captured
         .map_or(0, |p| p.revision)
@@ -86,7 +107,8 @@ pub(super) async fn publish(
     fields.remove("_id");
     // Missing/repaired subscription identities need the wallet guard too.
     if let Some(captured) = captured.filter(|p| {
-        !p.fingerprint.is_empty()
+        !always_fenced
+            && !p.fingerprint.is_empty()
             && !p.plan_code.is_empty()
             && p.plan_code == value.plan_code
             && !p.subscription_id.is_empty()

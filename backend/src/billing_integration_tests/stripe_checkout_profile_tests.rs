@@ -2343,3 +2343,187 @@ async fn stripe_country_capture_terminal_paths_use_only_canonical_country() {
         f.db.drop().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn stripe_org_capture_fences_midflight_demotion_revocation_removal_and_actor_erasure() {
+    use crate::models::{
+        org_membership::{MemberScopeSource, OrgMembership, OrgRole},
+        user::UserType,
+    };
+    for change in ["demote", "revoke", "remove", "deactivate", "erase"] {
+        let mut f = Fixture::new().await;
+        f.db.collection::<Document>("users")
+            .update_one(doc! {"_id":&f.owner}, doc! {"$set":{"user_type":"org"}})
+            .await
+            .unwrap();
+        let actor = Uuid::new_v4().to_string();
+        f.db.collection("users")
+            .insert_one(crate::test_utils::test_user(&actor, UserType::Person))
+            .await
+            .unwrap();
+        let membership = OrgMembership {
+            id: Uuid::new_v4().to_string(),
+            org_user_id: f.owner.clone(),
+            member_user_id: actor.clone(),
+            role: OrgRole::Admin,
+            eligibility_revision: 0,
+            scope_source: MemberScopeSource::Override,
+            allowed_service_ids: None,
+            created_at: Utc::now(),
+            revoked_at: None,
+        };
+        f.db.collection::<OrgMembership>("org_memberships")
+            .insert_one(&membership)
+            .await
+            .unwrap();
+        let saved = f.save(input(Some("Canonical org"), None)).await;
+        f.sync().await;
+        let order = f
+            .order(
+                Version::BuyerDetailsV1,
+                Some(saved.version),
+                json!({}),
+                fields("Forbidden late buyer", "FORBIDDEN"),
+            )
+            .await;
+        f.db.collection::<Document>(ORDERS)
+            .update_one(
+                doc! {"_id":&order.id},
+                doc! {"$set":{"stripe_purchase.initiated_by_user_id":&actor}},
+            )
+            .await
+            .unwrap();
+        f.db.collection::<Document>(BILLING_WALLET)
+            .update_one(
+                doc! {"owner_id":&f.owner},
+                doc! {"$set":{"balance_credits":Credits::from_whole(20)}},
+            )
+            .await
+            .unwrap();
+        let credited_at = order.stripe_purchase.as_ref().unwrap().credits_available_at;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let (on_enter, on_resume, upstream) = (entered.clone(), resume.clone(), f.provider.uri());
+        let app = Router::new().fallback(
+            move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+                let (entered, resume, upstream) =
+                    (on_enter.clone(), on_resume.clone(), upstream.clone());
+                async move {
+                    let response = reqwest::Client::new()
+                        .request(method.clone(), format!("{upstream}{uri}"))
+                        .body(body)
+                        .send()
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    let body: Value = response.json().await.unwrap();
+                    if method == axum::http::Method::GET
+                        && uri.path().starts_with("/checkout/sessions/")
+                    {
+                        // Capture's live authority check and Stripe customer/account
+                        // readback have succeeded before this response is released.
+                        entered.notify_one();
+                        resume.notified().await;
+                    }
+                    (status, Json(body))
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        f.stripe = Stripe::with_endpoint(
+            f.stripe.settings.clone(),
+            "http://localhost:3000",
+            "sk_test_fixture".into(),
+            "fixture-webhook-secret".into(),
+            "fixture-lago-secret".into(),
+            &format!("http://{address}/"),
+        )
+        .unwrap();
+        let ((), ()) = tokio::join!(f.process(&order.id), async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+                .await
+                .unwrap();
+            match change {
+                "demote" => {
+                    f.db.collection::<Document>("org_memberships")
+                        .update_one(doc! {"_id":&membership.id}, doc! {"$set":{"role":"member"}})
+                        .await
+                        .unwrap();
+                }
+                "revoke" => {
+                    f.db.collection::<Document>("org_memberships")
+                        .update_one(
+                            doc! {"_id":&membership.id},
+                            doc! {"$set":{"revoked_at":bson::DateTime::now()}},
+                        )
+                        .await
+                        .unwrap();
+                }
+                "remove" => {
+                    f.db.collection::<Document>("org_memberships")
+                        .delete_one(doc! {"_id":&membership.id})
+                        .await
+                        .unwrap();
+                }
+                "deactivate" => {
+                    f.db.collection::<Document>("users")
+                        .update_one(doc! {"_id":&actor}, doc! {"$set":{"is_active":false}})
+                        .await
+                        .unwrap();
+                }
+                "erase" => {
+                    f.db.collection::<Document>(crate::services::erasure_admission::COLLECTION)
+                        .update_one(doc! {"_id":&actor}, doc! {"$set":{"erasure_accepted":true}})
+                        .upsert(true)
+                        .await
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            resume.notify_one();
+        });
+        assert_eq!(
+            f.reason(&order.id).await,
+            Some(Reason::AuthorityLost),
+            "{change}"
+        );
+        let current = f.profile().await.unwrap();
+        assert_eq!(current.version, saved.version, "{change}");
+        assert_eq!(current.legal_name.as_deref(), Some("Canonical org"));
+        assert!(current.registration_number.is_none());
+        assert_eq!(f.db.collection::<Document>("audit_log").count_documents(doc! {"event_type":"billing_profile_updated","event_data.source":"stripe_checkout"}).await.unwrap(), 0, "{change}");
+        let settled = f.current(&order.id).await;
+        assert_eq!(
+            settled
+                .stripe_purchase
+                .as_ref()
+                .unwrap()
+                .credits_available_at,
+            credited_at
+        );
+        assert_eq!(
+            settled
+                .stripe_purchase
+                .as_ref()
+                .unwrap()
+                .profile_capture
+                .as_ref()
+                .unwrap()
+                .state,
+            CaptureState::Skipped
+        );
+        assert_eq!(
+            settled.lago_wallet_transaction_id,
+            order.lago_wallet_transaction_id
+        );
+        assert_eq!(
+            wallet(&f.db, &f.owner).await.balance_credits,
+            Credits::from_whole(20)
+        );
+        server.abort();
+        let _ = server.await;
+        f.db.drop().await.unwrap();
+    }
+}

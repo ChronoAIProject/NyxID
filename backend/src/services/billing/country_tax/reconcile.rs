@@ -7,6 +7,7 @@ use crate::{
             CountryTaxReadiness as Status, CountryTaxReceipt,
         },
         billing_profile::{BillingProfile, BillingProfileSyncStatus},
+        billing_tax_profile::BillingTaxProfile,
         billing_wallet::BillingWallet,
         credits::Credits,
     },
@@ -190,7 +191,11 @@ fn taxes_at(value: &Value) -> AppResult<Vec<(String, Credits)>> {
         })
         .collect()
 }
-fn validated_config(c: &Claim, p: &CountryTaxPolicy, config: &LagoTaxConfig) -> AppResult<()> {
+fn validated_config(
+    c: &Claim,
+    p: &CountryTaxPolicy,
+    config: &LagoTaxConfig,
+) -> AppResult<BillingTaxProfile> {
     if config.customer["external_id"].as_str() != Some(c.wallet.lago_customer_id.as_str())
         || config.customer["lago_id"].as_str().is_none()
     {
@@ -213,8 +218,7 @@ fn validated_config(c: &Claim, p: &CountryTaxPolicy, config: &LagoTaxConfig) -> 
             .as_deref()
             .ok_or_else(claim::unavailable)?,
         config,
-    )?;
-    Ok(())
+    )
 }
 fn full_plan_coverage(config: &LagoTaxConfig) -> AppResult<bool> {
     if !taxes_at(&config.plan)?.is_empty() {
@@ -236,6 +240,16 @@ fn exact_code(taxes: &[(String, Credits)], p: &CountryTaxPolicy) -> bool {
         && p.tax_code.as_deref() == Some(taxes[0].0.as_str())
         && p.expected_rate_percent == Some(taxes[0].1)
 }
+fn has_mismatched_configured_sg_rate(
+    taxes: &[(String, Credits)],
+    policy: &CountryTaxPolicy,
+) -> bool {
+    taxes.iter().any(|(code, rate)| {
+        Some(code.as_str()) == policy.tax_code.as_deref()
+            && Some(*rate) != policy.expected_rate_percent
+    })
+}
+
 fn operation(
     config: &LagoTaxConfig,
     p: &CountryTaxPolicy,
@@ -275,6 +289,11 @@ fn operation_context_matches(op: &CountryTaxOperation, config: &LagoTaxConfig) -
         && config.customer["currency"].as_str() == op.expected_currency.as_deref()
         && config.customer["timezone"].as_str() == op.expected_timezone.as_deref()
 }
+struct ReadySnapshot<'a> {
+    capture: &'a taxes::TaxCapture,
+    resolved: BillingTaxProfile,
+    ttl: u64,
+}
 async fn ready(
     db: &Database,
     lago: &dyn LagoApi,
@@ -282,15 +301,21 @@ async fn ready(
     reason: &str,
     managed: bool,
     key: &[u8],
-    ttl: u64,
+    snapshot: ReadySnapshot<'_>,
 ) -> AppResult<()> {
-    let wallet = provisioning::get_wallet(db, &c.wallet.owner_id)
+    let ReadySnapshot {
+        capture,
+        resolved,
+        ttl,
+    } = snapshot;
+    let expected_fingerprint = resolved.fingerprint.clone();
+    let profile = taxes::publish_resolved(db, capture, resolved)
         .await?
+        .filter(|p| p.fingerprint == expected_fingerprint)
         .ok_or_else(claim::unavailable)?;
-    let profile = taxes::ensure_fresh(db, lago, &wallet, ttl).await?;
     // Renew Stripe usage verification only off the charged hot path.
-    if wallet.stripe_enrollment.is_some() {
-        super::super::purchases::ensure_usage_period(db, lago, &wallet).await?;
+    if capture.wallet.stripe_enrollment.is_some() {
+        super::super::purchases::ensure_usage_period(db, lago, &capture.wallet).await?;
     }
     let mut next = status(c, Status::Ready, reason);
     next.pending_operation = None;
@@ -408,6 +433,7 @@ async fn receipt(
     if !snapshot_current || !policy_current || r.outcome != "applied" {
         return receipt_conflict(db, c, key).await;
     }
+    let tax_capture = taxes::begin_capture(db, &c.wallet).await?;
     let config = lago
         .tax_config(
             &c.wallet.lago_customer_id,
@@ -417,9 +443,15 @@ async fn receipt(
                 .ok_or_else(claim::unavailable)?,
         )
         .await?;
-    if validated_config(c, p, &config).is_err() {
-        return receipt_conflict(db, c, key).await;
-    }
+    let resolved = match validated_config(c, p, &config) {
+        Ok(resolved) => resolved,
+        Err(_) => return receipt_conflict(db, c, key).await,
+    };
+    let snapshot = ReadySnapshot {
+        capture: &tax_capture,
+        resolved,
+        ttl,
+    };
     let actual = match taxes_at(&config.customer) {
         Ok(v) => v,
         Err(_) => return receipt_conflict(db, c, key).await,
@@ -434,7 +466,7 @@ async fn receipt(
                 .parse()
                 .map_err(|_| claim::unavailable())?
     {
-        return ready(db, lago, c, "sg_gst_auto_assigned", true, key, ttl).await;
+        return ready(db, lago, c, "sg_gst_auto_assigned", true, key, snapshot).await;
     }
     receipt_conflict(db, c, key).await
 }
@@ -526,6 +558,7 @@ async fn evaluate(
         publish(db, c, next, false, key).await?;
         return Ok(());
     }
+    let tax_capture = taxes::begin_capture(db, &c.wallet).await?;
     let config = lago
         .tax_config(
             &c.wallet.lago_customer_id,
@@ -540,15 +573,23 @@ async fn evaluate(
         publish(db, c, next, false, key).await?;
         return Ok(());
     }
-    if validated_config(c, p, &config).is_err() {
-        let next = status(
-            c,
-            Status::TaxConfigConflict,
-            "seller_or_customer_context_mismatch",
-        );
-        publish(db, c, next, false, key).await?;
-        return Ok(());
-    }
+    let resolved = match validated_config(c, p, &config) {
+        Ok(resolved) => resolved,
+        Err(_) => {
+            let next = status(
+                c,
+                Status::TaxConfigConflict,
+                "seller_or_customer_context_mismatch",
+            );
+            publish(db, c, next, false, key).await?;
+            return Ok(());
+        }
+    };
+    let snapshot = ReadySnapshot {
+        capture: &tax_capture,
+        resolved,
+        ttl,
+    };
     if config.customer["country"].as_str() != country.as_deref() {
         let next = status(
             c,
@@ -601,7 +642,7 @@ async fn evaluate(
             "preserved_higher_priority_plan_or_charge_tax",
             false,
             key,
-            ttl,
+            snapshot,
         )
         .await;
     }
@@ -614,11 +655,17 @@ async fn evaluate(
                 "preserved_qualified_non_sg_policy",
                 false,
                 key,
-                ttl,
+                snapshot,
             )
             .await;
         }
         let next = status(c, Status::NonSgReviewRequired, "non_sg_review_required");
+        publish(db, c, next, false, key).await?;
+        return Ok(());
+    }
+    if has_mismatched_configured_sg_rate(&customer, p) {
+        let mut next = status(c, Status::TaxConfigConflict, "configured_tax_rate_mismatch");
+        next.effective_tax_fingerprint = None;
         publish(db, c, next, false, key).await?;
         return Ok(());
     }
@@ -636,7 +683,7 @@ async fn evaluate(
             },
             false,
             key,
-            ttl,
+            snapshot,
         )
         .await;
     }
@@ -649,7 +696,7 @@ async fn evaluate(
             "sg_entity_default_already_effective",
             false,
             key,
-            ttl,
+            snapshot,
         )
         .await;
     }
@@ -878,6 +925,7 @@ pub(crate) async fn reconcile_due(
     for status in [
         "pending_evaluation",
         "provider_retry_pending",
+        "legacy_wallets",
         "tax_assignment_unsupported",
         "policy_misconfigured",
         "ready",
@@ -887,6 +935,63 @@ pub(crate) async fn reconcile_due(
             || !super::super::reconcile::continue_reconcile()
         {
             break;
+        }
+        if status == "legacy_wallets" {
+            // Keep independent databases' walks separate (including isolated test
+            // databases). The cursor is scheduling only, never financial state.
+            static CURSORS: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashMap<String, String>>,
+            > = std::sync::OnceLock::new();
+            let cursors = CURSORS.get_or_init(Default::default);
+            let last = cursors.lock().unwrap().get(db.name()).cloned();
+            let mut wallet_match = doc! {"lago_subscription_id":{"$type":"string","$ne":""}};
+            if let Some(last) = last {
+                wallet_match.insert("_id", doc! {"$gt":last});
+            }
+            let remaining = 64 - visited;
+            let rows: Vec<Document> = db.collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME)
+                .aggregate(vec![
+                    doc! {"$match":wallet_match},
+                    doc! {"$sort":{"_id":1}},
+                    doc! {"$lookup":{"from":COLLECTION_NAME,"localField":"owner_id","foreignField":"owner_id","as":"country_tax"}},
+                    doc! {"$match":{"country_tax":{"$eq":[]}}},
+                    doc! {"$lookup":{"from":crate::models::user::COLLECTION_NAME,"localField":"owner_id","foreignField":"_id","as":"owner_doc"}},
+                    doc! {"$match":{"owner_doc.0":{"$exists":true},"owner_doc.0.is_active":{"$ne":false},"owner_doc.0.credit_funding_deleting":{"$ne":true}}},
+                    doc! {"$lookup":{"from":crate::services::erasure_admission::COLLECTION,"localField":"owner_id","foreignField":"_id","as":"erasure_fence"}},
+                    doc! {"$match":{"erasure_fence.erasure_accepted":{"$ne":true}}},
+                    doc! {"$project":{"_id":1,"owner_id":1}},
+                    doc! {"$limit":remaining},
+                ])
+                .max_time(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                .await?.try_collect().await?;
+            let exhausted = rows.len() < remaining as usize;
+            let mut completed = true;
+            for row in rows {
+                if visited >= 64
+                    || tokio::time::Instant::now() >= deadline
+                    || !super::super::reconcile::continue_reconcile()
+                {
+                    completed = false;
+                    break;
+                }
+                let id = row.get_str("_id").map_err(|_| claim::unavailable())?;
+                let owner = row.get_str("owner_id").map_err(|_| claim::unavailable())?;
+                cursors
+                    .lock()
+                    .unwrap()
+                    .insert(db.name().to_owned(), id.to_owned());
+                visited += 1;
+                if reconcile_before(db, lago, owner, p, key, ttl, deadline)
+                    .await
+                    .is_ok()
+                {
+                    count += 1;
+                }
+            }
+            if exhausted && completed {
+                cursors.lock().unwrap().remove(db.name());
+            }
+            continue;
         }
         let mut filter = doc! {"status":status};
         if matches!(status, "pending_evaluation" | "provider_retry_pending") {
@@ -966,12 +1071,7 @@ fn qualified_baseline(
     }
     // The configured SG code with a different rate is drift, not an operator
     // exemption. Explicit other customer overrides, including0%, remain valid.
-    if canonical.as_deref() == Some("SG")
-        && customer.iter().any(|(code, rate)| {
-            Some(code.as_str()) == policy.tax_code.as_deref()
-                && Some(*rate) != policy.expected_rate_percent
-        })
-    {
+    if canonical.as_deref() == Some("SG") && has_mismatched_configured_sg_rate(&customer, policy) {
         return Ok(false);
     }
     Ok(!customer.is_empty()

@@ -62,7 +62,9 @@ impl CountryTaxPolicy {
                 .all(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
     }
     pub fn auth_configured(&self) -> bool {
-        !self.api_key.is_empty() && (32..=512).contains(&self.secret.len())
+        !self.api_key.is_empty()
+            && (32..=512).contains(&self.secret.len())
+            && self.secret.as_str() != self.api_key.as_str()
     }
 }
 
@@ -84,6 +86,8 @@ mod tests {
         assert!(
             !debug.contains("sensitive-key-marker") && !debug.contains("sensitive-secret-marker")
         );
+        p.api_key = p.secret.clone();
+        assert!(!p.auth_configured());
         p.expected_rate_percent = Some(Credits::ZERO);
         assert!(!p.valid());
         p.expected_rate_percent = Some("9".parse().unwrap());

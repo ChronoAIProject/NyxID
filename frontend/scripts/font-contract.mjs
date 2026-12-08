@@ -163,9 +163,37 @@ export async function verifyFontBuild(root, dist) {
       verifyFaceParity(owned, faces, `legal ${path.basename(file)}`);
   }
   assert.ok(faceFiles >= 4, "Expected compiled shared CSS and all three standalone legal font closures");
+  // Follow eager imports only: a font in a later route chunk cannot satisfy
+  // the login/assistant/billing entry's first-paint contract.
+  const chunks = JSON.parse(await fs.readFile(path.join(dist, ".vite/manifest.json"), "utf8"));
+  for (const entry of ["src/app-entry.tsx", "src/features/public-site/bootstrap.tsx"]) {
+    const seen = new Set(), styles = new Set();
+    const visit = (id) => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      const chunk = chunks[id];
+      assert.ok(chunk, `Missing font entry dependency: ${id}`);
+      for (const css of chunk.css ?? []) styles.add(css);
+      for (const imported of chunk.imports ?? []) visit(imported);
+    };
+    visit(entry);
+    const css = (await Promise.all([...styles].map((file) => fs.readFile(path.join(dist, file), "utf8")))).join("\n");
+    // Independent app/public stylesheets may each carry the canonical faces;
+    // per-file checks above enforce exact multiplicity within each stylesheet.
+    const available = new Map(parseFontFaces(css).filter((f) => f.family in weights).map((f) => [key(f), f]));
+    verifyFaceParity([...available.values()], faces, `${entry} eager CSS`);
+  }
+  const dispatcher = await fs.readFile(path.join(dist, chunks["index.html"].file), "utf8");
+  const depFiles = /m\.f=(\[[^\]]*\])/.exec(dispatcher);
+  const appDeps = /import\((["'`])\.\/app-entry-[^"'`]+\1\),__vite__mapDeps\((\[[\d,]*\])\)/.exec(dispatcher);
+  assert.ok(depFiles && appDeps, "Dispatcher must preload the app entry CSS dependencies");
+  const mapping = JSON.parse(depFiles[1]);
+  const appStyles = JSON.parse(appDeps[2]).map((index) => mapping[index]).filter((file) => file.endsWith(".css"));
+  const appCss = (await Promise.all(appStyles.map((file) => fs.readFile(path.join(dist, file), "utf8")))).join("\n");
+  verifyFaceParity(parseFontFaces(appCss).filter((f) => f.family in weights), faces, "app-entry __vite__mapDeps CSS");
   const html = await fs.readFile(path.join(dist, "index.html"), "utf8");
   assert.ok(!/<link[^>]+rel=["']stylesheet["']/i.test(html), "Font-only entry link must not bypass app-CSS readiness metadata");
   const metadata = JSON.parse(await fs.readFile(path.join(dist, "build-version.json"), "utf8"));
   assert.ok(metadata.assets.some((p) => p.endsWith(".css")), "App CSS metadata is required");
-  return { families: Object.keys(weights).length, faces: faces.length, files: manifest.assets.length, bytes: manifest.assets.reduce((n, a) => n + a.bytes, 0), faceFiles };
+  return { families: Object.keys(weights).length, faces: faces.length, files: manifest.assets.length, bytes: manifest.assets.reduce((n, a) => n + a.bytes, 0), faceFiles, appStyles };
 }

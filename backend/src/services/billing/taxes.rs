@@ -203,6 +203,49 @@ async fn load_profile(db: &Database, owner: &str) -> AppResult<Option<BillingTax
         .await?)
 }
 
+/// Captured before a policy-validating provider read. Publication always fences
+/// the wallet generation, plan epoch and exact prior profile, even on a warm cache.
+pub(crate) struct TaxCapture {
+    pub(crate) wallet: BillingWallet,
+    profile: Option<BillingTaxProfile>,
+    epoch: i64,
+}
+
+pub(crate) async fn begin_capture(db: &Database, wallet: &BillingWallet) -> AppResult<TaxCapture> {
+    let wallet = db
+        .collection::<BillingWallet>(crate::models::billing_wallet::COLLECTION_NAME)
+        .find_one(doc! {
+            "_id": &wallet.id, "owner_id": &wallet.owner_id,
+            "lago_customer_id": &wallet.lago_customer_id,
+            "lago_subscription_id": &wallet.lago_subscription_id,
+            "lago_wallet_id": &wallet.lago_wallet_id,
+        })
+        .await?
+        .ok_or_else(unavailable)?;
+    let profile = load_profile(db, &wallet.owner_id).await?;
+    let epoch = ordering::capture_plan_epoch(db).await?;
+    Ok(TaxCapture {
+        wallet,
+        profile,
+        epoch,
+    })
+}
+
+pub(crate) async fn publish_resolved(
+    db: &Database,
+    capture: &TaxCapture,
+    resolved: BillingTaxProfile,
+) -> AppResult<Option<BillingTaxProfile>> {
+    ordering::publish_fenced(
+        db,
+        &capture.wallet,
+        capture.profile.as_ref(),
+        capture.epoch,
+        resolved,
+    )
+    .await
+}
+
 pub async fn refresh(
     db: &Database,
     lago: &dyn LagoApi,
