@@ -62,12 +62,16 @@ class BackendLocalEvidenceTests(unittest.TestCase):
     def test_exact_inventory_passes_with_reported_retries(self):
         write_junit(self.junit, [(self.binary, "first", ["flakyFailure", "flakyError", "system-out"]),
                                  (self.binary, "second", ["system-err"])])
+        report = ET.parse(self.junit)
+        report.find(".//flakyFailure").set("time", "0.25")
+        report.find(".//flakyError").set("time", "0.75")
+        report.write(self.junit)
         result = local.summarize("scoped", 'NYXID_FIXTURE_METRIC {"schema_ms":125.5}\n',
                                  4.25, self.junit, self.identities)
         self.assertEqual(result["tests"], 2)
         self.assertEqual(result["retries"], 2)
         self.assertEqual(result["fixture_schema_ms"], 125.5)
-        self.assertEqual(result["test_seconds_including_setup"], 3)
+        self.assertEqual(result["test_seconds_including_setup"], 4)
         self.assertEqual(result["wall_seconds"], 4.25)
 
     def test_missing_duplicate_unknown_or_wrong_binary_tests_cannot_pass(self):
@@ -79,6 +83,13 @@ class BackendLocalEvidenceTests(unittest.TestCase):
                 write_junit(self.junit, cases)
                 with self.assertRaisesRegex(RuntimeError, "identities differ"):
                     local.summarize("scoped", "", 1, self.junit, self.identities)
+
+    def test_uninstrumented_domains_do_not_claim_zero_fixture_time(self):
+        write_junit(self.junit, [(self.binary, "first", []), (self.binary, "second", [])])
+        result = local.summarize("scoped", "", 4, self.junit, self.identities)
+        self.assertEqual(result["tests"], 2)
+        self.assertEqual(result["fixture_records"], [])
+        self.assertIsNone(result["fixture_schema_ms"])
 
     def test_nonpassing_or_unknown_junit_results_cannot_pass(self):
         for tag in ("failure", "error", "skipped", "rerunFailure", "unexpected"):
@@ -181,10 +192,13 @@ class BackendLocalLifecycleTests(unittest.TestCase):
         for owned in (False, True):
             with self.subTest(owned=owned), \
                  patch.object(local.subprocess, "run", side_effect=[
-                     subprocess.TimeoutExpired("logs", 15), Mock(returncode=0)]) as execute:
+                     Mock(returncode=0), subprocess.TimeoutExpired("logs", 15), Mock(returncode=0)]) as execute:
                 with self.assertRaises(subprocess.TimeoutExpired):
                     local.preserve_database("owned", self.root / "logs", owned)
-            self.assertEqual(execute.call_count, 2 if owned else 1)
+            self.assertEqual(execute.call_count, 3 if owned else 2)
+            self.assertEqual(execute.call_args_list[0].args[0],
+                             ["docker", "inspect", "owned", "--format", "{{json .State}}"])
+            self.assertTrue((self.root / "logs.state.json").exists())
             if owned:
                 self.assertEqual(execute.call_args.args[0], ["docker", "rm", "--force", "--volumes", "owned"])
 
@@ -258,6 +272,16 @@ class BackendLocalLifecycleTests(unittest.TestCase):
         result = json.loads((output / "results.json").read_text())
         self.assertEqual(len({mode["identity_sha256"] for mode in result["modes"]}), 1)
         self.assertEqual([mode["mongodb_sampled_peaks"]["open_fds"] for mode in result["modes"]], [12, 12])
+
+    def test_runner_retains_requested_concurrency_and_emits_each_attempt_once(self):
+        output, executed, mocks = self.run_fake()
+        command, env = executed[0]
+        self.assertNotIn("--no-capture", command)
+        self.assertEqual(command[command.index("--test-threads") + 1], "2")
+        for option in ("--success-output", "--failure-output"):
+            self.assertEqual(command.count(option), 1)
+            self.assertEqual(command[command.index(option) + 1], "immediate")
+        self.assertIn("--no-output-indent", command)
 
     def test_generated_config_retains_every_repository_override_and_isolates_store(self):
         output, executed, mocks = self.run_fake()

@@ -1,5 +1,10 @@
 # CI performance and validation contracts
 
+MongoDB fixture dependencies, Docker local test tiers, full/scoped measurements,
+and database-failure diagnostics are documented in [BACKEND_TESTING.md](BACKEND_TESTING.md).
+The additional manual/weekly `Backend Fixture Cost` workflow preserves the full
+ordinary gate before comparing the same archive against fresh full/scoped databases.
+
 ## Branch gates
 
 | Event | CI selection |

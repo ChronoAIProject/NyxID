@@ -74,7 +74,7 @@ class MongoTestRuntime:
                 'const s=db.serverStatus(); const p=db.adminCommand({getParameter:1,'
                 'minSnapshotHistoryWindowInSeconds:1}); print(JSON.stringify({'
                 'version:s.version,storage_engine:s.storageEngine.name,'
-                'cache_max_bytes:s.wiredTiger.cache["maximum bytes configured"],'
+                'cache_max_bytes:Number(s.wiredTiger.cache["maximum bytes configured"]),'
                 'snapshot_history_seconds:p.minSnapshotHistoryWindowInSeconds}))',
             ]),
             "container_resources": self.resources(),

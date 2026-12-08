@@ -25,7 +25,7 @@ from mongodb_test_runtime import MongoTestRuntime
 IMAGE = "mongo:8.0@sha256:4968f22d0c6c10ef29952f3e807f62872ba22b3312f25803564fbfc08255efc2"
 FILTERS = {
     "pool": "test(handlers::service_pool_proxy_tests::) | test(handlers::service_pool_ai_tests::)",
-    "schema": "test(db::index_tests::) | test(db::schema::tests::) | test(startup_signal_tests::)",
+    "schema": "test(db::tests::) | test(db::index_tests::) | test(db::schema::tests::) | test(startup_signal_tests::)",
     "capacity": "test(services::account_export_query_tests::)",
     "full": "all()",
 }
@@ -76,6 +76,18 @@ def resource_peaks(path):
     return peaks
 
 
+def comparison(before, after):
+    def reduction(key):
+        return 1 - after[key] / before[key] if before[key] else None
+
+    indexes = reduction("index_build_events")
+    setup = reduction("fixture_setup_ms")
+    return {"index_build_event_reduction": indexes,
+            "fixture_setup_time_reduction": setup,
+            "index_target_met": indexes is not None and indexes >= .70,
+            "setup_target_met": setup is not None and setup >= .40}
+
+
 def start_database(container, port, image):
     # Disk-backed data avoids assuming an 8 GiB tmpfs fits Docker Desktop.
     # A replica advertises the actual published port, also serving tests that
@@ -100,6 +112,12 @@ def start_database(container, port, image):
 
 def preserve_database(container, destination, owned):
     try:
+        # Preserve terminal OOM/exit evidence before removing an owned container.
+        # A death between inspect and mongosh can otherwise look like a generic
+        # probe failure; raw server logs alone cannot establish an OOM kill.
+        with destination.with_suffix(".state.json").open("w") as state:
+            subprocess.run(["docker", "inspect", container, "--format", "{{json .State}}"],
+                           stdout=state, stderr=subprocess.STDOUT, timeout=5)
         with destination.open("w") as log:
             subprocess.run(["docker", "logs", container], stdout=log, stderr=subprocess.STDOUT, timeout=15)
     finally:
@@ -121,18 +139,27 @@ def summarize(mode, log, elapsed, junit, identities):
     if any({child.tag for child in case} - {"system-out", "system-err", "flakyFailure", "flakyError"}
            for case in cases):
         raise RuntimeError("fresh JUnit contains non-passing tests")
-    if mode in {"full", "scoped"} and not records and any("service_pool_proxy_tests::" in name for _, name in actual):
+    if any(row.get("mode", mode) != mode for row in records):
+        raise RuntimeError("fixture measurements do not match the requested schema mode")
+    if mode in {"full", "scoped"} and not records and any(
+            name.startswith(("handlers::service_pool_proxy_tests::", "handlers::service_pool_ai_tests::"))
+            for _, name in actual):
         raise RuntimeError("pool fixture metrics missing from completed run")
     return {
         "mode": mode,
         "wall_seconds": elapsed,
         "fixture_records": records,
-        "fixture_schema_ms": sum(row["schema_ms"] for row in records),
+        "fixture_schema_ms": sum(row["schema_ms"] for row in records) if records else None,
         "tests": len(cases),
         "retries": sum(len(case.findall("flakyFailure")) + len(case.findall("flakyError")) for case in cases),
         # JUnit includes setup. The remainder includes all assertions, upstream
         # setup and teardown; it is deliberately not labelled pure assertion CPU.
-        "test_seconds_including_setup": sum(float(case.get("time", "0")) for case in cases),
+        "test_seconds_including_setup": sum(
+            float(case.get("time", "0"))
+            + sum(float(attempt.get("time", "0")) for attempt in case
+                  if attempt.tag in {"flakyFailure", "flakyError"})
+            for case in cases
+        ),
     }
 
 
@@ -178,8 +205,9 @@ def main(argv=None):
         env["NYXID_PDF_RENDERER"] = str(args.pdf_renderer)
     # Build before starting the database: compilation must not poll a DB or count
     # against the fixture timing, and may take hours on constrained machines.
+    print("Building and listing tests; MongoDB starts after compilation.", file=sys.stderr, flush=True)
     listed = checked([*runner, "list", *build_options, "-E", expression,
-                      "--message-format", "json"], timeout=None, cwd=ROOT, env=env, capture_output=True)
+                      "--message-format", "json"], timeout=None, cwd=ROOT, env=env, stdout=subprocess.PIPE)
     inventory = json.loads(listed.stdout)
     identities = inventory_identities(inventory)
     if not identities or not any(not row[2] for row in identities):
@@ -221,7 +249,8 @@ def main(argv=None):
                 command = [sys.executable, str(ROOT / ".github/scripts/ci_resources.py"),
                            "--mongodb", f"local-{mode}", *runner, "run", *build_options,
                            "--config-file", str(config), "--profile", "ci", "--test-threads", str(args.test_threads),
-                           "--no-capture", "--no-tests=fail", "-E", expression]
+                           "--success-output", "immediate", "--failure-output", "immediate",
+                           "--no-output-indent", "--no-tests=fail", "-E", expression]
                 run_env = {**env, "NYXID_TEST_MONGODB_CONTAINER": container,
                            "NYXID_TEST_MONGODB_PORT": str(port), "RUNNER_TEMP": str(output)}
                 completed = subprocess.run(command, cwd=ROOT, env=run_env, stdout=log, stderr=subprocess.STDOUT)
@@ -235,12 +264,18 @@ def main(argv=None):
             preserve_database(container, output / f"{mode}-mongodb.log", owned)
             summary.update(database_events((output / f"{mode}-mongodb.log").read_text()))
             summary["mongodb_sampled_peaks"] = resource_peaks(output / "nyxid-ci-resources" / f"local-{mode}.jsonl")
+            summary["fixture_setup_ms"] = (
+                sum(row["setup_ms"] for row in summary["fixture_records"])
+                if summary["fixture_records"] else None
+            )
             summary["test_seconds_after_fixture_and_inventory"] = (
                 summary["test_seconds_including_setup"]
                 - sum(row["setup_ms"] + row["inventory_ms"] for row in summary["fixture_records"]) / 1000
-            )
+            ) if summary["fixture_records"] else None
             summary["identity_sha256"] = identity_hash
             result["modes"].append(summary)
+            if len(result["modes"]) == 2:
+                result["comparison"] = comparison(*result["modes"])
             (output / "results.json").write_text(json.dumps(result, indent=2) + "\n")
         print(f"Fresh test evidence: {output}")
         return 0

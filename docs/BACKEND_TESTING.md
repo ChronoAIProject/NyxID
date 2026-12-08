@@ -79,17 +79,21 @@ Evidence includes:
   duplicate, skipped or failing result. Existing default-ignored tests remain
   visible in the raw inventory. Every retry is counted, including flaky errors.
 - `full.xml` / `scoped.xml`, untruncated nextest logs and `results.json`. Fixture
-  records separate connection, schema initialization, total setup and diagnostic
+  records separate connection, schema initialization, combined database setup and diagnostic
   inventory time; diagnostic listIndexes calls are outside measured setup.
-  The residual test time includes upstream preparation, business assertions and
-  teardown, and is not a pure assertion CPU measurement.
+  The residual test time includes the rest of fixture seeding/application-state
+  preparation, upstream preparation, business assertions and teardown. It is not
+  a pure assertion CPU measurement or a timing of the entire fixture function.
+  These phase timers instrument pool fixtures; selections without those records
+  report null setup times rather than claiming zero preparation cost.
 - Per-mode preflight and resource JSONL: host RAM/swap/disk/FD limits, separately
   identified Docker VM RAM and container limits, actual MongoDB version,
   WiredTiger cache and snapshot-history configuration; sampled mongod RSS,
   high-water RSS, swap and open FDs. Five-second health checks and 30-second
   resource samples have bounded subprocess timeouts. Very short peaks can be
   missed; resource samples are observations, not allocator/leak attribution.
-- Per-mode raw MongoDB logs. Collection creation and completed index-build event
+- Per-mode raw MongoDB logs and terminal container state (including OOM/exit
+  status) saved before cleanup. Collection creation and completed index-build event
   counts include only `nyxid_test_*` namespaces. These event counts differ from
   the index definitions inventoried immediately after fixture initialization.
 
@@ -157,9 +161,13 @@ or kernel evidence, sampled high RSS/FD values alone do not prove a leak or EMFI
 Use the preflight, periodic resources and raw server logs together. Logical
 dropDatabase completion does not promise immediate WiredTiger physical reclamation.
 
-Ordinary URL metadata tests use public IP literals or owned mocks instead of live
-`example.com` DNS. Private/reserved destinations remain rejected by production
-SSRF policy. PDF tests require `pdftoppm`; the Linux dependency installer supplies
+Ordinary URL metadata tests retain their original domain URLs and use exact,
+task-scoped DNS answers instead of live `example.com` DNS. URL validation and
+direct destination checks share that test resolver and still apply their normal
+per-address policy. Unknown names fail inside a scope; nested/concurrent scopes
+are isolated, and spawned tasks enter their own explicit scope. Private, mixed
+public/private, reserved and empty answers remain rejected. No resolver override
+is compiled into production. PDF tests require `pdftoppm`; the Linux dependency installer supplies
 it, and local users can set `--pdf-renderer /absolute/path/to/pdftoppm` (validated
 before execution). An unavailable renderer or replica is an environment failure,
 not a product regression or a reason to remove business assertions.

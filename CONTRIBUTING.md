@@ -226,6 +226,10 @@ If your change touches authentication, encryption, or credential handling, it wi
 
 ### Running Tests
 
+For Docker-backed domain regression, full-schema checks, representative capacity
+tests and reproducible fixture measurements, see [Backend testing](docs/BACKEND_TESTING.md).
+The helper creates its own MongoDB replica set; a host MongoDB installation is optional.
+
 Plain Cargo builds watch this worktree's Git HEAD and HEAD reflog, so unchanged
 builds remain fresh and commits, checkouts, resets, rebases and pulls refresh
 the embedded identity without reacting to another worktree's branch updates.
