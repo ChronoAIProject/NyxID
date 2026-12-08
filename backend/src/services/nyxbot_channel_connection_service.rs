@@ -80,7 +80,7 @@ pub(crate) struct ConnectionRequest<'a> {
 /// Legacy gateway effects are supplied by the existing transport implementation.
 /// The service owns connection policy, transactions and lifecycle for every path.
 #[async_trait::async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]

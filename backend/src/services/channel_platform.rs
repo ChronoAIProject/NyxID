@@ -534,7 +534,7 @@ pub fn insert_reply_context(metadata: &mut Option<serde_json::Value>, key: &str,
 /// Trait that each chat platform (Telegram, Discord, Lark, Feishu) implements
 /// to normalize webhook verification, message parsing, and reply sending.
 #[async_trait::async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]

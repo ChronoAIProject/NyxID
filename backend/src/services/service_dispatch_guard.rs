@@ -3,7 +3,7 @@ use crate::errors::AppResult;
 
 /// Protected requests must be buffered so the guard can bind their exact bytes.
 #[async_trait::async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]

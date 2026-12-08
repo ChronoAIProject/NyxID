@@ -39,7 +39,7 @@ pub(crate) use subscriber::{cancel_background, record as window_record};
 /// HTTP composition supplies existing reporting and queue wake-up behavior.
 /// Called only with a confirmed durable reply, never a candidate stream result.
 #[async_trait::async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]

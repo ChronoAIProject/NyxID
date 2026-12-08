@@ -176,7 +176,7 @@ impl DispatchMark {
 }
 
 #[async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]
@@ -219,7 +219,7 @@ pub fn adapter_for_policy(policy: &Policy) -> Result<Arc<dyn ProviderAdapter>, E
 }
 
 #[async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]

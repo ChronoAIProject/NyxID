@@ -630,7 +630,7 @@ pub enum DeliveryOutcome {
 
 /// Part 1. All session-taking methods join the caller's existing transaction.
 #[async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]
@@ -706,7 +706,7 @@ pub trait ManagerIdentityProducer: Send + Sync {
 
 /// Part 1 owns durable personal retirement/stop records and bounded recovery.
 #[async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]
@@ -728,7 +728,7 @@ pub trait ManagerLifecycleProducer: Send + Sync {
 
 /// Part 2. A start uses ordinary owner permissions, funds and pool admission.
 #[async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]
@@ -765,7 +765,7 @@ pub trait PersonalTurnProducer: Send + Sync {
 
 /// Part 2. Public cannot enter owner credential convergence through this enum.
 #[async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]
@@ -781,7 +781,7 @@ pub trait NyxAgentExecutionProducer: Send + Sync {
 
 /// Part 3. Readiness and all billable calls use the public budget path.
 #[async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]
@@ -854,7 +854,7 @@ pub trait PublicTurnProducer: Send + Sync {
 
 /// Part 3 supplies this service adapter over the existing metered proxy core.
 #[async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]
@@ -934,7 +934,7 @@ pub trait NyxAgentEgress: Send + Sync {
 
 /// Selected before owner preparation. Public recovery never calls owner hooks.
 #[async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]
@@ -972,7 +972,7 @@ pub trait PublicNyxAgentRuntime: Send + Sync {
 
 /// Part 5. All claims join the engine/card transaction before spawn or effects.
 #[async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]
@@ -1038,7 +1038,7 @@ pub struct PlatformManagerProducers {
 
 /// Part 5. Runners never send Telegram requests themselves.
 #[async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]

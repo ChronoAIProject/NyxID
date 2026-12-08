@@ -66,7 +66,7 @@ impl Unwrapped {
 /// Implementations provide the mechanism for protecting DEKs at rest.
 /// Phase 4: async trait via `async-trait` crate for KMS network I/O.
 #[async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]

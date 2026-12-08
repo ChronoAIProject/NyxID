@@ -466,7 +466,7 @@ impl PublicationDispatch {
 }
 
 #[async_trait::async_trait]
-#[expect(
+#[allow(
     clippy::double_must_use,
     reason = "async_trait adds must_use to its generated boxed futures"
 )]
