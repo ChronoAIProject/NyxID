@@ -10026,6 +10026,15 @@ outside the normal recent-card window. The caller must have access to the
 conversation, and the selected card must belong to that same authorized
 conversation. Omitting `card` preserves the existing history request behavior.
 
+History `activities[]` entries (on both `conversation.active_turn.activities`
+and `messages[].activities`) include an optional, additive metadata-only
+`service_outcome` object (`{stage, downstream_status?, error_code?, operation?, connection_id?}`)
+for service tool calls. `connection_id` is omitted on personal and organization
+channel guest turns and otherwise included only when the caller's
+`nyx__search_tools` would show that connection's ID. See
+[Service tool outcomes](chat/08-nyxagent-engine.md#service-tool-outcomes) and
+[Activity history compatibility](chat/activity-history-compat.md).
+
 Authored skill tool results and proposal listings include `review_url`, an
 absolute link to `/assistant?c={conversation_id}&card={acknowledgement_id}`.
 Proposal listings also expose the associated card state. Group pending-action

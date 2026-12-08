@@ -1255,7 +1255,9 @@ per-request card. Grant-mode decisions can serve several connected callers.
 
 `activities` lists the tool calls the chat's key made during that turn, oldest
 first: `{id,label,status,started_at,ended_at}` with status `running`, `completed`
-or `error`. The upstream stream carries text only, so NyxID records activity at
+or `error`, plus optional metadata-only `failure`, `decision`, `machine`,
+`memory_recovery`, and `service_outcome` (see
+[Service tool outcomes](#service-tool-outcomes)). The upstream stream carries text only, so NyxID records activity at
 its own MCP boundary: every `tools/call` authenticated by a conversation key whose
 turn is live appends one entry (bounded to the newest 40, label capped at 120
 scalars) and settles it when the call returns; a non-2xx transport response marks
@@ -1502,8 +1504,14 @@ JSON text envelope with `ref`, zero-based `part`, `parts`, `total_bytes`, `conte
 until complete; an existing session can also wrap it in `nyx__call_tool` using
 `tool_name` and `arguments_json`. Concatenating decoded `content` in order, **without separators**,
 reproduces the full projected result byte-for-byte. Splits preserve UTF-8 and
-prefer a nearby newline; JSON is not reformatted. Both JSON escaping layers count
-toward the budget so NyxAgent's 10,000-character/byte cap does not elide the middle.
+prefer a nearby newline; JSON is not reformatted. Both JSON escaping layers and any `structuredContent.nyxid_service_outcome` count
+toward the 9,000-byte budget so NyxAgent's 10,000-character/byte cap does not elide
+the middle. `AssistantToolResult` retains optional `service_outcome` metadata outside
+`data_encrypted`, and `nyxid__read_tool_result` re-emits
+`structuredContent.nyxid_service_outcome` on part reads without changing `content`
+bytes or loop-guard progress digests. If retention fails or exceeds bounds, the
+`result_unavailable` notice preserves the wire `downstream_status` with
+`stage: "response_body"` and `error_code: "result_retention_unavailable"`.
 Google Docs `docs_get_document` (including `includeTabsContent=true`) and Drive
 `drive_export_file` with `mimeType=text/plain` use this same mechanism.
 
@@ -3082,6 +3090,51 @@ runs; ordinary model callbacks add neither an activity nor a presentation read.
 A WebSocket/CONNECT handshake alone does not confirm stream completion.
 
 Shared-recipient connection-consent steps use the same optional decision metadata, scoped to the acting person. Once, Always and a consumed consent mean allowed, not proven execution; revoked or missing evidence remains unavailable.
+
+### Service tool outcomes
+
+Service tool calls made with a chat credential record an optional, metadata-only
+`service_outcome` object (`{stage, downstream_status?, error_code?, operation?, connection_id?}`)
+on `TurnActivity`, `AssistantToolResult` (outside `data_encrypted`), and history
+`ActivityResponse` entries (`conversation.active_turn.activities` and
+`messages[].activities`).
+
+- `stage` is written through a closed eight-value enum stored as a string:
+  `downstream`, `response_body`, `policy_refusal`, `invalid_request`,
+  `connection_unavailable`, `transport_unreachable`, `transport_unknown`, and
+  `turn_stopped`.
+- `downstream_status` records only a received wire HTTP status line. Pre-dispatch
+  refusals, `AssistantPolicy` responses, and no-response transport errors always
+  omit `downstream_status`. Post-status body read, size, UTF-8, synthetic file
+  receipt, and retention failures use `stage: "response_body"` while preserving
+  the received wire `downstream_status`.
+- `error_code` uses a closed server-owned allowlist. Downstream product codes are
+  parsed only from non-2xx, non-HTML JSON bodies of at most 64 KiB; unknown
+  provider codes yield no `error_code` while retaining `downstream_status`.
+- `operation` is the resolved published operation name (or `request` for generic
+  proxy tools), subject to credential-shaped redaction and the 120-scalar
+  activity-label cap.
+- `connection_id` is the exact `UserService._id` for user-managed connections. It
+  is omitted from both model-visible outcomes and stored activities/retained
+  results on personal channel guest and organization channel guest turns. For
+  other chat callers, it is included only when the same caller's
+  `nyx__search_tools` discovery chain would expose that connection's ID.
+- Model-visible delivery attaches `structuredContent.nyxid_service_outcome` on
+  MCP `CallToolResult` for chat callers only; non-chat MCP callers never receive
+  it. It is merged into one `structuredContent` object alongside
+  `nyxid_invocation_diagnostic` when both exist. `ToolResultDigest` is computed
+  before attaching `structuredContent`, and the outcome is never part of
+  `ToolResponse.text`, `content[0].text`, exact-approval receipt digests or retry
+  identity.
+- Credentials, identity/delegation assertions, request arguments, generic-proxy
+  paths, headers, response bodies, and arbitrary provider error text are never
+  recorded in `service_outcome`.
+- `turn_stopped` is recorded only when a call's own completion observes the stop;
+  turn settlement does not invent `service_outcome` for still-running activities.
+- All new fields are additive with serde defaults and omit-when-absent
+  serialization so old and new replicas interoperate safely; an older replica
+  that settles a turn may drop `service_outcome` from that turn's activities
+  without affecting behavior.
 
 ### Suggested setup and title language (#2312 / #2313)
 
