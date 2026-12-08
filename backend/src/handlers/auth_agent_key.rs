@@ -123,7 +123,8 @@ redacted_debug!(
 #[derive(Serialize, ToSchema)]
 #[schema(as = AgentKeyLoginDeliveryResponse)]
 pub struct DeliveryResponse {
-    pub credential: String,
+    #[schema(value_type = String)]
+    pub credential: zeroize::Zeroizing<String>,
     pub credential_id: String,
     pub credential_expires_at: Option<String>,
     pub label: String,
@@ -584,7 +585,7 @@ pub async fn poll(
         )
         .await;
         Ok(private_json(DeliveryResponse {
-            credential: result.credential.to_string(),
+            credential: result.credential,
             credential_id: result.credential_id,
             credential_expires_at: result.credential_expires_at,
             label: result.label,
@@ -804,3 +805,54 @@ pub async fn revoke_credential(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) mod guarded_delivery_tests {
+    use super::{DeliveryResponse, service};
+
+    pub(in crate::handlers) fn fixture() -> DeliveryResponse {
+        DeliveryResponse {
+            credential: "nyx1955-dummy-delivery".to_owned().into(),
+            credential_id: "credential-id".into(),
+            credential_expires_at: None,
+            label: "fixture".into(),
+            api_key: service::KeySummary {
+                effective_services: vec![],
+                permission_snapshot: "snapshot".into(),
+                id: "key-id".into(),
+                name: "fixture".into(),
+                key_prefix: "prefix".into(),
+                owner_type: "user".into(),
+                owner_id: "owner".into(),
+                owner_name: "Owner".into(),
+                scopes: "proxy".into(),
+                allow_all_services: false,
+                allow_auto_connected_services: false,
+                allow_all_nodes: false,
+                allowed_service_ids: vec![],
+                allowed_node_ids: vec![],
+                allowed_services: vec![],
+                allowed_nodes: vec![],
+                expires_at: None,
+                rate_limit_per_second: None,
+                rate_limit_burst: None,
+                platform: None,
+                created_now: false,
+            },
+        }
+    }
+
+    pub(in crate::handlers) const WIRE: &str = r#"{"credential":"nyx1955-dummy-delivery","credential_id":"credential-id","credential_expires_at":null,"label":"fixture","api_key":{"effective_services":[],"permission_snapshot":"snapshot","id":"key-id","name":"fixture","key_prefix":"prefix","owner_type":"user","owner_id":"owner","owner_name":"Owner","scopes":"proxy","allow_all_services":false,"allow_auto_connected_services":false,"allow_all_nodes":false,"allowed_service_ids":[],"allowed_node_ids":[],"allowed_services":[],"allowed_nodes":[],"expires_at":null,"rate_limit_per_second":null,"rate_limit_burst":null,"platform":null,"created_now":false}}"#;
+
+    #[test]
+    fn guarded_delivery_credential_preserves_json_string_and_wire_bytes() {
+        let wire = serde_json::to_string(&fixture()).unwrap();
+        assert_eq!(wire, WIRE);
+        let decoded: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            decoded["credential"].as_str(),
+            Some("nyx1955-dummy-delivery")
+        );
+        assert_eq!(serde_json::to_value(fixture()).unwrap(), decoded);
+    }
+}

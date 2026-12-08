@@ -1629,7 +1629,7 @@ pub async fn attachment(
         engine::AttachmentRead::Legacy(kind, bytes) => (kind, bytes),
         engine::AttachmentRead::Generated(read) => return generated_response(read),
     };
-    let mut response = bytes.into_response();
+    let mut response = bytes::Bytes::from_owner(bytes).into_response();
     let headers = response.headers_mut();
     for (name, value) in [
         ("content-type", content_type.as_str()),

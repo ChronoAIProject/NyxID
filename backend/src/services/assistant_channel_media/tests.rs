@@ -2006,7 +2006,8 @@ async fn channel_media_uploads_share_browser_record_context_and_strict_base_egre
     assert_eq!(
         uploads::egress_bytes(&state.db, &state.encryption_keys, &chat, &attachment)
             .await
-            .unwrap(),
+            .unwrap()
+            .as_slice(),
         png()
     );
     let roots = state

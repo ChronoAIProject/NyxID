@@ -7376,7 +7376,7 @@ pub async fn read_group_tool_attachment(
     user: &str,
     group_id: &str,
     id: &str,
-) -> AppResult<(String, Vec<u8>)> {
+) -> AppResult<(String, zeroize::Zeroizing<Vec<u8>>)> {
     use crate::models::{
         assistant_attachment::{AssistantAttachment, COLLECTION_NAME as ATTACHMENTS},
         assistant_group::MESSAGES_COLLECTION_NAME as GROUP_MESSAGES,
@@ -7445,8 +7445,8 @@ pub async fn read_group_tool_attachment(
     if !attachment.content_type.starts_with("image/") {
         return Err(missing());
     }
-    let mut protected = super::assistant_record_service::decrypt_image(keys, &attachment).await?;
-    let bytes = std::mem::take(&mut *protected);
+    let protected = super::assistant_record_service::decrypt_image(keys, &attachment).await?;
+    let bytes = protected;
     Box::pin(super::assistant_upload_retention::require_available(
         db, filter,
     ))
@@ -7456,7 +7456,7 @@ pub async fn read_group_tool_attachment(
 
 /// Decrypt an attachment for its owner. Other owners and conversations are not found.
 pub enum AttachmentRead {
-    Legacy(String, Vec<u8>),
+    Legacy(String, zeroize::Zeroizing<Vec<u8>>),
     Generated(super::generated_artifacts::GeneratedRead),
 }
 pub async fn read_attachment(
@@ -7465,14 +7465,12 @@ pub async fn read_attachment(
     user_id: &str,
     conversation_id: &str,
     attachment_id: &str,
-) -> AppResult<(String, Vec<u8>)> {
+) -> AppResult<(String, zeroize::Zeroizing<Vec<u8>>)> {
     match read_attachment_for_caller(db, keys, user_id, conversation_id, attachment_id, None)
         .await?
     {
         AttachmentRead::Legacy(kind, bytes) => Ok((kind, bytes)),
-        AttachmentRead::Generated(mut read) => {
-            Ok((read.content_type.clone(), std::mem::take(&mut *read.bytes)))
-        }
+        AttachmentRead::Generated(read) => Ok((read.content_type.clone(), read.bytes)),
     }
 }
 pub async fn read_attachment_for_caller(
@@ -7532,8 +7530,8 @@ pub async fn read_attachment_for_caller(
         .await?;
         return Err(not_found());
     };
-    let mut protected = super::assistant_tool_files::payload(db, keys, &row).await?;
-    let bytes = std::mem::take(&mut *protected);
+    let protected = super::assistant_tool_files::payload(db, keys, &row).await?;
+    let bytes = protected;
     Box::pin(super::assistant_upload_retention::require_available(
         db, filter,
     ))

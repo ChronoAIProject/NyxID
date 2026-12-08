@@ -646,7 +646,7 @@ pub async fn owner_read(
     user: &str,
     scope: &str,
     id: &str,
-) -> AppResult<(String, Vec<u8>)> {
+) -> AppResult<(String, zeroize::Zeroizing<Vec<u8>>)> {
     let access = owner_scope(db, user, scope).await?;
     let mut filter = scope_filter(user, scope);
     if !scope.starts_with("nyxa-") && super::collaboration_group_service::marked(db, scope).await? {
@@ -690,7 +690,7 @@ async fn payload(
     db: &Database,
     keys: &EncryptionKeys,
     row: &AssistantUpload,
-) -> AppResult<(String, Vec<u8>)> {
+) -> AppResult<(String, zeroize::Zeroizing<Vec<u8>>)> {
     let mut filter = scope_filter(
         &row.user_id,
         row.group_id.as_deref().unwrap_or(&row.conversation_id),
@@ -704,7 +704,7 @@ async fn payload(
     if row.chunks == 0 || row.chunks > attachment_extraction::MAX_BYTES.div_ceil(CHUNK) {
         return Err(missing());
     }
-    let mut bytes = Vec::with_capacity(size);
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(size));
     for index in 0..row.chunks {
         let chunk = db
             .collection::<bson::Document>(COLLECTION_NAME)
@@ -897,12 +897,12 @@ async fn tool_image_bytes(
     keys: &EncryptionKeys,
     chat: &ChatAuthority,
     id: &str,
-) -> AppResult<Option<(String, Vec<u8>)>> {
+) -> AppResult<Option<(String, zeroize::Zeroizing<Vec<u8>>)>> {
     let Some(row) = tool_image_for_chat(db, chat, id).await? else {
         return Ok(None);
     };
-    let mut protected = super::assistant_record_service::decrypt_image(keys, &row).await?;
-    let bytes = std::mem::take(&mut *protected);
+    let protected = super::assistant_record_service::decrypt_image(keys, &row).await?;
+    let bytes = protected;
     tool_image_for_chat(db, chat, id)
         .await?
         .ok_or_else(missing)?;
@@ -916,7 +916,7 @@ pub async fn chat_bytes(
     chat: &ChatAuthority,
     id: &str,
     image_only: bool,
-) -> AppResult<(String, Vec<u8>)> {
+) -> AppResult<(String, zeroize::Zeroizing<Vec<u8>>)> {
     if image_only && let Some(image) = tool_image_bytes(db, keys, chat, id).await? {
         return Ok(image);
     }
@@ -1912,7 +1912,7 @@ pub async fn egress_bytes(
     keys: &EncryptionKeys,
     chat: &ChatAuthority,
     attachment: &EgressAttachment,
-) -> AppResult<Vec<u8>> {
+) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
     egress_bytes_inner(db, keys, chat, attachment, false).await
 }
 
@@ -1921,7 +1921,7 @@ pub(crate) async fn file_egress_bytes(
     keys: &EncryptionKeys,
     chat: &ChatAuthority,
     attachment: &EgressAttachment,
-) -> AppResult<Vec<u8>> {
+) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
     egress_bytes_inner(db, keys, chat, attachment, true).await
 }
 
@@ -1931,7 +1931,7 @@ async fn egress_bytes_inner(
     chat: &ChatAuthority,
     attachment: &EgressAttachment,
     files: bool,
-) -> AppResult<Vec<u8>> {
+) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
     let current = for_egress_inner(db, chat, attachment.id(), files).await?;
     if current.size() != attachment.size()
         || current.label() != attachment.label()
@@ -1945,8 +1945,7 @@ async fn egress_bytes_inner(
         EgressAttachment::User(row) => payload(db, keys, &row).await?.1,
         EgressAttachment::Pdf(row) => pdf_vision::bytes(db, keys, chat, &row.id).await?.1,
         EgressAttachment::Tool(row, _) => {
-            let mut protected = super::assistant_tool_files::payload(db, keys, &row).await?;
-            std::mem::take(&mut *protected)
+            super::assistant_tool_files::payload(db, keys, &row).await?
         }
     };
     if bytes.len() as i64 != attachment.size() {
@@ -2483,7 +2482,8 @@ mod integration_tests {
                 owner_read(&state.db, &state.encryption_keys, &user, &id, &item.id)
                     .await
                     .unwrap()
-                    .1,
+                    .1
+                    .as_slice(),
                 b"Review the full document."
             );
             let turn = engine::begin_turn(
@@ -2550,7 +2550,8 @@ mod integration_tests {
                 owner_read(&state.db, &strict, &user, &id, &item.id)
                     .await
                     .unwrap()
-                    .1,
+                    .1
+                    .as_slice(),
                 b"Review the full document."
             );
             assert_eq!(
@@ -2588,7 +2589,8 @@ mod integration_tests {
                 owner_read(&state.db, &strict, &user, &id, &fresh.id)
                     .await
                     .unwrap()
-                    .1,
+                    .1
+                    .as_slice(),
                 b"New strict text"
             );
             state.db.drop().await.unwrap();
@@ -3631,14 +3633,16 @@ mod integration_tests {
             chat_bytes(db, keys, &chat, &image.attachment.id, true)
                 .await
                 .unwrap()
-                .1,
+                .1
+                .as_slice(),
             png
         );
         assert_eq!(
             chat_bytes(db, keys, &chat, &document.id, false)
                 .await
                 .unwrap()
-                .1,
+                .1
+                .as_slice(),
             b"only in this conversation"
         );
     }
@@ -3881,7 +3885,8 @@ mod integration_tests {
             )
             .await
             .unwrap()
-            .1,
+            .1
+            .as_slice(),
             b"pixels"
         );
         threads

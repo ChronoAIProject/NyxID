@@ -575,7 +575,6 @@ pub async fn execute(
     let (_, bytes) =
         super::assistant_upload_service::chat_bytes(tools.db, tools.keys, chat, attachment, false)
             .await?;
-    let bytes = zeroize::Zeroizing::new(bytes);
     if !chat_eligible(tools.db, chat).await? {
         return Err(refused());
     }

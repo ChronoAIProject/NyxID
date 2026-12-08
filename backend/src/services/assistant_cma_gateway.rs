@@ -719,7 +719,9 @@ impl CatalogCmaGateway {
                 url,
             )
             .timeout(Duration::from_secs(20))
-            .body(body.to_vec());
+            .body(bytes::Bytes::from_owner(zeroize::Zeroizing::new(
+                body.to_vec(),
+            )));
         for (name, value) in headers.iter() {
             let mut value = reqwest::header::HeaderValue::from_str(value)
                 .map_err(|_| CmaGatewayError::InvalidRequest)?;

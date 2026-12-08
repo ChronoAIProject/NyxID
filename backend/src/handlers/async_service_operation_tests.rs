@@ -683,7 +683,7 @@ async fn cma_mp4_download_retains_private_video_and_reports_unverified_outputs()
         .await
         .unwrap();
     assert_eq!(read.0, "video/mp4");
-    assert_eq!(read.1, CMA_TEST_MP4);
+    assert_eq!(read.1.as_slice(), CMA_TEST_MP4);
     assert!(matches!(
         engine::read_attachment_for_caller(
             db,
@@ -848,7 +848,7 @@ async fn cma_mp4_download_bounds_and_failed_eligibility_do_not_leak_body_text() 
             .await
             .unwrap();
             assert_eq!(mime, "application/octet-stream");
-            assert_eq!(bytes, vec![42_u8; 20 * 1024 * 1024]);
+            assert_eq!(bytes.as_slice(), vec![42_u8; 20 * 1024 * 1024]);
         } else {
             assert!(text.contains("not_retained"));
         }
