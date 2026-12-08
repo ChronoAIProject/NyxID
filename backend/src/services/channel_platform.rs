@@ -1341,7 +1341,7 @@ mod tests {
 fn verification_secrets_debug_redacts_plaintext() {
     let dummy = "nyx1955-dummy-platform-verify";
     let mut value = PlatformVerifySecrets::default();
-    value.insert("app_secret", dummy.to_owned().into());
+    value.insert("app_secret", dummy.to_owned());
     assert!(!format!("{value:?} {value:#?}").contains(dummy));
     assert_eq!(value.get("app_secret"), Some(dummy));
 }
