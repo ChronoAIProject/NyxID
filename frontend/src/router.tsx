@@ -189,8 +189,6 @@ const rootRoute = createRootRoute({
   ),
 });
 
-export const VERIFY_EMAIL_PATH = "/verify-email/confirm";
-
 const authLayout = createRoute({
   id: "auth",
   getParentRoute: () => rootRoute,
@@ -290,10 +288,12 @@ const registerRoute = createRoute({
 });
 
 const verifyEmailRoute = createRoute({
-  path: VERIFY_EMAIL_PATH,
+  path: "/verify-email/confirm",
   getParentRoute: () => authLayout,
   component: VerifyEmailPage,
 });
+
+export const VERIFY_EMAIL_PATH = verifyEmailRoute.options.path;
 
 const oauthConsentRoute = createRoute({
   path: "/oauth-consent",
