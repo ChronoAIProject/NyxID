@@ -177,9 +177,13 @@ UUID `attachment_id`, requiring exactly one via `oneOf` and dispatch validation.
 Use body for model-authored content and attachment_id for existing uploaded or
 downloaded files; declared parameters remain unchanged. Lookup errors log a warning
 and preserve unchanged schemas, and ineligible callers or listings without
-candidates perform no attachment-schema reads. Both system overlays and
-Catalog-Manager-created rows qualify; instance-mounted specs, generic proxy,
-node routes and async operations do not. This does not set `attachment_input`
+candidates perform no attachment-schema reads. Both system overlays (including connections that inherit an active system
+catalog's own default hosted overlay URL, whose matching published `Binary`
+operations rebind to their stored `ServiceEndpoint` rows) and
+Catalog-Manager-created rows qualify; custom or remote instance-mounted specs,
+generic proxy, node routes and async operations do not. Binary MCP uploads refuse
+empty decoded base64 bodies and empty resolved attachment payloads before
+dispatch. This does not set `attachment_input`
 or change the stored schema, contract digest, `/mcp/config`, exact descriptors
 or ordinary MCP discovery. Direct and meta dispatch inject authorized bytes
 server-side, bind owner confirmation to the file and request, and revalidate at

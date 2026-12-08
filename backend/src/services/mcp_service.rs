@@ -1902,6 +1902,14 @@ async fn load_user_tools_with_grants(
                         catalog_policy.map(|catalog| catalog.slug.as_str()),
                     ));
             }
+            if let Some(catalog_rows) = eps_by_svc.get(catalog_id) {
+                super::raw_attachment_tool::rebind_catalog_operations(
+                    &mut published,
+                    catalog_rows,
+                    catalog_policy,
+                    user_spec_url,
+                );
+            }
         }
         if let Some(catalog) = catalog_policy {
             mark_catalog_operations(&mut published, &catalog.slug);
@@ -2053,7 +2061,7 @@ fn stored_service_endpoints_to_mcp(
     endpoints
 }
 
-fn service_endpoint_durable_metadata(
+pub(crate) fn service_endpoint_durable_metadata(
     eps: &[&ServiceEndpoint],
     catalog_slug: Option<&str>,
 ) -> HashMap<String, McpDurableEndpointMetadata> {
@@ -2123,9 +2131,9 @@ fn mark_catalog_operations(published: &mut ParsedMcpEndpoints, catalog_slug: &st
     }
 }
 
-struct ParsedMcpEndpoints {
-    endpoints: Vec<McpToolEndpoint>,
-    durable_metadata: HashMap<String, McpDurableEndpointMetadata>,
+pub(crate) struct ParsedMcpEndpoints {
+    pub(crate) endpoints: Vec<McpToolEndpoint>,
+    pub(crate) durable_metadata: HashMap<String, McpDurableEndpointMetadata>,
 }
 
 fn generic_proxy_endpoints(service_label: &str) -> ParsedMcpEndpoints {
@@ -5084,6 +5092,11 @@ pub fn prepare_chat_proxy_tool_call<'a>(
             super::raw_attachment_tool::uses_handle(db, chat, service, endpoint, args).await?
         {
             let materialized = super::raw_attachment_tool::materialize(db, keys, validated).await?;
+            if materialized.body.is_empty() {
+                return Err(AppError::BadRequest(
+                    "Resolved attachment content is empty; no file was uploaded".into(),
+                ));
+            }
             let mut route = endpoint.clone();
             route.request_content_type = None;
             route.request_body_schema = None;
@@ -5328,6 +5341,12 @@ fn build_request_body(
                         request_content_type_or_default(endpoint)
                     ))
                 })?;
+
+            if decoded.is_empty() {
+                return Err(AppError::BadRequest(format!(
+                    "Binary upload body in `{body_field_name}` must not be empty; no file was uploaded. Supply non-empty base64 file bytes, or use `attachment_id` when uploading a chat attachment."
+                )));
+            }
 
             Ok(Some(bytes::Bytes::from(decoded)))
         }
