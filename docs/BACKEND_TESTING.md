@@ -99,7 +99,10 @@ Evidence includes:
 
 The issue #3342 targets are at least 70% fewer index-build events and at least
 40% less fixture setup time. The schema parity test also requires 70% fewer
-installed index definitions. Record actual results rather than treating either
+installed index definitions. Index inventories count physical collections only;
+MongoDB views have no indexes of their own. The parity test separately verifies
+the full initializer's `usage_api_key_lineage` view remains present and readable.
+Record actual results rather than treating either
 source counts or passing behavior as a performance measurement.
 
 ## Service-pool schema dependencies
@@ -114,6 +117,7 @@ scoped helper composes the same production functions in `backend/src/db/schema.r
 | Catalog grants, operation authority, roles/groups | Live grants and per-operation admission |
 | Approvals | Pending-request deduplication and expiring grants |
 | Audit and security effect intents | Chained request audits and transactional authority mutations |
+| Invocation diagnostics | Unique opaque handles and expiry for failed pool-route diagnostics |
 | Billing | Metering, exact reservations, wallet/grant/allowance funding, ledger and recovery |
 | Nodes | Node bindings and authority checks exercised by pool tests |
 | Assistant execution and NyxAgent authority | Conversation-bound credentials, acknowledgements and assistant policy |
