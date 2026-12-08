@@ -191,7 +191,13 @@ async fn ensure_separation_cutover(db: &Database) -> AppResult<()> {
                 }
             }
             let mut nodes = db.collection::<Node>(NODES)
-                .find(doc! {"is_active":true,"machine":{"$ne":bson::Bson::Null}})
+                .find(doc! {
+                    "is_active": true,
+                    "machine": {"$ne": bson::Bson::Null},
+                    "metadata.provisioning_source": {
+                        "$nin": super::node_service::HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice()
+                    },
+                })
                 .batch_size(100).session(&mut *session).await?;
             loop {
                 let node = nodes.stream(&mut *session).try_next().await?;
@@ -372,7 +378,13 @@ pub async fn migrate_in_session(
         } else {
             vec![]
         };
-        let mut filter = doc! {"created_at":{"$lte":cutoff},"machine":{"$ne":bson::Bson::Null}};
+        let mut filter = doc! {
+            "created_at": {"$lte": cutoff},
+            "machine": {"$ne": bson::Bson::Null},
+            "metadata.provisioning_source": {
+                "$nin": super::node_service::HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice()
+            },
+        };
         if agent.is_nyxbot() {
             filter.insert("user_id", doc! {"$in":owners});
         } else {
@@ -501,7 +513,13 @@ pub async fn new_assignments(
         super::feature_flag_service::personal_flag_enabled(db, actor, CONTEXT_FLAG).await?;
     let mut rows = db
         .collection::<Node>(NODES)
-        .find(doc! {"_id":{"$in":nodes},"is_active":true})
+        .find(doc! {
+            "_id": {"$in": nodes},
+            "is_active": true,
+            "metadata.provisioning_source": {
+                "$nin": super::node_service::HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice()
+            },
+        })
         .batch_size(100)
         .await?;
     while let Some(node) = rows.try_next().await? {
@@ -562,7 +580,14 @@ async fn legacy_nyxbot_assignments(
             // batched projection never becomes one database lookup per node.
             let ids: Vec<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
             let mut cursor = db.collection::<Node>(NODES)
-                .find(doc! {"_id":{"$in":ids},"is_active":true,"user_id":{"$in":&owners}})
+                .find(doc! {
+                    "_id": {"$in": ids},
+                    "is_active": true,
+                    "user_id": {"$in": &owners},
+                    "metadata.provisioning_source": {
+                        "$nin": super::node_service::HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice()
+                    },
+                })
                 .session(&mut *session).await?;
             let live_nodes: Vec<Node> = crate::db::read_documents(&mut cursor, session).await?;
             let compatibility = compatibility_capabilities(&db,&actor,&live_nodes,session).await?;
@@ -595,7 +620,9 @@ async fn legacy_nyxbot_assignments(
 
 pub async fn assignment(db: &Database, chat: &ChatAuthority, node: &Node) -> AppResult<Assignment> {
     super::machine_service::caller(chat)?;
-    super::remote_machine_manager::require_execution(db, node).await?;
+    if super::node_service::is_retired_hosted_node(node) {
+        return Err(refused());
+    }
     let agent = super::org_agent_service::chat_agent(db, chat).await?;
     if agent.destroyed_at.is_some()
         || (agent.user_id != chat.user_id && node.user_id != agent.user_id)
@@ -951,6 +978,7 @@ pub async fn configure(
     let agent = super::assistant_team_service::maintained_agent(db, actor, agent_id).await?;
     let node = super::node_service::get_node_by_id(db, node_id)
         .await?
+        .filter(|node| !super::node_service::is_retired_hosted_node(node))
         .ok_or_else(refused)?;
     if !super::org_service::resolve_owner_access(db, actor, &node.user_id)
         .await?
@@ -1119,9 +1147,8 @@ pub fn admit<'a>(
         let authority = session.start_transaction().and_run2(async move |session| {
         let result=Box::pin(async {
             let mut lease = lease.clone();
-            let runtime = super::remote_machine_runtime::fence_execution_in_session(&db, &node, session).await?;
-            if let Some(cutoff) = runtime.funding_cutoff {
-                lease.authority.expires_at_ms = lease.authority.expires_at_ms.min(cutoff.timestamp_millis());
+            if super::node_service::is_retired_hosted_node(&node) {
+                return Err(refused());
             }
             if lease.authority.expires_at_ms <= Utc::now().timestamp_millis() { return Err(refused()); }
             let capacity=db.collection::<Document>(NODES).update_one(doc!{"_id":&lease.node_id,"is_active":true,"machine.runtime_id":&lease.authority.runtime_id},doc!{"$inc":{"machine_authority_admission_fence":1}}).session(&mut *session).await?;
@@ -1239,18 +1266,11 @@ pub(super) async fn renew_one(state: &crate::AppState, mut lease: model::Lease) 
         .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             let result = Box::pin(async {
-                let mut lease = reservation.clone();
+                let lease = reservation.clone();
                 #[cfg(test)]
                 super::machine_access_tests::renewal_snapshot_loaded(&db, &lease, session).await?;
-                // Recheck managed lifecycle/Billing and both live fences in
-                // every attempt, including after a transient snapshot conflict.
-                let runtime = super::remote_machine_runtime::fence_execution_in_session(
-                    &db, &node_tx, session,
-                )
-                .await?;
-                if let Some(cutoff) = runtime.funding_cutoff {
-                    lease.authority.expires_at_ms =
-                        lease.authority.expires_at_ms.min(cutoff.timestamp_millis());
+                if super::node_service::is_retired_hosted_node(&node_tx) {
+                    return Err(refused());
                 }
                 if lease.authority.expires_at_ms <= Utc::now().timestamp_millis() {
                     return Err(refused());

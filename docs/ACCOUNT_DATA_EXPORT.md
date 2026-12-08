@@ -372,7 +372,7 @@ They intentionally omit unknown fields during round-trip validation.
 | `assistant_service_execution` | `assistant_service_execution::check_inner/attach_org_offer`: acknowledgement-to-execution binding envelope. |
 | `encrypted_record_migration_findings` | `encrypted_record_migration::advance`: keyed diagnostic document, excluded from export. |
 | `encrypted_record_migration_runs` | `encrypted_record_migration::start`: migration coordination document, excluded from export. |
-| `machine_orphan_inventory` | `remote_machine_events::record_investigation`: diagnostic resource investigation document. |
+| `machine_orphan_inventory` | Retained read-only diagnostic investigation document (no active writer; historical rows remain exportable). |
 | `platform_guide_selections` | `platform_setup_service::guide_select_current`: binding/generation selection counter. |
 | `platform_native_replies` | `platform_binding_service::admit_native_reply_in_session`: provider reply deduplication document. |
 | `platform_personal_decision_spacing` | `platform_link_intent_service::admit_decision`: per-person timestamp counter. |

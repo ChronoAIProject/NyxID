@@ -1050,14 +1050,13 @@ wallet generation and plan epoch again; intervening invalidation publishes
 `provider_retry_pending` with no certified fingerprint, including periodic Ready
 verification. A concurrent human revision or hold retains precedence.
 New wallet-funded reservations require current canonical version/country/customer
-and the verified effective-tax fingerprint. Ordinary, managed, public, pool,
-Sandbox and machine funding all check after allowance/grant allocation; a zero
-wallet share remains eligible during provider failure. Machine funds estimates
-with a positive wallet share and `/billing/bill` quotes fail closed while
-unresolved. Quotes and positive-wallet machine estimates read readiness,
-canonical buyer details and the matching tax snapshot in one database snapshot
-transaction, reject expired or invalidated tax rows, and compute from that exact
-certified snapshot. Previously admitted work settles from its stored tax snapshot.
+and the verified effective-tax fingerprint. Ordinary, managed, public, pool and
+Sandbox funding all check after allowance/grant allocation; a zero wallet share
+remains eligible during provider failure. `/billing/bill` quotes fail closed while
+unresolved; they read readiness, canonical buyer details and the matching tax
+snapshot in one database snapshot transaction, reject expired or invalidated tax
+rows, and compute from that exact certified snapshot. Previously admitted work
+settles from its stored tax snapshot.
 
 The bounded sweep evaluates at most 64 owners within 20 seconds. Status-equality
 queries prioritize pending evaluations and provider retries, then discover

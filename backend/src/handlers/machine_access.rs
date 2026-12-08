@@ -60,9 +60,22 @@ pub async fn options(
     };
     use futures::TryStreamExt;
     use mongodb::bson::doc;
-    let nodes:Vec<crate::models::node::Node>=state.db.collection(crate::models::node::COLLECTION_NAME)
-        .find(doc!{"user_id":{"$in":owners},"is_active":true,"machine":{"$ne":mongodb::bson::Bson::Null}})
-        .sort(doc!{"name":1,"_id":1}).limit(500).await?.try_collect().await?;
+    let nodes: Vec<crate::models::node::Node> = state
+        .db
+        .collection(crate::models::node::COLLECTION_NAME)
+        .find(doc! {
+            "user_id": {"$in": owners},
+            "is_active": true,
+            "machine": {"$ne": mongodb::bson::Bson::Null},
+            "metadata.provisioning_source": {
+                "$nin": crate::services::node_service::HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice()
+            },
+        })
+        .sort(doc! {"name": 1, "_id": 1})
+        .limit(500)
+        .await?
+        .try_collect()
+        .await?;
     let node_ids = nodes.iter().map(|node| node.id.clone()).collect::<Vec<_>>();
     let pending = access::revocation_status(&state.db, &agent.id, &node_ids).await?;
     Ok(nodes

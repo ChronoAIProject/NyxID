@@ -40,9 +40,7 @@ const WALLET_ADMISSION_BUSY: &str = "Purchased credit settlement is completing; 
 
 mod machine;
 pub use machine::{
-    MachineFundingCandidates, RuntimeFundingCandidates, prepare_machine_window_funding,
-    prepare_sandbox_window_funding, reserve_machine_window_in_session,
-    reserve_runtime_window_in_session,
+    RuntimeFundingCandidates, prepare_sandbox_window_funding, reserve_runtime_window_in_session,
 };
 
 /// Pool admission has a cancellation deadline. Commit every funding hold and

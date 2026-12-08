@@ -85,7 +85,7 @@ struct MigrationRun {
     started_at: bson::DateTime,
 }
 
-/// remote_machine_events::record_investigation writes untyped resource investigation metadata.
+/// Retained historical resource investigation metadata from hosted Remote Machines.
 #[derive(serde::Deserialize, Serialize)]
 struct MachineOrphan {
     owner_id: String,

@@ -36,7 +36,6 @@ pub const BILLING_SECTIONS: &[&str] = &[
     "billing/topup",
     "billing/benefits",
     "billing/bill",
-    "billing/machines",
     "billing/activity",
     "usage",
     "usage/charts",
