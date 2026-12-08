@@ -14,6 +14,8 @@ pub(crate) struct LiveBrowser {
     pub private: String,
     cookie: String,
     tasks: Vec<JoinHandle<()>>,
+    pub delay_history: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub history_captured: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl Drop for LiveBrowser {
     fn drop(&mut self) {
@@ -51,12 +53,41 @@ impl LiveBrowser {
             .await
             .unwrap();
         let (public, private) = crate::routes::build_router_with_state(state.clone());
+        let delay_history = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let history_captured = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut tasks = Vec::new();
         let mut urls = Vec::new();
-        for router in [public, private] {
-            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for (index, router) in [public, private].into_iter().enumerate() {
+            let port = if index == 1 {
+                std::env::var("WS14_PRIVATE_PORT").unwrap_or_else(|_| "0".into())
+            } else {
+                "0".into()
+            };
+            let socket = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
+                .await
+                .unwrap();
             urls.push(format!("http://{}", socket.local_addr().unwrap()));
-            let router = router.with_state(state.clone());
+            let delay = delay_history.clone();
+            let captured = history_captured.clone();
+            let router = router
+                .with_state(state.clone())
+                .layer(axum::middleware::from_fn(
+                    move |request: axum::extract::Request, next: axum::middleware::Next| {
+                        let delay = delay.clone();
+                        let captured = captured.clone();
+                        async move {
+                            let history = request.method() == http::Method::GET
+                                && request.uri().path().contains("/conversations/nyxa-")
+                                && !request.uri().path().ends_with("/live");
+                            let response = next.run(request).await;
+                            if history && delay.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                captured.store(true, std::sync::atomic::Ordering::SeqCst);
+                                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                            }
+                            response
+                        }
+                    },
+                ));
             tasks.push(tokio::spawn(async move {
                 axum::serve(
                     socket,
@@ -71,6 +102,8 @@ impl LiveBrowser {
             private: urls[1].clone(),
             cookie,
             tasks,
+            delay_history,
+            history_captured,
         }
     }
     pub async fn human_post(&self, path: &str, body: &Value) -> Value {
@@ -99,11 +132,16 @@ impl LiveBrowser {
             .map(PathBuf::from)
             .expect("WS14_EVIDENCE_DIR names this issue's isolated evidence directory");
         std::fs::create_dir_all(&evidence).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = std::env::var("WS14_VITE_PORT")
+            .ok()
+            .map(|value| value.parse::<u16>().unwrap())
+            .unwrap_or_else(|| {
+                std::net::TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port()
+            });
         assert!(![3000, 4611].contains(&port));
         let base = format!("http://127.0.0.1:{port}");
         let log = std::fs::File::create(evidence.join(format!("{case}-vite.log"))).unwrap();

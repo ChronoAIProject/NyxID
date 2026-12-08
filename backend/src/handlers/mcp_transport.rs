@@ -5357,7 +5357,7 @@ async fn authorize_mcp_operation(
 }
 
 /// Public MCP result text must never include internal database/crypto details.
-fn approval_wait_error(context: &str, error: AppError) -> String {
+fn approval_wait_error(context: &str, error: crate::errors::AppError) -> String {
     format!("{context}{}", error.public_message())
 }
 

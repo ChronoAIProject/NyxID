@@ -3,6 +3,10 @@ use crate::errors::AppResult;
 
 /// Protected requests must be buffered so the guard can bind their exact bytes.
 #[async_trait::async_trait]
+#[expect(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub(crate) trait ServiceDispatchGuard: Send + Sync {
     /// Each physical send must have its own durable dispatch record.
     fn requires_single_attempt(&self) -> bool {

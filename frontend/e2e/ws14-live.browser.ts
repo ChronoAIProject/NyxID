@@ -50,6 +50,10 @@ try {
     // A separate legacy service approval is raised by the continued model call.
     const approveWrite = page.getByRole("main").getByRole("button", { name: "Approve", exact: true });
     await expect(approveWrite).toHaveCount(1, { timeout: 30_000 });
+    const writeCard = page.locator("section").filter({ has: approveWrite }).last();
+    await expect(writeCard.locator("details")).toHaveCount(1);
+    await expect(writeCard.locator("details")).not.toHaveAttribute("open", "");
+    await expect(writeCard.getByRole("heading")).toContainText(/spreadsheet|values|Sheets/i);
     await approveWrite.click();
     await expect(page.getByText("Acceptance!A1 independently reads 42", { exact: true })).toBeVisible({ timeout: 45_000 });
     await expect(page.getByRole("main").getByRole("button", { name: /^(Allow|Deny|Approve(?: and send)?|Reject)$/ })).toHaveCount(0);
@@ -76,7 +80,7 @@ try {
     });
     for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }]) {
       await page.setViewportSize(viewport);
-      await openJourneyPage("/approvals/history", page.locator("p:visible").filter({ hasText: /^Decide in the original owner chat$/ }).first());
+      await openJourneyPage("/approvals/history", page.getByText("Decide in the original owner chat", { exact: true }).first());
       const exactReview = page.locator(`a[href*="card=${info.request}"]:visible`).filter({ hasText: "Review" }).first();
       await expect(exactReview).toBeVisible();
       await expect(exactReview).toHaveAttribute("href", info.reviewPath);
@@ -90,6 +94,50 @@ try {
     }
     expect(decisionRequests).toEqual([]);
     Object.assign(evidence, { viewports: ["1280x900", "390x844"], exactReviewPath: info.reviewPath, interactiveWebDecisions: 0, webDecisionPosts: decisionRequests.length });
+  } else if (info.case === "fallback-settlement") {
+    const approvals = await context.newPage();
+    await openJourneyPage(`/assistant?c=${info.specialist}&card=${info.request}`, page.getByText("Decide in the original owner chat").first());
+    await approvals.goto(`${info.base}/assistant/approvals`);
+    await expect(approvals.getByText("Decide in the original owner chat").first()).toBeVisible({ timeout: 30_000 });
+    // An independent real SSE reader records bytes without intercepting the
+    // app's own connection or its history/list refreshes.
+    await page.evaluate(() => {
+      const observed = window as typeof window & { ws14Events?: string[] };
+      observed.ws14Events = [];
+      void (async () => {
+        const response = await fetch("/api/v1/assistant/nyxagent/live");
+        const reader = response.body!.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          buffer += decoder.decode(chunk.value, { stream: true });
+          let boundary: number;
+          while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+            const frame = buffer.slice(0, boundary); buffer = buffer.slice(boundary + 2);
+            for (const line of frame.split("\n")) if (line.startsWith("data:")) observed.ws14Events!.push(line.slice(5).trim());
+          }
+        }
+      })();
+    });
+    const observedEvents = () => page.evaluate(() => (window as typeof window & { ws14Events: string[] }).ws14Events);
+    await expect.poll(async () => (await observedEvents()).some((data) => JSON.parse(data).type === "ready")).toBe(true);
+    await fs.writeFile(path.join(info.evidence, "fallback-mounted"), "mounted");
+    await expect.poll(async () => fs.access(path.join(info.evidence, "fallback-armed")).then(() => true, () => false)).toBe(true);
+    await page.bringToFront();
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await expect(page.getByRole("main").getByRole("button", { name: "Deny", exact: true })).toHaveCount(1, { timeout: 20_000 });
+    await expect(approvals.getByRole("button", { name: "Deny", exact: true })).toHaveCount(1, { timeout: 20_000 });
+    await expect.poll(async () => (await observedEvents()).some((data) => JSON.parse(data).type === "approvals")).toBe(true);
+    const events = await observedEvents();
+    expect(events.filter((data) => JSON.parse(data).type === "approvals").every((data) => Object.keys(JSON.parse(data)).join() === "type")).toBe(true);
+    await page.getByRole("main").getByRole("button", { name: "Deny", exact: true }).click();
+    await expect(page.getByRole("status").filter({ hasText: "Request denied" }).first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole("main").getByRole("button", { name: "Deny", exact: true })).toHaveCount(0);
+    await page.screenshot({ path: path.join(info.evidence, "fallback-terminal-receipt.png"), fullPage: true });
+    Object.assign(evidence, { fallbackWithoutReload: true, slowHistoryResponse: true, metadataOnlyApprovals: true, terminalReceipt: true, sseEvents: events });
+    await approvals.close();
   } else throw new Error(`Unknown live browser case ${info.case}`);
   evidence.requests = requests;
   evidence.success = true;

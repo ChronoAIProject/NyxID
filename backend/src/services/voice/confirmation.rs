@@ -147,6 +147,10 @@ pub enum Decision {
     Unclear,
 }
 #[async_trait::async_trait]
+#[expect(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait Classifier: Send + Sync {
     async fn classify(&self, summary: &str, utterance: &str) -> AppResult<Decision>;
 }

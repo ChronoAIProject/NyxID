@@ -38,6 +38,10 @@ pub struct VerifiedBootstrapTicket {
 }
 
 #[async_trait::async_trait]
+#[expect(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait BootstrapTicketVerifier: Send + Sync {
     async fn verify(&self, ticket: &Value, binding: &Binding)
     -> AppResult<VerifiedBootstrapTicket>;

@@ -138,6 +138,10 @@ pub enum LagoProfileSyncOutcome {
 }
 
 #[async_trait]
+#[expect(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait LagoApi: Send + Sync {
     fn credit_period_config(&self) -> Option<&external_purchases::CreditPeriodConfig> {
         None

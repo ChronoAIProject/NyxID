@@ -2448,8 +2448,8 @@ impl Runtime {
             .ok_or_else(|| failure(FileFailure::new("worker_output_invalid")))?;
         let (output, status) = collect_file_worker(&mut child, stdout)
             .await
-            .map_err(&failure)?;
-        if let Some(result) = worker_exit_outcome(&output, &status).map_err(&failure)? {
+            .map_err(failure)?;
+        if let Some(result) = worker_exit_outcome(&output, &status).map_err(failure)? {
             // A successful response proves that execute_file reached its
             // commit and serialized the result. Preserve that result even
             // if teardown returned a non-zero status (for example, a

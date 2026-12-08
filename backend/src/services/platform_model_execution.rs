@@ -133,6 +133,10 @@ impl Plan {
 
 /// Implemented at the HTTP boundary. No token material enters the route planner.
 #[async_trait]
+#[expect(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub(crate) trait Authority: Send + Sync {
     async fn check(&self, plan: &Plan) -> AppResult<()>;
     async fn before_send(&self) -> AppResult<()> {

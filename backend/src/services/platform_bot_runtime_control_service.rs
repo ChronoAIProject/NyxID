@@ -20,6 +20,10 @@ use mongodb::{
 };
 
 #[async_trait]
+#[expect(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait PublicControlReadiness: Send + Sync {
     async fn probe(
         &self,

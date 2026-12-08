@@ -50,6 +50,10 @@ impl EchoReference {
 }
 
 #[async_trait::async_trait]
+#[expect(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait Classifier: Send + Sync {
     async fn meaningful(&self, text: &str) -> bool;
 }
