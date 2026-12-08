@@ -1,5 +1,6 @@
-"""Run the actual build scripts with plain Cargo in disposable Git layouts."""
+"""Exercise local Cargo aliases and build scripts in disposable workspaces."""
 
+import json
 import os
 from pathlib import Path
 import shlex
@@ -234,6 +235,70 @@ class GitBuildScriptsTests(unittest.TestCase):
         developer = subprocess.check_output(["xcode-select", "-p"], text=True).strip()
         self.assertEqual(build(extra={"DEVELOPER_DIR": developer}), (stamp, True))
         self.assertEqual(build(extra={"DEVELOPER_DIR": developer}), (stamp, False))
+
+
+class LocalCargoAliasTests(unittest.TestCase):
+    @requires_rust()
+    def test_target_selection_argument_forwarding_and_fresh_builds(self):
+        with tempfile.TemporaryDirectory(prefix="local cargo aliases ") as tmp:
+            root = Path(tmp)
+            (root / ".cargo").mkdir()
+            shutil.copyfile(ROOT / ".cargo/config.toml", root / ".cargo/config.toml")
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers=["backend","cli","unrelated"]\nresolver="3"\n'
+            )
+            for directory, package, binary in (
+                ("backend", "nyxid", "nyxid-server"),
+                ("cli", "nyxid-cli", "nyxid"),
+                ("unrelated", "unrelated", "unrelated"),
+            ):
+                source = root / directory / "src"
+                source.mkdir(parents=True)
+                (source.parent / "Cargo.toml").write_text(
+                    f'[package]\nname="{package}"\nversion="0.1.0"\nedition="2024"\n'
+                    f'[[bin]]\nname="{binary}"\npath="src/main.rs"\n'
+                    '[features]\nlocal-probe=[]\n'
+                )
+                (source / "main.rs").write_text(
+                    'compile_error!("unrelated member must not compile");\n'
+                    if directory == "unrelated" else
+                    'fn main() { println!("{}:{}", cfg!(feature = "local-probe"), '
+                    'std::env::args().skip(1).collect::<Vec<_>>().join("|")); }\n'
+                )
+                if directory != "unrelated":
+                    (source / "bin").mkdir()
+                    (source / "bin/unselected.rs").write_text(
+                        'compile_error!("unselected binary must not compile");\n'
+                    )
+            env = {**rust_environment(), "CARGO_HOME": str(root / "cargo-home"),
+                   "CARGO_TARGET_DIR": str(root / "target"), "CARGO_TERM_COLOR": "never"}
+            for name in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_ENCODED_RUSTFLAGS"):
+                env.pop(name, None)
+
+            def cargo(*args):
+                result = subprocess.run(rust_command("cargo", *args), cwd=root, env=env,
+                                        capture_output=True, text=True, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return result
+
+            def artifacts(result):
+                return [event for line in result.stdout.splitlines()
+                        if (event := json.loads(line)).get("reason") == "compiler-artifact"]
+
+            cargo("generate-lockfile", "--offline")
+            lock = (root / "Cargo.lock").read_bytes()
+            for target, binary in (("server", "nyxid-server"), ("cli", "nyxid")):
+                with self.subTest(target=target):
+                    for action in ("check", "build"):
+                        events = artifacts(cargo(f"{action}-{target}", "--message-format=json"))
+                        self.assertEqual([event["target"]["name"] for event in events], [binary])
+                    repeated = artifacts(cargo(f"build-{target}", "--message-format=json"))
+                    self.assertTrue(repeated)
+                    self.assertTrue(all(event["fresh"] for event in repeated))
+                    result = cargo(f"run-{target}", "--features", "local-probe",
+                                   "--", "argument with spaces", "--help")
+                    self.assertEqual(result.stdout.strip(), "true:argument with spaces|--help")
+            self.assertEqual((root / "Cargo.lock").read_bytes(), lock)
 
 
 if __name__ == "__main__":

@@ -53,7 +53,7 @@ openssl rand -hex 32  # Paste output as ENCRYPTION_KEY in .env
 docker compose up -d
 
 # Start the backend (auto-generates RSA keys in dev mode)
-cargo run
+cargo run-server
 
 # In a separate terminal, start the frontend
 cd frontend && npm install && npm run dev
@@ -100,6 +100,47 @@ For a follow-up to an open PR, fetch the PR branch and start the new worktree
 at its latest commit. After the PR lands, start follow-ups from the updated
 `origin/dev`. Check the diff against the handoff commit before testing so the
 review covers just the intended addition.
+
+### Local Rust iteration
+
+Run these Cargo aliases from the repository root:
+
+| Task | Backend | CLI / node agent |
+| --- | --- | --- |
+| Check types and borrows without generating an executable | `cargo check-server` | `cargo check-cli` |
+| Build an executable for local use | `cargo build-server` | `cargo build-cli` |
+| Build if needed and run | `cargo run-server` | `cargo run-cli -- --help` |
+
+The aliases select `nyxid` / `nyxid-server` or `nyxid-cli` / `nyxid` explicitly
+and pass `--locked`. Bare `cargo build` at the virtual workspace root selects
+all workspace members. Start with the relevant check command and build only
+when an executable is needed. Ordinary Cargo options still work, for example
+`cargo check-server --features gcp-kms` and `cargo build-cli --timings`.
+Application arguments follow `--`, as in `cargo run-cli -- node --help`.
+
+Within one task, run heavyweight Cargo checks, tests and builds sequentially
+using the same target directory. Concurrent invocations share Cargo locks;
+opening another target directory to bypass that wait recompiles dependencies
+and adds memory/disk pressure. Keep independent worktrees isolated, reuse each
+active task's existing target, and avoid `cargo clean` during normal iteration.
+For disk cleanup, prefer completed tasks' owned targets after their compilers
+and running binaries have stopped. Keep the toolchain, features and compiler
+flags consistent between iterations so Cargo can reuse compatible artifacts.
+
+The aliases inherit local Cargo settings; they do not set profiles, job counts,
+features, toolchains or target directories. If local configuration disables
+incremental compilation, `CARGO_INCREMENTAL=1 cargo build-cli --timings` is an
+opt-in experiment for repeated small CLI edits. Measure a cold build, an unchanged
+repeat and a representative source edit before retaining it: the first build
+creates the graph, which costs disk and memory. Backend test graphs have
+[measured tradeoffs](docs/CI_PERFORMANCE.md#eight-commit-incremental-replay), so
+turning incremental on globally is not a universal speed fix. Likewise,
+`CARGO_PROFILE_DEV_DEBUG=0 cargo build-server --timings` trades debug information
+for potentially cheaper builds; keep the setting consistent if chosen.
+
+These shortcuts do not replace the full test, all-targets Clippy, KMS, coverage
+or release gates described below. They reduce unnecessary local work, not the
+compiler cost of a required full backend build; no fixed speedup is promised.
 
 ### Branch Naming
 

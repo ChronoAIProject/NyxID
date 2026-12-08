@@ -727,10 +727,14 @@ SMTP_HOST / SMTP_PORT / SMTP_USERNAME / SMTP_PASSWORD / SMTP_FROM_ADDRESS
 
 ## Available Commands
 
+For target selection, sequential local checks and cache retention, follow
+[Local Rust iteration](CONTRIBUTING.md#local-rust-iteration).
+
 ```bash
 # CLI (from project root; end users install prebuilt release binaries, cargo install is for dev)
 source "$HOME/.cargo/env" 2>/dev/null   # Ensure cargo is available
-cargo build -p nyxid-cli                # Build CLI binary (includes node subcommand)
+cargo check-cli                         # Fast CLI type/borrow check
+cargo build-cli                         # Build CLI binary (includes node subcommand)
 cargo test -p nyxid-cli                 # CLI tests (includes node agent tests)
 cargo install --path cli                # Install as `nyxid`
 nyxid session refresh                   # Renew the saved session now (rotates the refresh token); exit 3 = must `nyxid login`, 4 = retry later
@@ -740,9 +744,10 @@ nyxid login --callback                  # Full account session via local callbac
 nyxid login -c                          # --clipboard copies only the user code; JSON/no-wait modes skip clipboard/browser
 
 # Backend (from project root)
-cargo build [--features aws-kms,gcp-kms]   # Feature-gated KMS providers
-cargo test [--all-features]
-cargo run                               # Start backend (port 3001)
+cargo check-server                      # Fast backend type/borrow check
+cargo build-server [--features aws-kms,gcp-kms] # Feature-gated KMS providers
+cargo test -p nyxid [--all-features]
+cargo run-server                        # Start backend (port 3001)
 
 # Node agent
 nyxid node register --token nyx_nreg_... --url ws://localhost:3001/api/v1/nodes/ws

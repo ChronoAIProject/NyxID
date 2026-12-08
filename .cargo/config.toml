@@ -1,0 +1,9 @@
+# Local iteration: check first; build or run only the binary being changed.
+# Keep profiles, features, toolchains and target directories under caller control.
+[alias]
+check-server = ["check", "--locked", "-p", "nyxid", "--bin", "nyxid-server"]
+build-server = ["build", "--locked", "-p", "nyxid", "--bin", "nyxid-server"]
+run-server = ["run", "--locked", "-p", "nyxid", "--bin", "nyxid-server"]
+check-cli = ["check", "--locked", "-p", "nyxid-cli", "--bin", "nyxid"]
+build-cli = ["build", "--locked", "-p", "nyxid-cli", "--bin", "nyxid"]
+run-cli = ["run", "--locked", "-p", "nyxid-cli", "--bin", "nyxid"]
