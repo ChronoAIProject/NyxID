@@ -381,6 +381,7 @@
   "NyxBot and specialist access uses the existing Agent assignment policy. It remains bound to an owner turn; guests cannot use this machine. A grant does not bypass a paused runtime or funding requirement.": "NyxBot 和专属智能体的访问遵循现有的智能体分配策略，并始终绑定到所有者的轮次；访客不能使用这台机器。授权不会绕过已暂停的运行环境或资金要求。",
   "NyxBot has owner machine membership. Its capability policy and the live owner-turn gate still apply.": "NyxBot 拥有所有者的机器成员身份。其能力策略和实时的所有者轮次关卡仍然适用。",
   "NyxBot whole-JSON argument limit:": "NyxBot 整体 JSON 参数限制：",
+  "NyxID creates and runs this machine for you.": "NyxID 会为你创建并运行这台机器。",
   "NyxID creates and runs this machine for you. Review the workspace and billing terms below.": "NyxID 会为你创建并运行这台机器。请查看下方的工作区和计费条款。",
   "NyxID hosted": "NyxID 托管",
   "NyxID hosted machine configuration": "NyxID 托管机器配置",

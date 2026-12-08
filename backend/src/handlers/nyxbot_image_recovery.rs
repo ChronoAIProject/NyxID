@@ -75,15 +75,29 @@ async fn target_with(
                 .ok_or_else(preparation::lost)?;
             let d = event.delivery.as_ref().ok_or_else(preparation::lost)?;
             if event.conversation_id.as_deref() != Some(route.conversation_id.as_str())
-                || event.turn_id.as_deref() != Some(route.turn_id.as_str())
                 || crate::services::org_channel_service::event_actor(&event) != owner
                 || d.state == "refused"
             {
                 return Err(preparation::lost());
             }
-            bot::late_delivery::eligible_with(state, &event, d, &conversation, checked)
+            if event.turn_id.as_deref() == Some(route.turn_id.as_str()) {
+                bot::late_delivery::eligible_with(state, &event, d, &conversation, checked)
+                    .await?
+                    .ok_or_else(preparation::lost)?
+            } else if d.execution_source_bound {
+                crate::services::execution_permission_channel::deliveries::validate_image_target(
+                    &state.db,
+                    owner,
+                    &route.conversation_id,
+                    &route.turn_id,
+                    event_id,
+                    checked,
+                )
                 .await?
                 .ok_or_else(preparation::lost)?
+            } else {
+                return Err(preparation::lost());
+            }
         }
         Source::Supplemental { origin } => {
             if origin.thread.is_some() {

@@ -7,6 +7,7 @@ export const cmaSandboxSchema = z.object({
   cma_sandbox_id: z.string().nullable(),
   generation: z.number().int().positive(),
   occupies_account_slot: z.boolean(),
+  created_via: z.enum(["nyxid", "cma"]).optional().default("nyxid"),
   cancel_creation_available: z.boolean().optional().default(false),
   admission_state: z.enum([
     "reserved",

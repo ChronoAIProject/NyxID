@@ -5,8 +5,9 @@ Contract version: 1. This guide explains operation; current authorization and ba
 Use CMA when it helps the task. Decide whether to reuse an existing CMA Agent,
 create a new Agent, or use other tools. Each account may have at most one
 non-retired Sandbox created through this NyxID instance. That Sandbox may contain
-several Agents. External CMA Sandboxes do not use this allocation and are not
-imported into NyxID management. CMA's own quotas still apply independently.
+several Agents. Personal Sandboxes created directly at CMA are linked to your
+personal NyxID account without consuming this NyxID creation allocation. CMA's
+own quotas still apply independently.
 
 For a short video made from supplied images and captions, check the available
 tools and relevant skills attached to this agent or provided by NyxID. A question
@@ -26,34 +27,30 @@ download-only result accurately. End the review request at private delivery.
 Report the failed step and missing tool or access. For delivery failure, keep the
 Agent, Response and file path so you can retry the download without rendering again.
 
-A pre-existing personal Sandbox can still be used through the CMA proxy when
-CMA's authenticated detail read proves that you own it and that its creation
-predates this deployment's fixed tracking cutoff. You can create Agents in it
-by Sandbox or Workspace ID, run tasks, write files, send task controls, create
-Workspaces, pause, revive, or delete it through the supported CMA operations.
-NyxID does not adopt it: it and its Agents are absent from NyxBot's managed list,
-Sandbox pages and Desktop management, and it occupies no NyxID slot. The owner's
-one tracked Sandbox remains available independently. A missing or unverifiable
-creation date, different/shared owner, or creation at or after the cutoff does
-not qualify.
+A personal Sandbox created directly at CMA works through NyxBot and the CMA
+proxy whenever CMA's authenticated read on the active catalog deployment proves
+that you personally own it (not shared, foreign, or organization-owned). You can
+create Agents in it by Sandbox or Workspace ID, run Responses v2 tasks, save
+attachments with `nyxid__cma_save_attachment`, write files, send task controls,
+create Workspaces, view execution and shared desktop, and pause, revive, or
+delete it through supported CMA operations. It occupies no NyxID creation slot,
+so your one NyxID-created Sandbox remains available independently. Manage
+directly created Sandboxes in CMA rather than through NyxID's tracked-only
+Sandbox management mutations. Foreign, shared, and organization Sandboxes remain
+inaccessible.
 
-NyxID fixes the cutoff once at startup: the earliest retained NyxID Sandbox
-creation record, or MongoDB's time at the marker write if no such record exists.
-No operator setup is needed, and later restarts or deletions do not move it.
-The earliest record is only an upper bound on when tracking began: an external
-Sandbox created before that record can qualify; without retained records, that
-window extends to the marker write.
+Using a linked CMA Sandbox follows the same per-owner CMA runtime billing rules
+as a NyxID-created Sandbox. Its own personal owner pays at the existing Sandbox
+rate card; existing billing eligibility, quote, funding and renewal rules apply,
+and retained disk can remain billable while paused. NyxID proxy/model usage
+keeps its usual billing. Forwarding may return a queued CMA receipt while
+provisioning is still waiting for funding; it does not promise that the Agent or
+task has completed.
 
-Using a pre-existing Sandbox can enroll it in normal runtime billing when CMA
-next needs funding. Its own personal owner pays at the existing Sandbox rate
-card, starting only with the first funded window after reuse; earlier runtime
-is not charged retroactively. Existing billing eligibility, quote, funding and
-renewal rules still apply, and retained disk can remain billable while paused.
-NyxID proxy/model usage keeps its usual billing. Forwarding may return a queued
-CMA receipt while provisioning is still waiting for funding; it does not promise
-that the Agent or task has completed.
-
-Use nyxid__list_cma_resources to inspect the NyxID-created environment and its Agents.
+Use `nyxid__list_cma_resources` to inspect both your NyxID-created Sandbox
+(`created_via: "nyxid"`) and active personal Sandboxes linked from CMA
+(`created_via: "cma"`), along with their live Agents (each tagged with
+`created_via`).
 Match a user-named Agent to its returned label and agent_id. Different Agents in
 one Sandbox have independent state; never transfer a sibling's status or approval.
 last_known_response_id is a previously observed Response for that Agent, including

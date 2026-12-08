@@ -840,10 +840,14 @@ closed purpose, egress, outcome, reason and anchor class (`event_source`,
 turn/event/conversation IDs. They omit text, inbound references, tokens and
 binding digests.
 
-Tool images precede text on every channel reply path. The settled message is the
+Tool images precede text on every channel reply path, including channel-originated
+approval continuations delivered through `execution_permission_deliveries` (see
+`docs/EXECUTION_PERMISSIONS.md`). The settled message is the
 source of image metadata; stale conversation snapshots do not decide the list.
 Per-destination MongoDB image claims are taken inside the existing text claim for
-direct/late replies, gateway streams and automation results. Event-turn sends
+direct/late replies, gateway streams, automation results and channel continuation
+receipts (`nyxbot_image_deliveries_v2` with live receipt-authority checks and
+`chat_delivery: false` captures kept in the app). Event-turn sends
 retain their image claims and image-before-text preparation, then acquire the
 supplemental text claim described above. A crash after images and before text
 can leave images without text. Claimed text is not replayed. An attachment claimed by a new writer
@@ -1264,7 +1268,12 @@ counts as failed. The result reports `text: sent|failed|unknown|cancelled` and
 per-image counts (`sent_now`, `previously_delivered`, `failed`, `skipped`,
 `unknown`, `in_progress_or_unknown`, `cancelled`); its failure line covers only
 this call's attempts. Tool-image notes mention `include_images` when the turn's
-images would not otherwise reach a chat the agent posts to. Guests cannot post.
+images would not otherwise reach a chat the agent posts to (channel-originated
+approval continuations resolve to their original chat destination and omit that
+hint). Only NyxBot and shared agents receive `nyxid__list_channel_chats`;
+specialists see a tailored `nyxid__post_to_chat` description that does not name
+`nyxid__list_channel_chats` and directs them to use a `chat_id` supplied by the
+user or in their task instructions. Guests cannot post.
 
 Chat destinations add a bounded turn-only length note using the delivery
 planner's platform budget (Telegram 4,096 UTF-16 code units; Discord 2,000).

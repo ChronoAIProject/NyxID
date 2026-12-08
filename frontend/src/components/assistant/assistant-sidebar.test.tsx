@@ -11,7 +11,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AnchorHTMLAttributes, ReactNode } from "react";
+import { useState, type AnchorHTMLAttributes, type ReactNode } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarRailContext } from "./sidebar-rail-context";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
@@ -1347,6 +1347,45 @@ describe("NyxBot agents in the sidebar", () => {
     expect(screen.getByRole("group", { name: "Threads with NyxBot" })).toBeInTheDocument();
   });
 
+  it("keeps agent buttons and keyboard focus when selection changes, reopening folded threads on return", async () => {
+    const user = userEvent.setup();
+    function SelectableSidebar() {
+      const [selectedAgentId, setSelectedAgentId] = useState("agent-nyxbot");
+      return <TooltipProvider>
+        <AssistantSidebar
+          conversations={[]}
+          activeConversationId={thread.id}
+          onNewChat={vi.fn()}
+          onSelect={vi.fn()}
+          onDelete={vi.fn()}
+          agents={{
+            agents,
+            selectedAgentId,
+            threads: [thread],
+            onSelectAgent: setSelectedAgentId,
+            onNewThread: vi.fn(),
+            onNewAgent: vi.fn(),
+          }}
+        />
+      </TooltipProvider>;
+    }
+    render(<SelectableSidebar />);
+    const nyxbot = screen.getByRole("button", { name: "NyxBot — your personal agent" });
+    const researcher = screen.getByRole("button", { name: /^researcher, specialist/ });
+    await user.click(nyxbot);
+    expect(nyxbot).toHaveAttribute("aria-expanded", "false");
+    researcher.focus();
+    await user.keyboard("{Enter}");
+    expect(researcher).toHaveFocus();
+    expect(researcher).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "NyxBot — your personal agent" })).toBe(nyxbot);
+    nyxbot.focus();
+    await user.keyboard("{Enter}");
+    expect(nyxbot).toHaveFocus();
+    expect(nyxbot).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: /^researcher, specialist/ })).toBe(researcher);
+  });
+
   it("unfolds the selected agent on the home, where no thread is open", async () => {
     const user = userEvent.setup();
     render(
@@ -1372,6 +1411,53 @@ describe("NyxBot agents in the sidebar", () => {
     expect(nyxbot).toHaveAttribute("aria-expanded", "true");
     await user.click(nyxbot);
     expect(nyxbot).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("keeps NyxBot and its avatar mounted when Home resets thread disclosure", async () => {
+    const user = userEvent.setup();
+    const onHome = vi.fn();
+    const rows = Array.from({ length: 7 }, (_, index) => ({
+      ...thread, id: `nyxa-home-${index}`, title: `Home thread ${index}`, channel: null,
+    }));
+    renderAgents({ threads: rows, onHome });
+    const nyxbot = screen.getByRole("button", { name: "NyxBot — your personal agent" });
+    const avatar = nyxbot.querySelector("img");
+    expect(avatar).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Show destroyed (1)" }));
+    expect(screen.getByRole("button", { name: "mailer, specialist, Destroyed" })).toBeVisible();
+    await user.click(nyxbot);
+    expect(nyxbot).toHaveAttribute("aria-expanded", "false");
+    await user.click(screen.getByRole("button", { name: "Home" }));
+    expect(screen.getByRole("button", { name: "NyxBot — your personal agent" })).toBe(nyxbot);
+    expect(nyxbot).toHaveAttribute("aria-expanded", "true");
+    expect(avatar).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "mailer, specialist, Destroyed" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Show 2 more" }));
+    expect(screen.getByRole("button", { name: "Home thread 6" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Home" }));
+    expect(screen.queryByRole("button", { name: "Home thread 6" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show 2 more" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Home" }));
+    expect(screen.getByRole("button", { name: "NyxBot — your personal agent" })).toBe(nyxbot);
+    expect(avatar).toBeInTheDocument();
+    expect(onHome).toHaveBeenCalledTimes(3);
+  });
+
+  it("resets channel thread disclosure on Home without replacing the agent", async () => {
+    const user = userEvent.setup();
+    const chats = Array.from({ length: 6 }, (_, index) => ({
+      ...thread, id: `nyxa-home-channel-${index}`, title: `Channel thread ${index}`,
+      channel: { platform: "telegram", channel_agent_id: "home-channel", bot_label: "Home bot" },
+    }));
+    renderAgents({ threads: chats, onHome: vi.fn() });
+    const nyxbot = screen.getByRole("button", { name: "NyxBot — your personal agent" });
+    await user.click(screen.getByRole("button", { name: "Home bot on Telegram, 6 chats" }));
+    await user.click(screen.getByRole("button", { name: "Show 1 more" }));
+    expect(screen.getByRole("button", { name: "Channel thread 5" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Home" }));
+    expect(screen.getByRole("button", { name: "NyxBot — your personal agent" })).toBe(nyxbot);
+    expect(screen.getByRole("button", { name: "Home bot on Telegram, 6 chats" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: "Channel thread 5" })).not.toBeInTheDocument();
   });
 
   it("keeps destroyed specialists behind a toggle, dimmed", async () => {

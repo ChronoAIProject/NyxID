@@ -607,7 +607,8 @@ pub async fn register_observed_reference(
     Ok(false)
 }
 
-// Watches retain delivery state for untracked parents without adopting them.
+// Watches register Agents in NyxID-created and live-verified personal linked
+// CMA Sandboxes while concealing foreign/shared/org parents without failing.
 // Keep register_live's existing reads and command order for tracked parents.
 pub(super) async fn register_observed_agent(
     db: &mongodb::Database,
@@ -620,12 +621,7 @@ pub(super) async fn register_observed_agent(
         .await
     {
         Ok(reference) => Ok(Some(reference)),
-        Err(crate::errors::AppError::CmaSandboxProvenanceRequired) => Ok(None),
-        Err(crate::errors::AppError::NotFound(message))
-            if message == "Sandbox was not created through NyxID" =>
-        {
-            Ok(None)
-        }
+        Err(error) if super::assistant_cma_sandbox_service::is_missing_creation(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }

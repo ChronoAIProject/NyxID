@@ -1584,3 +1584,217 @@ async fn receipt_bot_recipe_saves_real_lark_operations_and_checks_final_inputs()
     ));
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn operation_scope_http_rejects_unenforced_inputs_with_400_and_keeps_revision() {
+    use crate::models::assistant_agent::AgentGrants;
+    use crate::services::{
+        assistant_authority_tests::{connected, direct_fixture},
+        assistant_team_service as team, key_service,
+    };
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    let f = direct_fixture("op_scope_reject_unenforced_inputs").await;
+    let db = &f.state.db;
+    crate::test_utils::set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+
+    // Custom spec-mounted style connection: zero service_endpoints rows.
+    let service_id = connected(
+        db,
+        &f.owner,
+        "on-prem-cameras",
+        "https://cameras.example.test",
+    )
+    .await;
+
+    // Grant service to specialist (and allow guest access so guest-operations endpoint is eligible).
+    team::set_grants(
+        db,
+        &f.owner,
+        &f.chat.agent_id,
+        team::GrantChange::Add(AgentGrants {
+            service_ids: vec![service_id.clone()],
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    team::set_grants(
+        db,
+        &f.owner,
+        &f.chat.agent_id,
+        team::GrantChange::Guests(std::collections::BTreeMap::from([(
+            service_id.clone(),
+            crate::models::assistant_agent::GuestAccess::Use,
+        )])),
+    )
+    .await
+    .unwrap();
+
+    // Standalone API key granted the same service.
+    let created_key = key_service::create_api_key(
+        db,
+        &f.owner,
+        "camera-key",
+        "proxy",
+        None,
+        None,
+        Some(std::slice::from_ref(&service_id)),
+        None,
+        Some(false),
+        Some(false),
+        Some(true),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let token = crate::crypto::jwt::generate_access_token(
+        &f.state.jwt_keys,
+        &f.state.config,
+        &uuid::Uuid::parse_str(&f.owner).unwrap(),
+        "proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let (_, private) = crate::routes::build_router_with_state(f.state.clone());
+    let app = private.with_state(f.state.clone());
+
+    let put_json = |uri: String, payload: Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(uri)
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let parsed = serde_json::from_slice::<Value>(&body)
+                .unwrap_or(json!({"raw": String::from_utf8_lossy(&body)}));
+            (status, parsed)
+        }
+    };
+
+    let rule_with_inputs = json!({
+        "expected_revision": 0,
+        "rules": [{
+            "method": "GET",
+            "path_template": "/api/{camera}/latest.jpg",
+            "inputs": {
+                "path": {
+                    "camera": {"type": "exact", "value": "front_door"}
+                }
+            }
+        }]
+    });
+    let rule_with_unknown_field = json!({
+        "expected_revision": 0,
+        "rules": [{
+            "method": "GET",
+            "path_template": "/api/{camera}/latest.jpg",
+            "camera_limit": "front_door"
+        }]
+    });
+    let all_ops_with_inputs = json!({
+        "expected_revision": 0,
+        "all_operations": true,
+        "inputs": {
+            "ep-1": {
+                "path": {
+                    "camera": {"type": "exact", "value": "front_door"}
+                }
+            }
+        }
+    });
+
+    // Direct deserialization (used by MCP tools too) must refuse rules[].inputs.
+    assert!(
+        serde_json::from_value::<OperationSelection>(rule_with_inputs.clone()).is_err(),
+        "OperationSelection must never silently drop rules[].inputs"
+    );
+
+    let agent_uri = format!(
+        "/api/v1/assistant/nyxagent/agents/{}/operations/{}",
+        f.chat.agent_id, service_id
+    );
+    let guest_uri = format!(
+        "/api/v1/assistant/nyxagent/agents/{}/guest-operations/{}",
+        f.chat.agent_id, service_id
+    );
+    let key_uri = format!(
+        "/api/v1/api-keys/{}/operations/{}",
+        created_key.id, service_id
+    );
+
+    for (label, uri) in [
+        ("agent", agent_uri.clone()),
+        ("guest", guest_uri.clone()),
+        ("key", key_uri.clone()),
+    ] {
+        for (case, payload) in [
+            ("rule_with_inputs", rule_with_inputs.clone()),
+            ("rule_with_unknown_field", rule_with_unknown_field.clone()),
+            ("all_ops_with_inputs", all_ops_with_inputs.clone()),
+        ] {
+            let (status, body) = put_json(uri.clone(), payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{label}/{case}: unenforced input limit must fail with 400, got {status}: {body}"
+            );
+            let message = body["message"].as_str().unwrap_or_default();
+            assert!(
+                !message.is_empty(),
+                "{label}/{case}: 400 response must explain why: {body}"
+            );
+        }
+    }
+
+    // Confirm revisions did NOT advance and no scope was stored.
+    let agent = team::agent(db, &f.owner, &f.chat.agent_id).await.unwrap();
+    assert_eq!(
+        agent
+            .operation_scope_revisions
+            .get(&service_id)
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+    assert!(!agent.operation_scopes.contains_key(&service_id));
+    assert_eq!(
+        agent
+            .guest_operation_scope_revisions
+            .get(&service_id)
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+    assert!(!agent.guest_operation_scopes.contains_key(&service_id));
+    let key = key_service::get_api_key(db, &f.owner, &created_key.id)
+        .await
+        .unwrap();
+    assert!(!key.assistant_operation_scopes.contains_key(&service_id));
+
+    db.drop().await.unwrap();
+}

@@ -1733,6 +1733,26 @@ active heartbeat time for the orphan sweep.
 role, text, completed/failed status, optional stable error and date. Unique index:
 conversation + seq. All dates use the repository BSON date helpers.
 
+`assistant_conversations`, `assistant_messages`, `assistant_checkpoints` and
+`assistant_group_messages` have no age-based expiry or TTL. Owner-scoped
+records persist until the relevant conversation or group deletion, agent purge
+(`DELETE /agents/{id}` after destroy), or personal account erasure (each
+conversation's single checkpoint is also overwritten by settled owner turns and
+deleted earlier by `POST /conversations/{id}/context/reset`). Shared group
+messages, participant-authored messages in another owner's group and
+shared-agent recipient threads follow their own ownership and redaction
+lifecycle and can survive a departing participant's personal erasure or an
+agent purge. `DELETE /conversations/{id}` hard-deletes local records and makes
+one unconfirmed background `DELETE /v1/sessions/{id}` attempt per bound
+NyxAgent session when its matching credential is available; failure is
+debug-logged with no retry. Agent purge, group deletion and personal account
+erasure remove owner-scoped local records without an upstream session delete.
+Any remaining active NyxAgent session is subject to the deployment's own
+idle-expiry policy; the production policy value, tombstone versus physical
+object deletion, object versions and backups remain external boundaries unless
+separately verified. See [attachment retention](10-uploads.md#retention) and
+[personal erasure](../security/PERSONAL_ERASURE_INVENTORY.md#ownership-and-lifecycle-rules).
+
 Before egress, a transaction writes the user message and claims `active_turn`.
 A competing send gets `turn_active` while the fence is live. A fence initially expires at
 `started_at + ACTIVE_TURN_TTL_SECS` (1800 seconds execution + 300 seconds settlement

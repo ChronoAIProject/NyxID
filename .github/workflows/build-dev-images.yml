@@ -23,6 +23,9 @@ jobs:
             cargo_build_args: CARGO_BUILD_JOBS=4
           - component: frontend
             file: frontend/Dockerfile
+            frontend_build_args: |
+              VITE_WEBSITE_TEMPLATE_APP_ORIGIN=https://staging.nyxid.ai
+              VITE_WEBSITE_TEMPLATE_API_ORIGIN=https://staging.nyxid.ai
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
@@ -72,6 +75,7 @@ jobs:
           build-args: |
             NYXID_GIT_HASH=${{ steps.image.outputs.hash }}
             ${{ matrix.cargo_build_args }}
+            ${{ matrix.frontend_build_args }}
           # Restore from the dev cache first, then main's. Only the dev
           # reference is written, so main builds keep their own cache intact.
           cache-from: |

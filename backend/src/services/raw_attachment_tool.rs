@@ -83,7 +83,7 @@ pub(crate) async fn uses_handle<'a>(
             "File upload contract unavailable"
         );
         return Err(crate::errors::AppError::BadRequest(
-            "File uploads by attachment_id are unavailable for this operation; it must be a published catalog operation without a mounted spec".into(),
+            "File uploads by attachment_id are unavailable for this operation; it must be a published catalog operation without a custom mounted spec".into(),
         ));
     }
     Ok(Some(ValidatedHandle {
@@ -111,6 +111,94 @@ pub(crate) fn candidate(service: &McpToolService, endpoint: &McpToolEndpoint) ->
         )
 }
 
+/// A normal catalog add persists its default hosted spec URL. Only that exact
+/// compiled system overlay (or an unmounted `None` endpoint) qualifies for raw
+/// attachment uploads; custom or remote mounted specs never widen authority.
+pub(crate) fn catalog_spec_binding(
+    catalog: &crate::models::downstream_service::DownstreamService,
+    mounted: Option<&str>,
+) -> bool {
+    let Some(mounted) = mounted else {
+        return true;
+    };
+    catalog.is_active
+        && catalog.created_by == "system"
+        && !catalog.tools_manager_created
+        && super::lark_base_attachment_read::catalog_spec_binding(catalog, Some(mounted))
+}
+
+/// Rebind parsed binary operations from an inherited default hosted catalog
+/// spec to their genuine published `ServiceEndpoint` rows so `attachment_id`
+/// discovery and dispatch bind the stored UUID, contract digest, and durable
+/// operation metadata. Custom or remote mounted specs never enter this path.
+pub(crate) fn rebind_catalog_operations(
+    published: &mut mcp::ParsedMcpEndpoints,
+    rows: &[&crate::models::service_endpoint::ServiceEndpoint],
+    catalog: Option<&crate::models::downstream_service::DownstreamService>,
+    mounted: Option<&str>,
+) {
+    use crate::models::service_endpoint::{ExecutionKind, PublicationState};
+    let Some(mounted) = mounted else {
+        return;
+    };
+    let Some(catalog) = catalog.filter(|catalog| catalog_spec_binding(catalog, Some(mounted)))
+    else {
+        return;
+    };
+    let mut rebound = Vec::new();
+    for endpoint in &mut published.endpoints {
+        if Uuid::parse_str(&endpoint.endpoint_id).is_ok()
+            || attachments::is_attachment_operation(endpoint)
+            || endpoint.async_operation.is_some()
+            || mcp::request_body_mode(endpoint) != RequestBodyMode::Binary
+            || declares_handle(endpoint)
+        {
+            continue;
+        }
+        let mut matching = rows.iter().copied().filter(|row| {
+            row.is_active
+                && row.service_id == catalog.id
+                && row.publication == PublicationState::Published
+                && row.execution == ExecutionKind::HttpOperation
+                && row.name == endpoint.name
+                && row.method.eq_ignore_ascii_case(&endpoint.method)
+                && row.path == endpoint.path
+        });
+        let Some(row) = matching.next() else {
+            continue;
+        };
+        if matching.next().is_some() {
+            continue;
+        }
+        let Some(stored) = mcp::service_endpoints_to_mcp(&[row]).pop() else {
+            continue;
+        };
+        if attachments::is_attachment_operation(&stored)
+            || stored.async_operation.is_some()
+            || mcp::request_body_mode(&stored) != RequestBodyMode::Binary
+            || declares_handle(&stored)
+            || stored.parameters != endpoint.parameters
+            || stored.request_body_schema != endpoint.request_body_schema
+            || stored.request_content_type != endpoint.request_content_type
+            || stored.request_body_required != endpoint.request_body_required
+            || stored.response != endpoint.response
+        {
+            continue;
+        }
+        published.durable_metadata.remove(&endpoint.endpoint_id);
+        *endpoint = stored;
+        rebound.push(row);
+    }
+    if !rebound.is_empty() {
+        published
+            .durable_metadata
+            .extend(mcp::service_endpoint_durable_metadata(
+                &rebound,
+                Some(catalog.slug.as_str()),
+            ));
+    }
+}
+
 /// Used again at egress, including failed mounted-spec fallback to catalog rows.
 pub(crate) async fn validate_contract(
     db: &Database,
@@ -133,7 +221,8 @@ pub(crate) async fn validate_contract(
         } => id,
         _ => return Err(attachments::refused()),
     };
-    db.collection::<catalog::DownstreamService>(catalog::COLLECTION_NAME)
+    let catalog_row = db
+        .collection::<catalog::DownstreamService>(catalog::COLLECTION_NAME)
         .find_one(doc! {"_id":catalog_id,"is_active":true})
         .await?
         .ok_or_else(attachments::refused)?;
@@ -151,7 +240,7 @@ pub(crate) async fn validate_contract(
         .find_one(doc! {"_id":&row.endpoint_id})
         .await?
         .ok_or_else(attachments::refused)?;
-        if mounted.openapi_spec_url.is_some() {
+        if !catalog_spec_binding(&catalog_row, mounted.openapi_spec_url.as_deref()) {
             return Err(attachments::refused());
         }
     }
@@ -264,10 +353,9 @@ async fn lookup_schemas(
         .iter()
         .filter_map(|(service, _)| catalog_id(service))
         .collect();
-    let catalogs: Vec<bson::Document> = db
+    let catalogs: Vec<catalog::DownstreamService> = db
         .collection(catalog::COLLECTION_NAME)
         .find(doc! {"_id":{"$in":catalog_ids},"is_active":true})
-        .projection(doc! {"_id":1})
         .await?
         .try_collect()
         .await?;
@@ -297,7 +385,7 @@ async fn lookup_schemas(
         Vec::new()
     } else {
         super::service_history::collection(db, user_endpoint::COLLECTION_NAME)
-            .find(doc! {"_id":{"$in":mounted_ids},"openapi_spec_url":bson::Bson::Null})
+            .find(doc! {"_id":{"$in":mounted_ids}})
             .await?
             .try_collect()
             .await?
@@ -306,19 +394,19 @@ async fn lookup_schemas(
         let Some(catalog) = catalog_id(service) else {
             continue;
         };
-        if !catalogs
-            .iter()
-            .any(|row| row.get_str("_id").ok() == Some(catalog))
-        {
+        let Some(catalog_row) = catalogs.iter().find(|row| row.id == catalog) else {
             continue;
-        }
+        };
         if let McpToolSource::UserManaged {
             user_service_id, ..
         } = &service.source
             && !instances.iter().any(|instance| {
                 &instance.id == user_service_id
                     && instance.catalog_service_id.as_deref() == Some(catalog)
-                    && mounts.iter().any(|mount| mount.id == instance.endpoint_id)
+                    && mounts.iter().any(|mount| {
+                        mount.id == instance.endpoint_id
+                            && catalog_spec_binding(catalog_row, mount.openapi_spec_url.as_deref())
+                    })
             })
         {
             continue;
@@ -362,7 +450,7 @@ pub(crate) async fn materialize(
     let snapshot = metadata_identity(db, id).await?;
     let bytes =
         zeroize::Zeroizing::new(uploads::file_egress_bytes(db, keys, chat, &attachment).await?);
-    if snapshot != metadata_identity(db, id).await? {
+    if bytes.is_empty() || snapshot != metadata_identity(db, id).await? {
         return Err(attachments::refused());
     }
     let content_type = upload_content_type(endpoint, attachment.content_type())?;

@@ -108,6 +108,8 @@ values. They configure the public landing's app and API destinations together;
 both unset hides that section. See [catalog listing and launch](SKILL_TEMPLATES.md#listing-and-launch-fence)
 for origin validation, anonymous fetch bounds, CORS and cache behavior. Add the
 public site's exact origin to the backend's existing `CORS_ALLOWED_ORIGINS`.
+The dev image workflow supplies both build arguments as `https://staging.nyxid.ai`
+for the frontend image; staging serves the app and public catalog API on that origin.
 
 ## Request-bound resource reads
 
@@ -850,7 +852,6 @@ the code again.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `EMAIL_AUTH_ENABLED` | `false` | Show the email/password auth UI on `/login` and `/register` and accept `POST /api/v1/auth/register`. Defaults to **false**. Existing accounts, including prepared reviewer accounts, can use `/login?enable_email=true` to display the existing email/password login form without enabling email registration. This query parameter only controls form visibility; normal password, MFA and session checks apply. The self-host quickstart in `README.md` writes this to `true` automatically. The login API is never gated. Accepts: `true`/`1`/`yes`/`on` → enabled; anything else → disabled. |
-
 | `AUTO_VERIFY_EMAIL` | `false` | Development convenience for new email/password registrations. Mark the new email verified at account creation and skip generating a verification token. |
 
 ## Channel Bot Relay
