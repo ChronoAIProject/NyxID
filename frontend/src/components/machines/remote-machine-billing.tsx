@@ -245,7 +245,7 @@ export function RemoteMachineBilling({
           </DetailSection>
           <div className="space-y-3">
             <h3 className="type-card-title">{translateUi("Runtime intervals")}</h3>
-            <div className="flex flex-col gap-3 md:hidden">
+            <div className="flex flex-col gap-3 @min-[768px]/machine:hidden">
               {data.intervals.map((row) => (
                 <article
                   key={row.interval_id}
@@ -269,7 +269,7 @@ export function RemoteMachineBilling({
                 </article>
               ))}
             </div>
-            <div className="hidden overflow-hidden rounded-xl border border-border/50 bg-card md:block">
+            <div className="hidden overflow-hidden rounded-xl border border-border/50 bg-card @min-[768px]/machine:block">
               <Table>
                 <TableHeader>
                   <TableRow>

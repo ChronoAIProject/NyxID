@@ -63,6 +63,24 @@ const titles = new Set();
 const sitemap = await fs.readFile(path.join(dist, "sitemap.xml"), "utf8");
 const llms = await fs.readFile(path.join(dist, "llms.txt"), "utf8");
 const failures = [];
+const googleFontImport = /@import\s*(?:url\(\s*)?["']?(?:https?:)?\/\/fonts\.googleapis\.com\b/i;
+function verifyFontLoading(doc, label) {
+  for (const link of doc.head.querySelectorAll("link[href]")) {
+    const url = new URL(link.getAttribute("href"), PUBLIC_ORIGIN);
+    assert.ok(!["fonts.googleapis.com", "fonts.gstatic.com"].includes(url.hostname),
+      `${label}: fonts must load from the same origin`);
+    if (link.rel === "stylesheet")
+      assert.ok(!link.hasAttribute("onload"), `${label}: font loading must not use inline onload`);
+  }
+  for (const style of doc.querySelectorAll("style"))
+    assert.ok(!googleFontImport.test(style.textContent),
+      `${label}: external fonts must not be imported into application CSS`);
+}
+for (const entry of ["index.html", "app.html"]) {
+  const doc = new Window().document;
+  doc.write(await fs.readFile(path.join(dist, entry), "utf8"));
+  verifyFontLoading(doc, entry);
+}
 assert.equal(
   llms.includes("- [Service status]("),
   release.visibility.footerStatus,
@@ -92,6 +110,7 @@ for (const page of release.pages) {
     verifyMarkdownContract(page.path, md);
     const doc = new Window().document;
     doc.write(html);
+    verifyFontLoading(doc, page.path);
     if (page.file.startsWith("__public/")) {
       const styles = [...doc.head.querySelectorAll('link[rel="stylesheet"][href^="/assets/"]')];
       assert.ok(styles.length > 0, `${page.path}: static body must have styles before JavaScript loads`);
@@ -350,7 +369,10 @@ async function scan(dir) {
   for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
     const file = path.join(dir, entry.name);
     if (entry.isDirectory()) await scan(file);
-    else if (/\.(js|json|map|md|html|xml|txt)$/.test(file)) {
+    else if (file.endsWith(".css")) {
+      if (googleFontImport.test(await fs.readFile(file, "utf8")))
+        failures.push(`${path.relative(dist, file)} imports external Google Fonts into application CSS`);
+    } else if (/\.(js|json|map|md|html|xml|txt)$/.test(file)) {
       const text = await fs.readFile(file, "utf8");
       if (/\.js$/.test(file))
         for (const feature of retainedDisabledFeatureCode(
@@ -383,6 +405,7 @@ const report = {
     "body",
     "locale",
     "head",
+    "font-loading",
     "hreflang",
     "schema",
     "markdown",

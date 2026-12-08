@@ -17,6 +17,7 @@ import { isNyxAgentConversationId } from "@/lib/assistant/conversation-ids";
 import { isAdmittedSendError, markAdmitted } from "@/lib/assistant/send-admission";
 import { withAssistantTrace } from "@/lib/assistant/request-error";
 import { captureNyxbotError, httpErrorCode, responseCorrelation, type ErrorCorrelation } from "./error-telemetry";
+import { formatApprovalHeadline } from "@/lib/approval-labels";
 import type { ChatImage, ChatSessionState, ChatMessage } from "@/lib/assistant/chat-types";
 import type { RuntimeToolCallInfo } from "@/lib/assistant/runtime-event-semantics";
 import { deriveTurnStatus } from "@/lib/assistant/turn-status";
@@ -35,6 +36,7 @@ import {
   type NyxAgentTurnActivity,
   type NyxAgentAttachment,
   type NyxAgentAcknowledgement,
+  type NyxAgentApproval,
 } from "@/schemas/assistant-nyxagent";
 
 const ROOT = "/assistant/nyxagent";
@@ -653,6 +655,31 @@ export class NyxAgentTransport {
     return acknowledgement;
   }
 
+  /**
+   * Commit a locally decided proxy approval into cached thread history and
+   * fence slower pre-decision history polls from reverting it to pending.
+   */
+  recordApprovalDecision(
+    id: string,
+    requestId: string,
+    status: NonNullable<NyxAgentApproval["status"]>,
+  ) {
+    const request = (this.historyRequests.get(id) ?? 0) + 1;
+    this.historyRequests.set(id, request);
+    this.historyApplied.set(id, request);
+    const existing = this.histories.get(id);
+    if (!existing) return;
+    let updated = false;
+    const approvals = existing.approvals.map((row) => {
+      if (row.id !== requestId || row.status === status) return row;
+      updated = true;
+      return { ...row, status };
+    });
+    if (!updated) return;
+    this.histories.set(id, { ...existing, approvals });
+    this.changed();
+  }
+
   async stop(id: string) {
     this.identity();
     await assistantJson(`${path(id)}/stop`, { method: "POST" });
@@ -886,7 +913,11 @@ export class NyxAgentTransport {
       const receipt: ChatMessage = {
         id: `nyxagent-approval:${approval.id}`,
         role: "system",
-        content: approval.summary,
+        content: formatApprovalHeadline({
+          serviceName: approval.service_name,
+          presentation: approval.presentation,
+          fallback: approval.summary,
+        }),
         timestamp: Date.parse(approval.created_at),
         status: "complete",
       };

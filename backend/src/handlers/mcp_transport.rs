@@ -415,6 +415,7 @@ pub(crate) enum ImageNoteDestination {
     App,
     Group { group_id: String },
     Chat { platform: String, threads: usize },
+    ExecutionChannel,
     Trigger { run_id: String },
     TriggerChat { platform: String },
     AppViaTrigger,
@@ -441,6 +442,7 @@ pub(crate) fn image_destination(
                 }
             })
         }
+        PrimaryDestination::ExecutionChannel { .. } => ImageNoteDestination::ExecutionChannel,
         PrimaryDestination::Trigger { run_id } => ImageNoteDestination::Trigger {
             run_id: run_id.clone(),
         },
@@ -455,8 +457,11 @@ pub(crate) fn image_note(
 ) -> String {
     const TAIL: &str = " NyxID shows the image to you after this response when this agent can view images; do not describe its contents before you have seen it.";
     let mut note = match destination {
-        ImageNoteDestination::App | ImageNoteDestination::Group { .. }
-        | ImageNoteDestination::AppViaTrigger | ImageNoteDestination::Trigger { .. } =>
+        ImageNoteDestination::App
+        | ImageNoteDestination::Group { .. }
+        | ImageNoteDestination::ExecutionChannel
+        | ImageNoteDestination::AppViaTrigger
+        | ImageNoteDestination::Trigger { .. } =>
             " NyxID shows this image to the user under your reply in the NyxID app. Do not say it could not be displayed, was sent as base64, or was truncated.".to_owned(),
         ImageNoteDestination::Chat { platform, threads } => {
             let name = crate::services::channel_platform::platform_name(platform);
@@ -513,11 +518,20 @@ pub(crate) async fn resolved_image_destination(
                 destination = ImageNoteDestination::TriggerChat {
                     platform: platform.clone(),
                 };
+            } else if matches!(destination, ImageNoteDestination::ExecutionChannel) {
+                destination = ImageNoteDestination::Chat {
+                    platform: platform.clone(),
+                    threads: 1,
+                };
             }
             (Some(platform), public)
         }
         _ => match &destination {
             ImageNoteDestination::Chat { platform, .. } => (Some(platform.clone()), false),
+            ImageNoteDestination::ExecutionChannel => {
+                destination = ImageNoteDestination::App;
+                (None, false)
+            }
             ImageNoteDestination::Trigger { .. } => {
                 destination = ImageNoteDestination::AppViaTrigger;
                 (None, false)

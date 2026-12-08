@@ -4,6 +4,7 @@
 // catalog entries with no matching connection as "Available to add".
 
 import { credentialVerificationMeta, connectionVerificationLabel } from "@/lib/credential-verification";
+import type { StatusVariant } from "@/lib/status-contract";
 import type { CatalogEntry, KeyInfo } from "@/types/keys";
 import type { ConnectCardContentBlock } from "@/types/assistant";
 
@@ -43,6 +44,8 @@ export interface ConnectorCardItem {
    */
   readonly disabled?: boolean;
   readonly verificationLabel?: string;
+  /** The status tone behind `verificationLabel` (green, amber or red dot). */
+  readonly verificationVariant?: StatusVariant;
   /** Available items only: catalog slug for the hosted connect link. */
   readonly connectSlug?: string;
   /** Added org-only items: catalog slug for a personal "Connect your own" link. */
@@ -110,6 +113,15 @@ export function catalogAuthKind(
   return "api_key";
 }
 
+/** The tone of the label `connectionVerificationLabel` chose for these keys. */
+function verificationVariant(keys: readonly KeyInfo[], label: string | undefined): StatusVariant | undefined {
+  if (!label) return undefined;
+  return keys
+    .filter((key) => key.is_active)
+    .map(credentialVerificationMeta)
+    .find((meta) => meta?.label === label)?.variant;
+}
+
 /** One card per connected SERVICE: a service with several credentials still
  *  renders once (no duplicates), with the connection count as its meta. */
 function addedServiceItem(
@@ -120,6 +132,7 @@ function addedServiceItem(
   const first = group[0] as KeyInfo;
   const catalogEntry = catalogBySlug.get(slug);
   const name = catalogEntry?.name ?? first.label;
+  const verificationLabel = connectionVerificationLabel(group);
   const endpointDescription = credentialVerificationMeta(first)?.tooltip ?? (!first.auto_connected && first.endpoint_url
     ? `Connected through the NyxID proxy (${first.endpoint_url}).`
     : "Connected through the NyxID proxy.");
@@ -143,7 +156,8 @@ function addedServiceItem(
         ? `${String(group.length)} connections`
         : first.credential_type.replaceAll("_", " "),
     added: true,
-    verificationLabel: connectionVerificationLabel(group),
+    verificationLabel,
+    verificationVariant: verificationVariant(group, verificationLabel),
     disabled: group.every((key) => key.is_active === false),
     manageKeyIds: group.map((key) => key.id),
     connectOwnSlug:
@@ -173,6 +187,7 @@ function addedCustomItem(key: KeyInfo): ConnectorCardItem {
     meta: key.credential_type.replaceAll("_", " "),
     added: true,
     verificationLabel: connectionVerificationLabel([key]),
+    verificationVariant: verificationVariant([key], connectionVerificationLabel([key])),
     disabled: key.is_active === false,
     manageKeyIds: [key.id],
   };

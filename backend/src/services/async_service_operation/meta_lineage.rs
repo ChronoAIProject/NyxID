@@ -32,6 +32,7 @@ pub(crate) fn contexts(row: &AssistantConversation) -> AppResult<Vec<ChannelTurn
         let mut context = source.clone();
         context.source_message = None;
         context.source_attachment_ids.clear();
+        context.sender_id = None;
         context.display_name = None;
         context.conversation_label = None;
         context.text_completeness = None;

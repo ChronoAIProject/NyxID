@@ -139,6 +139,8 @@ export async function verifyFontSources(root) {
   verifyFaceParity(parseFontFaces(css), faces, "canonical font CSS");
   const publicCss = await fs.readFile(path.join(root, "src/features/website-a/public-design.css"), "utf8");
   assert.ok(publicCss.startsWith('@import "../../fonts.css";'), "Shared chrome must mount the canonical faces");
+  const appCss = await fs.readFile(path.join(root, "src/app.css"), "utf8");
+  assert.ok(appCss.includes('@import "./fonts.css";'), "App entry must eagerly mount the canonical faces");
   const html = await fs.readFile(path.join(root, "index.html"), "utf8");
   rejectRemoteFonts(html, "source index");
   assert.ok(!/<link[^>]+rel=["']stylesheet["']/i.test(html), "Keep dispatcher app-CSS readiness metadata required");

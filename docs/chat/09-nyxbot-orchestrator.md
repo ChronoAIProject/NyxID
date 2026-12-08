@@ -840,10 +840,14 @@ closed purpose, egress, outcome, reason and anchor class (`event_source`,
 turn/event/conversation IDs. They omit text, inbound references, tokens and
 binding digests.
 
-Tool images precede text on every channel reply path. The settled message is the
+Tool images precede text on every channel reply path, including channel-originated
+approval continuations delivered through `execution_permission_deliveries` (see
+`docs/EXECUTION_PERMISSIONS.md`). The settled message is the
 source of image metadata; stale conversation snapshots do not decide the list.
 Per-destination MongoDB image claims are taken inside the existing text claim for
-direct/late replies, gateway streams and automation results. Event-turn sends
+direct/late replies, gateway streams, automation results and channel continuation
+receipts (`nyxbot_image_deliveries_v2` with live receipt-authority checks and
+`chat_delivery: false` captures kept in the app). Event-turn sends
 retain their image claims and image-before-text preparation, then acquire the
 supplemental text claim described above. A crash after images and before text
 can leave images without text. Claimed text is not replayed. An attachment claimed by a new writer
@@ -1006,8 +1010,14 @@ misfiled group could have set. A bot's chats are threads of their own: each grou
 one thread its members share, and each other person's private chat is one
 thread. The owner's own private chats are the exception (§12b): they continue
 the agent's own thread. Messages in
-a shared thread start with their sender's name, and the agent is told that
-everyone in the chat sees its reply. Chats are recorded in `nyxbot_threads`
+a shared thread start with their sender's name (falling back to
+`{Platform} user …<last 4>` when no usable name remains after sanitization), and
+the agent is told that everyone in the chat sees its reply. Channel turns also
+carry the stable, keyed, bot-scoped opaque `sender.id` alongside editable display names
+so guests with identical names or matching last four ID digits remain
+distinguishable (see
+[Channel Bot Relay](../CHANNEL_BOT_RELAY.md#callback-acknowledgment)). Chats
+are recorded in `nyxbot_threads`
 (kind, title, platform chat and topic IDs, settings). Private chats keep their
 earlier partitions (the gateway conversation, or the direct chat-and-sender
 digest), so their history continues; a group's thread is `chat_` plus a digest
@@ -1258,7 +1268,12 @@ counts as failed. The result reports `text: sent|failed|unknown|cancelled` and
 per-image counts (`sent_now`, `previously_delivered`, `failed`, `skipped`,
 `unknown`, `in_progress_or_unknown`, `cancelled`); its failure line covers only
 this call's attempts. Tool-image notes mention `include_images` when the turn's
-images would not otherwise reach a chat the agent posts to. Guests cannot post.
+images would not otherwise reach a chat the agent posts to (channel-originated
+approval continuations resolve to their original chat destination and omit that
+hint). Only NyxBot and shared agents receive `nyxid__list_channel_chats`;
+specialists see a tailored `nyxid__post_to_chat` description that does not name
+`nyxid__list_channel_chats` and directs them to use a `chat_id` supplied by the
+user or in their task instructions. Guests cannot post.
 
 Chat destinations add a bounded turn-only length note using the delivery
 planner's platform budget (Telegram 4,096 UTF-16 code units; Discord 2,000).
@@ -1530,7 +1545,12 @@ work, a reminder, or an external webhook event; target NyxBot or a specialist.
 `nyxid__create_schedule`, `nyxid__list_schedules`, `nyxid__update_schedule`,
 `nyxid__delete_schedule`, and `nyxid__run_schedule_now` are NyxBot-only tools.
 Listing and updating also expose assistant webhook automations and their
-confirmation policies. Specialists cannot manage automations (the tools return
+confirmation policies. When `nyxid__update_schedule` requires an owner
+confirmation card, the card keeps its bounded `summary` free of instruction text
+while carrying an owner-only `automation_update` diff snapshot bound to the
+automation's live authored state so the web confirmation card shows the exact
+pending change and refuses stale approvals (see
+[NYXBOT_SCHEDULES.md](../NYXBOT_SCHEDULES.md)). Specialists cannot manage automations (the tools return
 `orchestrator_only`): a specialist you talk to directly points you to the
 Automations page filtered to its own automations
 (`AssistantPage::Automations { setup, agent }`: `/assistant/automations?agent=<id>`),

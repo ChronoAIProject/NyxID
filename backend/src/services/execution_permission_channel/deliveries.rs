@@ -28,7 +28,9 @@ pub(crate) async fn enqueue(
 ) -> AppResult<()> {
     if !owns_result(row, turn)
         || turn.report_to.is_some()
-        || (message.text.trim().is_empty() && message.attachments.is_empty())
+        || (message.text.trim().is_empty()
+            && message.attachments.is_empty()
+            && message.delegated_images.references.is_empty())
     {
         return Ok(());
     }
@@ -103,11 +105,22 @@ pub(crate) async fn lease(db: &Database, id: &str) -> AppResult<Option<Delivery>
     .return_document(mongodb::options::ReturnDocument::After).await?)
 }
 
+#[cfg(test)]
 pub(crate) async fn plan(
     db: &Database,
     d: &Delivery,
     fingerprint: &str,
     total: u32,
+) -> AppResult<ResultPreparation> {
+    plan_with_notice(db, d, fingerprint, total, None).await
+}
+
+pub(crate) async fn plan_with_notice(
+    db: &Database,
+    d: &Delivery,
+    fingerprint: &str,
+    total: u32,
+    notice: Option<crate::models::channel_text_delivery::TextDeliveryNotice>,
 ) -> AppResult<ResultPreparation> {
     if total == 0 || total as usize > super::super::channel_reply_delivery::MAX_REPLY_PARTS {
         return Err(changed());
@@ -125,6 +138,7 @@ pub(crate) async fn plan(
         total,
         next: 0,
         receipts: vec![],
+        notice,
     };
     let saved=db.collection::<Delivery>(DELIVERIES).find_one_and_update(filter,
         vec![doc!{"$set":{"preparation":{"$ifNull":["$preparation",{"$literal":bson::to_bson(&prepared).map_err(encoding)?}]}}}])
@@ -140,6 +154,7 @@ async fn receipt_authority(
     db: &Database,
     tx: &mut ClientSession,
     d: &Delivery,
+    fence: bool,
 ) -> AppResult<SourceRows> {
     let t = &d.task;
     let source = t.channel_source.as_ref().ok_or_else(refused)?;
@@ -153,8 +168,12 @@ async fn receipt_authority(
     {
         return Err(refused());
     }
-    if !super::super::execution_permission_enrollment::live_enabled(db, &d.user_id, Some(tx))
-        .await?
+    if !super::super::execution_permission_enrollment::live_enabled(
+        db,
+        &d.user_id,
+        fence.then_some(&mut *tx),
+    )
+    .await?
     {
         return Err(refused());
     }
@@ -167,8 +186,85 @@ async fn receipt_authority(
         "execution_task.hard_deadline":bson::DateTime::from_chrono(t.hard_deadline),
         "execution_task.channel_source":bson::to_bson(source).map_err(encoding)?,
         "execution_task.audience":bson::to_bson(&t.audience).map_err(encoding)?
-    },true).await?;
-    validate(db, tx, source, true).await
+    },fence).await?;
+    validate(db, tx, source, fence).await
+}
+
+pub(crate) async fn prepare_authority(db: &Database, d: &Delivery) -> AppResult<SourceRows> {
+    let mut session = db.client().start_session().await?;
+    receipt_authority(db, &mut session, d, false).await
+}
+
+/// Live authority guard for channel-originated continuation image sends and
+/// recovery. Reuses the exact execution-permission receipt authority checks
+/// without widening destination or task scope.
+pub(crate) async fn validate_image_target(
+    db: &Database,
+    owner: &str,
+    conversation_id: &str,
+    turn_id: &str,
+    event_id: &str,
+    checked: Option<&super::super::platform_bot_authority::PersonalRouteCheck>,
+) -> AppResult<Option<(NyxbotChannel, NyxbotThread)>> {
+    let Some(d) = db
+        .collection::<Delivery>(DELIVERIES)
+        .find_one(doc! {
+            "user_id": owner,
+            "conversation_id": conversation_id,
+            "turn_id": turn_id,
+            "task.channel_source.event_id": event_id,
+            "state": {"$nin": ["refused", "rejected", "unknown", "expired"]},
+        })
+        .await?
+    else {
+        return Ok(None);
+    };
+    if !d
+        .task
+        .channel_source
+        .as_ref()
+        .is_some_and(|s| s.event_id == event_id && s.original_turn_id != turn_id)
+    {
+        return Ok(None);
+    }
+    let rows = match prepare_authority(db, &d).await {
+        Ok(rows) => rows,
+        Err(AppError::Forbidden(_) | AppError::NotFound(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !super::super::platform_bot_authority::permits_with(
+        db,
+        &rows.channel.channel_bot_id,
+        checked,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
+    let Some(delivery) = rows.event.delivery.as_ref() else {
+        return Ok(None);
+    };
+    if rows.channel.transport == "gateway"
+        && delivery.target_expires_at.is_none_or(|t| t <= Utc::now())
+        && rows.event.created_at + chrono::Duration::minutes(29) <= Utc::now()
+    {
+        return Ok(None);
+    }
+    if delivery.origin.thread.is_some() {
+        match super::super::channel_thread_follow_service::validate_delivery(
+            db,
+            owner,
+            &delivery.origin,
+            conversation_id,
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(AppError::Forbidden(_) | AppError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some((rows.channel, rows.thread)))
 }
 
 /// No network call in this retryable transaction. Kept for the legacy claim
@@ -181,7 +277,7 @@ pub(crate) async fn claim(db: &Database, d: &Delivery) -> AppResult<bool> {
 async fn dispatch(db: &Database, d: &Delivery, part: Option<u32>) -> AppResult<bool> {
     let context = (db.clone(), d.clone(), part);
     super::super::transaction_service::run_db_only(db,&context,|tx,(db,d,part)|Box::pin(async move {
-        receipt_authority(db,tx,d).await?;
+        receipt_authority(db,tx,d,true).await?;
         let mut filter=exact(d,if part.is_some(){bson::bson!({"$in":["preparing","dispatching"]})}else{bson::bson!("preparing")});
         filter.insert("$expr",live());
         if let Some(part)=part {
@@ -247,6 +343,21 @@ pub(crate) async fn finish_owned(db: &Database, d: &Delivery, state: &str) -> Ap
         .collection::<Document>(DELIVERIES)
         .update_one(
             exact(d, expected),
+            doc! {"$set":{"state":state},"$unset":{"lease_expires_at":""}},
+        )
+        .await?
+        .matched_count
+        == 1)
+}
+
+pub(crate) async fn finish_empty(db: &Database, d: &Delivery, state: &str) -> AppResult<bool> {
+    if !matches!(state, "confirmed" | "unknown") {
+        return Err(encoding("state"));
+    }
+    Ok(db
+        .collection::<Document>(DELIVERIES)
+        .update_one(
+            exact(d, "preparing"),
             doc! {"$set":{"state":state},"$unset":{"lease_expires_at":""}},
         )
         .await?

@@ -329,9 +329,26 @@ it.each(["This computer", "Remote VM", "Docker"])(
 // useFeature still reads the actual auth store; its inactive org query is a double.
 vi.mock("@/hooks/use-orgs", () => ({ useOrg: () => ({ data: undefined }) }));
 
+it("keeps Managed by NyxID first and selected on a fresh page when hosted creation is disabled", () => {
+  useAuthStore.setState({
+    user: { id: "owner", capabilities: { enabled_features: [] } } as never,
+    isAuthenticated: true,
+    isLoading: false,
+  });
+  render(<MachineSetupPage />);
+  const tabs = screen.getAllByRole("tab");
+  expect(tabs[0]).toHaveAccessibleName("Managed by NyxID");
+  expect(tabs[0]).toHaveAttribute("data-state", "active");
+  expect(screen.getByText("NyxID creates and runs this machine for you.")).toBeVisible();
+  expect(screen.queryByText(/Review the workspace and billing terms below/)).not.toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("Remote Machines are not enabled for this account.");
+  expect(mock.quote).not.toHaveBeenCalled();
+  expect(mock.createRemote).not.toHaveBeenCalled();
+});
+
 it.each(["absent", "off", "loading"])(
-  "direct hosted URL cannot mount or quote when %s; self-host choices remain",
-  (mode) => {
+  "keeps the hosted choice visible without a creation form or quote when %s; self-host choices remain",
+  async (mode) => {
     useAuthStore.setState({
       user: {
         id: "owner",
@@ -349,20 +366,18 @@ it.each(["absent", "off", "loading"])(
     });
     mock.search = { where: "hosted" };
     render(<MachineSetupPage />);
-    expect(screen.getAllByRole("tab")).toHaveLength(3);
+    expect(screen.getAllByRole("tab")).toHaveLength(4);
     for (const name of ["This computer", "Remote VM", "Docker"])
       expect(screen.getByRole("tab", { name })).toBeInTheDocument();
-    expect(
-      screen.queryByRole("tab", { name: "Managed by NyxID" }),
-    ).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Managed by NyxID" })).toHaveAttribute("data-state", "active");
+    expect(screen.getByRole("status")).toHaveTextContent("Remote Machines are not enabled for this account.");
     expect(
       screen.queryByRole("form", {
         name: "NyxID hosted machine configuration",
       }),
     ).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Create my setup command" }),
-    ).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "This computer" }));
+    expect(screen.getByRole("button", { name: "Create my setup command" })).toBeVisible();
     expect(mock.quote).not.toHaveBeenCalled();
     expect(mock.createRemote).not.toHaveBeenCalled();
   },

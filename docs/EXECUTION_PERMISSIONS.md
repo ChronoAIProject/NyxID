@@ -111,6 +111,26 @@ covers, operational failures remain errors; otherwise an eligible requestable ga
 precedes unrelated prohibited rows. Live ceiling denial and guest execution take
 precedence over all candidates. The eligible human and private card audience must
 be established separately; without an eligible decider a gap is prohibited.
+Unknown schema versions (`UnsupportedVersion`) and malformed contracts
+(`InvalidContract`) fail closed before scope matching because their scope fields
+cannot be interpreted or trusted; `expires_at` is checked against
+`legacy_expiry` on active rows (`!revoked`), while revoked rows carry 30-day
+terminal retention. Revocation (`grant.revoked`) is evaluated after `subject`,
+`binding`, `context` and `operations` matching, so a revoked `v1` permission
+prohibits only the exact subject, connection binding, audience/conversation and
+operation scope it covered; an unrelated operation, conversation, binding or
+subject returns a requestable gap rather than a prohibition during the 30-day
+retention window.
+Fresh calls with no required eligible floor (for example, auto-allowed read
+operations) still enforce live ceilings, task/authority/binding checks, explicit
+Deny rules and existing-effect deduplication, then proceed without evaluating
+historical execution grants or entering proposal authoring. On fresh calls,
+completed or unrelated one-operation grants (`Validity::Operation` for a
+different `operation_id`) and task-scoped grants (`Validity::Task` for another
+task when a live task is active) are excluded from candidate evaluation so they
+cannot prohibit a new occurrence or a new live task; unknown versions,
+same-occurrence claims and revocations of matching reusable or current-task
+grants remain evaluated.
 
 ## Binding and invalidation
 
@@ -121,7 +141,7 @@ be established separately; without an eligible decider a gap is prohibited.
 | User-initiated account replacement, credential ID/epoch, override or platform/BYOK change | Binding gap; no old permission reuse. Credential replacement bumps the epoch; background refresh must not. |
 | Destination, identity injection, contract/authority digest change | Binding gap; live execution projection must be rebuilt. |
 | Resource/input outside scope, changed audience/revision or exact conversation | Gap if a permitted human can decide; otherwise prohibited. Resource proof denial stays prohibited. |
-| Permission revocation, revoked key/share/org membership or other live ceiling denial | Prohibited. |
+| Permission revocation (matching subject, binding, context and operation), revoked key/share/org membership or other live ceiling denial | Prohibited. A revoked v1 grant for an unrelated operation, conversation, binding or subject yields a requestable gap. |
 | Task stop/terminal/deadline or unrecorded descendant | Prohibited for that task. |
 | Shared persona/skill/behavior digest change | Binding gap. A new actor cannot reuse existing shared connection consent. |
 | Access-mode change alone | Not part of the explicit binding; explicit scope remains. Other floors still apply. |
@@ -236,7 +256,18 @@ claims → final live revalidation → dispatch. **Covered** suppresses only the
 three closed eligible floors above, without making fake legacy consents or
 receipts. **RequestableGap** uses a consolidated review only for the eligible Part A or B1
 source and retainable effect defined below; otherwise it keeps the legacy chain. **Prohibited** returns before a new card
-or effect. Database, provider, billing, capacity and unsupported-adapter failures
+or effect; dispatch refusals preserve the `"Execution permission is no longer
+valid for this operation"` prefix and append an accurate cause without exposing
+internal identifiers or secrets:
+- explicit policy deny: `an approval rule denies this operation`;
+- revoked matching grant: `a matching execution permission for this operation was revoked`;
+- incompatible permission record (`UnsupportedVersion` / `InvalidContract`): `an existing execution permission record is incompatible with this server version`;
+- consumed one-use claim: `this one-use permission was already consumed`;
+- resource-policy denial: `this operation is outside the allowed resource policy`;
+- inactive task (`tasks::check` or `Prohibition::Task`): `this task is no longer active; start a new message or task`;
+- unsupported task version (`tasks::live_filter`): `this task record uses an unsupported version`;
+- generic or unreachable prohibitions (`Guest`, `Ceiling`, `IneligibleDecider`): base message only.
+Database, provider, billing, capacity and unsupported-adapter failures
 remain operational errors. The separately authored mandatory-org marker, when
 encountered in participating admission, refuses coverage; its authoring remains
 disabled. Existing unmarked org rules keep their Full-access semantics.
@@ -1450,7 +1481,15 @@ allowed. A confirmed native side part commits its receipt and promotes the
 occurrence to version 6 atomically. Workers that lease versions 4 and 5 skip the
 promoted occurrence. A remaining side part requires the event's side-message
 capability. A confirmed legacy prefix keeps its version, plan and event-reply
-route. Receipts are text-only; attachments remain accessible in the web thread.
+route. On non-native channels, deliverable tool images (`chat_tool_image`,
+excluding `chat_delivery: false` computer-use captures) precede the reply text
+using `nyxbot_image_deliveries_v2` claims under live receipt authority and the
+canonical audience key, reusing the `event` recovery source variant; any
+image-failure notice is pinned in `ResultPreparation.notice` so multipart text
+retries keep a stable fingerprint, while non-image attachments and
+`chat_delivery: false` captures remain in the web thread. Native gateway
+receipts cannot carry relay images and append the standard image-failure note
+when a deliverable tool image is present.
 Expired/refused/unknown delivery is recovered through authenticated web history.
 Terminal outbox metadata is retained for at most 24 hours; TTL is cleanup only.
 
