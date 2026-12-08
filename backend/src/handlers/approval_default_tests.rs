@@ -1,9 +1,9 @@
-//! Real Mongo and real proxy/MCP dispatch coverage for an unset preference.
+//! Real Mongo and real proxy/MCP dispatch coverage for the global approval preference.
 use super::*;
 use crate::models::{
     approval_request::{ApprovalRequest, COLLECTION_NAME as REQUESTS},
     downstream_service::{DownstreamService, InferenceWireProtocol, ServiceInference},
-    notification_channel::{COLLECTION_NAME as CHANNELS, NotificationChannel},
+    notification_channel::COLLECTION_NAME as CHANNELS,
     service_endpoint::{EndpointRisk, ServiceEndpoint},
     user::UserType,
 };
@@ -235,33 +235,65 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn unset_global_http_read_write_delete_and_explicit_choices_use_real_dispatch() {
+async fn unset_global_is_off_and_explicit_choices_use_real_dispatch() {
     let f = Fixture::new().await;
-    assert_eq!(
-        f.http("GET", "items", serde_json::json!({}))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
+    // With nothing stored, reads, writes and deletes all forward without approval.
+    for (method, forwarded) in [("GET", 1), ("POST", 2), ("DELETE", 3)] {
+        assert_eq!(
+            f.http(method, "items", serde_json::json!({}))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(f.forwarded.load(Ordering::SeqCst), forwarded);
+    }
+    for collection in [REQUESTS, CHANNELS] {
+        assert_eq!(
+            f.state
+                .db
+                .collection::<mongodb::bson::Document>(collection)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            0,
+            "{collection}"
+        );
+    }
+    // A settings GET reads Off and leaves the preference unset.
+    let Json(settings) = crate::handlers::notifications::get_settings(
+        State(f.state.clone()),
+        test_auth_user(&f.owner),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settings.global_approval_mode, GlobalApprovalMode::Off);
+    assert!(!settings.approval_required);
+    let row = f
+        .state
+        .db
+        .collection::<mongodb::bson::Document>(CHANNELS)
+        .find_one(doc! {"user_id":&f.owner})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!row.contains_key("approval_required"));
+    assert!(!row.contains_key("approval_writes_only"));
+    f.set_mode(GlobalApprovalMode::All).await;
+    let (result, ()) = tokio::join!(
+        f.http("GET", "items", serde_json::json!({})),
+        f.reject_pending("read")
     );
-    assert_eq!(
-        f.state
-            .db
-            .collection::<ApprovalRequest>(REQUESTS)
-            .count_documents(doc! {})
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        f.state
-            .db
-            .collection::<NotificationChannel>(CHANNELS)
-            .count_documents(doc! {})
-            .await
-            .unwrap(),
-        0
-    );
+    assert!(matches!(
+        result,
+        Err(crate::errors::AppError::ApprovalFailed { .. })
+    ));
+    f.set_mode(GlobalApprovalMode::Off).await;
+    f.http("POST", "items", serde_json::json!({}))
+        .await
+        .unwrap();
+    f.set_mode(GlobalApprovalMode::WritesOnly).await;
+    f.http("GET", "items", serde_json::json!({})).await.unwrap();
     for (method, verb) in [("POST", "write"), ("DELETE", "destructive")] {
         let before = f.forwarded.load(Ordering::SeqCst);
         let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
@@ -278,55 +310,12 @@ async fn unset_global_http_read_write_delete_and_explicit_choices_use_real_dispa
         );
         assert_eq!(f.forwarded.load(Ordering::SeqCst), before);
     }
-    // Approval creation and a settings GET both leave the default unset.
-    let Json(settings) = crate::handlers::notifications::get_settings(
-        State(f.state.clone()),
-        test_auth_user(&f.owner),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        settings.global_approval_mode,
-        GlobalApprovalMode::WritesOnly
-    );
-    let row = f
-        .state
-        .db
-        .collection::<mongodb::bson::Document>(CHANNELS)
-        .find_one(doc! {"user_id":&f.owner})
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!row.contains_key("approval_required"));
-    f.http("GET", "items", serde_json::json!({})).await.unwrap();
-    f.set_mode(GlobalApprovalMode::All).await;
-    let (result, ()) = tokio::join!(
-        f.http("GET", "items", serde_json::json!({})),
-        f.reject_pending("read")
-    );
-    assert!(matches!(
-        result,
-        Err(crate::errors::AppError::ApprovalFailed { .. })
-    ));
-    f.set_mode(GlobalApprovalMode::Off).await;
-    f.http("POST", "items", serde_json::json!({}))
-        .await
-        .unwrap();
-    f.set_mode(GlobalApprovalMode::WritesOnly).await;
-    f.http("GET", "items", serde_json::json!({})).await.unwrap();
-    let (result, ()) = tokio::join!(
-        f.http("POST", "items", serde_json::json!({})),
-        f.reject_pending("write")
-    );
-    assert!(matches!(
-        result,
-        Err(crate::errors::AppError::ApprovalFailed { .. })
-    ));
 }
 
 #[tokio::test]
-async fn unset_global_mcp_uses_trusted_read_contract_and_gates_write_tool() {
+async fn writes_only_mcp_uses_trusted_read_contract_and_gates_write_tool() {
     let f = Fixture::new().await;
+    f.set_mode(GlobalApprovalMode::WritesOnly).await;
     f.endpoint("GET", "list_items", None).await;
     f.endpoint("POST", "search_items", Some(EndpointRisk::Read))
         .await;
@@ -364,8 +353,9 @@ async fn unset_global_mcp_uses_trusted_read_contract_and_gates_write_tool() {
 }
 
 #[tokio::test]
-async fn unset_global_catalog_inference_allows_stateless_chat_but_gates_provider_storage() {
+async fn writes_only_catalog_inference_allows_stateless_chat_but_gates_provider_storage() {
     let mut f = Fixture::new().await;
+    f.set_mode(GlobalApprovalMode::WritesOnly).await;
     f.service.inference = Some(ServiceInference {
         wire_protocol: InferenceWireProtocol::OpenaiCompletions,
         model_list: true,

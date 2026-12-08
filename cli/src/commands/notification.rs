@@ -20,7 +20,7 @@ pub async fn run(command: NotificationCommands) -> Result<()> {
                     let telegram_connected =
                         settings["telegram_connected"].as_bool().unwrap_or(false);
                     let approval = match settings["global_approval_mode"].as_str() {
-                        Some("writes_only") => "Writes only (default)",
+                        Some("writes_only") => "Writes only",
                         Some("all") => "All requests",
                         Some("off") => "Off",
                         _ => match settings["approval_required"].as_bool() {

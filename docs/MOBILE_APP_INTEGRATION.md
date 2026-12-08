@@ -445,7 +445,7 @@ The response has further fields; see [Get Notification Settings](API.md#get-noti
 | `telegram_enabled` | boolean | Account-wide Telegram switch for notices from the NyxID Telegram bot (approvals and other account notices) |
 | `push_enabled` | boolean | Account-wide push switch. When false, the server sends no push of any type (see [Push `type` values](#push-type-values)) |
 | `push_device_count` | number | Number of registered push devices |
-| `global_approval_mode` | string | Global approval preference: `writes_only` (default when no preference is stored), `all`, or `off` |
+| `global_approval_mode` | string | Global approval preference: `off` (default when no preference is stored), `writes_only`, or `all` |
 | `approval_required` | boolean | Compatibility value: `true` for both `writes_only` and `all`, `false` for `off`. Use `global_approval_mode` to tell them apart |
 | `approval_timeout_secs` | number | Seconds before auto-reject (10-300) |
 | `grant_expiry_days` | number | Days before grant expires (1-365) |

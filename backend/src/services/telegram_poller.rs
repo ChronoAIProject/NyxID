@@ -6,6 +6,7 @@ use crate::AppState;
 use crate::errors::AppError;
 use crate::models::coordination::CoordinationHolder;
 use crate::models::notification_channel::{COLLECTION_NAME as CHANNELS, NotificationChannel};
+use crate::services::approval_policy::GlobalApprovalMode;
 use crate::services::coordination_service::{ClusterLeaseRuntime, LeaseStore};
 use crate::services::{approval_service, audit_service, telegram_service};
 
@@ -395,7 +396,7 @@ struct TelegramLinkOutcome {
 
 fn telegram_link_outcome(channel: &NotificationChannel) -> TelegramLinkOutcome {
     TelegramLinkOutcome {
-        message: if channel.approval_required != Some(false) {
+        message: if GlobalApprovalMode::of_channel(channel) != GlobalApprovalMode::Off {
             TELEGRAM_LINKED_APPROVAL_ACTIVE_MESSAGE
         } else {
             TELEGRAM_LINKED_APPROVAL_OFF_MESSAGE
@@ -480,6 +481,7 @@ mod tests {
             approval_timeout_secs: 30,
             grant_expiry_days: 30,
             approval_required: Some(approval_required),
+            approval_writes_only: None,
             group_mentions_enabled: true,
             push_enabled: false,
             push_devices: vec![],
