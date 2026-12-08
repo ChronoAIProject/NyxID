@@ -2618,16 +2618,15 @@ async fn country_full_billing_pass_releases_lease_and_runs_downstream_on_two_tic
     f.remote.lock().unwrap().entity_taxes =
         vec![json!({"code":"sg_gst_9","name":"GST","rate":"9"})];
     Mock::given(wiremock::matchers::path("/api/v1/plans/usage"))
-        .with_priority(1)
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"plan":{
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"plan":{
             "code":"usage","charges":[{"billable_metric_code":"metric","charge_model":"standard","properties":{"amount":"1"}}]
         }})))
-        .mount(&f.provider).await;
+        .with_priority(1).mount(&f.provider).await;
     Mock::given(wiremock::matchers::path("/api/v1/wallets"))
-        .with_priority(1)
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"wallets":[{
             "lago_id":"full-pass-wallet","status":"active","credits_balance":"100"
         }]})))
+        .with_priority(1)
         .mount(&f.provider)
         .await;
     let config = crate::config::AppConfig {
@@ -2719,17 +2718,15 @@ async fn country_due_slow_acquire_and_recovery_preserve_lower_tier_deadline_and_
             .await
             .unwrap();
         Mock::given(wiremock::matchers::path(format!("/api/v1/customers/{lower_customer}")))
-            .with_priority(1)
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"customer":{
+                        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"customer":{
                 "external_id":lower_customer,"lago_id":Uuid::new_v4().to_string(),
                 "billing_entity_code":"seller_sg","country":"SG","currency":"USD","timezone":"UTC","taxes":[]
-            }}))).mount(&f.provider).await;
+            }}))).with_priority(1).mount(&f.provider).await;
         Mock::given(wiremock::matchers::path(format!("/api/v1/subscriptions/{lower_subscription}")))
-            .with_priority(1)
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"subscription":{
+                        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"subscription":{
                 "external_id":lower_subscription,"external_customer_id":lower_customer,
                 "plan":{"code":"usage","taxes":[],"charges":[{"billable_metric_code":"metric","taxes":[]}]}
-            }}))).mount(&f.provider).await;
+            }}))).with_priority(1).mount(&f.provider).await;
         country_tax::reconcile_owner(&f.db, &f.lago, &lower, &f.policy, &f.key, 900)
             .await
             .unwrap();
