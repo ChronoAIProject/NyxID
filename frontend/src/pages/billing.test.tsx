@@ -319,6 +319,22 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     await visitBilling("billing/topup");
     expect(mocks.history).toHaveBeenLastCalledWith(1, 10, "30d", undefined);
   });
+  it("returns Cancel, Escape and Close to the visible detail Add credits invoker", async () => {
+    await renderPage("/billing?tab=billing&section=billing/topup", false);
+    const invoker = await screen.findByRole("button", { name: "Add credits" });
+    const registeredTrigger = document.querySelector('button[aria-haspopup="dialog"]');
+    expect(registeredTrigger).not.toBe(invoker);
+    expect(registeredTrigger).not.toBeVisible();
+    for (const close of ["Cancel", "Escape", "Close"]) {
+      await user.click(invoker);
+      const modal = within(await screen.findByRole("dialog", { name: "Add credits" }));
+      if (close === "Escape") await user.keyboard("{Escape}");
+      else await user.click(modal.getByRole("button", { name: close }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add credits" })).not.toBeInTheDocument());
+      await waitFor(() => expect(invoker).toHaveFocus());
+    }
+    expect(mocks.topup).not.toHaveBeenCalled();
+  });
   it("keeps the Stripe offer and owner-linked Portal in the top-up section", async () => {
     mocks.wallet.mockReturnValue(query({
       ...billingWallet(),

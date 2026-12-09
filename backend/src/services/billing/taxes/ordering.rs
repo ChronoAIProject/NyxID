@@ -65,6 +65,49 @@ fn wallet_filter(wallet: &BillingWallet) -> Document {
     }
 }
 
+/// The final readiness transaction must conflict with invalidation or replacement
+/// after the cache publication, even when the resolved values are unchanged.
+pub(super) async fn fence_published_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    wallet: &BillingWallet,
+    epoch: i64,
+    published: &BillingTaxProfile,
+) -> mongodb::error::Result<bool> {
+    let token = uuid::Uuid::new_v4().to_string();
+    let wallet = db
+        .collection::<Document>(WALLETS)
+        .update_one(
+            wallet_filter(wallet),
+            doc! {"$set":{"tax_guard_token":&token}},
+        )
+        .session(&mut *session)
+        .await?;
+    if wallet.matched_count != 1 {
+        return Ok(false);
+    }
+    let epoch = db
+        .collection::<Document>(EPOCHS)
+        .update_one(
+            doc! {"_id":EPOCH_ID,"$expr":generation_eq("generation",epoch)},
+            doc! {"$set":{"guard_token":&token}},
+        )
+        .session(&mut *session)
+        .await?;
+    if epoch.matched_count != 1 {
+        return Ok(false);
+    }
+    let profile = db
+        .collection::<Document>(COLLECTION_NAME)
+        .update_one(
+            profile_filter(published),
+            doc! {"$set":{"ready_guard_token":token}},
+        )
+        .session(&mut *session)
+        .await?;
+    Ok(profile.matched_count == 1)
+}
+
 #[derive(Debug)]
 struct PublicationLost;
 
@@ -73,7 +116,28 @@ pub(super) async fn publish(
     wallet: &BillingWallet,
     captured: Option<&BillingTaxProfile>,
     epoch: i64,
+    value: BillingTaxProfile,
+) -> AppResult<Option<BillingTaxProfile>> {
+    publish_inner(db, wallet, captured, epoch, value, false).await
+}
+
+pub(super) async fn publish_fenced(
+    db: &Database,
+    wallet: &BillingWallet,
+    captured: Option<&BillingTaxProfile>,
+    epoch: i64,
+    value: BillingTaxProfile,
+) -> AppResult<Option<BillingTaxProfile>> {
+    publish_inner(db, wallet, captured, epoch, value, true).await
+}
+
+async fn publish_inner(
+    db: &Database,
+    wallet: &BillingWallet,
+    captured: Option<&BillingTaxProfile>,
+    epoch: i64,
     mut value: BillingTaxProfile,
+    always_fenced: bool,
 ) -> AppResult<Option<BillingTaxProfile>> {
     value.revision = captured
         .map_or(0, |p| p.revision)
@@ -86,7 +150,8 @@ pub(super) async fn publish(
     fields.remove("_id");
     // Missing/repaired subscription identities need the wallet guard too.
     if let Some(captured) = captured.filter(|p| {
-        !p.fingerprint.is_empty()
+        !always_fenced
+            && !p.fingerprint.is_empty()
             && !p.plan_code.is_empty()
             && p.plan_code == value.plan_code
             && !p.subscription_id.is_empty()

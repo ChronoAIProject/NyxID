@@ -73,9 +73,14 @@ pub struct NotificationChannel {
     pub grant_expiry_days: u32,
 
     /// Explicit global preference: true gates all verbs, false gates none.
-    /// Absent means the distinct writes-only default; lazy creation preserves it.
+    /// When stored it wins over `approval_writes_only`. Lazy creation leaves it absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_required: Option<bool>,
+
+    /// Explicit Writes only choice, read only while `approval_required` is
+    /// absent. With neither stored the global preference is Off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_writes_only: Option<bool>,
 
     /// Push alerts for collaboration-group mentions. Missing on legacy rows means on.
     #[serde(default = "default_group_mentions_enabled")]
@@ -136,6 +141,7 @@ mod tests {
             approval_timeout_secs: 30,
             grant_expiry_days: 30,
             approval_required: Some(true),
+            approval_writes_only: None,
             group_mentions_enabled: true,
             push_enabled: false,
             push_devices: vec![],

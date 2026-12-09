@@ -1020,12 +1020,13 @@ pub async fn put_profile(
         .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
         .await?;
     ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
-    crate::services::billing::profile::save(
+    crate::services::billing::profile::save_with_country(
         &state.db,
         &owner.owner_id,
         body,
         &crate::services::audit_service::AuditActor::from_auth_user(&auth),
         state.audit_chain_hmac_key.as_slice(),
+        state.config.billing_country_tax.enabled,
     )
     .await?;
     let p = state.billing.sync_profile(&owner.owner_id).await?;
@@ -1219,6 +1220,11 @@ pub async fn provision_wallet(
         .await?;
     ensure_billing_rollout(&state, &owner.owner_id, &actor_id).await?;
     let provisioned = state.billing.ensure_wallet(&owner.owner_id).await?;
+    if !provisioned.created {
+        // Explicit payer setup can repair a concurrent pre-insert profile save;
+        // warm charged admission keeps returning before all profile work.
+        let _ = state.billing.sync_profile(&owner.owner_id).await;
+    }
     let wallet = if matches!(
         owner.pays,
         crate::services::billing::owner_resolver::PaysFrom::OrgWallet { .. }
@@ -1262,7 +1268,12 @@ pub async fn create_topup(
     ensure_billing_rollout(&state, &owner.owner_id, &actor_id).await?;
     let checkout = state
         .billing
-        .create_topup_checkout(&owner.owner_id, body.amount_credits, &body.idempotency_key)
+        .create_topup_checkout_for_actor(
+            &owner.owner_id,
+            body.amount_credits,
+            &body.idempotency_key,
+            &actor_id,
+        )
         .await?;
     let checkout_url = checkout.session.payment_url.clone().ok_or_else(|| {
         AppError::BillingProviderUnavailable(
@@ -1602,11 +1613,12 @@ pub async fn get_bill(
         .billing
         .lago_client()
         .ok_or_else(|| AppError::BillingNotConfigured("Lago client is not configured".into()))?;
-    let bill = crate::services::billing::bill::current(
+    let bill = crate::services::billing::bill::current_with_country(
         &state.db,
         lago.as_ref(),
         &wallet,
         state.config.billing_rate_cache_ttl_secs,
+        state.config.billing_country_tax.enabled,
     )
     .await?;
     Ok(Json(CurrentBillResponse {
@@ -1853,7 +1865,11 @@ pub async fn stripe_billing_webhook(
         .get("stripe-signature")
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| AppError::BadRequest("Stripe webhook signature is required".into()))?;
-    match state.billing.stripe_billing_webhook(signature, &body).await {
+    match state
+        .billing
+        .stripe_billing_webhook(signature, &body, state.audit_chain_hmac_key.as_slice())
+        .await
+    {
         Ok(()) => Ok(StatusCode::NO_CONTENT),
         Err(AppError::BillingProviderUnavailable(error)) => {
             tracing::warn!(%error, "Stripe billing webhook requires retry");
@@ -2535,4 +2551,55 @@ pub async fn invoice_pdf(
         axum::http::HeaderValue::from_static("attachment; filename=invoice.pdf"),
     );
     Ok(response)
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct BillingCountryTaxResponse {
+    pub owner_id: String,
+    pub enabled: bool,
+    pub status: Option<crate::models::billing_country_tax_state::CountryTaxReadiness>,
+    pub reason: Option<String>,
+    pub country: Option<String>,
+    pub profile_version: i64,
+    pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+#[utoipa::path(get,path="/api/v1/billing/country-tax",tag="Billing",params(("owner_id"=Option<String>,Query)),responses((status=200,body=BillingCountryTaxResponse)),security(("bearer_auth"=[])))]
+pub async fn get_country_tax(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ProvisionWalletRequest>,
+) -> AppResult<Json<BillingCountryTaxResponse>> {
+    let actor = auth.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
+    let value = state
+        .db
+        .collection::<crate::models::billing_country_tax_state::BillingCountryTaxState>(
+            crate::models::billing_country_tax_state::COLLECTION_NAME,
+        )
+        .find_one(bson::doc! {"owner_id":&owner.owner_id})
+        .await?;
+    let enabled = state.config.billing_country_tax.enabled;
+    Ok(Json(BillingCountryTaxResponse {
+        owner_id: owner.owner_id,
+        enabled,
+        status: enabled.then(|| {
+            value.as_ref().map_or(
+                crate::models::billing_country_tax_state::CountryTaxReadiness::PendingEvaluation,
+                |v| v.status,
+            )
+        }),
+        reason: enabled.then(|| {
+            value
+                .as_ref()
+                .map_or("not_evaluated".into(), |v| v.reason.clone())
+        }),
+        country: value.as_ref().and_then(|v| v.country.clone()),
+        profile_version: value.as_ref().map_or(0, |v| v.evaluated_profile_version),
+        updated_at: value.map(|v| v.updated_at),
+    }))
 }

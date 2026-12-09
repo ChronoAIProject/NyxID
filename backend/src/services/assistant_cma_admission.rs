@@ -15,7 +15,7 @@ use super::{
     assistant_cma_gateway::{
         CatalogCmaGateway, CmaGateway, validate_idempotency_key, validate_remote_id,
     },
-    assistant_cma_legacy_service as legacy, assistant_cma_sandbox_service as sandboxes,
+    assistant_cma_sandbox_service as sandboxes,
     proxy_service::ProxyTarget,
 };
 use crate::{
@@ -1074,6 +1074,7 @@ fn parent_read_error(error: super::assistant_cma_gateway::CmaGatewayError) -> Ap
     use super::assistant_cma_gateway::CmaGatewayError;
     match error {
         CmaGatewayError::Forbidden
+        | CmaGatewayError::ResourceNotOwned
         | CmaGatewayError::NotFound
         | CmaGatewayError::UpstreamAuthorizationUnavailable => sandboxes::missing_creation(),
         error => error.into(),
@@ -1129,16 +1130,17 @@ async fn resolve_proxy_parent(
             Ok(Some(row))
         };
     }
-    legacy::verify(
-        &permit.db,
-        &permit.gateway,
-        owner,
-        &sandbox_id,
-        evidence,
-        &permit.method,
-        &permit.path,
-    )
-    .await?;
+    let observed = match evidence {
+        Some(observed) => observed,
+        None => permit
+            .gateway
+            .get_sandbox_provenance(owner, &sandbox_id)
+            .await
+            .map_err(|_| sandboxes::missing_creation())?,
+    };
+    if observed.id != sandbox_id || !observed.is_owned_personal(owner) {
+        return Err(sandboxes::missing_creation());
+    }
     Ok(None)
 }
 
@@ -2474,17 +2476,26 @@ mod tests {
                 memory_mib: None,
                 capacity_source: None,
                 last_activity_at: None,
+                created_at: None,
+                updated_at: None,
+                retired_at: None,
             }
         }
     }
     use super::super::assistant_cma_gateway::{
         CmaAgent, CmaDesktopDescriptor, CmaEventSnapshot, CmaGatewayError, CmaLifecycleResult,
-        CmaResponse, CmaResult, CmaSandbox, CmaTranscript,
+        CmaPage, CmaResponse, CmaResult, CmaSandbox, CmaTranscript,
     };
     #[async_trait::async_trait]
     impl CmaGateway for RecoveryGateway {
         async fn service_id(&self, _: &str) -> CmaResult<String> {
             Ok("service".into())
+        }
+        async fn list_sandboxes(&self, _: &str, _: Option<&str>) -> CmaResult<CmaPage<CmaSandbox>> {
+            Ok(CmaPage {
+                items: Vec::new(),
+                next_cursor: None,
+            })
         }
         async fn get_lifecycle(&self, owner: &str, id: &str) -> CmaResult<Value> {
             assert_eq!(owner, "owner");

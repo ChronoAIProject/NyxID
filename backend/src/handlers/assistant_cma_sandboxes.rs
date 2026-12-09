@@ -5,7 +5,7 @@ use crate::{
     mw::auth::AuthUser,
     services::{
         assistant_cma_agent_service as agents,
-        assistant_cma_gateway::{CatalogCmaGateway, validate_idempotency_key},
+        assistant_cma_gateway::{CatalogCmaGateway, validate_idempotency_key, validate_remote_id},
         assistant_cma_sandbox_service as sandboxes,
     },
 };
@@ -82,6 +82,30 @@ fn audit(state: &AppState, owner: &str, id: &str, action: &str) {
     );
 }
 
+const LINKED_SANDBOX_MANAGEMENT_CONFLICT: &str = "This Sandbox was created at CMA; manage it there";
+
+fn is_linked_remote_candidate(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_err() && validate_remote_id(id).is_ok()
+}
+
+async fn refuse_linked_management(state: &AppState, owner: &str, id: &str) -> AppError {
+    if !is_linked_remote_candidate(id) {
+        return sandboxes::missing_creation();
+    }
+    let gateway = CatalogCmaGateway::new(state);
+    if matches!(
+        sandboxes::find_created(&state.db, &gateway, owner, id).await,
+        Ok(Some(_))
+    ) {
+        return sandboxes::missing_creation();
+    }
+    match sandboxes::verify_linked_sandbox(&gateway, owner, id).await {
+        Ok(_) => AppError::Conflict(LINKED_SANDBOX_MANAGEMENT_CONFLICT.into()),
+        Err(AppError::NotFound(_)) => sandboxes::missing_creation(),
+        Err(error) => error,
+    }
+}
+
 pub async fn list(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -99,11 +123,25 @@ pub async fn detail(
     Path(id): Path<String>,
 ) -> AppResult<Json<sandboxes::SandboxDto>> {
     let owner = owner(&state, &auth).await?;
-    let row = sandboxes::get_owned(&state.db, &owner, &id).await?;
-    let gateway = CatalogCmaGateway::for_service(&state, &row.cma_service_id);
-    Ok(Json(
-        sandboxes::detail_live(&state.db, &gateway, &owner, &id).await?,
-    ))
+    match sandboxes::get_owned(&state.db, &owner, &id).await {
+        Ok(row) => {
+            let gateway = CatalogCmaGateway::for_service(&state, &row.cma_service_id);
+            Ok(Json(
+                sandboxes::detail_live(&state.db, &gateway, &owner, &id).await?,
+            ))
+        }
+        Err(AppError::NotFound(_)) if is_linked_remote_candidate(&id) => {
+            let gateway = CatalogCmaGateway::new(&state);
+            if let Some(row) = sandboxes::find_created(&state.db, &gateway, &owner, &id).await? {
+                let pinned = CatalogCmaGateway::for_service(&state, &row.cma_service_id);
+                return Ok(Json(
+                    sandboxes::detail_live(&state.db, &pinned, &owner, &row.id).await?,
+                ));
+            }
+            Ok(Json(sandboxes::detail_linked(&gateway, &owner, &id).await?))
+        }
+        Err(error) => Err(error),
+    }
 }
 pub async fn label(
     State(state): State<AppState>,
@@ -112,6 +150,9 @@ pub async fn label(
     Json(body): Json<LabelRequest>,
 ) -> AppResult<Json<sandboxes::SandboxDto>> {
     let owner = owner(&state, &auth).await?;
+    if let Err(AppError::NotFound(_)) = sandboxes::get_owned(&state.db, &owner, &id).await {
+        return Err(refuse_linked_management(&state, &owner, &id).await);
+    }
     let row = sandboxes::update_label(&state.db, &owner, &id, body.generation, &body.label).await?;
     audit(&state, &owner, &id, "rename");
     Ok(Json(row))
@@ -124,7 +165,13 @@ pub async fn commands(
     Json(body): Json<CommandRequest>,
 ) -> AppResult<(StatusCode, Json<sandboxes::SandboxCommandDto>)> {
     let owner = owner(&state, &auth).await?;
-    let row = sandboxes::get_owned(&state.db, &owner, &id).await?;
+    let row = match sandboxes::get_owned(&state.db, &owner, &id).await {
+        Ok(row) => row,
+        Err(AppError::NotFound(_)) => {
+            return Err(refuse_linked_management(&state, &owner, &id).await);
+        }
+        Err(error) => return Err(error),
+    };
     let gateway = CatalogCmaGateway::for_service(&state, &row.cma_service_id);
     let (command, action) = match body.command {
         Command::Pause => (Some(sandboxes::SandboxCommand::Pause), "pause"),
@@ -181,7 +228,13 @@ pub async fn retire(
     Json(body): Json<GenerationRequest>,
 ) -> AppResult<(StatusCode, Json<sandboxes::SandboxCommandDto>)> {
     let owner = owner(&state, &auth).await?;
-    let row = sandboxes::get_owned(&state.db, &owner, &id).await?;
+    let row = match sandboxes::get_owned(&state.db, &owner, &id).await {
+        Ok(row) => row,
+        Err(AppError::NotFound(_)) => {
+            return Err(refuse_linked_management(&state, &owner, &id).await);
+        }
+        Err(error) => return Err(error),
+    };
     let gateway = CatalogCmaGateway::for_service(&state, &row.cma_service_id);
     let result = sandboxes::retire(
         &state.db,
@@ -209,11 +262,29 @@ pub async fn events(
     Query(query): Query<PageQuery>,
 ) -> AppResult<Json<crate::services::assistant_cma_gateway::CmaEventSnapshot>> {
     let owner = owner(&state, &auth).await?;
-    let row = sandboxes::get_owned(&state.db, &owner, &id).await?;
-    let gateway = CatalogCmaGateway::for_service(&state, &row.cma_service_id);
-    Ok(Json(
-        sandboxes::events(&state.db, &gateway, &owner, &id, query.cursor.as_deref()).await?,
-    ))
+    match sandboxes::get_owned(&state.db, &owner, &id).await {
+        Ok(row) => {
+            let gateway = CatalogCmaGateway::for_service(&state, &row.cma_service_id);
+            Ok(Json(
+                sandboxes::events(&state.db, &gateway, &owner, &id, query.cursor.as_deref())
+                    .await?,
+            ))
+        }
+        Err(AppError::NotFound(_)) if is_linked_remote_candidate(&id) => {
+            let gateway = CatalogCmaGateway::new(&state);
+            if let Some(row) = sandboxes::find_created(&state.db, &gateway, &owner, &id).await? {
+                let pinned = CatalogCmaGateway::for_service(&state, &row.cma_service_id);
+                return Ok(Json(
+                    sandboxes::events(&state.db, &pinned, &owner, &row.id, query.cursor.as_deref())
+                        .await?,
+                ));
+            }
+            Ok(Json(
+                sandboxes::events_linked(&gateway, &owner, &id, query.cursor.as_deref()).await?,
+            ))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

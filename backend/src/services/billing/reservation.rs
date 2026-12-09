@@ -44,6 +44,7 @@ pub(crate) enum SettlementFailureDisposition {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerReservation {
+    pub country_tax_required: bool,
     pub layer: BillingLayer,
     pub metric: crate::models::service_billing::BillingMetric,
     pub lago_metric_code: String,
@@ -65,12 +66,32 @@ pub struct BillingReservation {
     pub layers: Vec<LayerReservation>,
 }
 
+// Flag-off compatibility entrypoint retained for existing behavioral fixtures.
+#[cfg(test)]
 pub async fn gate_and_reserve(
     db: &mongodb::Database,
     lago: Option<&dyn LagoApi>,
     ctx: &BillingRouteContext,
     billing_fail_closed: bool,
     rate_cache_ttl_secs: u64,
+) -> AppResult<Option<BillingReservation>> {
+    gate_and_reserve_with_country(
+        db,
+        lago,
+        ctx,
+        billing_fail_closed,
+        rate_cache_ttl_secs,
+        false,
+    )
+    .await
+}
+pub async fn gate_and_reserve_with_country(
+    db: &mongodb::Database,
+    lago: Option<&dyn LagoApi>,
+    ctx: &BillingRouteContext,
+    billing_fail_closed: bool,
+    rate_cache_ttl_secs: u64,
+    country_tax_required: bool,
 ) -> AppResult<Option<BillingReservation>> {
     if !ctx.has_billable_layers() {
         return Ok(None);
@@ -117,11 +138,14 @@ pub async fn gate_and_reserve(
         ));
     }
 
-    let layers = estimate_layer_reservations(db, ctx, rate_cache_ttl_secs).await?;
+    let mut layers = estimate_layer_reservations(db, ctx, rate_cache_ttl_secs).await?;
+    for layer in &mut layers {
+        layer.country_tax_required = country_tax_required;
+    }
     // Best effort before the transaction: benefit-only admissions must survive
     // tax provider outages. Wallet funding checks freshness in the transaction.
     if wallet.stripe_enrollment.is_some() {
-        super::purchases::ensure_usage_period(db, lago, &wallet).await?;
+        let _ = super::purchases::ensure_usage_period(db, lago, &wallet).await;
     }
     let _ = super::taxes::ensure_fresh(db, lago, &wallet, rate_cache_ttl_secs).await;
     let result = if ctx.managed_admission.is_some() {
@@ -1133,6 +1157,7 @@ pub(crate) async fn estimate_layer_reservations(
             ctx.estimated_quantity(metric)
         };
         reservations.push(LayerReservation {
+            country_tax_required: false,
             layer,
             metric,
             lago_metric_code: code.to_string(),

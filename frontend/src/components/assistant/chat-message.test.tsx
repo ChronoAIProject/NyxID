@@ -2003,3 +2003,42 @@ it("keeps a refused scope attempt and a subsequent successful save visible in th
   expect(screen.getAllByText(name)[1]?.closest("summary")).toHaveAttribute("data-tool-status", "done");
   expect(screen.queryByText(/The tool reported an error/)).toBeNull();
 });
+
+it("renders compact service outcome details for HTTP statuses and pre-dispatch stages", () => {
+  render(<ChatMessageBubble message={{ ...BASE, status: "complete", toolCalls: [
+    {
+      id: "auth-err",
+      name: "cma__get_api_v1_agents",
+      status: "error",
+      startedAt: 1,
+      failure: { kind: "service_status", status: 401 },
+      serviceOutcome: { stage: "downstream", downstream_status: 401, error_code: "not_authenticated", operation: "get_api_v1_agents", connection_id: "conn-1" },
+    },
+    {
+      id: "empty-ok",
+      name: "cma__get_api_v1_sandboxes",
+      status: "done",
+      startedAt: 2,
+      serviceOutcome: { stage: "downstream", downstream_status: 200, operation: "get_api_v1_sandboxes", connection_id: "conn-1" },
+    },
+    {
+      id: "policy-stop",
+      name: "cma__get_api_v1_agents",
+      status: "error",
+      startedAt: 3,
+      serviceOutcome: { stage: "policy_refusal", error_code: "approval_denied", operation: "get_api_v1_agents" },
+    },
+    {
+      id: "unknown-stage",
+      name: "cma__get_api_v1_agents",
+      status: "error",
+      startedAt: 4,
+      serviceOutcome: { stage: "unknown" },
+    },
+  ] }} />);
+  fireEvent.click(screen.getByRole("button", { name: /Turn details:/ }));
+  expect(screen.getByText("HTTP 401 · not_authenticated")).toBeVisible();
+  expect(screen.getByText("HTTP 200")).toBeVisible();
+  expect(screen.getByText("Refused by policy")).toBeVisible();
+  expect(screen.getByText("Outcome unavailable")).toBeVisible();
+});

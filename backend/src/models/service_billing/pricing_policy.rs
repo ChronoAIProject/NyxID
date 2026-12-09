@@ -433,9 +433,6 @@ pub enum OverrideTargetKey {
     CmaSandboxCard {
         metric: Option<CmaSandboxMetric>,
     },
-    RemoteMachineProfile {
-        profile_version: String,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

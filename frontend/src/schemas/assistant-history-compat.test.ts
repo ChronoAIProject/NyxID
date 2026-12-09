@@ -88,3 +88,32 @@ test("2345 future attachment, machine, platform and delegation metadata stay loc
   assert.notEqual(page.messages[0]?.attachments[0]?.image_input, "sent");
   assert.equal(page.cma_operations?.[0]?.kind, "future_kind");
 });
+
+test("3149 tolerant service_outcome accepts valid, legacy, unknown-stage and malformed rows", () => {
+  const wire = structuredClone(fixture);
+  wire.conversation.active_turn.activities[0].service_outcome = {
+    stage: "downstream",
+    downstream_status: 401,
+    error_code: "not_authenticated",
+    operation: "get_api_v1_agents",
+    connection_id: "conn-1",
+    future_extra: true,
+  };
+  wire.conversation.active_turn.activities[1].service_outcome = {
+    stage: "future_stage",
+  };
+  wire.conversation.active_turn.activities[2].service_outcome = {
+    stage: 123,
+  };
+  const page = historySchema.parse(wire);
+  assert.deepEqual(page.conversation.active_turn?.activities[0]?.service_outcome, {
+    stage: "downstream",
+    downstream_status: 401,
+    error_code: "not_authenticated",
+    operation: "get_api_v1_agents",
+    connection_id: "conn-1",
+  });
+  assert.equal(page.conversation.active_turn?.activities[1]?.service_outcome?.stage, "unknown");
+  assert.equal(page.conversation.active_turn?.activities[2]?.service_outcome, undefined);
+  assert.equal(page.conversation.active_turn?.activities[3]?.service_outcome, undefined);
+});

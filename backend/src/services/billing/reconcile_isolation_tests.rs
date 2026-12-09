@@ -216,7 +216,7 @@ async fn billing_pass_isolation_prerequisite_and_clean_commands() {
     );
     assert_eq!(
         commands.len(),
-        55,
+        54,
         "comparison and organization funding retain bounded discovery reads while unactivated"
     );
     assert_eq!(
@@ -237,7 +237,7 @@ async fn billing_pass_isolation_prerequisite_and_clean_commands() {
     assert!(error.contains("schedules:") && error.contains("grant_expiry:"));
     assert_eq!(
         seen.lock().unwrap().len(),
-        55,
+        54,
         "failure publication adds no extra command beyond the holdless reads"
     );
     let count = |command: &str| {
@@ -265,7 +265,7 @@ async fn billing_pass_isolation_prerequisite_and_clean_commands() {
     r.run_once().await.unwrap();
     assert_eq!(
         seen.lock().unwrap().len(),
-        55,
+        54,
         "clearing status adds no command"
     );
     assert_eq!(count("update"), 1);
@@ -275,7 +275,7 @@ async fn billing_pass_isolation_prerequisite_and_clean_commands() {
         "clearing failures retains the informational warming timestamp"
     );
     println!(
-        "BILLING_PASS_STATUS failure_commands=55 clear_commands=55 failed_updates=1 clear_updates=1 added_commands=0"
+        "BILLING_PASS_STATUS failure_commands=54 clear_commands=54 failed_updates=1 clear_updates=1 added_commands=0"
     );
     db.drop().await.unwrap();
 }
