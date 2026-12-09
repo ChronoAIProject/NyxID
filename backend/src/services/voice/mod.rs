@@ -21,6 +21,8 @@ pub mod execution;
 pub mod grok;
 pub mod grok_runtime;
 #[cfg(test)]
+mod grok_runtime_tests;
+#[cfg(test)]
 mod hangup_session_tests;
 mod link_handles;
 pub(crate) mod links;
