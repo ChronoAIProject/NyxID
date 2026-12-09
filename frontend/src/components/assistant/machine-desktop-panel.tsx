@@ -157,12 +157,14 @@ export function MachineDesktopPanel({
   const [attempt, setAttempt] = useState(0);
   const [connected, setConnected] = useState(false);
   const [controls, setControls] = useState(false);
+  const [handBack, setHandBack] = useState<"idle" | "pending" | "failed">("idle");
   const updateControls = useCallback((allowed: boolean) => {
     if (!allowed || !granted.current) cancelPendingMove();
     granted.current = allowed;
     if (!allowed) {
       controlIntent.current = false;
       returningControl.current = false;
+      setHandBack("idle");
       pointer.current = null;
     }
     setControls(allowed);
@@ -220,6 +222,7 @@ export function MachineDesktopPanel({
       if (type === "hand_back") {
         updateControls(false);
         returningControl.current = true;
+        setHandBack("pending");
         setController("returning");
       }
       socket.current.send(JSON.stringify({ type, note }));
@@ -392,6 +395,7 @@ export function MachineDesktopPanel({
             const awaitingHandBack = returningControl.current;
             updateControls(false);
             returningControl.current = awaitingHandBack;
+            if (awaitingHandBack) setHandBack("failed");
             setError(
               typeof message.message === "string"
                 ? message.message
@@ -776,6 +780,7 @@ export function MachineDesktopPanel({
         connected={connected}
         controls={controls}
         controller={controller}
+        handBack={handBack}
         control={control}
       />
       {controls ? (
@@ -788,15 +793,21 @@ function DesktopControls({
   connected,
   controls,
   controller,
+  handBack,
   control,
 }: {
   readonly connected: boolean;
   readonly controls: boolean;
   readonly controller: string;
+  readonly handBack: "idle" | "pending" | "failed";
   readonly control: (type: string, note?: string) => void;
 }) {
   useUiTranslation();
   const form = useAppForm({ defaultValues: { note: "" } });
+  const { reset } = form;
+  useEffect(() => {
+    if (!controls && handBack === "idle") reset();
+  }, [controls, handBack, reset]);
   return (
     <div className="flex min-w-0 items-center justify-end gap-2">
       {!controls ? (
@@ -804,15 +815,15 @@ function DesktopControls({
           size="sm"
           className="shrink-0"
           variant="primary"
-          disabled={!connected || controller === "taking" || controller === "returning"}
+          disabled={!connected || controller === "taking" || handBack !== "idle"}
           onClick={() => control("take_control")}
         >{translateUi("Take control")}</Button>
-      ) : (
+      ) : null}
+      {controls || handBack === "failed" ? (
         <form
           className="flex min-w-0 flex-1 gap-2"
           onSubmit={form.handleSubmit(({ note }) => {
             control("hand_back", note);
-            form.reset();
           })}
         >
           <Input
@@ -824,7 +835,7 @@ function DesktopControls({
           />
           <Button type="submit" size="sm" className="shrink-0" variant="primary">{translateUi("Hand back")}</Button>
         </form>
-      )}
+      ) : null}
       <Button
         size="sm"
         className="shrink-0"
