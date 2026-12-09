@@ -1159,10 +1159,16 @@ async fn connect_and_serve(
         config.server.proxy_max_body_size.into(),
     );
     if let Some(machine) = &machine {
-        capabilities.insert(
-            "machine".into(),
-            serde_json::to_value(machine.profile().await)?,
-        );
+        let profile = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => {
+                writer_task.abort();
+                let _ = writer_task.await;
+                return Ok(None);
+            }
+            profile = machine.profile() => profile,
+        };
+        capabilities.insert("machine".into(), serde_json::to_value(profile)?);
     }
     if let (Some(machine), Some(secret)) = (&machine, &signing_secret) {
         let bytes = zeroize::Zeroizing::new(hex::decode(secret.as_str()).unwrap_or_default());

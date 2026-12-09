@@ -2516,12 +2516,29 @@ impl Runtime {
     }
 
     pub async fn shutdown(&self) {
-        self.jobs.cancel_all().await;
+        self.shutdown_with_grace(BROWSER_SHUTDOWN_GRACE).await;
+    }
+
+    async fn shutdown_with_grace(&self, browser_grace: std::time::Duration) {
+        self.turns.stop(None);
         #[cfg(target_os = "linux")]
-        for child in self.context_children().await {
-            child.stop_local().await;
+        let children = self.context_children().await;
+        #[cfg(not(target_os = "linux"))]
+        let children: Vec<Arc<Runtime>> = Vec::new();
+        for child in &children {
+            child.release_local_control_and_drivers().await;
         }
-        self.stop_local().await;
+        self.release_local_control_and_drivers().await;
+        self.jobs.cancel_all().await;
+        // Close all managed browsers concurrently under one shared grace budget
+        // so profiles flush cleanly within Docker's default 10-second stop window.
+        let deadline = tokio::time::Instant::now() + browser_grace;
+        let mut closers = Vec::with_capacity(children.len() + 1);
+        for child in &children {
+            closers.push(child.close_local_browsers(deadline));
+        }
+        closers.push(self.close_local_browsers(deadline));
+        futures::future::join_all(closers).await;
     }
 
     async fn contexts_busy(&self) -> bool {
@@ -2537,14 +2554,29 @@ impl Runtime {
         false
     }
 
-    async fn stop_local(&self) {
+    async fn release_owner_control(&self) {
+        for (desktop, control) in [
+            (&self.desktop, &self.owner_control),
+            (&self.dev_desktop, &self.dev_owner_control),
+        ] {
+            let text = {
+                let mut session = desktop.session.lock().await;
+                session
+                    .take()
+                    .map(|mut active| std::mem::take(&mut active.owner_text))
+            };
+            // Advance to an even epoch so owner_in_control() becomes false and
+            // any active owner input or drag observing this watch cancels.
+            control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2);
+            drop(text);
+        }
+    }
+
+    async fn release_local_control_and_drivers(&self) {
+        self.release_owner_control().await;
         if let Some(task) = self.dev_desktop.capture.get() {
             task.abort();
         }
-        if let Some(browser) = self.browser.lock().await.take() {
-            browser.stop().await;
-        }
-        self.dev_browser.lock().await.take();
         if let Some(task) = self.desktop.capture.get() {
             task.abort();
         }
@@ -2555,7 +2587,44 @@ impl Runtime {
             driver.stop().await;
         }
     }
+
+    async fn close_local_browsers(&self, deadline: tokio::time::Instant) {
+        let close_secure = async {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let browser = match tokio::time::timeout(remaining, self.browser.lock()).await {
+                Ok(mut guard) => guard.take(),
+                Err(_) => {
+                    tracing::warn!("secure browser lock contended during shutdown");
+                    None
+                }
+            };
+            if let Some(browser) = browser {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                browser.shutdown_gracefully(remaining).await;
+            }
+        };
+        let close_dev = async {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let dev_browser = match tokio::time::timeout(remaining, self.dev_browser.lock()).await {
+                Ok(mut guard) => guard.take(),
+                Err(_) => {
+                    tracing::warn!("developer browser lock contended during shutdown");
+                    None
+                }
+            };
+            if let Some(mut dev_browser) = dev_browser {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                dev_browser.shutdown_gracefully(remaining).await;
+            }
+        };
+        tokio::join!(close_secure, close_dev);
+    }
 }
+
+/// Shared graceful-exit budget across all managed browsers during node shutdown.
+/// Together with the 2-second job cancellation grace, worst-case machine
+/// shutdown fits comfortably inside Docker's default 10-second stop timeout.
+const BROWSER_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn computer_ready(
     tools: &[String],
@@ -4430,5 +4499,209 @@ mod authority_runtime_tests {
         );
 
         runtime.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn shutdown_releases_owner_control_cancels_jobs_flushes_browsers_concurrently_and_preserves_update_journal()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let node_dir = root.path().join("node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let runtime = Runtime::new(
+            &Config {
+                shell: true,
+                allow_root: true,
+                roots: vec![root.path().to_owned()],
+                ..Default::default()
+            },
+            &uuid::Uuid::new_v4().to_string(),
+            &node_dir,
+        )
+        .unwrap();
+
+        // Populate a durable update journal that shutdown must never disturb.
+        std::fs::create_dir_all(&runtime.update_directory).unwrap();
+        let journal_path = runtime.update_directory.join("native-journal.json");
+        let journal_bytes = br#"{"previous":"/opt/nyxid/prev","progress":{"phase":"restarting"}}"#;
+        std::fs::write(&journal_path, journal_bytes).unwrap();
+
+        // Activate owner control on both displays.
+        runtime.owner_control.send_replace(1);
+        runtime.dev_owner_control.send_replace(3);
+        *runtime.desktop.session.lock().await = Some(desktop::custody_test_session());
+        *runtime.dev_desktop.session.lock().await = Some(desktop::custody_test_session());
+        let secure_control_rx = runtime.owner_control.subscribe();
+        let dev_control_rx = runtime.dev_owner_control.subscribe();
+        assert!(runtime.owner_in_control());
+
+        // Start a real background job that records when SIGTERM cancels it.
+        let events = root.path().join("events.log");
+        let job_ready = root.path().join("job.ready");
+        let job_script = root.path().join("job.py");
+        std::fs::write(
+            &job_script,
+            r#"import signal, sys, time
+def on_term(_s, _f):
+    with open(sys.argv[2], "a") as f:
+        f.write("job-cancelled\n")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+with open(sys.argv[1], "w") as f:
+    f.write("ready")
+while True:
+    time.sleep(0.05)
+"#,
+        )
+        .unwrap();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let started_job = runtime
+            .jobs
+            .start(
+                jobs::Exec {
+                    scope: cancellation::Scope::default(),
+                    job_id: job_id.clone(),
+                    command: format!(
+                        "python3 '{}' '{}' '{}'",
+                        job_script.display(),
+                        job_ready.display(),
+                        events.display(),
+                    ),
+                    cwd: Some(root.path().to_string_lossy().into_owned()),
+                    env: Default::default(),
+                    stdin: None,
+                    timeout_secs: Some(30),
+                    background: true,
+                },
+                &runtime.identity,
+                &runtime.roots,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started_job["job_id"], job_id);
+        for _ in 0..100 {
+            if job_ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(job_ready.exists(), "background job did not start");
+
+        // Attach a fake Secure browser that flushes on SIGTERM (takes 250ms).
+        let secure_ready = root.path().join("secure.ready");
+        let secure_script = root.path().join("secure.py");
+        std::fs::write(
+            &secure_script,
+            r#"import signal, sys, time
+def on_term(_s, _f):
+    time.sleep(0.25)
+    with open(sys.argv[2], "a") as f:
+        f.write("secure-flushed\n")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+with open(sys.argv[1], "w") as f:
+    f.write("ready")
+while True:
+    time.sleep(0.05)
+"#,
+        )
+        .unwrap();
+        let mut secure_cmd = tokio::process::Command::new("python3");
+        runtime.identity.prepare(&mut secure_cmd).unwrap();
+        secure_cmd
+            .arg(&secure_script)
+            .arg(&secure_ready)
+            .arg(&events);
+        let secure_browser =
+            browser::Browser::from_child_for_test(root.path(), secure_cmd.spawn().unwrap()).await;
+        for _ in 0..100 {
+            if secure_ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(secure_ready.exists(), "fake secure browser did not start");
+        *runtime.browser.lock().await = Some(secure_browser);
+
+        // Attach a fake Dev browser that flushes on CDP Browser.close (takes 250ms).
+        let dev_done = root.path().join("dev.done");
+        let (parent_pipe, mut peer_pipe) = tokio::net::UnixStream::pair().unwrap();
+        let mut dev_cmd = tokio::process::Command::new("/bin/sh");
+        runtime.identity.prepare(&mut dev_cmd).unwrap();
+        dev_cmd
+            .arg("-c")
+            .arg("while [ ! -f \"$1\" ]; do sleep 0.02; done; exit 0")
+            .arg("fake-dev")
+            .arg(&dev_done);
+        let dev_browser =
+            dev_browser::DevBrowser::from_child_for_test(dev_cmd.spawn().unwrap(), parent_pipe);
+        *runtime.dev_browser.lock().await = Some(dev_browser);
+
+        let events_dev = events.clone();
+        let dev_done_clone = dev_done.clone();
+        let peer_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(&mut peer_pipe);
+            let mut raw = Vec::new();
+            reader.read_until(0, &mut raw).await.unwrap();
+            assert_eq!(raw.pop(), Some(0));
+            let msg: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(msg["method"], "Browser.close");
+            let mut reply = serde_json::to_vec(&json!({"id": msg["id"], "result": {}})).unwrap();
+            reply.push(0);
+            peer_pipe.write_all(&reply).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&events_dev)
+                .unwrap();
+            writeln!(file, "dev-flushed").unwrap();
+            std::fs::write(&dev_done_clone, "done").unwrap();
+        });
+
+        let started = tokio::time::Instant::now();
+        runtime.shutdown_with_grace(Duration::from_secs(3)).await;
+        let elapsed = started.elapsed();
+        peer_task.await.unwrap();
+
+        // Owner control released and desktop sessions cleared.
+        assert!(!runtime.owner_in_control());
+        assert!(secure_control_rx.has_changed().unwrap());
+        assert!(dev_control_rx.has_changed().unwrap());
+        assert!(runtime.desktop.session.lock().await.is_none());
+        assert!(runtime.dev_desktop.session.lock().await.is_none());
+
+        // Job cancelled before browsers flushed, and both browsers flushed concurrently.
+        let job_state = runtime.jobs.result(&job_id, 0, 0, 0).await.unwrap();
+        assert_eq!(job_state["status"], "finished");
+        let lines: Vec<String> = std::fs::read_to_string(&events)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 3, "unexpected shutdown events: {lines:?}");
+        assert_eq!(
+            lines[0], "job-cancelled",
+            "jobs must cancel before browsers flush: {lines:?}"
+        );
+        assert!(lines.contains(&"secure-flushed".to_owned()));
+        assert!(lines.contains(&"dev-flushed".to_owned()));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "concurrent shutdown should stay well under budget; took {elapsed:?}"
+        );
+
+        // Browsers taken and update journal preserved untouched.
+        assert!(runtime.browser.lock().await.is_none());
+        assert!(runtime.dev_browser.lock().await.is_none());
+        assert_eq!(std::fs::read(&journal_path).unwrap(), journal_bytes);
     }
 }

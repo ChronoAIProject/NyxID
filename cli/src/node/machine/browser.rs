@@ -261,6 +261,101 @@ pub(super) fn runtime_directory(path: &Path, uid: u32, gid: u32, mode: u32) -> R
     Ok(())
 }
 
+pub(super) fn current_hostname() -> Result<String> {
+    let mut buf = [0u8; 512];
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len() - 1);
+    String::from_utf8(buf[..len].to_vec()).context("current hostname is not valid UTF-8")
+}
+
+fn parse_singleton_lock(raw: &[u8]) -> Option<(&str, u32)> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let (host, pid) = text.rsplit_once('-')?;
+    if host.is_empty()
+        || host.contains('/')
+        || host.bytes().any(|b| b.is_ascii_control())
+        || pid.is_empty()
+        || pid.starts_with('0')
+        || !pid.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let pid: u32 = pid.parse().ok()?;
+    if pid > i32::MAX as u32 {
+        return None;
+    }
+    Some((host, pid))
+}
+
+/// Remove Chromium profile singleton symlinks/sockets only when `SingletonLock`
+/// belongs to another hostname (for example after container recreation) or its
+/// target is malformed. Same-host locks are kept so Chromium reclaims dead-PID
+/// locks itself and never races an orphaned live Chromium that outlived a
+/// crashed supervisor.
+pub(super) fn remove_stale_singleton_locks(profile: &Path) -> Result<()> {
+    let host = current_hostname()?;
+    remove_stale_singleton_locks_for_host(profile, &host)
+}
+
+fn remove_stale_singleton_locks_for_host(profile: &Path, current_host: &str) -> Result<()> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    };
+    let c_profile = std::ffi::CString::new(profile.as_os_str().as_bytes())?;
+    let dir_fd = unsafe {
+        libc::open(
+            c_profile.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(error.into());
+    }
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+    let mut target = [0u8; 4096];
+    let n = unsafe {
+        libc::readlinkat(
+            dir_fd.as_raw_fd(),
+            c"SingletonLock".as_ptr(),
+            target.as_mut_ptr().cast(),
+            target.len(),
+        )
+    };
+    if n < 0 {
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ENOENT) => return Ok(()),
+            // Non-symlink SingletonLock is not a valid Chromium lock; clear it below.
+            Some(libc::EINVAL) => {}
+            _ => return Err(error.into()),
+        }
+    } else {
+        let len = n as usize;
+        if len < target.len()
+            && let Some((lock_host, _pid)) = parse_singleton_lock(&target[..len])
+            && lock_host == current_host
+        {
+            return Ok(());
+        }
+    }
+    for name in [c"SingletonLock", c"SingletonCookie", c"SingletonSocket"] {
+        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOENT) {
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn protected_runtime_parent(directory: &Path) -> Result<()> {
     let supervisor = unsafe { libc::geteuid() };
     std::fs::create_dir_all(directory)?;
@@ -675,6 +770,7 @@ impl Browser {
         let updates = PackageServer::acquire(port).await?;
         let profile = directory.join("browser-profile");
         runtime_directory(&profile, identity.uid, identity.gid, 0o700)?;
+        remove_stale_singleton_locks(&profile)?;
         let package_hash = hex::encode(Sha256::digest(PACKAGE));
         let marker = run.join("extension-package-sha256");
         let force =
@@ -895,8 +991,67 @@ impl Browser {
         }
     }
 
+    #[cfg(test)]
+    pub(super) async fn from_child_for_test(temp: &Path, child: tokio::process::Child) -> Self {
+        Self {
+            connection: Arc::new(Mutex::new(None)),
+            ready: Arc::new(Notify::new()),
+            context_browser: false,
+            startup: Arc::new(Startup::new()),
+            startup_verified: Arc::new(AtomicBool::new(false)),
+            connection_generation: Arc::new(AtomicU64::new(0)),
+            child: Mutex::new(Some(child)),
+            accept: tokio::spawn(std::future::pending()),
+            _updates: PackageServer::acquire(0).await.unwrap(),
+            socket: temp.join("unused.sock"),
+            _lock: std::fs::File::create(temp.join("supervisor.lock")).unwrap(),
+        }
+    }
+
     pub async fn stop(&self) {
         if let Some(mut child) = self.child.lock().await.take() {
+            if let Some(pid) = child.id()
+                && pid > 1
+            {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    }
+
+    /// Ask Chromium to flush its profile and exit cleanly on SIGTERM before
+    /// escalating to SIGKILL on the browser process group.
+    pub async fn shutdown_gracefully(&self, timeout: Duration) {
+        let Some(mut child) = self.child.lock().await.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let pid = child.id();
+        // Signal only the browser main process so Chromium coordinates flushing
+        // DOM storage with its StorageService/renderer children before exiting.
+        if let Some(pid) = pid
+            && pid > 1
+        {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
+        }
+        if tokio::time::timeout(timeout, child.wait()).await.is_err() {
+            tracing::warn!(
+                "secure browser did not exit within graceful shutdown budget; forcing termination"
+            );
+            if let Some(pid) = pid
+                && pid > 1
+            {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
             let _ = child.start_kill();
             let _ = child.wait().await;
         }
@@ -1683,5 +1838,234 @@ mod tests {
             assert_eq!(policy["RemoteDebuggingAllowed"], false);
             assert_eq!(policy["NativeMessagingUserLevelHosts"], false);
         }
+    }
+
+    fn seed_singleton_locks(profile: &Path, lock_target: &str) {
+        for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            let _ = std::fs::remove_file(profile.join(name));
+        }
+        std::os::unix::fs::symlink(lock_target, profile.join("SingletonLock")).unwrap();
+        std::os::unix::fs::symlink("5990300499344696187", profile.join("SingletonCookie")).unwrap();
+        std::os::unix::fs::symlink(
+            "/tmp/org.chromium.Chromium.stale/SingletonSocket",
+            profile.join("SingletonSocket"),
+        )
+        .unwrap();
+    }
+
+    fn spawn_and_reap_dead_pid() -> u32 {
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .or_else(|_| std::process::Command::new("/bin/true").spawn())
+            .unwrap();
+        let pid = child.id();
+        let _ = child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn singleton_lock_same_host_live_pid_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("browser-profile");
+        std::fs::create_dir(&profile).unwrap();
+        let host = current_hostname().unwrap();
+        let live_target = format!("{host}-{}", std::process::id());
+        seed_singleton_locks(&profile, &live_target);
+        std::fs::write(profile.join("Preferences"), br#"{"kept":true}"#).unwrap();
+
+        remove_stale_singleton_locks(&profile).unwrap();
+
+        for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            assert!(
+                std::fs::symlink_metadata(profile.join(name)).is_ok(),
+                "{name} must be kept for same-host live pid"
+            );
+        }
+        assert_eq!(
+            std::fs::read_link(profile.join("SingletonLock")).unwrap(),
+            PathBuf::from(&live_target)
+        );
+    }
+
+    #[test]
+    fn singleton_lock_same_host_dead_pid_is_kept_for_chromium() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("browser-profile");
+        std::fs::create_dir(&profile).unwrap();
+        let host = current_hostname().unwrap();
+        let dead_pid = spawn_and_reap_dead_pid();
+        let dead_target = format!("{host}-{dead_pid}");
+        seed_singleton_locks(&profile, &dead_target);
+
+        remove_stale_singleton_locks(&profile).unwrap();
+
+        for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            assert!(
+                std::fs::symlink_metadata(profile.join(name)).is_ok(),
+                "{name} must be kept for same-host dead pid so Chromium reclaims it"
+            );
+        }
+        assert_eq!(
+            std::fs::read_link(profile.join("SingletonLock")).unwrap(),
+            PathBuf::from(&dead_target)
+        );
+    }
+
+    #[test]
+    fn singleton_lock_other_host_and_malformed_targets_are_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("browser-profile");
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::write(profile.join("Preferences"), br#"{"kept":true}"#).unwrap();
+
+        // 1. Another host (including hyphenated hostname) is removed.
+        seed_singleton_locks(&profile, "other-container-host-148");
+        remove_stale_singleton_locks(&profile).unwrap();
+        for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            assert!(
+                std::fs::symlink_metadata(profile.join(name)).is_err(),
+                "{name} should be removed for foreign host"
+            );
+        }
+
+        // 2. Malformed symlink targets are removed.
+        for malformed in [
+            "no-pid-here",
+            "missingdash",
+            "-12345",
+            "host-0",
+            "host-0123",
+            "host-+123",
+            "host-99999999999",
+            "/tmp/path-123",
+        ] {
+            seed_singleton_locks(&profile, malformed);
+            remove_stale_singleton_locks(&profile).unwrap();
+            for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+                assert!(
+                    std::fs::symlink_metadata(profile.join(name)).is_err(),
+                    "{name} should be removed for malformed target {malformed:?}"
+                );
+            }
+        }
+
+        // 3. Non-symlink regular file at SingletonLock is treated as malformed and removed.
+        std::fs::write(profile.join("SingletonLock"), b"not-a-symlink").unwrap();
+        std::os::unix::fs::symlink("5990300499344696187", profile.join("SingletonCookie")).unwrap();
+        remove_stale_singleton_locks(&profile).unwrap();
+        assert!(std::fs::symlink_metadata(profile.join("SingletonLock")).is_err());
+        assert!(std::fs::symlink_metadata(profile.join("SingletonCookie")).is_err());
+
+        // 4. Hyphenated current hostname is matched accurately on the last hyphen.
+        seed_singleton_locks(&profile, "worker-node-01-4242");
+        remove_stale_singleton_locks_for_host(&profile, "worker-node-01").unwrap();
+        assert!(std::fs::symlink_metadata(profile.join("SingletonLock")).is_ok());
+        remove_stale_singleton_locks_for_host(&profile, "worker-node-02").unwrap();
+        assert!(std::fs::symlink_metadata(profile.join("SingletonLock")).is_err());
+
+        // 5. Profile data is preserved and symlinked profile directory is refused.
+        assert_eq!(
+            std::fs::read(profile.join("Preferences")).unwrap(),
+            br#"{"kept":true}"#
+        );
+        let symlinked = root.path().join("linked-profile");
+        std::os::unix::fs::symlink(&profile, &symlinked).unwrap();
+        assert!(remove_stale_singleton_locks(&symlinked).is_err());
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_signals_main_pid_only_and_waits_for_flush() {
+        let root = tempfile::tempdir().unwrap();
+        let ready = root.path().join("ready");
+        let flushed = root.path().join("flushed");
+        let helper_term = root.path().join("helper-term");
+        let script = root.path().join("fake-browser.py");
+        std::fs::write(
+            &script,
+            r#"import os, signal, subprocess, sys, time
+ready, flushed, helper_term = sys.argv[1:4]
+helper = subprocess.Popen([
+    sys.executable, "-c",
+    "import pathlib, signal, sys, time\n"
+    "def on_term(_s, _f): pathlib.Path(sys.argv[1]).write_text('helper-sigterm'); sys.exit(0)\n"
+    "signal.signal(signal.SIGTERM, on_term)\n"
+    "time.sleep(30)\n",
+    helper_term,
+])
+def on_term(_s, _f):
+    time.sleep(0.1)
+    with open(flushed, "w") as f:
+        f.write("flushed")
+    helper.kill()
+    helper.wait()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+with open(ready, "w") as f:
+    f.write("ready")
+while True:
+    time.sleep(0.1)
+"#,
+        )
+        .unwrap();
+        let mut command = Command::new("python3");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command)
+            .unwrap();
+        command
+            .arg(&script)
+            .arg(&ready)
+            .arg(&flushed)
+            .arg(&helper_term);
+        let child = command.spawn().unwrap();
+        let browser = Browser::from_child_for_test(root.path(), child).await;
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists(), "fake browser did not start");
+
+        browser.shutdown_gracefully(Duration::from_secs(3)).await;
+
+        assert_eq!(std::fs::read_to_string(&flushed).unwrap(), "flushed");
+        assert!(
+            !helper_term.exists(),
+            "helper child must not receive SIGTERM directly when signaling main browser PID"
+        );
+        assert!(!browser.alive().await);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_escalates_to_sigkill_after_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let ready = root.path().join("ready");
+        let mut command = Command::new("/bin/sh");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command)
+            .unwrap();
+        command
+            .arg("-c")
+            .arg("trap '' TERM; printf ready > \"$1\"; sleep 30")
+            .arg("fake-hung-browser")
+            .arg(&ready);
+        let child = command.spawn().unwrap();
+        let browser = Browser::from_child_for_test(root.path(), child).await;
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists(), "fake hung browser did not start");
+
+        let started = tokio::time::Instant::now();
+        browser
+            .shutdown_gracefully(Duration::from_millis(200))
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!browser.alive().await);
     }
 }

@@ -468,6 +468,27 @@ impl Context {
         ] {
             let role_root = identity.home.parent().context("context_role_missing")?;
             let runtime = role_root.join("tmp");
+            // Remove any stale session D-Bus socket left behind by an unclean
+            // kill before launching a fresh dbus-daemon for this context UID.
+            {
+                let c_runtime = std::ffi::CString::new(runtime.as_os_str().as_bytes())?;
+                let dir_fd = unsafe {
+                    libc::open(
+                        c_runtime.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if dir_fd >= 0 {
+                    let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+                    if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c"bus".as_ptr(), 0) } != 0 {
+                        let error = std::io::Error::last_os_error();
+                        ensure!(
+                            error.raw_os_error() == Some(libc::ENOENT),
+                            "context_dbus_unavailable"
+                        );
+                    }
+                }
+            }
             let bus = format!("unix:path={}", runtime.join("bus").display());
             identity.desktop = Some(super::process::DesktopEnvironment {
                 display: display.name.clone(),

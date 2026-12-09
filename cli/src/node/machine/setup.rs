@@ -882,6 +882,7 @@ fn install_supervisor(directory: &Path, profile: Option<&str>, computer: bool) -
     let suffix = profile.unwrap_or("default");
     let unit = format!("nyxid-machine-{suffix}.service");
     let mut display = String::new();
+    let mut after_units = String::from("network-online.target");
     if computer {
         for binary in [
             "Xvfb",
@@ -975,6 +976,9 @@ fn install_supervisor(directory: &Path, profile: Option<&str>, computer: bool) -
             "Environment=NYXID_DEV_DISPLAY=:{dev_number}\nEnvironment=NYXID_DEV_XAUTHORITY={}\n",
             dev_authority.display()
         ));
+        after_units.push_str(&format!(
+            " {display_unit} {session_unit} {dev_display_unit} {dev_session_unit}"
+        ));
         let status = std::process::Command::new("systemctl")
             .args(["daemon-reload"])
             .status()?;
@@ -996,7 +1000,7 @@ fn install_supervisor(directory: &Path, profile: Option<&str>, computer: bool) -
         }
     }
     let contents = format!(
-        "[Unit]\nDescription=NyxID machine supervisor\nAfter=network-online.target\n[Service]\nType=simple\nExecStart={} node start --config {}\n{display}Restart=on-failure\nUMask=0077\nLimitCORE=0\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=NyxID machine supervisor\nAfter={after_units}\n[Service]\nType=simple\nKillMode=mixed\nExecStart={} node start --config {}\n{display}Restart=on-failure\nUMask=0077\nLimitCORE=0\n[Install]\nWantedBy=multi-user.target\n",
         systemd_quote(&binary)?,
         systemd_quote(directory)?
     );

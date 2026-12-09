@@ -97,6 +97,7 @@ pub struct DevBrowser {
     sessions: HashMap<String, String>,
     console: VecDeque<Value>,
     network: VecDeque<Value>,
+    _lock: Option<std::fs::File>,
 }
 
 impl Drop for DevBrowser {
@@ -128,6 +129,32 @@ impl DevBrowser {
             })
     }
 
+    fn prepare_profile(
+        directory: &Path,
+        identity: &Identity,
+    ) -> Result<(std::fs::File, std::path::PathBuf)> {
+        browser::protected_runtime_parent(directory)?;
+        let lock = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(directory.join("dev-supervisor.lock"))?;
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(Failure::Setup.into());
+            }
+            file
+        };
+        let profile = directory.join("dev-browser-profile");
+        browser::runtime_directory(&profile, identity.uid, identity.gid, 0o700)?;
+        browser::remove_stale_singleton_locks(&profile)?;
+        Ok((lock, profile))
+    }
+
     async fn launch_inner(
         directory: &Path,
         identity: &Identity,
@@ -137,9 +164,7 @@ impl DevBrowser {
         if identity.uid == 0 {
             return Err(Failure::Identity.into());
         }
-        browser::protected_runtime_parent(directory)?;
-        let profile = directory.join("dev-browser-profile");
-        browser::runtime_directory(&profile, identity.uid, identity.gid, 0o700)?;
+        let (lock, profile) = Self::prepare_profile(directory, identity)?;
         let (parent, child_pipe) = std::os::unix::net::UnixStream::pair()?;
         parent.set_nonblocking(true)?;
         // Reserve a descriptor above Chromium's fixed pipe slots before pre_exec.
@@ -275,6 +300,7 @@ impl DevBrowser {
             sessions: HashMap::new(),
             console: VecDeque::new(),
             network: VecDeque::new(),
+            _lock: Some(lock),
         };
         tokio::time::timeout(
             Duration::from_secs(15),
@@ -283,6 +309,91 @@ impl DevBrowser {
         .await
         .context(Failure::Timeout)??;
         Ok(browser)
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_child_for_test(child: Child, pipe: UnixStream) -> Self {
+        Self {
+            child,
+            pipe: BufReader::new(pipe),
+            next_id: 0,
+            selected: None,
+            sessions: HashMap::new(),
+            console: VecDeque::new(),
+            network: VecDeque::new(),
+            _lock: None,
+        }
+    }
+
+    /// Ask the developer browser to flush its profile and exit cleanly over CDP
+    /// (`Browser.close`), falling back to SIGTERM if the pipe cannot accept the
+    /// command and escalating to SIGKILL on the process group after `timeout`.
+    pub async fn shutdown_gracefully(&mut self, timeout: Duration) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let pid = self.child.id();
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.next_id += 1;
+        let mut close_cmd = serde_json::to_vec(&json!({
+            "id": self.next_id,
+            "method": "Browser.close",
+            "params": {}
+        }))
+        .unwrap_or_default();
+        close_cmd.push(0);
+        let write_budget = timeout.min(Duration::from_secs(1));
+        let cdp_written = !close_cmd.is_empty()
+            && tokio::time::timeout(write_budget, async {
+                self.pipe.get_mut().write_all(&close_cmd).await?;
+                self.pipe.get_mut().flush().await
+            })
+            .await
+            .is_ok_and(|res| res.is_ok());
+        if !cdp_written
+            && let Some(pid) = pid
+            && pid > 1
+        {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
+        }
+        // Drain the pipe while waiting so Chromium's response to Browser.close
+        // never stalls on a full socket buffer.
+        let exited = tokio::time::timeout_at(deadline, async {
+            let pipe = &mut self.pipe;
+            let child = &mut self.child;
+            let mut pipe_open = cdp_written;
+            loop {
+                tokio::select! {
+                    status = child.wait() => break status,
+                    buf = pipe.fill_buf(), if pipe_open => {
+                        match buf {
+                            Ok(bytes) if !bytes.is_empty() => {
+                                let len = bytes.len();
+                                pipe.consume(len);
+                            }
+                            _ => pipe_open = false,
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        if exited.is_err() {
+            tracing::warn!(
+                "developer browser did not exit within graceful shutdown budget; forcing termination"
+            );
+            if let Some(pid) = pid
+                && pid > 1
+            {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            let _ = self.child.start_kill();
+            let _ = self.child.wait().await;
+        }
     }
 
     fn record(&mut self, event: &Value) {
@@ -1038,6 +1149,7 @@ mod tests {
                 sessions: HashMap::new(),
                 console: VecDeque::new(),
                 network: VecDeque::new(),
+                _lock: None,
             };
             match fault {
                 "write" => drop(peer),
@@ -1080,5 +1192,176 @@ mod tests {
                 .get("ExtensionInstallForcelist")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_sends_cdp_browser_close_and_waits_for_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let flushed = root.path().join("dev-flushed");
+        let (parent, mut peer) = UnixStream::pair().unwrap();
+        let mut command = Command::new("/bin/sh");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command)
+            .unwrap();
+        // Exit cleanly once the fake CDP peer writes the flushed sentinel.
+        command
+            .arg("-c")
+            .arg("while [ ! -f \"$1\" ]; do sleep 0.02; done; exit 0")
+            .arg("fake-dev-browser")
+            .arg(&flushed);
+        let child = command.spawn().unwrap();
+        let mut browser = DevBrowser::from_child_for_test(child, parent);
+
+        let flushed_clone = flushed.clone();
+        let peer_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(&mut peer);
+            let mut raw = Vec::new();
+            reader.read_until(0, &mut raw).await.unwrap();
+            assert_eq!(raw.pop(), Some(0));
+            let msg: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(msg["method"], "Browser.close");
+            let mut reply = serde_json::to_vec(&json!({"id": msg["id"], "result": {}})).unwrap();
+            reply.push(0);
+            peer.write_all(&reply).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            std::fs::write(&flushed_clone, "cdp-flushed").unwrap();
+        });
+
+        browser.shutdown_gracefully(Duration::from_secs(3)).await;
+        peer_task.await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&flushed).unwrap(), "cdp-flushed");
+        assert!(browser.child.id().is_none(), "child should be reaped");
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_falls_back_to_sigterm_and_escalates_on_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        // 1. Broken CDP pipe falls back to SIGTERM so the browser still flushes.
+        let ready = root.path().join("ready");
+        let flushed = root.path().join("sigterm-flushed");
+        let (parent, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let mut command = Command::new("python3");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command)
+            .unwrap();
+        command
+            .args([
+                "-c",
+                "import signal, sys, time\n\
+def on_term(_s, _f): open(sys.argv[2], 'w').write('sigterm-flushed'); sys.exit(0)\n\
+signal.signal(signal.SIGTERM, on_term)\n\
+open(sys.argv[1], 'w').write('ready')\n\
+while True: time.sleep(0.05)\n",
+            ])
+            .arg(&ready)
+            .arg(&flushed);
+        let child = command.spawn().unwrap();
+        let mut browser = DevBrowser::from_child_for_test(child, parent);
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists());
+        browser.shutdown_gracefully(Duration::from_secs(3)).await;
+        assert_eq!(
+            std::fs::read_to_string(&flushed).unwrap(),
+            "sigterm-flushed"
+        );
+        assert!(browser.child.id().is_none());
+
+        // 2. Hung process ignoring CDP/SIGTERM is escalated to SIGKILL on timeout.
+        let hung_ready = root.path().join("hung-ready");
+        let (parent2, _peer2) = UnixStream::pair().unwrap();
+        let mut hung = Command::new("/bin/sh");
+        Identity::resolve(None).unwrap().prepare(&mut hung).unwrap();
+        hung.arg("-c")
+            .arg("trap '' TERM; printf ready > \"$1\"; sleep 30")
+            .arg("fake-hung-dev")
+            .arg(&hung_ready);
+        let mut hung_browser = DevBrowser::from_child_for_test(hung.spawn().unwrap(), parent2);
+        for _ in 0..100 {
+            if hung_ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(hung_ready.exists());
+        let started = tokio::time::Instant::now();
+        hung_browser
+            .shutdown_gracefully(Duration::from_millis(200))
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(hung_browser.child.id().is_none());
+    }
+
+    #[test]
+    fn prepare_profile_applies_hostname_scoped_singleton_lock_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = Identity::resolve(None).unwrap();
+        let profile = root.path().join("dev-browser-profile");
+        std::fs::create_dir(&profile).unwrap();
+        let host = browser::current_hostname().unwrap();
+
+        let seed = |target: &str| {
+            for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+                let _ = std::fs::remove_file(profile.join(name));
+            }
+            std::os::unix::fs::symlink(target, profile.join("SingletonLock")).unwrap();
+            std::os::unix::fs::symlink("12345", profile.join("SingletonCookie")).unwrap();
+            std::os::unix::fs::symlink(
+                "/tmp/stale/SingletonSocket",
+                profile.join("SingletonSocket"),
+            )
+            .unwrap();
+        };
+
+        // Same host with live PID keeps all three lock entries.
+        seed(&format!("{host}-{}", std::process::id()));
+        {
+            let (_lock, prepared) = DevBrowser::prepare_profile(root.path(), &identity).unwrap();
+            assert_eq!(prepared, profile);
+            for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+                assert!(std::fs::symlink_metadata(profile.join(name)).is_ok());
+            }
+        }
+
+        // Same host with dead PID keeps all three lock entries for Chromium to reclaim.
+        let mut short = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .or_else(|_| std::process::Command::new("/bin/true").spawn())
+            .unwrap();
+        let dead_pid = short.id();
+        let _ = short.wait().unwrap();
+        seed(&format!("{host}-{dead_pid}"));
+        {
+            let (_lock, _) = DevBrowser::prepare_profile(root.path(), &identity).unwrap();
+            for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+                assert!(std::fs::symlink_metadata(profile.join(name)).is_ok());
+            }
+        }
+
+        // Foreign host removes all three lock entries.
+        seed("other-host-999");
+        {
+            let (_lock, _) = DevBrowser::prepare_profile(root.path(), &identity).unwrap();
+            for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+                assert!(std::fs::symlink_metadata(profile.join(name)).is_err());
+            }
+        }
+
+        // Malformed target removes all three lock entries.
+        seed("malformed-lock");
+        {
+            let (_lock, _) = DevBrowser::prepare_profile(root.path(), &identity).unwrap();
+            for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+                assert!(std::fs::symlink_metadata(profile.join(name)).is_err());
+            }
+        }
     }
 }
