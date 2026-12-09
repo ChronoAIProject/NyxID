@@ -286,7 +286,10 @@ when present, must match an active `assistant_agent_learning_skill_roots` row,
 the current exact SHA-256 and the current agent owner; a proposal cannot
 improve an arbitrary attached B2 skill.
 
-The server validates JSON, UTF-8, size, path and base-pin constraints, then
+The server enforces the byte limit before parsing and checks the draft's JSON
+object shape for both model-generated and authored proposals. It rejects
+duplicate object keys and more than three nested containers, including the
+root object. It validates UTF-8, text, path and base-pin constraints, then
 computes a keyed fingerprint over the canonical draft plus agent and base
 revision. It does not trust model claims about Ornn IDs, visibility, versions
 or hashes. A malformed, oversized or policy-shaped response becomes a failed
