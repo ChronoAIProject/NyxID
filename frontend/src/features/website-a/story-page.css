@@ -46,11 +46,6 @@
 .website-a.nyx-public .st-receipt-top small{margin-left:auto;font-family:var(--site-mono);font-size:10px;font-weight:400;color:var(--site-faint)}
 .website-a.nyx-public .st-receipt h3{max-width:22ch;margin-bottom:22px;font-size:24px}
 .website-a.nyx-public .st-permission-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 0;border-bottom:1px solid var(--site-rule);font-size:14px}
-.website-a.nyx-public .st-status{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border:1px solid currentColor;border-radius:999px;font-size:10px;white-space:nowrap}
-.website-a.nyx-public .st-allowed{color:var(--ok)}
-.website-a.nyx-public .st-ask{color:var(--warn)}
-.website-a.nyx-public .st-blocked{color:var(--err)}
-.website-a.nyx-public .st-receipt-note{display:flex;align-items:center;gap:8px;margin-top:20px;font-size:12px;color:var(--site-faint)}
 .website-a.nyx-public .st-details{border:0;border-bottom:1px solid var(--site-rule);margin:0;padding:0}
 .website-a.nyx-public .st-details:first-child{border-top:1px solid var(--site-rule)}
 .website-a.nyx-public .st-details>summary{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:22px 0;min-height:64px;font-size:16px;font-weight:500;line-height:1.4;list-style:none}
@@ -91,3 +86,202 @@
  .website-a.nyx-public .st-eyebrow{margin-bottom:18px}
 }
 @media(prefers-reduced-motion:reduce){.website-a.nyx-public .st-page *{transition:none!important}}
+
+/* Trail hero: the home page's violet glow, a mono label, and one fictional job crossing a row of paper objects. */
+/* The ground every redesigned story hero shares: the home page's violet glow under the header, a mono label and a staggered entrance. */
+.website-a.nyx-public .st-ground{--trail-ease:cubic-bezier(.23,1,.32,1);--glow-a:.17;--glow-b:.07;position:relative;isolation:isolate;overflow:hidden;margin-top:-84px;padding:84px 0 72px}
+.website-a.nyx-public .st-trail{--obj-h:230px;--trail-gap:24px;--trail-move:cubic-bezier(.77,0,.175,1)}
+.website-a.nyx-public[data-theme="dark"] .st-ground{--glow-a:.22;--glow-b:.1}
+@media(prefers-color-scheme:dark){.website-a.nyx-public:not([data-theme]) .st-ground{--glow-a:.22;--glow-b:.1}}
+.website-a.nyx-public .st-ground-glow{position:absolute;inset:0;z-index:-1;pointer-events:none;overflow:hidden;background:radial-gradient(42% 52% at 74% 46%,rgba(151,117,250,var(--glow-a)),transparent 70%),radial-gradient(40% 34% at 10% 100%,rgba(166,114,251,var(--glow-b)),transparent 70%);-webkit-mask:linear-gradient(to bottom,#000 72%,transparent);mask:linear-gradient(to bottom,#000 72%,transparent)}
+.website-a.nyx-public .st-ground-glow::after{content:"";position:absolute;left:74%;top:46%;width:90vmax;height:90vmax;margin:-45vmax 0 0 -45vmax;border-radius:50%;background:conic-gradient(from 0deg,transparent 0 20%,rgba(196,181,253,.16) 26%,transparent 34% 58%,rgba(124,92,224,.12) 66%,transparent 76%);filter:blur(50px);animation:st-swirl 38s linear infinite}
+.website-a.nyx-public .st-trail-head{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr);gap:32px 64px;align-items:end;padding-top:72px}
+.website-a.nyx-public .st-page .st-ground-label{margin:0 0 22px;font-family:var(--site-mono);font-size:11.5px;line-height:1.5;letter-spacing:.09em;text-transform:uppercase;color:var(--site-faint)}
+.website-a.nyx-public .st-page .st-trail h1{max-width:12ch}
+.website-a.nyx-public .st-trail .st-lead{margin-top:0}
+.website-a.nyx-public .st-ground .st-button:active{transform:scale(.97)}
+.website-a.nyx-public .st-rise{animation:st-rise 450ms var(--trail-ease) both;animation-delay:calc(var(--i,0)*60ms + 60ms)}
+.website-a.nyx-public .st-trail-track{position:relative;margin-top:72px}
+/* the dashed line runs between the first and last station centres, behind the objects */
+.website-a.nyx-public .st-trail-rail{position:absolute;left:calc((100% - 3 * var(--trail-gap)) / 8);right:calc((100% - 3 * var(--trail-gap)) / 8);top:calc(28px + 20px + var(--obj-h) / 2);border-top:1.5px dashed var(--site-rule-strong)}
+.website-a.nyx-public .st-trail-runner{position:absolute;left:0;top:0;width:100%;height:0;animation:st-run 2050ms linear 650ms both}
+.website-a.nyx-public .st-trail-pulse{position:absolute;left:-6px;top:-7px;width:12px;height:12px;border-radius:50%;background:var(--site-violet);box-shadow:0 0 0 6px rgba(124,92,224,.16),0 0 22px rgba(124,92,224,.7);opacity:0;animation:st-pulse 2050ms linear 650ms both}
+.website-a.nyx-public .st-trail-stations{position:relative;z-index:1;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--trail-gap);margin:0;padding:0;list-style:none}
+.website-a.nyx-public .st-trail-station{display:grid;justify-items:center;gap:20px;min-width:0}
+.website-a.nyx-public .st-trail-step{display:flex;align-items:center;gap:10px;height:28px;font-family:var(--site-mono);font-size:11.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--site-ink);animation:st-step 300ms ease both;animation-delay:calc(650ms + var(--i,0)*650ms)}
+.website-a.nyx-public .st-trail-step::before{content:"";flex:none;width:6px;height:6px;border:1.5px solid var(--site-violet);border-radius:50%;background:var(--site-violet);animation:st-dot 300ms var(--trail-ease) both;animation-delay:calc(650ms + var(--i,0)*650ms)}
+.website-a.nyx-public .st-trail-step>span{color:var(--site-violet)}
+.website-a.nyx-public .st-trail-object{display:grid;place-items:center;height:var(--obj-h);--obj:16px;animation:st-lit 400ms var(--trail-ease) both;animation-delay:calc(650ms + var(--i,0)*650ms)}
+/* off screen, the sequence holds its first frame until the row is half visible (story-page.tsx) */
+.website-a.nyx-public .st-trail-track[data-trail="wait"] :is(.st-trail-runner,.st-trail-pulse,.st-trail-step,.st-trail-object),.website-a.nyx-public .st-trail-track[data-trail="wait"] .st-trail-step::before{animation-play-state:paused}
+.website-a.nyx-public .st-trail-object .st-mark{width:7.5em}
+
+
+/* paper objects (shapes from the home page) */
+.website-a.nyx-public .st-paper{font-size:var(--obj,16px)}
+.website-a.nyx-public .st-paper-in{position:relative;display:block;transform:rotate(var(--r,0deg));transition:transform 260ms cubic-bezier(.23,1,.32,1);filter:drop-shadow(0 .45em .55em rgba(10,16,40,.22));font-family:var(--site-sans);font-stretch:84%;line-height:1.14;color:#17171A}
+@media(hover:hover) and (pointer:fine){.website-a.nyx-public .st-paper:hover .st-paper-in{transform:rotate(calc(var(--r,0deg)*.3)) translateY(-.35em)}}
+.website-a.nyx-public .st-paper-shape{position:relative;display:block;text-align:left}
+.website-a.nyx-public .st-paper-label{display:flex;align-items:center;gap:.45em;margin-bottom:.4em;font-size:.76em;font-weight:600;opacity:.72}
+.website-a.nyx-public .st-paper-label img{width:1.15em;height:1.15em}
+.website-a.nyx-public .st-paper-title{display:block;font-size:1.14em;font-weight:700;letter-spacing:-.01em}
+.website-a.nyx-public .st-paper-note{display:block;margin-top:.35em;font-size:.8em;opacity:.78}
+.website-a.nyx-public .st-paper-call{width:12.8em;padding:1em 1em 1.05em 3em;background:#8FA3BF;border-radius:1.3em;-webkit-mask:radial-gradient(circle .55em at 1.5em 50%,transparent 97%,#000);mask:radial-gradient(circle .55em at 1.5em 50%,transparent 97%,#000)}
+.website-a.nyx-public .st-paper-event{width:12.4em;padding:.95em 1em 1em;background:#FFFFFF;border-radius:.8em}
+.website-a.nyx-public .st-paper-event-body{display:block;margin-top:.15em;padding-left:.75em;border-left:.22em solid #7C5CE0}
+.website-a.nyx-public .st-paper-event-body .st-paper-note{margin-top:.3em}
+.website-a.nyx-public .st-paper-log{width:12.6em;padding:1em 1.05em 1.05em;background:#17171A;color:#F3F3F0;border-radius:.8em;font-family:var(--site-mono);font-stretch:100%}
+.website-a.nyx-public[data-theme="dark"] .st-paper-log{background:#2C2C30;box-shadow:inset 0 0 0 1px rgba(243,243,240,.16)}
+@media(prefers-color-scheme:dark){.website-a.nyx-public:not([data-theme]) .st-paper-log{background:#2C2C30;box-shadow:inset 0 0 0 1px rgba(243,243,240,.16)}}
+.website-a.nyx-public .st-paper-log-head{display:flex;justify-content:space-between;gap:.6em;margin-bottom:.6em;padding-bottom:.6em;border-bottom:1px dashed rgba(243,243,240,.2);font-size:.66em;letter-spacing:.08em;text-transform:uppercase;color:#A09BA9}
+.website-a.nyx-public .st-paper-log-line{display:block;font-size:.78em;line-height:1.65}
+.website-a.nyx-public .st-paper-log-status{display:flex;align-items:center;gap:.55em;margin-top:.3em;font-size:.78em;color:#6EE7B7}
+.website-a.nyx-public .st-paper-log-status::before{content:"";flex:none;width:.55em;height:.55em;border-radius:50%;background:#34D399;box-shadow:0 0 0 .25em rgba(52,211,153,.18)}
+.website-a.nyx-public .st-mark{position:relative;display:block;width:8em;aspect-ratio:1;--chrome:radial-gradient(ellipse 38% 22% at 36% 20%,rgba(255,255,255,.98),rgba(255,255,255,0) 70%),radial-gradient(ellipse 18% 30% at 90% 64%,rgba(124,92,224,.5),rgba(124,92,224,0) 70%),linear-gradient(180deg,#FFFFFF 0%,#E4E6EA 26%,#B4B8C0 44%,#8E929B 47.5%,#1A1B20 48.5%,#26272D 53%,#5C5F68 60%,#B9BCC4 74%,#EEEFF2 88%,#C9CCD3 100%)}
+.website-a.nyx-public .st-mark-ring{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+/* an app-icon tile; its fill stops the dashed rail at the edge. Light: the brand's violet N on white. Dark: the chrome N on a raised dark surface. */
+.website-a.nyx-public .st-mark-edge{fill:var(--site-surface);stroke:none}
+.website-a.nyx-public[data-theme="dark"] .st-mark-edge{fill:#2C2C30;stroke:rgba(243,243,240,.16);stroke-width:.8}
+@media(prefers-color-scheme:dark){.website-a.nyx-public:not([data-theme]) .st-mark-edge{fill:#2C2C30;stroke:rgba(243,243,240,.16);stroke-width:.8}}
+.website-a.nyx-public .st-mark-glow{position:absolute;inset:14%;border-radius:28%;background:radial-gradient(closest-side,rgba(151,117,250,.34),rgba(151,117,250,.08) 60%,transparent);filter:blur(12px)}
+.website-a.nyx-public .st-mark-n{position:absolute;inset:20%;background:linear-gradient(180deg,#A672FB,#5E00F5);-webkit-mask:url(/nyxid-icon-black.svg) center/contain no-repeat;mask:url(/nyxid-icon-black.svg) center/contain no-repeat}
+.website-a.nyx-public[data-theme="dark"] .st-mark-n{background:var(--chrome)}
+@media(prefers-color-scheme:dark){.website-a.nyx-public:not([data-theme]) .st-mark-n{background:var(--chrome)}}
+
+/* Wiring hero: a schematic on dotted paper. Clients on the left, NyxID in the middle, services on the right; the wires draw in. */
+.website-a.nyx-public .st-wiring{--trail-ease:cubic-bezier(.23,1,.32,1);padding:64px 0 72px}
+.website-a.nyx-public .st-wiring-head{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr);gap:24px 64px;align-items:end}
+.website-a.nyx-public .st-page .st-wiring h1{max-width:14ch}
+/* beats the generic hero spacing so the paragraph lines up with the heading's last line */
+.website-a.nyx-public .st-page>.st-hero.st-wiring .st-lead{margin-top:0}
+.website-a.nyx-public .st-wiring-map{display:grid;grid-template-columns:minmax(0,1fr) minmax(240px,300px) minmax(0,1fr);align-items:stretch;margin-top:56px;padding:28px 0;border-top:1px solid var(--site-ink);border-bottom:1px solid var(--site-rule);background-image:radial-gradient(var(--site-rule) 1px,transparent 1px);background-size:16px 16px}
+.website-a.nyx-public .st-wiring-col{display:flex;flex-direction:column;justify-content:space-around;gap:6px;margin:0;padding:0;list-style:none}
+.website-a.nyx-public .st-wiring-col li{display:flex;align-items:center;gap:10px;min-height:52px;font-family:var(--site-mono);font-size:14px;color:var(--site-ink);animation:st-rise 360ms var(--trail-ease) both;animation-delay:calc(var(--i,0)*70ms + 400ms)}
+.website-a.nyx-public .st-wiring-col li img{flex:none}
+.website-a.nyx-public[data-theme="dark"] .st-wiring-col li img:is([src$="cursor.svg"],[src$="openai.svg"]){filter:invert(1)}
+@media(prefers-color-scheme:dark){.website-a.nyx-public:not([data-theme]) .st-wiring-col li img:is([src$="cursor.svg"],[src$="openai.svg"]){filter:invert(1)}}
+.website-a.nyx-public .st-wiring-code{display:grid;place-items:center;flex:none;width:18px;height:18px;border-radius:4px;background:var(--site-ink);color:var(--site-bg);font-size:10px}
+.website-a.nyx-public .st-wiring-wire{flex:1;min-width:24px;height:0;border-top:1.5px solid var(--site-ink);transform-origin:left center;animation:st-draw 420ms var(--trail-ease) both;animation-delay:calc(var(--i,0)*70ms + 700ms)}
+.website-a.nyx-public .st-wiring-col.is-left .st-wiring-wire{margin-left:6px}
+.website-a.nyx-public .st-wiring-col.is-right .st-wiring-wire{margin-right:6px}
+.website-a.nyx-public .st-wiring-hub{display:flex;flex-direction:column;justify-content:center;gap:10px;padding:24px;border:1.5px solid var(--site-ink);border-radius:18px;background:var(--site-surface);animation:st-rise 420ms var(--trail-ease) both;animation-delay:300ms}
+.website-a.nyx-public .st-wiring-hub p{margin:0}
+.website-a.nyx-public .st-page .st-wiring-name{font-size:28px;font-weight:600;letter-spacing:-.03em;color:var(--site-ink)}
+.website-a.nyx-public .st-page .st-wiring-ways{font-family:var(--site-mono);font-size:12px;color:var(--site-body)}
+.website-a.nyx-public .st-page .st-wiring-key{display:flex;align-items:flex-start;gap:8px;padding-top:10px;border-top:1px dashed var(--site-rule-strong);font-size:14px;line-height:1.45;color:var(--site-ink)}
+.website-a.nyx-public .st-wiring-key svg{flex:none;margin-top:2px;color:var(--site-violet)}
+.website-a.nyx-public .st-page .st-wiring-vault{font-family:var(--site-mono);font-size:12px;color:var(--site-violet)}
+@keyframes st-draw{from{transform:scaleX(0)}}
+
+/* Chat hero: a chat window that shows NyxBot doing a job. Every message is in the HTML; CSS reveals them in order at --at. */
+.website-a.nyx-public .st-chat{--trail-ease:cubic-bezier(.23,1,.32,1);padding-top:56px}
+.website-a.nyx-public .st-chat-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:48px 72px;align-items:center}
+.website-a.nyx-public .st-page .st-chat h1{max-width:12ch}
+/* beats the old NyxBot-only hero spacing in nyxbot-app-media.css */
+.website-a.nyx-public .st-page>.st-hero.st-chat .st-lead{margin-top:24px}
+.website-a.nyx-public .st-chat-window{overflow:hidden;border:1px solid var(--site-rule-strong);border-radius:22px;background:var(--site-surface);box-shadow:0 30px 60px -40px rgba(23,23,26,.35)}
+.website-a.nyx-public .st-chat-bar{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--site-rule)}
+.website-a.nyx-public .st-chat-bar span{display:flex;flex-direction:column;line-height:1.25}
+.website-a.nyx-public .st-chat-bar b{font-size:14px;font-weight:600;color:var(--site-ink)}
+.website-a.nyx-public .st-chat-bar small{font-size:12px;color:var(--site-faint)}
+.website-a.nyx-public .st-chat-body{display:flex;flex-direction:column;gap:14px;min-height:380px;padding:22px 20px 24px;background:var(--site-bg)}
+.website-a.nyx-public .st-chat-msg{max-width:82%;margin:0;padding:11px 15px;font-size:15px;line-height:1.45;animation:st-chat-pop 260ms var(--trail-ease) both;animation-delay:var(--at)}
+.website-a.nyx-public .st-chat-msg.is-you{align-self:flex-end;border-radius:18px 18px 4px 18px;background:var(--site-ink);color:var(--site-bg);transform-origin:right bottom}
+.website-a.nyx-public .st-chat-msg.is-bot{border-radius:18px 18px 18px 4px;background:var(--site-soft);color:var(--site-ink);transform-origin:left bottom}
+.website-a.nyx-public .st-chat-steps{display:flex;flex-direction:column;gap:6px;margin:0;padding:0;list-style:none}
+.website-a.nyx-public .st-chat-steps li{display:flex;align-items:center;gap:8px;width:fit-content;max-width:100%;padding:6px 10px;border:1px solid var(--site-rule);border-radius:999px;font-family:var(--site-mono);font-size:12px;color:var(--site-body);animation:st-rise 260ms var(--trail-ease) both;animation-delay:var(--at)}
+.website-a.nyx-public .st-chat-steps svg{flex:none;color:var(--ok,#0B7A54)}
+/* the typing dots and the reply share one cell, so the reply lands where the dots were */
+.website-a.nyx-public .st-chat-reply{display:grid}
+.website-a.nyx-public .st-chat-reply>*{grid-area:1/1;align-self:start}
+.website-a.nyx-public .st-chat-typing{display:flex;gap:4px;width:fit-content;margin:0;padding:12px 14px;border-radius:18px 18px 18px 4px;background:var(--site-soft);opacity:0;animation:st-chat-typing 800ms linear both;animation-delay:var(--at)}
+.website-a.nyx-public .st-chat-typing span{width:6px;height:6px;border-radius:50%;background:var(--site-violet);animation:st-chat-dot 900ms ease-in-out infinite}
+.website-a.nyx-public .st-chat-typing span:nth-child(2){animation-delay:150ms}
+.website-a.nyx-public .st-chat-typing span:nth-child(3){animation-delay:300ms}
+@keyframes st-chat-pop{from{opacity:0;transform:scale(.96) translateY(6px)}}
+@keyframes st-chat-typing{0%{opacity:0}12%{opacity:1}88%{opacity:1}100%{opacity:0}}
+@keyframes st-chat-dot{0%,100%{opacity:.3;transform:translateY(0)}50%{opacity:1;transform:translateY(-3px)}}
+
+/* Vault hero: an ink panel on the paper page. The token is sealed by a row of dots wiping across it, then the lock closes. */
+.website-a.nyx-public .st-vault{--trail-ease:cubic-bezier(.23,1,.32,1);padding:8px clamp(10px,1.6vw,20px) 0}
+.website-a.nyx-public .st-vault-panel{--site-ink:#F3F3F0;--site-body:#C1BEC8;--site-faint:#A09BA9;position:relative;isolation:isolate;overflow:hidden;padding:clamp(56px,7vw,96px) 0;border-radius:clamp(24px,3.4vw,40px);background:#121214;color:var(--site-ink)}
+.website-a.nyx-public[data-theme="dark"] .st-vault-panel{background:#18181B;box-shadow:inset 0 0 0 1px rgba(243,243,240,.08)}
+@media(prefers-color-scheme:dark){.website-a.nyx-public:not([data-theme]) .st-vault-panel{background:#18181B;box-shadow:inset 0 0 0 1px rgba(243,243,240,.08)}}
+/* a faint engineering grid that fades out toward the copy */
+.website-a.nyx-public .st-vault-lines{position:absolute;inset:0;z-index:-1;pointer-events:none;background-image:linear-gradient(rgba(243,243,240,.045) 1px,transparent 1px),linear-gradient(90deg,rgba(243,243,240,.045) 1px,transparent 1px);background-size:32px 32px;-webkit-mask:radial-gradient(60% 80% at 78% 50%,#000,transparent);mask:radial-gradient(60% 80% at 78% 50%,#000,transparent)}
+.website-a.nyx-public .st-vault-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:48px 72px;align-items:center}
+.website-a.nyx-public .st-page .st-vault h1{max-width:12ch}
+.website-a.nyx-public .st-vault-safe{padding:24px;border:1px solid rgba(243,243,240,.1);border-radius:20px;background:#1C1C20;font-family:var(--site-mono)}
+.website-a.nyx-public .st-vault-head{display:flex;justify-content:space-between;gap:12px;padding-bottom:14px;border-bottom:1px dashed rgba(243,243,240,.16);font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--site-faint)}
+.website-a.nyx-public .st-vault-secret{display:flex;align-items:center;gap:12px;margin-top:18px;padding:14px 14px 14px 18px;border:1px solid rgba(188,165,255,.5);border-radius:12px;background:#0E0E10;animation:st-vault-edge 300ms ease 1800ms both}
+.website-a.nyx-public .st-vault-secret code{display:grid;justify-content:start;flex:1;min-width:0;overflow:hidden;font-family:var(--site-mono);font-size:15px;letter-spacing:.04em;white-space:nowrap;color:#F3F3F0}
+.website-a.nyx-public .st-vault-secret code>span{grid-area:1/1}
+/* one step per character, so the dots seal the token one character at a time; jump-start rounds up, so the last character is always covered */
+.website-a.nyx-public .st-vault-mask{background:#0E0E10;animation:st-vault-seal 900ms steps(var(--chars),jump-start) 900ms both}
+.website-a.nyx-public .st-vault-lock{display:grid;place-items:center;flex:none;width:32px;height:32px;border-radius:9px;background:#6541D8;color:#FFFFFF;animation:st-vault-lock 260ms var(--trail-ease) 1800ms both}
+.website-a.nyx-public .st-page .st-vault-held{margin:10px 0 0;font-size:12px;color:var(--site-faint);animation:st-vault-show 240ms ease 1800ms both}
+.website-a.nyx-public .st-vault-route{margin:22px 0 0;padding:0;list-style:none;border-top:1px solid rgba(243,243,240,.1)}
+.website-a.nyx-public .st-vault-route li{display:grid;grid-template-columns:132px minmax(0,1fr) auto;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid rgba(243,243,240,.08);font-size:13px}
+.website-a.nyx-public .st-vault-who{color:#F3F3F0}
+.website-a.nyx-public .st-vault-route li.is-nyx .st-vault-who{color:#BCA5FF}
+.website-a.nyx-public .st-vault-what{color:var(--site-faint)}
+.website-a.nyx-public .st-vault-key{padding:2px 9px;border-radius:999px;background:rgba(188,165,255,.16);color:#BCA5FF;font-size:11px;white-space:nowrap}
+.website-a.nyx-public .st-vault-key.is-none{background:transparent;border:1px dashed rgba(243,243,240,.24);color:var(--site-faint)}
+/* the panel is its own edge, so the first section's divider is not needed */
+.website-a.nyx-public .st-vault+.st-section>.st-wrap::before{display:none}
+@keyframes st-vault-seal{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0 0 0 0)}}
+@keyframes st-vault-edge{from{border-color:rgba(243,243,240,.1)}}
+@keyframes st-vault-lock{from{background-color:rgba(243,243,240,.06);color:#A09BA9;transform:scale(.86)}}
+@keyframes st-vault-show{from{opacity:0}}
+@keyframes st-swirl{to{transform:rotate(360deg)}}
+@keyframes st-rise{from{opacity:0;transform:translateY(10px)}}
+/* the pulse travels to each station, stops inside it for 150ms, then moves on: stations at 650, 1300, 1950 and 2600ms */
+@keyframes st-run{0%,7.3%{transform:translateX(0);animation-timing-function:var(--trail-move)}31.7%,39%{transform:translateX(33.333%);animation-timing-function:var(--trail-move)}63.4%,70.7%{transform:translateX(66.667%);animation-timing-function:var(--trail-move)}95.1%,100%{transform:translateX(100%)}}
+@keyframes st-pulse{0%{opacity:0}3%{opacity:1}95.1%{opacity:1}100%{opacity:0}}
+@keyframes st-lit{from{opacity:.45;transform:scale(.97)}}
+@keyframes st-dot{from{background-color:transparent;border-color:var(--site-rule-strong);transform:scale(.7)}}
+@keyframes st-fade{from{opacity:.45}}
+@keyframes st-step{from{color:var(--site-faint)}}
+@media(max-width:960px){
+ .website-a.nyx-public .st-wiring-map{grid-template-columns:minmax(0,1fr) 220px minmax(0,1fr)}
+ .website-a.nyx-public .st-wiring-col li{font-size:12.5px}
+ .website-a.nyx-public .st-trail{--obj-h:190px}
+ .website-a.nyx-public .st-trail-object{--obj:13px}
+}
+@media(max-width:700px){
+ .website-a.nyx-public .st-wiring{padding:36px 0 48px}
+ .website-a.nyx-public .st-wiring-head{grid-template-columns:1fr;gap:20px}
+ .website-a.nyx-public .st-wiring-map{grid-template-columns:1fr;gap:16px;margin-top:36px;padding:20px 0}
+ .website-a.nyx-public .st-wiring-col{flex-direction:row;flex-wrap:wrap;gap:8px 16px}
+ .website-a.nyx-public .st-wiring-col li{min-height:0}
+ .website-a.nyx-public .st-wiring-wire{display:none}
+ .website-a.nyx-public .st-chat{padding-top:36px}
+ .website-a.nyx-public .st-chat-layout{grid-template-columns:1fr;gap:32px}
+ .website-a.nyx-public .st-chat-body{min-height:0}
+ .website-a.nyx-public .st-vault-layout{grid-template-columns:1fr;gap:36px}
+ .website-a.nyx-public .st-vault-panel{padding:40px 0}
+ .website-a.nyx-public .st-vault-safe{padding:18px}
+ .website-a.nyx-public .st-vault-secret code{font-size:13px}
+ .website-a.nyx-public .st-vault-route li{grid-template-columns:1fr auto}
+ .website-a.nyx-public .st-vault-what{grid-column:1;grid-row:2}
+ .website-a.nyx-public .st-ground{padding-bottom:48px}
+ .website-a.nyx-public .st-trail{padding-bottom:48px;--obj-h:160px}
+ .website-a.nyx-public .st-trail-head{grid-template-columns:1fr;gap:20px;padding-top:36px}
+ .website-a.nyx-public .st-trail-track{margin-top:40px}
+ .website-a.nyx-public .st-trail-rail{display:none}
+ .website-a.nyx-public .st-trail-stations{grid-template-columns:repeat(2,minmax(0,1fr));gap:28px 12px}
+ .website-a.nyx-public .st-trail-station{gap:12px}
+ .website-a.nyx-public .st-trail-object{--obj:11.5px}
+}
+/* reduced motion: no movement; the stations still fade in, in order */
+@media(prefers-reduced-motion:reduce){
+ .website-a.nyx-public .st-ground :is(.st-trail-runner,.st-trail-pulse,.st-rise),.website-a.nyx-public .st-ground-glow::after{animation:none}
+ .website-a.nyx-public :is(.st-vault,.st-chat,.st-wiring) .st-rise,.website-a.nyx-public :is(.st-wiring-col li,.st-wiring-hub){animation-name:st-vault-show}
+ .website-a.nyx-public .st-wiring-wire{animation:none}
+ /* the conversation is shown whole: no timeline, no typing dots */
+ .website-a.nyx-public :is(.st-chat-msg,.st-chat-steps li,.st-chat-typing,.st-chat-typing span){animation:none}
+ .website-a.nyx-public :is(.st-vault-mask,.st-vault-lock){animation:none}
+ .website-a.nyx-public .st-trail-object{animation-name:st-fade}
+ .website-a.nyx-public .st-trail-step::before{animation-name:st-dot-fade}
+}
+@keyframes st-dot-fade{from{background-color:transparent;border-color:var(--site-rule-strong)}}
