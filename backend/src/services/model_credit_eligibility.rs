@@ -210,6 +210,11 @@ async fn observe_inner(
     {
         return Ok(unsupported("route_unsupported"));
     }
+    // A disabled billing deployment has no funding dependency. Do not turn
+    // stale pricing metadata into a retry loop before reaching BillingService.
+    if !billing.billing_enabled() {
+        return Ok(unsupported("billing_not_required"));
+    }
     if let Some(key_id) = key_id
         && db
             .collection::<Document>(crate::models::agent_service_binding::COLLECTION_NAME)

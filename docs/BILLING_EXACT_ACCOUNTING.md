@@ -747,7 +747,8 @@ Grant-only funding does not require wallet tax readiness. The query never
 reconciles readiness or assigns provider taxes. Busy settlement states are
 temporarily unverifiable; the query does not finish them. A suspended wallet
 returns `insufficient` / `wallet_suspended`, requiring owner action rather than
-blind retry. Disabled billing returns `unsupported` / `billing_not_required`.
+blind retry. Disabled billing returns `unsupported` / `billing_not_required`
+without requiring price synchronization, rate-cache or provider readiness.
 An eligible result means this ceiling fits the observed supported funding
 context. It does not reserve credits, promise future dispatch or validate a
 provider's model availability. Other spending and policy changes can invalidate

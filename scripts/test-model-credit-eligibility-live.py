@@ -190,6 +190,13 @@ def run():
         observed = call('POST', '/api/v1/llm/credit-eligibility', query, key)
         assert observed['status'] == 'unsupported' and observed['reason'] == 'billing_not_required', observed
         assert snapshot() == before and not model_calls and not provider_calls
+        # Disabled billing must not depend on price synchronization/readiness.
+        db.downstream_services.update_one({'_id': service}, {'$set': {'billing.byok_pricing.sync_status': 'pending'}})
+        db.billing_rate_cache.delete_many({})
+        unavailable_price_before = snapshot()
+        observed = call('POST', '/api/v1/llm/credit-eligibility', query, key)
+        assert (observed['status'], observed['reason']) == ('unsupported', 'billing_not_required'), observed
+        assert snapshot() == unavailable_price_before and not model_calls and not provider_calls
         print(json.dumps({'passed': 1, 'checks': ['disabled billing is unsupported without financial/provider effects'], 'model_calls': 0}, indent=2))
         provider.shutdown()
         downstream.shutdown()
