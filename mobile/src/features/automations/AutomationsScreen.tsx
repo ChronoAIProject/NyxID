@@ -279,6 +279,7 @@ export function AutomationsScreen({
   const accountId = getAuthAccountId();
   const [handledSetup, setHandledSetup] = useState<string>();
   const [creationUncertainAt, setCreationUncertainAt] = useState<number>();
+  const [reviewingCreate, setReviewingCreate] = useState(false);
   const setupId = route.params?.setupId;
   const setupPending = !!setupId && setupId !== handledSetup && !editor;
   const setup = useQuery({
@@ -314,7 +315,8 @@ export function AutomationsScreen({
   const creationUncertain = creationUncertainAt !== undefined;
   const awaitingCreateReview =
     creationUncertain &&
-    (!list.isSuccess ||
+    (reviewingCreate ||
+      !list.isSuccess ||
       list.isFetching ||
       list.dataUpdatedAt === creationUncertainAt);
   useEffect(() => {
@@ -379,6 +381,7 @@ export function AutomationsScreen({
           awaitingCreateReview
         }
         onPress={() => {
+          if (awaitingCreateReview) return;
           setCreationUncertainAt(undefined);
           setHandledSetup(setupId);
           setEditor({});
@@ -410,13 +413,26 @@ export function AutomationsScreen({
           prefill={editor.prefill}
           watchId={editor.watchId}
           onDismiss={closeEditor}
-          onCreateUncertain={() => {
+          onCreateUncertain={async () => {
+            const epoch = getAuthEpoch();
             setCreationUncertainAt(list.dataUpdatedAt);
+            setReviewingCreate(true);
             setSearch("");
             setStatus("all");
             setAgentId("");
             closeEditor();
-            void list.refetch();
+            try {
+              // Refetch can reuse an initial read whose snapshot predates the create.
+              await client.cancelQueries({
+                queryKey: [...AUTOMATIONS, "list"],
+                exact: true,
+              });
+              if (epoch !== getAuthEpoch() || accountId !== getAuthAccountId())
+                return;
+              await list.refetch();
+            } finally {
+              setReviewingCreate(false);
+            }
           }}
           onSaved={(automation) => {
             closeEditor();

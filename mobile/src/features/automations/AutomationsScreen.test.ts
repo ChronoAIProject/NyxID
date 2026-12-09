@@ -81,6 +81,7 @@ function setup(
   const requests: unknown[][] = [];
   const dialogs: any[][] = [];
   const invalidations: unknown[] = [];
+  const cancellations: unknown[] = [];
   let account = "owner";
   let back = 0;
   const pops: any[] = [];
@@ -183,6 +184,9 @@ function setup(
     },
     "@tanstack/react-query": {
       useQueryClient: () => ({
+        cancelQueries: async (options: unknown) => {
+          cancellations.push(options);
+        },
         invalidateQueries: async (options: any) => {
           invalidations.push(options.queryKey);
         },
@@ -300,6 +304,7 @@ function setup(
     cursor,
     nextPages: () => nextPages,
     refetches: () => refetches,
+    cancellations,
     setListState: (state: Partial<typeof listState>) => {
       listState = { ...listState, ...state };
       harness.render();
@@ -489,7 +494,7 @@ test("native creation opens the editor and the saved automation detail", () => {
   }
 });
 
-test("uncertain creation requires a successful list refresh before another create", () => {
+test("uncertain creation requires a successful list refresh before another create", async () => {
   const env = setup("AutomationsScreen", { params: {} });
   env.control("Search automations").props.onChangeText("Webhook reminder");
   env.harness.flush();
@@ -499,6 +504,12 @@ test("uncertain creation requires a successful list refresh before another creat
     .all()
     .find((node) => node.type === "AutomationEditor")!
     .props.onCreateUncertain();
+  env.harness.flush();
+  assert.equal(env.control("Create automation").props.disabled, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(env.cancellations)), [
+    { queryKey: ["workspace", "automations", "list"], exact: true },
+  ]);
+  await settleAsyncWork();
   env.harness.flush();
   assert.equal(env.refetches(), 1);
   assert.equal(env.routes.length, 0);
@@ -519,6 +530,24 @@ test("uncertain creation requires a successful list refresh before another creat
   env.setListState({ isSuccess: true, error: undefined, dataUpdatedAt: 2 });
   assert.equal(env.control("Create automation").props.disabled, false);
   env.harness.unmount();
+});
+
+test("uncertain-create recovery does not refetch for a replacement account", async () => {
+  const env = setup("AutomationsScreen", { params: {} });
+  try {
+    env.control("Create automation").props.onPress();
+    env.harness.flush();
+    const recovery = env
+      .all()
+      .find((node) => node.type === "AutomationEditor")!
+      .props.onCreateUncertain();
+    env.changeAccount();
+    await recovery;
+    assert.equal(env.refetches(), 0);
+    assert.equal(env.routes.length, 0);
+  } finally {
+    env.harness.unmount();
+  }
 });
 
 test("creation reads the saved owner timezone separately from local display time", () => {
