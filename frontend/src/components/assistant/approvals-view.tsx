@@ -124,8 +124,8 @@ function HistorySection({
   useUiTranslation();
   const idPrefix = useId();
   if (!entries.length) return <EmptyState history />;
-  const proposals = entries.filter((entry) => entry.block.execution_proposal);
-  const legacy = entries.filter((entry) => !entry.block.execution_proposal);
+  const proposals = entries.filter((entry) => entry.block.execution_proposal && entry.block.decision_destination !== "originating_owner_chat");
+  const legacy = entries.filter((entry) => !entry.block.execution_proposal || entry.block.decision_destination === "originating_owner_chat");
   const days = new Map<string, AssistantApprovalEntry[]>();
   for (const entry of legacy) {
     const day = dayLabel(entry.decidedAt ?? entry.requestedAt);

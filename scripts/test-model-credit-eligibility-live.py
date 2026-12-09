@@ -28,6 +28,7 @@ DATABASE = os.environ.get('NYXID_LIVE_DATABASE', 'nyxid_issue3262')
 db = MongoClient(os.environ.get('NYXID_LIVE_MONGO_URL', 'mongodb://mongo:27019/?replicaSet=rs0&directConnection=true'))[DATABASE]
 if urllib.parse.urlsplit(BASE).hostname not in ('127.0.0.1', 'localhost') or not DATABASE.startswith('nyxid_issue'):
     raise SystemExit('Only the named disposable local issue databases are accepted')
+COUNTRY_TAX = os.environ.get("BILLING_AUTO_SG_GST_TAX_ASSIGNMENT", "false").lower() == "true"
 provider_calls = []
 model_calls = []
 fail_entitlement = False
@@ -97,7 +98,8 @@ def call(method, path, body=None, token=None, statuses=(200,)):
 
 def snapshot():
     names = ['billing_wallet', 'billing_rate_cache', 'billing_tax_profiles', 'credit_grants',
-             'usage_allowances', 'usage_allowance_periods', 'usage_meter', 'billing_ledger', 'user_api_keys']
+             'usage_allowances', 'usage_allowance_periods', 'usage_meter', 'billing_ledger', 'user_api_keys',
+             'billing_profiles', 'billing_country_tax_states']
     return {name: list(db[name].find({}).sort('_id', 1)) for name in names}
 
 
@@ -173,8 +175,40 @@ def run():
     threading.Thread(target=provider.serve_forever, daemon=True).start()
     db.billing_migrations.update_one({'_id': 'exact-v2'}, {'$set': {'completed_at': now}}, upsert=True)
     query = {'version': 1, 'connection_id': connection, 'protocol': 'openai_chat', 'model': 'fixture-model', 'maximum_credits': '0.25'}
-    before = snapshot()
     checks = []
+    if COUNTRY_TAX:
+        held_before = snapshot()
+        held = call('POST', '/api/v1/llm/credit-eligibility', query, key)
+        assert held['status'] == 'temporarily_unverifiable' and held['reason'] == 'tax_unavailable'
+        assert snapshot() == held_before
+        assert not model_calls
+        # Persist local ready evidence; the observation must only read it.
+        profile = db.billing_profiles.find_one({'owner_id': owner})
+        profile_id = profile['_id'] if profile else str(uuid.uuid4())
+        db.billing_profiles.replace_one({'owner_id': owner}, {'_id': profile_id, 'owner_id': owner,
+            'version': 1, 'customer_type': 'individual', 'address': {'country': 'SG'},
+            'source': 'local-fixture', 'updated_at': now, 'lago_sync_status': 'synced',
+            'lago_synced_version': 1, 'sync_retry_count': 0}, upsert=True)
+        state = db.billing_country_tax_states.find_one({'owner_id': owner})
+        state_id = state['_id'] if state else str(uuid.uuid4())
+        db.billing_country_tax_states.replace_one({'owner_id': owner}, {'_id': state_id, 'owner_id': owner,
+            'status': 'ready', 'reason': 'local-fixture', 'revision': 1, 'lago_customer_id': owner,
+            'evaluated_profile_version': 1, 'country': 'SG', 'verified_country': 'SG',
+            'effective_tax_fingerprint': 'local-zero-tax', 'attempts': 0, 'updated_at': now}, upsert=True)
+        ready_before = snapshot()
+        assert call('POST', '/api/v1/llm/credit-eligibility', query, key)['status'] == 'eligible'
+        assert snapshot() == ready_before
+        for fields in ({'status': 'country_change_review_required'},
+                       {'evaluated_profile_version': 0}, {'effective_tax_fingerprint': 'different-tax'}):
+            db.billing_country_tax_states.update_one({'owner_id': owner}, {'$set': fields})
+            pending_before = snapshot()
+            pending = call('POST', '/api/v1/llm/credit-eligibility', query, key)
+            assert pending['status'] == 'temporarily_unverifiable' and pending['reason'] == 'tax_unavailable'
+            assert snapshot() == pending_before
+            db.billing_country_tax_states.update_one({'owner_id': owner}, {'$set': {
+                'status': 'ready', 'evaluated_profile_version': 1, 'effective_tax_fingerprint': 'local-zero-tax'}})
+        checks.append('country tax flag requires matching ready profile and fingerprint without writes')
+    before = snapshot()
     first = call('POST', '/api/v1/llm/credit-eligibility', query, key)
     assert first['status'] == 'eligible' and first['pricing_revision'].startswith('sha256:')
     assert set(first) == {'version', 'status', 'reason', 'observed_at', 'maximum_credits', 'pricing_revision'}
@@ -236,6 +270,8 @@ def run():
         'service_limits': [{'key': 'bounded', 'service_ids': [service], 'service_slugs': [], 'limit': Decimal128('0.1'),
                             'consumed': Decimal128('0'), 'reserved': Decimal128('0')}],
         'issued_ledgered_at': now, 'created_at': now, 'updated_at': now})
+    if COUNTRY_TAX:
+        db.billing_country_tax_states.update_one({'owner_id': owner}, {'$set': {'status': 'country_change_review_required'}})
     grant_before = snapshot()
     query['maximum_credits'] = '0.25'
     assert call('POST', '/api/v1/llm/credit-eligibility', query, key)['status'] == 'insufficient'
@@ -243,6 +279,8 @@ def run():
     assert call('POST', '/api/v1/llm/credit-eligibility', query, key)['status'] == 'eligible'
     assert snapshot() == grant_before
     checks.append('grant-only funding honors exact allocation service ceilings without writes')
+    if COUNTRY_TAX:
+        db.billing_country_tax_states.update_one({'owner_id': owner}, {'$set': {'status': 'ready'}})
     db.credit_grants.delete_one({'_id': grant_id})
     db.billing_wallet.update_one({'owner_id': owner}, {'$set': {'balance_credits': Decimal128('10'), 'reserved_credits': Decimal128('1')}})
     db.billing_tax_profiles.update_one({'owner_id': owner}, {'$set': {'fetched_at': now - timedelta(days=1)}})

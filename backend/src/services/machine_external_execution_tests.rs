@@ -223,27 +223,8 @@ async fn job(f: &Fixture, id: &str) -> MachineJob {
 }
 
 #[tokio::test]
-async fn owner_grants_uses_managed_allocation_before_node_and_rejects_conflicting_owners() {
-    use crate::models::remote_machine::{COLLECTION_NAME as MACHINES, ManagedMachine};
-    let f = fixture("external_owner_grants_allocation").await;
-    let managed = super::super::remote_machine_service::CreateMachineInput::fixed(
-        &f.owner,
-        true,
-        "test-image",
-    )
-    .preview(&f.node.id, Utc::now());
-    f.state
-        .db
-        .collection::<ManagedMachine>(MACHINES)
-        .insert_one(&managed)
-        .await
-        .unwrap();
-    f.state
-        .db
-        .collection::<Node>(node::COLLECTION_NAME)
-        .delete_one(doc! {"_id":&f.node.id})
-        .await
-        .unwrap();
+async fn owner_grants_enforces_node_ownership_and_rejects_retired_hosted_nodes() {
+    let f = fixture("external_owner_grants_ownership").await;
     let visible = owner_grants(&f.state.db, &f.owner, &f.node.id)
         .await
         .unwrap();
@@ -260,37 +241,19 @@ async fn owner_grants_uses_managed_allocation_before_node_and_rejects_conflictin
             .await
             .is_err()
     );
-    let mut conflicting_node = f.node.clone();
-    conflicting_node.user_id = stranger.clone();
     f.state
         .db
-        .collection::<Node>(node::COLLECTION_NAME)
-        .insert_one(&conflicting_node)
+        .collection::<Document>(node::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &f.node.id},
+            doc! {"$set": {"metadata.provisioning_source": "remote_machine"}},
+        )
         .await
         .unwrap();
-    assert!(
-        owner_grants(&f.state.db, &f.owner, &f.node.id)
-            .await
-            .is_err()
-    );
-    assert!(
-        owner_grants(&f.state.db, &stranger, &f.node.id)
-            .await
-            .is_err()
-    );
-    f.state
-        .db
-        .collection::<Node>(node::COLLECTION_NAME)
-        .replace_one(doc! {"_id":&f.node.id}, &f.node)
-        .await
-        .unwrap();
-    assert_eq!(
-        owner_grants(&f.state.db, &f.owner, &f.node.id)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    assert!(matches!(
+        owner_grants(&f.state.db, &f.owner, &f.node.id).await,
+        Err(AppError::MachineNotAllowed)
+    ));
     f.state.db.drop().await.unwrap();
 }
 
@@ -577,7 +540,7 @@ async fn external_admission_reloads_confirmation_policy_and_rejects_oversized_wr
         .count_documents(doc! {})
         .await
         .unwrap();
-    let too_large = vec![b'x'; nyxid_machine::managed::MANAGED_FILE_WRITE_BYTES + 1];
+    let too_large = vec![b'x'; EXTERNAL_FILE_WRITE_BYTES + 1];
     let mut args = json!({"machine":f.node.id,"path":"/workspace/large","content":base64::engine::general_purpose::STANDARD.encode(&too_large),"encoding":"base64"});
     assert!(matches!(
         dispatch_authorized(&f.state, &source, "nyx__machine_write_file", &mut args).await,
@@ -886,11 +849,6 @@ async fn external_history_survives_runtime_replacement_but_output_never_forwards
         .unwrap();
     assert_eq!(after_delete["jobs"][0]["job_id"], id);
     assert_eq!(after_delete["jobs"][0]["output_query_available"], false);
-    assert!(
-        owner_output(&f.state, &f.owner, &f.node.id, &id, 0, 0)
-            .await
-            .is_err()
-    );
     f.state
         .db
         .collection::<Document>(machine_job::COLLECTION_NAME)
@@ -958,99 +916,6 @@ async fn external_http_mcp_denies_without_machine_grant() {
         0
     );
     assert!(requests.try_recv().is_err());
-    peer.abort();
-    f.state.db.drop().await.unwrap();
-}
-
-#[tokio::test]
-async fn owner_management_uses_narrow_human_proof_after_source_revocation() {
-    use axum::{
-        extract::{Path, Query, State},
-        response::IntoResponse,
-    };
-    let f = fixture("external_owner_manage").await;
-    let source = source(&f, &f.secret).await;
-    let (peer, mut requests) = peer(&f).await;
-    let id = execute(&f, &source).await;
-    let _ = requests.recv().await;
-    let grant = grants::get_active_for_key(&f.state.db, &f.owner, &f.key.id)
-        .await
-        .unwrap()
-        .unwrap();
-    grants::revoke(&f.state.db, &f.owner, &grant.id, grant.revision)
-        .await
-        .unwrap();
-    assert!(
-        gateway_auth(&f.state.db, &job(&f, &id).await)
-            .await
-            .is_err()
-    );
-    let mut denied = crate::test_utils::test_auth_user(&f.owner);
-    denied.auth_method = crate::mw::auth::AuthMethod::ApiKey;
-    denied.api_key_id = Some(f.key.id.clone());
-    assert!(
-        crate::handlers::machine_external_execution::output(
-            State(f.state.clone()),
-            denied,
-            Path((f.node.id.clone(), id.clone())),
-            Query(crate::handlers::machine_external_execution::OutputQuery {
-                output_offset: None,
-                stderr_offset: None
-            })
-        )
-        .await
-        .is_err()
-    );
-    let response = crate::handlers::machine_external_execution::output(
-        State(f.state.clone()),
-        crate::test_utils::test_auth_user(&f.owner),
-        Path((f.node.id.clone(), id.clone())),
-        Query(crate::handlers::machine_external_execution::OutputQuery {
-            output_offset: Some(0),
-            stderr_offset: Some(0),
-        }),
-    )
-    .await
-    .unwrap()
-    .into_response();
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    let request = requests.recv().await.unwrap();
-    assert_eq!(request.version, 1);
-    assert!(request.external_authority.is_none());
-    assert!(request.parameters.get("conversation_id").is_none());
-    let result = owner_cancel(&f.state, &f.owner, &f.node.id, &id)
-        .await
-        .unwrap();
-    assert_eq!(result["status"], "cancelled");
-    assert!(result.get("stdout").is_none());
-    let request = requests.recv().await.unwrap();
-    assert_eq!(request.operation, Operation::JobCancel);
-    let cancelled = job(&f, &id).await;
-    assert_eq!(cancelled.state, "cancelled");
-    assert_eq!(
-        cancelled.cancellation_requested_by,
-        Some(MachineCancellationRequester::HumanOwner {
-            user_id: f.owner.clone(),
-        })
-    );
-    assert!(cancelled.cancellation_requested_at.is_some());
-    let metadata = job_metadata(&cancelled);
-    assert_eq!(metadata["cancellation_requested_by"]["kind"], "human_owner");
-    assert_eq!(metadata["cancellation_requested_by"]["user_id"], f.owner);
-    assert!(metadata["cancellation_requested_at"].is_string());
-    owner_cancel(&f.state, &f.owner, &f.node.id, &id)
-        .await
-        .unwrap();
-    assert_eq!(
-        job(&f, &id).await.cancellation_requested_at,
-        cancelled.cancellation_requested_at,
-        "a repeated cancellation must retain the original request time"
-    );
-    assert!(
-        owner_output(&f.state, &Uuid::new_v4().to_string(), &f.node.id, &id, 0, 0)
-            .await
-            .is_err()
-    );
     peer.abort();
     f.state.db.drop().await.unwrap();
 }

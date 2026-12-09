@@ -14,6 +14,9 @@ pub(crate) mod continuation;
 pub(in crate::services::execution_permission_dispatch) mod effects;
 mod lifecycle;
 mod local;
+#[cfg(test)]
+pub(crate) mod owner_lookup_test;
+
 mod presentation;
 pub(crate) mod record;
 mod resume;
@@ -30,6 +33,7 @@ pub(crate) use batch::{
 };
 pub(crate) use continuation::ResumeOutcome;
 pub(crate) use effects::ensure_indexes as ensure_owner_continuation_indexes;
+
 pub(crate) use lifecycle::{cancel_in_session, sweep};
 pub(crate) use presentation::delivery_notice;
 #[cfg(test)]
@@ -176,10 +180,12 @@ fn retain(effect: &Effect<'_>, context: &RequestContext) -> Result<PreparedEffec
         return Err("credential_header_not_retainable");
     }
     Ok(PreparedEffect {
+        supervisor: context.supervisor.get().cloned(),
         destination: Some(crate::models::execution_proposal::PreparedDestination {
             target_id: effect.target.target_id.clone(),
             origin: effect.target.base_url.clone(),
         }),
+
         generated_correlation: context.generated_correlation.get().cloned(),
         connection: effect.connection.into(),
         catalog: effect.target.service.id.clone(),
@@ -542,7 +548,12 @@ pub(super) async fn create(
             })
         })
         .collect::<AppResult<Vec<_>>>()?;
-    let version = v3::choose_version(db, &contract, reusable).await?;
+    let version = if retained.supervisor.is_some() {
+        AssistantVersion::V5.require_serving(db).await?;
+        AssistantVersion::V5
+    } else {
+        v3::choose_version(db, &contract, reusable).await?
+    };
     let (encrypted, payload_context_version) = Slot::Assistant(version)
         .seal(keys, &id, &chat.user_id, Field::Payload, &encoded)
         .await?;
@@ -610,6 +621,7 @@ pub(super) async fn create(
     )
     .await?;
     let request = ApprovalRequest {
+        supervisor_write: None,
         fresh_decision: false,
         caller_api_key_id: None,
         approval_protocol: None,
@@ -808,7 +820,7 @@ pub(crate) async fn decide(
     let row = state
         .db
         .collection::<ApprovalRequest>(REQUESTS)
-        .find_one(doc! {"_id":id,"user_id":actor,"execution_proposal.version":{"$in":[1,2,3,4]}})
+        .find_one(doc! {"_id":id,"user_id":actor,"execution_proposal.version":{"$in":[1,2,3,4,5]}})
         .await?
         .ok_or_else(missing)?;
     if row
@@ -1089,9 +1101,10 @@ async fn review(
             )
         })
         .unwrap_or_default();
-    Ok(Review {
+    let mut displayed = Review {
         agent:label(&chat.agent_name),
         connection:format!("{} · {} · {}",label(&connection.slug),if effect.owner==chat.user_id{"your connection"}else{"shared connection"},effect.connection.chars().rev().take(8).collect::<String>().chars().rev().collect::<String>()) + &destination,
+
         operation:operation_label(effect.method,effect.path),
         audience:if let Some(source)=chat.execution_task.as_ref().and_then(|t|t.channel_source.as_ref()) {format!("{} — the original channel chat/thread and everyone who can see it. Decide only in NyxID; the result will be replied there while its source is valid.",label(&source.audience_label))}else if chat.execution_group_id.is_some(){"This group and its current participants".into()}else{"This private conversation".into()},
         scope:if reusable{"Only this exact path, query and JSON input in this conversation"}else{"Only this retained operation, including its exact inputs and headers"}.into(),
@@ -1104,7 +1117,17 @@ async fn review(
             _=>"A separate required review (not granted)",
         }).collect::<Vec<_>>().join("; "),
         reusable_unavailable:(!reusable).then(||"Only this operation is available: the headers, sensitive values or input size cannot be represented as a reusable permission".into()),
-    })
+    };
+    if chat
+        .execution_permission
+        .as_ref()
+        .is_some_and(|c| c.supervisor().is_some())
+    {
+        displayed.added_permission.push_str(
+            "; every write still requires its separate exact decision in the original owner chat",
+        );
+    }
+    Ok(displayed)
 }
 fn replay(row: &ApprovalRequest, input: &Decision) -> AppResult<ApprovalRequest> {
     let p = proposal(row)?;
@@ -1153,6 +1176,7 @@ pub(super) async fn existing_effect(
         "execution_proposal.v1.prepared_digest":digest,
         "$or":[{"execution_proposal.v1.state":{"$ne":"completed"}},
             {"execution_proposal.v1.owner_continuation.version":{"$in":[1,2,3]}},
+
             {"execution_proposal.v1.delivered_turn_id":null},
             {"execution_proposal.v1.source_turn_id":&chat.turn_id},
             {"execution_proposal.v1.resume_turn_id":&chat.turn_id}]

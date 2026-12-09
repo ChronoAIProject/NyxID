@@ -1066,12 +1066,12 @@ async fn request_inner(
         None,
         headers,
         proxy_service::ProxyBody::Buffered(body),
-        vec![],
+        vec![].into(),
         route.delegated.clone(),
         None,
         &state.token_exchange_cache,
         &state.cloud_response_cache,
-        extra_headers,
+        extra_headers.into(),
         permit,
     ))
     .await

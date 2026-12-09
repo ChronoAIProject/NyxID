@@ -33,7 +33,7 @@ hooks:
   after_create: |
     git clone --depth 1 git@github.com:ChronoAIProject/NyxID.git .
     (cd backend && source "$HOME/.cargo/env" 2>/dev/null && cargo build) || true
-    (cd frontend && npm install) || true
+    (cd frontend && npm ci) || true
     # Mempalace: mine the project once into a shared palace at ~/.mempalace/.
     # The marker file prevents re-mining when later issues reuse the palace.
     MP="python3 -m mempalace"
@@ -59,7 +59,7 @@ hooks:
       git checkout -b "$BRANCH" origin/dev
     fi
     (cd backend && source "$HOME/.cargo/env" 2>/dev/null && cargo build)
-    (cd frontend && npm install)
+    (cd frontend && npm ci)
     # Mempalace: load wake-up context (L0+L1) and search for issue-relevant memories.
     MP="python3 -m mempalace"
     mkdir -p .symphony

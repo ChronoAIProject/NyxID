@@ -835,13 +835,17 @@ arguments, summaries, secrets and ciphertext are excluded from audit data.
 History includes all pending and the last 20 decided records, exposing only
 `id,kind,status,summary,service_slug,service_name,tool_name,created_at,decided_at,
 expires_at`. The conversation index includes `pending_acknowledgements`. Pending
-cards appear at the transcript tail; expired cards stay visible and other decided cards become compact status lines at
+cards appear at the transcript tail; expired and cancelled cards stay visible at
+their creation position, and other decided cards become compact status lines at
 the request's timestamp. Allow/Deny are explicit human actions with a 750 ms
 minimum throttle. The selected history refreshes when the owner's live stream
 (`GET /assistant/nyxagent/live`, identifiers only) reports a change to it,
 including metadata-only `{"type":"approvals"}` events emitted when an approval
-request affecting the user is created or changes status (approved, rejected, or
-expired). If a live refresh arrives while a history read is already in flight,
+request affecting the user is created, changes status (approved, rejected,
+expired, or cancelled), or changes its owner-chat decision destination. Removing
+a proven-unsent v1 binding refreshes the open Approvals list and thread history;
+the event contains no binding, code or request payload. If a live refresh arrives
+while a history read is already in flight,
 the client schedules one follow-up refresh once that read settles so decided
 approvals do not stay stale; while
 that stream is open, the two-second poll (while a turn runs or a pending card
@@ -858,6 +862,15 @@ failure does not undo the accepted decision, report its write as failed, or keep
 other cards locked. Pre-decision history reads are invalidated before applying
 the response, and late responses cannot update a different conversation or
 account. Allow records permission; it does not report the action as completed.
+
+Web chat treats a pending approval whose deadline elapses as an expired receipt
+without changing its stored status on a history read. Expiry re-evaluates while
+the chat stays open and on focus. Cancelled and expired receipts stay at their
+creation position; completed or otherwise non-pending execution proposals do not
+remain in the pending tail. Legacy decisions refresh every review-card variant
+of that conversation history; execution-proposal state changes, including
+completion after permission is saved, also refresh it. Private v3 proposals
+appear through their conversation key without a proposal-specific URL parameter.
 
 The refusal tells the model to retry after approval, and NyxAgent cannot wait for
 the decision inside its own turn, so the turn that requested the card ends before
@@ -1099,12 +1112,16 @@ assigning NyxBot thread), wake-ups (`origin: event`) and channel messages
 `report_to` and `with_nyxbot` once at admission, inside `begin_turn`'s
 transaction: an `orchestrator` turn keeps its assigning thread only if every
 event drained into it is bound to that same target; an `event` turn takes the
-one target every drained event is bound to and is otherwise `None`; `user`,
+one target every drained event is bound to and is otherwise `None`. An assigned
+owner-decided action-card `user` continuation retains its target only under the
+live assignment, destination and unmixed-event checks in
+[orchestrator §8](09-nyxbot-orchestrator.md). Other `user`,
 `channel`, `trigger` and `group` turns are `None` (a group turn sets
 `with_nyxbot` when the owner's NyxBot is a current member of that personal
-group). Unbound, legacy or mixed events and `conversation.report_to` (still
-written for old readers, never read) never create involvement; steering
-continues the running turn and keeps its snapshot. A turn whose snapshot has
+group). Unbound, legacy or mixed events never create involvement.
+`conversation.report_to` narrows an assigned card continuation or fresh v3
+readback against superseded work; it never supplies assignment or execution
+authority by itself. Steering continues the running turn and keeps its snapshot. A turn whose snapshot has
 `report_to` reports there as a `subagent_settled` event when it settles; a
 direct chat does not wake NyxBot and is listed in its next turn's input context
 instead. A specialist's permission request exists only for an involved turn and
@@ -1226,7 +1243,12 @@ Acknowledgement DTO adds `decider`, `decided_by` and `reason`.
 `{id,content_type,size,label}` (see Tool images).
 
 `approvals` lists pending proxy approval requests raised by the chat's key:
-`{id,service_slug,service_name,summary,presentation?,approval_mode,agent_key_prefix,created_at,expires_at}`.
+`{id,service_slug,service_name,summary,presentation?,decision_destination?,approval_mode,agent_key_prefix,created_at,expires_at}`.
+The optional `decision_destination: originating_owner_chat` marks a request
+whose decision is bound to the verified original private NyxBot chat. Live cards
+show guidance without web decisions or a re-request control; terminal receipts
+retain their factual state. See
+[personal supervisor ledger-write review](09-nyxbot-orchestrator.md#personal-supervisor-ledger-write-review-2605).
 The optional `presentation` object (`{operation,target?,raw_request?,agent_note?}`)
 is computed on read by the server (never stored in MongoDB) from the matched
 `ServiceEndpoint` or embedded catalog specification and allowlisted decoded
@@ -3107,7 +3129,9 @@ on `TurnActivity`, `AssistantToolResult` (outside `data_encrypted`), and history
   refusals, `AssistantPolicy` responses, and no-response transport errors always
   omit `downstream_status`. Post-status body read, size, UTF-8, synthetic file
   receipt, and retention failures use `stage: "response_body"` while preserving
-  the received wire `downstream_status`.
+  the received wire `downstream_status`. An unconfirmed supervisor-write response
+  also uses `response_body` with `response_validation_failed`, retaining the
+  wire status even when a provider returns HTTP 200 without confirming the write.
 - `error_code` uses a closed server-owned allowlist. Downstream product codes are
   parsed only from non-2xx, non-HTML JSON bodies of at most 64 KiB; unknown
   provider codes yield no `error_code` while retaining `downstream_status`.

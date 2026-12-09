@@ -176,6 +176,10 @@ impl<'a> IntoIterator for &'a SecretHeaders {
     }
 }
 impl SecretHeaders {
+    /// Transfer a minted secret without releasing its string allocation.
+    pub fn push_secret(&mut self, (name, mut value): (String, zeroize::Zeroizing<String>)) {
+        self.0.push((name, std::mem::take(&mut *value)));
+    }
     pub fn push(&mut self, entry: (String, String)) {
         self.0.push(entry);
     }
@@ -977,3 +981,59 @@ fn default_header_debug_redacts_values_even_when_not_marked_sensitive() {
         assert_eq!(serde_json::to_value(header).unwrap()["value"], secret);
     }
 }
+
+#[cfg(test)]
+mod guarded_identity_header_tests {
+    use super::SecretHeaders;
+    use nyxid_service_adapters::SecretText;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn secret_header_handoff_preserves_allocation_order_duplicates_and_json() {
+        let text = SecretText::from("nyx1955-dummy-identity-header");
+        let address = text.as_ptr();
+        let value: Zeroizing<String> = text.into_zeroizing();
+        assert_eq!(value.as_ptr(), address);
+        let mut headers = SecretHeaders::default();
+        headers.push_secret(("X-Mixed-Case".into(), value));
+        headers.push(("x-mixed-case".into(), "second".into()));
+        assert_eq!(headers[0].1.as_ptr(), address);
+        let wire =
+            r#"[["X-Mixed-Case","nyx1955-dummy-identity-header"],["x-mixed-case","second"]]"#;
+        assert_eq!(serde_json::to_string(&headers).unwrap(), wire);
+        let decoded: SecretHeaders = serde_json::from_str(wire).unwrap();
+        assert_eq!(decoded, headers);
+        assert!(!format!("{headers:?}").contains("nyx1955-dummy"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn resolved_and_legacy_stored_header_debug_redact_plaintext() {
+    let dummy = "nyx1955-dummy-stored-header";
+    let resolved = ResolvedDefaultRequestHeader {
+        name: "x-private".into(),
+        value: dummy.to_owned().into(),
+        overridable: false,
+        sensitive: false,
+    };
+    let stored: StoredDefaultRequestHeader =
+        serde_json::from_value(serde_json::json!({"name":"x-private","value":dummy})).unwrap();
+    assert!(!format!("{resolved:?} {stored:?}").contains(dummy));
+    assert_eq!(serde_json::to_value(stored).unwrap()["value"], dummy);
+}
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(
+    ResolvedDefaultRequestHeader,
+    std::fmt::Display
+);
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(
+    StoredDefaultRequestHeader,
+    std::fmt::Display
+);
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(SecretHeaders, std::fmt::Display);

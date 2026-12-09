@@ -318,3 +318,27 @@ fn urls_and_backoff_are_bounded() {
         );
     }
 }
+
+#[test]
+fn guarded_identify_and_resume_preserve_legacy_wire_bytes() {
+    let token = "nyx1955-dummy-discord-\"\\雪";
+    for resume in [
+        Resume::default(),
+        Resume {
+            session_id: "nyx1955-dummy-session".into(),
+            url: "wss://gateway.discord.gg/".into(),
+            sequence: Some(47),
+        },
+    ] {
+        let legacy = if resume.session_id.is_empty() {
+            json!({"op":2,"d":{"token":token,"intents":INTENTS,"properties":{"os":std::env::consts::OS,"browser":"NyxID","device":"NyxID"}}})
+        } else {
+            json!({"op":6,"d":{"token":token,"session_id":resume.session_id,"seq":resume.sequence}})
+        };
+        let payload = authentication_payload(token, &resume);
+        let Message::Text(frame) = authentication_message(&payload).unwrap() else {
+            panic!("expected authentication text frame");
+        };
+        assert_eq!(frame.as_bytes(), legacy.to_string().as_bytes());
+    }
+}

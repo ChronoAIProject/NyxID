@@ -371,7 +371,7 @@ impl NyxAgentEgress for Egress {
             .await?
             .ok_or_else(|| AppError::Unauthorized("User account unavailable".into()))?;
         let principal = identity_service::Principal::from(&principal);
-        let mut identity_headers = Vec::new();
+        let mut identity_headers = crate::models::default_request_header::SecretHeaders::default();
         if matches!(
             target.service.identity_propagation_mode.as_str(),
             "headers" | "both"
@@ -393,7 +393,7 @@ impl NyxAgentEgress for Egress {
             .await
             {
                 Ok(assertion) => {
-                    identity_headers.push(("X-NyxID-Identity-Token".into(), assertion))
+                    identity_headers.push_secret(("X-NyxID-Identity-Token".into(), assertion))
                 }
                 Err(_) => tracing::warn!("NyxAgent transport identity assertion unavailable"),
             }
@@ -521,13 +521,9 @@ impl NyxAgentEgress for Egress {
                     api_key_name: Some(key.name.clone()),
                 }
             });
-        let mut outbound = vec![
-            (
-                "authorization".into(),
-                format!("Bearer {}", credential.raw_key.as_str()),
-            ),
-            ("idempotency-key".into(), request.idempotency_key),
-        ];
+        let mut outbound = crate::models::default_request_header::SecretHeaders::default();
+        outbound.push_secret(("authorization".into(), nyxid_service_adapters::SecretText::concat(&["Bearer ", credential.raw_key.as_str()]).into_zeroizing()));
+        outbound.push(("idempotency-key".into(), request.idempotency_key));
         if usage_context.is_some() {
             outbound.push(llm_usage_service::identity_encoding_header());
         }

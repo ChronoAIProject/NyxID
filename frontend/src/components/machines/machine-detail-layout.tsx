@@ -9,13 +9,9 @@ import { useUiTranslation, translateUi } from "@/i18n/use-ui-translation";
 import { useGroupedDraftGuard } from "@/lib/grouped-drafts";
 import type { MachineDetailSection } from "@/lib/machine-search";
 import { machineCapabilityLabels } from "@/lib/machine-capability-labels";
-import type { RemoteMachine } from "@/schemas/machines";
+import type { MachineCapability } from "@/schemas/machines";
 
-type DetailPanels = Record<MachineDetailSection, ReactNode> & {
-  readonly jobs?: ReactNode;
-  readonly confirmations?: ReactNode;
-  readonly billing?: ReactNode;
-};
+type DetailPanels = Record<MachineDetailSection, ReactNode>;
 
 export function MachineDetailLayout({
   name, hosting, status, capabilities, sharing, onRefresh, refreshing, panels, tab, onTabChange, onClose, inSheet = false,
@@ -23,7 +19,7 @@ export function MachineDetailLayout({
   readonly name: string;
   readonly hosting: string;
   readonly status: ReactNode;
-  readonly capabilities: RemoteMachine["capabilities"];
+  readonly capabilities: readonly MachineCapability[] | null | undefined;
   readonly sharing: ReactNode;
   readonly onRefresh: () => void;
   readonly refreshing: boolean;
@@ -42,9 +38,6 @@ export function MachineDetailLayout({
     ["access", translateUi("Access")],
     ["activity", translateUi("Activity")],
     ["settings", translateUi("Settings and rules")],
-    ["jobs", translateUi("Jobs")],
-    ["confirmations", translateUi("Confirmations")],
-    ["billing", translateUi("Billing")],
   ] as const;
   const sectionKeys = sections.filter(([key]) => Boolean(panels[key])).map(([key]) => key).join(",");
   useEffect(() => {

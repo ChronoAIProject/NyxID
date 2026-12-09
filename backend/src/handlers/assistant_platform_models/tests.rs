@@ -898,7 +898,8 @@ async fn image_input_requires_this_turn_read_and_live_retention() {
         uploads::chat_bytes(&state.db, &state.encryption_keys, &chat, &upload.id, true)
             .await
             .unwrap()
-            .1,
+            .1
+            .as_slice(),
         bytes
     );
     adapter::check_images(&state.db, &chat, handle, &digests)

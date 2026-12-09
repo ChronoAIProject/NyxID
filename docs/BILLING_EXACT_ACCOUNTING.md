@@ -655,7 +655,7 @@ unchanged.
 
 ## D6. API and clients
 
-Remote Machine runtime rates additionally bind immutable `profile_version` to the controlled resource spec. New staging accepts only the approved `remote-machine` profile and exact 0.000040 Credits/second; historical settlement reads retain their accepted exact prices. Quote and preflight share the profile/plan/sync/verification/retirement selector, while pinned quotes and active runs validate their original rate/profile/price/terms without repricing. Missing `profile_version` only in historical rates (including embedded run snapshots) means literal `remote-machine`, established by the original sole-profile constructor; explicit null and unknown bindings do not admit. No migration, ledger rewrite or recharge is performed. Upgrade every backend replica and runtime billing worker before enabling any additional profile's rates. See [Remote Machine API contracts](REMOTE_NYX_MACHINE_FINAL_READ_CONTRACTS.md#controlled-profile-and-runtime-rate-contract-2026-10-15).
+Historical `machine_runtime_rates` records remain readable for ledger verification and plan-sync preservation of synced charges (`profile_version` defaults to literal `remote-machine` only when absent on legacy rows). New staging, quotes and runtime-billing writes are retired; no migration, ledger rewrite or recharge is performed.
 
 Exact API amounts are additive Credits fields encoded as decimal strings. Wallets
 expose balance, reserved, pending debits/expiry, available, available with overdraft
@@ -711,8 +711,13 @@ The response includes `version`, `status` (`eligible`, `insufficient`,
 `unsupported`, `temporarily_unverifiable`), a stable `reason`, `observed_at`,
 `maximum_credits` and nullable `pricing_revision`. The revision binds the selected
 catalog, credential lane, model and current exact rate-cache identity. Funding
-balances and applicable tax are observed in a read-only MongoDB snapshot. Busy
-settlement states are temporarily unverifiable; the query does not finish them.
+balances and applicable tax are observed in a read-only MongoDB snapshot. When
+prospective country-tax readiness is enabled, a nonzero wallet share requires
+the same ready country/profile/fingerprint evidence as proxy admission; missing
+or held readiness returns `temporarily_unverifiable` with `tax_unavailable`.
+Grant-only funding does not require wallet tax readiness. The query never
+reconciles readiness or assigns provider taxes. Busy settlement states are
+temporarily unverifiable; the query does not finish them.
 An eligible result means this ceiling fits the observed supported funding
 context. It does not reserve credits, promise future dispatch or validate a
 provider's model availability. Other spending and policy changes can invalidate

@@ -414,11 +414,12 @@ export const approvalPresentationSchema = z.object({
 });
 export type ApprovalPresentationSchema = z.infer<typeof approvalPresentationSchema>;
 
-/// A pending proxy approval raised by the chat's key; decided through the
-/// ordinary approvals API.
+/// A proxy approval raised by the chat's key. A decision destination can bind
+/// it to the original owner chat instead of the ordinary approvals API.
 export const nyxAgentApprovalSchema = z.object({
+  decision_destination: z.literal("originating_owner_chat").nullish(),
   execution_proposal: executionProposalSchema.nullish(),
-  status: z.enum(["pending", "approved", "rejected", "expired"]).optional(),
+  status: z.enum(["pending", "approved", "rejected", "expired", "cancelled"]).optional(),
   review_path: z.string().optional(),
   id: z.string(),
   service_slug: z.string(),

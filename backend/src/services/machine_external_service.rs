@@ -193,6 +193,8 @@ async fn active_grant(
     result.ok_or_else(refused)
 }
 
+pub(crate) const EXTERNAL_FILE_WRITE_BYTES: usize = 1024 * 1024;
+
 /// Discovery returns only live-authorized shell/files machines; each authority
 /// read is fenced in the same transaction used by source mutations.
 pub async fn visible(db: &Database, source: &VerifiedExternalSource) -> AppResult<Vec<Value>> {
@@ -204,7 +206,14 @@ pub async fn visible(db: &Database, source: &VerifiedExternalSource) -> AppResul
     let ids: Vec<_> = grant.policy.assignments.keys().take(500).cloned().collect();
     let rows: Vec<Node> = db
         .collection(node::COLLECTION_NAME)
-        .find(doc! {"_id":{"$in":ids},"user_id":&grant.user_id,"is_active":true})
+        .find(doc! {
+            "_id": {"$in": ids},
+            "user_id": &grant.user_id,
+            "is_active": true,
+            "metadata.provisioning_source": {
+                "$nin": super::node_service::HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice()
+            },
+        })
         .sort(doc! {"name":1,"_id":1})
         .limit(500)
         .await?
@@ -240,7 +249,19 @@ async fn resolve_node(
         return Err(invalid("Machine name or ID is required"));
     }
     let principal = source.principal();
-    let rows:Vec<Node>=db.collection(node::COLLECTION_NAME).find(doc!{"user_id":principal_user(&principal),"$or":[{"_id":reference},{"name":reference}]}).limit(2).await?.try_collect().await?;
+    let rows: Vec<Node> = db
+        .collection(node::COLLECTION_NAME)
+        .find(doc! {
+            "user_id": principal_user(&principal),
+            "$or": [{"_id": reference}, {"name": reference}],
+            "metadata.provisioning_source": {
+                "$nin": super::node_service::HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice()
+            },
+        })
+        .limit(2)
+        .await?
+        .try_collect()
+        .await?;
     if rows.len() != 1 {
         return Err(AppError::MachineNotAllowed);
     }
@@ -417,10 +438,12 @@ async fn admit_request(
             if node.machine.as_ref().is_none_or(|p|!p.authority_v3()){return Err(AppError::MachineAuthorityUnsupported);}
             if !a.assignment.capabilities.allows(operation,&args){return Err(refused());}
             if let Some(job)=&existing {let (principal,_,_,revision,_,_,_)=external_binding(job)?;if !same_principal(principal,&source.principal())||revision!=a.assignment.revision{return Err(refused());}}
-            let runtime=super::remote_machine_runtime::fence_execution_in_session(&db,&node,session).await?;
+            if super::node_service::is_retired_hosted_node(&node) {
+                return Err(AppError::MachineNotAllowed);
+            }
             let now=Utc::now();
             let deadline=now+Duration::seconds(if operation==Operation::Exec{timeout as i64}else{60});
-            let cutoff=(now+Duration::milliseconds(nyxid_machine::authority::LEASE_MS)).min(deadline).min(a.authentication_expires_at).min(runtime.funding_cutoff.unwrap_or(DateTime::<Utc>::MAX_UTC));
+            let cutoff=(now+Duration::milliseconds(nyxid_machine::authority::LEASE_MS)).min(deadline).min(a.authentication_expires_at);
             if cutoff<=now{return Err(refused());}
             let context=ExternalContext{id:context_id.clone(),kind:"external".into(),node_id:node.id.clone(),owner_id:node.user_id.clone(),grant_id:a.grant.id.clone(),generation:1,mode:"shared_legacy".into()};
             let context=db.collection::<ExternalContext>(access::CONTEXTS).find_one_and_update(doc!{"kind":"external","node_id":&node.id,"grant_id":&a.grant.id},doc!{"$setOnInsert":bson::to_document(&context).map_err(|_|refused())?}).upsert(true).return_document(ReturnDocument::After).session(&mut *session).await?.ok_or_else(refused)?;
@@ -431,11 +454,11 @@ async fn admit_request(
             let declared=if let Some(job)=&existing{job.services.iter().filter(|service|available.iter().any(|live|live.id==service.id&&live.slug==service.slug)).cloned().collect()}else{super::machine_gateway_service::declared(&super::machine_gateway_service::declare(&service_names,available)?)};
             let mut authority=Box::new(ExternalAuthority{
                 principal:wire_principal(&source.principal()),oauth_consent:source.protected_consent().map(|c|OAuthConsent{consent_id:c.consent_id.clone(),consent_revision:c.consent_revision.clone()}),
-                context_id:context.id,generation:1,mode:"shared_legacy".into(),owner_id:node.user_id.clone(),actor_id:principal_user(&source.principal()).to_owned(),node_id:node.id.clone(),runtime_id:profile.runtime_id.clone(),runtime_generation:runtime.runtime_generation,credential_epoch:runtime.credential_epoch,
-                grant_id:a.grant.id.clone(),grant_revision:a.grant.revision,assignment_revision:a.assignment.revision,lease_id:lease_id.clone(),expires_at_ms:cutoff.timestamp_millis(),auth_expires_at_ms:a.authentication_expires_at.timestamp_millis(),job_expires_at_ms:deadline.timestamp_millis(),funding_expires_at_ms:runtime.funding_cutoff.map(|x|x.timestamp_millis()),capabilities:a.assignment.capabilities,file_roots:a.restrictions.file_roots.clone(),services:declared.iter().map(|s|nyxid_machine::authority::DeclaredService{id:s.id.clone(),slug:s.slug.clone()}).collect(),job_id:job_id.clone(),
+                context_id:context.id,generation:1,mode:"shared_legacy".into(),owner_id:node.user_id.clone(),actor_id:principal_user(&source.principal()).to_owned(),node_id:node.id.clone(),runtime_id:profile.runtime_id.clone(),runtime_generation:None,credential_epoch:None,
+                grant_id:a.grant.id.clone(),grant_revision:a.grant.revision,assignment_revision:a.assignment.revision,lease_id:lease_id.clone(),expires_at_ms:cutoff.timestamp_millis(),auth_expires_at_ms:a.authentication_expires_at.timestamp_millis(),job_expires_at_ms:deadline.timestamp_millis(),funding_expires_at_ms:None,capabilities:a.assignment.capabilities,file_roots:a.restrictions.file_roots.clone(),services:declared.iter().map(|s|nyxid_machine::authority::DeclaredService{id:s.id.clone(),slug:s.slug.clone()}).collect(),job_id:job_id.clone(),
             });
             if super::machine_service::confirmation(&node,operation,&args) && operation!=Operation::JobCancel {
-                let digest=confirmation_digest(&source,&node,&a,runtime.runtime_generation,runtime.credential_epoch,operation,&args);
+                let digest=confirmation_digest(&source,&node,&a,None,None,operation,&args);
                 let supplied=args.get("acknowledgement_id").and_then(Value::as_str);
                 let mut filter=doc!{"user_id":&node.user_id,"binding_digest":&digest};if let Some(id)=supplied{filter.insert("_id",id);}else{filter.insert("state",doc!{"$in":["pending","approved"]});filter.insert("expires_at",doc!{"$gt":bson::DateTime::from_chrono(now)});}
                 if let Some(c)=db.collection::<ExternalConfirmation>(execution::CONFIRMATIONS).find_one(filter).sort(doc!{"created_at":-1}).session(&mut *session).await? {
@@ -459,7 +482,7 @@ async fn admit_request(
                     if consumed.matched_count!=1{return Err(AppError::MachineConfirmationDeclined);}
                 } else {
                     if supplied.is_some(){return Err(AppError::MachineConfirmationDeclined);}
-                    let c=ExternalConfirmation{id:Uuid::new_v4().to_string(),user_id:node.user_id.clone(),node_id:node.id.clone(),principal:source.principal(),protected_consent:source.protected_consent().cloned(),authentication_expires_at:Some(a.authentication_expires_at),service_ceiling:a.restrictions.service_ids.clone(),grant_id:a.grant.id.clone(),grant_revision:a.grant.revision,assignment_revision:a.assignment.revision,runtime_id:profile.runtime_id.clone(),runtime_generation:runtime.runtime_generation,credential_epoch:runtime.credential_epoch,operation,parameters_digest:super::assistant_acknowledgement_service::arguments_digest(&args),safe_parameters:confirmation_review(operation,&args,&declared),binding_digest:digest,state:"pending".into(),job_id:None,created_at:now,expires_at:(now+Duration::seconds(super::assistant_acknowledgement_service::PENDING_SECONDS)).min(a.authentication_expires_at),decided_at:None,consumed_at:None};
+                    let c=ExternalConfirmation{id:Uuid::new_v4().to_string(),user_id:node.user_id.clone(),node_id:node.id.clone(),principal:source.principal(),protected_consent:source.protected_consent().cloned(),authentication_expires_at:Some(a.authentication_expires_at),service_ceiling:a.restrictions.service_ids.clone(),grant_id:a.grant.id.clone(),grant_revision:a.grant.revision,assignment_revision:a.assignment.revision,runtime_id:profile.runtime_id.clone(),runtime_generation:None,credential_epoch:None,operation,parameters_digest:super::assistant_acknowledgement_service::arguments_digest(&args),safe_parameters:confirmation_review(operation,&args,&declared),binding_digest:digest,state:"pending".into(),job_id:None,created_at:now,expires_at:(now+Duration::seconds(super::assistant_acknowledgement_service::PENDING_SECONDS)).min(a.authentication_expires_at),decided_at:None,consumed_at:None};
                     db.collection::<ExternalConfirmation>(execution::CONFIRMATIONS).insert_one(&c).session(&mut *session).await?;
                     return Ok(Admission{authority,job:None,pending:Some(c),replayed:false});
                 }
@@ -470,7 +493,7 @@ async fn admit_request(
             let lease=ExternalLease{id:lease_id.clone(),kind:"external".into(),node_id:node.id.clone(),job_id:if operation==Operation::Exec {job_id.clone()}else{None},external_authority:authority.clone(),expires_at:deadline+Duration::days(1)};
             db.collection::<ExternalLease>(access::LEASES).insert_one(&lease).session(&mut *session).await?;
             let job=if operation==Operation::Exec{
-                let job=MachineJob{automation_run_id:None,execution_task:None,id:job_id.clone().expect("exec job"),user_id:node.user_id.clone(),node_id:node.id.clone(),runtime_id:profile.runtime_id.clone(),runtime_generation:runtime.runtime_generation,conversation_id:String::new(),issuing_turn_id:None,api_key_id:String::new(),agent_id:String::new(),state:"running".into(),exit_code:None,stop_reason:None,duration_ms:None,cancellation_requested_by:None,cancellation_requested_at:None,services:declared,report_to:None,report_provenance:0,created_at:now,expires_at:deadline,finished_at:None,retain_until:None,
+                let job=MachineJob{automation_run_id:None,execution_task:None,id:job_id.clone().expect("exec job"),user_id:node.user_id.clone(),node_id:node.id.clone(),runtime_id:profile.runtime_id.clone(),runtime_generation:None,conversation_id:String::new(),issuing_turn_id:None,api_key_id:String::new(),agent_id:String::new(),state:"running".into(),exit_code:None,stop_reason:None,duration_ms:None,cancellation_requested_by:None,cancellation_requested_at:None,services:declared,report_to:None,report_provenance:0,created_at:now,expires_at:deadline,finished_at:None,retain_until:None,
                     binding:Some(MachineJobBinding::External{version:1,principal:source.principal(),grant_id:a.grant.id.clone(),grant_revision:a.grant.revision,assignment_revision:a.assignment.revision,protected_consent:source.protected_consent().cloned(),api_key_state_version_at_approval:match a.grant.binding{ExternalGrantBinding::ApiKey{api_key_state_version_at_approval,..}=>Some(api_key_state_version_at_approval),_=>None},authentication_expires_at:a.authentication_expires_at,service_ceiling:a.restrictions.service_ids.clone(),lease_id:lease_id.clone()})};
                 let mut row=bson::to_document(&job).map_err(|_|refused())?;row.insert("external_authority",encode(&authority)?);
                 db.collection::<Document>(machine_job::COLLECTION_NAME).insert_one(row).session(&mut *session).await?;Some(job)
@@ -552,7 +575,7 @@ pub(crate) async fn dispatch_authorized(
             .get("content")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("content is required"))?;
-        let limit = nyxid_machine::managed::MANAGED_FILE_WRITE_BYTES;
+        let limit = EXTERNAL_FILE_WRITE_BYTES;
         let size = match arguments
             .get("encoding")
             .and_then(Value::as_str)
@@ -1076,9 +1099,10 @@ async fn live_job_in_session(
     {
         return Err(refused());
     }
-    let runtime =
-        super::remote_machine_runtime::fence_execution_in_session(db, node, session).await?;
-    if runtime.runtime_generation != job.runtime_generation {
+    if super::node_service::is_retired_hosted_node(node) {
+        return Err(AppError::MachineNotAllowed);
+    }
+    if job.runtime_generation.is_some() {
         return Err(AppError::MachineAuthorityStale);
     }
     let lease=db.collection::<ExternalLease>(access::LEASES).find_one(doc!{"_id":lease_id,"kind":"external","job_id":&job.id,"external_authority.expires_at_ms":{"$gt":Utc::now().timestamp_millis()}}).session(&mut *session).await?.ok_or_else(refused)?;
@@ -1097,14 +1121,14 @@ async fn live_job_in_session(
             != source
                 .protected_consent()
                 .map(|c| (&c.consent_id, &c.consent_revision))
-        || authority.credential_epoch != runtime.credential_epoch
+        || authority.credential_epoch.is_some()
     {
         return Err(refused());
     }
     authority.auth_expires_at_ms = auth_until
         .min(a.authentication_expires_at)
         .timestamp_millis();
-    authority.funding_expires_at_ms = runtime.funding_cutoff.map(|x| x.timestamp_millis());
+    authority.funding_expires_at_ms = None;
     // No added services after issue time, even if the grant or source expands.
     authority.services.retain(|s| {
         ceiling.contains(&s.id)
@@ -1395,13 +1419,14 @@ pub async fn owner_decide(db: &Database, owner: &str, id: &str, approve: bool) -
                 if admitted.assignment.revision != c.assignment_revision {
                     return Err(refused());
                 }
-                let runtime = super::remote_machine_runtime::fence_execution_in_session(&db, &node, session).await?;
-                if runtime.runtime_generation != c.runtime_generation || runtime.credential_epoch != c.credential_epoch {
+                if super::node_service::is_retired_hosted_node(&node) {
+                    return Err(AppError::MachineNotAllowed);
+                }
+                if c.runtime_generation.is_some() || c.credential_epoch.is_some() {
                     return Err(AppError::MachineAuthorityStale);
                 }
                 let expires_at = (now + Duration::seconds(super::assistant_acknowledgement_service::ACTION_SECONDS))
-                    .min(admitted.authentication_expires_at)
-                    .min(runtime.funding_cutoff.unwrap_or(DateTime::<Utc>::MAX_UTC));
+                    .min(admitted.authentication_expires_at);
                 if expires_at <= Utc::now() { return Err(AppError::MachineConfirmationDeclined); }
                 db.collection::<ExternalConfirmation>(execution::CONFIRMATIONS)
                     .find_one_and_update(doc! {"_id":&id,"user_id":&owner,"state":"pending","expires_at":{"$gt":bson::DateTime::now()}},
@@ -1693,26 +1718,11 @@ pub async fn owner_grants(
     owner: &str,
     node_id: &str,
 ) -> AppResult<Vec<crate::models::machine_external_grant::MachineExternalGrant>> {
-    let node = super::node_service::get_node_by_id(db, node_id).await?;
-    // An allocation owns its stable identity before bootstrap creates the
-    // Node, and retains metadata after Node cleanup. When both records exist,
-    // neither may contradict the owner; a stale/mismatched Node is not an ACL
-    // fallback around the authoritative managed allocation.
-    let managed = db
-        .collection::<crate::models::remote_machine::ManagedMachine>(
-            crate::models::remote_machine::COLLECTION_NAME,
-        )
-        .find_one(doc! {"_id":node_id})
-        .await?;
-    if node.as_ref().is_some_and(|node| node.user_id != owner)
-        || managed
-            .as_ref()
-            .is_some_and(|machine| machine.owner_id != owner)
-    {
+    let node = super::node_service::get_node_by_id(db, node_id)
+        .await?
+        .ok_or(AppError::MachineJobNotFound)?;
+    if node.user_id != owner || super::node_service::is_retired_hosted_node(&node) {
         return Err(AppError::MachineNotAllowed);
-    }
-    if node.is_none() && managed.is_none() {
-        return Err(AppError::MachineJobNotFound);
     }
     let assignment = format!("policy.assignments.{node_id}");
     Ok(db
@@ -1723,20 +1733,6 @@ pub async fn owner_grants(
         .await?
         .try_collect()
         .await?)
-}
-
-async fn owner_bound_job(
-    db: &Database,
-    owner: &str,
-    node_id: &str,
-    id: &str,
-) -> AppResult<(Node, MachineJob)> {
-    let node = super::node_service::get_node_by_id(db, node_id)
-        .await?
-        .filter(|n| n.user_id == owner)
-        .ok_or(AppError::MachineJobNotFound)?;
-    let job=db.collection::<MachineJob>(machine_job::COLLECTION_NAME).find_one(doc!{"_id":id,"node_id":node_id,"user_id":owner,"$or":[{"retain_until":Bson::Null},{"retain_until":{"$gt":bson::DateTime::now()}}]}).await?.ok_or(AppError::MachineJobNotFound)?;
-    Ok((node, job))
 }
 
 async fn require_owner_job_support(db: &Database, node: &Node, job: &MachineJob) -> AppResult<()> {
@@ -1810,165 +1806,6 @@ async fn send_owner_job(
         .result)
 }
 
-pub async fn owner_output(
-    state: &AppState,
-    owner: &str,
-    node_id: &str,
-    id: &str,
-    offset: u64,
-    stderr_offset: u64,
-) -> AppResult<Value> {
-    if offset > 1 << 32 || stderr_offset > 1 << 32 {
-        return Err(invalid("Output offset exceeds the bounded job output"));
-    }
-    let (node, job) = owner_bound_job(&state.db, owner, node_id, id).await?;
-    if !node.is_active
-        || job
-            .finished_at
-            .is_some_and(|time| time + Duration::hours(1) <= Utc::now())
-    {
-        return Err(AppError::Conflict(
-            "machine_job_output_unavailable: output expired or Machine was deleted".into(),
-        ));
-    }
-    owner_output_fence(&state.db, &node, &job).await?;
-    let result = send_owner_job(
-        state,
-        &node,
-        &job,
-        Operation::Job,
-        json!({"output_offset":offset,"stderr_offset":stderr_offset,"wait_secs":0}),
-    )
-    .await?;
-    // Delete/takeover can commit while the Node returns its in-memory output.
-    // Fence the result immediately before exposing it to the human response.
-    owner_output_fence(&state.db, &node, &job).await?;
-    if result["status"] == "finished" {
-        finish_observed(&state.db, &job.id, &node.id, &job.runtime_id, &result).await?;
-    }
-    Ok(result)
-}
-
-async fn owner_output_fence(db: &Database, node: &Node, job: &MachineJob) -> AppResult<()> {
-    let mut session = db.client().start_session().await?;
-    session
-        .start_transaction()
-        .write_concern(mongodb::options::WriteConcern::majority())
-        .await?;
-    let result:AppResult<()>=async {
-        let touched=db.collection::<Document>(node::COLLECTION_NAME).update_one(doc!{"_id":&node.id,"user_id":&job.user_id,"is_active":true,"machine.runtime_id":&job.runtime_id},doc!{"$inc":{"machine_owner_output_fence":1_i64}}).session(&mut session).await?;
-        if touched.matched_count!=1{return Err(AppError::MachineNotAllowed);}
-        if super::remote_machine_runtime::is_managed(node) {
-            let generation=job.runtime_generation.and_then(|v|i64::try_from(v).ok()).ok_or(AppError::MachineAuthorityStale)?;
-            let touched=db.collection::<Document>(crate::models::remote_machine::COLLECTION_NAME).update_one(doc!{"_id":&node.id,"owner_id":&job.user_id,"runtime_generation":generation,"resource_state":{"$nin":["deleting","deleted"]}},doc!{"$inc":{"machine_owner_output_fence":1_i64}}).session(&mut session).await?;
-            if touched.matched_count!=1{return Err(AppError::MachineNotAllowed);}
-        }
-        Ok(())
-    }.await;
-    match result {
-        Ok(()) => {
-            session.commit_transaction().await?;
-            Ok(())
-        }
-        Err(error) => {
-            let _ = session.abort_transaction().await;
-            Err(error)
-        }
-    }
-}
-
-pub async fn owner_cancel(
-    state: &AppState,
-    owner: &str,
-    node_id: &str,
-    id: &str,
-) -> AppResult<Value> {
-    let (node, job) = owner_bound_job(&state.db, owner, node_id, id).await?;
-    require_owner_job_support(&state.db, &node, &job).await?;
-    if job.state != "running" {
-        return Ok(json!({"job_id":id,"status":job.state,"stop_acknowledged":false}));
-    }
-    let mut session = state.db.client().start_session().await?;
-    session
-        .start_transaction()
-        .write_concern(mongodb::options::WriteConcern::majority())
-        .await?;
-    let requested_at = Utc::now();
-    let requester = MachineCancellationRequester::HumanOwner {
-        user_id: owner.to_owned(),
-    };
-    let changed=state.db.collection::<Document>(machine_job::COLLECTION_NAME).update_one(doc!{"_id":id,"user_id":owner,"node_id":node_id,"state":"running"},doc!{"$set":{"state":"cancelled","finished_at":bson::DateTime::from_chrono(requested_at),"retain_until":bson::DateTime::from_chrono(requested_at+Duration::days(HISTORY_DAYS)),"cancellation_requested_by":encode(&requester)?,"cancellation_requested_at":bson::DateTime::from_chrono(requested_at)}}).session(&mut session).await?;
-    if changed.matched_count == 1 {
-        state.db.collection::<Document>(access::OUTBOX).update_one(
-            doc!{"kind":"owner_job","job_id":id},
-            doc!{"$setOnInsert":{"_id":Uuid::new_v4().to_string(),"kind":"owner_job","job_id":id,"node_id":node_id,"user_id":owner,"runtime_id":&job.runtime_id,"execution_deadline":bson::DateTime::from_chrono(job.expires_at),"pending":true,"claim_until":bson::DateTime::from_millis(0),"created_at":bson::DateTime::now()}}
-        ).upsert(true).session(&mut session).await?;
-        if let Ok((_, _, _, _, _, _, lease_id)) = external_binding(&job)
-            && let Some(lease) = state
-                .db
-                .collection::<ExternalLease>(access::LEASES)
-                .find_one(doc! {"_id":lease_id,"kind":"external"})
-                .session(&mut session)
-                .await?
-        {
-            enqueue_lease_in_session(
-                &state.db,
-                &lease.external_authority,
-                "owner_cancelled",
-                &mut session,
-            )
-            .await?;
-            state
-                .db
-                .collection::<Document>(access::LEASES)
-                .delete_one(doc! {"_id":lease_id})
-                .session(&mut session)
-                .await?;
-        }
-    }
-    session.commit_transaction().await?;
-    let stopped = if node
-        .machine
-        .as_ref()
-        .is_some_and(|p| p.runtime_id == job.runtime_id)
-    {
-        send_owner_job(state, &node, &job, Operation::JobCancel, json!({}))
-            .await
-            .is_ok_and(|v| v["cancel_requested"] == true)
-    } else {
-        false
-    };
-    if stopped {
-        state.db.collection::<Document>(access::OUTBOX).update_one(doc!{"kind":"owner_job","job_id":id,"pending":true},doc!{"$set":{"pending":false,"completed_at":bson::DateTime::now(),"acknowledged_at":bson::DateTime::now(),"completion_evidence":"node_acknowledged"}}).await?;
-    }
-    Ok(
-        json!({"job_id":id,"status":"cancelled","cancellation_acknowledged":stopped,"stop_acknowledged":false}),
-    )
-}
-
-pub struct ExpectedConfirmation<'a> {
-    pub grant_revision: i64,
-    pub runtime_generation: u64,
-    pub parameters_digest: &'a str,
-}
-
-pub async fn owner_decide_bound(
-    db: &Database,
-    owner: &str,
-    node_id: &str,
-    id: &str,
-    approve: bool,
-    expected: ExpectedConfirmation<'_>,
-) -> AppResult<Value> {
-    let runtime_generation = i64::try_from(expected.runtime_generation)
-        .map_err(|_| invalid("Invalid runtime generation"))?;
-    let row=db.collection::<ExternalConfirmation>(execution::CONFIRMATIONS).find_one(doc!{"_id":id,"user_id":owner,"node_id":node_id,"grant_revision":expected.grant_revision,"runtime_generation":runtime_generation,"parameters_digest":expected.parameters_digest}).await?.ok_or(AppError::MachineConfirmationDeclined)?;
-    let result = owner_decide(db, owner, &row.id, approve).await?;
-    Ok(json!({"confirmation":{
-        "id":result["id"],"node_id":result["node_id"],"subject":result["principal"],"grant_id":result["grant_id"],"grant_revision":result["grant_revision"],"assignment_revision":result["assignment_revision"],"runtime_generation":result["runtime_generation"],"operation":result["operation"],"parameters_digest":result["parameters_digest"],"safe_parameters":result["safe_parameters"],"review_parameters_available":result["review_parameters_available"],"status":result["state"],"created_at":result["created_at"],"expires_at":result["expires_at"],"approved_at":if approve{result["decided_at"].clone()}else{Value::Null},"approved_until":if approve{result["expires_at"].clone()}else{Value::Null}
-    }}))
-}
-
 #[cfg(test)]
 #[allow(dead_code)]
 fn verify_send_contracts(
@@ -1991,7 +1828,6 @@ fn verify_send_contracts(
     ));
     send(renew_job_with_source(state, source, job));
     send(history(&state.db, source, &node.id, &json!({})));
-    send(owner_output(state, &node.user_id, &node.id, &job.id, 0, 0));
     send(grants::admit_in_session(
         &state.db, source, &node.id, None, session,
     ));

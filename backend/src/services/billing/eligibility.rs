@@ -207,10 +207,18 @@ impl BillingService {
             }
             let available = current.available_credits()?;
             if available <= Credits::ZERO { return Ok((Status::Insufficient, "insufficient_credits")); }
-            let Some(tax) = self.db.collection::<BillingTaxProfile>(TAXES).find_one(doc! {"owner_id": &ctx.billing_owner_id}).session(&mut session).await? else {
-                return Ok((Status::TemporarilyUnverifiable, "tax_unavailable"));
+            let tax = if self.config.billing_country_tax.enabled {
+                match super::country_tax::require_ready_in_session(&self.db, &mut session, &current).await {
+                    Ok(tax) => tax,
+                    Err(_) => return Ok((Status::TemporarilyUnverifiable, "tax_unavailable")),
+                }
+            } else {
+                let Some(tax) = self.db.collection::<BillingTaxProfile>(TAXES).find_one(doc! {"owner_id": &ctx.billing_owner_id}).session(&mut session).await? else {
+                    return Ok((Status::TemporarilyUnverifiable, "tax_unavailable"));
+                };
+                tax
             };
-            if !super::taxes::fresh(&tax, &current, self.config.billing_rate_cache_ttl_secs) {
+            if !super::taxes::is_fresh(&tax, &current, self.config.billing_rate_cache_ttl_secs) {
                 return Ok((Status::TemporarilyUnverifiable, "tax_unavailable"));
             }
             let tax = super::taxes::snapshot(&tax, &ctx.platform_lago_metric_code)?;
