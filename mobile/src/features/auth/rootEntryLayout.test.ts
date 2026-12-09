@@ -42,6 +42,7 @@ function setup(
       ].map((name) => [name, name]),
     ),
     Platform: { OS: "ios" },
+    AppState: { addEventListener: () => ({ remove() {} }) },
     StyleSheet: { create: <T>(styles: T) => styles },
   };
   const styleHarness = hookHarness({ "react-native": native });
@@ -80,6 +81,9 @@ function setup(
     "./AuthSessionContext": {
       useAuthSession: () => ({ isAuthenticated: inSheet }),
     },
+    "./stagingQr": { checkStagingQrEligibility: async () => "ineligible", dismissStagingBrowser() {} },
+    "../../lib/auth/sessionStore": { authSessionGeneration: () => 0 },
+    "../../lib/auth/authAccount": { getAuthAccountId: () => null, subscribeAuthAccount: () => () => {} },
     "./loginRequestResolver": { takeLoginRequest: () => null },
     "./useUncertainLoginPreview": { useUncertainLoginPreview: () => ({ reset() {} }) },
     "./useLoginRequestResume": { useLoginRequestResume: () => {} },
