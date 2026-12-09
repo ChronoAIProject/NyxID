@@ -21,13 +21,46 @@ type ResendVerificationProps = {
 };
 
 export function ResendVerification(props: ResendVerificationProps) {
-  return <ResendVerificationForm key={props.email ?? null} {...props} />;
+  // Recipient changes reset presentation, but must retain in-flight identities.
+  const inFlight = useRef(new Set<string>());
+  const [pendingRecipients, setPendingRecipients] = useState<string[]>([]);
+
+  async function request(email: string): Promise<boolean> {
+    const recipient = email.trim().toLowerCase();
+    if (inFlight.current.has(recipient)) return false;
+    inFlight.current.add(recipient);
+    setPendingRecipients([...inFlight.current]);
+    try {
+      await api.post("/auth/resend-verification", {
+        email,
+        from_mobile: props.fromMobile ?? false,
+      });
+      return true;
+    } finally {
+      inFlight.current.delete(recipient);
+      setPendingRecipients([...inFlight.current]);
+    }
+  }
+
+  return (
+    <ResendVerificationForm
+      key={props.email ?? null}
+      email={props.email}
+      request={request}
+      pendingRecipients={pendingRecipients}
+    />
+  );
 }
 
 function ResendVerificationForm({
   email,
-  fromMobile = false,
-}: ResendVerificationProps) {
+  request,
+  pendingRecipients,
+}: {
+  email?: string;
+  request: (email: string) => Promise<boolean>;
+  pendingRecipients: string[];
+}) {
   useUiTranslation();
   const form = useAppForm({
     resolver: zodResolver(resendVerificationSchema),
@@ -53,11 +86,8 @@ function ResendVerificationForm({
     busy.current = true;
     setFeedback(undefined);
     try {
-      await api.post("/auth/resend-verification", {
-        email: values.email,
-        from_mobile: fromMobile,
-      });
-      if (mounted.current)
+      const sent = await request(values.email);
+      if (sent && mounted.current)
         setFeedback({
           recipient: values.email.trim().toLowerCase(),
           error: false,
@@ -99,7 +129,9 @@ function ResendVerificationForm({
       <Button
         type={email === undefined ? "submit" : "button"}
         variant="outline"
-        disabled={form.formState.isSubmitting}
+        disabled={
+          form.formState.isSubmitting || pendingRecipients.includes(recipient)
+        }
         onClick={
           email === undefined
             ? undefined

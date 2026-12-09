@@ -210,3 +210,45 @@ it.each([false, true])(
     expect(screen.queryByRole("status")).toBeNull();
   },
 );
+
+it.each([false, true])(
+  "preserves pending recipient deduplication across A to B to A (error: %s)",
+  async (failed) => {
+    let finish!: () => void;
+    post.mockReturnValueOnce(
+      new Promise<void>((resolve, reject) => {
+        finish = () =>
+          failed
+            ? reject(
+                new ApiError(503, {
+                  error: "unavailable",
+                  error_code: 1005,
+                  message: "Unavailable",
+                }),
+              )
+            : resolve();
+      }),
+    );
+    const view = render(<ResendVerification email="before@example.test" />);
+    const press = () =>
+      fireEvent.click(
+        screen.getByRole("button", { name: "Resend verification email" }),
+      );
+    press();
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+    view.rerender(<ResendVerification email="after@example.test" />);
+    post.mockResolvedValue({ message: "accepted" });
+    press();
+    await screen.findByRole("status");
+    expect(post).toHaveBeenCalledTimes(2);
+    view.rerender(<ResendVerification email="before@example.test" />);
+    await act(async () => press());
+    expect(post).toHaveBeenCalledTimes(2);
+    await act(async () => finish());
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    press();
+    await screen.findByRole("status");
+    expect(post).toHaveBeenCalledTimes(3);
+  },
+);
