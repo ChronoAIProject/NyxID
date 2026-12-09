@@ -245,3 +245,27 @@ test('stopping during offline wait cannot start another connection on a late net
   assert.equal(f.sockets.length, 1);
   assert.equal(f.timers.size, 0);
 });
+
+test('socket opening, confirmed node loss, local offline, and an unknown close have distinct states', async () => {
+  const f = fixture();
+  f.viewer.start(); await f.advance(0);
+  f.sockets[0]?.onopen?.();
+  assert.equal(f.states.at(-1)?.label, 'Connecting to the desktop…');
+  f.connected(false);
+  assert.equal(f.states.at(-1)?.label, 'Waiting for the desktop image…');
+  assert.equal(f.viewer.input(click), false);
+  f.viewer.frameDrawn();
+  assert.equal(f.states.at(-1)?.phase, 'watching');
+  f.sockets[0]?.onmessage?.({ data: '{"type":"error","code":"node_offline"}' });
+  assert.equal(f.states.at(-1)?.label, 'Remote machine is offline.');
+  f.viewer.setOnline(false); await f.advance(60_000);
+  assert.equal(f.states.at(-1)?.label, 'Waiting for network…');
+  assert.equal(f.sockets.length, 1);
+  f.viewer.setOnline(true); await f.advance(0);
+  f.sockets[1]?.onclose?.({ code: 1006 });
+  assert.equal(f.states.at(-1)?.label, 'Desktop connection interrupted.');
+  await f.advance(2000);
+  f.sockets[2]?.onclose?.({ code: 1013, reason: 'node_offline' });
+  assert.equal(f.states.at(-1)?.label, 'Remote machine is offline.');
+  f.viewer.stop();
+});

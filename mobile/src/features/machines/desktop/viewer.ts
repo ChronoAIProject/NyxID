@@ -29,6 +29,10 @@ const MAX_RETRIES = 4;
 const LIVENESS_MS = 30_000;
 const FIRST_FRAME_MS = 12_000;
 const CONTROLLERS = ['agent', 'owner', 'requested', 'taking', 'returning'];
+type Interruption = 'unknown' | 'node-offline';
+const interruptionLabel = (cause: Interruption) => cause === 'node-offline'
+  ? translateApp('Remote machine is offline.')
+  : translateApp('Desktop connection interrupted.');
 // These are server authority/runtime refusals, not session logout signals.
 export function terminalDesktopFailure(cause: unknown): boolean {
   const error = cause as { statusCode?: number; errorCode?: number; error_code?: number;
@@ -84,6 +88,7 @@ export function createDesktopViewer(deps: {
   let started = false;
   let online = true;
   let recovering = false;
+  let interruption: Interruption = 'unknown';
   let lastLive = 0;
   let firstFrameDeadline = 0;
   let requestedFirstFrame = false;
@@ -159,22 +164,23 @@ export function createDesktopViewer(deps: {
   const waitForNetwork = () => deps.state({
     phase: 'waiting-network', label: translateApp('Waiting for network…'),
   });
-  const reconnect = () => {
+  const reconnect = (cause: Interruption = 'unknown') => {
     if (!requireActive()) return;
+    interruption = cause;
     detach();
-    if (attempt >= MAX_RETRIES) { unavailable(translateApp('Desktop disconnected. Retry to reconnect.')); return; }
+    if (attempt >= MAX_RETRIES) { unavailable(interruptionLabel(interruption)); return; }
     if (!online) { waitForNetwork(); return; }
     const delay = 1000 * 2 ** attempt * (0.75 + clock.random() * 0.5);
-    deps.state({ phase: 'reconnecting', label: translateApp('Reconnecting to the desktop…'),
+    deps.state({ phase: 'reconnecting', label: interruptionLabel(interruption),
     });
     const expected = generation;
     retryTimer = clock.later(() => {
       if (generation === expected) void connect();
     }, delay);
   };
-  const transportLost = () => {
-    if (recovering) reconnect();
-    else unavailable(translateApp('The server could not open this desktop.'));
+  const transportLost = (cause: Interruption = 'unknown') => {
+    if (recovering) reconnect(cause);
+    else unavailable(interruptionLabel(cause));
   };
   const watch = (expected: number) => {
     if (expected !== generation || !requireActive()) return;
@@ -194,11 +200,11 @@ export function createDesktopViewer(deps: {
     if (!requireActive()) return;
     if (!online) { waitForNetwork(); return; }
     if (recovering) {
-      if (attempt >= MAX_RETRIES) { unavailable(translateApp('Desktop disconnected. Retry to reconnect.')); return; }
+      if (attempt >= MAX_RETRIES) { unavailable(interruptionLabel(interruption)); return; }
       attempt++;
     }
     deps.state({ phase: recovering ? 'reconnecting' : 'connecting', label: recovering
-      ? translateApp('Reconnecting to the desktop…') : translateApp('Connecting to the desktop…'),
+      ? interruptionLabel(interruption) : translateApp('Connecting to the desktop…'),
     });
     const expected = generation;
     const pending = new AbortController();
@@ -223,6 +229,10 @@ export function createDesktopViewer(deps: {
         try {
           const value = JSON.parse(event.data) as Record<string, unknown>;
           if (value.type === 'error') {
+            if (value.code === 'node_offline') {
+              transportLost('node-offline');
+              return;
+            }
             returnControl();
             if (terminalDesktopFailure(value)) unavailable(refusalLabel(value));
             else deps.state({ phase: 'attention', controls: false, label: refusalLabel(value) });
@@ -261,6 +271,10 @@ export function createDesktopViewer(deps: {
       };
       ws.onclose = event => {
         if (!owned()) return;
+        if (event.code === 1013 && event.reason === 'node_offline') {
+          transportLost('node-offline');
+          return;
+        }
         // RN reports a failed upgrade as 1006 and supplies the native reason.
         const status = !session && event.code === 1006 ? event.reason?.match(
           /^(?:Expected HTTP 101 response but was ['"]?(\d{3})\b|Invalid status code (\d{3})\b)/i,
@@ -327,6 +341,7 @@ export function createDesktopViewer(deps: {
     if (!started || !requireActive()) return;
     if (online) void connect();
     else {
+      interruption = 'unknown';
       detach();
       waitForNetwork();
     }

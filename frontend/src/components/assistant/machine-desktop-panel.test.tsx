@@ -222,6 +222,68 @@ it.each(["switch", "close"])("cancels a retry on viewer %s", (action) => {
   expect(Socket.instances).toHaveLength(action === "switch" ? 2 : 1);
   expect(Socket.instances.at(-1)?.url).toContain(`/${action === "switch" ? "new" : "old"}/desktop`);
 });
+
+it("distinguishes confirmed node loss, local offline, and an unknown interruption", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  render(<MachineDesktopPanel nodeId="node" />);
+  const first = Socket.instances[0]!;
+  const take = screen.getByRole("button", { name: "Take control" });
+  const presentation = setupPresentation(screen.getByLabelText(/Machine screen/));
+  act(() => first.onopen?.());
+  expect(screen.getByText("Connecting…")).toBeVisible();
+  expect(take).toBeDisabled();
+  act(() => first.message({ type: "connected", session_id: desktopSession }));
+  expect(screen.getByText("Waiting for the desktop image…")).toBeVisible();
+  await drawFullFrame(first, presentation);
+  expect(take).toBeEnabled();
+  act(() => first.message({ type: "error", code: "node_offline" }));
+  expect(screen.getByText("Remote machine is offline.")).toBeVisible();
+  expect(take).toBeDisabled();
+  act(() => window.dispatchEvent(new Event("offline")));
+  expect(screen.getByText("Waiting for network…")).toBeVisible();
+  act(() => vi.advanceTimersByTime(60_000));
+  expect(Socket.instances).toHaveLength(1);
+  act(() => window.dispatchEvent(new Event("online")));
+  expect(screen.getByText("Desktop connection interrupted.")).toBeVisible();
+  act(() => vi.advanceTimersByTime(1000));
+  const second = Socket.instances[1]!;
+  act(() => second.onclose?.({ code: 1006 }));
+  expect(screen.getByText("Desktop connection interrupted.")).toBeVisible();
+  act(() => vi.advanceTimersByTime(2000));
+  const third = Socket.instances[2]!;
+  act(() => third.onclose?.({ code: 1013, reason: "node_offline" }));
+  expect(screen.getByText("Remote machine is offline.")).toBeVisible();
+});
+
+it("requests the missing first frame despite live status and keeps a drawn static desktop healthy", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  render(<MachineDesktopPanel nodeId="node" />);
+  const presentation = setupPresentation(screen.getByLabelText(/Machine screen/));
+  const first = Socket.instances[0]!;
+  const status = { type: "state", controller: "agent", controls: false };
+  act(() => first.message({ type: "connected", session_id: desktopSession }));
+  act(() => vi.advanceTimersByTime(10_000));
+  act(() => first.message(status));
+  act(() => vi.advanceTimersByTime(2000));
+  expect(first.send).toHaveBeenCalledWith(JSON.stringify({ type: "refresh_frame" }));
+  expect(screen.getByText("Waiting for the desktop image…")).toBeVisible();
+  act(() => vi.advanceTimersByTime(12_000));
+  expect(first.close).toHaveBeenCalledOnce();
+  act(() => vi.advanceTimersByTime(1000));
+  const second = Socket.instances[1]!;
+  act(() => second.message({ type: "connected", session_id: desktopSession }));
+  expect(screen.getByText("Waiting for the desktop image…")).toBeVisible();
+  await drawFullFrame(second, presentation);
+  for (let i = 0; i < 5; i++) {
+    act(() => vi.advanceTimersByTime(10_000));
+    act(() => second.message(status));
+  }
+  expect(second.send).not.toHaveBeenCalled();
+  expect(second.close).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Take control" })).toBeEnabled();
+});
 const desktopSession = "12345678-1234-4234-8234-123456789abc";
 
 function desktopPacket(kind: number, payload: Uint8Array, sequence = 0n) {

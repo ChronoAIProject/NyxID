@@ -54,6 +54,8 @@ const FIRST_FRAME_MS = 12_000;
 const CONTROLLERS = ["agent", "owner", "requested", "taking", "returning"];
 const DESKTOP_REFUSALS = [8000, 12400, 12401, 12408, 12409, 12413, 12415, 12416, 12419, 12420, 12421];
 const UNAVAILABLE_COPY = "Desktop unavailable. Check that the machine is online and computer permissions are enabled.";
+const INTERRUPTED_COPY = "Desktop connection interrupted.";
+const NODE_OFFLINE_COPY = "Remote machine is offline.";
 
 function StatusDot({ status, label, pulse = false }: { readonly status: DesktopStatus; readonly label: string; readonly pulse?: boolean }) {
   useUiTranslation();
@@ -158,6 +160,8 @@ export function MachineDesktopPanel({
   const [connected, setConnected] = useState(false);
   const [drawn, setDrawn] = useState(false);
   const [recovery, setRecovery] = useState(0);
+  const [interruption, setInterruption] = useState<string>();
+  const [waitingNetwork, setWaitingNetwork] = useState(false);
   const [controls, setControls] = useState(false);
   const [controller, setController] = useState("agent");
   const [action, setAction] = useState("");
@@ -225,12 +229,38 @@ export function MachineDesktopPanel({
     setControls(false);
     setDrawn(false);
     setRecovery(0);
+    setInterruption(undefined);
+    setWaitingNetwork(false);
     setError(undefined);
     setStalled(false);
     let retryTimer: number | undefined;
     let cleanupSocket: (() => void) | undefined;
     let established = false;
     let retry = 0;
+    let offline = navigator.onLine === false;
+    let finished = false;
+    let lostConnection: ((label: string) => void) | undefined;
+    const retryConnection = (label: string, terminal = false) => {
+      if (terminal || (!established && !offline) || retry >= MAX_RETRIES) {
+        finished = true;
+        setRecovery(0);
+        setWaitingNetwork(false);
+        setError(label);
+        return;
+      }
+      setInterruption(label);
+      setError(undefined);
+      if (offline) {
+        setWaitingNetwork(true);
+        return;
+      }
+      const delay = 1000 * 2 ** retry * (0.75 + Math.random() * 0.5);
+      setRecovery(retry + 1);
+      retryTimer = window.setTimeout(() => {
+        retry++;
+        open();
+      }, delay);
+    };
     const open = () => {
       const ws = new WebSocket(
         desktopUrl(nodeId, conversationId, display, contextId),
@@ -263,20 +293,12 @@ export function MachineDesktopPanel({
         setStalled(false);
         setAction("");
         setController("agent");
-        dropControl();
-        if (terminal || !established || retry >= MAX_RETRIES) {
-          setRecovery(0);
-          setError(label);
-          return;
-        }
-        const delay = 1000 * 2 ** retry * (0.75 + Math.random() * 0.5);
-        setRecovery(++retry);
-        setError(undefined);
-        retryTimer = window.setTimeout(open, delay);
+        retryConnection(label, terminal);
       };
+      lostConnection = disconnect;
       const watchStatus = () => {
         window.clearTimeout(liveTimer);
-        liveTimer = window.setTimeout(() => disconnect("Desktop disconnected. Reconnect to continue."), LIVENESS_MS);
+        liveTimer = window.setTimeout(() => disconnect(INTERRUPTED_COPY), LIVENESS_MS);
       };
       send.current = (value) => {
         if (disposed || ws.readyState !== WebSocket.OPEN) return false;
@@ -284,7 +306,7 @@ export function MachineDesktopPanel({
           ws.send(value);
           return true;
         } catch {
-          disconnect("Desktop disconnected. Reconnect to continue.");
+          disconnect(INTERRUPTED_COPY);
           return false;
         }
       };
@@ -416,6 +438,7 @@ export function MachineDesktopPanel({
               setConnected(true);
               setStalled(false);
               setError(undefined);
+              setInterruption(undefined);
               firstFrameTimer = window.setTimeout(() => {
                 if (disposed) return;
                 refresh();
@@ -450,6 +473,10 @@ export function MachineDesktopPanel({
               setController(message.controller);
             }
             if (message.type === "error") {
+              if (message.code === "node_offline") {
+                disconnect(NODE_OFFLINE_COPY);
+                return;
+              }
               const label = typeof message.message === "string" && message.message.trim()
                 ? message.message.slice(0, 500) : "Desktop unavailable";
               const code = message.error_code ?? message.errorCode;
@@ -472,7 +499,7 @@ export function MachineDesktopPanel({
         const policy = [1002, 1003, 1008, 1010].includes(event.code);
         const label = policy
           ? event.reason?.trim().slice(0, 500) || "Desktop permission or runtime unavailable."
-          : "Desktop disconnected. Reconnect to continue.";
+          : event.code === 1013 && event.reason === "node_offline" ? NODE_OFFLINE_COPY : INTERRUPTED_COPY;
         disconnect(label, policy);
       };
       ws.onerror = () => {
@@ -480,11 +507,12 @@ export function MachineDesktopPanel({
         if (!established) setError(UNAVAILABLE_COPY);
         // Browsers dispatch a close after an error, which supplies the policy code.
         window.clearTimeout(errorTimer);
-        errorTimer = window.setTimeout(() => disconnect(UNAVAILABLE_COPY), 1000);
+        errorTimer = window.setTimeout(() => disconnect(established ? INTERRUPTED_COPY : UNAVAILABLE_COPY), 1000);
       };
       cleanupSocket = () => {
         disposed = true;
         cleanupSocket = undefined;
+        lostConnection = undefined;
         window.clearTimeout(liveTimer);
         window.clearTimeout(firstFrameTimer);
         window.clearTimeout(errorTimer);
@@ -504,8 +532,27 @@ export function MachineDesktopPanel({
         target?.getContext("2d")?.clearRect(0, 0, target.width, target.height);
       };
     };
-    open();
+    const pause = () => {
+      if (finished || offline) return;
+      offline = true;
+      window.clearTimeout(retryTimer);
+      if (lostConnection) lostConnection(INTERRUPTED_COPY);
+      else setWaitingNetwork(true);
+    };
+    const resume = () => {
+      if (finished || !offline) return;
+      offline = false;
+      setWaitingNetwork(false);
+      if (established) retryConnection(INTERRUPTED_COPY);
+      else open();
+    };
+    window.addEventListener("offline", pause);
+    window.addEventListener("online", resume);
+    if (offline) setWaitingNetwork(true);
+    else open();
     return () => {
+      window.removeEventListener("offline", pause);
+      window.removeEventListener("online", resume);
       window.clearTimeout(retryTimer);
       cleanupSocket?.();
     };
@@ -831,12 +878,15 @@ export function MachineDesktopPanel({
             ) : (
               <p aria-live="polite" className="flex items-center gap-2 text-muted-foreground">
                 <span className="h-1.5 w-1.5 rounded-full bg-warning motion-safe:animate-pulse" aria-hidden="true" />
-                {recovery
-                  ? translateUi("Reconnecting to the desktop… ({{attempt}}/{{limit}})", { attempt: recovery, limit: MAX_RETRIES })
-                  : connected ? translateUi("Waiting for the desktop image…") : translateUi("Connecting…")}
+                {waitingNetwork ? translateUi("Waiting for network…")
+                  : connected ? translateUi("Waiting for the desktop image…")
+                    : recovery
+                      ? <span>{interruption && <span className="block">{translateUi(interruption)}</span>}
+                        {translateUi("Reconnecting to the desktop… ({{attempt}}/{{limit}})", { attempt: recovery, limit: MAX_RETRIES })}</span>
+                      : translateUi("Connecting…")}
               </p>
             )}
-            {error || (!recovery && !connected && stalled) ? (
+            {error || (!waitingNetwork && !recovery && !connected && stalled) ? (
               <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>{translateUi("Reconnect")}</Button>
             ) : null}
             {reason ? <p role="status" className="max-w-sm text-warning">{translateUi("NyxBot needs you on this machine: ")}{reason}</p> : null}
