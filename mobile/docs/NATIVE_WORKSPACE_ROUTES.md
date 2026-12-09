@@ -186,6 +186,10 @@ opens the native creation form. Details open the editor and expose Run now,
 Pause or Resume, and Delete. Run details offer cancellation when the server
 marks a run as cancellable. The editor supports schedule and webhook sources,
 delivery and overlap settings, and shows newly issued webhook secrets once.
+New schedules use the saved owner timezone, falling back to the phone timezone
+only when no preference is saved. A refreshed preference updates an untouched
+new draft; an edited timezone and an existing schedule keep their own choice.
+History continues to display in the phone's local time.
 After a dispatched create has an uncertain outcome, the editor disables
 resubmission and returns to a refreshed task list for review. A confirmed
 validation or authorization refusal remains correctable. Lost one-time webhook

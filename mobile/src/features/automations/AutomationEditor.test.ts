@@ -64,6 +64,38 @@ test("invalid drafts do not dispatch", async () => {
   editor.harness.unmount();
 });
 
+test("a new editor adopts a late owner timezone without marking a draft dirty", () => {
+  const editor = setupAutomationEditor();
+  editor.updateProps({ defaultTimezone: "America/Los_Angeles" });
+  assert.equal(
+    editor.control("IANA timezone", "Field").props.value,
+    "America/Los_Angeles",
+  );
+  editor.press("Cancel");
+  assert.equal(editor.alerts.length, 0);
+  editor.harness.unmount();
+});
+
+test("a late owner timezone preserves the person's edited timezone", () => {
+  const editor = setupAutomationEditor();
+  editor.field("IANA timezone", "Europe/Berlin");
+  editor.updateProps({ defaultTimezone: "America/Los_Angeles" });
+  assert.equal(
+    editor.control("IANA timezone", "Field").props.value,
+    "Europe/Berlin",
+  );
+  editor.harness.unmount();
+});
+
+test("existing schedules keep their timezone when the owner's preference differs", () => {
+  const editor = setupAutomationEditor({
+    row: editorRow,
+    defaultTimezone: "America/Los_Angeles",
+  });
+  assert.equal(editor.control("IANA timezone", "Field").props.value, "UTC");
+  editor.harness.unmount();
+});
+
 test("editing reads the current revision and patches only the changed name", async () => {
   const editor = setupAutomationEditor({ row: editorRow });
   editor.field("Name", "New name");

@@ -491,6 +491,20 @@ test("uncertain creation returns to refreshed history without claiming success",
   env.harness.unmount();
 });
 
+test("creation reads the saved owner timezone separately from local display time", () => {
+  const env = setup("AutomationsScreen", {
+    zone: "America/Los_Angeles",
+    deviceZone: "UTC",
+    params: {},
+  });
+  env.control("Create automation").props.onPress();
+  env.harness.flush();
+  const editor = env.all().find((node) => node.type === "AutomationEditor");
+  assert.equal(editor?.props.defaultTimezone, "America/Los_Angeles");
+  assert(env.queries.some((query) => query.queryKey.includes("settings")));
+  env.harness.unmount();
+});
+
 test("native edit opens for the exact row and run now prevents duplicate in-flight requests", async () => {
   const env = setup("AutomationDetailScreen");
   try {

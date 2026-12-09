@@ -79,10 +79,16 @@ export function AutomationEditor({
   const { colors } = useTheme();
   const sheet = useNativeSheetDismiss(onDismiss);
   const [openedRow] = useState(row);
-  const [initial] = useState(() =>
+  const [initial, setInitial] = useState(() =>
     automationEditorDraft(defaultTimezone, row, prefill, agentId),
   );
   const [draft, setDraft] = useState(initial);
+  const timezoneEdited = useRef(false);
+  useEffect(() => {
+    if (openedRow || timezoneEdited.current) return;
+    setInitial((value) => ({ ...value, timezone: defaultTimezone }));
+    setDraft((value) => ({ ...value, timezone: defaultTimezone }));
+  }, [openedRow, defaultTimezone]);
   const [busy, setBusy] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const [error, setError] = useState<{
@@ -151,6 +157,7 @@ export function AutomationEditor({
     value: AutomationEditorDraft[K],
   ) {
     if (saveFlight.current) return;
+    if (field === "timezone") timezoneEdited.current = true;
     setDraft((previous) => ({ ...previous, [field]: value }));
     setError(undefined);
   }

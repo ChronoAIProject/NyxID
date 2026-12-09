@@ -72,6 +72,7 @@ import {
 } from "./automationPresentation";
 import {
   AUTOMATIONS,
+  AUTOMATION_SETTINGS,
   AutomationLoading,
   automationError,
   useAutomationRuntime,
@@ -318,6 +319,12 @@ export function AutomationsScreen({
   });
   const agents = useAgents(runtime.active);
   const zone = useAutomationZone(runtime.active);
+  const settings = useQuery({
+    queryKey: [...AUTOMATION_SETTINGS, getAuthEpoch()],
+    queryFn: ({ signal }) => automationsApi.settings(signal),
+    enabled: runtime.active,
+    retry: false,
+  });
   const pull = usePullRefresh(() => list.refetch());
   useEffect(() => {
     setAgentId(route.params?.agentId ?? "");
@@ -348,6 +355,8 @@ export function AutomationsScreen({
         disabled={
           !runtime.active ||
           !runtime.online ||
+          settings.isPending ||
+          settings.isError ||
           (setupPending && !setup.error) ||
           (creationUncertain && list.isFetching)
         }
@@ -359,6 +368,13 @@ export function AutomationsScreen({
       />
       {creationUncertain && (
         <Notice message={translateApp(UNCERTAIN_AUTOMATION_CREATE)} />
+      )}
+      {settings.error && (
+        <AutomationRetry
+          error={settings.error}
+          label={translateApp("Retry")}
+          onRetry={() => void settings.refetch()}
+        />
       )}
       {setupPending && setup.error && (
         <AutomationRetry
@@ -372,7 +388,7 @@ export function AutomationsScreen({
           key={editor.watchId ?? "new"}
           agents={agents.data?.agents ?? []}
           agentId={agentId || undefined}
-          defaultTimezone={zone}
+          defaultTimezone={settings.data?.timezone ?? zone}
           prefill={editor.prefill}
           watchId={editor.watchId}
           onDismiss={closeEditor}
