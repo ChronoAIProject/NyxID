@@ -41,6 +41,10 @@ pub async fn run(command: NodeCommands) -> Result<()> {
         NodeCommands::MachineBrowserInstall { port } => {
             crate::node::machine::setup::install_browser(port)
         }
+        NodeCommands::MachineBrowserPin => {
+            println!("{}", crate::node::machine::browser::pin());
+            Ok(())
+        }
         NodeCommands::Machine {
             command,
             config,
@@ -52,9 +56,11 @@ pub async fn run(command: NodeCommands) -> Result<()> {
         NodeCommands::MachineUpdater { command } => {
             crate::commands::machine_native_update::run(command).await
         }
-        NodeCommands::MachineBrowserRefresh { profile, force } => {
-            crate::node::machine::browser::refresh_extension(&profile, force)
-        }
+        NodeCommands::MachineBrowserRefresh {
+            profile,
+            force,
+            clear_ids,
+        } => crate::node::machine::browser::refresh_extension_with_ids(&profile, force, &clear_ids),
         NodeCommands::MachineWorker => crate::node::machine::worker().await,
         NodeCommands::MachineTransferWorker => crate::node::machine::transfer::worker(),
         NodeCommands::MachineNativeHost { origin } => {
