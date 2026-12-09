@@ -253,6 +253,45 @@ mod tests {
     }
 
     #[test]
+    fn hangup_word_fragments_do_not_suppress_a_caller_command() {
+        for (reply, command) in [
+            ("掛吧台", "挂吧"),
+            ("挂吧台", "掛吧"),
+            ("掛吧台", "掛吧"),
+            ("掛 吧台", "挂吧"),
+            ("掛吧台，掛吧台。", "挂吧"),
+            ("hangupdate", "hang up"),
+            ("hangupdate", "HANGUP"),
+            ("rehangup", "hang up"),
+            ("hang upside down", "hangup"),
+        ] {
+            let output = segment(Speaker::Assistant, reply, 1000, 1500);
+            let input = segment(Speaker::User, command, 1700, 2200);
+            assert!(Hangup::from_speech(&input, Instant::now()).is_some());
+            assert!(!possible_echo(&input, [&output].into_iter(), 0), "{reply}");
+        }
+    }
+
+    #[test]
+    fn command_echo_preserves_clause_boundaries_and_equivalent_forms() {
+        for (reply, command) in [
+            ("你可以說掛吧。", "挂吧"),
+            ("你可以说挂吧。", "掛吧"),
+            ("你可以說掛 吧。", "挂吧"),
+            ("你可以說掛吧", "挂吧"),
+            ("你可以說掛吧 然後等候。", "挂吧"),
+            ("你可以說「掛吧」然後等候。", "挂吧"),
+            ("掛吧台，或者說掛吧。", "挂吧"),
+            ("You can say HANGUP.", "hang up"),
+            ("You can say hang up.", "HANGUP"),
+        ] {
+            let output = segment(Speaker::Assistant, reply, 1000, 1500);
+            let input = segment(Speaker::User, command, 1700, 2200);
+            assert!(possible_echo(&input, [&output].into_iter(), 0), "{reply}");
+        }
+    }
+
+    #[test]
     fn suppresses_partial_hangup_recaptured_from_a_longer_reply() {
         for (reply, command) in [
             ("You can say hang up.", "hang up"),

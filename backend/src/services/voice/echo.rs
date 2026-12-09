@@ -51,6 +51,7 @@ pub(super) fn possible_echo(input: &Segment, output: &Segment, playback_lag_ms: 
 }
 
 fn contains_speech(output: &str, input: &str) -> bool {
+    let command = super::hangup_command::forms(input).is_some();
     let output = normalized(output);
     let input = normalized(input);
     if input.is_empty() {
@@ -61,12 +62,20 @@ fn contains_speech(output: &str, input: &str) -> bool {
     if compact_output == compact_input {
         return true;
     }
-    // Mandarin commands can be part of a sentence without whitespace boundaries.
     if input
         .chars()
         .any(|c| matches!(c as u32, 0x3400..=0x9fff | 0x20000..=0x2fa1f))
     {
-        compact_output.contains(&compact_input)
+        if !command {
+            return compact_output.contains(&compact_input);
+        }
+        // Mandarin permits a command after unspaced speech, but a longer word
+        // must not supply one. Retain word ends while allowing ASR spaces inside.
+        let mut end = 0;
+        output.split_whitespace().any(|word| {
+            end += word.len();
+            compact_output[..end].ends_with(&compact_input)
+        })
     } else {
         format!(" {output} ").contains(&format!(" {input} "))
     }
@@ -107,11 +116,13 @@ mod tests {
     }
 
     #[test]
-    fn containment_preserves_latin_word_boundaries_and_mandarin_subphrases() {
+    fn containment_preserves_command_boundaries_and_non_command_subphrases() {
         assert!(contains_speech("You can say HANG UP.", "hang up"));
         assert!(contains_speech("Try this—hang up.", "hang up"));
         assert!(contains_speech("你可以說掛吧。", "掛吧"));
         assert!(contains_speech("你可以說掛 吧。", "掛吧"));
+        assert!(!contains_speech("掛吧台", "掛吧"));
+        assert!(contains_speech("你可以继续。", "可以"));
         assert!(contains_speech("HANGUP!", "hang up"));
         assert!(!contains_speech("Try to rehang up there.", "hang up"));
         assert!(!contains_speech("hang upside down", "hang up"));
