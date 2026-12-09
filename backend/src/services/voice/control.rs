@@ -253,13 +253,8 @@ mod tests {
     }
 
     #[test]
-    fn hangup_word_fragments_do_not_suppress_a_caller_command() {
+    fn english_word_fragments_do_not_suppress_a_caller_command() {
         for (reply, command) in [
-            ("掛吧台", "挂吧"),
-            ("挂吧台", "掛吧"),
-            ("掛吧台", "掛吧"),
-            ("掛 吧台", "挂吧"),
-            ("掛吧台，掛吧台。", "挂吧"),
             ("hangupdate", "hang up"),
             ("hangupdate", "HANGUP"),
             ("rehangup", "hang up"),
@@ -273,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn command_echo_preserves_clause_boundaries_and_equivalent_forms() {
+    fn command_echo_preserves_equivalent_forms() {
         for (reply, command) in [
             ("你可以說掛吧。", "挂吧"),
             ("你可以说挂吧。", "掛吧"),
@@ -296,6 +291,22 @@ mod tests {
         for (reply, command) in [
             ("You can say hang up.", "hang up"),
             ("你可以说挂吧。", "挂吧"),
+            ("说挂吧就行", "挂吧"),
+            ("说挂吧就行", "掛吧"),
+            ("說掛吧就行", "挂吧"),
+            ("說掛吧就行", "掛吧"),
+            ("挂吧拜拜", "挂吧"),
+            ("挂吧拜拜", "掛吧"),
+            ("掛吧拜拜", "挂吧"),
+            ("掛吧拜拜", "掛吧"),
+            ("挂断电话", "挂断"),
+            ("挂断电话", "掛斷"),
+            ("掛斷電話", "挂断"),
+            ("掛斷電話", "掛斷"),
+            ("你可以说挂断电话。", "挂断"),
+            ("你可以说挂断电话。", "掛斷"),
+            ("你可以說掛斷電話。", "挂断"),
+            ("你可以說掛斷電話。", "掛斷"),
         ] {
             let output = segment(Speaker::Assistant, reply, 1000, 1500);
             let input = segment(Speaker::User, command, 1700, 2200);
@@ -304,16 +315,23 @@ mod tests {
         }
     }
 
-    async fn assert_variant_echo_then_later_end(reply: &str, command: &str) {
+    async fn assert_variant_echo_then_later_end(reply: &str, command: &str, lag_ms: i64) {
         let now = Instant::now();
         let output = segment(Speaker::Assistant, reply, 1000, 1500);
-        let input = segment(Speaker::User, command, 1700, 2200);
-        assert!(possible_echo(&input, [&output].into_iter(), 0), "{reply}");
-        let boundary = segment(Speaker::User, command, 3000, 3200);
-        assert!(!possible_echo(&boundary, [&output].into_iter(), 0));
-        let later = segment(Speaker::User, command, 20_000, 21_000);
-        assert!(!possible_echo(&later, [&output].into_iter(), 0));
-        let hangup = Hangup::from_speech(&later, now).expect("later caller can end the call");
+        let input = segment(Speaker::User, command, 1700 + lag_ms, 2200 + lag_ms);
+        assert!(
+            possible_echo(&input, [&output].into_iter(), lag_ms),
+            "{reply}"
+        );
+        let inside = segment(Speaker::User, command, 2999 + lag_ms, 3200 + lag_ms);
+        assert!(possible_echo(&inside, [&output].into_iter(), lag_ms));
+        let boundary = segment(Speaker::User, command, 3000 + lag_ms, 3200 + lag_ms);
+        assert!(!possible_echo(&boundary, [&output].into_iter(), lag_ms));
+        let later = segment(Speaker::User, command, 20_000 + lag_ms, 21_000 + lag_ms);
+        assert!(!possible_echo(&later, [&output].into_iter(), lag_ms));
+        assert!(Hangup::from_speech(&later, now).is_some());
+        let hangup =
+            Hangup::from_speech(&boundary, now).expect("caller can end at the tail boundary");
         assert!(hangup.ready(std::iter::empty(), 0, now + Duration::from_secs(5)));
         let (state, _, call) = super::super::tests::setup("variant_spoken_end").await;
         let call = super::super::session::write(&state.db, &call, doc! {"state": "active"})
@@ -333,22 +351,37 @@ mod tests {
 
     #[tokio::test]
     async fn partial_joined_word_echo_must_not_arm_end() {
-        assert_variant_echo_then_later_end("You can say HANGUP.", "hang up").await;
+        assert_variant_echo_then_later_end("You can say HANGUP.", "hang up", 0).await;
     }
 
     #[tokio::test]
     async fn partial_spaced_word_echo_must_not_arm_end() {
-        assert_variant_echo_then_later_end("You can say hang up.", "HANGUP").await;
+        assert_variant_echo_then_later_end("You can say hang up.", "HANGUP", 0).await;
     }
 
     #[tokio::test]
     async fn partial_traditional_echo_must_not_arm_end_from_simplified_input() {
-        assert_variant_echo_then_later_end("你可以說掛吧。", "挂吧").await;
+        assert_variant_echo_then_later_end("你可以說掛吧。", "挂吧", 0).await;
     }
 
     #[tokio::test]
     async fn partial_simplified_echo_must_not_arm_end_from_traditional_input() {
-        assert_variant_echo_then_later_end("你可以说挂吧。", "掛吧").await;
+        assert_variant_echo_then_later_end("你可以说挂吧。", "掛吧", 0).await;
+    }
+
+    #[tokio::test]
+    async fn mandarin_word_fragments_suppress_commands_only_inside_the_echo_tail() {
+        for (reply, command) in [
+            ("掛吧台", "挂吧"),
+            ("挂吧台", "掛吧"),
+            ("掛吧台", "掛吧"),
+            ("掛 吧台", "挂吧"),
+            ("掛吧台，掛吧台。", "挂吧"),
+        ] {
+            for lag_ms in [0, 500] {
+                assert_variant_echo_then_later_end(reply, command, lag_ms).await;
+            }
+        }
     }
 
     #[test]

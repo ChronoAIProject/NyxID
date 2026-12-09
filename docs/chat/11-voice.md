@@ -1789,13 +1789,13 @@ in §11; the farewell delay is not a second confirmation turn.
 OpenAI spoken End uses the shared bounded echo guard: reject temporal playback
 overlap and nearby normalized partial-output matches. The guard reuses the
 matcher's closed command forms for `hangup`/`hang up` and Simplified/Traditional
-Mandarin equivalents, preserving English word boundaries. A Mandarin command can
-follow other speech without spaces and contain transcription whitespace, but its
-matched span must end at punctuation, whitespace, a quote or end of text. For
-example, `你可以說掛吧。` can echo `挂吧`; `掛吧台` cannot. Non-command Mandarin
-speech retains the shared guard's partial-output containment. Negated, quoted and
-questioned caller commands remain ineligible for End.
-Its window includes the observed playback lag plus 1,500 ms after output.
+Mandarin equivalents, preserving English word boundaries. Mandarin command forms
+match anywhere in recent assistant speech after compacting transcription
+whitespace, including inside a longer word such as `掛吧台`. The guard favors
+suppression because a missed echo can end the call. Its window includes the
+observed playback lag plus 1,500 ms after output; a genuine command spoken within
+that tail after matching assistant speech is ignored and must be repeated outside
+the window. Negated, quoted and questioned caller commands remain ineligible for End.
 Each advancing heartbeat atomically stores `playback_advance` with its watermark,
 server timestamp and generation alongside the monotonic playback maximum.
 The hangup tracker samples only a matching watermark/generation pair, so a later
