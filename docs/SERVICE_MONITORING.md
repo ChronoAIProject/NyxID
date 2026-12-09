@@ -140,8 +140,10 @@ The app uses the server's `can_probe` and `can_manage` capabilities to offer
 manual checks, draft tests, saving and clearing owner configuration. Before
 these actions it rechecks account and connection authority. Save and clear use
 the revision displayed when the user began editing or confirmed the clear.
-Conflicts require a fresh read and review. Draft test evidence stays in the
-current view for up to 60 seconds.
+After a save fails, the recovery read preserves the draft while it loads and
+if it fails. After a successful recovery read, the user must cancel the old
+draft and reopen the editor to review the latest saved values before saving.
+Draft test evidence stays in the current view for up to 60 seconds.
 
 On the same connection's Advanced tab, the app opens the exact connection in
 NyxID Web to manage routing, endpoints, request headers and special connection

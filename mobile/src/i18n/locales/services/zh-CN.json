@@ -195,6 +195,7 @@
   "You no longer have permission to configure monitoring. Refresh before continuing.": "你已无权配置监控。请刷新后再继续。",
   "You no longer have permission to run checks. Refresh before continuing.": "你已无权运行检查。请刷新后再继续。",
   "Your browser is signed in to a different NyxID account. Sign out of NyxID in that browser, then retry with this account.": "浏览器登录了另一个 NyxID 账号。请在该浏览器中退出 NyxID，然后使用当前账号重试。",
+  "Your draft is preserved. Cancel monitoring changes, then open Configure monitoring to review the latest saved values.": "草稿已保留。取消监控更改后，打开「配置监控」查看最新保存的设置。",
   "Your unsaved connection changes will be lost.": "你未保存的连接更改将丢失。",
   "Your unsaved monitoring changes will be lost.": "未保存的监控更改将丢失。",
   "the provider": "提供商",

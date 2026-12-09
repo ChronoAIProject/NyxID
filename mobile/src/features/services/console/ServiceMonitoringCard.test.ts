@@ -78,7 +78,7 @@ function setup() {
     },
     refetch: async () => {
       refreshes++;
-      return { isError: false };
+      return { isSuccess: true, isError: false, data: query.data };
     },
   };
   const harness = hookHarness<Element | null>({
@@ -306,9 +306,16 @@ test("test draft uses validation endpoint contract and preserves reviewed revisi
   x.harness.unmount();
 });
 
-test("conflict preserves draft and prevents retry until explicit reload and review", async () => {
+test("conflict recovery preserves a draft while loading and after failure until explicit discard", async () => {
   const x = setup();
   x.button("Configure monitoring").props.onPress();
+  x.harness.flush();
+  const healthPath = () => {
+    const field = x.nodes().find((node) => node.type === "Field" && node.props.label === "GET path");
+    assert(field, "Expected the health path field to remain visible");
+    return field.props;
+  };
+  healthPath().onChangeText("custom-health");
   x.harness.flush();
   x.operation(async () => {
     throw new ApiError({
@@ -329,10 +336,51 @@ test("conflict preserves draft and prevents retry until explicit reload and revi
           x.type === "Notice" && x.props.message.includes("Configuration changed"),
       ),
   );
+
+  const failedRead = deferred<{ isSuccess: boolean; isError: boolean }>();
+  x.query.refetch = () => {
+    x.query.isFetching = true;
+    return failedRead.promise;
+  };
+  x.button("Reload and review latest monitoring").props.onPress();
+  x.harness.flush();
+  assert.equal(healthPath().value, "custom-health");
+  assert.equal(healthPath().editable, false);
+  assert.equal(x.button("Reload and review latest monitoring").props.disabled, true);
+  x.query.isFetching = false;
+  x.query.isError = true;
+  x.query.error = new Error("network");
+  failedRead.resolve({ isSuccess: false, isError: true });
+  await x.harness.settle();
+  assert.equal(healthPath().value, "custom-health");
+  assert.equal(x.button("Save monitoring").props.disabled, true);
+
+  x.query.refetch = async () => {
+    x.query.isError = false;
+    x.query.data.response.configuration.revision = 8;
+    x.query.data.response.configuration.owner_config.health.path = "updated-health";
+    return { isSuccess: true, isError: false, data: x.query.data };
+  };
   x.button("Reload and review latest monitoring").props.onPress();
   await x.harness.settle();
-  assert(x.nodes().some((x) => x.props.label === "Configure monitoring"));
+  assert.equal(healthPath().value, "custom-health");
+  assert.equal(x.button("Save monitoring").props.disabled, true);
+  assert.equal(x.button("Test draft").props.disabled, true);
   assert.equal(x.calls.length, 1);
+
+  x.button("Cancel monitoring changes").props.onPress();
+  x.harness.flush();
+  x.button("Configure monitoring").props.onPress();
+  x.harness.flush();
+  assert.equal(healthPath().value, "updated-health");
+  assert.equal(x.button("Save monitoring").props.disabled, false);
+  x.operation(async () => ({
+    kind: "configuration",
+    result: x.query.data.response.configuration,
+  }));
+  x.button("Save monitoring").props.onPress();
+  await x.harness.settle();
+  assert.equal((x.calls[1] as any[])[2].revision, 8);
   x.harness.unmount();
 });
 

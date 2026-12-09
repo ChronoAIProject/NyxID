@@ -109,6 +109,7 @@ export function ServiceMonitoringCard({
   const [draft, setDraft] = useState<{
     revision: number;
     values: MonitoringDraft;
+    needsReview?: boolean;
   }>();
   const [clearing, setClearing] = useState<number>();
   const [manual, setManual] = useState<{
@@ -166,18 +167,35 @@ export function ServiceMonitoringCard({
     return () => clearInterval(timer);
   }, [active, client, epoch, serviceId]);
 
-  async function refresh() {
-    if (lock.current || !canAct()) return;
-    setDraft(undefined);
+  function captureAuthority() {
+    const checkActivation = activation.current.capture();
+    const checkScreenAuthority = captureScreenAuthority();
+    return () => {
+      checkActivation();
+      checkScreenAuthority();
+    };
+  }
+
+  async function refresh(discardDraft = false) {
+    if (lock.current || query.isFetching || !canAct()) return;
+    const guard = captureAuthority();
+    if (discardDraft) setDraft(undefined);
     setManual(undefined);
     setClearing(undefined);
     setError(undefined);
     setNotice(undefined);
     const result = await query.refetch();
-    if (mounted.current && live.current && !result.isError) {
-      setMustReload(false);
-      client.setQueryData(uncertainKey, false);
+    if (!result.isSuccess || !result.data) return;
+    try {
+      guard();
+    } catch {
+      return;
     }
+    if (mustReload) {
+      setDraft((current) => current && { ...current, needsReview: true });
+    }
+    setMustReload(false);
+    client.setQueryData(uncertainKey, false);
   }
   async function execute(input: MonitoringOperation) {
     if (
@@ -189,12 +207,7 @@ export function ServiceMonitoringCard({
       query.isFetching
     )
       return;
-    const checkActivation = activation.current.capture();
-    const checkScreenAuthority = captureScreenAuthority();
-    const guard = () => {
-      checkActivation();
-      checkScreenAuthority();
-    };
+    const guard = captureAuthority();
     lock.current = true;
     setBusy(true);
     setError(undefined);
@@ -256,7 +269,7 @@ export function ServiceMonitoringCard({
     }
   }
   function submitDraft(kind: "save" | "validate") {
-    if (!draft) return;
+    if (!draft || draft.needsReview) return;
     try {
       const checks = checksFromDraft(draft.values);
       if (kind === "validate" && !checks.health && !checks.readiness) {
@@ -276,22 +289,24 @@ export function ServiceMonitoringCard({
       );
     }
   }
+  const unavailable =
+    query.data === null ||
+    (query.error instanceof ApiError &&
+      query.error.errorKey === "monitoring_not_configured");
   if (
     !active ||
     getAuthEpoch() !== epoch ||
-    query.isPending ||
-    query.data === null ||
-    (query.error instanceof ApiError &&
-      query.error.errorKey === "monitoring_not_configured")
+    (!draft && (query.isPending || unavailable))
   )
     return null;
   const data =
     query.isError || query.isFetching ? undefined : query.data?.response;
   const blocked = busy || parentBusy || query.isFetching || mustReload;
+  const draftBlocked = blocked || draft?.needsReview || !data?.can_manage;
   return (
     <Card>
       <Label accessibilityRole="header">{t("Health and readiness")}</Label>
-      {query.isError && (
+      {(query.isError || unavailable) && (
         <Notice
           tone="error"
           message={query.error instanceof ApiError && query.error.statusCode === 403
@@ -322,13 +337,13 @@ export function ServiceMonitoringCard({
         variant="secondary"
         disabled={busy || parentBusy || query.isFetching}
         onPress={() => {
-          if (!draft || mustReload) {
+          if (!draft || mustReload || draft.needsReview) {
             void refresh();
             return;
           }
           Alert.alert(t("Discard monitoring changes?"), undefined, [
             { text: t("Cancel"), style: "cancel" },
-            { text: t("Discard"), style: "destructive", onPress: () => void refresh() },
+            { text: t("Discard"), style: "destructive", onPress: () => void refresh(true) },
           ]);
         }}
       />
@@ -414,6 +429,11 @@ export function ServiceMonitoringCard({
       {draft && (
         <View style={{ gap: 14 }}>
           <Label>{t("Configure monitoring")}</Label>
+          {draft.needsReview && (
+            <Notice
+              message={t("Your draft is preserved. Cancel monitoring changes, then open Configure monitoring to review the latest saved values.")}
+            />
+          )}
           <Label muted>
             {t("Use service-relative GET paths such as healthz. Readiness requires an owner check.")}
           </Label>
@@ -427,7 +447,7 @@ export function ServiceMonitoringCard({
               });
             };
             const checkLabel = kind === "health" ? t("Health") : t("Readiness");
-            const editable = !blocked && Boolean(data?.can_manage);
+            const editable = !draftBlocked;
             return (
               <View key={kind} style={{ gap: 10 }}>
                 <Label>
@@ -470,12 +490,12 @@ export function ServiceMonitoringCard({
           <ActionButton
             label={t("Test draft")}
             variant="secondary"
-            disabled={blocked || !data?.can_manage || !data?.can_probe}
+            disabled={draftBlocked || !data?.can_probe}
             onPress={() => submitDraft("validate")}
           />
           <ActionButton
             label={t("Save monitoring")}
-            disabled={blocked || !data?.can_manage}
+            disabled={draftBlocked}
             onPress={() => submitDraft("save")}
           />
           <ActionButton
