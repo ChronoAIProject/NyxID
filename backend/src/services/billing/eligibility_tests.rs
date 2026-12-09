@@ -255,13 +255,16 @@ async fn country_ready(db: &mongodb::Database) {
         .unwrap()
         .unwrap();
     let now = bson::DateTime::now();
-    db.collection::<Document>("billing_profiles")
-        .insert_one(doc! {
-            "_id":uuid::Uuid::new_v4().to_string(), "owner_id":"owner", "version":1_i64,
-            "customer_type":"individual", "address":{"country":"SG"}, "source":"test",
-            "updated_at":now, "lago_sync_status":"synced", "lago_synced_version":1_i64,
-            "lago_synced_at":now, "sync_retry_count":0_i64,
-        })
+    let profile: crate::models::billing_profile::BillingProfile = bson::from_document(doc! {
+        "_id":uuid::Uuid::new_v4().to_string(), "owner_id":"owner", "version":1_i64,
+        "customer_type":"individual", "address":{"country":"SG"}, "source":"test",
+        "updated_at":now, "lago_sync_status":"synced", "lago_synced_version":1_i64,
+        "lago_synced_at":now, "sync_retry_count":0_i64,
+        "sync_claim_until":null, "sync_next_retry_at":null,
+    })
+    .expect("ready fixture must satisfy the persisted profile contract");
+    db.collection::<crate::models::billing_profile::BillingProfile>("billing_profiles")
+        .insert_one(profile)
         .await
         .unwrap();
     db.collection::<Document>("billing_country_tax_states")
