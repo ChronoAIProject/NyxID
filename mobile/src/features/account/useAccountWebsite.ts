@@ -1,12 +1,14 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AppState, Platform } from "react-native";
 import { openBrowserAsync } from "expo-web-browser";
 
 export function useAccountWebsite() {
   const active = useRef<AbortController | null>(null);
+  const manualReturn = useRef<(() => void) | null>(null);
+  const [waitingForReturn, setWaitingForReturn] = useState(false);
   useEffect(() => () => active.current?.abort(), []);
 
-  return async (url: string): Promise<boolean> => {
+  const openWebsite = async (url: string): Promise<boolean> => {
     const controller = new AbortController();
     active.current = controller;
     const { signal } = controller;
@@ -20,6 +22,7 @@ export function useAccountWebsite() {
         let launched = false;
         const returned = new Promise<boolean>((resolve) => {
           signal.addEventListener("abort", () => resolve(false), { once: true });
+          manualReturn.current = () => resolve(true);
           const subscription = AppState.addEventListener("change", (state) => {
             if (state === "background") backgrounded = true;
             if (state === "active" && backgrounded) resolve(true);
@@ -37,6 +40,7 @@ export function useAccountWebsite() {
         const result = await openBrowserAsync(url);
         if (result.type === "opened") {
           launched = true;
+          if (!signal.aborted) setWaitingForReturn(true);
           return (await returned) && !signal.aborted;
         }
         return false;
@@ -46,7 +50,17 @@ export function useAccountWebsite() {
       return !signal.aborted && (result.type === "dismiss" || result.type === "cancel");
     } finally {
       stopWaiting();
-      if (active.current === controller) active.current = null;
+      if (active.current === controller) {
+        active.current = null;
+        manualReturn.current = null;
+        if (!signal.aborted) setWaitingForReturn(false);
+      }
     }
+  };
+
+  return {
+    openWebsite,
+    waitingForReturn,
+    confirmReturn: () => manualReturn.current?.(),
   };
 }

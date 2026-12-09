@@ -12,6 +12,7 @@
     "test:jest": "jest",
     "typecheck": "tsc --noEmit",
     "check:native-sync": "node scripts/check-native-sync.js",
+    "check:i18n": "node --test scripts/i18n-catalogs.test.mjs",
     "sync:i18n": "node scripts/sync-i18n.mjs",
     "adopt:i18n": "node scripts/adopt-i18n.mjs",
     "build:ios": "APP_ENV=prod node scripts/build-ios.js",

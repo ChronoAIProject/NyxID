@@ -20,9 +20,11 @@ function setup(
   props: Record<string, unknown>,
   values: Record<string, unknown>,
   platform = "ios",
+  opening?: Promise<{ type: string }>,
 ) {
   const calls: unknown[][] = [];
   const appStateListeners = new Set<(state: string) => void>();
+  const focusListeners = new Map<string, Set<() => void>>();
   let allowed = true;
   let activation = 0;
   let beforeDispatch: Promise<void> | null = null;
@@ -64,7 +66,14 @@ function setup(
       Switch: "Switch",
       Platform: { OS: platform },
       AppState: {
+        currentState: "active",
         addEventListener: (event: string, listener: (state: string) => void) => {
+          if (event === "blur" || event === "focus") {
+            const callbacks = focusListeners.get(event) ?? new Set();
+            callbacks.add(listener as () => void);
+            focusListeners.set(event, callbacks);
+            return { remove: () => callbacks.delete(listener as () => void) };
+          }
           if (event === "change") appStateListeners.add(listener);
           return { remove: () => appStateListeners.delete(listener) };
         },
@@ -78,14 +87,14 @@ function setup(
     "expo-web-browser": {
       openBrowserAsync: async (url: string) => {
         calls.push(["browser", url]);
-        return { type: platform === "android" ? "opened" : "dismiss" };
+        return opening ?? { type: platform === "android" ? "opened" : "dismiss" };
       },
     },
     "@tanstack/react-query": {
       useQuery: ({ queryKey }: { queryKey: string[] }) =>
         values[queryKey.at(-1)!] === PENDING
           ? { isPending: true, refetch }
-          : { data: values[queryKey.at(-1)!], refetch },
+          : { data: values[queryKey.at(-1)!], isFetching: false, refetch },
       useQueryClient: () => ({
         invalidateQueries: async (filter: unknown) => {
           calls.push(["invalidate", filter]);
@@ -203,6 +212,9 @@ function setup(
     },
     failListReload: () => {
       failListReload = true;
+    },
+    emitFocus: (event: string) => {
+      for (const listener of focusListeners.get(event) ?? []) listener();
     },
     emitAppState: (state: string) => {
       for (const listener of appStateListeners) listener(state);
@@ -553,3 +565,36 @@ test("authorizations and memberships load as skeleton groups, not loading rows",
   assert.equal(skeleton?.props.accessibilityLabel, "Loading memberships");
   orgs.harness.unmount();
 });
+
+
+for (const failed of [false, true])
+  test(`manual Android organization return releases a lost focus cycle (refresh fails: ${failed})`, async (t) => {
+    const opening = deferred<{ type: string }>();
+    const env = setup(
+      "AccountOrganizations",
+      { accountId: "owner", email: "person@example.test" },
+      { owner: [{ id: "org", display_name: "Team", your_role: "admin" }] },
+      "android",
+      opening.promise,
+    );
+    t.after(env.harness.unmount);
+    env.find("Team").props.onPress();
+    env.harness.flush();
+    env.find("Invitations").props.onPress();
+    env.emitFocus("blur");
+    env.emitFocus("focus");
+    opening.resolve({ type: "opened" });
+    await env.harness.settle();
+    assert.equal(env.calls.filter((call) => call[0] === "reset").length, 0);
+    const back = env.find("I'm back");
+    assert.ok(!back.props.disabled);
+    if (failed) env.failListReload();
+    back.props.onPress();
+    await env.harness.settle();
+    assert.equal(env.calls.filter((call) => call[0] === "reset").length, 4);
+    assert.equal(env.find("Refresh Memberships").props.disabled, false);
+    assert.equal(env.find("Invitations").props.disabled, false);
+    assert.equal(nodes(env.harness.value()).some((node) => node.props.label === "I'm back"), false);
+    const notice = nodes(env.harness.value()).find((node) => node.type === "Notice");
+    assert.match(notice!.props.message, failed ? /could not reload/ : /Membership refreshed/);
+  });

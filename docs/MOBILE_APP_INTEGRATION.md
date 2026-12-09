@@ -270,7 +270,11 @@ event or browser launch alone does not finish the wait. Unmounting the caller
 cancels its wait. Browser waiting does not disable sign-in or Settings
 navigation; their existing security guards still apply.
 Registration uses the same return detection; it only restores sign-in guidance
-and never assumes that registration or verification succeeded.
+and never assumes that registration or verification succeeded. Both callers show
+**I'm back** while waiting for an Android browser return. This explicit action
+ends the wait even when a genuine focus-only return completed before launch was
+acknowledged. It restores registration guidance or refreshes live memberships
+and releases the caller's controls, without assuming a browser action succeeded.
 
 ## Push Notification Setup
 

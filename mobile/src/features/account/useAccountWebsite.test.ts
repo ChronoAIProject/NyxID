@@ -29,9 +29,9 @@ function setup(platform = "android", opening?: Promise<{ type: string }>) {
   const { useAccountWebsite } = h.load(
     fileURLToPath(new URL("./useAccountWebsite.ts", import.meta.url)),
   ) as {
-    useAccountWebsite: () => (url: string) => Promise<boolean>;
+    useAccountWebsite: () => { openWebsite: (url: string) => Promise<boolean> };
   };
-  h.mount(useAccountWebsite);
+  h.mount(() => useAccountWebsite().openWebsite);
   return {
     h,
     emit: (event: string, state?: string) => {

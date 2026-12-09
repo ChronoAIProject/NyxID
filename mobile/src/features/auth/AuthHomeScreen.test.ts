@@ -56,6 +56,7 @@ function setup({
   getFrontendUrl = () => "https://nyxid.example",
   beforeMount = () => {},
   platform = "ios",
+  opening,
 }: {
   state?: "ready" | "loading" | "error";
   providers?: PublicAuthConfig["socialProviders"];
@@ -63,6 +64,7 @@ function setup({
   getFrontendUrl?: () => string;
   beforeMount?: () => void;
   platform?: "ios" | "android";
+  opening?: Promise<{ type: string }>;
 } = {}) {
   const config: PublicAuthConfig = {
     emailAuthEnabled: emailEnabled,
@@ -85,6 +87,7 @@ function setup({
   let currentConfig = config;
   let configRefetches = 0;
   const appStateListeners: Array<(state: string) => void> = [];
+  const focusListeners = new Map<string, Set<() => void>>();
   const colors = new Proxy(
     { danger: "#f00", dangerTone: { bg: "#fee", border: "#f00" } },
     { get: (target, key) => Reflect.get(target, key) ?? "#111" },
@@ -106,7 +109,7 @@ function setup({
     "expo-web-browser": {
       openBrowserAsync: async (url: string) => {
         registrationUrls.push(url);
-        return { type: platform === "android" ? "opened" : "dismiss" };
+        return opening ?? { type: platform === "android" ? "opened" : "dismiss" };
       },
       openAuthSessionAsync: async (url: string) => {
         socialUrls.push(url);
@@ -152,6 +155,12 @@ function setup({
           event: string,
           listener: (state: string) => void,
         ) => {
+          if (event === "blur" || event === "focus") {
+            const callbacks = focusListeners.get(event) ?? new Set();
+            callbacks.add(listener as () => void);
+            focusListeners.set(event, callbacks);
+            return { remove: () => callbacks.delete(listener as () => void) };
+          }
           if (event === "change") appStateListeners.push(listener);
           return { remove: () => {} };
         },
@@ -286,6 +295,9 @@ function setup({
     socialUrls,
     setOpenSocial: (handler: typeof openSocial) => { openSocial = handler; },
     registrationUrls,
+    emitFocus: (event: string) => {
+      for (const listener of focusListeners.get(event) ?? []) listener();
+    },
     waitlistUrls,
     navigations,
     configRefetches: () => configRefetches,
@@ -1041,4 +1053,36 @@ test("P1-6 retained login error follows language changes without resubmitting or
     assert.equal(screen.input(translate(language,'Password')).props.invalid,true);
     assert.equal(screen.calls.length,1);assert.equal(screen.input(translate(language,'Email')).props.value,'reviewer@example.test');
   }
+});
+
+
+test("a fast Android registration return has an explicit in-screen way out", async (t) => {
+  const opening = deferred<{ type: string }>();
+  const screen = setup({ platform: "android", opening: opening.promise });
+  t.after(screen.harness.unmount);
+  const find = (label: string) => elements(screen.harness.value()).find(
+    (node) => node.props.accessibilityLabel === label,
+  );
+  find("Create account")!.props.onPress();
+  screen.emitFocus("blur");
+  screen.emitFocus("focus");
+  opening.resolve({ type: "opened" });
+  await screen.harness.settle();
+  assert.match(textContent(screen.harness.value()), /Complete registration/);
+  const back = find("I'm back");
+  assert.ok(back, "the ambiguous fast return must offer a manual return action");
+  assert.ok(!back.props.disabled);
+  back.props.onPress();
+  await screen.harness.settle();
+  assert.equal(find("I'm back"), undefined);
+  assert.match(textContent(screen.harness.value()), /Back from the NyxID website/);
+  const resend = elements(screen.harness.value()).find(
+    (node) => node.type === "ResendVerificationEmail",
+  );
+  assert.equal(resend!.props.disabled, false);
+  find("Create account")!.props.onPress();
+  await screen.harness.settle();
+  assert.equal(screen.registrationUrls.length, 2);
+  assert.deepEqual(screen.sessions, []);
+  assert.deepEqual(screen.calls, []);
 });

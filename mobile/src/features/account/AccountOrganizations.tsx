@@ -32,7 +32,7 @@ export function AccountOrganizations({
 }) {
   useAppLanguage();
   const client = useQueryClient();
-  const openWebsite = useAccountWebsite();
+  const { openWebsite, waitingForReturn, confirmReturn } = useAccountWebsite();
   const { isConnected } = useNetworkStatus();
   const key = ["account", "organizations", accountId];
   const orgs = useQuery({
@@ -163,6 +163,13 @@ export function AccountOrganizations({
   return (
     <>
       {message ? <Notice {...message} /> : null}
+      {waitingForReturn && (
+        <SettingsRow
+          tone="action"
+          label={translateApp("I'm back")}
+          onPress={confirmReturn}
+        />
+      )}
       {orgs.isPending ? (
         <SkeletonRows
           rows={2}

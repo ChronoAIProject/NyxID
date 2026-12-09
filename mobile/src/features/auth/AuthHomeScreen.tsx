@@ -209,7 +209,7 @@ export function AuthHomeScreen({ navigation }: Props) {
   const [registrationNotice, setRegistrationNotice] = useLocalizedState<string | null>(null);
   const [registrationPending, setRegistrationPending] = useState(false);
   const registrationLock = useRef(false);
-  const openWebsite = useAccountWebsite();
+  const { openWebsite, waitingForReturn, confirmReturn } = useAccountWebsite();
   const { signInWithSession } = useAuthSession();
   const isMountedRef = useRef(true);
   const emailLoginLock = useRef(false);
@@ -712,6 +712,17 @@ export function AuthHomeScreen({ navigation }: Props) {
                 </Text>
             </Pressable>
           ) : null}
+
+          {waitingForReturn && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={translateApp("I'm back")}
+              onPress={confirmReturn}
+              style={styles.createAccountLink}
+            >
+              <Text style={styles.legalLink}>{translateApp("I'm back")}</Text>
+            </Pressable>
+          )}
 
           {/* Legal */}
           {!mfaChallenge && (
