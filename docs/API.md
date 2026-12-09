@@ -10001,6 +10001,17 @@ activity agents, voice agents) carries `avatar` (or `null`). See
 
 ## Assistant skill review and image input
 
+The native personal-agent skill editor uses these staging routes:
+
+| Method and path | Purpose |
+| --- | --- |
+| `POST /api/v1/assistant/nyxagent/agents/{id}/skills/{skill_id}/draft` | Create or resume a draft for the selected attached pin. |
+| `PUT /api/v1/assistant/nyxagent/agents/{id}/learning/proposals/{proposal_id}/draft` | Save an edited draft at its expected revision. |
+
+See [Editable pin controls and routes](AGENT_SKILLS.md#editable-pin-controls-and-routes)
+for request fields, authorization, validation limits, revision fences and
+publication-review behavior.
+
 `GET /api/v1/assistant/nyxagent/conversations/{id}` accepts an optional `card`
 UUID alongside the existing `limit` and `before_seq` pagination parameters.
 It includes that acknowledgement in the history response even when the card is
