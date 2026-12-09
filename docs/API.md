@@ -852,6 +852,11 @@ sign-in remain separate actions.
 
 Verify a user's email address by redeeming a one-time registration token. Newly issued tokens expire after 24 hours. Each source IP may attempt verification five times per minute. The verification link opens the frontend's `/verify-email/confirm` page. Confirming there sends the token to this endpoint. Sign-in remains a separate step using the ordinary browser or native session flow.
 
+The browser's registration inbox guidance and unverified account settings offer
+**Resend verification email** through the public recovery endpoint above.
+Invalid or expired verification links offer an email-address form for the same
+recovery action. Requesting another message does not verify the email or sign in.
+
 **Auth:** None
 
 **Request Body:**

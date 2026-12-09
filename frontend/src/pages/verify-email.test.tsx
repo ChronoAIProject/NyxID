@@ -42,5 +42,10 @@ describe("VerifyEmailPage", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("expired, or already used");
     expect(screen.queryByRole("link", { name: "Return to the NyxID app" })).toBeNull();
     expect(screen.getByRole("link", { name: "Sign in" })).toBeVisible();
+    post.mockResolvedValue({ message: "If this account needs verification, a new link will be sent. Check your inbox." });
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "person@example.test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Resend verification email" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("If this account needs verification");
+    expect(post).toHaveBeenLastCalledWith("/auth/resend-verification", { email: "person@example.test", from_mobile: false });
   });
 });

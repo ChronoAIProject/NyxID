@@ -1,4 +1,5 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
+import { ResendVerification } from "./resend-verification";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useState, useRef } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -353,9 +354,13 @@ export function AuthFlow({
           </div>
 
           {checkInbox && (
-            <p role="status" className="mb-4 rounded-lg bg-overlay p-3 type-body text-foreground">
-              {translateUi("If a new account was created, check your inbox for a verification link.")}
-            </p>
+            <div className="mb-4 space-y-3">
+              <p role="status" className="rounded-lg bg-overlay p-3 type-body text-foreground">
+                {translateUi("If a new account was created, check your inbox for a verification link.")}
+              </p>
+              <ResendVerification key={registerForm.getValues("email")}
+                email={registerForm.getValues("email")} fromMobile={fromMobile} />
+            </div>
           )}
 
           {socialError && (

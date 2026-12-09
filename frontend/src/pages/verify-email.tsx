@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { api, ApiError } from "@/lib/api-client";
+import { ResendVerification } from "@/components/auth/resend-verification";
 
 export function VerifyEmailPage() {
   useUiTranslation();
@@ -66,6 +67,7 @@ export function VerifyEmailPage() {
           <a href="/login?enable_email=true">{translateUi("Sign in")}</a>
         </Button>
       )}
+      {status === "invalid" && <ResendVerification fromMobile={fromMobile} />}
     </div>
   );
 }
