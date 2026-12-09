@@ -41,6 +41,11 @@ export function ResendVerificationEmail({
     recipientVersion: number;
   }>();
   useEffect(() => () => active.current?.abort(), []);
+  useEffect(() => {
+    active.current?.abort();
+    active.current = null;
+    setPending(false);
+  }, [recipientVersion]);
 
   async function resend() {
     if (

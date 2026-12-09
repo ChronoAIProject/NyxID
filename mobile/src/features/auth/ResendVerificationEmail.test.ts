@@ -189,3 +189,34 @@ test("changing the recipient clears completed feedback without restoring it on a
   e.setEmail("before@example.test");
   assert.equal(e.feedback(), undefined);
 });
+
+
+for (const settings of [false, true])
+  test(`changing the recipient aborts pending recovery and immediately permits another request (settings: ${settings})`, async (t) => {
+    const e = setup("before@example.test", settings);
+    t.after(e.h.unmount);
+    const old = deferred<void>();
+    const next = deferred<void>();
+    e.hold(old.promise);
+    e.button().props.onPress();
+    await e.h.settle();
+    e.setEmail("after@example.test");
+    assert.equal(e.calls[0]!.options.signal.aborted, true);
+    assert.equal(e.button().props.disabled, false);
+    e.hold(next.promise);
+    e.button().props.onPress();
+    e.button().props.onPress();
+    await e.h.settle();
+    assert.equal(e.calls.length, 2);
+    assert.equal(e.calls[1]!.options.body.email, "after@example.test");
+    old.resolve();
+    await e.h.settle();
+    assert.equal(e.feedback(), undefined);
+    assert.equal(e.button().props.disabled, true, "the old finally cannot clear the new request");
+    e.button().props.onPress();
+    assert.equal(e.calls.length, 2);
+    next.resolve();
+    await e.h.settle();
+    assert.equal(e.button().props.disabled, false);
+    assert.match(e.feedback(), /Check your inbox/);
+  });
