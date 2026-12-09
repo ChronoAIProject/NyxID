@@ -142,46 +142,56 @@
   background: var(--site-bg);
   pointer-events: none;
 }
-.website-a.nyx-public .st-commercial.stc-catalog .st-hero { padding-bottom: 28px; }
-.website-a.nyx-public .stc-catalog .st-hero-grid { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 48px; }
+/* the hero sits on the shared story ground (glow, mono label, staggered entrance) with the orbit as its object */
+.website-a.nyx-public .st-commercial.stc-catalog .stc-hero { padding: 124px 0 40px; }
+.website-a.nyx-public .stc-catalog .st-hero-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 48px 64px; }
 .website-a.nyx-public .stc-catalog .st-hero h1 { font-size: clamp(42px, 4.5vw, 64px); }
-.website-a.nyx-public .stc-catalog .st-hero-visual { padding: 32px 0 12px; }
-.website-a.nyx-public .stc-map { display: grid; grid-template-columns: minmax(0, 1fr) 24px 48px 24px minmax(0, 1.8fr); align-items: center; width: 100%; }
-.website-a.nyx-public .stc-map-col { position: relative; display: grid; gap: 6px; min-width: 0; }
-.website-a.nyx-public .stc-map-label { position: absolute; left: 0; bottom: calc(100% + 12px); margin: 0; font-size: 12px; line-height: 1.3; color: var(--site-faint); white-space: nowrap; }
-.website-a.nyx-public .stc-map-out { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.website-a.nyx-public .stc-map-tile { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 40px; padding: 6px 8px; border: 1px solid var(--site-rule); border-radius: 9px; background: var(--site-surface); font-size: 12px; font-weight: 500; line-height: 1.2; color: var(--site-ink); }
-.website-a.nyx-public .stc-map-out .stc-map-tile { min-height: 48px; }
-.website-a.nyx-public .stc-map-tile img { display: block; flex: none; width: 16px; height: 16px; object-fit: contain; }
-.website-a.nyx-public .stc-map-tile small { display: block; margin-top: 2px; color: var(--site-faint); font-size: 9px; font-weight: 400; }
-.website-a.nyx-public .stc-map-core { display: grid; place-items: center; width: 48px; height: 48px; border: 1px solid var(--site-rule-strong); border-radius: 13px; background: #17171A; outline: 1px solid var(--site-soft); outline-offset: 4px; }
-.website-a.nyx-public .stc-map-core img { display: block; width: 30px; height: 30px; }
-.website-a.nyx-public .stc-map-wires { width: 100%; height: 224px; overflow: visible; }
-.website-a.nyx-public .stc-map-wires path { fill: none; stroke: var(--site-rule-strong); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.website-a.nyx-public[data-theme="dark"] .stc-map-tile img:is([src$="/x.svg"],[src$="/notion.svg"],[src$="/github.svg"]) { filter: invert(1); }
-@media(max-width:1100px) and (min-width:801px) {
-  .website-a.nyx-public .stc-catalog .st-hero-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 32px; }
-  .website-a.nyx-public .stc-catalog .st-hero h1 { font-size: 48px; }
+.website-a.nyx-public .stc-catalog .stc-hero .st-lead { margin-top: 24px; }
+.website-a.nyx-public .stc-catalog .st-hero-visual { padding: 0; }
+.website-a.nyx-public .stc-orbit-key { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-top: 28px; font-size: 14px; line-height: 1.5; color: var(--site-faint); }
+.website-a.nyx-public .stc-orbit-key span { display: inline-flex; align-items: center; gap: 8px; }
+.website-a.nyx-public .stc-orbit-key i { width: 10px; height: 10px; border: 1px solid var(--site-rule-strong); border-radius: 3px; background: #fff; }
+.website-a.nyx-public .stc-orbit-key i.is-in { border-radius: 50%; background: var(--site-surface); }
+
+/* ---- tools hero: the orbit. Positions come from tool-orbit.tsx in a 480-unit square that scales with its box. ---- */
+.website-a.nyx-public .stc-orbit { --orbit-ease: cubic-bezier(.23, 1, .32, 1); position: relative; justify-self: end; width: 100%; max-width: 480px; aspect-ratio: 1; }
+.website-a.nyx-public .stc-orbit-lines { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.website-a.nyx-public .stc-orbit-ring { fill: none; stroke: var(--site-rule-strong); stroke-width: 1; stroke-dasharray: 3 7; transform-box: view-box; transform-origin: 50% 50%; }
+.website-a.nyx-public .stc-orbit-ring-in { animation: stc-orbit-turn 60s linear infinite; }
+.website-a.nyx-public .stc-orbit-ring-out { animation: stc-orbit-turn 90s linear infinite reverse; }
+.website-a.nyx-public :is(.stc-orbit-node, .stc-orbit-core) { position: absolute; display: grid; place-items: center; translate: -50% -50%; }
+.website-a.nyx-public .stc-orbit-node { width: 52px; height: 52px; border: 1px solid var(--site-rule); border-radius: 14px; background: #fff; /* brand marks are drawn for white */ box-shadow: 0 10px 22px -18px rgba(40, 24, 90, .45); animation: stc-orbit-pop 500ms var(--orbit-ease) both; animation-delay: calc(var(--i) * 45ms + 250ms); }
+.website-a.nyx-public .stc-orbit-node img { width: 22px; height: 22px; object-fit: contain; }
+.website-a.nyx-public .stc-orbit-node.is-channel { width: 44px; height: 44px; border-radius: 50%; background: var(--site-surface); }
+.website-a.nyx-public .stc-orbit-node.is-channel img { width: 20px; height: 20px; }
+.website-a.nyx-public[data-theme="dark"] .stc-orbit-node.is-channel img[src$="/x.svg"] { filter: invert(1); }
+@media (prefers-color-scheme: dark) { .website-a.nyx-public:not([data-theme]) .stc-orbit-node.is-channel img[src$="/x.svg"] { filter: invert(1); } }
+.website-a.nyx-public .stc-orbit-core { width: 68px; height: 68px; border-radius: 18px; background: #17171A; outline: 1px solid var(--site-soft); outline-offset: 6px; }
+.website-a.nyx-public .stc-orbit-core img { width: 36px; height: 36px; }
+/* hovering, scrolling it off screen or leaving the tab stops the rings where they are */
+.website-a.nyx-public .stc-orbit:is(:hover, [data-offscreen]) .stc-orbit-ring { animation-play-state: paused; }
+@keyframes stc-orbit-turn { to { transform: rotate(360deg); } }
+@keyframes stc-orbit-pop { from { opacity: 0; transform: translateY(10px) scale(.94); } }
+@media (max-width: 1000px) {
+  .website-a.nyx-public .stc-catalog .st-hero-grid { grid-template-columns: minmax(0, 1fr); gap: 40px; }
+  .website-a.nyx-public .stc-orbit { justify-self: start; }
 }
-@media(max-width:800px) {
-  .website-a.nyx-public .stc-catalog .st-hero-grid { grid-template-columns: minmax(0, 1fr); gap: 32px; }
-  .website-a.nyx-public .stc-catalog .st-hero h1 { font-size: clamp(42px, 7vw, 60px); }
-  .website-a.nyx-public .stc-catalog .st-hero-visual { width: 100%; max-width: 560px; padding-top: 24px; }
+@media (max-width: 700px) {
+  .website-a.nyx-public .st-commercial.stc-catalog .stc-hero { padding: 104px 0 32px; }
 }
-@media(max-width:560px) {
-  .website-a.nyx-public .stc-map { grid-template-columns: minmax(0, 1fr) 16px 40px 16px minmax(0, 1.75fr); }
-  .website-a.nyx-public .stc-map-core { width: 40px; height: 40px; border-radius: 11px; outline-offset: 3px; }
-  .website-a.nyx-public .stc-map-core img { width: 26px; height: 26px; }
-  .website-a.nyx-public .stc-map-tile { gap: 5px; padding-inline: 6px; font-size: 11px; }
-  .website-a.nyx-public .stc-map-tile img { width: 14px; height: 14px; }
+@media (max-width: 560px) {
+  .website-a.nyx-public .stc-orbit-node { width: 38px; height: 38px; border-radius: 11px; }
+  .website-a.nyx-public .stc-orbit-node img { width: 18px; height: 18px; }
+  .website-a.nyx-public .stc-orbit-node.is-channel { width: 34px; height: 34px; }
+  .website-a.nyx-public .stc-orbit-node.is-channel img { width: 16px; height: 16px; }
+  .website-a.nyx-public .stc-orbit-core { width: 50px; height: 50px; border-radius: 14px; outline-offset: 4px; }
+  .website-a.nyx-public .stc-orbit-core img { width: 28px; height: 28px; }
 }
-@media(max-width:360px) {
-  .website-a.nyx-public .stc-map { grid-template-columns: minmax(0, 1fr) 10px 32px 10px minmax(0, 1.65fr); }
-  .website-a.nyx-public .stc-map-core { width: 32px; height: 32px; border-radius: 9px; outline-offset: 2px; }
-  .website-a.nyx-public .stc-map-core img { width: 22px; height: 22px; }
-  .website-a.nyx-public .stc-map-tile { gap: 4px; padding-inline: 4px; font-size: 10px; }
-  .website-a.nyx-public .stc-map-tile img { width: 12px; height: 12px; }
+@media (prefers-reduced-motion: reduce) {
+  .website-a.nyx-public .stc-orbit-ring { animation: none; }
+  .website-a.nyx-public .stc-orbit-node { animation: stc-orbit-fade 300ms ease-out both; }
 }
+@keyframes stc-orbit-fade { from { opacity: 0; } }
 .website-a.nyx-public .st-commercial.stc-catalog .st-hero-actions { display: block; max-width: 60ch; margin-top: 20px; }
 .website-a.nyx-public .st-commercial.stc-catalog .st-hero-actions .st-details { border-top: 0; }
 .website-a.nyx-public .st-commercial.stc-catalog .st-hero-actions .st-details > summary { min-height: 44px; padding: 10px 0; font-size: 15px; }
@@ -274,10 +284,12 @@
 }
 .website-a.nyx-public .st-commercial .stc-group-head h2 { max-width: none; font-size: 22px; font-weight: 600; letter-spacing: -.02em; line-height: 1.3; }
 .website-a.nyx-public .st-commercial .stc-group-head span { font-family: var(--site-mono); font-size: 12px; color: var(--site-faint); }
+/* each tool is a logo tile; the tiles are not controls, so they do not lift on hover */
 .website-a.nyx-public .st-commercial .stc-dir {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  column-gap: 28px;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 12px;
+  margin-top: 20px;
   list-style: none;
 }
 .website-a.nyx-public .st-commercial .stc-dir .int {
@@ -285,27 +297,26 @@
   align-items: center;
   gap: 12px;
   min-width: 0;
-  min-height: 58px;
-  padding: 10px 0;
-  border: 0;
-  border-bottom: 1px solid var(--site-rule);
-  border-radius: 0;
-  background: transparent;
+  min-height: 64px;
+  padding: 12px 14px;
+  border: 1px solid var(--site-rule);
+  border-radius: 14px;
+  background: var(--site-surface);
 }
 .website-a.nyx-public .st-commercial .stc-dir .int-logo {
   display: grid;
   place-items: center;
   flex: none;
-  width: 30px;
-  height: 30px;
+  width: 40px;
+  height: 40px;
   border: 1px solid var(--site-rule);
-  border-radius: 8px;
+  border-radius: 10px;
   background: #fff; /* brand marks are drawn for a white tile, so they keep one in both modes */
   color: #17171A;
   font-family: var(--site-mono);
   font-size: 10px;
 }
-.website-a.nyx-public .st-commercial .stc-dir .int-logo img { width: 18px; height: 18px; object-fit: contain; }
+.website-a.nyx-public .st-commercial .stc-dir .int-logo img { width: 24px; height: 24px; object-fit: contain; }
 .website-a.nyx-public .st-commercial .stc-dir .int-txt { display: flex; flex-direction: column; min-width: 0; }
 .website-a.nyx-public .st-commercial .stc-dir .int-txt b { overflow: hidden; font-size: 15px; font-weight: 500; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
 .website-a.nyx-public .st-commercial .stc-dir .int-txt small { overflow: hidden; font-size: 12.5px; line-height: 1.4; color: var(--site-faint); text-overflow: ellipsis; white-space: nowrap; }
@@ -353,9 +364,6 @@
 .website-a.nyx-public .st-commercial .stc-contact-form .contact-side:empty { display: none; }
 
 /* ---- smaller screens: one column; reading order headline → example → explanation ---- */
-@media (max-width: 1080px) {
-  .website-a.nyx-public .st-commercial .stc-dir { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
 @media (max-width: 900px) {
   .website-a.nyx-public .st-commercial :is(.stc-credit, .stc-contact-grid) { grid-template-columns: minmax(0, 1fr); }
   .website-a.nyx-public .st-commercial :is(.stc-contact-intro, .stc-faq > :first-child) { position: static; }
@@ -364,7 +372,6 @@
   .website-a.nyx-public .st-commercial .stc-choice { grid-template-columns: minmax(0, 1fr); }
   .website-a.nyx-public .st-commercial .stc-path { padding-right: 0; }
   .website-a.nyx-public .st-commercial .stc-path + .stc-path { padding-left: 0; border-top: 1px solid var(--site-rule); border-left: 0; }
-  .website-a.nyx-public .st-commercial .stc-dir { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 20px; }
   .website-a.nyx-public .st-commercial .stc-count { flex-basis: 100%; margin-left: 0; }
 }
 @media (max-width: 700px) {
@@ -374,10 +381,11 @@
 @media (max-width: 560px) {
   .website-a.nyx-public:has(.stc-catalog) { --stc-toolbar-top: 66px; }
   .website-a.nyx-public .st-commercial .stc-cats { flex-wrap: nowrap; margin-inline: calc(var(--site-gutter) * -1); padding-inline: var(--site-gutter); overflow-x: auto; scrollbar-width: none; }
-  /* the directory entries are not controls, so two narrow columns with wrapping names keep the list short */
-  .website-a.nyx-public .st-commercial .stc-dir { column-gap: 16px; }
-  .website-a.nyx-public .st-commercial .stc-dir .int { align-items: flex-start; gap: 10px; min-height: 52px; }
-  .website-a.nyx-public .st-commercial .stc-dir .int-logo { width: 26px; height: 26px; }
+  /* two narrow columns of tiles with wrapping names keep the list short */
+  .website-a.nyx-public .st-commercial .stc-dir { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .website-a.nyx-public .st-commercial .stc-dir .int { gap: 10px; min-height: 56px; padding: 10px; }
+  .website-a.nyx-public .st-commercial .stc-dir .int-logo { width: 32px; height: 32px; border-radius: 8px; }
+  .website-a.nyx-public .st-commercial .stc-dir .int-logo img { width: 20px; height: 20px; }
   .website-a.nyx-public .st-commercial .stc-dir .int-txt :is(b, small) { white-space: normal; overflow-wrap: anywhere; }
   .website-a.nyx-public .st-commercial .stc-dir .int-txt b { font-size: 14px; }
   .website-a.nyx-public .st-commercial .stc-lines > div { font-size: 14px; }
