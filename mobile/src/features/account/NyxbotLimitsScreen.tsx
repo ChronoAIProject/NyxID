@@ -36,8 +36,10 @@ export function NyxbotLimitsScreen({ navigation }: SheetScreenProps<"NyxbotLimit
   const scope = useAccountSecurityRefresh(() => {
     if (online.current) void client.invalidateQueries({ queryKey: key, exact: true });
   });
-  const [draft, setDraft] = useState<LimitDraft>({});
-  const [snapshot, setSnapshot] = useState<NyxbotLimits>();
+  const [{ draft, snapshot }, setEdit] = useState<{
+    draft: LimitDraft;
+    snapshot?: NyxbotLimits;
+  }>({ draft: {} });
   const [busy, setBusy] = useState(false);
   const [needsReload, setNeedsReload] = useState(false);
   const [error, setError] = useState<string>();
@@ -58,8 +60,7 @@ export function NyxbotLimitsScreen({ navigation }: SheetScreenProps<"NyxbotLimit
   });
 
   function clearDraft() {
-    setDraft({});
-    setSnapshot(undefined);
+    setEdit({ draft: {} });
   }
 
   async function save() {
@@ -139,8 +140,22 @@ export function NyxbotLimitsScreen({ navigation }: SheetScreenProps<"NyxbotLimit
             value={draft[field] ?? String(query.data[field])}
             editable={focused && isConnected && !busy && !query.isError && !needsReload}
             onChangeText={(value) => {
-              setSnapshot(snapshot ?? query.data);
-              setDraft((previous) => ({ ...previous, [field]: value }));
+              const displayed = query.data;
+              if (!displayed) return;
+              setEdit((previous) => {
+                const original = previous.draft[field] === undefined
+                  ? displayed[field]
+                  : previous.snapshot![field];
+                const next = { ...previous.draft, [field]: value };
+                if (value === String(original)) delete next[field];
+                return {
+                  draft: next,
+                  snapshot: {
+                    ...(previous.snapshot ?? displayed),
+                    [field]: original,
+                  },
+                };
+              });
               setSaved(false);
               setError(undefined);
             }}
