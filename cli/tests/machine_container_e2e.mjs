@@ -348,7 +348,8 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
    return;
   }
   if(req.url.startsWith('/owner-ticket')){
-   const trial=new URL(req.url,'http://fixture').searchParams.get('trial')??'0';
+   const requested=new URL(req.url,'http://fixture').searchParams.get('trial')??'';
+   const trial=/^[0-9]{1,3}$/.test(requested)?requested:'0';
    res.setHeader('content-type','text/html');
    res.end(`<!doctype html><title>Owner ticket ${trial}</title>
    <script>
