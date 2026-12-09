@@ -473,7 +473,32 @@ impl BillingReconciler {
             }
             report.record(
                 "stripe_purchases",
-                super::purchases::reconcile(&self.db, lago.as_ref(), stripe).await,
+                super::purchases::reconcile(
+                    &self.db,
+                    lago.as_ref(),
+                    stripe,
+                    crate::services::audit_service::audit_chain_hmac_key().unwrap_or_default(),
+                )
+                .await,
+            );
+        }
+        if self.config.billing_country_tax.enabled
+            && continue_reconcile()
+            && let (Some(lago), Some(key)) = (
+                self.lago.as_deref(),
+                crate::services::audit_service::audit_chain_hmac_key(),
+            )
+        {
+            report.record(
+                "country_tax",
+                super::country_tax::reconcile_due(
+                    &self.db,
+                    lago,
+                    &self.config.billing_country_tax,
+                    key,
+                    self.config.billing_rate_cache_ttl_secs,
+                )
+                .await,
             );
         }
         if !continue_reconcile() {
@@ -530,15 +555,6 @@ impl BillingReconciler {
             .record(
                 "sandbox_prices",
                 runtime_billing.retry_sandbox_rate_cards().await,
-            )
-            .unwrap_or_default();
-        if !continue_reconcile() {
-            return Ok(stats);
-        }
-        stats.service_price_syncs += report
-            .record(
-                "machine_prices",
-                runtime_billing.retry_machine_runtime_rates(4).await,
             )
             .unwrap_or_default();
         if !continue_reconcile() {

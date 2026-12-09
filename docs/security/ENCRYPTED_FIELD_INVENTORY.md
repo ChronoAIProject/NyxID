@@ -200,11 +200,11 @@ The dedicated connector store owns `oauth_states.pending_callback.encrypted_code
 
 - The migration generation’s `provider_proof` authenticates its selected primary
   provider. The runner verifies it separately from the application field registry.
-- Managed machine bootstrap seals for the recipient public key. The server
-  stores that envelope in `managed_machine_bootstrap_deliveries` and the node
-  opens it with its private key. For `node_pending_credentials` the server
-  queues and forwards a sender-encrypted delivery. Recipient key lifecycle
-  and expiry govern both protocols independently of server KEK rewrap.
+- For `node_pending_credentials`, the server queues and forwards a
+  sender-encrypted delivery; recipient key lifecycle and expiry govern it
+  independently of server KEK rewrap. Retained recipient-sealed rows in
+  `managed_machine_bootstrap_deliveries` stay untouched with no active reader or
+  writer and remain outside the server KEK rewrap registry.
 - `assistant_upload.rs` re-exports the `assistant_attachments` collection name;
   there is no separate `assistant_uploads` collection. Text and binary attachment
   fields have separate contexts.

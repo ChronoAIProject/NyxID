@@ -579,3 +579,50 @@ async fn integrity_diagnostics_command_count() {
     )));
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn retained_synced_machine_runtime_rate_stays_in_desired_plan_without_marking_dirty() {
+    use crate::models::{
+        credits::Credits,
+        machine_runtime_billing::{MachineRuntimeRate, RATE_COLLECTION},
+        service_billing::{BillingMetric, PricingSyncStatus},
+    };
+    let f = Fixture::new("plan_retained_machine_rate").await;
+    published(&f, "a").await;
+    audit(&f).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let code = format!("remote_machine_running_seconds_{}", id.replace('-', ""));
+    let rate = MachineRuntimeRate {
+        id,
+        profile_version: "remote-machine".into(),
+        metric: BillingMetric::MachineRunningSeconds,
+        lago_metric_code: code.clone(),
+        plan_code: "standard".into(),
+        credits_per_second: Credits::from_pico(40_000_000).unwrap(),
+        sync_status: PricingSyncStatus::Synced,
+        retired: false,
+        verified_at: Some(chrono::Utc::now()),
+        created_at: chrono::Utc::now(),
+    };
+    f.db.collection::<MachineRuntimeRate>(RATE_COLLECTION)
+        .insert_one(&rate)
+        .await
+        .unwrap();
+    let mut charge = serialized_charge(&code);
+    charge["properties"]["amount"] = json!("0.000040");
+    f.provider.charges.lock().unwrap().push(charge);
+    let before = f.provider.updates.lock().unwrap().len();
+    reset_commands(&f);
+    audit(&f).await;
+    assert_read_only(&f);
+    assert_eq!(f.provider.updates.lock().unwrap().len(), before);
+    // Dropping the retained charge from provider forces repair, proving desired_plan includes it.
+    f.provider
+        .charges
+        .lock()
+        .unwrap()
+        .retain(|c| c["billable_metric_code"].as_str() != Some(code.as_str()));
+    audit(&f).await;
+    assert_eq!(f.provider.updates.lock().unwrap().len(), before + 1);
+    f.db.drop().await.unwrap();
+}

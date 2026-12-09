@@ -63,7 +63,7 @@ import {
   decisionTitle,
   groupDecisions,
 } from "@/lib/assistant/turn-decisions";
-import type { NyxAgentAcknowledgement } from "@/schemas/assistant-nyxagent";
+import type { NyxAgentAcknowledgement, ServiceToolOutcome } from "@/schemas/assistant-nyxagent";
 import { MachineToolCard } from "./machine-tool-card";
 import { MessageCopyAction } from "./message-copy-action";
 import { MessageTime } from "./message-time";
@@ -206,6 +206,34 @@ function toolFailureCopy(
       return translateUi("The tool reported an error.");
     default:
       return translateUi("This step did not complete. No additional error details are available.");
+  }
+}
+
+function serviceOutcomeLabel(outcome: ServiceToolOutcome, t = translateUi): string {
+  if (outcome.downstream_status != null) {
+    return outcome.error_code
+      ? `HTTP ${outcome.downstream_status} · ${outcome.error_code}`
+      : `HTTP ${outcome.downstream_status}`;
+  }
+  switch (outcome.stage) {
+    case "policy_refusal":
+      return t("Refused by policy");
+    case "invalid_request":
+      return t("Invalid request");
+    case "connection_unavailable":
+      return t("Connection unavailable");
+    case "transport_unreachable":
+      return t("Service unreachable");
+    case "transport_unknown":
+      return t("Outcome unknown");
+    case "response_body":
+      return t("Response unreadable");
+    case "turn_stopped":
+      return t("Turn stopped");
+    case "downstream":
+      return t("Downstream response");
+    default:
+      return t("Outcome unavailable");
   }
 }
 
@@ -518,6 +546,11 @@ function TurnSummary({ message, selectedDecisionId }: { readonly message: ChatMe
                 {skillDetail ? <span className="break-words pl-5">{skillDetail}</span> : decision && status !== "skipped" && status !== "unknown" ? <span className="break-words pl-5">{translateUi(decision.detail)}</span> : status === "error" ? (
                   <span className="break-words pl-5 text-destructive opacity-70">
                     {toolFailureCopy(tool.failure, tool.name)}{!recovery && translateUi(" The assistant can continue after a failed step.")}</span>
+                ) : null}
+                {tool.serviceOutcome ? (
+                  <span className="break-words pl-5 font-mono text-12 text-text-tertiary">
+                    {serviceOutcomeLabel(tool.serviceOutcome, translateUi)}
+                  </span>
                 ) : null}
                 {recovery ? (
                   <span className="break-words pl-5">

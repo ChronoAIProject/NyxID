@@ -1,5 +1,27 @@
 # React + TypeScript + Vite
 
+## Dependency installation
+
+Use npm for `frontend/` with the Node.js version in [`.node-version`](../.node-version).
+`package-lock.json` is the sole dependency lockfile for this project.
+Install the locked dependencies before development, tests, and builds.
+
+```sh
+# Run from frontend/
+npm ci
+npm run dev
+```
+
+Use `npm install` for intentional dependency changes and commit the resulting
+`package.json` and `package-lock.json` changes together. CI, release builds,
+and the frontend Docker image use `npm ci`. The CI helper checks enforce
+the single-lockfile policy before dependency installation. To run that check
+locally from the repository root:
+
+```sh
+python3 -m unittest discover -s .github/scripts -p test_frontend_lockfile.py
+```
+
 ## Mobile app download link
 
 Both dashboard download buttons use `src/lib/mobile-app-link.ts`. Set the

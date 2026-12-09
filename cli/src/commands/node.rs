@@ -37,8 +37,6 @@ fn rekey_secret(
 
 pub async fn run(command: NodeCommands) -> Result<()> {
     match command {
-        NodeCommands::ManagedPrepare(args) => crate::node::managed_runtime::prepare(args).await,
-        NodeCommands::ManagedStart(args) => crate::node::managed_runtime::run(args).await,
         NodeCommands::Setup(args) => crate::node::machine::setup::run(args).await,
         NodeCommands::MachineBrowserInstall { port } => {
             crate::node::machine::setup::install_browser(port)
@@ -48,13 +46,6 @@ pub async fn run(command: NodeCommands) -> Result<()> {
             config,
             profile,
         } => {
-            if !matches!(command, crate::node::machine::commands::Commands::Status) {
-                let directory = crate::node::config::resolve_config_dir_with_profile(
-                    config.as_deref(),
-                    profile.as_deref(),
-                )?;
-                crate::node::managed_runtime::require_self_hosted_mutation(&directory)?;
-            }
             crate::node::machine::commands::run(command, config.as_deref(), profile.as_deref())
                 .await
         }
@@ -513,9 +504,6 @@ pub async fn run(command: NodeCommands) -> Result<()> {
             profile,
         } => {
             let effective_config = resolve_effective_config(config.as_deref(), profile.as_deref())?;
-            crate::node::managed_runtime::require_self_hosted_mutation(
-                &crate::node::config::resolve_config_dir(effective_config.as_deref()),
-            )?;
             crate::node::agent::cmd_register(
                 &token,
                 url.as_deref(),
@@ -553,9 +541,6 @@ pub async fn run(command: NodeCommands) -> Result<()> {
             profile,
         } => {
             let effective_config = resolve_effective_config(config.as_deref(), profile.as_deref())?;
-            crate::node::managed_runtime::require_self_hosted_mutation(
-                &crate::node::config::resolve_config_dir(effective_config.as_deref()),
-            )?;
             let auth_token =
                 rekey_secret("auth-token", auth_token, auth_token_file, auth_token_env)?;
             let signing_secret = rekey_secret(
@@ -1118,12 +1103,8 @@ fn machine_container_probe_args(security: &str, image: &str) -> Vec<String> {
     args
 }
 
-fn machine_container_selection_args(selection: Separation) -> [String; 4] {
+fn machine_container_selection_args(selection: Separation) -> [String; 2] {
     [
-        // This user-owned CLI flow uses ordinary self-hosted registration.
-        // Managed provider bootstrap retains the image's separate default.
-        "-e".into(),
-        "NYXID_MACHINE_MANAGED=0".into(),
         "-e".into(),
         format!("NYXID_MACHINE_SEPARATION={}", selection.as_cli_str()),
     ]
@@ -1789,8 +1770,6 @@ esac
             assert_eq!(
                 machine_container_selection_args(selection),
                 [
-                    "-e".to_owned(),
-                    "NYXID_MACHINE_MANAGED=0".to_owned(),
                     "-e".to_owned(),
                     format!("NYXID_MACHINE_SEPARATION={expected}")
                 ]

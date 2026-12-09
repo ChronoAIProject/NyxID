@@ -246,6 +246,41 @@ const DEVICE_PROVISIONING_SOURCES: &[&str] = &[
     DEVICE_ONBOARD_PROVISIONING_SOURCE,
 ];
 
+/// Provisioning sources written by the retired hosted Remote Machine feature.
+/// Retained rows stay in MongoDB for historical evidence and erasure gating,
+/// but are excluded from active node lists, execution, updates, and WS auth.
+pub(crate) const HOSTED_MACHINE_PROVISIONING_SOURCES: [&str; 3] =
+    ["remote_machine", "managed_machine", "agent_sandbox"];
+
+pub(crate) fn is_retired_hosted_node(node: &Node) -> bool {
+    node.metadata
+        .as_ref()
+        .and_then(|metadata| metadata.provisioning_source.as_deref())
+        .is_some_and(|source| HOSTED_MACHINE_PROVISIONING_SOURCES.contains(&source))
+}
+
+pub(crate) async fn guard_retired_hosted_node_mutation(
+    db: &mongodb::Database,
+    node_id: &str,
+    action: &str,
+) -> AppResult<()> {
+    if let Some(node) = db
+        .collection::<Node>(NODES)
+        .find_one(doc! { "_id": node_id })
+        .await?
+        && is_retired_hosted_node(&node)
+    {
+        return if action == "transfer" {
+            Err(AppError::Conflict("managed_transfer_unsupported".into()))
+        } else {
+            Err(AppError::Conflict(
+                "managed_node_mutation_requires_lifecycle".into(),
+            ))
+        };
+    }
+    Ok(())
+}
+
 /// Test convenience for direct personal registration. Production always supplies
 /// the authenticated issuer independently from the chosen resource owner.
 #[cfg(test)]
@@ -723,6 +758,35 @@ pub async fn get_node_authorization_state(
     })
 }
 
+#[cfg(test)]
+pub struct TestNodeCredentialMaterial {
+    pub auth_token: String,
+    pub signing_secret: String,
+    pub signing_secret_encrypted: Vec<u8>,
+    pub signing_secret_context_version: Option<u32>,
+}
+
+#[cfg(test)]
+pub async fn prepare_test_node_credentials(
+    encryption_keys: &EncryptionKeys,
+    node_id: &str,
+    user_id: &str,
+) -> AppResult<TestNodeCredentialMaterial> {
+    let auth_token = format!("nyx_nauth_{}", hex::encode(rand::random::<[u8; 32]>()));
+    let signing_secret = hex::encode(rand::random::<[u8; 32]>());
+    let signing_secret_encrypted =
+        encrypt_signing_secret(encryption_keys, node_id, user_id, signing_secret.as_bytes())
+            .await?;
+    Ok(TestNodeCredentialMaterial {
+        auth_token,
+        signing_secret,
+        signing_secret_encrypted,
+        signing_secret_context_version: encryption_keys
+            .contextual_record_writes()
+            .then_some(SIGNING_SECRET_CONTEXT_VERSION),
+    })
+}
+
 /// Look up a node and verify the actor has write access to it -- either as
 /// the direct owner or as an admin of the org that owns it.
 ///
@@ -772,7 +836,11 @@ pub async fn list_user_nodes(
         .collect();
     let nodes: Vec<Node> = db
         .collection::<Node>(NODES)
-        .find(doc! { "user_id": { "$in": owner_id_array }, "is_active": true })
+        .find(doc! {
+            "user_id": { "$in": owner_id_array },
+            "is_active": true,
+            "metadata.provisioning_source": { "$nin": HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice() },
+        })
         .sort(doc! { "created_at": -1 })
         .await?
         .try_collect()
@@ -813,7 +881,7 @@ pub async fn transfer_node_owner_with_expected_state_version(
     max_nodes_per_user: u32,
     expected_state_version: Option<i64>,
 ) -> AppResult<TransferNodeResult> {
-    super::remote_machine_service::guard_legacy_node_mutation(db, node_id, "transfer").await?;
+    guard_retired_hosted_node_mutation(db, node_id, "transfer").await?;
     let node = load_active_node(db, node_id).await?;
     ensure_node_writable_by_access(db, actor_user_id, &node).await?;
 
@@ -1019,7 +1087,7 @@ pub async fn delete_node_with_expected_state_version(
     node_id: &str,
     expected_state_version: Option<i64>,
 ) -> AppResult<()> {
-    super::remote_machine_service::guard_legacy_node_mutation(db, node_id, "delete").await?;
+    guard_retired_hosted_node_mutation(db, node_id, "delete").await?;
     let node = load_active_node(db, node_id).await?;
     ensure_node_writable_by_access(db, user_id, &node).await?;
 
@@ -1278,7 +1346,7 @@ pub async fn rotate_auth_token(
     user_id: &str,
     node_id: &str,
 ) -> AppResult<(String, String)> {
-    super::remote_machine_service::guard_legacy_node_mutation(db, node_id, "rotate").await?;
+    guard_retired_hosted_node_mutation(db, node_id, "rotate").await?;
     let node = ensure_node_writable_by_actor(db, user_id, node_id).await?;
 
     let raw_token = format!("nyx_nauth_{}", hex::encode(rand::random::<[u8; 32]>()));
@@ -1322,72 +1390,6 @@ pub async fn rotate_auth_token(
     Ok((raw_token, raw_signing_secret))
 }
 
-/// Prepared using the same Node credential format as ordinary registration.
-/// Only managed bootstrap may activate it, in its lifecycle-fenced transaction.
-pub(crate) struct ManagedNodeCredentialMaterial {
-    pub auth_token: Zeroizing<String>,
-    pub signing_secret: Zeroizing<String>,
-    pub signing_secret_encrypted: Vec<u8>,
-    pub signing_secret_context_version: Option<u32>,
-}
-
-pub(crate) async fn prepare_managed_credentials(
-    encryption_keys: &EncryptionKeys,
-    node_id: &str,
-    owner_id: &str,
-) -> AppResult<ManagedNodeCredentialMaterial> {
-    let auth_token = Zeroizing::new(format!(
-        "nyx_nauth_{}",
-        hex::encode(rand::random::<[u8; 32]>())
-    ));
-    let signing_secret = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
-    let signing_secret_encrypted = encrypt_signing_secret(
-        encryption_keys,
-        node_id,
-        owner_id,
-        signing_secret.as_bytes(),
-    )
-    .await?;
-    Ok(ManagedNodeCredentialMaterial {
-        auth_token,
-        signing_secret,
-        signing_secret_encrypted,
-        signing_secret_context_version: encryption_keys
-            .contextual_record_writes()
-            .then_some(SIGNING_SECRET_CONTEXT_VERSION),
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn activate_managed_credentials(
-    db: &mongodb::Database,
-    session: &mut mongodb::ClientSession,
-    node_id: &str,
-    owner_id: &str,
-    auth_hash: &str,
-    signing_hash: &str,
-    signing_secret_encrypted: &[u8],
-    signing_secret_context_version: Option<u32>,
-    now: DateTime<Utc>,
-) -> AppResult<()> {
-    let updated = db.collection::<Node>(NODES).update_one(
-        doc! {"_id": node_id, "user_id": owner_id, "metadata.provisioning_source": "remote_machine"},
-        doc! {"$set": {
-            "auth_token_hash": auth_hash, "signing_secret_hash": signing_hash,
-            "signing_secret_encrypted": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: signing_secret_encrypted.to_vec() },
-            "signing_secret_context_version": signing_secret_context_version.map(|v| bson::Bson::Int32(v as i32)).unwrap_or(bson::Bson::Null),
-            "is_active": true, "status": NodeStatus::Offline.as_str(),
-            "connection_owner": bson::Bson::Null, "updated_at": bson::DateTime::from_chrono(now),
-        }, "$inc": {"access_revision": 1_i64, "state_version": 1_i64}},
-    ).session(session).await?;
-    if updated.modified_count != 1 {
-        return Err(AppError::Conflict(
-            "managed_node_identity_unavailable".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Update a binding's priority.
 pub async fn update_binding_priority(
     db: &mongodb::Database,
@@ -1427,9 +1429,14 @@ pub async fn list_all_nodes(
     status_filter: Option<&str>,
     user_id_filter: Option<&str>,
 ) -> AppResult<(Vec<Node>, u64)> {
+    let excluded_sources: Vec<&str> = DEVICE_PROVISIONING_SOURCES
+        .iter()
+        .chain(HOSTED_MACHINE_PROVISIONING_SOURCES.iter())
+        .copied()
+        .collect();
     let mut filter = doc! {
         "is_active": true,
-        "metadata.provisioning_source": { "$nin": DEVICE_PROVISIONING_SOURCES },
+        "metadata.provisioning_source": { "$nin": excluded_sources },
     };
     if let Some(status) = status_filter {
         filter.insert("status", status);
@@ -1459,7 +1466,7 @@ pub async fn list_all_nodes(
 
 /// Admin: soft-delete a node without ownership check.
 pub async fn admin_delete_node(db: &mongodb::Database, node_id: &str) -> AppResult<()> {
-    super::remote_machine_service::guard_legacy_node_mutation(db, node_id, "delete").await?;
+    guard_retired_hosted_node_mutation(db, node_id, "delete").await?;
     let now = bson::DateTime::from_chrono(Utc::now());
 
     let result = db

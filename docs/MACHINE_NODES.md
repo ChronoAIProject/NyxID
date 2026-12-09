@@ -14,14 +14,14 @@ The Machines tab lists hosted and self-hosted machines together. Each card shows
 
 | In Machines | Where it runs | What the owner does |
 | --- | --- | --- |
-| **Add a machine → Managed by NyxID** | A personal machine provisioned by NyxID | Choose a name and capabilities, review the workspace and billing terms, then create. The hosted choice appears for accounts with hosted creation enabled. |
+| **Add a machine → Managed by NyxID** | A personal machine provisioned by NyxID | Choose a name and capabilities, review the workspace and billing terms, then create. The hosted choice remains visible for every account. When hosted creation is unavailable, it explains the account status without offering creation. |
 | **Add a machine → This computer** | The computer on which you install the node | Select the owner, enabled tools and separation preference. Run the generated setup command on that computer. |
 | **Add a machine → Remote VM** | A VM you administer | Run the generated command inside that VM. The node connects back to NyxID. |
 | **Add a machine → Docker** | A container on your own host | Run the generated Docker setup on the intended host. Review the mounted workspace and the tools you enable. |
 
 For hosted machines the current profile has 2 vCPU, 2 GiB RAM and a 20 GiB persistent workspace. One free slot is available per personal account. Additional machines require a paid quote with a synchronized runtime price. The creation screen shows the machine size, runtime terms and what happens to workspace files. Open **Technical details and policies** for platform checks, quota observations, job limits and retention. Wait for **Ready** and a connected node before testing. Pause retains the workspace. Delete requires an explicit data-loss acknowledgement and retains the slot until cleanup completes. Recreating the same name gives the replacement a new machine ID and an empty workspace.
 
-For a new setup from **Add a machine**, **Managed by NyxID** opens first by default when hosted creation is enabled for the account (or **This computer** otherwise) and starts with **Browser** only. Self-hosted options (**This computer**, **Remote VM** and **Docker**) open with all tools off; personal and organization connections require you to select at least one tool before generating the setup command. Enable **Commands**, **Files** or **Computer** when the task requires those permissions. Neither flow assigns a specialist by default. A saved setup or creation retry uses the choices in its original request.
+For a new setup from **Add a machine**, **Managed by NyxID** opens first by default. When hosted creation is unavailable, it explains the account status without mounting a creation form. When enabled, the hosted form starts with **Browser** only. Self-hosted options (**This computer**, **Remote VM** and **Docker**) open with all tools off; personal and organization connections require you to select at least one tool before generating the setup command. Enable **Commands**, **Files** or **Computer** when the task requires those permissions. Neither flow assigns a specialist by default. A saved setup or creation retry uses the choices in its original request.
 
 For a self-hosted machine, select **Browser** if the agent will visit websites. Choose **Automatic** or **Require separated workspaces and browsers** to require confirmed host support. **Explicit shared legacy access** requires acknowledging the shared OS user and workspace. Select **Create my setup command** and run the single-use command on the intended host within 15 minutes. When the node connects, use **Open machine settings** or **Review machine separation** in setup progress to open that machine.
 
@@ -124,9 +124,7 @@ before the request.
 Machine settings links open the exact editor through
 `/assistant?agent=<agent>&details=grants&machine=<node>`. The initial link opens
 its target once; leaving it with Back and switching tabs does not reopen it.
-Closing the unified Machines → Details sheet clears its `/assistant/machines?machine=<node>` selection and preserves the Saved logins tab when it was selected. Details → Access preselects the assigned specialist for a hosted machine. A known self-hosted machine
-visible to an organization member opens a maintenance-status notice when the
-member cannot manage it; it never opens the remote-machine tombstone view.
+Closing the unified Machines → Details sheet clears its `/assistant/machines?machine=<node>` selection and preserves the Saved logins tab when it was selected. A known machine visible to an organization member opens a maintenance-status notice when the member cannot manage it.
 Setup assignment pickers exclude shared, destroyed and non-maintainable specialists and enforce the selected owner. Details → Access also offers same-organization read-only specialists with membership editing disabled. Their detailed workspace and capability settings are visible only to maintainers; the view does not request those settings for non-maintainers.
 
 **Saved logins on this machine** shows inherited, explicit-empty and selected
@@ -306,7 +304,7 @@ model knows when to use them. Names:
 |---|---|
 | `nyx__machine_list` | Machines the caller may use: name, id, status, OS, capabilities, roots, computer mode, confirmation setting |
 | `nyx__machine_exec` | Run a command. `{machine, command, cwd?, services? (explicit slugs or IDs; default empty), env?, stdin?, timeout_secs? (default 120, max node limit), background? }`. Foreground returns `{exit_code, stdout, stderr, truncated, duration_ms}`; background returns `{job_id}` |
-| `nyx__machine_job` | `{machine, job_id, wait_secs? (≤ 60), output_offset?}` → status, exit code, new output since the offset |
+| `nyx__machine_job` | `{machine, job_id, wait_secs? (≤ 60), output_offset?, stderr_offset?}` → status, exit code, new output since each offset |
 | `nyx__machine_job_cancel` | Cancel a job (kills its whole process group) |
 | `nyx__machine_list_files` | `{machine, path, depth?, glob?}` bounded listing |
 | `nyx__machine_read_file` | `{machine, path, offset?, limit?, encoding? text\|base64}` paginated; binary files as base64 only when asked |
@@ -320,7 +318,14 @@ model knows when to use them. Names:
   truncated at 10,000 characters (`docs/chat/08-nyxagent-engine.md`, Tool
   images). So results are compact JSON, streams are capped (head and tail kept,
   with `truncated` flags and byte counts), and reads, job output and listings
-  paginate. Hard caps are server-side and node-side.
+  paginate. Hard caps are server-side and node-side. Text pages from
+  `nyx__machine_read_file` (`encoding: "text"`) and `nyx__machine_job`
+  (`stdout` and `stderr`, each using its own byte offset) end on a UTF-8
+  character boundary by backing off at most 3 bytes and returning the consumed
+  source-byte offset; if `limit` is smaller than one UTF-8 character, a single
+  complete character is returned so paging makes progress without replacing
+  valid bytes, while genuinely invalid UTF-8 bytes keep lossy decoding and
+  `encoding: "base64"` returns exact byte slices.
 - **Images.** Screenshots and other images from `nyx__machine_computer` follow
   the existing tool-image pipeline: chat keys get a text note plus an owner-only
   conversation attachment; pixels never enter the result text. The driver's
@@ -462,7 +467,7 @@ model knows when to use them. Names:
   On first start it registers with `NYXID_NODE_TOKEN` and persists its identity
   in a volume. `nyxid node docker … --machine` uses it.
 - **Web (Assistant → Machines page):**
-  - An "Add a machine" flow with tabs for Managed by NyxID (default when hosted creation is enabled), this computer, a remote VM and Docker.
+  - An "Add a machine" flow with tabs for Managed by NyxID (default), this computer, a remote VM and Docker. The hosted option explains account availability when creation is disabled.
     Self-hosted tabs mint a registration token through the existing register-token API and
     show the exact commands.
   - A plain safety note: use a VM or container, not your personal computer.
@@ -720,6 +725,11 @@ logging to a website and then hand back the control to nyxbot".
     The web viewer uses the frontend's same-origin `/api/v1/` WebSocket proxy,
     preserving session cookies and the page's `connect-src 'self'` policy.
     `node_ws_url` is companion ingress and must not select the human viewer host.
+  - The web viewer composites JPEG updates in sequence on an offscreen canvas.
+    At most once per browser animation frame, it copies the latest composite
+    to the visible canvas and draws the current agent cursor. It resizes the
+    visible canvas only when the frame dimensions change and cancels pending
+    presentation when the viewer closes or switches sessions.
   - Cross-replica: follow the existing browser SSH terminal (`/ssh/{id}/terminal`)
     and node dispatch patterns, so the browser and the node can be on different
     replicas.
@@ -1615,7 +1625,12 @@ a guided-update result before dispatch, not a timeout. `snapshot` returns the UR
 title, headings, visible text and labelled interactive elements with document-bound
 refs. `click`, `type`, `select`, `press`, `scroll`, `find`, `navigate`, `back`,
 `forward`, `tabs`, `tabs_new`, `tabs_switch`, `tabs_close` and `wait` return the
-updated compact snapshot in the same call. Navigation never replays an uncertain
+updated compact snapshot in the same call. `back` and `forward` traverse session
+history entries in frame 0 (including direct `navigate` entries as well as link
+navigations), falling back to browser tab history on non-script pages, and return
+a history-specific refusal (`no_back_history` or `no_forward_history`) with the
+current snapshot rather than `browser_unavailable` when no entry exists on a
+responsive tab. Navigation never replays an uncertain
 click. Password, current-password, new-password and one-time-code input values
 are excluded; `type` refuses those fields. Use `machine_fill_login` in the secure
 browser instead. Snapshots include visible child frames (including cross-origin
@@ -1626,9 +1641,19 @@ snapshot to a ref's subtree. `more`, `next_offset`, and per-frame markers explai
 truncation. Pages retain a bounded result budget even with hundreds of rows.
 
 Click/type/select/press use trusted OS input: the extension hit-tests the target
-with `elementFromPoint`, confirms keyboard focus and presentation readiness, and maps its rectangle through parent frames, browser UI
-and pixel scaling, and the supervisor sends XTest (Linux) or native cua input
-(macOS). Covered targets are refused. Actions still return a compact observation
+with `elementFromPoint`, confirms both document and element keyboard focus
+(`document.visibilityState === 'visible'`, `document.hasFocus()` and
+`document.activeElement === element`), reports whether the target is a text-entry
+field (`text_entry`), and checks presentation readiness, and maps its rectangle
+through parent frames, browser UI and pixel scaling, and the supervisor sends
+XTest (Linux) or native cua input (macOS). For `type` (and `press` on a
+`text_entry` target), the supervisor always clicks the hit-tested target once
+before sending keystrokes and re-verifies focus on the referenced element; if
+focus does not land on the target, it refuses with `input_not_focused` instead
+of typing outside the page. For `press` on non-text targets (such as buttons or
+links), the supervisor never clicks the target to focus it and requires verified
+focus before sending the key.
+Covered targets are refused. Actions still return a compact observation
 in the same call, including after a popup or native file chooser. An explicit
 `input_mode: "dom_fallback"` is available for compatibility and is labelled in
 the result; it cannot provide user activation. Owner control and Stop fence every
@@ -1779,8 +1804,9 @@ asynchronous work. Its native messaging port keeps the worker alive; disconnects
 reconnect with 500 ms–4 s backoff without replaying a lost action. Only an inbound
 native-host message resets the backoff: sending hello can precede an asynchronous
 connection failure. Extension update
-metadata uses the signed manifest's version. When the package hash changes, or an
-installed package is missing, a helper running as the browser user repairs only
+metadata uses the signed manifest's version. When the package hash changes, an
+installed file differs from the embedded extension package, or an installed
+package is missing, a helper running as the browser user repairs only
 that managed extension's registration in Preferences and Secure Preferences and
 removes its installed files before Chromium starts. Deleting files alone is
 insufficient: Chromium retains the policy-installed registration and does not
@@ -1923,7 +1949,7 @@ their existing authority semantics. Preferences are checked before the card; a
 model declaration is not human target selection. See
 [NyxBot execution](NYXBOT_SERVICE_EXECUTION.md).
 
-Externally authorized Remote Machine jobs use their existing source and machine
+Externally authorized Machine jobs use their existing source and machine
 grants instead of NyxBot chat consent. Authorized Apps shows the saved OAuth
 and Machine permission status, including which source or grant check blocks
 Machine access. The owner starts initial approval or reauthorization from the

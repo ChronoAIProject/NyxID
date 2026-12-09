@@ -884,7 +884,7 @@ async fn get_usage_inner(
         ranking_metric: params.metric,
         services: options
             .iter()
-            .map(|row| id(row).map(&service_identity))
+            .map(|row| id(row).map(service_identity))
             .collect::<AppResult<_>>()?,
         selected_user: params.user.as_deref().map(identity),
     })

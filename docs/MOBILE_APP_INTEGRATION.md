@@ -468,7 +468,7 @@ The response has further fields; see [Get Notification Settings](API.md#get-noti
 | `telegram_enabled` | boolean | Account-wide Telegram switch for notices from the NyxID Telegram bot (approvals and other account notices) |
 | `push_enabled` | boolean | Account-wide push switch. When false, the server sends no push of any type (see [Push `type` values](#push-type-values)) |
 | `push_device_count` | number | Number of registered push devices |
-| `global_approval_mode` | string | Global approval preference: `writes_only` (default when no preference is stored), `all`, or `off` |
+| `global_approval_mode` | string | Global approval preference: `off` (default when no preference is stored), `writes_only`, or `all` |
 | `approval_required` | boolean | Compatibility value: `true` for both `writes_only` and `all`, `false` for `off`. Use `global_approval_mode` to tell them apart |
 | `approval_timeout_secs` | number | Seconds before auto-reject (10-300) |
 | `grant_expiry_days` | number | Days before grant expires (1-365) |
@@ -613,7 +613,6 @@ Every push carries a `type` in its data (FCM `data`; top-level keys in the APNs 
 | `channel_bot_failed`, `channel_bot_restored`, `channel_bot_guest_defaults` | Alert. A channel bot stops working, recovers, or NyxID changes an organization bot's guest access defaults. Sent to the owner, or to every admin of an organization bot. | `bot_id`, `recommended_action`, `url` |
 | `mfa_recovery_used` | Alert. An MFA recovery code was used on the account. | none |
 | `mfa_disabled` | Alert. MFA was disabled on the account. | none |
-| `machine_lifecycle` | Alert. A remote machine lifecycle event is recorded. | `machine_id`, `operation_id`, `url` |
 | `machine_control` | Alert. NyxBot asks the owner to take control of a machine. | `url` |
 | `trigger_event` | Alert. A trigger with notification delivery receives an event; the same type also carries machine-update notices and automation notices. | `trigger_label`, `event_id`, `preview` (at most 512 characters) |
 | `device_bind_success`, `device_repeated_fail`, `device_lock_alert` | Alert. A headless device-code binding is approved, reaches repeated failed signed polls, or is locked. | `template` (same value), `hw_id`, `device_label`; `node_id`, `failed_poll_count`, `locked_until` when known |

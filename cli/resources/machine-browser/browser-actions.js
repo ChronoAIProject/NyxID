@@ -76,6 +76,12 @@
     return {x,y,width:innerWidth,height:innerHeight,dpr:devicePixelRatio,screen_x:screenX,screen_y:screenY,
       ui_x:(outerWidth-innerWidth)/2,ui_y:outerHeight-innerHeight-(outerWidth-innerWidth)/2,scroll_x:scrollX,scroll_y:scrollY};
   }
+  const textEntry = element =>
+    !element.closest('a[href],button,[role="button"],[role="link"]') &&
+    (Boolean(element.isContentEditable) ||
+      element.matches('textarea') ||
+      (element instanceof HTMLInputElement &&
+        ['text','email','tel','url','search','number','password'].includes(element.type)));
   function prepare(request) {
     const action = request.input_action;
     const element = request.ref ? target(request.ref) : document.activeElement;
@@ -100,7 +106,12 @@
       option = Array.from(element.options).findIndex(o => o.value === request.value && !o.disabled);
       if (option < 0) throw new Error('invalid_option');
     }
-    return {point:geometry(element), focused:document.activeElement === element, ...(option !== undefined ? {option} : {})};
+    return {
+      point: geometry(element),
+      focused: document.visibilityState === 'visible' && document.hasFocus() && document.activeElement === element,
+      text_entry: textEntry(element),
+      ...(option !== undefined ? {option} : {}),
+    };
   }
   function target(id) {
     const element = elements.get(id);
@@ -120,6 +131,14 @@
     switch (request.action) {
       case "_prepare": prepare(request); await painted(); return prepare(request);
       case "_visibility": return {x:innerWidth/2,y:innerHeight/2,width:innerWidth,height:innerHeight,visible_rect:{left:0,top:0,right:innerWidth,bottom:innerHeight}};
+      case '_history': {
+        if (!['back', 'forward'].includes(request.direction)) throw new Error('action_not_supported');
+        const length = history.length;
+        if (length <= 1) return {moved: false, length};
+        if (request.direction === 'back') history.back();
+        else history.forward();
+        return {moved: true, length};
+      }
       case 'snapshot': break;
       case 'click': target(request.ref).click(); break;
       case 'type': {

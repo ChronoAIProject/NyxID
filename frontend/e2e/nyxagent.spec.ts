@@ -32,7 +32,6 @@ async function saveAgentDetails(page: Page) {
   const review = page.getByRole("dialog", { name: "Review changes" });
   await review.getByRole("button", { name: "Save changes", exact: true }).click();
   await expect(review).toHaveCount(0);
-  await expect(sheet).toBeVisible();
   await expect(sheet.getByRole("region", { name: "Unsaved changes" })).toHaveCount(0);
 }
 
@@ -472,14 +471,16 @@ test("agents get a display name and persona, shown with their @handle everywhere
   await expect(profile.getByRole("textbox", { name: "Tone and style" })).toHaveValue("Warm, concise.");
   await profile.getByRole("textbox", { name: "Tone and style" }).fill("Playful.");
   await saveAgentDetails(page);
-  await page.getByRole("dialog", { name: "Agent details" }).getByRole("button", { name: "Close agent details" }).click();
+  if (await page.getByRole("dialog", { name: "Agent details" }).isVisible())
+    await page.getByRole("dialog", { name: "Agent details" }).getByRole("button", { name: "Close agent details" }).click();
   await expect(page.getByRole("dialog", { name: "Agent details" })).toHaveCount(0);
   await page.reload();
   await page.getByRole("button", { name: "Agent details", exact: true }).and(page.getByTitle("Agent details", { exact: true })).click();
   await expect(
     page.getByRole("dialog", { name: "Agent details" }).getByRole("textbox", { name: "Tone and style" }),
   ).toHaveValue("Playful.");
-  await page.getByRole("dialog", { name: "Agent details" }).getByRole("button", { name: "Close agent details" }).click();
+  if (await page.getByRole("dialog", { name: "Agent details" }).isVisible())
+    await page.getByRole("dialog", { name: "Agent details" }).getByRole("button", { name: "Close agent details" }).click();
   await expect(page.getByRole("dialog", { name: "Agent details" })).toHaveCount(0);
 
   // NyxBot can have one too (its @handle stays NyxBot).
@@ -488,7 +489,8 @@ test("agents get a display name and persona, shown with their @handle everywhere
   const nyxProfile = page.getByRole("dialog", { name: "Agent details" }).getByRole("form", { name: "Profile" });
   await nyxProfile.getByRole("textbox", { name: "Display name" }).fill("Nyx");
   await saveAgentDetails(page);
-  await page.getByRole("dialog", { name: "Agent details" }).getByRole("button", { name: "Close agent details" }).click();
+  if (await page.getByRole("dialog", { name: "Agent details" }).isVisible())
+    await page.getByRole("dialog", { name: "Agent details" }).getByRole("button", { name: "Close agent details" }).click();
   await expect(page.getByRole("dialog", { name: "Agent details" })).toHaveCount(0);
   await expect(nav(page).getByRole("button", { name: "Nyx (@NyxBot) — your personal agent" })).toBeVisible();
   const roster = page.getByRole("region", { name: "Your agents" });

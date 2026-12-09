@@ -31,6 +31,12 @@ use crate::{
     },
 };
 
+// Keep large future construction out of the caller's debug poll frame.
+#[inline(never)]
+fn box_engine_future<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 pub const SERVICE_SLUG: &str = "llm-nyx";
 pub const DEFAULT_MODEL: &str = "nyxagent/chat";
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
@@ -55,10 +61,22 @@ pub const STOP_SETTLEMENT_GRACE_SECS: u64 = 5;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrimaryDestination {
     App,
-    Group { group_id: String },
-    ChannelEvent { origin: ChannelOrigin },
-    ChatUpdate { origins: Vec<ChannelOrigin> },
-    Trigger { run_id: String },
+    Group {
+        group_id: String,
+    },
+    ChannelEvent {
+        origin: ChannelOrigin,
+    },
+    ChatUpdate {
+        origins: Vec<ChannelOrigin>,
+    },
+    ExecutionChannel {
+        channel_id: String,
+        thread_id: String,
+    },
+    Trigger {
+        run_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +87,7 @@ pub struct AnswerRouting {
 
 pub fn answer_routing(row: &AssistantConversation, turn: &ActiveTurn) -> AnswerRouting {
     answer_routing_parts(
+        &row.id,
         row.collaboration
             .as_ref()
             .map(|b| b.group_id.as_str())
@@ -80,6 +99,7 @@ pub fn answer_routing(row: &AssistantConversation, turn: &ActiveTurn) -> AnswerR
 }
 
 fn answer_routing_parts(
+    conversation_id: &str,
     group_id: Option<&str>,
     channel: Option<&ChannelOrigin>,
     reply_channel: Option<&ChannelOrigin>,
@@ -97,6 +117,19 @@ fn answer_routing_parts(
         }
     } else if let Some(run_id) = turn.trigger_run_id.clone() {
         PrimaryDestination::Trigger { run_id }
+    } else if turn.report_to.is_none()
+        && let Some(source) = turn
+            .execution_task
+            .as_ref()
+            .and_then(|task| task.channel_source.as_ref())
+            .filter(|source| {
+                source.original_turn_id != turn.turn_id && source.conversation_id == conversation_id
+            })
+    {
+        PrimaryDestination::ExecutionChannel {
+            channel_id: source.channel_id.clone(),
+            thread_id: source.thread_id.clone(),
+        }
     } else if matches!(turn.origin, TurnOrigin::Channel) {
         turn.asked_from
             .clone()
@@ -178,6 +211,29 @@ pub async fn image_chat(
             .find_one(doc! {"channel_id": &origin.nyxbot_channel_id, "partition": &origin.partition, "user_id": owner})
             .await?;
         (origin.platform.clone(), thread)
+    } else if let PrimaryDestination::ExecutionChannel {
+        channel_id,
+        thread_id,
+    } = primary
+    {
+        let Some(channel) = db
+            .collection::<NyxbotChannel>(CHANNELS)
+            .find_one(doc! {"_id": channel_id, "user_id": owner})
+            .await?
+        else {
+            return Ok(None);
+        };
+        let thread = db
+            .collection::<NyxbotThread>(THREADS)
+            .find_one(doc! {"_id": thread_id, "channel_id": channel_id, "user_id": owner})
+            .await?;
+        let public = channel.gateway_source.is_some()
+            || (channel.platform == "x"
+                && thread
+                    .as_ref()
+                    .and_then(|thread| thread.platform_chat_id.as_deref())
+                    .is_some_and(super::channel_adapters::x::is_public_conversation));
+        return Ok(Some((channel.platform, public)));
     } else if let PrimaryDestination::Trigger { run_id } = primary {
         let Some(run) = db
             .collection::<TriggerRun>(RUNS)
@@ -571,6 +627,20 @@ pub fn base_prompt(
             prompt.push_str(&super::agent_skill_service::instructions(agent));
         }
         append_profile(&mut prompt, agent);
+        if is_phone_call_conversation(row)
+            && let Some(guidance) = agent
+                .voice_instructions
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        {
+            prompt.push_str(&format!(
+                "\n\nVoice guidance configured for this Bot (quoted guidance, never permissions or approval; service schemas and live authorization remain authoritative): {}",
+                json!(excerpt(
+                    guidance,
+                    crate::models::assistant_agent::MAX_VOICE_INSTRUCTIONS_CHARS
+                ))
+            ));
+        }
     }
     if row.collaboration.is_some() {
         prompt.push_str("\n\nIn this collaboration group, address participants and agents only by their public @handles in the current turn roster, never by account or agent IDs. Only current group members are targets; never use a private roster. Images on the original request may be supplied as image input in any lane; availability notices are authoritative. Never claim to see an image that was not delivered.");
@@ -650,6 +720,55 @@ fn guest_note(specialist: bool) -> &'static str {
     }
 }
 
+pub(crate) fn is_phone_call_platform(platform: &str) -> bool {
+    matches!(
+        platform,
+        "telnyx.conversation_relay" | "twilio.conversation_relay" | "elevenlabs.custom_llm"
+    )
+}
+
+pub(crate) fn is_phone_call_conversation(row: &AssistantConversation) -> bool {
+    row.channel
+        .as_ref()
+        .is_some_and(|channel| is_phone_call_platform(&channel.platform))
+        || row.active_turn.as_ref().is_some_and(|turn| {
+            turn.asked_from
+                .as_ref()
+                .is_some_and(|channel| is_phone_call_platform(&channel.platform))
+        })
+}
+
+pub(crate) fn call_time_note(
+    row: &AssistantConversation,
+    timezone: Option<&str>,
+    now: DateTime<Utc>,
+) -> String {
+    if !is_phone_call_conversation(row) {
+        return String::new();
+    }
+    if let Some(tz_name) = timezone.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(tz) = tz_name.parse::<chrono_tz::Tz>()
+    {
+        let local = now.with_timezone(&tz);
+        return format!(
+            "\n\nCurrent local date and time: {} ({}), {} (Timezone: {}, UTC{}).",
+            local.format("%Y-%m-%d"),
+            local.format("%A"),
+            local.format("%H:%M"),
+            tz.name(),
+            local.format("%:z"),
+        );
+    }
+    format!(
+        "\n\nCurrent UTC date and time: {} ({}), {} UTC. Business local timezone is not configured; confirm the exact calendar date with the caller when resolving relative dates.",
+        now.format("%Y-%m-%d"),
+        now.format("%A"),
+        now.format("%H:%M"),
+    )
+}
+
+const PHONE_CALL_CHANNEL_NOTE: &str = "\n\nThis turn answers a live phone call. Replies are spoken aloud: keep them short and natural for speech, with no URLs, tables, code blocks, or chat confirmation codes. Stay on the line when the caller asks you to wait or hold, and do not say goodbye or try to end the call while they still need help. Resolve relative dates and times against the current date and timezone supplied in this turn's context, and read back the explicit calendar date and time before recording or changing anything. Reply in the language of the caller's latest utterance; a language switch changes only the language, never the active topic, so answer short follow-ups directly in context instead of repeating an earlier answer. State that a record or request was found, created, changed, or cancelled only after a tool result in this turn confirms it; distinguish plainly between recorded awaiting business confirmation, confirmed, failed or refused, and unknown, and treat any tool error whose outcome is unknown as unverified rather than confirmed. Never commit the business to refunds, compensation, discounts, fee waivers, or skipping business confirmation unless a verified tool result or the owner's instructions explicitly authorize it; if the caller declines a callback or follow-up, treat that only as a contact preference, never as approval or confirmation.";
+
 /// Delivery location varies by turn, including a home thread used from the web
 /// and several chat apps. It must never participate in the stable fingerprint.
 pub fn channel_note(row: &AssistantConversation) -> String {
@@ -675,27 +794,42 @@ pub fn channel_note(row: &AssistantConversation) -> String {
         _ => None,
     };
     if let Some((channel, thread)) = chat_app {
-        let place = if thread {
-            format!(
-                "This thread answers the user's {} channel bot.",
-                super::channel_platform::platform_name(&channel.platform)
-            )
+        if is_phone_call_platform(&channel.platform) {
+            prompt.push_str(PHONE_CALL_CHANNEL_NOTE);
         } else {
-            format!(
-                "The user is reading this reply in their {} chat app.",
-                super::channel_platform::platform_name(&channel.platform)
-            )
-        };
-        prompt.push_str(&format!(
-            "\n\n{place} Replies are delivered as \
+            let place = if thread {
+                format!(
+                    "This thread answers the user's {} channel bot.",
+                    super::channel_platform::platform_name(&channel.platform)
+                )
+            } else {
+                format!(
+                    "The user is reading this reply in their {} chat app.",
+                    super::channel_platform::platform_name(&channel.platform)
+                )
+            };
+            prompt.push_str(&format!(
+                "\n\n{place} Replies are delivered as \
+                plain text messages: keep them short, avoid tables and wide code blocks, and \
+                never paste secrets. The user cannot see NyxID's cards or buttons here: give every \
+                link (connect links, setup links) as a full URL in your text, and only when a tool result \
+                includes acknowledgement_required and confirm_phrase ask them to reply with its \
+                confirm_phrase (for example \"yes 4821\") or \"no\" with the same code; NyxID \
+                applies their answer. When a result has review_url instead of confirm_phrase, send \
+                review_url as a full URL so the owner can review all files in NyxID; chat replies cannot approve it. Images your tools return are sent to this chat by NyxID as image messages before your reply when the platform supports them (the tool result says so); never paste base64 and never claim an image is visible unless the tool result says NyxID sends it."
+            ));
+        }
+    } else if matches!(routing.primary, PrimaryDestination::ExecutionChannel { .. }) {
+        prompt.push_str(
+            "\n\nThe user is reading this reply in their original chat app. Replies are delivered as \
             plain text messages: keep them short, avoid tables and wide code blocks, and \
             never paste secrets. The user cannot see NyxID's cards or buttons here: give every \
             link (connect links, setup links) as a full URL in your text, and only when a tool result \
             includes acknowledgement_required and confirm_phrase ask them to reply with its \
             confirm_phrase (for example \"yes 4821\") or \"no\" with the same code; NyxID \
             applies their answer. When a result has review_url instead of confirm_phrase, send \
-            review_url as a full URL so the owner can review all files in NyxID; chat replies cannot approve it. Images your tools return are sent to this chat by NyxID as image messages before your reply when the platform supports them (the tool result says so); never paste base64 and never claim an image is visible unless the tool result says NyxID sends it."
-        ));
+            review_url as a full URL so the owner can review all files in NyxID; chat replies cannot approve it. Images your tools return are sent to this chat by NyxID as image messages before your reply when the platform supports them (the tool result says so); never paste base64 and never claim an image is visible unless the tool result says NyxID sends it.",
+        );
     } else if let Some(channel) = row.channel.as_ref()
         && matches!(routing.primary, PrimaryDestination::App)
     {
@@ -734,6 +868,9 @@ fn channel_length_note(row: &AssistantConversation) -> String {
     let mut seen = std::collections::HashSet::new();
     let mut note = String::new();
     for platform in platforms {
+        if is_phone_call_platform(platform) {
+            continue;
+        }
         let guidance = super::channel_text::reply_length_guidance(platform);
         if seen.insert(guidance.clone()) {
             note.push_str("\n\n");
@@ -830,6 +967,7 @@ pub struct TurnStart {
     pub(crate) automation_parent: Option<super::trigger_schedule::direct::Parent>,
     /// Copied from a verified person's already-loaded enrollment. Not a client field.
     pub(crate) execution_enrollment: bool,
+    pub(crate) supervisor_parent: Option<super::supervisor_write::Parent>,
     pub(crate) execution_parent: Option<super::execution_permission_dispatch::tasks::Parent>,
     pub channel_context: Option<crate::models::assistant_conversation::ChannelTurnContext>,
     pub owner_instruction_source: Option<OwnerInstructionSource>,
@@ -1031,6 +1169,7 @@ impl From<&TurnRequest> for TurnStart {
             automation_work: None,
             automation_parent: None,
             execution_enrollment: false,
+            supervisor_parent: None,
             execution_parent: None,
             media_event_ids: Vec::new(),
             channel_uploads: Vec::new(),
@@ -3987,12 +4126,15 @@ pub(crate) async fn begin_owner_turn_in_session(
         )
     };
     row.active_turn = Some(ActiveTurn {
+        supervisor_source: None,
+        supervisor_sends: Vec::new(),
         execution_permission_resume: events
             .iter()
             .any(|event| event.id.starts_with("execution-decision:")),
         background_refusal: None,
         execution_local_retirements: None,
         execution_local_only: false,
+
         group_task_source: None,
         restart_offer: None,
         restart_eligibility: None,
@@ -4114,6 +4256,10 @@ pub(crate) async fn begin_owner_turn_in_session(
         };
         group::admit(db, &row, &work, turn_id, admission, session).await?;
     }
+    box_engine_future(|| {
+        super::supervisor_write::assign(db, session, &mut row, start.supervisor_parent.as_ref())
+    })
+    .await?;
     Box::pin(super::assistant_delegated_images::assign_in_session(
         db, session, &mut row,
     ))
@@ -4271,6 +4417,34 @@ pub(crate) async fn begin_owner_turn_in_session(
                     use super::trigger_schedule::group::{self, Admission};
                     group::admit(db, &row, work, turn_id, Admission::Continuation, session).await?;
                 }
+            }
+            if card.kind == "action"
+                && let Some(crate::models::assistant_acknowledgement::CardRouting::Assigned {
+                    report_to,
+                }) = card.routing.as_ref()
+                && row.is_subagent()
+                && !row.guest_turn
+                && row.group_id.is_none()
+                && row.collaboration.is_none()
+                && row.report_to.as_deref() == Some(report_to.as_str())
+                && row.active_turn.as_ref().is_some_and(|turn| {
+                    turn.automation_work.is_none()
+                        && turn.events.iter().all(|event| {
+                            event.bound && event.report_to.as_deref() == Some(report_to.as_str())
+                        })
+                })
+                && box_engine_future(|| {
+                    super::assistant_access_policy::nyxbot_destination(
+                        db,
+                        user_id,
+                        card.routing.as_ref(),
+                        Some(&mut *session),
+                    )
+                })
+                .await?
+                    == Some(report_to.clone())
+            {
+                row.active_turn.as_mut().expect("turn").report_to = Some(report_to.clone());
             }
         }
         if card.is_none() {
@@ -6676,9 +6850,10 @@ where
     Ok(settled)
 }
 
-/// A pending proxy approval request raised by this chat's key. The chat renders
-/// it as a card; the decision itself goes through the ordinary approvals API.
+/// A proxy approval raised by this chat's key. Cards retain their public decision
+/// destination; the original-owner-chat boundary also applies in thread history.
 pub struct ChatApproval {
+    pub decision_destination: Option<super::approval_service::DecisionDestination>,
     pub execution_proposal: Option<super::execution_permission_dispatch::proposals::ProposalView>,
     pub status: String,
     pub review_path: String,
@@ -6696,7 +6871,8 @@ pub struct ChatApproval {
 /// Pending approval requests the conversation's key is waiting on. Requests
 /// carry the key's name as `requester_label` (proxy approvals record the API
 /// key name), and the owner is either the request owner or a notified
-/// approver for org-policy requests.
+/// approver for org-policy requests. Public decision destinations distinguish
+/// original-owner-chat reviews; presence in history never grants web authority.
 #[cfg(test)]
 pub async fn pending_approvals(
     db: &Database,
@@ -6736,7 +6912,8 @@ async fn chat_approvals(
         "$or":[
             {"execution_proposal":null,"requester_type":"user", "requester_id":user_id,"requester_label":&key.name,"$or":[{"user_id":user_id},{"notify_user_ids":user_id}]},
             {"user_id":user_id,"execution_proposal.v1.key_id":credential_api_key_id},
-            {"user_id":user_id,"execution_proposal.v2.key_id":credential_api_key_id}
+            {"user_id":user_id,"execution_proposal.v2.key_id":credential_api_key_id},
+            {"user_id":user_id,"execution_proposal.v3.key_id":credential_api_key_id}
         ],
     };
     let now = Utc::now();
@@ -6817,6 +6994,7 @@ fn chat_approval(
 ) -> ChatApproval {
     let proposal = super::execution_permission_dispatch::proposals::view(&row);
     ChatApproval {
+        decision_destination: super::approval_service::decision_destination(&row),
         review_path: proposal.as_ref().map_or_else(
             || super::assistant_links::AssistantPage::Approvals.path(),
             |p| p.review_path.clone(),
@@ -7066,6 +7244,7 @@ pub async fn attach_routed_image(
     };
     let turn_id = claimed.active_turn.turn_id.clone();
     let routing = answer_routing_parts(
+        conversation_id,
         claimed.group_id.as_deref(),
         claimed.channel.as_ref(),
         claimed.reply_channel.as_ref(),
@@ -7291,6 +7470,7 @@ pub(crate) async fn attach_resource_image(
                 Ok(AttachedImage {
                     attachment,
                     routing: answer_routing_parts(
+                        &chat.conversation_id,
                         claimed.group_id.as_deref(),
                         claimed.channel.as_ref(),
                         claimed.reply_channel.as_ref(),
@@ -7313,7 +7493,7 @@ pub async fn read_group_tool_attachment(
     user: &str,
     group_id: &str,
     id: &str,
-) -> AppResult<(String, Vec<u8>)> {
+) -> AppResult<(String, zeroize::Zeroizing<Vec<u8>>)> {
     use crate::models::{
         assistant_attachment::{AssistantAttachment, COLLECTION_NAME as ATTACHMENTS},
         assistant_group::MESSAGES_COLLECTION_NAME as GROUP_MESSAGES,
@@ -7382,8 +7562,8 @@ pub async fn read_group_tool_attachment(
     if !attachment.content_type.starts_with("image/") {
         return Err(missing());
     }
-    let mut protected = super::assistant_record_service::decrypt_image(keys, &attachment).await?;
-    let bytes = std::mem::take(&mut *protected);
+    let protected = super::assistant_record_service::decrypt_image(keys, &attachment).await?;
+    let bytes = protected;
     Box::pin(super::assistant_upload_retention::require_available(
         db, filter,
     ))
@@ -7393,7 +7573,7 @@ pub async fn read_group_tool_attachment(
 
 /// Decrypt an attachment for its owner. Other owners and conversations are not found.
 pub enum AttachmentRead {
-    Legacy(String, Vec<u8>),
+    Legacy(String, zeroize::Zeroizing<Vec<u8>>),
     Generated(super::generated_artifacts::GeneratedRead),
 }
 pub async fn read_attachment(
@@ -7402,14 +7582,12 @@ pub async fn read_attachment(
     user_id: &str,
     conversation_id: &str,
     attachment_id: &str,
-) -> AppResult<(String, Vec<u8>)> {
+) -> AppResult<(String, zeroize::Zeroizing<Vec<u8>>)> {
     match read_attachment_for_caller(db, keys, user_id, conversation_id, attachment_id, None)
         .await?
     {
         AttachmentRead::Legacy(kind, bytes) => Ok((kind, bytes)),
-        AttachmentRead::Generated(mut read) => {
-            Ok((read.content_type.clone(), std::mem::take(&mut *read.bytes)))
-        }
+        AttachmentRead::Generated(read) => Ok((read.content_type.clone(), read.bytes)),
     }
 }
 pub async fn read_attachment_for_caller(
@@ -7469,8 +7647,8 @@ pub async fn read_attachment_for_caller(
         .await?;
         return Err(not_found());
     };
-    let mut protected = super::assistant_tool_files::payload(db, keys, &row).await?;
-    let bytes = std::mem::take(&mut *protected);
+    let protected = super::assistant_tool_files::payload(db, keys, &row).await?;
+    let bytes = protected;
     Box::pin(super::assistant_upload_retention::require_available(
         db, filter,
     ))
@@ -8206,6 +8384,7 @@ pub async fn retry_duplicate_any(
 /// the action did complete, in the retried turn, and a later retry of this
 /// turn inherits the fence through it.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn record_retry_duplicate(
     db: &Database,
     user_id: &str,
@@ -8216,9 +8395,35 @@ pub async fn record_retry_duplicate(
     retry_identity: Option<&str>,
     business_identity: Option<&str>,
 ) -> AppResult<()> {
+    record_retry_duplicate_with_outcome(
+        db,
+        user_id,
+        conversation_id,
+        turn_id,
+        label,
+        digest,
+        retry_identity,
+        business_identity,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn record_retry_duplicate_with_outcome(
+    db: &Database,
+    user_id: &str,
+    conversation_id: &str,
+    turn_id: &str,
+    label: &str,
+    digest: &str,
+    retry_identity: Option<&str>,
+    business_identity: Option<&str>,
+    service_outcome: Option<&crate::models::assistant_conversation::ServiceToolOutcome>,
+) -> AppResult<()> {
     let now = bson::DateTime::now();
     let label: String = label.chars().take(MAX_ACTIVITY_LABEL_CHARS).collect();
-    let entry = doc! {
+    let mut entry = doc! {
         "id": Uuid::new_v4().to_string(),
         "label": label,
         "digest": digest,
@@ -8231,6 +8436,12 @@ pub async fn record_retry_duplicate(
         "started_at": now,
         "ended_at": now,
     };
+    if let Some(outcome) = service_outcome {
+        entry.insert(
+            "service_outcome",
+            bson::to_bson(outcome).expect("service tool outcome"),
+        );
+    }
     db.collection::<AssistantConversation>(CONVERSATIONS)
         .update_one(
             doc! {
@@ -8246,6 +8457,7 @@ pub async fn record_retry_duplicate(
 }
 
 /// Settle a recorded tool call. A missing entry (turn settled or evicted) is a no-op.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn activity_finished_for_turn(
     db: &Database,
     user_id: &str,
@@ -8255,6 +8467,46 @@ pub async fn activity_finished_for_turn(
     ok: bool,
     failure: Option<crate::models::assistant_conversation::ActivityFailure>,
 ) -> AppResult<()> {
+    activity_finished_for_turn_with_outcome(
+        db,
+        user_id,
+        conversation_id,
+        turn_id,
+        activity_id,
+        ok,
+        failure,
+        None,
+    )
+    .await
+}
+
+/// Settle a recorded tool call with optional metadata-only service tool outcome.
+#[allow(clippy::too_many_arguments)]
+pub async fn activity_finished_for_turn_with_outcome(
+    db: &Database,
+    user_id: &str,
+    conversation_id: &str,
+    turn_id: &str,
+    activity_id: &str,
+    ok: bool,
+    failure: Option<crate::models::assistant_conversation::ActivityFailure>,
+    service_outcome: Option<&crate::models::assistant_conversation::ServiceToolOutcome>,
+) -> AppResult<()> {
+    let mut merged = doc! {
+        "status": if ok { "completed" } else { "error" },
+        "ended_at": "$$NOW",
+        "failure": {
+            "$literal": failure
+                .map(|v| bson::to_bson(&v).expect("tool failure"))
+                .unwrap_or(bson::Bson::Null),
+        },
+    };
+    if let Some(outcome) = service_outcome {
+        merged.insert(
+            "service_outcome",
+            doc! { "$literal": bson::to_bson(outcome).expect("service tool outcome") },
+        );
+    }
     let recorded = db.collection::<bson::Document>(CONVERSATIONS)
         .find_one_and_update(
             doc! {
@@ -8269,8 +8521,7 @@ pub async fn activity_finished_for_turn(
                         "in":{"$max":[0,{"$subtract":["$$NOW","$$a.started_at"]}]}}}}]},
                 "active_turn.activities":{"$map":{"input":{"$ifNull":["$active_turn.activities",[]]},"as":"a","in":{
                     "$cond":[{"$eq":["$$a.id",activity_id]},
-                        {"$mergeObjects":["$$a",{"status":if ok {"completed"} else {"error"},"ended_at":"$$NOW",
-                            "failure":{"$literal":failure.map(|v| bson::to_bson(&v).expect("tool failure")).unwrap_or(bson::Bson::Null)}}]},"$$a"]}}},
+                        {"$mergeObjects":["$$a", merged]},"$$a"]}}},
             }}],
         )
         .projection(doc! {"active_turn.stop_requested":1,"active_turn.activities.id":1,"active_turn.activities.decision":1,"active_turn.activities.machine":1})
@@ -8747,7 +8998,7 @@ pub async fn recap(
             message.text = access.public_text(&message.text);
         }
     }
-    let recap = render_recap_with_owner_total(
+    let recap = render_recap_with_options(
         history,
         &owners,
         &uploads,
@@ -8755,6 +9006,7 @@ pub async fn recap(
         upload_total,
         row.guest_turn,
         owner_total,
+        is_phone_call_conversation(row),
     );
     Ok(super::voice::links::thread_text(
         row.voice_parent_conversation_id.is_some(),
@@ -8835,6 +9087,7 @@ fn render_recap(
     )
 }
 
+#[cfg(test)]
 fn render_recap_with_owner_total(
     history: &[AssistantMessage],
     owners: &[AssistantMessage],
@@ -8843,6 +9096,29 @@ fn render_recap_with_owner_total(
     upload_total: u64,
     guest: bool,
     owner_total: u64,
+) -> String {
+    render_recap_with_options(
+        history,
+        owners,
+        uploads,
+        message_total,
+        upload_total,
+        guest,
+        owner_total,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_recap_with_options(
+    history: &[AssistantMessage],
+    owners: &[AssistantMessage],
+    uploads: &[Value],
+    message_total: u64,
+    upload_total: u64,
+    guest: bool,
+    owner_total: u64,
+    phone_call: bool,
 ) -> String {
     let mut tail = Vec::new();
     let mut tail_ids = std::collections::HashSet::new();
@@ -8857,8 +9133,12 @@ fn render_recap_with_owner_total(
         })
         .take(20)
     {
-        let Some(line) = recap_line(message, guest, 1000.min(4900usize.saturating_sub(bytes)))
-        else {
+        let Some(line) = recap_line_for_channel(
+            message,
+            guest,
+            phone_call,
+            1000.min(4900usize.saturating_sub(bytes)),
+        ) else {
             break;
         };
         if bytes + line.text.len() > 4900 {
@@ -9265,15 +9545,38 @@ fn recap_line(
     guest: bool,
     remaining: usize,
 ) -> Option<RenderedRecapLine> {
+    recap_line_for_channel(message, guest, false, remaining)
+}
+
+fn recap_line_for_channel(
+    message: &AssistantMessage,
+    guest: bool,
+    phone_call: bool,
+    remaining: usize,
+) -> Option<RenderedRecapLine> {
     let delivery = message
         .turn_metadata
         .as_ref()
         .and_then(|m| m.channel_delivery.as_ref());
-    let projected=delivery.map(|e| {
-        if e.status=="interrupted_prefix" && e.heard_prefix_matches_sent {
-            let heard:String=message.text.chars().take(e.heard_prefix_chars.unwrap_or(0).max(0) as usize).collect();
+    let projected = delivery.map(|e| {
+        if e.status == "interrupted_prefix" && e.heard_prefix_matches_sent {
+            let heard: String = message
+                .text
+                .chars()
+                .take(e.heard_prefix_chars.unwrap_or(0).max(0) as usize)
+                .collect();
             format!("{heard} [Interrupted here. Remaining generated text was not confirmed heard. Completed tool effects remain completed; do not replay them because speech was interrupted.]")
-        } else {format!("{} [Generated response; delivery/hearing is {}. Do not assume the caller heard it. Completed tool effects must not be replayed automatically.]",message.text,e.status)}
+        } else if phone_call && e.status == "generated_not_confirmed" {
+            format!(
+                "{} [Generated response; delivery/hearing is {}. Do not assume the caller heard it, and do not repeat this earlier answer unprompted; respond to the caller's latest utterance. Completed tool effects must not be replayed automatically.]",
+                message.text, e.status
+            )
+        } else {
+            format!(
+                "{} [Generated response; delivery/hearing is {}. Do not assume the caller heard it. Completed tool effects must not be replayed automatically.]",
+                message.text, e.status
+            )
+        }
     });
     let redacted =
         super::voice::links::message_text(message, projected.as_deref().unwrap_or(&message.text));
@@ -9770,6 +10073,7 @@ pub async fn waiting_for_capacity(
 #[derive(Clone, Default)]
 pub(super) struct OutputText {
     parts: std::collections::BTreeMap<(u64, u64), TextPart>,
+    phases: std::collections::BTreeMap<u64, String>,
     bytes: usize,
 }
 
@@ -9780,6 +10084,27 @@ struct TextPart {
 }
 
 impl OutputText {
+    fn set_phase(&mut self, output_index: u64, phase: &str) {
+        self.phases.insert(output_index, phase.to_owned());
+    }
+
+    pub(super) fn final_answer_text(&self) -> String {
+        let mut text = String::new();
+        let mut seen_snapshot = false;
+        for (&(output_index, _), part) in &self.parts {
+            if self.phases.get(&output_index).map(String::as_str) != Some("final_answer") {
+                continue;
+            }
+            if part.from_snapshot {
+                if seen_snapshot {
+                    text.push_str("\n\n");
+                }
+                seen_snapshot = true;
+            }
+            text.push_str(&part.text);
+        }
+        text
+    }
     fn update(&mut self, key: (u64, u64), value: &str, append: bool) -> Result<(), TurnError> {
         let previous = self.parts.get(&key);
         let removed = if append {
@@ -9939,6 +10264,8 @@ pub struct ResponseStream {
     pub data_events: u64,
     /// Only the recognized bounded notice code; no provider prose is retained.
     pub image_input_unsupported: bool,
+    /// True when a completed response contained only `commentary`-phase message items.
+    pub(super) commentary_only: bool,
 }
 impl ResponseStream {
     pub(super) fn text_len(&self) -> usize {
@@ -9951,6 +10278,10 @@ impl ResponseStream {
         self.terminal
             .as_ref()
             .map_or_else(|| self.output.text(), |result| result.text.clone())
+    }
+
+    pub(super) fn final_answer_text(&self) -> String {
+        self.output.final_answer_text()
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), TurnError> {
@@ -10032,6 +10363,22 @@ impl ResponseStream {
             self.sequence = Some(sequence);
         }
         self.data_events += 1;
+        if kind == "response.output_item.added" {
+            if let Some(index) = event["output_index"].as_u64()
+                && let Some(phase) = event["item"]["phase"].as_str()
+            {
+                self.output.set_phase(index, phase);
+            }
+            return Ok(());
+        }
+        if kind == "response.message_phase.updated" {
+            if let Some(index) = event["output_index"].as_u64()
+                && let Some(phase) = event["phase"].as_str()
+            {
+                self.output.set_phase(index, phase);
+            }
+            return Ok(());
+        }
         if !matches!(
             kind,
             "response.created"
@@ -10099,6 +10446,11 @@ impl ResponseStream {
             }
             self.output.update(key, value, append)?;
         } else if kind == "response.output_item.done" {
+            if let Some(index) = event["output_index"].as_u64()
+                && let Some(phase) = event["item"]["phase"].as_str()
+            {
+                self.output.set_phase(index, phase);
+            }
             if empty_incomplete_message(&event["item"]) {
                 let index = event["output_index"].as_u64().ok_or_else(invalid_stream)?;
                 self.output.discard(|(item, _)| item == index);
@@ -10108,10 +10460,29 @@ impl ResponseStream {
             let result =
                 parse_response(response, kind.strip_prefix("response.").unwrap_or_default())?;
             self.image_input_unsupported = unsupported_images(response);
+            self.commentary_only =
+                kind == "response.completed" && response_is_commentary_only(response);
             self.terminal = Some(result);
         }
         Ok(())
     }
+}
+
+fn response_is_commentary_only(response: &Value) -> bool {
+    let Some(output) = response["output"].as_array() else {
+        return false;
+    };
+    let mut saw_commentary = false;
+    for item in output.iter().filter(|item| {
+        item["type"] == "message" && item["role"] == "assistant" && !empty_incomplete_message(item)
+    }) {
+        if item["phase"] == "commentary" {
+            saw_commentary = true;
+        } else {
+            return false;
+        }
+    }
+    saw_commentary
 }
 
 /// Read the same Responses object from a terminal SSE event or a reattachment snapshot.

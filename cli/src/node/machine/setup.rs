@@ -60,10 +60,6 @@ pub struct Setup {
     /// Container entrypoints start the daemon in the foreground themselves.
     #[arg(long)]
     pub no_daemon: bool,
-    /// Limited shell/files setup helper for the node-only image. Full hosted
-    /// Machines instead use managed-start with sealed owner capabilities.
-    #[arg(long, hide = true)]
-    pub node_only_machine_preset: bool,
     #[arg(long)]
     pub config: Option<String>,
     #[arg(long, env = "NYXID_PROFILE")]
@@ -393,16 +389,6 @@ pub async fn run(mut args: Setup) -> Result<()> {
         println!("{}", serde_json::to_string(&evidence)?);
         return Ok(());
     }
-    if args.node_only_machine_preset {
-        args.machine = true;
-        args.shell = true;
-        args.files = true;
-        args.computer = false;
-        args.browser = Some(false);
-        args.computer_mode = super::commands::Mode::Standard;
-        args.roots = vec![PathBuf::from("/workspace")];
-        args.allow_root = false;
-    }
     let api = http_base(&args.url)?;
     let profile = args.profile.as_deref();
     if let Some(profile) = profile {
@@ -422,7 +408,6 @@ pub async fn run(mut args: Setup) -> Result<()> {
         crate::node::config::resolve_config_dir_with_profile(args.config.as_deref(), profile)?
     };
     let config_path = directory.join("config.toml");
-    crate::node::managed_runtime::require_self_hosted_mutation(&directory)?;
     #[cfg(target_os = "linux")]
     if args.separate_users && !args.container && args.config.is_none() {
         super::context_runtime::prepare_native_profile(&directory)?;
@@ -565,23 +550,6 @@ pub async fn run(mut args: Setup) -> Result<()> {
         None,
     )
     .await?;
-    if args.node_only_machine_preset {
-        let mut config = crate::node::config::NodeConfig::load(&config_path)?;
-        config.machine.shell = true;
-        config.machine.files = true;
-        config.machine.computer = false;
-        config.machine.browser = Some(false);
-        config.machine.computer_mode = nyxid_machine::ComputerMode::Standard;
-        config.machine.roots = vec![PathBuf::from("/workspace")];
-        config.machine.max_jobs = 2;
-        config.machine.max_timeout_secs = 3600;
-        config.machine.output_bytes = 1024 * 1024;
-        config.machine.allow_root = false;
-        config.machine.cua_driver = None;
-        config.machine.managed_browser = None;
-        config.machine.validate().map_err(anyhow::Error::msg)?;
-        config.save(&config_path)?;
-    }
     if args.browser.unwrap_or(args.computer) && !args.skip_browser_policy {
         let port = browser_port(profile.unwrap_or("default"));
         let installed = if unsafe { libc::geteuid() } == 0 {
@@ -1350,90 +1318,6 @@ mod tests {
         assert!(pending_choice(directory.path()).is_err());
     }
 
-    #[test]
-    fn node_only_entrypoint_forwards_selection_and_preserves_existing_profile() {
-        use std::os::unix::fs::PermissionsExt;
-        for (choice, setup_status, existing) in [
-            (None, 23, false),
-            (Some("automatic"), 23, false),
-            (Some("require-separated"), 23, false),
-            (Some("shared-legacy"), 0, false),
-            (Some("unknown"), 0, false),
-            (Some(""), 0, false),
-            (None, 0, true),
-        ] {
-            let directory = tempfile::tempdir().unwrap();
-            let state = directory.path().join("state");
-            let node = state.join("node");
-            std::fs::create_dir_all(&node).unwrap();
-            let config = node.join("config.toml");
-            if existing {
-                std::fs::write(&config, "shell = true\n").unwrap();
-            }
-            let source = include_str!("../../../container/machine-node-only-entrypoint.sh")
-                .replace("/var/lib/nyxid-machine", state.to_str().unwrap())
-                .replace(
-                    "/workspace",
-                    directory.path().join("workspace").to_str().unwrap(),
-                )
-                .replace(
-                    "/home/agent",
-                    directory.path().join("home").to_str().unwrap(),
-                );
-            let script = directory.path().join("entrypoint.sh");
-            std::fs::write(&script, source).unwrap();
-            let bin = directory.path().join("bin");
-            std::fs::create_dir(&bin).unwrap();
-            for (name, source) in [
-                ("chown", "#!/bin/sh\nexit 0\n"),
-                (
-                    "nyxid",
-                    "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$TEST_CALLS\"\nif [ \"$2\" = setup ]; then\n  [ \"$TEST_SETUP_STATUS\" = 0 ] || exit \"$TEST_SETUP_STATUS\"\n  printf 'shell = true\\n' > \"$TEST_CONFIG\"\nfi\n",
-                ),
-            ] {
-                let path = bin.join(name);
-                std::fs::write(&path, source).unwrap();
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            let calls = directory.path().join("calls");
-            let mut command = std::process::Command::new("/bin/sh");
-            command
-                .arg(script)
-                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-                .env("NYXID_MACHINE_MANAGED", "0")
-                .env("NYXID_NODE_TOKEN", "fixture")
-                .env("NYXID_NODE_URL", "wss://example.test/api/v1/nodes/ws")
-                .env("TEST_CALLS", &calls)
-                .env("TEST_CONFIG", &config)
-                .env("TEST_SETUP_STATUS", setup_status.to_string())
-                .env_remove("NYXID_MACHINE_SEPARATION");
-            if let Some(choice) = choice {
-                command.env("NYXID_MACHINE_SEPARATION", choice);
-            }
-            let output = command.output().unwrap();
-            let calls = std::fs::read_to_string(calls).unwrap_or_default();
-            if matches!(choice, Some("unknown" | "")) {
-                assert_eq!(output.status.code(), Some(2));
-                assert!(calls.is_empty());
-                assert!(
-                    String::from_utf8_lossy(&output.stderr)
-                        .contains("NYXID_MACHINE_SEPARATION must be")
-                );
-            } else if existing {
-                assert!(output.status.success());
-                assert!(!calls.contains("setup"));
-                assert_eq!(std::fs::read_to_string(config).unwrap(), "shell = true\n");
-            } else {
-                assert!(calls.contains(&format!(
-                    "--separation\n{}\n",
-                    choice.unwrap_or("automatic")
-                )));
-                assert_eq!(output.status.code(), Some(setup_status));
-                assert_eq!(calls.contains("start"), setup_status == 0);
-            }
-        }
-    }
-
     #[tokio::test]
     async fn legacy_and_unselected_existing_setup_do_not_infer_separation() {
         let mut config = nyxid_machine::config::Config::default();
@@ -1452,16 +1336,6 @@ mod tests {
                 .unwrap(),
             Some(Mode::SharedLegacy)
         );
-    }
-
-    #[test]
-    fn node_only_machine_preset_has_no_old_alias() {
-        use crate::cli::Cli;
-        use clap::Parser;
-        assert!(
-            Cli::try_parse_from(["nyxid", "node", "setup", "--node-only-machine-preset"]).is_ok()
-        );
-        assert!(Cli::try_parse_from(["nyxid", "node", "setup", "--fixed-shell-files"]).is_err());
     }
 
     #[test]

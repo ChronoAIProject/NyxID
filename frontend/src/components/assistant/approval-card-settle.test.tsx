@@ -1,7 +1,9 @@
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApprovalsView } from "./approvals-view";
+import { api } from "@/lib/api-client";
 import { ApprovalCard } from "@/components/assistant/blocks/approval-card";
 import { ChatActorControls } from "@/components/assistant/chat-actor-controls";
 import { useNyxAgentAssistantChat } from "@/hooks/use-assistant-nyxagent";
@@ -20,6 +22,11 @@ import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
 import type { NyxAgentHistory } from "@/schemas/assistant-nyxagent";
 import { useAuthStore } from "@/stores/auth-store";
 import type { ApprovalCardContentBlock } from "@/types/assistant";
+
+vi.mock("@tanstack/react-router", async (original) => ({
+  ...await original<typeof import("@tanstack/react-router")>(),
+  Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
+}));
 
 const NOW = Date.parse("2026-12-07T10:00:00.000Z");
 const SPREADSHEET_ID = "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms";
@@ -568,3 +575,94 @@ describe("issue #3211: approval card settling, plain-language display, and live 
     client.clear();
   });
 });
+
+it.each(["proven-unsent-v1", "ambiguous-v1", "partial-v1", "marked-v2"] as const)(
+  "refreshes the open Approvals view and thread across %s delivery with a history read in flight",
+  async (delivery) => {
+    const encoder = new TextEncoder();
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    let holdNext = false;
+    let release!: () => void;
+    let historyReads = 0;
+    let row: NyxAgentHistory["approvals"][number] = {
+      id: "owner-chat-review", service_slug: "api-feishu", service_name: "Feishu",
+      summary: "PUT /bitable/record", status: "pending", approval_mode: "per_request",
+      agent_key_prefix: "nyxid_ag_1234", created_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 120_000).toISOString(),
+      decision_destination: "originating_owner_chat",
+      presentation: { operation: "Update ledger record", target: "Merchant ledger" },
+    };
+    globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => {
+      if (endpoint === "/assistant/nyxagent/live") return new Response(new ReadableStream<Uint8Array>({
+        start(controller) { stream = controller; },
+      }), { headers: { "content-type": "text/event-stream" } });
+      if (endpoint.endsWith("/models")) return jsonResponse([{ id: "nyxagent/chat", label: "chat" }]);
+      if (endpoint.startsWith("/assistant/nyxagent/agents")) return jsonResponse(agentListPayload());
+      if (endpoint.includes(`/conversations/${CONV_ID}`)) {
+        historyReads += 1;
+        const snapshot = makeHistory([structuredClone(row)]);
+        if (holdNext) {
+          holdNext = false;
+          return new Promise<Response>((resolve) => { release = () => resolve(jsonResponse(snapshot)); });
+        }
+        return jsonResponse(snapshot);
+      }
+      return jsonResponse({ conversations: [makeHistory([]).conversation], next_cursor: null });
+    };
+    vi.spyOn(api, "get").mockImplementation(async <T,>(url: string): Promise<T> => {
+      if (url.startsWith("/approvals/requests")) return {
+        requests: [{ ...row, requester_type: "api_key", requester_label: "accountant",
+          operation_summary: row.summary, action_description: row.summary, decided_at: null, decision_channel: null }],
+        total: 1, page: 1, per_page: 50,
+      } as T;
+      if (url.startsWith("/approvals/service-configs")) return { configs: [] } as T;
+      if (url.startsWith("/user-services")) return { services: [] } as T;
+      return { grant_expiry_days: 7 } as T;
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    function OpenThread() {
+      const chat = useNyxAgentAssistantChat({ selectedConversationId: CONV_ID, onConversationAdopted: vi.fn() });
+      return <section data-testid="open-thread">{chat.approvals.map((approval) => <ApprovalCard key={approval.id} block={{
+        type: "approval_card", block_id: approval.id, approval_request_id: approval.id,
+        body: approval.summary, service_slug: approval.service_slug, service_name: approval.service_name,
+        presentation: approval.presentation ?? undefined, decision_destination: approval.decision_destination,
+        agent_key_prefix: approval.agent_key_prefix, approval_mode: approval.approval_mode,
+        grant_duration_sec: null, expires_at: approval.expires_at, decision: null, decision_channel: null,
+      }} onDecide={vi.fn()} />)}</section>;
+    }
+    const view = render(<QueryClientProvider client={client}>
+      <section data-testid="open-approvals"><ApprovalsView /></section><OpenThread />
+    </QueryClientProvider>);
+    const thread = within(screen.getByTestId("open-thread"));
+    const list = within(screen.getByTestId("open-approvals"));
+    await waitFor(() => {
+      expect(thread.getByText("Decide in the original owner chat")).toBeVisible();
+      expect(list.getByText("Decide in the original owner chat")).toBeVisible();
+      expect(stream).toBeDefined();
+    });
+    holdNext = true;
+    const staleRead = client.refetchQueries({ queryKey: nyxBotQueryKeys.history("owner", CONV_ID) });
+    await waitFor(() => expect(release).toBeDefined());
+    const readsBeforeEvent = historyReads;
+    if (delivery === "proven-unsent-v1") row = { ...row, decision_destination: undefined };
+    stream.enqueue(encoder.encode('data: {"type":"approvals"}\n\n'));
+    // The invalidation sees the outstanding snapshot and schedules a follow-up.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 250)); });
+    await act(async () => { release(); await staleRead; });
+    await waitFor(() => expect(historyReads).toBeGreaterThan(readsBeforeEvent));
+    if (delivery === "proven-unsent-v1") {
+      await waitFor(() => {
+        expect(thread.queryByText("Decide in the original owner chat")).toBeNull();
+        expect(list.queryByText("Decide in the original owner chat")).toBeNull();
+        expect(thread.getByRole("button", { name: "Approve" })).toBeEnabled();
+        expect(list.getByRole("button", { name: "Approve" })).toBeEnabled();
+      });
+    } else {
+      expect(thread.getByText("Decide in the original owner chat")).toBeVisible();
+      expect(list.getByText("Decide in the original owner chat")).toBeVisible();
+      expect(screen.queryByRole("button", { name: /Approve|Deny|Request again/ })).toBeNull();
+    }
+    view.unmount();
+    client.clear();
+  },
+);

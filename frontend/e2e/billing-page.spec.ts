@@ -14,6 +14,41 @@ import {
   billingExpandedRows,
 } from "../src/test/billing-fixture";
 
+test("detail Add credits returns focus after pending refusal and each close action", async ({ page }) => {
+  await billingApi(page);
+  await page.route("**/api/v1/billing/profile", route => route.fulfill({ json: {
+    owner_id: "11111111-1111-4111-8111-111111111111", version: 1,
+    customer_type: "company", legal_name: "Focus regression", registration_number: null, tax_id: null, address: null,
+    source: "user_profile", updated_at: null, lago_sync_status: "pending_retry", lago_synced_version: 0, lago_synced_at: null,
+  } }));
+  const topups: string[] = [];
+  page.on("request", request => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/billing/topup") topups.push(request.url());
+  });
+  for (const viewport of [{ width: 1462, height: 634 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport);
+    await page.goto("/billing?tab=billing&section=billing/topup");
+    const pane = page.locator('[data-grouped-section="billing/topup"]:visible');
+    const invoker = pane.getByRole("button", { name: "Add credits", exact: true });
+    const registeredTrigger = page.locator('button[aria-haspopup="dialog"]').filter({ hasText: "Add credits" });
+    await expect(invoker).toBeVisible();
+    await expect(registeredTrigger).toHaveCount(1);
+    await expect(registeredTrigger).toBeHidden();
+    for (const close of ["Cancel", "Escape", "Close"]) {
+      await invoker.click();
+      const modal = page.getByRole("dialog", { name: "Add credits", exact: true });
+      await modal.getByRole("button", { name: "Continue to payment", exact: true }).click();
+      await expect(modal.getByRole("alert")).toContainText("not ready for payment");
+      if (close === "Escape") await page.keyboard.press("Escape");
+      else await modal.getByRole("button", { name: close, exact: true }).click();
+      await expect(modal).toHaveCount(0);
+      await expect(invoker).toBeFocused();
+      await expect(registeredTrigger).toBeHidden();
+    }
+  }
+  expect(topups).toEqual([]);
+});
+
 async function billingApi(page: Page) {
   await mockDashboard(page);
   await page.route("**/api/v1/users/me", (route) =>

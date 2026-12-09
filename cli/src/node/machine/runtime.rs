@@ -31,7 +31,6 @@ pub(crate) mod process;
 mod separation;
 pub mod transfer;
 pub mod update;
-mod usage;
 
 use std::{
     collections::VecDeque,
@@ -39,7 +38,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nyxid_machine::{
     MachineProfile, Operation, Request, config::Config, signing::ReplayGuard, text::Redactor,
@@ -689,20 +688,7 @@ pub struct Runtime {
     turns: Arc<cancellation::Turns>,
     authority: authority::Fences,
     external_authority: external_authority::Fences,
-    managed_binding: std::sync::OnceLock<nyxid_machine::managed::Binding>,
-    managed_window: std::sync::Mutex<Option<ManagedWindowState>>,
-    managed_deadline_closed: std::sync::atomic::AtomicBool,
-    managed_deadline_watch: std::sync::atomic::AtomicBool,
     authority_watch: std::sync::atomic::AtomicBool,
-}
-
-#[derive(Clone)]
-struct ManagedWindowState {
-    marker: crate::node::managed_deadline::DeadlineMarker,
-    revision: u64,
-    cutoff_ms: i64,
-    installed_utc_ms: i64,
-    deadline: std::time::Instant,
 }
 
 impl Runtime {
@@ -775,10 +761,6 @@ impl Runtime {
             authority: authority::Fences::open(config_dir)?,
             external_authority: external_authority::Fences::open(config_dir)?,
             owner_job_deadlines: std::sync::Mutex::new(Default::default()),
-            managed_binding: std::sync::OnceLock::new(),
-            managed_window: std::sync::Mutex::new(None),
-            managed_deadline_closed: std::sync::atomic::AtomicBool::new(false),
-            managed_deadline_watch: std::sync::atomic::AtomicBool::new(false),
             authority_watch: std::sync::atomic::AtomicBool::new(false),
         });
         Ok(runtime)
@@ -1128,15 +1110,6 @@ impl Runtime {
         #[cfg(not(target_os = "linux"))]
         let runtime = self;
         let external = parameters["_signed_external_authority"].is_object();
-        if self.managed_binding.get().is_some()
-            && !self.managed_window_live()
-            && !matches!(
-                operation,
-                Operation::JobCancel | Operation::AuthorityRevoke | Operation::CancelExact
-            )
-        {
-            result = json!({"error":{"code":12421,"message":"managed_runtime_deadline_expired"}});
-        }
         let owner_job = parameters["owner_job_access"].is_object();
         if owner_job && result.get("error").is_none() {
             let access = serde_json::from_value::<nyxid_machine::authority::OwnerJobAccess>(
@@ -1311,15 +1284,6 @@ impl Runtime {
         }
     }
     pub async fn handle(self: &Arc<Self>, request: Request, signing_secret: &[u8]) -> Value {
-        if self.managed_binding.get().is_some()
-            && !self.managed_window_live()
-            && !matches!(
-                request.operation,
-                Operation::JobCancel | Operation::AuthorityRevoke | Operation::CancelExact
-            )
-        {
-            return json!({"error":{"code":12421,"message":"managed_runtime_deadline_expired"}});
-        }
         if request.parameters.get("owner_job_access").is_some()
             && self.owner_job_access(&request).is_none()
         {
@@ -1421,8 +1385,7 @@ impl Runtime {
             let receipt_guard =
                 ReceiptExecutionGuard::new(self.operation_receipts.clone(), request_id.clone());
             let metadata_receipt = request.operation == Operation::Exec
-                && (request.version == nyxid_machine::authority::EXTERNAL_VERSION
-                    || self.managed_binding.get().is_some());
+                && request.version == nyxid_machine::authority::EXTERNAL_VERSION;
             let result = self.handle_uncached(request, signing_secret, true).await;
             let mut receipt = result.clone();
             if metadata_receipt && let Some(fields) = receipt.as_object_mut() {
@@ -2333,10 +2296,11 @@ impl Runtime {
         parameters: Value,
         roots: Vec<PathBuf>,
     ) -> Result<Value> {
-        if self.managed_binding.get().is_some() && operation == Operation::WriteFile {
-            enforce_managed_write_limit(&parameters)?;
-        }
         if operation == Operation::ReadFile {
+            let encoding = parameters["encoding"].as_str().unwrap_or("text").to_owned();
+            if !matches!(encoding.as_str(), "text" | "base64") {
+                bail!("invalid encoding");
+            }
             let mut parameters = parameters;
             parameters["scrub_context"] =
                 serde_json::json!(self.redactor.lock().await.max_pattern_bytes());
@@ -2361,8 +2325,7 @@ impl Runtime {
                 .lock()
                 .await
                 .redact_window(&bytes, skip, skip + count);
-            let encoding = parameters["encoding"].as_str().unwrap_or("text");
-            let content = match encoding {
+            let content = match encoding.as_str() {
                 "base64" => STANDARD.encode(&clean),
                 "text" => String::from_utf8_lossy(&clean).into_owned(),
                 _ => bail!("invalid encoding"),
@@ -2448,8 +2411,8 @@ impl Runtime {
             .ok_or_else(|| failure(FileFailure::new("worker_output_invalid")))?;
         let (output, status) = collect_file_worker(&mut child, stdout)
             .await
-            .map_err(&failure)?;
-        if let Some(result) = worker_exit_outcome(&output, &status).map_err(&failure)? {
+            .map_err(failure)?;
+        if let Some(result) = worker_exit_outcome(&output, &status).map_err(failure)? {
             // A successful response proves that execute_file reached its
             // commit and serialized the result. Preserve that result even
             // if teardown returned a non-zero status (for example, a
@@ -2493,117 +2456,6 @@ impl Runtime {
             child.stop_local().await;
         }
         self.stop_local().await;
-    }
-
-    /// Supplemental local cutoff survives WSS loss. It cancels existing jobs
-    /// and rejects every content/execution request; it is not a Pod/CSI fence.
-    pub fn apply_managed_window(
-        self: &Arc<Self>,
-        signed: &nyxid_machine::managed::SignedRuntimeWindow,
-        key: &[u8],
-    ) -> Result<()> {
-        use std::sync::atomic::Ordering;
-        let binding = self
-            .managed_binding
-            .get()
-            .context("managed runtime not bound")?;
-        let now = chrono::Utc::now().timestamp_millis();
-        signed
-            .verify(binding, key, now)
-            .map_err(anyhow::Error::msg)?;
-        ensure!(
-            !self.managed_deadline_closed.load(Ordering::Acquire),
-            "managed deadline is terminal"
-        );
-        let mut state = self
-            .managed_window
-            .lock()
-            .map_err(|_| anyhow::anyhow!("managed deadline unavailable"))?;
-        if let Some(prior) = state.as_ref() {
-            if now < prior.installed_utc_ms
-                || now >= prior.cutoff_ms
-                || std::time::Instant::now() >= prior.deadline
-            {
-                self.managed_deadline_closed.store(true, Ordering::Release);
-                let _ = crate::node::managed_deadline::close_deadline_marker(
-                    &self.status_directory,
-                    &prior.marker,
-                );
-                bail!("managed deadline expired");
-            }
-            ensure!(
-                signed.window.control_revision >= prior.revision,
-                "stale managed deadline revision"
-            );
-            if signed.window.control_revision == prior.revision {
-                ensure!(
-                    signed.window.run_not_after_ms == prior.cutoff_ms,
-                    "managed deadline revision mismatch"
-                );
-                return Ok(()); // Replaying a signed window never resets elapsed time.
-            }
-        }
-        let remaining = u64::try_from(signed.window.run_not_after_ms - now)
-            .context("managed deadline expired")?;
-        let marker = crate::node::managed_deadline::install_deadline_marker(
-            &self.status_directory,
-            &signed.window,
-        )?;
-        *state = Some(ManagedWindowState {
-            marker,
-            revision: signed.window.control_revision,
-            cutoff_ms: signed.window.run_not_after_ms,
-            installed_utc_ms: now,
-            deadline: std::time::Instant::now() + std::time::Duration::from_millis(remaining),
-        });
-        drop(state);
-        if !self.managed_deadline_watch.swap(true, Ordering::AcqRel) {
-            let weak = Arc::downgrade(self);
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    interval.tick().await;
-                    let Some(runtime) = weak.upgrade() else {
-                        break;
-                    };
-                    if !runtime.managed_window_live() {
-                        runtime
-                            .managed_deadline_closed
-                            .store(true, Ordering::Release);
-                        runtime.shutdown().await;
-                        break;
-                    }
-                }
-            });
-        }
-        Ok(())
-    }
-    fn managed_window_live(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        if self.managed_deadline_closed.load(Ordering::Acquire) {
-            return false;
-        }
-        let now = chrono::Utc::now().timestamp_millis();
-        let live = self.managed_window.lock().is_ok_and(|mut state| {
-            state.as_mut().is_some_and(|s| {
-                let live = s.marker.live()
-                    && now >= s.installed_utc_ms
-                    && now < s.cutoff_ms
-                    && std::time::Instant::now() < s.deadline;
-                if !live {
-                    let _ = crate::node::managed_deadline::close_deadline_marker(
-                        &self.status_directory,
-                        &s.marker,
-                    );
-                }
-                live
-            })
-        });
-        if !live {
-            self.managed_deadline_closed.store(true, Ordering::Release);
-        }
-        live
     }
 
     async fn contexts_busy(&self) -> bool {
@@ -2661,22 +2513,24 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value[key].as_str().context("missing string argument")
 }
 
-fn enforce_managed_write_limit(parameters: &Value) -> Result<()> {
+const EXTERNAL_FILE_WRITE_BYTES: usize = 1024 * 1024;
+
+fn enforce_external_write_limit(parameters: &Value) -> Result<()> {
     let content = string(parameters, "content")?;
-    let limit = nyxid_machine::managed::MANAGED_FILE_WRITE_BYTES;
+    let limit = EXTERNAL_FILE_WRITE_BYTES;
     if parameters["encoding"] == "base64" {
         anyhow::ensure!(
             content.len() <= limit.div_ceil(3) * 4 + 4,
-            "managed file write exceeds 1 MiB; write bounded chunks"
+            "external file write exceeds 1 MiB; write bounded chunks"
         );
         anyhow::ensure!(
             STANDARD.decode(content)?.len() <= limit,
-            "managed file write exceeds 1 MiB; write bounded chunks"
+            "external file write exceeds 1 MiB; write bounded chunks"
         );
     } else {
         anyhow::ensure!(
             content.len() <= limit,
-            "managed file write exceeds 1 MiB; write bounded chunks"
+            "external file write exceeds 1 MiB; write bounded chunks"
         );
     }
     Ok(())
@@ -2826,6 +2680,7 @@ fn execute_file(request: FileRequest) -> Result<Value> {
             p["offset"].as_u64().unwrap_or(0),
             p["limit"].as_u64().unwrap_or(4096) as usize,
             p["scrub_context"].as_u64().unwrap_or(0) as usize,
+            p["encoding"].as_str().unwrap_or("text"),
         ),
         Operation::WriteFile => {
             let content = string(p, "content")?;
@@ -3776,154 +3631,10 @@ mod authority_runtime_tests {
         assert!(runtime.desktop.session.lock().await.is_none());
         runtime.shutdown().await;
     }
-    fn managed_window(runtime: &Arc<Runtime>, duration_ms: i64) {
-        let id = || uuid::Uuid::new_v4().to_string();
-        let binding = nyxid_machine::managed::Binding {
-            node_id: runtime.node_id.clone(),
-            sandbox_uid: id(),
-            pod_uid: id(),
-            runtime_generation: 1,
-            credential_epoch: 1,
-            writer_fence: id(),
-            operation_id: id(),
-            delivery_id: id(),
-        };
-        runtime.bind_managed_runtime(&binding).unwrap();
-        let now = chrono::Utc::now().timestamp_millis();
-        let window = nyxid_machine::managed::SignedRuntimeWindow::sign(
-            nyxid_machine::managed::RuntimeWindow {
-                binding,
-                control_revision: 1,
-                run_not_after_ms: now + duration_ms,
-                issued_at_ms: now,
-            },
-            &[7; 32],
-        )
-        .unwrap();
-        runtime.apply_managed_window(&window, &[7; 32]).unwrap();
-    }
-
-    async fn wait_for_managed_cutoff(runtime: &Runtime) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while runtime.managed_window_live() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
 
     #[tokio::test]
-    async fn managed_exact_cancel_after_cutoff_still_checks_signature_and_replay() {
+    async fn exact_cancel_keeps_job_and_turn_targets_bounded() {
         let (_directory, runtime, a, _receiver) = fixture().await;
-        managed_window(&runtime, 1_000);
-        let job = uuid::Uuid::new_v4().to_string();
-        let started = runtime
-            .handle(
-                signed(
-                    &runtime,
-                    Operation::Exec,
-                    exec(&a, &job, true),
-                    Some(a.clone()),
-                ),
-                b"authority test",
-            )
-            .await;
-        assert!(started.get("error").is_none(), "{started}");
-        wait_for_managed_cutoff(&runtime).await;
-        let denied = runtime
-            .handle(
-                signed(
-                    &runtime,
-                    Operation::Exec,
-                    exec(&a, &uuid::Uuid::new_v4().to_string(), true),
-                    Some(a.clone()),
-                ),
-                b"authority test",
-            )
-            .await;
-        assert_eq!(denied["error"]["code"], 12421, "{denied}");
-        let request = signed(
-            &runtime,
-            Operation::CancelExact,
-            json!({"conversation_id":a.conversation_id,"turn_id":a.turn_id,"job_ids":[job]}),
-            None,
-        );
-        let cancelled = runtime.handle(request.clone(), b"authority test").await;
-        assert_eq!(cancelled, json!({"stopped":true}));
-        let replayed = runtime.handle(request.clone(), b"authority test").await;
-        assert_eq!(replayed["error"]["code"], 12401, "{replayed}");
-        let mut tampered = signed(
-            &runtime,
-            Operation::CancelExact,
-            request.parameters.clone(),
-            None,
-        );
-        tampered.parameters["job_ids"] = json!([uuid::Uuid::new_v4().to_string()]);
-        let denied = runtime.handle(tampered, b"authority test").await;
-        assert_eq!(denied["error"]["code"], 12401, "{denied}");
-        let mut stale = signed(&runtime, Operation::CancelExact, request.parameters, None);
-        stale.timestamp -= 120;
-        stale.signature = nyxid_machine::signing::sign(&stale, b"authority test");
-        let denied = runtime.handle(stale, b"authority test").await;
-        assert_eq!(denied["error"]["code"], 12401, "{denied}");
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn managed_exact_cancel_ack_survives_cutoff_while_socket_blocked() {
-        let (_directory, runtime, a, _receiver) = fixture().await;
-        managed_window(&runtime, 1_000);
-        let request = signed(
-            &runtime,
-            Operation::CancelExact,
-            json!({"conversation_id":a.conversation_id,"turn_id":a.turn_id,"job_ids":[]}),
-            None,
-        );
-        let revision = runtime
-            .control_revision(request.operation, &request.parameters)
-            .await;
-        let cancelled = runtime.handle(request.clone(), b"authority test").await;
-        assert_eq!(cancelled, json!({"stopped":true}));
-        assert!(runtime.managed_window_live());
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        sender
-            .send(crate::node::ws_client::NodeWsMessage::Text(
-                "occupied".into(),
-            ))
-            .await
-            .unwrap();
-        let active = runtime.clone();
-        let sending = tokio::spawn(async move {
-            active
-                .send_result(
-                    &sender,
-                    &request.request_id,
-                    request.operation,
-                    revision,
-                    &request.parameters,
-                    cancelled,
-                )
-                .await;
-        });
-        tokio::task::yield_now().await;
-        assert!(!sending.is_finished());
-        wait_for_managed_cutoff(&runtime).await;
-        receiver.recv().await.unwrap();
-        sending.await.unwrap();
-        let crate::node::ws_client::NodeWsMessage::Text(message) = receiver.recv().await.unwrap()
-        else {
-            panic!("expected cancellation result");
-        };
-        let result: Value = serde_json::from_str(&message).unwrap();
-        assert_eq!(result["result"], json!({"stopped":true}));
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn managed_exact_cancel_keeps_job_and_turn_targets_bounded() {
-        let (_directory, runtime, a, _receiver) = fixture().await;
-        managed_window(&runtime, 30_000);
         let scopes = [
             cancellation::Scope {
                 conversation_id: a.conversation_id.clone(),
@@ -3997,82 +3708,6 @@ mod authority_runtime_tests {
         runtime.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn managed_signed_cutoff_cancels_real_job_without_wss_and_cannot_be_revived() {
-        let (_directory, runtime, a, _receiver) = fixture().await;
-        let id = || uuid::Uuid::new_v4().to_string();
-        let binding = nyxid_machine::managed::Binding {
-            node_id: runtime.node_id.clone(),
-            sandbox_uid: id(),
-            pod_uid: id(),
-            runtime_generation: 1,
-            credential_epoch: 1,
-            writer_fence: id(),
-            operation_id: id(),
-            delivery_id: id(),
-        };
-        runtime.bind_managed_runtime(&binding).unwrap();
-        let now = chrono::Utc::now().timestamp_millis();
-        let window = nyxid_machine::managed::SignedRuntimeWindow::sign(
-            nyxid_machine::managed::RuntimeWindow {
-                binding: binding.clone(),
-                control_revision: 1,
-                run_not_after_ms: now + 1_500,
-                issued_at_ms: now,
-            },
-            &[7; 32],
-        )
-        .unwrap();
-        runtime.apply_managed_window(&window, &[7; 32]).unwrap();
-        let job = id();
-        let response = runtime
-            .handle(
-                signed(
-                    &runtime,
-                    Operation::Exec,
-                    exec(&a, &job, true),
-                    Some(a.clone()),
-                ),
-                b"authority test",
-            )
-            .await;
-        assert!(response.get("error").is_none(), "{response}");
-        assert!(runtime.jobs.running(&job).await);
-        runtime.disconnect().await;
-        tokio::time::timeout(std::time::Duration::from_secs(6), async {
-            while runtime.jobs.running(&job).await {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(!runtime.managed_window_live());
-        let now = chrono::Utc::now().timestamp_millis();
-        let renewed = nyxid_machine::managed::SignedRuntimeWindow::sign(
-            nyxid_machine::managed::RuntimeWindow {
-                binding,
-                control_revision: 2,
-                run_not_after_ms: now + 60_000,
-                issued_at_ms: now,
-            },
-            &[7; 32],
-        )
-        .unwrap();
-        assert!(runtime.apply_managed_window(&renewed, &[7; 32]).is_err());
-        let restarted =
-            Runtime::new(&runtime.config, &runtime.node_id, &runtime.status_directory).unwrap();
-        restarted
-            .bind_managed_runtime(&renewed.window.binding)
-            .unwrap();
-        assert!(restarted.apply_managed_window(&renewed, &[7; 32]).is_err());
-        let denied = runtime
-            .handle(
-                signed(&runtime, Operation::Exec, exec(&a, &id(), true), Some(a)),
-                b"authority test",
-            )
-            .await;
-        assert_eq!(denied["error"]["code"], 12421);
-    }
     #[tokio::test]
     async fn renewal_result_does_not_finish_foreground_lease_and_denials_keep_their_code() {
         let (_directory, runtime, a, _receiver) = fixture().await;
@@ -4285,5 +3920,250 @@ mod authority_runtime_tests {
                 .await["error"]["code"],
             12421
         );
+    }
+
+    #[tokio::test]
+    async fn read_file_text_paging_preserves_multibyte_utf8_across_page_boundary_and_base64_stays_exact()
+     {
+        let (root, runtime, mut authority, _receiver) = fixture().await;
+        let expected = format!("{}中tail", "a".repeat(4095));
+        assert_eq!(expected.len(), 4102);
+        std::fs::write(root.path().join("workspace/shift.txt"), expected.as_bytes()).unwrap();
+
+        let mut offset = 0u64;
+        let mut pages = Vec::new();
+        let mut offsets = Vec::new();
+        loop {
+            authority.lease_id = uuid::Uuid::new_v4().to_string();
+            let page = runtime
+                .handle(
+                    signed(
+                        &runtime,
+                        Operation::ReadFile,
+                        json!({
+                            "path": "shift.txt",
+                            "encoding": "text",
+                            "limit": 4096,
+                            "offset": offset,
+                            "conversation_id": authority.conversation_id,
+                            "turn_id": authority.turn_id,
+                        }),
+                        Some(authority.clone()),
+                    ),
+                    b"authority test",
+                )
+                .await;
+            assert!(page.get("error").is_none(), "{page}");
+            assert_eq!(page["encoding"], "text");
+            assert_eq!(page["size"], expected.len() as u64);
+            let next = page["offset"].as_u64().unwrap();
+            assert!(next > offset, "paging must advance: {page}");
+            offsets.push(next);
+            pages.push(page["content"].as_str().unwrap().to_owned());
+            offset = next;
+            if page["has_more"] != true {
+                break;
+            }
+            assert!(pages.len() < 10);
+        }
+        assert_eq!(offsets, vec![4095, 4102]);
+        assert_eq!(pages.concat(), expected);
+        assert_eq!(offset, expected.len() as u64);
+
+        let mut b64_offset = 0u64;
+        let mut b64_offsets = Vec::new();
+        let mut raw = Vec::new();
+        loop {
+            authority.lease_id = uuid::Uuid::new_v4().to_string();
+            let page = runtime
+                .handle(
+                    signed(
+                        &runtime,
+                        Operation::ReadFile,
+                        json!({
+                            "path": "shift.txt",
+                            "encoding": "base64",
+                            "limit": 4096,
+                            "offset": b64_offset,
+                            "conversation_id": authority.conversation_id,
+                            "turn_id": authority.turn_id,
+                        }),
+                        Some(authority.clone()),
+                    ),
+                    b"authority test",
+                )
+                .await;
+            assert!(page.get("error").is_none(), "{page}");
+            assert_eq!(page["encoding"], "base64");
+            let chunk = STANDARD.decode(page["content"].as_str().unwrap()).unwrap();
+            raw.extend_from_slice(&chunk);
+            let next = page["offset"].as_u64().unwrap();
+            b64_offsets.push(next);
+            b64_offset = next;
+            if page["has_more"] != true {
+                break;
+            }
+            assert!(b64_offsets.len() < 10);
+        }
+        assert_eq!(b64_offsets, vec![4096, 4102]);
+        assert_eq!(raw, expected.as_bytes());
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_file_text_paging_handles_small_limits_invalid_utf8_and_redaction() {
+        let (root, runtime, mut authority, _receiver) = fixture().await;
+        let read_all = |runtime: Arc<Runtime>,
+                        mut auth: nyxid_machine::authority::Authority,
+                        path: &'static str,
+                        limit: usize| async move {
+            let mut offset = 0u64;
+            let mut content = String::new();
+            let mut offsets = Vec::new();
+            loop {
+                auth.lease_id = uuid::Uuid::new_v4().to_string();
+                let page = runtime
+                    .handle(
+                        signed(
+                            &runtime,
+                            Operation::ReadFile,
+                            json!({
+                                "path": path,
+                                "encoding": "text",
+                                "limit": limit,
+                                "offset": offset,
+                                "conversation_id": auth.conversation_id,
+                                "turn_id": auth.turn_id,
+                            }),
+                            Some(auth.clone()),
+                        ),
+                        b"authority test",
+                    )
+                    .await;
+                assert!(page.get("error").is_none(), "{page}");
+                let next = page["offset"].as_u64().unwrap();
+                assert!(next > offset, "stalled on {path} limit={limit}: {page}");
+                offsets.push(next);
+                content.push_str(page["content"].as_str().unwrap());
+                offset = next;
+                if page["has_more"] != true {
+                    break;
+                }
+                assert!(offsets.len() < 64, "too many pages on {path}");
+            }
+            (content, offsets)
+        };
+
+        // 1. Small limits (1, 2, 3) smaller than multi-byte chars advance one complete char.
+        let small = "é中🌿a";
+        std::fs::write(root.path().join("workspace/small.txt"), small.as_bytes()).unwrap();
+        for limit in [1usize, 2, 3] {
+            let (content, offsets) =
+                read_all(runtime.clone(), authority.clone(), "small.txt", limit).await;
+            assert_eq!(content, small, "limit={limit}");
+            assert_eq!(
+                *offsets.last().unwrap(),
+                small.len() as u64,
+                "limit={limit}"
+            );
+        }
+
+        // 2. Multi-page CJK log reproduces source identically.
+        let big_log = "交接日志条目-中🌿\n".repeat(450);
+        assert!(big_log.len() > 10_000);
+        std::fs::write(root.path().join("workspace/log.txt"), big_log.as_bytes()).unwrap();
+        let (content, offsets) =
+            read_all(runtime.clone(), authority.clone(), "log.txt", 4096).await;
+        assert_eq!(content, big_log);
+        assert_eq!(*offsets.last().unwrap(), big_log.len() as u64);
+
+        // 3. Genuinely invalid UTF-8 bytes keep lossy decoding without corrupting valid splits.
+        let mut invalid = vec![0xFF];
+        invalid.extend(std::iter::repeat_n(b'a', 4094));
+        invalid.extend_from_slice("中".as_bytes());
+        invalid.extend_from_slice(&[0xC3, b'x', 0xE4, 0xB8, b'y', 0xED, 0xA0, 0x80]);
+        std::fs::write(root.path().join("workspace/invalid.bin"), &invalid).unwrap();
+        let (content, offsets) =
+            read_all(runtime.clone(), authority.clone(), "invalid.bin", 4096).await;
+        assert_eq!(offsets, vec![4095, invalid.len() as u64]);
+        assert_eq!(content, String::from_utf8_lossy(&invalid));
+
+        // 4. Redaction still scrubs secrets immediately after a limit=1 expanded emoji
+        //    and multibyte secrets straddling a page boundary.
+        runtime
+            .redactor
+            .lock()
+            .await
+            .register("TOP_SECRET_VALUE")
+            .unwrap();
+        runtime.redactor.lock().await.register("秘密").unwrap();
+        std::fs::write(
+            root.path().join("workspace/secret_small.txt"),
+            "🌿TOP_SECRET_VALUE".as_bytes(),
+        )
+        .unwrap();
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let p1 = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::ReadFile,
+                    json!({
+                        "path": "secret_small.txt",
+                        "encoding": "text",
+                        "limit": 1,
+                        "offset": 0,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(p1["content"], "🌿");
+        assert_eq!(p1["offset"], 4);
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let p2 = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::ReadFile,
+                    json!({
+                        "path": "secret_small.txt",
+                        "encoding": "text",
+                        "limit": 1,
+                        "offset": 4,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(p2["content"], "[redacted]");
+        assert!(!p2.to_string().contains("TOP_SECRET"));
+
+        let boundary_secret = format!("{}秘密tail", "a".repeat(4095));
+        std::fs::write(
+            root.path().join("workspace/secret_boundary.txt"),
+            boundary_secret.as_bytes(),
+        )
+        .unwrap();
+        let (redacted_content, redacted_offsets) = read_all(
+            runtime.clone(),
+            authority.clone(),
+            "secret_boundary.txt",
+            4096,
+        )
+        .await;
+        assert_eq!(redacted_offsets, vec![4095, boundary_secret.len() as u64]);
+        assert_eq!(
+            redacted_content,
+            format!("{}[redacted]tail", "a".repeat(4095))
+        );
+
+        runtime.shutdown().await;
     }
 }
