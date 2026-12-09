@@ -28,6 +28,7 @@ import { getAuthEpoch } from "../../lib/auth/authEpoch";
 import { getFrontendUrl } from "../../lib/env";
 import { automationTimezoneSchema } from "./automationContracts";
 import { deviceTimezone } from "./automationTime";
+import { AUTOMATION_SETTINGS } from "./AutomationUI";
 
 const preferencesApi = createAutomationPreferencesApi(requestJson);
 
@@ -91,6 +92,9 @@ function AutomationPreferencesForm({
       await client.cancelQueries({ queryKey, exact: true });
       if (getAuthEpoch() !== epoch) return;
       client.setQueryData(queryKey, result);
+      client.setQueryData([...AUTOMATION_SETTINGS, epoch], {
+        timezone: result.timezone,
+      });
       setTimezone(undefined);
       setBudgets({});
       setLeaveAfterSave(true);

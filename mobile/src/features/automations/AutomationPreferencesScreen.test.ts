@@ -47,3 +47,18 @@ test("a refused save keeps the draft and discard guard", async () => {
   );
   screen.harness.unmount();
 });
+test("saved timezone updates the creation defaults for the same account epoch", async () => {
+  const screen = setupAutomationPreferences();
+  screen.field("Automation timezone", "Asia/Singapore");
+  screen.save();
+  await screen.settle();
+  assert(
+    screen.cacheWrites.some(
+      ({ key, value }) =>
+        JSON.stringify(key) ===
+          JSON.stringify(["workspace", "automations", "settings", 1]) &&
+        (value as { timezone?: string }).timezone === "Asia/Singapore",
+    ),
+  );
+  screen.harness.unmount();
+});
