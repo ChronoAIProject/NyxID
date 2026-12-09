@@ -306,7 +306,11 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
      document.title='Ticket 44 assigned';
      send({kanban:'drop',x:Math.round(e.clientX),y:Math.round(e.clientY),parent:card.parentElement.id});
     });
-    window.addEventListener('load',()=>{
+    function emitReady(){
+     if(outerWidth<innerWidth||outerHeight<innerHeight||outerWidth<=0||outerHeight<=0){
+      setTimeout(emitReady,10);
+      return;
+     }
      const uiX=(outerWidth-innerWidth)/2,uiY=outerHeight-innerHeight-uiX;
      const cardRect=card.getBoundingClientRect(),assignedRect=assigned.getBoundingClientRect();
      send({
@@ -317,7 +321,8 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
       edge_x:Math.round(screenX+uiX+assignedRect.left+8),
       to_y:Math.round(screenY+uiY+assignedRect.top+assignedRect.height/2)
      });
-    });
+    }
+    window.addEventListener('load',emitReady);
    </script>`);
    return;
   }
@@ -914,7 +919,13 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
    const dragged=await call('desktop_input',{session_id:session,viewer_id:'test-owner',revision:takeRev,tool:'drag',arguments:dragArgs});
    assert.equal(dragged.accepted,true,`kanban round ${round} desktop_input: ${JSON.stringify(dragged)}`);
   }
-  await waitFor(()=>siteEvents.slice(before).some(e=>e.kanban==='dragend'&&e.round===round),`kanban round ${round} dragend`,15000);
+  try{
+   await waitFor(()=>siteEvents.slice(before).some(e=>e.kanban==='dragend'&&e.round===round),`kanban round ${round} dragend`,15000);
+  }catch(error){
+   const recorded=siteEvents.slice(before).filter(e=>e.round===round&&e.kanban!=='ready');
+   console.error(`Kanban round ${round} timeout:`,JSON.stringify({drag_args:dragArgs,ready,events:recorded}));
+   throw new Error(`${error.message}; drag_args=${JSON.stringify(dragArgs)}; events=${JSON.stringify(recorded)}`);
+  }
   const roundEvents=siteEvents.slice(before).filter(e=>e.round===round&&e.kanban!=='ready');
   const names=roundEvents.map(e=>e.kanban);
   const end=roundEvents.find(e=>e.kanban==='dragend');

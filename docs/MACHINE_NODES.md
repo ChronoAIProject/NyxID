@@ -718,12 +718,16 @@ logging to a website and then hand back the control to nyxbot".
     in-process X11 capture on Linux and ScreenCaptureKit on macOS (the same
     Screen Recording permission). Linux owner input uses a separate XTest
     connection; macOS uses a separate human cua session. Linux owner `drag`
-    input presses at the start point, sends paced interpolated pointer motions
-    across the path with destination settle motions and a pre-release dwell
-    (total duration bounded to 240–500 ms so Chromium's X11 drag-and-drop loop
-    completes `dragenter`/`dragover`/`drop` without stalling input), and
-    releases the held button even if controller authority changes or a stop
-    cancels the drag mid-flight.
+    input moves to the start point, guards against Chromium's 500 ms X11
+    double-click window (waiting only the remainder of 550 ms in bounded
+    authority-checked slices if the immediately preceding press on the same
+    button was within 16 px so `dragstart` is not suppressed as `detail=2`),
+    presses, sends paced interpolated pointer motions across the path with two
+    target settle motions (≥60 ms each) and a pre-release dwell (≥80 ms; active
+    drag pacing bounded to 380–500 ms so Chromium's X11 drag-and-drop loop
+    completes `dragenter`/`dragover`/`drop` even under CPU pressure without
+    stalling input), and releases the held button even if controller authority
+    changes or a stop cancels the drag mid-flight.
   - Capture runs at 30 Hz with changed 64-pixel tile detection, merging dirty
     tiles into a JPEG rectangle. Idle screens send no frames. Each rectangle
     identifies its base sequence; missed frames request a fresh complete frame.
