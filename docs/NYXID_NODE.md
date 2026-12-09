@@ -922,7 +922,7 @@ reads the server release from public config and provides the complete, pinned
 use the setup page command to pin the deployed server release. See
 [container upgrades](MACHINE_NODES.md#rollout-and-container-upgrades) before updating. Persist both `/workspace` and `/var/lib/nyxid-machine`; without
 `NYXID_NODE_TOKEN` the first boot prints a pairing code in its logs. It contains
-Chromium, Xvfb, Openbox, git, curl, Python, Node.js, ripgrep and build tools.
+Chromium, Pan-CJK and color emoji fonts (`fonts-noto-cjk`, `fonts-noto-color-emoji`), Xvfb, Openbox, git, curl, Python, Node.js, ripgrep and build tools.
 The supervisor drops privileges: shell/file tools use `agent`, while Chromium
 and cua use `browser`. The browser profile is private; X authentication is
 unavailable to `agent`. Chromium retains its renderer sandbox through user and
