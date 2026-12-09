@@ -692,7 +692,10 @@ logging to a website and then hand back the control to nyxbot".
     **Take control** available after that wait clears, so an incomplete
     hand-back can be recovered after its lease expires.
     Input resumes only after an explicit takeover request and an owner-control
-    state.
+    state. An agent state with controls disabled or a newly accepted takeover
+    clears the control error notice and its overlay. Clearing that notice does
+    not grant input permission. Connection and frame failures keep their
+    **Reconnect** overlay.
   - **Stop** stops the agent's turn (existing Stop).
 
 **Agent asks for the owner (handoff)**

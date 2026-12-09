@@ -102,10 +102,16 @@ it("a rejected Hand-back note remains correctable without replacing the socket",
   expect(inputs(socket)).toEqual([]);
 
   socket.message({ type: "state", controller: "agent", controls: false });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+  socket.message({ type: "state", controller: "owner", controls: true });
+  fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
+  expect(inputs(socket)).toEqual([]);
   expect(screen.getByRole("button", { name: "Take control" })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: "Take control" }));
   socket.message({ type: "state", controller: "owner", controls: true });
   expect(screen.getByLabelText("Hand-back note")).toHaveValue("");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
   expect(inputs(socket)).toHaveLength(1);
   expect(Socket.instances).toHaveLength(1);
@@ -116,6 +122,7 @@ it.each([false, true])("an incomplete server hand-back remains recoverable after
   await handBack();
   socket.message({ type: "error", message: "The control change could not finish. Refresh the panel and try again; the agent remains paused during an incomplete takeover." });
   socket.message({ type: "state", controller: "returning", controls: false });
+  expect(screen.getByRole("alert")).toHaveTextContent("The control change could not finish");
   act(() => vi.advanceTimersByTime(50000));
   if (reconnect) {
     const oldSocket = socket;
@@ -138,6 +145,8 @@ it.each([false, true])("an incomplete server hand-back remains recoverable after
   fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
   expect(inputs(socket)).toEqual([]);
   socket.message({ type: "state", controller: "owner", controls: true });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
   fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
   expect(inputs(socket)).toHaveLength(1);
   await handBack();
@@ -146,4 +155,30 @@ it.each([false, true])("an incomplete server hand-back remains recoverable after
   fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
   expect(inputs(socket)).toHaveLength(1);
   expect(Socket.instances).toHaveLength(reconnect ? 2 : 1);
+});
+
+it.each(["close", "error"] as const)("keeps the Reconnect overlay after a socket %s despite a control recovery", async (failure) => {
+  const socket = setup();
+  await handBack();
+  socket.message({ type: "error", message: "Hand-back note is too long" });
+  act(() => {
+    if (failure === "close") {
+      socket.readyState = 3;
+      socket.onclose?.();
+    } else {
+      socket.onerror?.();
+    }
+  });
+  const message = failure === "close"
+    ? "Desktop disconnected. Reconnect to continue."
+    : "Desktop unavailable. Check that the machine is online and computer permissions are enabled.";
+  socket.message({ type: "state", controller: "agent", controls: false });
+  expect(screen.getByRole("alert")).toHaveTextContent(message);
+  expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+  if (failure === "error") {
+    fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+    socket.message({ type: "state", controller: "owner", controls: true });
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+  }
 });

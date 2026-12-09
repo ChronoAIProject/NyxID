@@ -171,7 +171,9 @@ export function MachineDesktopPanel({
   }, [cancelPendingMove]);
   const [controller, setController] = useState("agent");
   const [action, setAction] = useState("");
-  const [error, setError] = useState<string>();
+  const [connectionError, setConnectionError] = useState<string>();
+  const [controlError, setControlError] = useState<string>();
+  const error = connectionError ?? controlError;
   const [stalled, setStalled] = useState(false);
   useEffect(() => {
     if (connected) return;
@@ -232,7 +234,8 @@ export function MachineDesktopPanel({
     const target = canvas.current;
     setConnected(false);
     updateControls(false);
-    setError(undefined);
+    setConnectionError(undefined);
+    setControlError(undefined);
     setStalled(false);
     const ws = new WebSocket(
       desktopUrl(nodeId, conversationId, display, contextId),
@@ -349,7 +352,7 @@ export function MachineDesktopPanel({
           })
           .catch(() => {
             if (!disposed) {
-              setError("The desktop frame could not be displayed.");
+              setConnectionError("The desktop frame could not be displayed.");
               refresh();
             }
           })
@@ -368,7 +371,8 @@ export function MachineDesktopPanel({
             sequence.current = 0n;
             setConnected(true);
             updateControls(false);
-            setError(undefined);
+            setConnectionError(undefined);
+            setControlError(undefined);
           }
           if (message.type === "state" || message.type === "connected") {
             if (message.controller !== "agent") {
@@ -379,6 +383,9 @@ export function MachineDesktopPanel({
             if (message.type === "state") {
               const allowed = controlIntent.current && !returningControl.current &&
                 message.controls === true && message.controller === "owner";
+              if (allowed || (message.controller === "agent" && message.controls === false)) {
+                setControlError(undefined);
+              }
               if (allowed) updateControls(true);
               else if (granted.current || (returningControl.current && message.controls === false)) {
                 updateControls(false);
@@ -396,14 +403,14 @@ export function MachineDesktopPanel({
             updateControls(false);
             returningControl.current = awaitingHandBack;
             if (awaitingHandBack) setHandBack("failed");
-            setError(
+            setControlError(
               typeof message.message === "string"
                 ? message.message
                 : "Desktop unavailable",
             );
           }
         } catch {
-          setError("The desktop connection returned an invalid message.");
+          setConnectionError("The desktop connection returned an invalid message.");
         }
       }
     };
@@ -411,12 +418,12 @@ export function MachineDesktopPanel({
       if (!disposed) {
         setConnected(false);
         updateControls(false);
-        setError("Desktop disconnected. Reconnect to continue.");
+        setConnectionError("Desktop disconnected. Reconnect to continue.");
       }
     };
     ws.onerror = () => {
       if (!disposed)
-        setError(
+        setConnectionError(
           "Desktop unavailable. Check that the machine is online and computer permissions are enabled.",
         );
     };
