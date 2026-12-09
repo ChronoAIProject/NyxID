@@ -358,6 +358,7 @@ pub async fn retire_full_access_confirmations(
     let sweep_time = bson::DateTime::now();
     let ordinary = doc! {
         "kind": "action", "decider": "user", "status": "pending",
+        "machine_context": bson::Bson::Null,
         "confirmation.reason": {"$nin":["org_connection","delegation"]},
         "tool_name": {"$ne": super::zoho_lark_transfer::chat::TOOL},
         "confirmation.mandatory": {"$ne": bson::to_bson(&crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive).expect("closed confirmation kind")},
@@ -2887,7 +2888,20 @@ pub async fn request_machine_context(
         "source": "human_machine_settings"
     });
     let encoded = bson::to_bson(&action).map_err(|_| not_found())?;
-    let (row, _) = request_tracked_with_machine_context(
+    // Graphical machine-context requests are independently initiated from
+    // Machines Settings; do not adopt the home thread's latest inbox turn or
+    // bind to an unrelated active voice/automation turn.
+    let app_origin = RequestOrigin {
+        initiating_input_id: None,
+        meta_contexts: Vec::new(),
+        invocation_id: None,
+        creation_turn_id: None,
+        requested_turn_id: None,
+        voice_request_id: None,
+        trigger_run_id: None,
+        routing: Some(crate::models::assistant_acknowledgement::CardRouting::NotInvolved),
+    };
+    let (row, _) = request_tracked_with_origin(
         db,
         chat,
         Request {
@@ -2900,6 +2914,9 @@ pub async fn request_machine_context(
         },
         Some(action),
         None,
+        None,
+        Some(&app_origin),
+        super::approval_service::ApprovalOptions::default(),
     )
     .await?;
     Ok(db
@@ -2980,6 +2997,30 @@ async fn request_tracked_with_options(
     confirmation: Option<crate::models::assistant_acknowledgement::ActionConfirmation>,
     automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
 ) -> AppResult<(AssistantAcknowledgement, bool)> {
+    request_tracked_with_origin(
+        db,
+        chat,
+        request,
+        machine_context,
+        confirmation,
+        automation_update,
+        None,
+        chat.approval_options(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_tracked_with_origin(
+    db: &Database,
+    chat: &ChatAuthority,
+    request: Request<'_>,
+    machine_context: Option<crate::models::machine_access::HumanContextAction>,
+    confirmation: Option<crate::models::assistant_acknowledgement::ActionConfirmation>,
+    automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
+    origin: Option<&RequestOrigin>,
+    approval: super::approval_service::ApprovalOptions,
+) -> AppResult<(AssistantAcknowledgement, bool)> {
     expire(db, &chat.user_id, &chat.conversation_id).await?;
     let candidate = prepare_request_candidate(
         db,
@@ -2993,6 +3034,7 @@ async fn request_tracked_with_options(
     let (audit_db, audit_chat) = (db.clone(), chat.clone());
     let db = db.clone();
     let chat = chat.clone();
+    let origin = origin.cloned();
     let mut session = db.client().start_session().await?;
     let (row, created, binding) = session
         .start_transaction()
@@ -3001,8 +3043,8 @@ async fn request_tracked_with_options(
                 &db,
                 &chat,
                 &candidate,
-                None,
-                chat.approval_options(),
+                origin.as_ref(),
+                approval,
                 session,
             ))
             .await;
@@ -3212,10 +3254,22 @@ async fn prepare_request_candidate(
         },
         org_maintain_revision: 0,
         activity_execution: None,
-        automation_work: chat.automation_work.clone(),
-        execution_task: super::execution_permission_dispatch::tasks::child(chat),
+        automation_work: if machine_context.is_some() {
+            None
+        } else {
+            chat.automation_work.clone()
+        },
+        execution_task: if machine_context.is_some() {
+            None
+        } else {
+            super::execution_permission_dispatch::tasks::child(chat)
+        },
         connect_own: None,
-        activity_id: super::machine_activity_service::activity_id(),
+        activity_id: if machine_context.is_some() {
+            None
+        } else {
+            super::machine_activity_service::activity_id()
+        },
         invocation_id: None,
         authored_skill: if request.tool == Some(super::assistant_agent_learning_review::TOOL) {
             request
@@ -3489,9 +3543,21 @@ async fn request_candidate_inner(
     "service_id": &row.service_id, "tool_name": &row.tool_name,
     "arguments_digest": &row.arguments_digest,
     "invocation_id": &row.invocation_id,
-    "decider": &row.decider, "routing": routing_bson(row.routing.as_ref()),
-    "$or": [pending_clause,
-        {"status": "denied", "requested_turn_id": &row.requested_turn_id}]};
+    "decider": &row.decider, "routing": routing_bson(row.routing.as_ref())};
+    if row.machine_context.is_some() {
+        // Explicit human machine-context requests reuse only a still-pending
+        // card; a denied or expired request can always be retried while
+        // selection is still required.
+        filter.extend(pending_clause);
+    } else {
+        filter.insert(
+            "$or",
+            bson::bson!([
+                pending_clause,
+                {"status": "denied", "requested_turn_id": &row.requested_turn_id}
+            ]),
+        );
+    }
     if row.meta_contexts.is_empty() {
         filter.insert("meta_contexts.0", doc! {"$exists":false});
     } else {
@@ -3861,6 +3927,7 @@ fn choose_reply(
 ) -> Option<AssistantAcknowledgement> {
     let mut matches = pending.into_iter().filter(|ack| {
         mandatory_confirmation(ack).is_none()
+            && ack.machine_context.is_none()
             && match code {
                 Some(code) => confirm_code(&ack.id) == code,
                 None => since.is_none_or(|since| ack.created_at > since),
@@ -4172,6 +4239,11 @@ pub(crate) async fn decide_in_session(
     if mandatory_confirmation(&row).is_some() && (voice.is_some() || by_nyxbot) {
         return Err(AppError::Forbidden(
             "Review the complete archive request on its owner card".into(),
+        ));
+    }
+    if row.machine_context.is_some() && (voice.is_some() || by_nyxbot) {
+        return Err(AppError::Forbidden(
+            "Review the machine workspace request on its owner card".into(),
         ));
     }
     if row.authored_skill.is_some() && (voice.is_some() || by_nyxbot) {
@@ -4590,6 +4662,66 @@ pub(crate) async fn decide_with_voice(
         .await
         .map_err(mutations::map_transaction_error)?;
     Ok(row)
+}
+
+/// Atomically approve a graphical machine-context owner card, mark it `used`,
+/// and apply its revision-fenced machine policy in one transaction so a failed
+/// apply never leaves the card marked allowed and `configure`'s card expiry
+/// never overwrites the approved card to `expired`.
+pub(crate) async fn decide_and_apply_machine_context(
+    db: &Database,
+    user: &str,
+    conversation: &str,
+    id: &str,
+    prepared: super::machine_access_service::PreparedConfigure,
+) -> AppResult<(
+    AssistantAcknowledgement,
+    crate::models::machine_access::Policy,
+)> {
+    let db = db.clone();
+    let user = user.to_owned();
+    let conversation = conversation.to_owned();
+    let id = id.to_owned();
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .and_run2(async move |session| {
+            let operation = Box::pin(async {
+                let mut row = decide_in_session(
+                    &db,
+                    session,
+                    &user,
+                    Some(&conversation),
+                    &id,
+                    true,
+                    Decider::User,
+                    None,
+                    None,
+                )
+                .await?;
+                let action = row.machine_context.clone().ok_or_else(not_found)?;
+                row.status = "used".into();
+                db.collection::<bson::Document>(ACKS)
+                    .update_one(
+                        doc! {"_id": &row.id, "user_id": &user, "conversation_id": &conversation},
+                        doc! {"$set": {"status": "used"}},
+                    )
+                    .session(&mut *session)
+                    .await?;
+                let policy = super::machine_access_service::configure_in_session(
+                    &db,
+                    session,
+                    &prepared,
+                    &action.selection,
+                )
+                .await?;
+                Ok((row, policy))
+            })
+            .await;
+            mutations::transaction_result(operation)
+        })
+        .await
+        .map_err(mutations::map_transaction_error)
 }
 
 #[path = "assistant_skill_notifications.rs"]

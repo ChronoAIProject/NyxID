@@ -928,13 +928,23 @@ pub async fn quarantine_login_in_session(
     Ok(())
 }
 
-pub async fn configure(
+pub(crate) struct PreparedConfigure {
+    editing: bool,
+    contexts: bool,
+    actor: String,
+    agent_id: String,
+    node_id: String,
+    node: Node,
+    profile: nyxid_machine::MachineProfile,
+}
+
+pub(crate) async fn prepare_configure(
     db: &Database,
     actor: &str,
     agent_id: &str,
     node_id: &str,
-    selection: Selection,
-) -> AppResult<Policy> {
+    selection: &Selection,
+) -> AppResult<PreparedConfigure> {
     let editing = super::feature_flag_service::personal_flag_enabled(db, actor, FLAG).await?;
     let contexts =
         super::feature_flag_service::personal_flag_enabled(db, actor, CONTEXT_FLAG).await?;
@@ -1014,65 +1024,209 @@ pub async fn configure(
     {
         return Err(refused());
     }
+    Ok(PreparedConfigure {
+        editing,
+        contexts,
+        actor: actor.to_owned(),
+        agent_id: agent_id.to_owned(),
+        node_id: node_id.to_owned(),
+        node,
+        profile,
+    })
+}
+
+pub(crate) async fn configure_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    prepared: &PreparedConfigure,
+    selection: &Selection,
+) -> AppResult<Policy> {
+    let mut agent = db
+        .collection::<AssistantAgent>(AGENTS)
+        .find_one(doc! {"_id": &prepared.agent_id, "destroyed_at": bson::Bson::Null})
+        .session(&mut *session)
+        .await?
+        .ok_or_else(refused)?;
+    Box::pin(super::org_agent_service::fence_maintenance(
+        db,
+        session,
+        &prepared.actor,
+        &agent,
+    ))
+    .await?;
+    if !super::org_service::resolve_owner_access(db, &prepared.actor, &prepared.node.user_id)
+        .await?
+        .can_write()
+    {
+        return Err(refused());
+    }
+    if prepared.actor != agent.user_id {
+        let fenced = db
+            .collection::<Document>(crate::models::user::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id": &agent.user_id, "is_active": true},
+                doc! {"$inc": {"agent_team_fence": 1}},
+            )
+            .session(&mut *session)
+            .await?;
+        if fenced.matched_count != 1 {
+            return Err(refused());
+        }
+    }
+    Box::pin(migrate_in_session(db, &mut agent, session)).await?;
+    let policy = agent.machine_access.as_mut().expect("migrated");
+    if policy.version != 2 {
+        return Err(AppError::MachineAuthorityUnsupported);
+    }
+    if policy.revision != selection.expected_revision {
+        return Err(AppError::Conflict(
+            "Machine access changed; reload before saving".into(),
+        ));
+    }
+    if !policy.assignments.contains_key(&prepared.node_id) && policy.assignments.len() >= 64 {
+        return Err(AppError::ValidationError(
+            "At most 64 new machine assignments".into(),
+        ));
+    }
+    let old = policy
+        .assignments
+        .get(&prepared.node_id)
+        .cloned()
+        .unwrap_or_else(|| {
+            selected_assignment(
+                &prepared.profile,
+                policy.revision,
+                prepared.editing,
+                prepared.contexts,
+            )
+        });
+    let mode = if let Some(requested) = selection.mode.as_deref() {
+        let choice = match requested {
+            "shared_legacy" => Choice::SharedLegacy,
+            "automatic" => Choice::Automatic,
+            _ => Choice::RequireSeparated,
+        };
+        match select_profile(&prepared.profile, Some(choice))
+            .map_err(|reason| AppError::ValidationError(selection_message(reason)))?
+        {
+            Mode::Separated => "separated",
+            Mode::SharedLegacy => "shared_legacy",
+        }
+    } else {
+        &old.mode
+    };
+    if mode == model::SELECTION_REQUIRED {
+        return Err(AppError::ValidationError(selection_message(
+            "machine_selection_required",
+        )));
+    }
+    if mode == "separated" && selection.saved_login_ids.is_none() {
+        return Err(AppError::ValidationError(
+            "Separate workspace and browser requires an explicit saved-login selection (empty is allowed)"
+                .into(),
+        ));
+    }
+    let reset = mode != old.mode || old.saved_login_ids != selection.saved_login_ids;
+    if reset {
+        db.collection::<Document>(model::CONTEXTS)
+            .update_many(
+                doc! {"agent_id": &prepared.agent_id, "node_id": &prepared.node_id},
+                doc! {"$set": {"mode": mode, "login_ids": []}, "$inc": {"generation": 1}},
+            )
+            .session(&mut *session)
+            .await?;
+    }
+    policy.revision = policy.revision.checked_add(1).ok_or_else(refused)?;
+    policy.assignments.insert(
+        prepared.node_id.clone(),
+        Assignment {
+            capabilities: selection.capabilities,
+            mode: mode.into(),
+            revision: policy.revision,
+            legacy: !prepared.profile.authority_v2(),
+            saved_login_ids: selection.saved_login_ids.clone(),
+        },
+    );
+    if !agent.machine_node_ids.contains(&prepared.node_id) {
+        agent.machine_node_ids.push(prepared.node_id.clone());
+    }
+    db.collection::<Document>(AGENTS)
+        .update_one(
+            doc! {"_id": &agent.id},
+            doc! {"$set": {
+                "machine_access": encode(&agent.machine_access)?,
+                "machine_node_ids": &agent.machine_node_ids
+            }},
+        )
+        .session(&mut *session)
+        .await?;
+    let next_revision = agent.machine_access.as_ref().expect("policy").revision;
+    Box::pin(enqueue(
+        db,
+        &agent.id,
+        &prepared.node_id,
+        next_revision,
+        session,
+    ))
+    .await?;
+    if reset {
+        mark_profile_reset(db, &agent.id, &prepared.node_id, next_revision, session).await?;
+    }
+    let rows: Vec<crate::models::assistant_conversation::AssistantConversation> = db
+        .collection(crate::models::assistant_conversation::COLLECTION_NAME)
+        .find(doc! {"agent_id": &agent.id})
+        .session(&mut *session)
+        .await?
+        .stream(&mut *session)
+        .try_collect()
+        .await?;
+    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    db.collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
+        .update_many(
+            doc! {
+                "conversation_id": {"$in": ids.clone()},
+                "status": {"$in": ["pending", "allowed"]},
+                "$or": [
+                    {"kind": "machine", "service_id": &prepared.node_id},
+                    {"tool_name": {"$regex": "^(nyx__machine_|nyxid__machine_)"}}
+                ]
+            },
+            doc! {"$set": {"status": "expired"}},
+        )
+        .session(&mut *session)
+        .await?;
+    super::assistant_notification_service::resolve_cards_in_session(
+        db,
+        session,
+        super::assistant_notification_service::CardScope::Conversations(&ids),
+        "superseded",
+    )
+    .await?;
+    Box::pin(super::assistant_team_service::sync_thread_authority(
+        db, &agent, &rows, session,
+    ))
+    .await?;
+    Ok(*agent.machine_access.expect("policy"))
+}
+
+pub async fn configure(
+    db: &Database,
+    actor: &str,
+    agent_id: &str,
+    node_id: &str,
+    selection: Selection,
+) -> AppResult<Policy> {
+    let prepared = prepare_configure(db, actor, agent_id, node_id, &selection).await?;
     let mut session = db.client().start_session().await?;
     let db = db.clone();
-    let agent_id = agent_id.to_owned();
-    let node_id = node_id.to_owned();
-    let actor = actor.to_owned();
-    session.start_transaction().and_run2(async move |session| {
-        let result=Box::pin(async {
-            let mut agent=db.collection::<AssistantAgent>(AGENTS).find_one(doc!{"_id":&agent_id,"destroyed_at":bson::Bson::Null})
-                .session(&mut *session).await?.ok_or_else(refused)?;
-            Box::pin(super::org_agent_service::fence_maintenance(&db,session,&actor,&agent)).await?;
-            if !super::org_service::resolve_owner_access(&db,&actor,&node.user_id).await?.can_write() {return Err(refused());}
-            if actor != agent.user_id {
-                let fenced = db.collection::<Document>(crate::models::user::COLLECTION_NAME).update_one(doc! {"_id": &agent.user_id, "is_active": true},doc! {"$inc": {"agent_team_fence":1}}).session(&mut *session).await?;
-                if fenced.matched_count != 1 {return Err(refused());}
-            }
-            Box::pin(migrate_in_session(&db,&mut agent,session)).await?;
-            let policy=agent.machine_access.as_mut().expect("migrated");
-            if policy.version != 2 { return Err(AppError::MachineAuthorityUnsupported); }
-            if policy.revision!=selection.expected_revision {return Err(AppError::Conflict("Machine access changed; reload before saving".into()));}
-            if !policy.assignments.contains_key(&node_id) && policy.assignments.len()>=64 {return Err(AppError::ValidationError("At most 64 new machine assignments".into()));}
-            let old = policy.assignments.get(&node_id).cloned().unwrap_or_else(|| selected_assignment(&profile, policy.revision, editing, contexts));
-            let mode = if let Some(requested) = selection.mode.as_deref() {
-                let choice = match requested {
-                    "shared_legacy" => Choice::SharedLegacy,
-                    "automatic" => Choice::Automatic,
-                    _ => Choice::RequireSeparated,
-                };
-                match select_profile(&profile, Some(choice)).map_err(|reason| AppError::ValidationError(selection_message(reason)))? {
-                    Mode::Separated => "separated",
-                    Mode::SharedLegacy => "shared_legacy",
-                }
-            } else { &old.mode };
-            if mode == model::SELECTION_REQUIRED {
-                return Err(AppError::ValidationError(selection_message("machine_selection_required")));
-            }
-            if mode == "separated" && selection.saved_login_ids.is_none() {
-                return Err(AppError::ValidationError("Separate workspace and browser requires an explicit saved-login selection (empty is allowed)".into()));
-            }
-            let reset = mode != old.mode || old.saved_login_ids != selection.saved_login_ids;
-            if reset {
-                db.collection::<Document>(model::CONTEXTS).update_many(doc!{"agent_id":&agent_id,"node_id":&node_id}, doc!{"$set":{"mode":mode,"login_ids":[]},"$inc":{"generation":1}}).session(&mut *session).await?;
-            }
-            policy.revision=policy.revision.checked_add(1).ok_or_else(refused)?;
-            policy.assignments.insert(node_id.clone(),Assignment {capabilities:selection.capabilities,mode:mode.into(),revision:policy.revision,legacy:!profile.authority_v2(),saved_login_ids:selection.saved_login_ids.clone()});
-            if !agent.machine_node_ids.contains(&node_id) {agent.machine_node_ids.push(node_id.clone());}
-            db.collection::<Document>(AGENTS).update_one(doc!{"_id":&agent.id},doc!{"$set":{
-                "machine_access":encode(&agent.machine_access)?,"machine_node_ids":&agent.machine_node_ids}}).session(&mut *session).await?;
-            Box::pin(enqueue(&db,&agent.id,&node_id,agent.machine_access.as_ref().expect("policy").revision,session)).await?;
-            if reset { mark_profile_reset(&db, &agent.id, &node_id, agent.machine_access.as_ref().expect("policy").revision, session).await?; }
-            let rows:Vec<crate::models::assistant_conversation::AssistantConversation>=db.collection(crate::models::assistant_conversation::COLLECTION_NAME)
-                .find(doc!{"agent_id":&agent.id}).session(&mut *session).await?.stream(&mut *session).try_collect().await?;
-            let ids:Vec<&str>=rows.iter().map(|r|r.id.as_str()).collect();
-            db.collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
-                .update_many(doc!{"conversation_id":{"$in":ids.clone()},"status":{"$in":["pending","allowed"]},"$or":[{"kind":"machine","service_id":&node_id},{"tool_name":{"$regex":"^(nyx__machine_|nyxid__machine_)"}}]},doc!{"$set":{"status":"expired"}}).session(&mut *session).await?;
-            super::assistant_notification_service::resolve_cards_in_session(&db,session,super::assistant_notification_service::CardScope::Conversations(&ids),"superseded").await?;
-            Box::pin(super::assistant_team_service::sync_thread_authority(&db,&agent,&rows,session)).await?;
-            Ok(*agent.machine_access.expect("policy"))
-        }).await; transactions::transaction_result(result)
-    }).await.map_err(transactions::map_transaction_error)
+    session
+        .start_transaction()
+        .and_run2(async move |session| {
+            let result = Box::pin(configure_in_session(&db, session, &prepared, &selection)).await;
+            transactions::transaction_result(result)
+        })
+        .await
+        .map_err(transactions::map_transaction_error)
 }
 
 /// Serialize grant writes and admission by writing the same agent row. Every

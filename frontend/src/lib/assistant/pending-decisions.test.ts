@@ -43,6 +43,20 @@ describe("human decisions", () => {
     }
     expect(select({ accessMode: "autopilot", acknowledgements: [{ ...card, tool_name: "nyx__archive_zoho_attachment_other", confirmation: { risk: "sensitive", reason: "policy" } }] })).toEqual([]);
   });
+  it("keeps a pending machine workspace owner card decidable in Full access", () => {
+    const card: NyxAgentAcknowledgement = {
+      ...ack,
+      tool_name: "nyxid__machine_capabilities",
+      summary: "Separate workspace and browser for NyxBot on docker-box.",
+      machine_context: { agent_id: "agent-1", node_id: "node-1", mode: "separated", expected_revision: 1 },
+    };
+    expect(select({ accessMode: "autopilot", acknowledgements: [card] })).toHaveLength(1);
+    expect(select({ accessMode: "autopilot", acknowledgements: [card], now: Date.parse(card.expires_at) })).toEqual([]);
+    for (const status of ["allowed", "used", "denied", "expired"] as const) {
+      expect(select({ accessMode: "autopilot", acknowledgements: [{ ...card, status }] })).toEqual([]);
+    }
+    expect(select({ accessMode: "autopilot", acknowledgements: [{ ...ack, tool_name: "nyxid__machine_capabilities" }] })).toEqual([]);
+  });
   it("keeps legacy proxy requests with missing status or unknown expiry reviewable", () => {
     expect(select({ acknowledgements: [], approvals: [{ ...approval, status: undefined, expires_at: "" }] })).toHaveLength(1);
     expect(select({ acknowledgements: [], approvals: [{ ...approval, expires_at: "2026-11-25T23:59:00Z" }] })).toEqual([]);
