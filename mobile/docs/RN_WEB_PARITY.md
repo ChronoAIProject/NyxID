@@ -219,7 +219,9 @@ allowances and optional usage history load independently of wallet readiness.
 Unavailable wallet data never becomes a zero balance. Billing records include
 the current bill and tax breakdown, paginated invoices, and recharge history.
 Usage history expands each service into its model, metric, layer, quantity and
-funding amounts. Purchase status comes from recharge history and the wallet
+funding amounts. Known billing layers use translated labels; unknown layers
+use a translated fallback while service and model identities stay unchanged.
+Purchase status comes from recharge history and the wallet
 balance comes from the wallet view. Recharge labels distinguish paid credits
 pending delivery, available credits, payment review, and reversed payments,
 following the [purchase lifecycle](../../docs/BILLING_UI_GLOSSARY.md#6-top-up-history-card).

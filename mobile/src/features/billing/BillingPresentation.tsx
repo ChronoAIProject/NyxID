@@ -6,6 +6,7 @@ import { formatCredits, formatExactCredits, formatQuantity } from "./credits";
 import type { BillingAllowance, BillingGrant, BillingWallet, serviceUsage } from "./billingContracts";
 import { balanceRows } from "./balanceSummary";
 import { billingMetricName } from "./billingMetric";
+import { billingLayerName } from "./billingLayer";
 
 /** Balance and included benefits as iOS groups: label on the left, value on the right. */
 export function BillingWalletCard({ wallet, grants, allowances, now }: { wallet?: BillingWallet | null; grants: BillingGrant[]; allowances: BillingAllowance[]; now: number;
@@ -68,7 +69,7 @@ export function BillingServiceCard({ service }: { service: ReturnType<typeof ser
           label={row.model ? `${row.model} · ${billingMetricName(row.metric)}` : billingMetricName(row.metric)}
           value={formatQuantity(row.quantity)}
           detail={[
-            row.layer.replaceAll("_", " "),
+            billingLayerName(row.layer),
             row.billable ? funding(translateApp("Estimated cost"), row.cost) : translateApp("Metering only"),
             row.billable ? funding(translateApp("Wallet"), row.wallet) : undefined,
             row.billable ? funding(translateApp("Included credits"), row.grants) : undefined,
