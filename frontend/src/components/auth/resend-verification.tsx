@@ -15,13 +15,19 @@ import {
   useAppForm,
 } from "@/components/ui/form";
 
-export function ResendVerification({
-  email,
-  fromMobile = false,
-}: {
+type ResendVerificationProps = {
   email?: string;
   fromMobile?: boolean;
-}) {
+};
+
+export function ResendVerification(props: ResendVerificationProps) {
+  return <ResendVerificationForm key={props.email ?? null} {...props} />;
+}
+
+function ResendVerificationForm({
+  email,
+  fromMobile = false,
+}: ResendVerificationProps) {
   useUiTranslation();
   const form = useAppForm({
     resolver: zodResolver(resendVerificationSchema),

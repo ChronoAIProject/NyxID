@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api-error";
 import { ResendVerification } from "./resend-verification";
@@ -87,3 +93,74 @@ it("accepts keyboard form submission when an address is requested", async () => 
     "Check your inbox",
   );
 });
+
+it("uses the current recipient after a same-user email refresh", async () => {
+  post.mockResolvedValue({ message: "accepted" });
+  const view = render(<ResendVerification email="before@example.test" />);
+  view.rerender(<ResendVerification email="after@example.test" />);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Resend verification email" }),
+  );
+  await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+  expect(post).toHaveBeenCalledWith("/auth/resend-verification", {
+    email: "after@example.test",
+    from_mobile: false,
+  });
+});
+
+it("clears completed feedback when the fixed recipient changes", async () => {
+  post.mockResolvedValue({ message: "accepted" });
+  const view = render(<ResendVerification email="before@example.test" />);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Resend verification email" }),
+  );
+  await screen.findByRole("status");
+  view.rerender(<ResendVerification email="after@example.test" />);
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
+it.each([false, true])(
+  "ignores a late response for the old fixed recipient (error: %s)",
+  async (failed) => {
+    let finish!: () => void;
+    post.mockReturnValueOnce(
+      new Promise<void>((resolve, reject) => {
+        finish = () =>
+          failed
+            ? reject(
+                new ApiError(429, {
+                  error: "rate_limited",
+                  error_code: 1005,
+                  message: "Please wait",
+                }),
+              )
+            : resolve();
+      }),
+    );
+    const view = render(<ResendVerification email="before@example.test" />);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Resend verification email" }),
+    );
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+    view.rerender(<ResendVerification email="after@example.test" />);
+    await act(async () => finish());
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", {
+          name: "Resend verification email",
+        }),
+      ).not.toBeDisabled(),
+    );
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    post.mockResolvedValue({ message: "accepted" });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Resend verification email" }),
+    );
+    await screen.findByRole("status");
+    expect(post).toHaveBeenLastCalledWith("/auth/resend-verification", {
+      email: "after@example.test",
+      from_mobile: false,
+    });
+  },
+);
