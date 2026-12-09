@@ -50,4 +50,12 @@ test('two-finger pan scrolls only after control; pinch changes local view only',
   assert.equal(r.canvas.style.width,'1600px');assert.equal(r.inputs().length,1,'pinch never sends computer input');
   r.window.nyxDesktop.clear(2);r.fire('touchstart',[r.touch(200,200)]);r.fire('touchend',[],[r.touch(200,200)]);
   assert.equal(r.inputs().length,1,'clear resets control gate and gesture');
+  r.canvas.width = 800; r.canvas.height = 600;
+  r.window.nyxDesktop.control(true, 1);
+  r.fire('touchstart',[r.touch(200,200)]);r.fire('touchend',[],[r.touch(200,200)]);
+  assert.equal(r.inputs().length,1,'a control injection from the previous connection is ignored');
+  r.window.nyxDesktop.control(true, 2);
+  r.fire('touchstart',[r.touch(200,200)]);r.fire('touchend',[],[r.touch(200,200)]);
+  assert.equal(r.inputs().length,2);
+  assert.equal(r.inputs().at(-1)?.generation,2);
 });

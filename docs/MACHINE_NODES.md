@@ -766,6 +766,24 @@ logging to a website and then hand back the control to nyxbot".
   - Desktop sessions start on demand (the panel opens, or the agent uses
     computer tools) and end when no viewer and no agent activity remain, after
     a short idle timeout.
+  - After an established viewer loses its connection, Web and React Native try
+    up to four viewing connections with jittered exponential backoff. Exhaustion
+    offers manual retry. An explicit authority or policy refusal ends automatic
+    recovery and shows the available reason. Closing the viewer or changing its
+    desktop target cancels pending recovery.
+  - A connection reveals the desktop and enables takeover only after its own
+    `connected` message and a drawn full frame. Both viewers request a full
+    frame on the same socket after 12 seconds without a first draw and use
+    recovery if another 12 seconds elapse. The recovery budget resets after the
+    first draw and 30 seconds of continuous status liveness. A static desktop
+    can keep watching with healthy status messages. Control requires a fresh
+    user request and the current relay's confirmation. Input of unknown
+    delivery status is discarded.
+  - React Native pauses attempts when NetInfo reports no network link, and resumes
+    with one attempt when connectivity returns to the focused foreground
+    viewer. Locking, backgrounding, leaving the page or changing accounts
+    clears pixels and input and cancels pending recovery. Foreground return
+    to the same page rechecks account, permission and renderer readiness.
   - Several owner tabs may watch; only one controller at a time.
   - Bandwidth and frame caps apply per session.
 - **Browser.** The machine container image includes Chromium, run as the
