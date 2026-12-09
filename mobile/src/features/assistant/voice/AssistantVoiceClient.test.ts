@@ -1658,6 +1658,37 @@ test("a provider disconnect during spoken End releases capture and observes the 
   assert.deepEqual(e.cancels, []);
 });
 
+for (const statusResult of ["stale", "failed"] as const) {
+  test(`a newer verified spoken End wins over a ${statusResult} status read`, async () => {
+    const e = setup();
+    await e.open("openai_live", "automatic");
+    const observed = deferred<VoiceSession>();
+    e.api.status = async () => observed.promise;
+    e.media.emit({
+      type: "error",
+      message: "provider closed",
+      providerDisconnected: true,
+    });
+    const ending = {
+      end_reason: "user_ended",
+      end_requested: true,
+      control_revision: 1,
+    } as const;
+    e.snapshot({ ...ending, state: "closing" });
+    if (statusResult === "stale") observed.resolve(session());
+    else observed.reject(new Error("status unavailable"));
+    await setImmediate();
+    assert.deepEqual(e.errors, []);
+    assert.deepEqual(e.controls, []);
+    assert.equal(e.media.input, false);
+    e.snapshot({ ...ending, state: "closed" });
+    await setImmediate();
+    assert.equal(e.count().closed, 1);
+    assert.equal(e.snapshots.at(-1)?.session.state, "closed");
+    assert.equal(e.client.pendingEnd, undefined);
+  });
+}
+
 test("an established provider failure still reports the connection error if the server call is active", async () => {
   const e = setup();
   await e.open("openai_live", "automatic");

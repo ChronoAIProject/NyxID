@@ -2199,6 +2199,15 @@ still-connecting calls end with a specific localized reason. In
 [AssistantVoiceClient.ts](../../mobile/src/features/assistant/voice/AssistantVoiceClient.ts),
 End is sent before media teardown. A dispatched start POST keeps its own deadline
 and is never aborted by local End; `closeLateStart` ends the exact late session.
+When native provider media closes, capture stops immediately. A verified
+`user_ended` closing snapshot enters an observe-only drain for that exact call;
+it does not send a second End. After a status read, the newest verified session
+generation and control revision win, including a control snapshot received while
+the read was pending or failed. A stale active response cannot replace a newer
+closing snapshot or turn it into a microphone failure. A verified terminal
+snapshot releases the media and restores the ordinary composer. A provider
+failure with no verified End still follows the existing error/End recovery path.
+
 Owned-session recovery re-sends End when needed and polls that session with
 backoff while mounted and active, bounded to 45 seconds per recovery attempt.
 Owner-only active reads include optional `client_request_id`. If a start response

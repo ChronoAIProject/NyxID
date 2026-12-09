@@ -988,18 +988,19 @@ export class AssistantVoiceClient {
       if (
         next.id === current.id &&
         next.generation === current.generation &&
-        next.control_revision >= current.control_revision &&
-        isUserEnd(next)
+        next.control_revision >= current.control_revision
       ) {
-        // Native media can close before the server publishes the final
-        // snapshot. Observe the same End without issuing a second command.
         this.session = next;
-        this.closed = true;
-        this.endPromise = this.endRemote(next, true, false);
-        return;
       }
     } catch {
-      // No verified End arrived within the media failure recovery window.
+      // A newer control snapshot can still verify End while the GET fails.
+    }
+    if (this.closed) return;
+    if (isUserEnd(this.session)) {
+      // Preserve a newer control snapshot when the status GET is stale or fails.
+      this.closed = true;
+      this.endPromise = this.endRemote(this.session, true, false);
+      return;
     }
     this.fail(message);
   }
