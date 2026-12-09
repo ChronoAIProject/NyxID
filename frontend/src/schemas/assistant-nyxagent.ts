@@ -384,6 +384,12 @@ export const nyxAgentAcknowledgementSchema = z.object({
   activity_id: z.string().nullish(),
   authored_skill: z.object({ agent_id: z.string(), proposal_id: z.string(), revision: z.number(), skills_revision: z.number() }).nullish(),
   automation_update: nyxAgentAutomationUpdateReviewSchema.nullish(),
+  machine_context: z.object({
+    agent_id: z.string(),
+    node_id: z.string(),
+    mode: z.string().nullish(),
+    expected_revision: z.number().int(),
+  }).nullish(),
   continuation_owner: z.literal("server").nullish(),
   continuation_receipt_id: z.string().uuid().nullish(),
   trigger_run_id: z.string().nullable().optional(),

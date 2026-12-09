@@ -147,7 +147,8 @@ an explicit empty machine-login selection when the prior selection was inherited
 the UI states this before the request and points to the machine login editor after
 approval. Healthy separated access places the fully warned legacy switch behind
 an advanced disclosure; missing selection and unavailable support keep recovery
-visible. Mode changes still require the owner card.
+visible. Mode changes still require the owner card, including in Full access; a
+closed request can be retried while selection is still required.
 
 Capability saves parse and cache the server's returned machine options and reset
 the form to the accepted revision and values. A blocked draft names its machine
