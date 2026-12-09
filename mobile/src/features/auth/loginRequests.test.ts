@@ -62,6 +62,7 @@ function setup(sharedResolver?: typeof Resolver, renderManualModal = false) {
   let renderParams = false;
   let device: () => Promise<ReturnType<typeof preview>> = async () => preview();
   let agent: () => Promise<ReturnType<typeof preview>> = async () => preview();
+  let staging: ((kind: string) => Promise<ReturnType<typeof preview>>) | undefined;
   let decision: () => Promise<void> = async () => {};
   const api = {
     previewAuthDevice: async () => {
@@ -209,7 +210,7 @@ function setup(sharedResolver?: typeof Resolver, renderManualModal = false) {
       "../../lib/api/stagingPublicPreviewApi": {
         previewStagingRequest: async (_code: string, kind: string) => {
           calls.push("staging-preview");
-          return { ...preview(), ...await (kind === "device" ? device() : agent()), staging: kind, supports_grant_choice: false };
+          return { ...preview(), ...await (staging ? staging(kind) : kind === "device" ? device() : agent()), staging: kind, supports_grant_choice: false };
         },
         stagingPreviewCooldownMs: () => 0,
       },
@@ -364,6 +365,7 @@ function setup(sharedResolver?: typeof Resolver, renderManualModal = false) {
     setAgent(fn: typeof agent) {
       agent = fn;
     },
+    setStaging(fn: NonNullable<typeof staging>) { staging = fn; },
     setDecision(fn: typeof decision) {
       decision = fn;
     },
@@ -2575,5 +2577,48 @@ for (const kind of ["device", "agent-key"] as const) {
     await env.press("Continue to staging");
     assert.deepEqual(env.calls, ["staging-preview", "staging-preview"]);
     assert.deepEqual(env.decisionCodes, []);
+  });
+}
+
+test("manual staging code discards an earlier production scan pin", async (t) => {
+  const env = setup(); t.after(() => env.harness.unmount());
+  env.setDevice(async () => { throw missing("device"); });
+  env.setAgent(async () => { throw missing("agent-key"); });
+  env.setStaging(async () => preview());
+  env.mount("device", { user_code: "ABCDEFGH", production_scan: true });
+  await env.harness.settle();
+  assert.deepEqual(env.calls, ["device", "agent-key"]);
+  env.advance(750); env.field("JKMN-PQRS");
+  await env.press("Continue");
+  assert.deepEqual(env.calls, ["device", "agent-key", "device", "agent-key", "staging-preview"]);
+  assert.ok(env.nodes().some((node) => node.props.label === "Continue to staging"));
+});
+
+test("a different manually entered production code preserves cooldown after a staging scan", async (t) => {
+  const env = setup(); t.after(() => env.harness.unmount());
+  env.setDevice(async () => { throw missing("device"); });
+  env.setAgent(async () => { throw missing("agent-key"); });
+  env.mount("device", { user_code: "ABCDEFGH", staging_scan: true });
+  await env.harness.settle();
+  env.resolver.recordLoginPreviewFailure({ statusCode: 429, retryAfterMs: 5000 });
+  env.advance(750); env.field("JKMN-PQRS");
+  const before = env.calls.length;
+  await env.press("Continue");
+  assert.equal(env.calls.length, before, "manual production resolution cannot bypass its shared cooldown");
+});
+
+for (const kind of ["device", "agent-key"] as const) {
+  test(`Agent Key manual staging ${kind} handoff reuses its gated public preview`, async (t) => {
+    const source = setup(); const target = setup(source.resolver);
+    t.after(() => { source.harness.unmount(); target.harness.unmount(); });
+    source.setDevice(async () => { throw missing("device"); });
+    source.setAgent(async () => { throw missing("agent-key"); });
+    source.setStaging(async (candidate) => { if (candidate !== kind) throw missing(candidate); return preview(); });
+    source.mount("agent-key"); source.field("ABCDEFGH"); await source.press("Continue");
+    assert.ok(source.calls.some((call) => call.startsWith("navigate:DeviceLogin:")));
+    target.mount("device", { user_code: "ABCDEFGH", staging_scan: true, staging_kind: kind });
+    await target.harness.settle();
+    assert.deepEqual(target.calls, [], "receiving staging review consumes the environment-bound cache without another read");
+    assert.ok(target.nodes().some((node) => node.props.label === "Continue to staging"));
   });
 }

@@ -18,7 +18,7 @@ export async function checkStagingQrEligibility(): Promise<StagingQrEligibility>
     const profile = await mobileApi.getAccountProfile();
     if (generation !== authSessionGeneration()) return "unavailable";
     if (!profile.is_active || !profile.email_verified || !profile.id ||
-      ("user_type" in profile && profile.user_type !== "person") ||
+      profile.user_type !== "person" ||
       !profile.capabilities?.enabled_features?.includes("auth:staging-qr-login")) return "ineligible";
     const result = z.object({ orgs: z.array(z.object({ id: z.string() })) })
       .parse(await mobileApi.getOrganizations(profile.id));

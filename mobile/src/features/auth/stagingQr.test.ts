@@ -61,7 +61,7 @@ test("staging gate requires a fresh enabled active person and immutable active C
     env.orgs(async () => orgs);
     assert.equal(await env.gate.checkStagingQrEligibility(), "ineligible");
   }
-  for (const bad of [{ ...profile, is_active: false }, { ...profile, email_verified: false }, { ...profile, user_type: "org" }, { ...profile, capabilities: { enabled_features: [] } }]) {
+  for (const bad of [{ ...profile, user_type: undefined }, { ...profile, is_active: false }, { ...profile, email_verified: false }, { ...profile, user_type: "org" }, { ...profile, capabilities: { enabled_features: [] } }]) {
     env.calls.length = 0; env.me(async () => bad);
     assert.equal(await env.gate.checkStagingQrEligibility(), "ineligible");
     assert.deepEqual(env.calls, ["profile"]);

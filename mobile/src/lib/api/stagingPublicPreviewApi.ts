@@ -38,12 +38,13 @@ export function createStagingPublicPreviewApi(transport: typeof fetch) {
         headers: { Accept: "application/json", "Content-Type": "application/json" },
         body: JSON.stringify({ user_code: normalized }), signal: controller.signal,
       }).catch((cause: unknown) => { throw networkApiError(cause); });
+      if (!response.body) throw buildApiError(null, response.status >= 400 ? response.status : 502, response.headers);
       const bytes = await readBoundedBytes(response.body, 16 * 1024);
       let payload: unknown;
       try { payload = JSON.parse(new TextDecoder().decode(bytes)); }
       catch { throw buildApiError(null, response.status >= 400 ? response.status : 502); }
       if (!response.ok) throw buildApiError(payload, response.status, response.headers);
-      const preview = kind === "device" ? parseAuthDevicePreview(payload) : agentKeyPreviewSchema.parse(payload);
+      const preview = kind === "device" ? parseAuthDevicePreview(payload) : agentKeyPreviewSchema.parse({ requested_profile: null, interval: 5, ...payload as object });
       return { ...preview, supports_grant_choice: false, staging: kind };
     } catch (error) {
       recordStagingFailure(error);

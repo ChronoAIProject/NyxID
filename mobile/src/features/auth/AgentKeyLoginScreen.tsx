@@ -381,7 +381,8 @@ export function AgentKeyLoginScreen({ navigation, route }: Props) {
         : await resolveLoginRequest(normalized, "agent-key", undefined, scannedEnvironment.current);
     if (current !== generation.current) return;
     if (result.environment === "staging") {
-      navigation.navigate("DeviceLogin", { user_code: normalized, staging_scan: true, staging_kind: result.kind });
+      if (handoffLoginRequest(normalized, result))
+        navigation.navigate("DeviceLogin", { user_code: normalized, staging_scan: true, staging_kind: result.kind });
     } else if (flow !== "device" && result.kind === "device") {
       if (handoffLoginRequest(normalized, result))
         navigation.navigate("DeviceLogin", { user_code: normalized, production_scan: true });

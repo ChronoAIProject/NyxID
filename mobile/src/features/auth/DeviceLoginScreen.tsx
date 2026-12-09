@@ -689,9 +689,10 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
   }, []);
 
   const runPreview = useCallback(
-    async (candidate: string, automatic = false, environment: "production" | "staging" | "unpinned" = productionScan ? "production" : "unpinned"): Promise<boolean> => {
+    async (candidate: string, automatic = false, environment: "production" | "staging" | "unpinned" = "unpinned"): Promise<boolean> => {
       if (!automatic) setLinkedPreview(null);
-      if (environment !== "staging" && !stagingScan && (automatic ? previewCooldownMs() > 0 : cooldown.coolingDown)) return false;
+      const staging = environment === "staging";
+      if (!staging && (automatic ? previewCooldownMs() > 0 : cooldown.coolingDown)) return false;
       if (actionBusy.current || !claimAction()) {
         setErrorMessage(() => (translateApp("Please wait a moment before trying again.")));
         return false;
@@ -701,8 +702,6 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
       setErrorMessage(null);
       const current = generation.current;
       const normalized = normalizeAuthDeviceUserCode(candidate);
-      const staging = stagingScan && normalized !== null &&
-        normalized === normalizeAuthDeviceUserCode(route.params?.user_code ?? "");
       try {
         const result = await resolveLoginRequest(candidate, staging ? route.params?.staging_kind ?? "device" : "device",
           undefined, staging ? "staging" : environment);
@@ -756,23 +755,24 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
         return;
       }
       setLinkedPreview(null);
-      void runPreview(linkedPreview.code, true);
+      void runPreview(linkedPreview.code, true, stagingScan ? "staging" : productionScan ? "production" : "unpinned");
     };
     run();
     return () => clearTimeout(timer);
-  }, [linkedPreview, runPreview]);
+  }, [linkedPreview, runPreview, stagingScan, productionScan]);
 
   const handleScannedCode = (
     normalized: string,
     kind: "device" | "agent-key" | "staging-device" | "staging-agent-key",
     environment: "production" | "staging" | "unpinned" = "unpinned",
   ) => {
-    if (kind === "staging-device" || kind === "staging-agent-key" || (stagingScan && kind === "device")) {
+    const staging = environment === "staging" || kind === "staging-device" || kind === "staging-agent-key";
+    if (staging || (stagingScan && kind === "device")) {
       setIsScanning(false);
       navigation.setParams({
         user_code: normalized,
-        staging_scan: environment === "staging" || kind === "staging-device" || kind === "staging-agent-key" ? true : undefined,
-        staging_kind: kind === "staging-agent-key" ? "agent-key" : "device",
+        staging_scan: staging ? true : undefined,
+        staging_kind: staging ? kind === "staging-agent-key" ? "agent-key" : "device" : undefined,
         production_scan: environment === "production" ? true : undefined,
         start_scanner: undefined,
       });
@@ -793,7 +793,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
   };
 
   const handleManualSubmit = async () => {
-    const accepted = await runPreview(userCode);
+    const accepted = await runPreview(userCode, false, "unpinned");
     if (!accepted) return;
     setManualEntryVisible(false);
     setIsScanning(false);
@@ -1112,7 +1112,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
                 maxLength={11}
                 returnKeyType="done"
                 onSubmitEditing={() => {
-                  void runPreview(userCode);
+                  void runPreview(userCode, false, "unpinned");
                 }}
                 selectionColor={colors.primary}
                 placeholder={"ABCD-EFGH"}
@@ -1134,7 +1134,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
                     ? translateApp("Checking request...")
                     : translateApp("Continue")
                 }
-                onPress={() => void runPreview(userCode)}
+                onPress={() => void runPreview(userCode, false, "unpinned")}
                 disabled={
                   isPending ||
                   cooldown.coolingDown ||

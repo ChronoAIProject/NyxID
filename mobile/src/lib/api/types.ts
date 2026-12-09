@@ -120,6 +120,7 @@ export type SubmitDecisionOptions = {
 };
 
 export type AccountProfile = {
+  user_type?: string;
   capabilities?: { enabled_features?: string[] };
   id: string;
   email: string;

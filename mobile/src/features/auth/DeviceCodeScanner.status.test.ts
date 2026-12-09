@@ -25,7 +25,7 @@ function setup(granted: boolean, enabledFeatures: string[] = [], options: {
       profileReads++;
       return options.getAccountProfile
         ? options.getAccountProfile()
-        : { id: "person", is_active: true, email_verified: true, capabilities: { enabled_features: enabledFeatures } };
+        : { id: "person", user_type: "person", is_active: true, email_verified: true, capabilities: { enabled_features: enabledFeatures } };
     }, getOrganizations: async () => ({ orgs: [{ id: "52aa284c-b5b2-49bd-9d12-79f24772dbd7" }] }) } },
     "../../lib/api/baseUrl": { getApiBaseUrl: () => "https://api.nyxid.ai/api/v1" },
     "../../lib/auth/sessionStore": { authSessionGeneration: () => sessionGeneration },
