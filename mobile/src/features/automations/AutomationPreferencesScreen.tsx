@@ -1,8 +1,9 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Linking } from "react-native";
 import { useIsFocused } from "@react-navigation/native";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { SheetScreenProps } from "../../app/navigationTypes";
+import { useWorkspaceBack } from "../../app/WorkspaceHeader";
 import {
   SettingsGroup,
   SettingsPage,
@@ -76,6 +77,7 @@ function AutomationPreferencesForm({
   const [budgets, setBudgets] = useState<BudgetDraft>({});
   const [validationError, setValidationError] = useState<string>();
   const [browserError, setBrowserError] = useState(false);
+  const [leaveAfterSave, setLeaveAfterSave] = useState(false);
   const saving = useRef(false);
   const labels: Record<AutomationBudgetField, string> = {
     schedule_minimum_minutes: t("Minimum interval (minutes)"),
@@ -91,7 +93,7 @@ function AutomationPreferencesForm({
       client.setQueryData(queryKey, result);
       setTimezone(undefined);
       setBudgets({});
-      if (navigation.isFocused()) navigation.goBack();
+      setLeaveAfterSave(true);
     },
     onSettled: () => {
       saving.current = false;
@@ -111,6 +113,25 @@ function AutomationPreferencesForm({
     !preferences.isError &&
     !save.isPending &&
     (timezoneChanged || changedBudgets.length > 0);
+  const dirty = timezoneChanged || changedBudgets.length > 0;
+  useWorkspaceBack({
+    active: false,
+    defaultRole: "back",
+    onBack: navigation.goBack,
+    disabled: save.isPending,
+    discardOnClose: dirty
+      ? {
+          title: t("Discard changes?"),
+          message: t("Your unsaved changes will be lost."),
+        }
+      : undefined,
+  });
+  useEffect(() => {
+    if (!leaveAfterSave || save.isPending || dirty || getAuthEpoch() !== epoch)
+      return;
+    setLeaveAfterSave(false);
+    if (navigation.isFocused()) navigation.goBack();
+  }, [leaveAfterSave, save.isPending, dirty, epoch, navigation]);
 
   function submit() {
     if (!canSave || saving.current) return;
@@ -223,9 +244,7 @@ function AutomationPreferencesForm({
       <SettingsGroup
         title={t("Webhooks")}
         inset={false}
-        footer={t(
-          "Manage webhook secrets in Studio.",
-        )}
+        footer={t("Manage webhook secrets in Studio.")}
       >
         <SettingsRow
           label={t("Open Triggers in Studio")}

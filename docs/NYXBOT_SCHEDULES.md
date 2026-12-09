@@ -465,6 +465,9 @@ NyxBot asks. Web settings default the field from the browser.
 On iOS and Android, Settings → Automation preferences shows the owner timezone,
 minimum interval, and hourly and daily run budgets for NyxAgent accounts. A
 save sends the changed fields to the first-party owner settings endpoint.
+Dirty preference edits require confirmation before leaving the settings sheet;
+pending saves block dismissal. A successful save releases those guards before
+returning to Settings, while a failed save retains the draft.
 The timezone input suggests the device timezone when the owner has no saved
 timezone. Existing cron schedules keep their stored timezone. The same screen
 links to Studio Triggers for webhook secrets. Automations with an outbound
