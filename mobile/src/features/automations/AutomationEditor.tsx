@@ -38,6 +38,10 @@ import {
 import { AutomationEditorFields } from "./AutomationEditorFields";
 import { AutomationEditorCredentials } from "./AutomationEditorCredentials";
 import { useAutomationSchedulePreview } from "./useAutomationSchedulePreview";
+import {
+  isConfirmedCreateRefusal,
+  UNCERTAIN_AUTOMATION_CREATE,
+} from "./automationCreateOutcome";
 
 type EditorAgent = {
   id: string;
@@ -56,6 +60,7 @@ type EditorProps = {
   watchId?: string;
   onDismiss: () => void;
   onSaved: (automation: Automation) => void;
+  onCreateUncertain?: () => void;
 };
 
 /** The parent conditionally mounts one editor with the task it is editing. */
@@ -68,6 +73,7 @@ export function AutomationEditor({
   watchId,
   onDismiss,
   onSaved,
+  onCreateUncertain,
 }: EditorProps) {
   const { t } = useAppLanguage();
   const { colors } = useTheme();
@@ -86,6 +92,7 @@ export function AutomationEditor({
   const [saved, setSaved] = useState<{ row: Automation; secrets: Secret[] }>();
   const [revealed, setRevealed] = useState<string>();
   const [copied, setCopied] = useState<string>();
+  const [createUncertain, setCreateUncertain] = useState(false);
   const revisionChanged =
     !!openedRow && row?.updated_at !== openedRow.updated_at;
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial);
@@ -151,6 +158,12 @@ export function AutomationEditor({
   function dismiss() {
     if (saveFlight.current) return;
     Keyboard.dismiss();
+    if (createUncertain) {
+      sheet.close(() => {
+        if (sameAccount()) onCreateUncertain?.();
+      });
+      return;
+    }
     if (saved) {
       sheet.close(() => {
         if (sameAccount()) onSaved(saved.row);
@@ -198,6 +211,7 @@ export function AutomationEditor({
     )
       return;
     const controller = new AbortController();
+    let createDispatched = false;
     const request = {
       signal: controller.signal,
       expectedAccountId: scope.accountId,
@@ -210,6 +224,7 @@ export function AutomationEditor({
         ) {
           throw new Error(t("The automation editor is no longer active."));
         }
+        if (!openedRow) createDispatched = true;
       },
     };
     saveFlight.current = controller;
@@ -287,6 +302,11 @@ export function AutomationEditor({
         });
     } catch (cause) {
       if (!sameAccount()) return;
+      if (!openedRow && createDispatched && !isConfirmedCreateRefusal(cause)) {
+        committed.current = true;
+        setCreateUncertain(true);
+        return;
+      }
       if (cause instanceof AutomationEditorValidationError) {
         setError({ message: cause.message, field: cause.field });
         if (["start", "end", "maxRuns", "graceSeconds"].includes(cause.field))
@@ -353,7 +373,7 @@ export function AutomationEditor({
                   draft={draft}
                   change={change}
                   error={error}
-                  busy={busy}
+                  busy={busy || createUncertain}
                   openedRow={openedRow}
                   prefill={prefill}
                   advanced={advanced}
@@ -372,7 +392,15 @@ export function AutomationEditor({
                 { borderColor: colors.borderSoft, backgroundColor: colors.bg },
               ]}
             >
-              {saved ? (
+              {createUncertain ? (
+                <>
+                  <Notice message={t(UNCERTAIN_AUTOMATION_CREATE)} />
+                  <ActionButton
+                    label={t("Review automations")}
+                    onPress={dismiss}
+                  />
+                </>
+              ) : saved ? (
                 <ActionButton label={t("Done")} onPress={dismiss} />
               ) : (
                 <>

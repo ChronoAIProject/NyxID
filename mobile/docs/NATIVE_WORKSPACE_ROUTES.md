@@ -186,6 +186,11 @@ opens the native creation form. Details open the editor and expose Run now,
 Pause or Resume, and Delete. Run details offer cancellation when the server
 marks a run as cancellable. The editor supports schedule and webhook sources,
 delivery and overlap settings, and shows newly issued webhook secrets once.
+After a dispatched create has an uncertain outcome, the editor disables
+resubmission and returns to a refreshed task list for review. A confirmed
+validation or authorization refusal remains correctable. Lost one-time webhook
+credentials require rotation in Studio; the native client never repeats a create
+to recover them. The trigger API has no general create-idempotency contract.
 The server enforces owner and agent authority. Mutations refresh authoritative
 list, detail and history reads. A queued run only confirms admission. The run
 history shows its eventual outcome and links to its exact conversation. The

@@ -77,6 +77,7 @@ import {
   useAutomationRuntime,
   usePullRefresh,
 } from "./AutomationUI";
+import { UNCERTAIN_AUTOMATION_CREATE } from "./automationCreateOutcome";
 
 const STATUSES = ["all", "active", "disabled"] as const;
 const AGENTS_KEY = ["workspace", "agents", "list"] as const;
@@ -276,6 +277,7 @@ export function AutomationsScreen({
   }>();
   const accountId = getAuthAccountId();
   const [handledSetup, setHandledSetup] = useState<string>();
+  const [creationUncertain, setCreationUncertain] = useState(false);
   const setupId = route.params?.setupId;
   const setupPending = !!setupId && setupId !== handledSetup && !editor;
   const setup = useQuery({
@@ -344,13 +346,20 @@ export function AutomationsScreen({
       <PrimaryButton
         label={translateApp("Create automation")}
         disabled={
-          !runtime.active || !runtime.online || (setupPending && !setup.error)
+          !runtime.active ||
+          !runtime.online ||
+          (setupPending && !setup.error) ||
+          (creationUncertain && list.isFetching)
         }
         onPress={() => {
+          setCreationUncertain(false);
           setHandledSetup(setupId);
           setEditor({});
         }}
       />
+      {creationUncertain && (
+        <Notice message={translateApp(UNCERTAIN_AUTOMATION_CREATE)} />
+      )}
       {setupPending && setup.error && (
         <AutomationRetry
           error={setup.error}
@@ -367,6 +376,11 @@ export function AutomationsScreen({
           prefill={editor.prefill}
           watchId={editor.watchId}
           onDismiss={closeEditor}
+          onCreateUncertain={() => {
+            setCreationUncertain(true);
+            closeEditor();
+            void list.refetch();
+          }}
           onSaved={(automation) => {
             closeEditor();
             void client.invalidateQueries({ queryKey: AUTOMATIONS });

@@ -475,6 +475,22 @@ test("native creation opens the editor and the saved automation detail", () => {
   }
 });
 
+test("uncertain creation returns to refreshed history without claiming success", () => {
+  const env = setup("AutomationsScreen", { params: {} });
+  env.control("Create automation").props.onPress();
+  env.harness.flush();
+  env
+    .all()
+    .find((node) => node.type === "AutomationEditor")!
+    .props.onCreateUncertain();
+  env.harness.flush();
+  assert.equal(env.refetches(), 1);
+  assert.equal(env.routes.length, 0);
+  assert(!env.all().some((node) => node.type === "AutomationEditor"));
+  assert.match(env.text(), /Creation may have completed/);
+  env.harness.unmount();
+});
+
 test("native edit opens for the exact row and run now prevents duplicate in-flight requests", async () => {
   const env = setup("AutomationDetailScreen");
   try {
