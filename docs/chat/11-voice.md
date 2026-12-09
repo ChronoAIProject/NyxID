@@ -1078,7 +1078,8 @@ Only sealed authoritative input segments whose speech starts strictly after
 this boundary qualify: GPT-Live sideband input transcript, or xAI completed input
 transcription. Segments overlapping any assistant playback are discarded.
 Discard segments whose normalized text is contained in nearby assistant output,
-including an echoed “yes”: require
+including an echoed “yes”. Closed command equivalents follow
+[Restart, rejoin and durable End](#restart-rejoin-and-durable-end). Require
 `user.start_ms < output.end_ms + playback_lag_ms + 1500` and
 `user.end_ms > output.start_ms`. Temporal playback overlap always
 rejects input; containment alone cannot reject a reply matching older speech
@@ -1777,7 +1778,7 @@ socket; recovery performs best-effort close, uncertain settlement and a
 can acquire the person's single live slot.
 
 First-party calls also accept a short, explicit spoken End in English or
-Mandarin, including Traditional Chinese: for example “hang up”, “end this call”,
+Mandarin, including Traditional Chinese: for example “hang up”/“hangup”, “end this call”,
 “挂吧” or “掛斷電話”. The closed matcher preserves quotes, question marks and
 negations; discussion of hanging up is ordinary conversation. Only a sealed,
 complete, authoritative caller segment can request End. Assistant text, tool
@@ -1786,8 +1787,11 @@ This call control is separate from task Stop and the action-confirmation protoco
 in §11; the farewell delay is not a second confirmation turn.
 
 OpenAI spoken End uses the shared bounded echo guard: reject temporal playback
-overlap and nearby normalized partial-output matches, including Mandarin
-subphrases without spaces. Its window includes the observed playback lag plus
+overlap and nearby normalized partial-output matches. The guard reuses the
+matcher's closed command forms for `hangup`/`hang up` and Simplified/Traditional
+Mandarin equivalents, preserving English word boundaries and Mandarin subphrases
+without spaces. Negated, quoted and questioned commands remain ineligible for End.
+Its window includes the observed playback lag plus
 1,500 ms after output. Lag is sampled when the monotonic playback watermark
 advances, using that report's server timestamp; repeated/stale watermarks during
 silence do not extend old speech indefinitely. The comparison uses the existing

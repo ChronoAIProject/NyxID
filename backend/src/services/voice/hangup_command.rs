@@ -19,9 +19,9 @@ const CHINESE: &[&[&str]] = &[
 ];
 
 const ENGLISH: &[&[&str]] = &[
-    &["hang up"],
-    &["hang up the call"],
-    &["hang up now"],
+    &["hang up", "hangup"],
+    &["hang up the call", "hangup the call"],
+    &["hang up now", "hangup now"],
     &["end the call"],
     &["end this call"],
     &["disconnect the call"],

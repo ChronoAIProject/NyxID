@@ -25,7 +25,10 @@ pub(super) fn possible_echo(input: &Segment, output: &Segment, playback_lag_ms: 
         && input.end_ms > output.start_ms
         && (input.start_ms < playback_end_ms
             || (input.start_ms < playback_end_ms.saturating_add(1500)
-                && contains_speech(&output.text, &input.text)))
+                && (contains_speech(&output.text, &input.text)
+                    || super::hangup_command::forms(&input.text).is_some_and(|forms| {
+                        forms.iter().any(|form| contains_speech(&output.text, form))
+                    }))))
 }
 
 fn contains_speech(output: &str, input: &str) -> bool {

@@ -178,6 +178,8 @@ mod tests {
             "可以挂了",
             "结束通话。",
             "PLEASE hang up!",
+            "HANGUP",
+            "please hangup now",
             "End this call, please.",
         ] {
             assert!(is_hangup_command(text), "{text}");
@@ -201,6 +203,9 @@ mod tests {
             "挂",
             "cancel the task",
             "don't hang up",
+            "don't hangup",
+            "rehangup",
+            "hangup?",
             "Can you hang up?",
             "‘hang up’",
             "explain how to hang up",
@@ -235,6 +240,16 @@ mod tests {
         assert!(possible_echo(&candidate, [&nearby].into_iter(), 0));
         let old = segment(Speaker::Assistant, "挂吧。", 10, 100);
         assert!(!possible_echo(&candidate, [&old].into_iter(), 0));
+        for (reply, text) in [
+            ("Yesterday was fine.", "yes"),
+            ("Try to rehangup there.", "hang up"),
+            ("Try to rehang up there.", "HANGUP"),
+            ("hang upside down", "hang up"),
+        ] {
+            let output = segment(Speaker::Assistant, reply, 1000, 1500);
+            let input = segment(Speaker::User, text, 1700, 2200);
+            assert!(!possible_echo(&input, [&output].into_iter(), 0), "{reply}");
+        }
     }
 
     #[test]
@@ -248,6 +263,53 @@ mod tests {
             assert!(Hangup::from_speech(&input, Instant::now()).is_some());
             assert!(possible_echo(&input, [&output].into_iter(), 0), "{reply}");
         }
+    }
+
+    async fn assert_variant_echo_then_later_end(reply: &str, command: &str) {
+        let now = Instant::now();
+        let output = segment(Speaker::Assistant, reply, 1000, 1500);
+        let input = segment(Speaker::User, command, 1700, 2200);
+        assert!(possible_echo(&input, [&output].into_iter(), 0), "{reply}");
+        let boundary = segment(Speaker::User, command, 3000, 3200);
+        assert!(!possible_echo(&boundary, [&output].into_iter(), 0));
+        let later = segment(Speaker::User, command, 20_000, 21_000);
+        assert!(!possible_echo(&later, [&output].into_iter(), 0));
+        let hangup = Hangup::from_speech(&later, now).expect("later caller can end the call");
+        assert!(hangup.ready(std::iter::empty(), 0, now + Duration::from_secs(5)));
+        let (state, _, call) = super::super::tests::setup("variant_spoken_end").await;
+        let call = super::super::session::write(&state.db, &call, doc! {"state": "active"})
+            .await
+            .unwrap();
+        let closing = super::super::session::end_from_speech(&state.db, &call)
+            .await
+            .unwrap();
+        assert_eq!(
+            closing.state,
+            crate::models::assistant_voice_session::SessionState::Closing
+        );
+        assert!(closing.end_requested);
+        assert_eq!(closing.end_reason.as_deref(), Some("user_ended"));
+        state.db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_joined_word_echo_must_not_arm_end() {
+        assert_variant_echo_then_later_end("You can say HANGUP.", "hang up").await;
+    }
+
+    #[tokio::test]
+    async fn partial_spaced_word_echo_must_not_arm_end() {
+        assert_variant_echo_then_later_end("You can say hang up.", "HANGUP").await;
+    }
+
+    #[tokio::test]
+    async fn partial_traditional_echo_must_not_arm_end_from_simplified_input() {
+        assert_variant_echo_then_later_end("你可以說掛吧。", "挂吧").await;
+    }
+
+    #[tokio::test]
+    async fn partial_simplified_echo_must_not_arm_end_from_traditional_input() {
+        assert_variant_echo_then_later_end("你可以说挂吧。", "掛吧").await;
     }
 
     #[test]
