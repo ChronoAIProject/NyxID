@@ -1776,6 +1776,36 @@ socket; recovery performs best-effort close, uncertain settlement and a
 `close_unconfirmed` audit. An expired lease is recovered or closed before a new start
 can acquire the person's single live slot.
 
+First-party calls also accept a short, explicit spoken End in English or
+Mandarin, including Traditional Chinese: for example “hang up”, “end this call”,
+“挂吧” or “掛斷電話”. The closed matcher preserves quotes, question marks and
+negations; discussion of hanging up is ordinary conversation. Only a sealed,
+complete, authoritative caller segment can request End. Assistant text, tool
+output, browser captions, unfinished speech and Agent Key calls cannot do so.
+This call control is separate from task Stop and the action-confirmation protocol
+in §11; the farewell delay is not a second confirmation turn.
+
+OpenAI spoken End uses the shared bounded echo guard: reject temporal playback
+overlap and nearby normalized partial-output matches, including Mandarin
+subphrases without spaces. Its window includes the observed playback lag plus
+1,500 ms after output. Lag is sampled when the monotonic playback watermark
+advances, using that report's server timestamp; repeated/stale watermarks during
+silence do not extend old speech indefinitely. The comparison uses the existing
+bounded in-memory recent-output buffer and pending output checkpoints. A later
+real command outside that window remains eligible. These checks supplement AEC;
+they do not establish acoustic speaker identity. Grok retains its relay-owned
+input/echo acceptance gate before arming End.
+
+Once armed, NyxID stops admitting new voice delegations and waits for a complete
+post-command assistant utterance to reach the playback watermark, or at most
+five seconds. It then requests `closing` with `end_reason: user_ended` through
+the current session-generation/lease fence and the existing close/settlement
+lifecycle. Accepted background tasks and pending owner cards retain their
+independent lifetimes; spoken End never approves or cancels them. The provider
+is instructed to say one short farewell without tools, not to claim that it has
+already disconnected. Native provider-first closure follows the verified drain
+in [Voice link, startup and mobile lifecycle contracts](#voice-link-startup-and-mobile-lifecycle-contracts).
+
 The voice instruction names NyxBot as the owner's chief of staff and includes the
 selected specialist's bounded profile. Small talk may be answered directly; capability
 questions, current facts, owner data and actions are delegated to the NyxID turn bridge.

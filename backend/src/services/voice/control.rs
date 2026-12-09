@@ -53,14 +53,11 @@ impl Hangup {
 pub(super) fn possible_echo<'a>(
     input: &Segment,
     output: impl Iterator<Item = &'a Segment>,
+    playback_lag_ms: i64,
 ) -> bool {
-    output.into_iter().any(|segment| {
-        segment.speaker == Speaker::Assistant
-            && input.end_ms > segment.start_ms
-            && (input.start_ms < segment.end_ms
-                || (input.start_ms < segment.end_ms.saturating_add(1500)
-                    && super::confirmation::same_speech(&input.text, &segment.text)))
-    })
+    output
+        .into_iter()
+        .any(|segment| super::echo::possible_echo(input, segment, playback_lag_ms))
 }
 
 /// Match complete call commands. Preserve quotes and question marks so that
@@ -333,11 +330,35 @@ mod tests {
     fn suppresses_overlap_and_nearby_recaptured_output() {
         let candidate = segment(Speaker::User, "挂吧", 1700, 2200);
         let overlap = segment(Speaker::Assistant, "你还可以继续问我。", 1500, 2000);
-        assert!(possible_echo(&candidate, [&overlap].into_iter()));
+        assert!(possible_echo(&candidate, [&overlap].into_iter(), 0));
         let nearby = segment(Speaker::Assistant, "挂吧。", 1000, 1500);
-        assert!(possible_echo(&candidate, [&nearby].into_iter()));
+        assert!(possible_echo(&candidate, [&nearby].into_iter(), 0));
         let old = segment(Speaker::Assistant, "挂吧。", 10, 100);
-        assert!(!possible_echo(&candidate, [&old].into_iter()));
+        assert!(!possible_echo(&candidate, [&old].into_iter(), 0));
+    }
+
+    #[test]
+    fn suppresses_partial_hangup_recaptured_from_a_longer_reply() {
+        for (reply, command) in [
+            ("You can say hang up.", "hang up"),
+            ("你可以说挂吧。", "挂吧"),
+        ] {
+            let output = segment(Speaker::Assistant, reply, 1000, 1500);
+            let input = segment(Speaker::User, command, 1700, 2200);
+            assert!(Hangup::from_speech(&input, Instant::now()).is_some());
+            assert!(possible_echo(&input, [&output].into_iter(), 0), "{reply}");
+        }
+    }
+
+    #[test]
+    fn delayed_playback_suppresses_echo_without_blocking_a_later_real_command() {
+        let output = segment(Speaker::Assistant, "You can say hang up.", 1000, 1500);
+        let echo = segment(Speaker::User, "hang up", 4200, 4500);
+        assert!(possible_echo(&echo, [&output].into_iter(), 3000));
+        let later = segment(Speaker::User, "hang up", 20_000, 21_000);
+        assert!(!possible_echo(&later, [&output].into_iter(), 3000));
+        let boundary = segment(Speaker::User, "hang up", 6000, 6200);
+        assert!(!possible_echo(&boundary, [&output].into_iter(), 3000));
     }
 
     #[test]

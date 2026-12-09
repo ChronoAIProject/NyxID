@@ -572,6 +572,7 @@ struct Coordinator {
     admitted: HashSet<String>,
     readback: Option<Readback>,
     hangup: Option<Hangup>,
+    hangup_playback_lag: super::echo::PlaybackLag,
     owner_review_notices: HashSet<String>,
     announced: HashSet<String>,
     progress: super::progress::Coalescer,
@@ -609,6 +610,7 @@ impl Coordinator {
             admitted: HashSet::new(),
             readback: None,
             hangup: None,
+            hangup_playback_lag: Default::default(),
             owner_review_notices: HashSet::new(),
             announced: HashSet::new(),
             progress: Default::default(),
@@ -827,6 +829,7 @@ async fn active(
             _=tick.tick()=>{
                 c.responses.heartbeat(state).await?;
                 *call=session::refresh(&state.db,call).await?;
+                c.hangup_playback_lag.observe(call.playback_ms, (call.heartbeat_at - call.created_at).num_milliseconds());
                 if call.end_requested {return Ok(requested_end_reason(call))};
                 if Utc::now()>=call.deadline {return Ok("time_limit")};
                 if let Transport::Grok(grok) = socket { measured_usage(state, call, grok.measured_ms()).await?; }
@@ -1131,6 +1134,7 @@ async fn segment_ready(
         if !super::control::possible_echo(
             &segment,
             c.recent_output.iter().chain(c.checkpoints.values()),
+            c.hangup_playback_lag.milliseconds(),
         ) {
             c.hangup = Some(hangup);
             return Ok(());
