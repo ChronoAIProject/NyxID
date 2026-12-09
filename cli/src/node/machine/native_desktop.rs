@@ -144,9 +144,176 @@ fn rgb_from_bgra(
     Ok(rgb)
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(super) mod drag {
+    use anyhow::{Context, Result, bail};
+    use serde_json::Value;
+    use std::time::Duration;
+
+    const DEFAULT_DURATION_MS: u64 = 300;
+    const MIN_DURATION_MS: u64 = 240;
+    const MAX_DURATION_MS: u64 = 500;
+    const DEFAULT_TRAVEL_STEPS: usize = 14;
+    const MIN_TRAVEL_STEPS: usize = 8;
+    const MAX_TRAVEL_STEPS: usize = 32;
+    // Chromium's Aura/X11 drag loop updates its cached drop acceptance from
+    // renderer IPC asynchronously: arrival triggers dragenter, the first extra
+    // motion triggers dragover (which calls preventDefault), and the second
+    // extra motion reports the updated accepted operation via XdndStatus before
+    // ButtonRelease dispatches XdndDrop.
+    const TARGET_SETTLE_MOTIONS: usize = 2;
+    const MIN_STEP_DELAY_MS: u64 = 12;
+    const MIN_PRE_RELEASE_MS: u64 = 25;
+
+    pub fn parse_button(args: &Value) -> Result<u8> {
+        match args["button"].as_str().unwrap_or("left") {
+            "left" => Ok(1),
+            "middle" => Ok(2),
+            "right" => Ok(3),
+            _ => bail!("unsupported button"),
+        }
+    }
+
+    fn parse_coordinate(args: &Value, key: &str) -> Result<i16> {
+        let value = args[key]
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .with_context(|| format!("missing pointer {key}"))?;
+        let rounded = value.round();
+        anyhow::ensure!(
+            rounded >= f64::from(i16::MIN) && rounded <= f64::from(i16::MAX),
+            "pointer {key} out of range"
+        );
+        Ok(rounded as i16)
+    }
+
+    fn parse_u64(value: &Value) -> Option<u64> {
+        value.as_u64().or_else(|| {
+            value
+                .as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| n.round().min(u64::MAX as f64) as u64)
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct DragPlan {
+        pub button: u8,
+        pub from: (i16, i16),
+        pub to: (i16, i16),
+        pub travel_steps: usize,
+        pub target_settle_motions: usize,
+        pub step_delay: Duration,
+        pub pre_release_delay: Duration,
+    }
+
+    impl DragPlan {
+        pub fn from_args(args: &Value) -> Result<Self> {
+            let button = parse_button(args)?;
+            let from = (
+                parse_coordinate(args, "from_x")?,
+                parse_coordinate(args, "from_y")?,
+            );
+            let to = (
+                parse_coordinate(args, "to_x")?,
+                parse_coordinate(args, "to_y")?,
+            );
+            let travel_steps = parse_u64(&args["steps"]).map_or(DEFAULT_TRAVEL_STEPS, |n| {
+                usize::try_from(n)
+                    .unwrap_or(MAX_TRAVEL_STEPS)
+                    .clamp(MIN_TRAVEL_STEPS, MAX_TRAVEL_STEPS)
+            });
+            let total_ms = parse_u64(&args["duration_ms"])
+                .unwrap_or(DEFAULT_DURATION_MS)
+                .clamp(MIN_DURATION_MS, MAX_DURATION_MS);
+            let held_motions = travel_steps + TARGET_SETTLE_MOTIONS;
+            let motion_budget_ms = total_ms.saturating_sub(MIN_PRE_RELEASE_MS);
+            let step_ms = (motion_budget_ms / held_motions as u64).max(MIN_STEP_DELAY_MS);
+            let pre_release_ms = step_ms.max(MIN_PRE_RELEASE_MS);
+            Ok(Self {
+                button,
+                from,
+                to,
+                travel_steps,
+                target_settle_motions: TARGET_SETTLE_MOTIONS,
+                step_delay: Duration::from_millis(step_ms),
+                pre_release_delay: Duration::from_millis(pre_release_ms),
+            })
+        }
+
+        pub fn held_motion_points(&self) -> Vec<(i16, i16)> {
+            let mut points = Vec::with_capacity(self.travel_steps + self.target_settle_motions);
+            let dx = f64::from(self.to.0) - f64::from(self.from.0);
+            let dy = f64::from(self.to.1) - f64::from(self.from.1);
+            for step in 1..=self.travel_steps {
+                let t = step as f64 / self.travel_steps as f64;
+                let x = (f64::from(self.from.0) + dx * t).round() as i16;
+                let y = (f64::from(self.from.1) + dy * t).round() as i16;
+                points.push((x, y));
+            }
+            for _ in 0..self.target_settle_motions {
+                points.push(self.to);
+            }
+            points
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum DragAction {
+        Move(i16, i16),
+        Press(u8),
+        Release(u8),
+        Sleep(Duration),
+    }
+
+    pub fn execute_drag(
+        plan: &DragPlan,
+        mut check_authority: impl FnMut() -> Result<()>,
+        mut perform: impl FnMut(DragAction) -> Result<()>,
+    ) -> Result<()> {
+        check_authority()?;
+        perform(DragAction::Move(plan.from.0, plan.from.1))?;
+        check_authority()?;
+        perform(DragAction::Press(plan.button))?;
+        let result = (|| -> Result<()> {
+            for (x, y) in plan.held_motion_points() {
+                perform(DragAction::Sleep(plan.step_delay))?;
+                check_authority()?;
+                perform(DragAction::Move(x, y))?;
+            }
+            perform(DragAction::Sleep(plan.pre_release_delay))?;
+            check_authority()?;
+            Ok(())
+        })();
+        // Release the pressed button even when takeover/stop cancels the drag
+        // mid-flight, so X11 never retains a stuck pointer button.
+        let release = perform(DragAction::Release(plan.button));
+        result?;
+        release
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::drag::{DragAction, DragPlan, execute_drag};
     use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn record_drag(args: &serde_json::Value) -> Result<Vec<DragAction>> {
+        let plan = DragPlan::from_args(args)?;
+        let mut events = Vec::new();
+        execute_drag(
+            &plan,
+            || Ok(()),
+            |action| {
+                events.push(action);
+                Ok(())
+            },
+        )?;
+        Ok(events)
+    }
+
     fn pixels() -> Pixels {
         Pixels {
             width: 128,
@@ -182,5 +349,245 @@ mod tests {
         assert_eq!(u16::from_be_bytes(delta[8..10].try_into().unwrap()), 64);
         assert_eq!(u16::from_be_bytes(delta[12..14].try_into().unwrap()), 64);
         assert!(encoder.encode(pixels(), 9, true).unwrap().is_some());
+    }
+
+    #[test]
+    fn drag_sequence_interpolates_held_motions_and_settles_on_target_before_release() {
+        let events = record_drag(&json!({
+            "from_x": 206.4,
+            "from_y": 123.2,
+            "to_x": 603.6,
+            "to_y": 189.4,
+            "button": "left",
+            "duration_ms": 420,
+            "count": 3
+        }))
+        .unwrap();
+
+        assert_eq!(events[0], DragAction::Move(206, 123));
+        assert_eq!(events[1], DragAction::Press(1));
+        assert_eq!(events.last().copied(), Some(DragAction::Release(1)));
+
+        let presses = events
+            .iter()
+            .filter(|e| matches!(e, DragAction::Press(_)))
+            .count();
+        let releases = events
+            .iter()
+            .filter(|e| matches!(e, DragAction::Release(_)))
+            .count();
+        assert_eq!(
+            (presses, releases),
+            (1, 1),
+            "drag must press and release once"
+        );
+
+        let held = &events[2..events.len() - 1];
+        let moves: Vec<(i16, i16)> = held
+            .iter()
+            .filter_map(|e| match *e {
+                DragAction::Move(x, y) => Some((x, y)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            moves.len() >= 16,
+            "expected interpolated travel plus target settle motions, got {moves:?}"
+        );
+        assert_ne!(
+            moves[0],
+            (604, 189),
+            "first held motion must not teleport directly to the destination"
+        );
+        assert!(
+            moves
+                .windows(2)
+                .all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 <= pair[1].1),
+            "held motions must advance monotonically toward the target: {moves:?}"
+        );
+        // The last three held motions land on the target so Chromium processes
+        // dragenter -> dragover -> XdndStatus even on a narrow dragover-only drop zone.
+        assert_eq!(
+            &moves[moves.len() - 3..],
+            &[(604, 189), (604, 189), (604, 189)]
+        );
+
+        let total_sleep: Duration = held
+            .iter()
+            .filter_map(|e| match *e {
+                DragAction::Sleep(d) => Some(d),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            total_sleep >= Duration::from_millis(220) && total_sleep <= Duration::from_millis(520),
+            "drag pacing {total_sleep:?} must be within Chromium/responsiveness bounds"
+        );
+        assert!(
+            matches!(held.last(), Some(DragAction::Sleep(d)) if *d >= Duration::from_millis(25)),
+            "expected pre-release settle pause before ButtonRelease, got {:?}",
+            held.last()
+        );
+    }
+
+    #[test]
+    fn drag_duration_clamps_fast_flicks_and_long_holds_and_validates_inputs() {
+        for fast in [
+            json!({"from_x": 10, "from_y": 20, "to_x": 210, "to_y": 120, "duration_ms": 0}),
+            json!({"from_x": 10, "from_y": 20, "to_x": 210, "to_y": 120}),
+        ] {
+            let plan = DragPlan::from_args(&fast).unwrap();
+            assert!(plan.step_delay >= Duration::from_millis(12));
+            assert!(plan.pre_release_delay >= Duration::from_millis(25));
+            let events = record_drag(&fast).unwrap();
+            let total_sleep: Duration = events
+                .iter()
+                .filter_map(|e| match *e {
+                    DragAction::Sleep(d) => Some(d),
+                    _ => None,
+                })
+                .sum();
+            assert!(total_sleep >= Duration::from_millis(220), "{total_sleep:?}");
+        }
+
+        let slow = json!({
+            "from_x": 10,
+            "from_y": 20,
+            "to_x": 210,
+            "to_y": 120,
+            "button": "right",
+            "duration_ms": 10_000
+        });
+        let events = record_drag(&slow).unwrap();
+        assert_eq!(events[1], DragAction::Press(3));
+        assert_eq!(events.last().copied(), Some(DragAction::Release(3)));
+        let total_sleep: Duration = events
+            .iter()
+            .filter_map(|e| match *e {
+                DragAction::Sleep(d) => Some(d),
+                _ => None,
+            })
+            .sum();
+        assert!(total_sleep <= Duration::from_millis(520), "{total_sleep:?}");
+
+        let zero_distance = record_drag(&json!({
+            "from_x": 50,
+            "from_y": 60,
+            "to_x": 50,
+            "to_y": 60,
+            "button": "middle"
+        }))
+        .unwrap();
+        assert_eq!(zero_distance[0], DragAction::Move(50, 60));
+        assert_eq!(zero_distance[1], DragAction::Press(2));
+        assert_eq!(zero_distance.last().copied(), Some(DragAction::Release(2)));
+
+        assert!(DragPlan::from_args(&json!({"from_x": 1, "from_y": 2, "to_x": 3})).is_err());
+        assert!(
+            DragPlan::from_args(&json!({
+                "from_x": 1,
+                "from_y": 2,
+                "to_x": 3,
+                "to_y": 4,
+                "button": "side"
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn drag_cancellation_releases_held_button_without_completing_drop() {
+        let plan = DragPlan::from_args(&json!({
+            "from_x": 100,
+            "from_y": 100,
+            "to_x": 500,
+            "to_y": 200
+        }))
+        .unwrap();
+
+        // Cancel before press: no press and no stray release.
+        let mut before_press = Vec::new();
+        let err = execute_drag(
+            &plan,
+            || anyhow::bail!("desktop controller changed"),
+            |action| {
+                before_press.push(action);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("desktop controller changed"));
+        assert!(before_press.is_empty());
+
+        // Cancel mid-drag after press + 3 held moves: stop moving toward target,
+        // still emit ButtonRelease so X11 never retains a stuck button.
+        let mut mid_drag = Vec::new();
+        let mut checks = 0usize;
+        let err = execute_drag(
+            &plan,
+            || {
+                checks += 1;
+                if checks > 5 {
+                    anyhow::bail!("desktop controller changed");
+                }
+                Ok(())
+            },
+            |action| {
+                mid_drag.push(action);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("desktop controller changed"));
+        assert_eq!(mid_drag[0], DragAction::Move(100, 100));
+        assert_eq!(mid_drag[1], DragAction::Press(1));
+        assert_eq!(mid_drag.last().copied(), Some(DragAction::Release(1)));
+        assert!(
+            !mid_drag.contains(&DragAction::Move(500, 200)),
+            "cancelled drag must not continue to destination: {mid_drag:?}"
+        );
+
+        // Cancel after initial Move(from) but before ButtonPress: no Press, no stray Release.
+        let mut after_initial_move = Vec::new();
+        let mut checks = 0usize;
+        let err = execute_drag(
+            &plan,
+            || {
+                checks += 1;
+                if checks > 1 {
+                    anyhow::bail!("desktop controller changed");
+                }
+                Ok(())
+            },
+            |action| {
+                after_initial_move.push(action);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("desktop controller changed"));
+        assert_eq!(after_initial_move, vec![DragAction::Move(100, 100)]);
+
+        // Cancel during pre-release dwell: still releases held button and returns error.
+        let mut pre_release = Vec::new();
+        let mut checks = 0usize;
+        let total_checks_before_release = 2 + plan.held_motion_points().len();
+        let err = execute_drag(
+            &plan,
+            || {
+                checks += 1;
+                if checks > total_checks_before_release {
+                    anyhow::bail!("desktop controller changed");
+                }
+                Ok(())
+            },
+            |action| {
+                pre_release.push(action);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("desktop controller changed"));
+        assert_eq!(pre_release.last().copied(), Some(DragAction::Release(1)));
     }
 }
