@@ -766,7 +766,18 @@ logging to a website and then hand back the control to nyxbot".
     as metadata-only `input_error` events (`tool: ""`, `event: "input_error"`,
     `input_tool`, `reason`, optional `code` and `limit_bytes`, never typed text)
     so older web/mobile clients ignore them while current web viewers show a
-    non-blocking alert.
+    non-blocking alert. On Linux, `type_text` types a chunk directly through
+    XTest when every character is producible by levels 0/1 of the active X11
+    keyboard map; if any character is unmapped (such as CJK, emoji, or accented
+    characters), the node inserts the whole chunk (`<= 8,192` bytes) through a
+    dedicated X11 `CLIPBOARD` selection connection (`TARGETS`, `UTF8_STRING`,
+    `STRING`, `TEXT`), sends `Ctrl+V` with guaranteed `Control` release, waits
+    up to 10 seconds while polling controller authority until a text target is
+    delivered, then releases clipboard ownership and destroys the temporary
+    selection window so pasted bytes are not retained in the remote clipboard.
+    On timeout or clipboard refusal, ownership is released without falling back
+    to keystroke typing, and the node emits an `input_error` with reason
+    `paste_not_accepted`.
   - Capture runs at 30 Hz with changed 64-pixel tile detection, merging dirty
     tiles into a JPEG rectangle. Idle screens send no frames. Each rectangle
     identifies its base sequence; missed frames request a fresh complete frame.

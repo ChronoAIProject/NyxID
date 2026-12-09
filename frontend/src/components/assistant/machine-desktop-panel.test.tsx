@@ -843,6 +843,19 @@ it("surfaces node input refusal frames while in control without disconnecting th
         tool: "",
         event: "input_error",
         input_tool: "type_text",
+        reason: "paste_not_accepted",
+        code: 12407,
+      }),
+    }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(/did not accept pasted text/i);
+
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "type_text",
         reason: "input_refused",
       }),
     }),

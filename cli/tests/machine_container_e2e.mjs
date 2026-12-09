@@ -1126,6 +1126,15 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
    assert.fail(`remote textarea must receive full multi-chunk paste verbatim: got ${got.length} chars, expected ${pastePayload.length}; first difference at ${i}: got ${around(got)} expected ${around(pastePayload)}`);
   }
  }
+ // Short single non-ASCII owner `type_text` (IME-commit style) into the same textarea.
+ const shortPostsBefore=pastePosts.length;
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.x),y:Number(pasteReady.y),button:'left',count:1});
+ sendOwnerBinary(11,'hotkey',{keys:['CTRL','A']});
+ sendOwnerBinary(11,'press_key',{key:'BACKSPACE'});
+ sendOwnerBinary(11,'type_text',{text:'交接'});
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.submit_x),y:Number(pasteReady.submit_y),button:'left',count:1});
+ await waitFor(()=>pastePosts.length>shortPostsBefore,'owner short non-ASCII type_text submission received',15000);
+ assert.equal(pastePosts.at(-1),'交接','remote textarea must receive short non-ASCII type_text verbatim');
  const errorsBefore=frames.length;
  sendOwnerBinary(11,'type_text',{text:'z'.repeat(8193)});
  await waitFor(()=>frames.slice(errorsBefore).some(f=>{

@@ -390,6 +390,20 @@ describe("desktop paste chunking and limits", () => {
       cursor: { x: 0.5, y: 0.5 },
     });
 
+    const pasteNotAccepted = encodeKind11(id, {
+      tool: "",
+      event: "input_error",
+      input_tool: "type_text",
+      reason: "paste_not_accepted",
+      code: 12407,
+    });
+    expect(desktopInputError(pasteNotAccepted, id)).toEqual({
+      inputTool: "type_text",
+      reason: "paste_not_accepted",
+      limitBytes: undefined,
+      code: 12407,
+    });
+
     const unknownReason = encodeKind11(id, {
       tool: "",
       event: "input_error",

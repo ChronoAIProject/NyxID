@@ -44,6 +44,9 @@ pub(super) enum DesktopInputFailure {
     RedactorFull,
     #[error("owner input queue full")]
     QueueFull,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[error("remote desktop did not accept pasted text")]
+    PasteNotAccepted,
     #[error("owner input refused")]
     InputRefused,
 }
@@ -60,6 +63,7 @@ impl DesktopInputFailure {
             Self::FieldLimitExceeded => "field_limit_exceeded",
             Self::RedactorFull => "redactor_full",
             Self::QueueFull => "input_queue_full",
+            Self::PasteNotAccepted => "paste_not_accepted",
             Self::InputRefused => "input_refused",
         }
     }
@@ -84,6 +88,7 @@ impl DesktopInputFailure {
             Self::FieldLimitExceeded => "owner input field limit exceeded",
             Self::RedactorFull => "owner input redactor limit reached",
             Self::QueueFull => "owner input queue full",
+            Self::PasteNotAccepted => "remote desktop did not accept pasted text",
             Self::InputRefused => "owner input refused",
         }
     }
@@ -836,6 +841,7 @@ mod tests {
             let runtime = Runtime::new(
                 &Config {
                     computer: true,
+                    allow_root: true,
                     roots: vec![workspace],
                     ..Default::default()
                 },
@@ -1072,13 +1078,14 @@ mod tests {
 
     #[tokio::test]
     async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_text() {
-        let should_fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let fail_flag = should_fail.clone();
+        let fail_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let fail_flag = fail_mode.clone();
         let mut fixture = TestDesktopFixture::new(Arc::new(move |_tool, _args| {
-            if fail_flag.load(std::sync::atomic::Ordering::Acquire) {
-                bail!("simulated driver failure with secret-value-do-not-leak");
+            match fail_flag.load(std::sync::atomic::Ordering::Acquire) {
+                1 => bail!("simulated driver failure with secret-value-do-not-leak"),
+                2 => Err(DesktopInputFailure::PasteNotAccepted.into()),
+                _ => Ok(()),
             }
-            Ok(())
         }))
         .await;
 
@@ -1176,7 +1183,7 @@ mod tests {
         .await
         .expect("enter flushed owner_text");
 
-        should_fail.store(true, std::sync::atomic::Ordering::Release);
+        fail_mode.store(1, std::sync::atomic::Ordering::Release);
         let f7 = fixture.binary_input_frame(
             7,
             1,
@@ -1188,6 +1195,24 @@ mod tests {
         let err4 = fixture.recv_activity_json().await;
         assert_eq!(err4["reason"], "input_refused");
         assert!(!err4.to_string().contains("secret-value-do-not-leak"));
+
+        // 5. Clipboard paste timeout/rejection emits stable metadata-only paste_not_accepted.
+        fail_mode.store(2, std::sync::atomic::Ordering::Release);
+        let f8 = fixture.binary_input_frame(
+            8,
+            1,
+            "type_text",
+            json!({"text": "交接-secret-paste"}),
+            &fixture.secret,
+        );
+        fixture.runtime.binary(&f8).await;
+        let err5 = fixture.recv_activity_json().await;
+        assert_eq!(err5["tool"], "");
+        assert_eq!(err5["event"], "input_error");
+        assert_eq!(err5["input_tool"], "type_text");
+        assert_eq!(err5["reason"], "paste_not_accepted");
+        assert_eq!(err5["code"], 12407);
+        assert!(!err5.to_string().contains("交接-secret-paste"));
 
         fixture.runtime.shutdown().await;
     }
@@ -1316,6 +1341,7 @@ mod tests {
         let child = Runtime::new(
             &Config {
                 computer: true,
+                allow_root: true,
                 roots: vec![child_workspace],
                 ..Default::default()
             },
@@ -1445,7 +1471,7 @@ mod tests {
                 .redactor
                 .lock()
                 .await
-                .scrub(&format!("echo {full_text}")),
+                .redact(&format!("echo {full_text}")),
             "echo [redacted]"
         );
 

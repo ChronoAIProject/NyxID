@@ -228,6 +228,155 @@ pub(super) mod input {
 }
 
 #[cfg(any(target_os = "linux", test))]
+pub(super) mod clipboard {
+    use super::super::desktop::{DesktopInputFailure, OWNER_TYPE_TEXT_CHUNK_MAX_BYTES};
+    #[cfg(target_os = "linux")]
+    use std::time::Duration;
+
+    /// Maximum single-chunk payload accepted for X11 CLIPBOARD selection insertion.
+    /// Matches `OWNER_TYPE_TEXT_CHUNK_MAX_BYTES` so no INCR transfer is needed.
+    pub const MAX_CLIPBOARD_BYTES: usize = OWNER_TYPE_TEXT_CHUNK_MAX_BYTES;
+    #[cfg(target_os = "linux")]
+    pub const CLIPBOARD_DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+    #[cfg(target_os = "linux")]
+    pub const CLIPBOARD_POLL_SLICE: Duration = Duration::from_millis(5);
+
+    pub fn char_to_keysym(ch: char) -> Option<u32> {
+        match ch {
+            '\n' => Some(0xff0d),
+            '\t' => Some(0xff09),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => None,
+            c if (c as u32) <= 255 => Some(c as u32),
+            c => Some(0x0100_0000 | c as u32),
+        }
+    }
+
+    pub fn lookup_mappable_key(
+        ch: char,
+        keysyms: &[u32],
+        width: usize,
+        min_keycode: u8,
+    ) -> Option<(u8, bool)> {
+        if width == 0 {
+            return None;
+        }
+        let symbol = char_to_keysym(ch)?;
+        keysyms
+            .chunks_exact(width)
+            .enumerate()
+            .find_map(|(index, syms)| {
+                syms.iter()
+                    .take(2)
+                    .position(|s| *s == symbol)
+                    .and_then(|level| {
+                        min_keycode
+                            .checked_add(u8::try_from(index).ok()?)
+                            .map(|code| (code, level == 1))
+                    })
+            })
+    }
+
+    /// Return XTest `(keycode, shifted)` strokes when every character of `text`
+    /// is producible directly by levels 0/1 of the active X11 keyboard map.
+    /// Returns `None` if any character is unmapped so the caller inserts the
+    /// entire chunk via the X11 CLIPBOARD selection handshake instead.
+    pub fn plan_keymap_typing(
+        text: &str,
+        keysyms: &[u32],
+        width: usize,
+        min_keycode: u8,
+    ) -> Option<Vec<(u8, bool)>> {
+        let mut strokes = Vec::with_capacity(text.len());
+        for ch in text.chars() {
+            strokes.push(lookup_mappable_key(ch, keysyms, width, min_keycode)?);
+        }
+        Some(strokes)
+    }
+
+    /// Guard single-shot CLIPBOARD payloads against exceeding `MAX_CLIPBOARD_BYTES`
+    /// (so no INCR transfer is required).
+    pub fn check_payload_size(bytes: &[u8]) -> Result<(), DesktopInputFailure> {
+        if bytes.len() > MAX_CLIPBOARD_BYTES {
+            return Err(DesktopInputFailure::TextLimitExceeded);
+        }
+        Ok(())
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SelectionAtoms {
+        pub clipboard: u32,
+        pub targets: u32,
+        pub utf8_string: u32,
+        pub string: u32,
+        pub text: u32,
+        pub atom: u32,
+    }
+
+    impl SelectionAtoms {
+        pub fn advertised_targets(&self) -> [u32; 4] {
+            [self.targets, self.utf8_string, self.string, self.text]
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SelectionRequestInfo {
+        pub owner: u32,
+        pub requestor: u32,
+        pub selection: u32,
+        pub target: u32,
+        pub property: u32,
+        pub time: u32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum SelectionAction {
+        Ignore,
+        SendTargets { property: u32, targets: Vec<u32> },
+        SendText { property: u32, target_atom: u32 },
+        Refuse,
+    }
+
+    pub fn handle_selection_request(
+        atoms: &SelectionAtoms,
+        owner_window: u32,
+        request: SelectionRequestInfo,
+    ) -> SelectionAction {
+        if request.owner != owner_window {
+            return SelectionAction::Ignore;
+        }
+        if request.selection != atoms.clipboard {
+            return SelectionAction::Refuse;
+        }
+        // ICCCM 2.2: obsolete requestors may leave `property` as None (0),
+        // meaning the destination property name is `target`.
+        let property = if request.property == 0 {
+            request.target
+        } else {
+            request.property
+        };
+        if property == 0 {
+            return SelectionAction::Refuse;
+        }
+        if request.target == atoms.targets {
+            SelectionAction::SendTargets {
+                property,
+                targets: atoms.advertised_targets().to_vec(),
+            }
+        } else if request.target == atoms.utf8_string
+            || request.target == atoms.string
+            || request.target == atoms.text
+        {
+            SelectionAction::SendText {
+                property,
+                target_atom: request.target,
+            }
+        } else {
+            SelectionAction::Refuse
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 pub(super) mod drag {
     use anyhow::{Context, Result, bail};
     use serde_json::Value;
@@ -1038,6 +1187,126 @@ mod tests {
         assert_eq!(
             aborted_sleeps,
             vec![Duration::from_millis(25), Duration::from_millis(25)]
+        );
+    }
+
+    #[test]
+    fn keymap_typing_accepts_all_mappable_chunks_and_defers_unmapped_to_clipboard() {
+        use super::clipboard::plan_keymap_typing;
+
+        // Minimal 2-level keyboard map starting at min_keycode = 8:
+        // keycode 8: 'a' / 'A'
+        // keycode 9: 'b' / 'B'
+        // keycode 10: ' ' / ' '
+        // keycode 11: Return (0xff0d) / Return
+        // keycode 12: Tab (0xff09) / Tab
+        let keysyms = vec![
+            b'a' as u32,
+            b'A' as u32,
+            b'b' as u32,
+            b'B' as u32,
+            b' ' as u32,
+            b' ' as u32,
+            0xff0d,
+            0xff0d,
+            0xff09,
+            0xff09,
+        ];
+
+        assert_eq!(plan_keymap_typing("", &keysyms, 2, 8), Some(vec![]));
+        assert_eq!(
+            plan_keymap_typing("aB \n\t", &keysyms, 2, 8),
+            Some(vec![
+                (8, false),
+                (9, true),
+                (10, false),
+                (11, false),
+                (12, false),
+            ])
+        );
+        // Any non-ASCII, accented, unmapped ASCII, or control char sends the whole chunk to clipboard.
+        assert_eq!(plan_keymap_typing("ab交接", &keysyms, 2, 8), None);
+        assert_eq!(plan_keymap_typing("é", &keysyms, 2, 8), None);
+        assert_eq!(plan_keymap_typing("ab\r", &keysyms, 2, 8), None);
+        assert_eq!(plan_keymap_typing("abc", &keysyms, 2, 8), None);
+        assert_eq!(plan_keymap_typing("a", &keysyms, 0, 8), None);
+    }
+
+    #[test]
+    fn clipboard_selection_request_handles_targets_text_refusal_and_size_guard() {
+        use super::super::desktop::DesktopInputFailure;
+        use super::clipboard::{
+            MAX_CLIPBOARD_BYTES, SelectionAction, SelectionAtoms, SelectionRequestInfo,
+            check_payload_size, handle_selection_request,
+        };
+
+        let atoms = SelectionAtoms {
+            clipboard: 100,
+            targets: 101,
+            utf8_string: 102,
+            string: 103,
+            text: 104,
+            atom: 4,
+        };
+        let req = |owner: u32, selection: u32, target: u32, property: u32| SelectionRequestInfo {
+            owner,
+            requestor: 999,
+            selection,
+            target,
+            property,
+            time: 42,
+        };
+
+        // TARGETS returns all advertised target atoms.
+        assert_eq!(
+            handle_selection_request(&atoms, 50, req(50, atoms.clipboard, atoms.targets, 200)),
+            SelectionAction::SendTargets {
+                property: 200,
+                targets: vec![atoms.targets, atoms.utf8_string, atoms.string, atoms.text],
+            }
+        );
+
+        // UTF8_STRING, STRING, and TEXT are answered with the chunk bytes.
+        for target in [atoms.utf8_string, atoms.string, atoms.text] {
+            assert_eq!(
+                handle_selection_request(&atoms, 50, req(50, atoms.clipboard, target, 201)),
+                SelectionAction::SendText {
+                    property: 201,
+                    target_atom: target,
+                }
+            );
+        }
+
+        // Legacy ICCCM request with property == 0 writes to property named by target.
+        assert_eq!(
+            handle_selection_request(&atoms, 50, req(50, atoms.clipboard, atoms.utf8_string, 0)),
+            SelectionAction::SendText {
+                property: atoms.utf8_string,
+                target_atom: atoms.utf8_string,
+            }
+        );
+
+        // Unsupported target or wrong selection is refused (SelectionNotify with property None).
+        assert_eq!(
+            handle_selection_request(&atoms, 50, req(50, atoms.clipboard, 777, 202)),
+            SelectionAction::Refuse
+        );
+        assert_eq!(
+            handle_selection_request(&atoms, 50, req(50, 888, atoms.utf8_string, 202)),
+            SelectionAction::Refuse
+        );
+
+        // Request for another owner window is ignored.
+        assert_eq!(
+            handle_selection_request(&atoms, 50, req(51, atoms.clipboard, atoms.utf8_string, 202)),
+            SelectionAction::Ignore
+        );
+
+        // Size guard accepts up to MAX_CLIPBOARD_BYTES (8,192) and refuses larger payloads.
+        assert_eq!(check_payload_size(&vec![b'x'; MAX_CLIPBOARD_BYTES]), Ok(()));
+        assert_eq!(
+            check_payload_size(&vec![b'x'; MAX_CLIPBOARD_BYTES + 1]),
+            Err(DesktopInputFailure::TextLimitExceeded)
         );
     }
 }

@@ -1020,6 +1020,7 @@
   "The direct model stream ended before completion.": "直接模型的数据流在完成前就结束了。",
   "The draft could not be loaded. ": "无法加载草稿。 ",
   "The draft passes validation (": "草稿已通过验证（",
+  "The focused remote window did not accept pasted text. Click into the text field, check for partial text, and try again.": "当前获得焦点的远端窗口未接受粘贴的文本。请点击输入框、检查是否只输入了部分内容，然后重试。",
   "The machine refused an input event. Check the remote screen before continuing.": "机器拒绝了一次输入事件。继续前请检查远端画面。",
   "The machine refused input because its session privacy scrub buffer is full. Hand back or reopen the desktop session before continuing.": "机器拒绝了输入，因为会话隐私脱敏缓冲区已满。请先交回控制权或重新打开桌面会话后再继续。",
   "The machine refused text input because it exceeded the {{limit}}-byte frame limit. Check what was entered and paste the rest in smaller parts.": "机器拒绝了文本输入，因为它超出了单次 {{limit}} 字节上限。请检查已输入的内容并分段粘贴剩余部分。",

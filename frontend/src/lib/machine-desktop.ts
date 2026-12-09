@@ -474,6 +474,7 @@ export type DesktopInputErrorReason =
   | "text_limit_exceeded"
   | "redactor_full"
   | "input_queue_full"
+  | "paste_not_accepted"
   | "input_refused";
 
 const INPUT_ERROR_REASONS = new Set<DesktopInputErrorReason>([
@@ -482,6 +483,7 @@ const INPUT_ERROR_REASONS = new Set<DesktopInputErrorReason>([
   "text_limit_exceeded",
   "redactor_full",
   "input_queue_full",
+  "paste_not_accepted",
   "input_refused",
 ]);
 

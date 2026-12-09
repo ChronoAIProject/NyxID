@@ -124,6 +124,11 @@ function formatInputNotice(notice: InputNotice): string {
           "The machine's input queue is full and refused an input event. Wait a moment, check the remote field, and retry.",
         );
       }
+      if (notice.reason === "paste_not_accepted") {
+        return translateUi(
+          "The focused remote window did not accept pasted text. Click into the text field, check for partial text, and try again.",
+        );
+      }
       if (notice.inputTool === "type_text") {
         return translateUi(
           "The machine refused text input. Check the remote field before submitting so partial text is not sent.",

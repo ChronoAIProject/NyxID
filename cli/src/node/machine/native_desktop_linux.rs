@@ -3,8 +3,9 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use x11rb::{
     connection::Connection,
-    protocol::{xfixes::ConnectionExt as _, xproto::*, xtest::ConnectionExt as _},
+    protocol::{Event, xfixes::ConnectionExt as _, xproto::*, xtest::ConnectionExt as _},
     rust_connection::RustConnection,
+    wrapper::ConnectionExt as _,
 };
 
 fn connect(
@@ -128,6 +129,8 @@ impl Capture {
 pub struct Input {
     connection: RustConnection,
     root: Window,
+    display: nyxid_machine::desktop::Display,
+    endpoint: Option<(String, std::path::PathBuf)>,
     authority: Option<(tokio::sync::watch::Receiver<u64>, u64)>,
     stopped: Option<tokio::sync::watch::Receiver<bool>>,
     last_button_press: Option<super::drag::LastButtonPress>,
@@ -138,12 +141,14 @@ impl Input {
         display: nyxid_machine::desktop::Display,
         endpoint: Option<(String, std::path::PathBuf)>,
     ) -> Result<Self> {
-        let (connection, screen) = connect(display, endpoint)?;
+        let (connection, screen) = connect(display, endpoint.clone())?;
         let root = connection.setup().roots[screen].root;
         connection.xtest_get_version(2, 2)?.reply()?;
         Ok(Self {
             connection,
             root,
+            display,
+            endpoint,
             authority: None,
             stopped: None,
             last_button_press: None,
@@ -228,6 +233,206 @@ impl Input {
             .map(|index| index as u8 + setup.min_keycode)
             .context("key unavailable")
     }
+    fn send_ctrl_v(&self) -> Result<()> {
+        let ctrl = self.keycode("CTRL")?;
+        let v = self.keycode("v")?;
+        self.event(KEY_PRESS_EVENT, ctrl, 0, 0)?;
+        let stroke_result = self.stroke(v);
+        // Release Control even when authority is lost mid-stroke so the human
+        // never inherits a stuck modifier.
+        let release_result: Result<()> = (|| {
+            self.connection
+                .xtest_fake_input(KEY_RELEASE_EVENT, ctrl, 0, self.root, 0, 0, 0)?
+                .check()?;
+            Ok(())
+        })();
+        let _ = self.connection.flush();
+        stroke_result?;
+        release_result?;
+        Ok(())
+    }
+
+    fn paste_via_clipboard(&self, bytes: &[u8]) -> Result<()> {
+        super::clipboard::check_payload_size(bytes)?;
+        self.check_authority()?;
+        let (clipboard_conn, screen) = connect(self.display, self.endpoint.clone())?;
+        let clipboard_root = clipboard_conn.setup().roots[screen].root;
+        let window = clipboard_conn.generate_id()?;
+        clipboard_conn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                clipboard_root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )?
+            .check()?;
+
+        let mut ownership_claimed = false;
+        let mut ownership_lost = false;
+        let mut clipboard_atom: Option<Atom> = None;
+
+        let paste_result = (|| -> Result<()> {
+            let intern = |name: &[u8]| -> Result<Atom> {
+                Ok(clipboard_conn.intern_atom(false, name)?.reply()?.atom)
+            };
+            let atoms = super::clipboard::SelectionAtoms {
+                clipboard: intern(b"CLIPBOARD")?,
+                targets: intern(b"TARGETS")?,
+                utf8_string: intern(b"UTF8_STRING")?,
+                string: intern(b"STRING")?,
+                text: intern(b"TEXT")?,
+                atom: Atom::from(AtomEnum::ATOM),
+            };
+            clipboard_atom = Some(atoms.clipboard);
+            clipboard_conn
+                .set_selection_owner(window, atoms.clipboard, x11rb::CURRENT_TIME)?
+                .check()?;
+            let current_owner = clipboard_conn
+                .get_selection_owner(atoms.clipboard)?
+                .reply()?
+                .owner;
+            if current_owner != window {
+                return Err(super::super::desktop::DesktopInputFailure::PasteNotAccepted.into());
+            }
+            ownership_claimed = true;
+            clipboard_conn.flush()?;
+
+            self.send_ctrl_v()?;
+
+            let send_notify = |req: &SelectionRequestEvent, reply_property: Atom| -> bool {
+                let notify = SelectionNotifyEvent {
+                    response_type: SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: req.time,
+                    requestor: req.requestor,
+                    selection: req.selection,
+                    target: req.target,
+                    property: reply_property,
+                };
+                let sent = (|| -> Result<()> {
+                    clipboard_conn
+                        .send_event(false, req.requestor, EventMask::NO_EVENT, notify)?
+                        .check()?;
+                    Ok(())
+                })()
+                .is_ok();
+                let _ = clipboard_conn.flush();
+                sent
+            };
+
+            let deadline = std::time::Instant::now() + super::clipboard::CLIPBOARD_DELIVERY_TIMEOUT;
+            loop {
+                self.check_authority()?;
+                let mut progressed = false;
+                while let Some(event) = clipboard_conn.poll_for_event()? {
+                    progressed = true;
+                    match event {
+                        Event::SelectionRequest(req) => {
+                            let info = super::clipboard::SelectionRequestInfo {
+                                owner: req.owner,
+                                requestor: req.requestor,
+                                selection: req.selection,
+                                target: req.target,
+                                property: req.property,
+                                time: req.time,
+                            };
+                            match super::clipboard::handle_selection_request(&atoms, window, info) {
+                                super::clipboard::SelectionAction::Ignore => {}
+                                super::clipboard::SelectionAction::SendTargets {
+                                    property,
+                                    targets,
+                                } => {
+                                    let ok = (|| -> Result<()> {
+                                        clipboard_conn
+                                            .change_property32(
+                                                PropMode::REPLACE,
+                                                req.requestor,
+                                                property,
+                                                atoms.atom,
+                                                &targets,
+                                            )?
+                                            .check()?;
+                                        Ok(())
+                                    })()
+                                    .is_ok();
+                                    let _ =
+                                        send_notify(&req, if ok { property } else { x11rb::NONE });
+                                }
+                                super::clipboard::SelectionAction::SendText {
+                                    property,
+                                    target_atom,
+                                } => {
+                                    let ok = (|| -> Result<()> {
+                                        clipboard_conn
+                                            .change_property8(
+                                                PropMode::REPLACE,
+                                                req.requestor,
+                                                property,
+                                                target_atom,
+                                                bytes,
+                                            )?
+                                            .check()?;
+                                        Ok(())
+                                    })()
+                                    .is_ok();
+                                    let sent =
+                                        send_notify(&req, if ok { property } else { x11rb::NONE });
+                                    if ok && sent {
+                                        return Ok(());
+                                    }
+                                }
+                                super::clipboard::SelectionAction::Refuse => {
+                                    let _ = send_notify(&req, x11rb::NONE);
+                                }
+                            }
+                        }
+                        Event::SelectionClear(clear)
+                            if clear.owner == window && clear.selection == atoms.clipboard =>
+                        {
+                            ownership_lost = true;
+                            return Err(
+                                super::super::desktop::DesktopInputFailure::PasteNotAccepted.into(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(super::super::desktop::DesktopInputFailure::PasteNotAccepted.into());
+                }
+                if !progressed {
+                    std::thread::sleep(super::clipboard::CLIPBOARD_POLL_SLICE);
+                }
+            }
+        })();
+
+        // Always release clipboard ownership (if still held) and destroy the
+        // selection window so pasted bytes are never retained in the remote
+        // clipboard and a late Ctrl+V cannot double-insert.
+        if ownership_claimed
+            && !ownership_lost
+            && let Some(clipboard) = clipboard_atom
+        {
+            let _ = clipboard_conn
+                .set_selection_owner(x11rb::NONE, clipboard, x11rb::CURRENT_TIME)
+                .map(|cookie| {
+                    let _ = cookie.check();
+                });
+        }
+        let _ = clipboard_conn.destroy_window(window).map(|cookie| {
+            let _ = cookie.check();
+        });
+        let _ = clipboard_conn.flush();
+        paste_result
+    }
+
     pub fn send(
         &mut self,
         tool: &str,
@@ -361,8 +566,6 @@ impl Input {
                     .as_str()
                     .filter(|s| s.len() <= super::super::desktop::OWNER_TYPE_TEXT_CHUNK_MAX_BYTES)
                     .context("invalid text")?;
-                // Use the real keyboard map for ordinary text. Rebinding a
-                // single key between events races Chromium's map notifications.
                 let setup = self.connection.setup();
                 let map = self
                     .connection
@@ -372,25 +575,14 @@ impl Input {
                     )?
                     .reply()?;
                 let width = map.keysyms_per_keycode as usize;
-                let shift = self.keycode("SHIFT")?;
-                for ch in text.chars() {
-                    let symbol = match ch {
-                        '\n' => 0xff0d,
-                        '\t' => 0xff09,
-                        c if (c as u32) <= 255 => c as u32,
-                        c => 0x01000000 | c as u32,
-                    };
-                    let mapped = map
-                        .keysyms
-                        .chunks(width)
-                        .enumerate()
-                        .find_map(|(index, syms)| {
-                            syms.iter()
-                                .take(2)
-                                .position(|s| *s == symbol)
-                                .map(|level| (setup.min_keycode + index as u8, level == 1))
-                        });
-                    if let Some((code, shifted)) = mapped {
+                if let Some(strokes) = super::clipboard::plan_keymap_typing(
+                    text,
+                    &map.keysyms,
+                    width,
+                    setup.min_keycode,
+                ) {
+                    let shift = self.keycode("SHIFT")?;
+                    for (code, shifted) in strokes {
                         if shifted {
                             self.event(KEY_PRESS_EVENT, shift, 0, 0)?;
                         }
@@ -403,28 +595,9 @@ impl Input {
                                 .check()?;
                         }
                         result?;
-                    } else {
-                        // Chromium on Linux supports Unicode entry through the
-                        // input method only on some desktops. Use one stable
-                        // temporary keysym with a delivery pause on each side.
-                        let code = setup.max_keycode;
-                        let old = self.connection.get_keyboard_mapping(code, 1)?.reply()?;
-                        self.connection
-                            .change_keyboard_mapping(1, code, 1, &[symbol])?
-                            .check()?;
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                        let result = self.stroke(code);
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                        self.connection
-                            .change_keyboard_mapping(
-                                1,
-                                code,
-                                old.keysyms_per_keycode,
-                                &old.keysyms,
-                            )?
-                            .check()?;
-                        result?;
                     }
+                } else {
+                    self.paste_via_clipboard(text.as_bytes())?;
                 }
             }
             _ => bail!("unsupported owner input"),
