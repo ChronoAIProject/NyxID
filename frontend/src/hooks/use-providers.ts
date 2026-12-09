@@ -431,6 +431,7 @@ export function useCreateProvider() {
       readonly client_secret?: string;
       readonly supports_pkce?: boolean;
       readonly authorization_nonce_required?: boolean;
+      readonly oauth_resource?: string | null;
       readonly device_code_url?: string;
       readonly device_token_url?: string;
       readonly device_verification_url?: string;
@@ -471,6 +472,7 @@ export function useUpdateProvider(providerId: string) {
       readonly clear_client_credentials?: boolean;
       readonly supports_pkce?: boolean;
       readonly authorization_nonce_required?: boolean;
+      readonly oauth_resource?: string | null;
       readonly device_code_url?: string;
       readonly device_token_url?: string;
       readonly device_verification_url?: string;

@@ -31,6 +31,7 @@ export function providerFormValues(
     provider_type: provider.provider_type,
     credential_mode: provider.credential_mode ?? "admin",
     authorization_url: provider.authorization_url ?? "",
+    oauth_resource: provider.oauth_resource ?? "",
     token_url: provider.token_url ?? "",
     revocation_url: provider.revocation?.url ?? provider.revocation_url ?? "",
     default_scopes: provider.default_scopes?.join(", ") ?? "",
@@ -64,6 +65,7 @@ export function providerFormPayload(data: UpdateProviderFormData) {
     ...settings,
     default_scopes: splitScopes(data.default_scopes) ?? [],
     supports_pkce: _type === "oauth2" ? data.supports_pkce : undefined,
+    oauth_resource: _type === "oauth2" ? data.oauth_resource?.trim() || null : undefined,
     authorization_nonce_required:
       _type === "oauth2" ? data.authorization_nonce_required : undefined,
     credential_mode:

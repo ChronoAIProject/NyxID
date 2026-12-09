@@ -72,6 +72,46 @@ pub(super) fn operations(row: &Value) -> Result<Vec<Operation>> {
         })
         .unwrap_or_else(|| Ok(vec![]))
 }
+pub(super) fn validate_oauth_resource(provider: &Value) -> Result<()> {
+    let Some(value) = provider
+        .get("oauth_resource")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(());
+    };
+    let resource = value
+        .as_str()
+        .ok_or_else(|| anyhow!("oauth_resource must be a string or null"))?
+        .trim();
+    if resource.is_empty() {
+        return Ok(());
+    }
+    if provider
+        .get("provider_type")
+        .is_some_and(|kind| kind != "oauth2")
+    {
+        bail!("oauth_resource is only supported for oauth2 providers");
+    }
+    crate::node::oauth::validate_oauth_resource(resource)?;
+    if provider["slug"] == "ifttt-mcp" && resource != nyxid_service_adapters::ifttt_mcp::BASE_URL {
+        bail!("IFTTT requires its fixed MCP oauth_resource");
+    }
+    let authorization = provider["authorization_url"]
+        .as_str()
+        .map(|value| url::Url::parse(value).context("Invalid authorization_url"))
+        .transpose()?;
+    if authorization.is_some_and(|url| {
+        url.fragment().is_some() || url.query_pairs().any(|(key, _)| key == "resource")
+    }) || provider["extra_auth_params"].get("resource").is_some()
+        || provider["client_id_param_name"]
+            .as_str()
+            .is_some_and(|name| name.trim() == "resource")
+    {
+        bail!("oauth_resource conflicts with authorization parameters");
+    }
+    Ok(())
+}
+
 pub(super) fn validate_authorization_nonce(provider: &Value) -> Result<()> {
     if let Some(required) = provider.get("authorization_nonce_required") {
         if !required.is_boolean() {
@@ -108,6 +148,7 @@ pub(super) fn validate_authorization_nonce(provider: &Value) -> Result<()> {
 pub(super) fn validate(provider: &Value, service: bool) -> Result<()> {
     if !service {
         validate_authorization_nonce(provider)?;
+        validate_oauth_resource(provider)?;
         if let Some(value) = provider.get("playbook") {
             let playbook: Playbook = serde_json::from_value(value.clone())
                 .map_err(|_| anyhow!("Invalid playbook fields"))?;
@@ -466,4 +507,48 @@ pub(super) fn connect_command(slug: &str, provider: Option<&Value>) -> String {
         _ => "",
     };
     format!("nyxid service add {slug}{option}")
+}
+
+#[cfg(test)]
+mod oauth_resource_tests {
+    use serde_json::{Value, json};
+    #[test]
+    fn resource_manifests_validate_uri_and_authorization_conflicts() {
+        let base =
+            json!({"provider_type":"oauth2", "authorization_url":"https://example.com/auth"});
+        for value in [
+            Value::Null,
+            json!(""),
+            json!("https://aspire-mcp.aspireapp.com/mcp"),
+            json!("http://127.0.0.1:1234/mcp"),
+        ] {
+            let mut provider = base.clone();
+            provider["oauth_resource"] = value;
+            assert!(super::validate_oauth_resource(&provider).is_ok());
+        }
+        for value in [
+            json!(true),
+            json!("http://example.com/mcp"),
+            json!("https://example.com/#fragment"),
+            json!("https://metadata.google.internal"),
+        ] {
+            let mut provider = base.clone();
+            provider["oauth_resource"] = value;
+            assert!(super::validate_oauth_resource(&provider).is_err());
+        }
+        for (key, value) in [
+            ("provider_type", json!("device_code")),
+            (
+                "authorization_url",
+                json!("https://example.com/auth?resource=other"),
+            ),
+            ("extra_auth_params", json!({"resource":"other"})),
+            ("client_id_param_name", json!("resource")),
+        ] {
+            let mut provider = base.clone();
+            provider["oauth_resource"] = json!("https://example.com/mcp");
+            provider[key] = value;
+            assert!(super::validate_oauth_resource(&provider).is_err());
+        }
+    }
 }

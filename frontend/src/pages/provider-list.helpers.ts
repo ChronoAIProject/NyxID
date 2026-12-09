@@ -33,6 +33,7 @@ const TYPE_FIELDS: Record<ProviderType, ReadonlySet<string>> = {
     "client_secret",
     "supports_pkce",
     "authorization_nonce_required",
+    "oauth_resource",
     "credential_mode",
     "token_endpoint_auth_method",
     "extra_auth_params",
@@ -98,6 +99,7 @@ type ResettableField = keyof Pick<
   | "client_secret"
   | "supports_pkce"
   | "authorization_nonce_required"
+  | "oauth_resource"
   | "device_code_url"
   | "device_token_url"
   | "device_verification_url"
@@ -116,6 +118,7 @@ const RESETTABLE_DEFAULTS: Record<ResettableField, string | boolean | undefined>
   client_secret: "",
   supports_pkce: false,
   authorization_nonce_required: false,
+  oauth_resource: "",
   device_code_url: "",
   device_token_url: "",
   device_verification_url: "",

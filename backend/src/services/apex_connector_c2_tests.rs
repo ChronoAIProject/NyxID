@@ -347,3 +347,50 @@ async fn apex_import_rejections_noop_rotation_and_private_canary() {
     );
     crate::test_utils::drop_test_database(&db).await;
 }
+
+#[tokio::test]
+async fn oauth_resource_apex_rejects_value_and_preserves_noop_auth_revision() {
+    let db = crate::test_utils::connect_transaction_test_database("apex_resource").await;
+    let keys = crate::test_utils::test_encryption_keys();
+    let provider = ordinary(&db).await;
+    let managed = provider_service::update_provider(&db, &keys, &provider.id, activation())
+        .await
+        .unwrap();
+    let revision = apex_oauth_service::revision(&managed);
+    let original_key = managed.client_signing_key_encrypted.clone();
+    for value in [None, Some("".into()), Some("  ".into())] {
+        let updated = provider_service::update_provider(
+            &db,
+            &keys,
+            &provider.id,
+            provider_service::ProviderUpdateInput {
+                oauth_resource: Some(value),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(apex_oauth_service::revision(&updated), revision);
+        assert_eq!(updated.client_signing_key_encrypted, original_key);
+    }
+    let rejected = provider_service::update_provider(
+        &db,
+        &keys,
+        &provider.id,
+        provider_service::ProviderUpdateInput {
+            oauth_resource: Some(Some("https://example.com/mcp".into())),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(matches!(rejected, Err(AppError::ValidationError(_))));
+    assert_eq!(
+        apex_oauth_service::revision(
+            &provider_service::get_provider(&db, &provider.id)
+                .await
+                .unwrap()
+        ),
+        revision
+    );
+    db.drop().await.unwrap();
+}

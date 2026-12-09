@@ -109,6 +109,7 @@ pub fn platform_scope_allowlist(slug: &str) -> Option<&'static [&'static str]> {
     match slug {
         "posthog" | "posthog-eu" => Some(POSTHOG_DEFAULT_SCOPES),
         "ifttt-mcp" => Some(&["mcp"]),
+        "aspire" => Some(&["openid", "profile", "email", "offline_access"]),
         "xero" => Some(&[
             "offline_access",
             "accounting.invoices.read",

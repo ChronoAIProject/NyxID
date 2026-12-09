@@ -248,3 +248,26 @@ families keep their current NyxID providers and are not duplicated here.
   `backend/src/services/user_credentials_service.rs`,
   `backend/src/services/provider_service.rs`, and
   `cli/src/node/oauth.rs`.
+
+## OAuth resource indicators
+
+OAuth2 providers may configure `oauth_resource` with the absolute resource URI
+required by an RFC 8707 authorization server. NyxID sends it once in hosted and
+node authorization, authorization-code exchange and refresh requests, for form
+and JSON token requests. Revocation requests omit it. Missing values preserve
+existing provider behavior, including IFTTT's fixed MCP resource. The resource
+is client-bound metadata; upgrade backend replicas and credential nodes before
+enabling it. See the [provider API](API.md#post-apiv1providers) for validation
+and update semantics.
+
+### Aspire
+
+Aspire's remote MCP resource is `https://aspire-mcp.aspireapp.com/mcp`. Its
+authorization server advertises `openid profile email offline_access`, S256
+PKCE, and dynamic client registration. A managed app needs a client registered
+for the installation's exact hosted callback. A loopback client registration
+cannot serve a hosted callback. Configure `oauth_resource` with that MCP URI.
+The shared app permits only those four scopes; these identity scopes do not
+prove read-only financial access. Publishing financial operations requires
+verified MCP tool schemas, business binding, provider-side read-only authority
+and scheduled-access lifecycle verification.

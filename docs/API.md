@@ -2939,6 +2939,7 @@ Register a new provider configuration. OAuth2 providers require additional field
 | `client_id`         | string   | OAuth2   | OAuth2 client ID (required for `oauth2` type, encrypted at rest)     |
 | `client_secret`     | string   | OAuth2   | Confidential OAuth2 client secret (encrypted at rest); omitted for explicit public PKCE clients |
 | `supports_pkce`     | boolean  | No       | Whether the provider supports PKCE (default: `false`)                |
+| `oauth_resource` | string | No | RFC 8707 resource URI for OAuth2 authorize, code exchange and refresh. Omission on create stores no resource. |
 | `authorization_nonce_required` | boolean | No | Default `false`; generate a fresh nonce for each hosted OAuth2 authorization-code attempt. See the hosted nonce contract below. |
 | `token_endpoint_auth_method` | string | No | `client_secret_post` (default), `client_secret_basic`, or public PKCE `none`; see [managed OAuth connectors](MANAGED_OAUTH_CONNECTORS.md#connecting) |
 | `extra_auth_params` | object   | No       | Extra authorization URL parameters (e.g., `{"access_type": "offline"}`) |
@@ -2951,6 +2952,18 @@ Register a new provider configuration. OAuth2 providers require additional field
 | `api_key_url`       | string   | No       | URL where users can create API keys                                  |
 | `icon_url`          | string   | No       | Provider icon/logo URL                                               |
 | `documentation_url` | string   | No       | Provider documentation URL                                           |
+
+**OAuth resource contract:** `oauth_resource` is optional, client-bound OAuth2 metadata.
+It must be an absolute HTTPS URL (HTTP is allowed only for loopback development),
+at most 2048 characters, without userinfo, a fragment or a cloud metadata host.
+A configured resource conflicts with a static `resource` query parameter on
+`authorization_url`, `extra_auth_params.resource`, or a client-ID parameter named
+`resource`. Non-OAuth2 providers reject a nonempty value. Updates omit to preserve
+the stored value; `null` or an empty string clears it. Responses and catalog
+OAuth metadata include the value. Authorization, code exchange and both refresh
+paths send exactly one `resource`; revocation omits it. IFTTT retains its fixed
+resource and rejects a different configured value. Concurrent resource/URL/extra
+parameter changes are fenced against the validated provider snapshot.
 
 **Hosted authorization nonce contract:** `authorization_nonce_required` is additive and default-off. Omitted create values become `false`; omitted updates preserve the stored value. Responses include the setting; consumers of older servers should treat a missing response field as `false`. Explicit `true` is rejected for provider types other than `oauth2`; missing/false remain valid. It is a client-bound OAuth setting under the existing Admin/Catalog Manager permission rules.
 
@@ -3088,6 +3101,7 @@ Update a provider configuration. Only the provided fields are updated (partial u
 | `client_secret`     | string   | No       | OAuth2 client secret (encrypted at rest)             |
 | `clear_client_credentials` | boolean | No | Explicitly clear the stored platform client ID and secret. Public clients and clearing another creator’s provider require Admin authority; cannot be combined with `client_id` or `client_secret`. |
 | `supports_pkce`     | boolean  | No       | PKCE support flag                                    |
+| `oauth_resource` | string or null | No | Omit to preserve; null or empty string clears the RFC 8707 resource. |
 | `authorization_nonce_required` | boolean | No | Set or clear the hosted OAuth2 authorization nonce capability. Omission preserves the stored setting. |
 | `token_endpoint_auth_method` | string | No | `client_secret_post`, `client_secret_basic`, public PKCE `none`, or managed APEX `private_key_jwt` |
 | `client_assertion` | object | No | Platform Admin only; reusable ES256 settings: optional HTTPS `audience`, `lifetime_secs` 1–300 (default 120). Only `audience` and `lifetime_secs` are accepted; unknown fields, including server-owned `signing_kid`, `public_jwks` and `revision`, are rejected. Currently requires managed APEX. |

@@ -130,6 +130,12 @@ replicas before enabling it. Static nonce query parameters, URL fragments and a
 custom client-ID parameter named `nonce` conflict with enabled support. Other
 provider types accept missing/false only. See the [provider API](API.md#post-apiv1providers).
 
+Provider files, manifests and the provider wizard accept the optional OAuth2
+`oauth_resource` URI. It is client-bound metadata. `provider show` reports it;
+manifest validation checks its readback. Omission preserves the saved value and
+null or an empty string clears it. See the [provider API](API.md#post-apiv1providers)
+for the URI and conflicting-parameter rules.
+
 ## Manifests
 
 A manifest lists providers and services. Secrets never go in it: `apply`

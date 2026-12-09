@@ -70,6 +70,7 @@ pub struct CatalogEntry {
     pub supports_pkce: bool,
     pub device_code_format: Option<String>,
     pub token_endpoint_auth_method: Option<String>,
+    pub oauth_resource: Option<String>,
     pub token_request_encoding: Option<String>,
     pub oauth_request_headers: HashMap<String, String>,
     pub extra_auth_params: Option<HashMap<String, String>>,
@@ -261,6 +262,7 @@ fn build_catalog_entry(
         supports_pkce: provider.is_some_and(|p| p.supports_pkce),
         device_code_format: provider.map(|p| p.device_code_format.clone()),
         token_endpoint_auth_method: provider.map(|p| p.token_endpoint_auth_method.clone()),
+        oauth_resource: provider.and_then(|p| p.oauth_resource.clone()),
         token_request_encoding: provider.and_then(|p| p.token_request_encoding.clone()),
         oauth_request_headers: provider
             .map(|p| {

@@ -54,10 +54,12 @@ function renderEditor(
   authorizationNonceRequired?: boolean,
   clientAuth: string = "client_secret_basic",
   hasClient = true,
+  oauthResource?: string,
 ) {
   vi.spyOn(api, "get").mockResolvedValue({
     ...provider,
     credential_mode: credentialMode,
+    oauth_resource: oauthResource,
     authorization_nonce_required: authorizationNonceRequired,
     token_endpoint_auth_method: clientAuth,
     has_client_id: hasClient,
@@ -86,6 +88,19 @@ describe("ProviderEditPage", () => {
       is_admin: true, is_active: true, created_at: "2026-09-01T00:00:00Z",
     } });
   }
+
+  it("reviews resource clearing and sends null without touching credentials", async () => {
+    signInAdmin();
+    const put = vi.spyOn(api, "put").mockResolvedValue(provider);
+    const user = userEvent.setup();
+    renderEditor("both", false, "client_secret_basic", true, "https://example.com/mcp");
+    const resource = await screen.findByLabelText("OAuth resource URL");
+    await user.clear(resource);
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(put).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole("button", { name: "Confirm changes" }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith("/providers/twitter-provider", { oauth_resource: null }));
+  });
 
   it("reviews an Admin's explicit client clear without sending typed credentials", async () => {
     signInAdmin();

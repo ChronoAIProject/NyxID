@@ -110,6 +110,7 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
             };
             reject_fields(&body, PROVIDER_SECRET_FIELDS, "provider file")?;
             playbook::validate_authorization_nonce(&body)?;
+            playbook::validate_oauth_resource(&body)?;
             let mut api = ApiClient::from_auth_with_credential_transport(&auth)?;
             let client = if client_required_at_creation(&body) {
                 if client_id_env.is_some()
@@ -174,6 +175,7 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
                 fields.extend(changes.clone());
             }
             playbook::validate_authorization_nonce(&effective)?;
+            playbook::validate_oauth_resource(&effective)?;
             let client = if with_client {
                 api.require_credential_transport()?;
                 Some(read_client_values(
@@ -1629,6 +1631,7 @@ async fn validate(
                     "token_endpoint_auth_method",
                     "supports_pkce",
                     "authorization_nonce_required",
+                    "oauth_resource",
                     "supports_oauth_scopes",
                     "credential_mode",
                     "revocation_url",
@@ -2239,6 +2242,11 @@ fn provider_wizard(current: Option<&Value>) -> Result<Value> {
         .map_or("yes", |on| if on { "yes" } else { "no" });
     provider["supports_pkce"] = (ask_choice("PKCE", &["yes", "no"], pkce_now)? == "yes").into();
     if provider_type == "oauth2" {
+        optional(
+            &mut provider,
+            "oauth_resource",
+            "OAuth resource URL (optional; upgrade all backend replicas and credential nodes first)",
+        )?;
         let nonce_now = current
             .and_then(|row| row["authorization_nonce_required"].as_bool())
             .map_or("no", |on| if on { "yes" } else { "no" });
@@ -2423,6 +2431,7 @@ fn print_provider(provider: &Value, auth: &AuthArgs) -> Result<()> {
             eprintln!("Icon URL:      {}", text(provider, "icon_url"));
             eprintln!("Authorize URL: {}", text(provider, "authorization_url"));
             eprintln!("Token URL:     {}", text(provider, "token_url"));
+            eprintln!("OAuth resource: {}", text(provider, "oauth_resource"));
             eprintln!(
                 "Auth nonce:    {} (hosted OAuth only)",
                 yes_no(Some(

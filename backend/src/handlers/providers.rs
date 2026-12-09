@@ -32,6 +32,7 @@ pub struct CreateProviderRequest {
     pub client_secret: Option<String>,
     pub supports_pkce: Option<bool>,
     pub authorization_nonce_required: Option<bool>,
+    pub oauth_resource: Option<String>,
     // Device code flow fields
     pub device_code_url: Option<String>,
     pub device_token_url: Option<String>,
@@ -95,6 +96,11 @@ pub struct UpdateProviderRequest {
     pub client_secret: Option<String>,
     pub supports_pkce: Option<bool>,
     pub authorization_nonce_required: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::models::nullable_field::deserialize"
+    )]
+    pub oauth_resource: Option<Option<String>>,
     pub device_code_url: Option<String>,
     pub device_token_url: Option<String>,
     pub device_verification_url: Option<String>,
@@ -266,6 +272,7 @@ pub struct ProviderResponse {
     pub default_scopes: Option<Vec<String>>,
     pub supports_pkce: bool,
     pub authorization_nonce_required: bool,
+    pub oauth_resource: Option<String>,
     pub device_code_url: Option<String>,
     pub device_token_url: Option<String>,
     pub device_verification_url: Option<String>,
@@ -401,6 +408,7 @@ fn provider_to_response(p: crate::models::provider_config::ProviderConfig) -> Pr
         default_scopes: p.default_scopes,
         supports_pkce: p.supports_pkce,
         authorization_nonce_required: p.authorization_nonce_required,
+        oauth_resource: p.oauth_resource.clone(),
         device_code_url: p.device_code_url,
         device_token_url: p.device_token_url,
         device_verification_url: p.device_verification_url,
@@ -769,6 +777,7 @@ pub async fn create_provider(
         body.oauth_request_headers.unwrap_or_default(),
         body.supports_oauth_scopes.unwrap_or(true),
         body.authorization_nonce_required.unwrap_or(false),
+        body.oauth_resource,
     )
     .await?;
 
@@ -906,6 +915,7 @@ pub async fn update_provider(
         client_secret: body.client_secret,
         supports_pkce: body.supports_pkce,
         authorization_nonce_required: body.authorization_nonce_required,
+        oauth_resource: body.oauth_resource,
         device_code_url: body.device_code_url,
         device_token_url: body.device_token_url,
         device_verification_url: body.device_verification_url,
@@ -1206,6 +1216,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            oauth_resource: None,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,

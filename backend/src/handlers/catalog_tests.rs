@@ -362,6 +362,7 @@ fn minimal_catalog_entry() -> crate::services::catalog_service::CatalogEntry {
         supports_pkce: false,
         device_code_format: None,
         token_endpoint_auth_method: None,
+        oauth_resource: None,
         token_request_encoding: None,
         oauth_request_headers: Default::default(),
         extra_auth_params: None,
@@ -420,6 +421,24 @@ async fn notion_oauth_catalog_response_carries_node_protocol_options() {
     assert_eq!(json["supports_oauth_scopes"], false);
     assert_eq!(json["token_endpoint_auth_method"], "client_secret_basic");
     assert_eq!(json["extra_auth_params"]["owner"], "user");
+}
+
+#[test]
+fn catalog_entry_response_resource_omits_legacy_none_and_projects_explicit_value() {
+    let config = crate::test_utils::test_app_config();
+    let value = serde_json::to_value(super::catalog_entry_response(
+        &config,
+        minimal_catalog_entry(),
+    ))
+    .unwrap();
+    assert!(value.get("oauth_resource").is_none());
+    let mut entry = minimal_catalog_entry();
+    entry.oauth_resource = Some("https://aspire-mcp.aspireapp.com/mcp".into());
+    let value = serde_json::to_value(super::catalog_entry_response(&config, entry)).unwrap();
+    assert_eq!(
+        value["oauth_resource"],
+        "https://aspire-mcp.aspireapp.com/mcp"
+    );
 }
 
 #[test]

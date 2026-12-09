@@ -9,6 +9,16 @@ import {
   CREDENTIAL_MODES,
 } from "./providers";
 
+describe("OAuth resource URL", () => {
+  const app = {name: "Aspire", slug: "aspire", provider_type: "oauth2", credential_mode: "admin", authorization_url: "https://example.com/auth", token_url: "https://example.com/token", supports_pkce: true, token_endpoint_auth_method: "none", client_id: "fixture"};
+  it.each(["https://aspire-mcp.aspireapp.com/mcp", "http://127.0.0.1:1234/mcp", "http://[::1]/mcp", ""])("accepts %s", (oauth_resource) => {
+    expect(createProviderSchema.safeParse({...app, oauth_resource}).success).toBe(true);
+  });
+  it.each(["http://example.com/mcp", "https://example.com/#fragment", "https://example.com/#", "https://user:pass@example.com/mcp", "/mcp"])("rejects %s", (oauth_resource) => {
+    expect(createProviderSchema.safeParse({...app, oauth_resource}).success).toBe(false);
+  });
+});
+
 describe("public OAuth app configuration", () => {
   const publicApp = {
     name: "Xero",
