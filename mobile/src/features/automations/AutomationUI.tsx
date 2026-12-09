@@ -42,7 +42,9 @@ export { usePullRefresh } from "../../hooks/usePullRefresh";
 export function AutomationLoading() {
   useAppLanguage();
   return (
-    <SkeletonRows rows={3} accessibilityLabel={translateApp("Loading automations")}
+    <SkeletonRows
+      rows={3}
+      accessibilityLabel={translateApp("Loading automations")}
     />
   );
 }
