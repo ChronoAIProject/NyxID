@@ -60,8 +60,9 @@ index update and `install --download-only` for the same packages. Hosted
 setup gives the primary attempt a 60-second deadline and an amd64 failure the
 fixed `azure.archive.ubuntu.com` mirror for at most 120 seconds, leaving time
 for installation inside the existing five-minute hosted setup step. The machine
-image's desktop package set is about 330 MB including indexes, so its container
-acquisition allows 150 seconds for the primary and 240 seconds for the mirror.
+image's desktop set is 622 packages (295 MB) plus about 35 MB of indexes, so its
+container acquisition allows 180 seconds for the primary and 420 seconds for the
+mirror.
 Each deadline has a five-second kill grace. Other architectures retain Ubuntu ports without
 the amd64 fallback. The source that completed acquisition is logged.
 

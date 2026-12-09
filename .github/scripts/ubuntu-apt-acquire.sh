@@ -108,11 +108,12 @@ acquire() {
 }
 
 # Hosted setup steps run under a five-minute limit and fetch a small set. The
-# machine image's desktop set is about 330 MB, so a healthy primary mirror can
-# take most of a minute; give container builds room before failing over.
+# machine image's desktop set is 622 packages (295 MB): a healthy primary took
+# 59-84 s and the Azure mirror needs about five minutes, so give container
+# builds room before failing over.
 if [[ "$container" == true ]]; then
-  primary_budget=150s
-  fallback_budget=240s
+  primary_budget=180s
+  fallback_budget=420s
 else
   primary_budget=60s
   fallback_budget=120s

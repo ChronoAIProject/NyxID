@@ -59,7 +59,7 @@ class AcquisitionFallbackTests(unittest.TestCase):
         helper.write_text(HELPER.read_text().replace("/tmp/nyxid-ubuntu.sources", str(self.root / "container.sources")))
         result = self.call("primary-timeout", script=helper, args=("--container", "libdbus-1-dev"))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.root / "timeouts").read_text().splitlines(), ["150s", "240s"])
+        self.assertEqual((self.root / "timeouts").read_text().splitlines(), ["180s", "420s"])
         self.assertEqual(self.attempts(), ["fallback update", "fallback download", "fallback install"])
 
     def test_both_update_failures_are_fatal_without_install(self):
@@ -117,7 +117,7 @@ class AcquisitionFallbackTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.attempts(), ["primary update", "primary download", "fallback update", "fallback download", "fallback install"])
         # The desktop set is far larger than hosted build dependencies.
-        self.assertEqual((self.root / "timeouts").read_text().splitlines(), ["150s", "240s"])
+        self.assertEqual((self.root / "timeouts").read_text().splitlines(), ["180s", "420s"])
         self.assertIn("http://azure.archive.ubuntu.com/ubuntu", self.sources.read_text())
         self.assertIn("http://azure.archive.ubuntu.com/ubuntu", destination.read_text())
         self.assertIn("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg", destination.read_text())
