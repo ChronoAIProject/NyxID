@@ -188,7 +188,8 @@ def run():
         db.billing_profiles.replace_one({'owner_id': owner}, {'_id': profile_id, 'owner_id': owner,
             'version': 1, 'customer_type': 'individual', 'address': {'country': 'SG'},
             'source': 'local-fixture', 'updated_at': now, 'lago_sync_status': 'synced',
-            'lago_synced_version': 1, 'sync_retry_count': 0}, upsert=True)
+            'lago_synced_version': 1, 'lago_synced_at': now,
+            'sync_claim_until': None, 'sync_next_retry_at': None, 'sync_retry_count': 0}, upsert=True)
         state = db.billing_country_tax_states.find_one({'owner_id': owner})
         state_id = state['_id'] if state else str(uuid.uuid4())
         db.billing_country_tax_states.replace_one({'owner_id': owner}, {'_id': state_id, 'owner_id': owner,
