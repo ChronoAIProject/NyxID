@@ -42,6 +42,15 @@ pub enum ComputerMode {
     Unrestricted,
 }
 
+pub const BROWSER_POLICY_MISMATCH_REASON: &str = "browser_policy_extension_mismatch";
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserPolicyMismatch {
+    pub reason: String,
+    pub setup_command: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ComputerPermissions {
@@ -84,6 +93,10 @@ pub struct MachineProfile {
     pub saved_login_ready: bool,
     /// Browser action protocol support, independent of transient readiness.
     pub browser_tools: bool,
+    /// Set when installed managed browser policies or native-host manifest name a
+    /// different extension ID than this binary's pinned extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_policy_mismatch: Option<BrowserPolicyMismatch>,
     pub installation: Option<update::Installation>,
     pub updater_ready: bool,
     pub updater: Option<update::CompanionStatus>,
@@ -259,5 +272,36 @@ mod exact_cancel_tests {
             "cancel_exact"
         );
         assert_eq!(serde_json::to_value(Operation::Cancel).unwrap(), "cancel");
+    }
+
+    #[test]
+    fn browser_policy_mismatch_is_additive_and_omitted_when_absent() {
+        let old: MachineProfile =
+            serde_json::from_value(serde_json::json!({"version": PROTOCOL_VERSION, "shell": true}))
+                .unwrap();
+        assert!(old.browser_policy_mismatch.is_none());
+        let encoded = serde_json::to_value(&old).unwrap();
+        assert!(encoded.get("browser_policy_mismatch").is_none());
+
+        let with_mismatch = MachineProfile {
+            version: PROTOCOL_VERSION,
+            browser: Some(true),
+            browser_policy_mismatch: Some(BrowserPolicyMismatch {
+                reason: BROWSER_POLICY_MISMATCH_REASON.into(),
+                setup_command: "nyxid node setup --machine --browser".into(),
+            }),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&with_mismatch).unwrap();
+        assert_eq!(
+            encoded["browser_policy_mismatch"]["reason"],
+            BROWSER_POLICY_MISMATCH_REASON
+        );
+        assert_eq!(
+            encoded["browser_policy_mismatch"]["setup_command"],
+            "nyxid node setup --machine --browser"
+        );
+        let decoded: MachineProfile = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, with_mismatch);
     }
 }

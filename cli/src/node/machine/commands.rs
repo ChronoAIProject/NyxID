@@ -52,6 +52,7 @@ pub enum Commands {
 }
 
 pub async fn run(command: Commands, config: Option<&str>, profile: Option<&str>) -> Result<()> {
+    let explicit_config = config.map(PathBuf::from);
     let directory = crate::node::config::resolve_config_dir_with_profile(config, profile)?;
     let path = directory.join("config.toml");
     let mut config = crate::node::config::NodeConfig::load(&path)?;
@@ -139,87 +140,187 @@ pub async fn run(command: Commands, config: Option<&str>, profile: Option<&str>)
             eprintln!("Capabilities disabled locally. Restart the node daemon to apply.");
         }
         Commands::Status => {
-            // Never construct a Runtime or probe drivers here: a separate
-            // process must not bind the daemon's socket or launch Chromium.
-            let mut cached = read_status(&directory);
-            let fresh = cached.as_ref().is_some_and(|row| {
-                let age = chrono::Utc::now()
-                    .timestamp_millis()
-                    .saturating_sub(row.observed_at_ms);
-                (0..=100_000).contains(&age)
-            });
-            let custody = cached
-                .as_ref()
-                .filter(|_| fresh)
-                .and_then(|row| row.credential_custody)
-                .unwrap_or_default();
-            if let Some(row) = cached.as_mut() {
-                row.apply_custody(custody);
-            }
-            let commands_isolated = custody.command == crate::node::custody::Observation::Denied;
-            let mut status = match cached.as_ref() {
-                Some(row) => serde_json::to_value(row)?,
-                None => serde_json::json!({
-                    "shell": config.machine.shell, "files": config.machine.files,
-                    "computer": config.machine.computer, "browser":config.machine.browser_enabled(), "roots": config.machine.roots,
-                    "readiness": "unknown; start the node daemon to publish live status",
-                }),
-            };
-            status["commands_isolated"] = serde_json::json!(commands_isolated);
-            status["credential_custody"] = serde_json::to_value(custody)?;
-            if !fresh {
-                status["browser_isolated"] = serde_json::json!(false);
-                status["readiness"] =
-                    serde_json::json!("unknown; cached custody observation expired");
-            }
-            status["separation_choice"] = serde_json::json!(config.machine.separation_choice);
+            let (status, notices) = status_report(
+                &config.machine,
+                &directory,
+                std::path::Path::new("/"),
+                explicit_config.as_deref(),
+            )?;
             println!("{}", serde_json::to_string_pretty(&status)?);
-            eprintln!(
-                "Read-only status: cached daemon observation; no browsers or live probes started."
-            );
-            if let Some(reason) = cached
-                .as_ref()
-                .and_then(|row| row.profile.separated.as_ref())
-                .and_then(|support| support.reason.as_deref())
-            {
-                eprintln!(
-                    "{reason}: {}",
-                    nyxid_machine::context::unavailable_message(reason)
-                );
-            }
-            if config.machine.separation_choice.is_none() {
-                eprintln!(
-                    "No intent recorded for new assignments. Existing assignments keep their stored mode. Rerun node setup with --separation automatic, require-separated or shared-legacy to choose."
-                );
-            }
-            if config.machine.agent_user.is_none() {
-                eprintln!(
-                    "Saved logins require managed browser policies and owner opt-in on the Assistant → Machines page. Commands run as the browser user, so a misbehaving or prompt-injected agent could read typed values. Prefer the machine container or a separated VM."
-                );
-            }
-            if config.machine.shell && !commands_isolated {
-                eprintln!(
-                    "Not isolated: agent commands can read this node's stored credentials, signing secret and node token, including its config and local credential store. Prefer the container or --separate-users; you may continue on this machine."
-                );
-            }
-            if config.machine.shell {
-                eprintln!(
-                    "Shell commands have this OS user's full access. Workspace roots constrain only file tools and working directories."
-                );
-            }
-            if config.machine.allow_root {
-                eprintln!("WARNING: root access is explicitly allowed.");
-            }
-            if (config.machine.computer || config.machine.browser_enabled())
-                && cfg!(target_os = "macos")
-            {
-                eprintln!(
-                    "The computer_permissions fields report Screen Recording and Accessibility for the running driver. With direct MCP, macOS attributes these grants to the app launching the node (for example Terminal), so enable that app in System Settings and restart the node. Saved-login filling also needs admin-installed managed browser policies."
-                );
+            for line in notices {
+                eprintln!("{line}");
             }
         }
     }
     Ok(())
+}
+
+fn status_report(
+    config: &nyxid_machine::config::Config,
+    directory: &std::path::Path,
+    policy_root: &std::path::Path,
+    explicit_config: Option<&std::path::Path>,
+) -> Result<(serde_json::Value, Vec<String>)> {
+    // Never construct a Runtime or probe drivers here: a separate
+    // process must not bind the daemon's socket or launch Chromium.
+    let mut cached = read_status(directory);
+    let fresh = cached.as_ref().is_some_and(|row| {
+        let age = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_sub(row.observed_at_ms);
+        (0..=100_000).contains(&age)
+    });
+    let custody = cached
+        .as_ref()
+        .filter(|_| fresh)
+        .and_then(|row| row.credential_custody)
+        .unwrap_or_default();
+    if let Some(row) = cached.as_mut() {
+        row.apply_custody(custody);
+    }
+    let commands_isolated = custody.command == crate::node::custody::Observation::Denied;
+    let mut status = match cached.as_ref() {
+        Some(row) => serde_json::to_value(row)?,
+        None => serde_json::json!({
+            "shell": config.shell, "files": config.files,
+            "computer": config.computer, "browser": config.browser_enabled(), "roots": config.roots,
+            "readiness": "unknown; start the node daemon to publish live status",
+        }),
+    };
+    status["commands_isolated"] = serde_json::json!(commands_isolated);
+    status["credential_custody"] = serde_json::to_value(custody)?;
+    if !fresh {
+        status["browser_isolated"] = serde_json::json!(false);
+        status["readiness"] = serde_json::json!("unknown; cached custody observation expired");
+    }
+    status["separation_choice"] = serde_json::json!(config.separation_choice);
+
+    let mut notices = vec![
+        "Read-only status: cached daemon observation; no browsers or live probes started.".into(),
+    ];
+
+    // Read-only policy check: detects extension ID mismatch directly even if
+    // the daemon has not refreshed machine-status.json, and also honors a fresh
+    // mismatch recorded by a newer daemon binary (e.g. under machine-update/active).
+    let live_policy = if config.browser_enabled() {
+        match config.managed_browser.as_ref() {
+            Some(managed) if managed.container => Some(("container", None, None)),
+            Some(managed) => {
+                let pin = super::browser::extension_pin();
+                match super::browser::inspect_policy_in(policy_root, managed, &pin) {
+                    Some(super::browser::PolicyStatus::Current) => Some(("current", None, None)),
+                    Some(super::browser::PolicyStatus::ExtensionIdMismatch {
+                        expected,
+                        policy,
+                        manifest,
+                    }) => {
+                        let setup_command = super::browser::recovery_setup_command_for(
+                            config,
+                            directory,
+                            dirs::home_dir().as_deref(),
+                            explicit_config,
+                        );
+                        Some((
+                            "extension_id_mismatch",
+                            Some(nyxid_machine::BrowserPolicyMismatch {
+                                reason: super::browser::POLICY_MISMATCH_REASON.into(),
+                                setup_command,
+                            }),
+                            Some((expected, policy, manifest)),
+                        ))
+                    }
+                    Some(super::browser::PolicyStatus::PackageHashMismatch { .. }) => {
+                        Some(("package_hash_mismatch", None, None))
+                    }
+                    Some(super::browser::PolicyStatus::Missing) => Some(("missing", None, None)),
+                    None => Some(("unknown", None, None)),
+                }
+            }
+            None => Some(("not_configured", None, None)),
+        }
+    } else {
+        None
+    };
+
+    let cached_mismatch = cached
+        .as_ref()
+        .filter(|_| fresh)
+        .and_then(|row| row.profile.browser_policy_mismatch.clone());
+    if let Some((policy_state, live_mismatch, ids)) = live_policy {
+        let mismatch = live_mismatch.or(cached_mismatch);
+        if let Some(mismatch) = mismatch {
+            status["saved_login_ready"] = serde_json::json!(false);
+            status["browser_policy_status"] = serde_json::json!("extension_id_mismatch");
+            status["browser_policy_mismatch"] = serde_json::to_value(&mismatch)?;
+            if let Some((expected, policy, manifest)) = ids {
+                notices.push(format!(
+                    "{}: installed managed browser policy ({}) or native-messaging manifest ({}) does not match this node's pinned extension ({}). Rerun setup to update managed browser policies:\n  {}",
+                    mismatch.reason,
+                    policy.as_deref().unwrap_or("missing"),
+                    manifest.as_deref().unwrap_or("missing"),
+                    expected,
+                    mismatch.setup_command
+                ));
+            } else {
+                notices.push(format!(
+                    "{}: installed managed browser policy or native-messaging manifest does not match the running node's pinned extension. Rerun setup to update managed browser policies:\n  {}",
+                    mismatch.reason, mismatch.setup_command
+                ));
+            }
+        } else {
+            status["browser_policy_status"] = serde_json::json!(policy_state);
+            if let Some(object) = status.as_object_mut() {
+                object.remove("browser_policy_mismatch");
+            }
+        }
+    } else if let Some(mismatch) = cached_mismatch {
+        status["saved_login_ready"] = serde_json::json!(false);
+        status["browser_policy_status"] = serde_json::json!("extension_id_mismatch");
+        status["browser_policy_mismatch"] = serde_json::to_value(&mismatch)?;
+        notices.push(format!(
+            "{}: installed managed browser policy or native-messaging manifest does not match the running node's pinned extension. Rerun setup to update managed browser policies:\n  {}",
+            mismatch.reason, mismatch.setup_command
+        ));
+    }
+    if let Some(reason) = cached
+        .as_ref()
+        .and_then(|row| row.profile.separated.as_ref())
+        .and_then(|support| support.reason.as_deref())
+    {
+        notices.push(format!(
+            "{reason}: {}",
+            nyxid_machine::context::unavailable_message(reason)
+        ));
+    }
+    if config.separation_choice.is_none() {
+        notices.push(
+            "No intent recorded for new assignments. Existing assignments keep their stored mode. Rerun node setup with --separation automatic, require-separated or shared-legacy to choose.".into(),
+        );
+    }
+    if config.agent_user.is_none() {
+        notices.push(
+            "Saved logins require managed browser policies and owner opt-in on the Assistant → Machines page. Commands run as the browser user, so a misbehaving or prompt-injected agent could read typed values. Prefer the machine container or a separated VM.".into(),
+        );
+    }
+    if config.shell && !commands_isolated {
+        notices.push(
+            "Not isolated: agent commands can read this node's stored credentials, signing secret and node token, including its config and local credential store. Prefer the container or --separate-users; you may continue on this machine.".into(),
+        );
+    }
+    if config.shell {
+        notices.push(
+            "Shell commands have this OS user's full access. Workspace roots constrain only file tools and working directories.".into(),
+        );
+    }
+    if config.allow_root {
+        notices.push("WARNING: root access is explicitly allowed.".into());
+    }
+    if (config.computer || config.browser_enabled()) && cfg!(target_os = "macos") {
+        notices.push(
+            "The computer_permissions fields report Screen Recording and Accessibility for the running driver. With direct MCP, macOS attributes these grants to the app launching the node (for example Terminal), so enable that app in System Settings and restart the node. Saved-login filling also needs admin-installed managed browser policies.".into(),
+        );
+    }
+    Ok((status, notices))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -326,5 +427,175 @@ mod tests {
             support.reason.as_deref(),
             Some("separated_capabilities_not_reported")
         );
+    }
+
+    #[test]
+    fn status_reports_browser_policy_extension_mismatch_and_exact_setup_command() {
+        use nyxid_machine::config::{Config, ManagedBrowserConfig};
+        let root = tempfile::tempdir().unwrap();
+        let policy_root = tempfile::tempdir().unwrap();
+        let node_dir = root.path().join("node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let old_id = "a".repeat(32);
+
+        let browser_bin = if cfg!(target_os = "macos") {
+            let p_dir = policy_root.path().join("Library/Managed Preferences");
+            let m_dir = policy_root
+                .path()
+                .join("Library/Google/Chrome/NativeMessagingHosts");
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::create_dir_all(&m_dir).unwrap();
+            let plist_val: plist::Value = serde_json::from_value(serde_json::json!({
+                "ExtensionInstallForcelist": [format!("{old_id};http://127.0.0.1:32248/update.xml")],
+            }))
+            .unwrap();
+            let mut bytes = Vec::new();
+            plist_val.to_writer_xml(&mut bytes).unwrap();
+            std::fs::write(p_dir.join("com.google.Chrome.plist"), bytes).unwrap();
+            std::fs::write(
+                m_dir.join("dev.nyxid.machine_filler.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "name": super::super::browser::NATIVE_HOST,
+                    "path": "/opt/nyxid/machine-browser/native-host",
+                    "type": "stdio",
+                    "allowed_origins": [format!("chrome-extension://{old_id}/")]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        } else {
+            let p_dir = policy_root.path().join("etc/chromium/policies/managed");
+            let m_dir = policy_root
+                .path()
+                .join("etc/chromium/native-messaging-hosts");
+            let dpkg = policy_root.path().join("var/lib/dpkg/info");
+            let bin_dir = policy_root.path().join("usr/lib/chromium");
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::create_dir_all(&m_dir).unwrap();
+            std::fs::create_dir_all(&dpkg).unwrap();
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let fake_browser = bin_dir.join("chromium");
+            std::fs::write(&fake_browser, b"fake").unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&fake_browser, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let list = dpkg.join("chromium.list");
+                std::fs::write(&list, "/usr/lib/chromium/chromium\n").unwrap();
+                std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            std::fs::write(
+                p_dir.join("nyxid.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "ExtensionInstallForcelist": [format!("{old_id};http://127.0.0.1:32248/update.xml")],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                m_dir.join("dev.nyxid.machine_filler.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "name": super::super::browser::NATIVE_HOST,
+                    "path": "/opt/nyxid/machine-browser/native-host",
+                    "type": "stdio",
+                    "allowed_origins": [format!("chrome-extension://{old_id}/")]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            PathBuf::from("/usr/lib/chromium/chromium")
+        };
+
+        let config = Config {
+            shell: true,
+            files: true,
+            browser: Some(true),
+            managed_browser: Some(ManagedBrowserConfig {
+                binary: browser_bin,
+                data_dir: node_dir.join("managed-desktop"),
+                update_port: 32248,
+                container: false,
+            }),
+            ..Default::default()
+        };
+        let (status, notices) =
+            status_report(&config, &node_dir, policy_root.path(), None).unwrap();
+        assert_eq!(status["saved_login_ready"], serde_json::json!(false));
+        assert_eq!(
+            status["browser_policy_status"],
+            serde_json::json!("extension_id_mismatch")
+        );
+        assert_eq!(
+            status["browser_policy_mismatch"]["reason"],
+            serde_json::json!(super::super::browser::POLICY_MISMATCH_REASON)
+        );
+        let setup_cmd = status["browser_policy_mismatch"]["setup_command"]
+            .as_str()
+            .expect("setup_command must be present");
+        assert!(setup_cmd.contains("node setup --machine --browser"));
+        assert!(
+            notices.iter().any(
+                |line| line.contains(super::super::browser::POLICY_MISMATCH_REASON)
+                    && line.contains(setup_cmd)
+            ),
+            "stderr notices must report browser_policy_extension_mismatch and setup command: {notices:?}"
+        );
+    }
+
+    #[test]
+    fn status_surfaces_fresh_daemon_mismatch_even_when_cli_pin_matches() {
+        use nyxid_machine::config::{Config, ManagedBrowserConfig};
+        let root = tempfile::tempdir().unwrap();
+        let policy_root = tempfile::tempdir().unwrap();
+        let node_dir = root.path().join("node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let expected_cmd = "~/.nyxid-node/machine-update/active node setup --machine --browser";
+        let cached = CachedStatus {
+            observed_at_ms: chrono::Utc::now().timestamp_millis(),
+            credential_custody: None,
+            profile: nyxid_machine::MachineProfile {
+                version: nyxid_machine::PROTOCOL_VERSION,
+                shell: true,
+                files: true,
+                browser: Some(true),
+                saved_login_ready: false,
+                browser_tools: true,
+                browser_policy_mismatch: Some(nyxid_machine::BrowserPolicyMismatch {
+                    reason: super::super::browser::POLICY_MISMATCH_REASON.into(),
+                    setup_command: expected_cmd.into(),
+                }),
+                ..Default::default()
+            },
+        };
+        std::fs::write(
+            node_dir.join("machine-status.json"),
+            serde_json::to_vec(&cached).unwrap(),
+        )
+        .unwrap();
+        let config = Config {
+            shell: true,
+            files: true,
+            browser: Some(true),
+            managed_browser: Some(ManagedBrowserConfig {
+                binary: PathBuf::from("/usr/bin/chromium"),
+                data_dir: node_dir.join("managed-desktop"),
+                update_port: 32248,
+                container: false,
+            }),
+            ..Default::default()
+        };
+        let (status, notices) =
+            status_report(&config, &node_dir, policy_root.path(), None).unwrap();
+        assert_eq!(status["saved_login_ready"], serde_json::json!(false));
+        assert_eq!(
+            status["browser_policy_status"],
+            serde_json::json!("extension_id_mismatch")
+        );
+        assert_eq!(
+            status["browser_policy_mismatch"]["setup_command"],
+            serde_json::json!(expected_cmd)
+        );
+        assert!(notices.iter().any(|line| line.contains(expected_cmd)));
     }
 }

@@ -529,6 +529,8 @@ enum MachineError {
     Driver(#[from] cua::DriverError),
     #[error("managed browser unavailable")]
     Browser,
+    #[error("browser_policy_extension_mismatch")]
+    BrowserPolicyMismatch { setup_command: String },
     #[error(transparent)]
     DevBrowser(#[from] dev_browser::Failure),
     #[error(transparent)]
@@ -549,6 +551,11 @@ impl From<anyhow::Error> for MachineError {
         if let Some(driver) = error.downcast_ref::<cua::DriverError>() {
             return Self::Driver(driver.clone());
         }
+        if let Some(mismatch) = error.downcast_ref::<browser::PolicyMismatchError>() {
+            return Self::BrowserPolicyMismatch {
+                setup_command: mismatch.setup_command.clone(),
+            };
+        }
         if let Some(browser) = error.downcast_ref::<browser::Failure>() {
             return Self::SecureBrowser(*browser);
         }
@@ -560,67 +567,101 @@ impl From<anyhow::Error> for MachineError {
 }
 
 impl MachineError {
-    fn public(&self) -> (u32, &'static str) {
+    fn public(&self) -> (u32, std::borrow::Cow<'static, str>) {
+        use std::borrow::Cow;
         match self {
             Self::Custody => (
                 12419,
-                "node_custody_unverified: protect node tokens, signing secrets and stored credentials under a separate supervisor identity; install the node executable where every worker identity can execute it (e.g. /usr/local/bin), then restart to repeat custody probes",
+                Cow::Borrowed(
+                    "node_custody_unverified: protect node tokens, signing secrets and stored credentials under a separate supervisor identity; install the node executable where every worker identity can execute it (e.g. /usr/local/bin), then restart to repeat custody probes",
+                ),
             ),
-            Self::AuthorityStale => (12421, "machine_authority_stale: acquire fresh authority"),
+            Self::AuthorityStale => (
+                12421,
+                Cow::Borrowed("machine_authority_stale: acquire fresh authority"),
+            ),
             Self::TurnStopped => (
                 12418,
-                "machine_turn_stopped: the owner stopped this turn; wait for a new turn",
+                Cow::Borrowed(
+                    "machine_turn_stopped: the owner stopped this turn; wait for a new turn",
+                ),
             ),
             Self::OwnerInControl => (
                 12408,
-                "owner_in_control: wait for the owner to hand back control",
+                Cow::Borrowed("owner_in_control: wait for the owner to hand back control"),
             ),
-            Self::PathOutsideRoots => (12402, "path_outside_roots: choose a configured workspace"),
+            Self::PathOutsideRoots => (
+                12402,
+                Cow::Borrowed("path_outside_roots: choose a configured workspace"),
+            ),
             Self::JobNotFound => (
                 12403,
-                "job_not_found: jobs expire after one hour or a daemon restart",
+                Cow::Borrowed("job_not_found: jobs expire after one hour or a daemon restart"),
             ),
             Self::Computer | Self::Driver(cua::DriverError::Refused) => (
                 12406,
-                "computer unavailable or action refused; check cua permissions and mode",
+                Cow::Borrowed(
+                    "computer unavailable or action refused; check cua permissions and mode",
+                ),
             ),
             Self::Driver(cua::DriverError::Restarting { .. }) => (
                 12414,
-                "driver_restarting: retry after retry_after_ms; observe before repeating a changing action",
+                Cow::Borrowed(
+                    "driver_restarting: retry after retry_after_ms; observe before repeating a changing action",
+                ),
             ),
             Self::Driver(cua::DriverError::PermissionMissing) => (
                 12415,
-                "computer_permission_missing: enable Accessibility and Screen Recording for the node",
+                Cow::Borrowed(
+                    "computer_permission_missing: enable Accessibility and Screen Recording for the node",
+                ),
             ),
             Self::Driver(cua::DriverError::ToolUnsupported) => (
                 12416,
-                "computer_tool_not_supported: choose an advertised tool or the browser tools",
+                Cow::Borrowed(
+                    "computer_tool_not_supported: choose an advertised tool or the browser tools",
+                ),
             ),
             Self::Driver(cua::DriverError::DisplayUnavailable) => (
                 12417,
-                "display_unavailable: start the machine desktop session",
+                Cow::Borrowed("display_unavailable: start the machine desktop session"),
             ),
             Self::Browser => (
                 12413,
-                "managed browser unavailable; complete browser policy setup and restart the node",
+                Cow::Borrowed(
+                    "managed browser unavailable; complete browser policy setup and restart the node",
+                ),
             ),
-            Self::DevBrowser(error) => (12413, error.message()),
-            Self::SecureBrowser(error) => (12413, error.message()),
+            Self::BrowserPolicyMismatch { setup_command } => (
+                12413,
+                Cow::Owned(format!(
+                    "{}: installed managed browser policy or native-messaging manifest names a different extension ID than this node requires; rerun setup to update managed browser policies: {setup_command}",
+                    browser::POLICY_MISMATCH_REASON
+                )),
+            ),
+            Self::DevBrowser(error) => (12413, Cow::Borrowed(error.message())),
+            Self::SecureBrowser(error) => (12413, Cow::Borrowed(error.message())),
             Self::SecureBrowserRequired => (
                 12413,
-                "saved logins require the secure browser; use browser=secure",
+                Cow::Borrowed("saved logins require the secure browser; use browser=secure"),
             ),
             Self::File(failure) if failure.reason == "disk_full" => (
                 12407,
-                "disk_full: remove unneeded workspace or temporary files, then retry; reads, cancellation and pause remain available",
+                Cow::Borrowed(
+                    "disk_full: remove unneeded workspace or temporary files, then retry; reads, cancellation and pause remain available",
+                ),
             ),
             Self::File(_) => (
                 12407,
-                "machine operation refused; check capability, path, input, limits and expected SHA-256",
+                Cow::Borrowed(
+                    "machine operation refused; check capability, path, input, limits and expected SHA-256",
+                ),
             ),
             Self::Operation => (
                 12407,
-                "machine operation refused; check capability, path, input, limits and expected SHA-256",
+                Cow::Borrowed(
+                    "machine operation refused; check capability, path, input, limits and expected SHA-256",
+                ),
             ),
         }
     }
@@ -647,6 +688,7 @@ fn cache_status(
 pub struct Runtime {
     update_directory: PathBuf,
     status_directory: PathBuf,
+    policy_root: PathBuf,
     upgrading: Arc<std::sync::atomic::AtomicBool>,
     operation_admission: Arc<tokio::sync::RwLock<()>>,
     config: Config,
@@ -672,6 +714,8 @@ pub struct Runtime {
     dev_desktop: desktop::Desktop,
     desktop_secret: Mutex<Option<zeroize::Zeroizing<Vec<u8>>>>,
     browser: Mutex<Option<browser::Browser>>,
+    stale_extension_ids: std::sync::Mutex<Vec<String>>,
+    browser_policy_reconcile_failed: std::sync::atomic::AtomicBool,
     dev_browser: Mutex<Option<dev_browser::DevBrowser>>,
     clipboard_files: Mutex<Vec<tempfile::NamedTempFile>>,
     operation_receipts: Arc<OperationReceipts>,
@@ -725,6 +769,7 @@ impl Runtime {
         let runtime = Arc::new(Self {
             update_directory: update::directory(config, config_dir),
             status_directory: config_dir.to_owned(),
+            policy_root: PathBuf::from("/"),
             upgrading: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             operation_admission: Arc::new(tokio::sync::RwLock::new(())),
             config: config.clone(),
@@ -750,6 +795,8 @@ impl Runtime {
             dev_desktop: desktop::Desktop::default(),
             desktop_secret: Mutex::new(None),
             browser: Mutex::new(None),
+            stale_extension_ids: std::sync::Mutex::new(Vec::new()),
+            browser_policy_reconcile_failed: std::sync::atomic::AtomicBool::new(false),
             dev_browser: Mutex::new(None),
             clipboard_files: Mutex::new(Vec::new()),
             operation_receipts: Arc::new(OperationReceipts::default()),
@@ -871,16 +918,18 @@ impl Runtime {
                 && self.identity.gid != browser.gid
                 && unsafe { libc::geteuid() } == 0
         });
-        let saved_login_ready =
-            if self.config.browser_enabled() && self.config.managed_browser.is_some() {
-                self.ensure_browser().await.is_ok()
-                    && match self.browser.lock().await.as_ref() {
-                        Some(browser) => browser.ready().await,
-                        None => false,
-                    }
-            } else {
-                false
-            };
+        let browser_policy_mismatch = self.reconcile_or_check_browser_policy().await;
+        let saved_login_ready = if browser_policy_mismatch.is_some() {
+            false
+        } else if self.config.browser_enabled() && self.config.managed_browser.is_some() {
+            self.ensure_browser().await.is_ok()
+                && match self.browser.lock().await.as_ref() {
+                    Some(browser) => browser.ready().await,
+                    None => false,
+                }
+        } else {
+            false
+        };
         let separation_evidence = self.separation_evidence().await;
         let profile = MachineProfile {
             authority_timing_v1: true,
@@ -917,6 +966,7 @@ impl Runtime {
             commands_isolated: Some(custody.command == crate::node::custody::Observation::Denied),
             saved_login_ready,
             browser_tools: self.config.browser_enabled(),
+            browser_policy_mismatch,
         };
         if cache_status(&self.status_directory, &profile, custody).is_err() {
             tracing::warn!("machine_status_snapshot_unavailable");
@@ -1607,6 +1657,10 @@ impl Runtime {
             Err(error) => {
                 let (code, message) = error.public();
                 let mut result = json!({"error":{"code":code,"message":message}});
+                if let MachineError::BrowserPolicyMismatch { setup_command } = &error {
+                    result["error"]["reason"] = json!(browser::POLICY_MISMATCH_REASON);
+                    result["error"]["setup_command"] = json!(setup_command);
+                }
                 if let MachineError::File(failure) = &error {
                     result["error"]["reason"] = json!(failure.reason);
                     if let Some(exit_code) = failure.exit_code {
@@ -2287,11 +2341,129 @@ impl Runtime {
         Ok(())
     }
 
+    fn can_reconcile_browser_policy(
+        &self,
+        managed: &nyxid_machine::config::ManagedBrowserConfig,
+    ) -> bool {
+        #[cfg(any(target_os = "linux", test))]
+        let is_parent = self.context_binding.is_none();
+        #[cfg(not(any(target_os = "linux", test)))]
+        let is_parent = true;
+        is_parent
+            && !managed.container
+            && self.policy_root == Path::new("/")
+            && unsafe { libc::geteuid() } == 0
+            && self.config.browser_user.is_some()
+    }
+
+    async fn reconcile_or_check_browser_policy(
+        &self,
+    ) -> Option<nyxid_machine::BrowserPolicyMismatch> {
+        if !self.config.browser_enabled() {
+            return None;
+        }
+        let managed = self.config.managed_browser.as_ref()?;
+        if managed.container {
+            return None;
+        }
+        let pin = browser::extension_pin();
+        let mut status = browser::inspect_policy_in(&self.policy_root, managed, &pin)?;
+        if matches!(
+            status,
+            browser::PolicyStatus::ExtensionIdMismatch { .. }
+                | browser::PolicyStatus::PackageHashMismatch { .. }
+        ) && self.can_reconcile_browser_policy(managed)
+            && !self
+                .browser_policy_reconcile_failed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let old_ids = match &status {
+                browser::PolicyStatus::ExtensionIdMismatch {
+                    policy, manifest, ..
+                } => [policy.clone(), manifest.clone()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|id| browser::is_extension_id(id) && id != &pin.extension_id)
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            let mut browser_guard = self.browser.lock().await;
+            if let Some(active) = browser_guard.take() {
+                active.stop().await;
+            }
+            match browser::install_system_browser_for(&managed.binary, managed.update_port) {
+                Ok(()) => {
+                    if !old_ids.is_empty()
+                        && let Ok(mut pending) = self.stale_extension_ids.lock()
+                    {
+                        for id in old_ids {
+                            if !pending.contains(&id) {
+                                pending.push(id);
+                            }
+                        }
+                    }
+                    tracing::info!(
+                        reason = "privileged_browser_policy_reconciled",
+                        expected_extension_id = %pin.extension_id,
+                        "reconciled managed browser policies for updated extension"
+                    );
+                    if let Some(refreshed) =
+                        browser::inspect_policy_in(&self.policy_root, managed, &pin)
+                    {
+                        status = refreshed;
+                    }
+                }
+                Err(_) => {
+                    // A failed root repair stays failed until the supervisor restarts,
+                    // so later calls do not stop a running browser to retry it.
+                    self.browser_policy_reconcile_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(
+                        reason = "privileged_browser_policy_reconcile_failed",
+                        expected_extension_id = %pin.extension_id,
+                        "failed to reconcile managed browser policies for updated extension"
+                    );
+                }
+            }
+        }
+        if let browser::PolicyStatus::ExtensionIdMismatch {
+            expected,
+            policy,
+            manifest,
+        } = status
+        {
+            let setup_command =
+                browser::recovery_setup_command(&self.config, &self.status_directory);
+            tracing::warn!(
+                reason = browser::POLICY_MISMATCH_REASON,
+                expected_extension_id = %expected,
+                policy_extension_id = policy.as_deref().unwrap_or("missing"),
+                manifest_extension_id = manifest.as_deref().unwrap_or("missing"),
+                setup_command = %setup_command,
+                "managed browser policy extension ID mismatch; rerun setup to update managed browser policies"
+            );
+            return Some(nyxid_machine::BrowserPolicyMismatch {
+                reason: browser::POLICY_MISMATCH_REASON.into(),
+                setup_command,
+            });
+        }
+        None
+    }
+
     async fn ensure_browser(&self) -> Result<()> {
         self.require_custody()?;
         let Some(config) = self.config.managed_browser.as_ref() else {
             return Ok(());
         };
+        if let Some(mismatch) = self.reconcile_or_check_browser_policy().await {
+            if let Some(active) = self.browser.lock().await.take() {
+                active.stop().await;
+            }
+            return Err(browser::PolicyMismatchError {
+                setup_command: mismatch.setup_command,
+            }
+            .into());
+        }
         let mut browser = self.browser.lock().await;
         for attempt in 0..2 {
             if let Some(active) = browser.as_ref()
@@ -2301,17 +2473,28 @@ impl Runtime {
                 *browser = None;
             }
             if browser.is_none() {
-                *browser = Some(
-                    browser::Browser::launch(
-                        &config.data_dir,
-                        &self.browser_identity,
-                        &config.binary,
-                        config.update_port,
-                        config.container,
-                        attempt > 0,
-                    )
-                    .await?,
-                );
+                let clear_ids = self
+                    .stale_extension_ids
+                    .lock()
+                    .map(|mut pending| std::mem::take(&mut *pending))
+                    .unwrap_or_default();
+                let launched = browser::Browser::launch(
+                    &config.data_dir,
+                    &self.browser_identity,
+                    &config.binary,
+                    config.update_port,
+                    config.container,
+                    attempt > 0,
+                    &clear_ids,
+                )
+                .await;
+                if launched.is_err()
+                    && !clear_ids.is_empty()
+                    && let Ok(mut pending) = self.stale_extension_ids.lock()
+                {
+                    pending.extend(clear_ids);
+                }
+                *browser = Some(launched?);
             }
             let active = browser.as_ref().expect("launched");
             // Each separated browser process owns its cold-start deadline
@@ -4230,6 +4413,181 @@ mod authority_runtime_tests {
             format!("{}[redacted]tail", "a".repeat(4095))
         );
 
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mismatched_browser_policy_refuses_secure_browser_fast_with_reason_and_command() {
+        use nyxid_machine::config::ManagedBrowserConfig;
+        let root = tempfile::tempdir().unwrap();
+        let policy_root = tempfile::tempdir().unwrap();
+        let node_dir = root.path().join(".nyxid-node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::create_dir_all(root.path().join("workspace")).unwrap();
+
+        // Install a stale policy naming a different extension ID than this binary's pin.
+        let old_id = "a".repeat(32);
+        let browser_bin = if cfg!(target_os = "macos") {
+            let p_dir = policy_root.path().join("Library/Managed Preferences");
+            let m_dir = policy_root
+                .path()
+                .join("Library/Google/Chrome/NativeMessagingHosts");
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::create_dir_all(&m_dir).unwrap();
+            let plist_val: plist::Value = serde_json::from_value(json!({
+                "ExtensionInstallForcelist": [format!("{old_id};http://127.0.0.1:32248/update.xml")],
+                "ExtensionSettings": {
+                    "*": {"installation_mode": "blocked"},
+                    &old_id: {"installation_mode": "force_installed", "update_url": "http://127.0.0.1:32248/update.xml"}
+                }
+            }))
+            .unwrap();
+            let mut bytes = Vec::new();
+            plist_val.to_writer_xml(&mut bytes).unwrap();
+            std::fs::write(p_dir.join("com.google.Chrome.plist"), bytes).unwrap();
+            std::fs::write(
+                m_dir.join("dev.nyxid.machine_filler.json"),
+                serde_json::to_vec(&json!({
+                    "name": browser::NATIVE_HOST,
+                    "path": "/opt/nyxid/machine-browser/native-host",
+                    "type": "stdio",
+                    "allowed_origins": [format!("chrome-extension://{old_id}/")]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        } else {
+            let p_dir = policy_root.path().join("etc/chromium/policies/managed");
+            let m_dir = policy_root
+                .path()
+                .join("etc/chromium/native-messaging-hosts");
+            let dpkg = policy_root.path().join("var/lib/dpkg/info");
+            let bin_dir = policy_root.path().join("usr/lib/chromium");
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::create_dir_all(&m_dir).unwrap();
+            std::fs::create_dir_all(&dpkg).unwrap();
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let fake_browser = bin_dir.join("chromium");
+            std::fs::write(&fake_browser, b"fake").unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&fake_browser, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let list = dpkg.join("chromium.list");
+                std::fs::write(&list, "/usr/lib/chromium/chromium\n").unwrap();
+                std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            std::fs::write(
+                p_dir.join("nyxid.json"),
+                serde_json::to_vec(&json!({
+                    "ExtensionInstallForcelist": [format!("{old_id};http://127.0.0.1:32248/update.xml")],
+                    "ExtensionSettings": {
+                        "*": {"installation_mode": "blocked"},
+                        &old_id: {"installation_mode": "force_installed", "update_url": "http://127.0.0.1:32248/update.xml"}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                m_dir.join("dev.nyxid.machine_filler.json"),
+                serde_json::to_vec(&json!({
+                    "name": browser::NATIVE_HOST,
+                    "path": "/opt/nyxid/machine-browser/native-host",
+                    "type": "stdio",
+                    "allowed_origins": [format!("chrome-extension://{old_id}/")]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            PathBuf::from("/usr/lib/chromium/chromium")
+        };
+
+        let config = Config {
+            shell: true,
+            files: true,
+            browser: Some(true),
+            allow_root: true,
+            roots: vec![root.path().join("workspace")],
+            managed_browser: Some(ManagedBrowserConfig {
+                binary: browser_bin,
+                data_dir: node_dir.join("managed-desktop"),
+                update_port: 32248,
+                container: false,
+            }),
+            ..Default::default()
+        };
+        let mut runtime = Runtime::new(&config, "node", &node_dir).unwrap();
+        Arc::get_mut(&mut runtime).unwrap().policy_root = policy_root.path().to_path_buf();
+
+        let profile = runtime.profile().await;
+        assert!(!profile.saved_login_ready);
+        let mismatch = profile
+            .browser_policy_mismatch
+            .as_ref()
+            .expect("profile must report browser_policy_mismatch");
+        assert_eq!(mismatch.reason, browser::POLICY_MISMATCH_REASON);
+        assert!(
+            mismatch
+                .setup_command
+                .contains("node setup --machine --browser"),
+            "{}",
+            mismatch.setup_command
+        );
+
+        let started = std::time::Instant::now();
+        let result = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Browser,
+                    json!({
+                        "browser": "secure",
+                        "action": "snapshot",
+                        "conversation_id": "conv",
+                        "turn_id": "turn",
+                    }),
+                    None,
+                ),
+                b"authority test",
+            )
+            .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "mismatch refusal must fail fast without waiting for Chromium"
+        );
+        assert_eq!(result["error"]["code"], 12413);
+        assert_eq!(result["error"]["reason"], browser::POLICY_MISMATCH_REASON);
+        assert_eq!(result["error"]["setup_command"], mismatch.setup_command);
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&mismatch.setup_command)
+        );
+        let fill = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::FillLogin,
+                    json!({
+                        "browser": "secure",
+                        "field": "password",
+                        "allowed_origins": ["https://example.com"],
+                        "value": "never-echoed-secret",
+                        "conversation_id": "conv",
+                        "turn_id": "turn",
+                    }),
+                    None,
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(fill["error"]["code"], 12413);
+        assert_eq!(fill["error"]["reason"], browser::POLICY_MISMATCH_REASON);
+        assert_eq!(fill["error"]["setup_command"], mismatch.setup_command);
+        assert!(!fill.to_string().contains("never-echoed-secret"));
         runtime.shutdown().await;
     }
 }
