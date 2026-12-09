@@ -13,6 +13,8 @@ Deep-dive docs live in `docs/` -- notably chat/README.md, ENV.md, ORACLE_RELAY.m
 
 ## Start here (all agents)
 
+- **Delivery & Rework Workflow:** Read [docs/engineering-delivery-workflow.md](docs/engineering-delivery-workflow.md) before delivery or board handovers. Never use issue-closing keywords in PR descriptions or commit messages; use `Refs #N` and keep issues open until the workflow's `Done` gates pass.
+
 This file is long (about 230 KB). Some tools load only the beginning: if yours does, open `AGENTS.md` and read the section for the area you are working in. The contents list below names every section.
 
 ## Specs: keep them current as you work
