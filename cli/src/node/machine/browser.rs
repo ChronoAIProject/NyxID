@@ -22,6 +22,36 @@ use zeroize::Zeroizing;
 
 const PACKAGE: &[u8] = include_bytes!("../../../resources/machine-browser/filler.crx");
 const PIN: &str = include_str!("../../../resources/machine-browser/package.json");
+const EXTENSION_FILES: &[(&str, &[u8])] = &[
+    (
+        "manifest.json",
+        include_bytes!("../../../resources/machine-browser/manifest.json"),
+    ),
+    (
+        "background.js",
+        include_bytes!("../../../resources/machine-browser/background.js"),
+    ),
+    (
+        "browser-background.js",
+        include_bytes!("../../../resources/machine-browser/browser-background.js"),
+    ),
+    (
+        "browser-actions.js",
+        include_bytes!("../../../resources/machine-browser/browser-actions.js"),
+    ),
+    (
+        "browser-content.js",
+        include_bytes!("../../../resources/machine-browser/browser-content.js"),
+    ),
+    (
+        "content.js",
+        include_bytes!("../../../resources/machine-browser/content.js"),
+    ),
+    (
+        "policy.js",
+        include_bytes!("../../../resources/machine-browser/policy.js"),
+    ),
+];
 const MAX_NATIVE: usize = 128 * 1024;
 pub const NATIVE_HOST: &str = "dev.nyxid.machine_filler";
 
@@ -372,8 +402,9 @@ pub fn refresh_extension(profile: &Path, force: bool) -> Result<()> {
         let present = std::fs::read_dir(&installed).ok().is_some_and(|entries| {
             entries.filter_map(Result::ok).any(|version| {
                 version.file_type().is_ok_and(|kind| kind.is_dir())
-                    && std::fs::read(version.path().join("background.js")).is_ok_and(|bytes| {
-                        bytes == include_bytes!("../../../resources/machine-browser/background.js")
+                    && EXTENSION_FILES.iter().all(|(name, expected)| {
+                        std::fs::read(version.path().join(name))
+                            .is_ok_and(|bytes| bytes.as_slice() == *expected)
                     })
             })
         });
@@ -1491,14 +1522,12 @@ mod tests {
             for file in ["Preferences", "Secure Preferences"] {
                 std::fs::write(profile.join(file), serde_json::to_vec(&prefs).unwrap()).unwrap();
             }
-            let installed = profile.join("Extensions").join(&id).join("1.0.1_0");
+            let installed = profile.join("Extensions").join(&id).join("1.0.2_0");
             if force {
                 std::fs::create_dir_all(&installed).unwrap();
-                std::fs::write(
-                    installed.join("background.js"),
-                    include_bytes!("../../../resources/machine-browser/background.js"),
-                )
-                .unwrap();
+                for (name, bytes) in EXTENSION_FILES {
+                    std::fs::write(installed.join(name), bytes).unwrap();
+                }
             }
             refresh_extension(root.path(), force).unwrap();
             for file in ["Preferences", "Secure Preferences"] {
@@ -1517,6 +1546,43 @@ mod tests {
                 assert_eq!(repaired["other"], prefs["other"]);
             }
             assert!(!installed.exists());
+        }
+    }
+
+    #[test]
+    fn refresh_extension_detects_stale_action_or_background_scripts() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("Default");
+        std::fs::create_dir(&profile).unwrap();
+        let id = pin()["extension_id"].as_str().unwrap().to_owned();
+        let prefs = json!({
+            "extensions":{"settings":{&id:{"location":7},"unrelated":{"keep":true}}},
+            "protection":{"macs":{"extensions":{"settings":{&id:"old-mac"}}}},
+            "other":{"keep":"website preferences"},
+        });
+        for file in ["Preferences", "Secure Preferences"] {
+            std::fs::write(profile.join(file), serde_json::to_vec(&prefs).unwrap()).unwrap();
+        }
+        let installed = profile.join("Extensions").join(&id).join("1.0.2_0");
+        std::fs::create_dir_all(&installed).unwrap();
+        for (name, bytes) in EXTENSION_FILES {
+            std::fs::write(installed.join(name), bytes).unwrap();
+        }
+        // Matching files stay intact when refresh is not forced.
+        refresh_extension(root.path(), false).unwrap();
+        assert!(installed.exists());
+        // A stale browser-actions.js triggers automatic refresh even when force is false.
+        std::fs::write(installed.join("browser-actions.js"), b"// stale").unwrap();
+        refresh_extension(root.path(), false).unwrap();
+        assert!(!installed.exists());
+        for file in ["Preferences", "Secure Preferences"] {
+            let repaired: Value =
+                serde_json::from_slice(&std::fs::read(profile.join(file)).unwrap()).unwrap();
+            assert!(repaired["extensions"]["settings"].get(&id).is_none());
+            assert_eq!(repaired["other"], prefs["other"]);
         }
     }
 

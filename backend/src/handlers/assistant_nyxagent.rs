@@ -1880,6 +1880,15 @@ impl From<crate::models::assistant_acknowledgement::AutomationUpdateReview>
 }
 
 #[derive(Serialize)]
+pub struct MachineContextReviewResponse {
+    agent_id: String,
+    node_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    expected_revision: i64,
+}
+
+#[derive(Serialize)]
 pub struct AcknowledgementResponse {
     review_path: String,
     connect_own: Option<serde_json::Value>,
@@ -1889,6 +1898,8 @@ pub struct AcknowledgementResponse {
     authored_skill: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     automation_update: Option<AutomationUpdateReviewResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_context: Option<MachineContextReviewResponse>,
     continuation_owner: Option<&'static str>,
     continuation_receipt_id: Option<String>,
     trigger_run_id: Option<String>,
@@ -1933,9 +1944,19 @@ impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
             review_path: crate::services::assistant_links::AssistantPage::ReviewCard { conversation: &row.conversation_id, card: &row.id }.path(),
             creation_turn_id: row.creation_turn_id,
             activity_id: row.activity_id,
-            continuation_owner: (row.continuation_receipt_id.is_some() || row.authored_skill.is_some() || row.automation_work.is_some()).then_some("server"),
+            continuation_owner: (row.continuation_receipt_id.is_some()
+                || row.authored_skill.is_some()
+                || row.automation_work.is_some()
+                || row.machine_context.is_some())
+            .then_some("server"),
             authored_skill: row.authored_skill.map(|s| json!({"agent_id":s.agent_id,"proposal_id":s.proposal_id,"revision":s.revision,"skills_revision":s.skills_revision})),
             automation_update: row.automation_update.map(Into::into),
+            machine_context: row.machine_context.map(|action| MachineContextReviewResponse {
+                agent_id: action.agent_id,
+                node_id: action.node_id,
+                mode: action.selection.mode,
+                expected_revision: action.selection.expected_revision,
+            }),
             continuation_receipt_id: row.continuation_receipt_id,
             id: row.id,
             kind: row.kind,
@@ -1989,6 +2010,7 @@ pub async fn decide_acknowledgement(
         .await?
     {
         if card.authored_skill.is_some()
+            || card.machine_context.is_some()
             || acknowledgements::mandatory_confirmation(&card).is_some()
         {
             super::login_client_context::require_first_party_human(&auth)?;
@@ -2003,6 +2025,13 @@ pub async fn decide_acknowledgement(
             ))
             .await?;
             return Ok(Json(card.into()));
+        }
+        if card.machine_context.is_some() && matches!(body.decision, Decision::Allow) {
+            let row = Box::pin(super::machine_access::decide_and_apply_human_context(
+                &state, &auth, &id, card,
+            ))
+            .await?;
+            return Ok(Json(row.into()));
         }
     }
     let row = acknowledgements::decide(
@@ -2028,11 +2057,6 @@ pub async fn decide_acknowledgement(
             &state, &user, &row,
         ))
         .await;
-    }
-    if matches!(body.decision, Decision::Allow)
-        && let Some(action) = row.machine_context.as_ref()
-    {
-        super::machine_access::apply_human_context_action(&state, &user, action).await?;
     }
     Ok(Json(row.into()))
 }
@@ -2606,8 +2630,10 @@ async fn proxy_raw(
         )
         .await;
     }
-    let service =
-        assistant_service::resolve_admin_service_by_slug(&state.db, engine::SERVICE_SLUG).await?;
+    let service = box_nyxagent_future(|| {
+        assistant_service::resolve_admin_service_by_slug(&state.db, engine::SERVICE_SLUG)
+    })
+    .await?;
     if !engine::row_contract(Some(&service), None).valid() {
         return Err(AppError::Internal(
             "NyxAgent catalog configuration is invalid".into(),
@@ -2624,8 +2650,10 @@ async fn proxy_raw(
             .find_one(doc! {"user_id":auth.user_id.to_string(),"active_turn.platform_model_context":handle,
                 "active_turn.stop_requested":false}).await?
             .ok_or(AppError::AssistantTurnRequired)?;
-        crate::services::assistant_platform_model::Orchestration::for_body(state, &row, body)
-            .await?
+        box_nyxagent_future(|| {
+            crate::services::assistant_platform_model::Orchestration::for_body(state, &row, body)
+        })
+        .await?
     } else {
         None
     };
@@ -2686,15 +2714,18 @@ async fn proxy_raw(
     if let Some(turn_id) = turn_id {
         headers.push(("idempotency-key".into(), turn_id.into()));
     }
-    super::proxy::execute_admin_proxy(
-        state,
-        auth,
-        &service.id,
-        path,
-        request,
-        headers,
-        &mut String::new(),
-    )
+    let mut resolved_slug = String::new();
+    box_nyxagent_future(|| {
+        super::proxy::execute_admin_proxy(
+            state,
+            auth,
+            &service.id,
+            path,
+            request,
+            headers,
+            &mut resolved_slug,
+        )
+    })
     .await
 }
 
@@ -2946,19 +2977,21 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
                 if user_id != &self.auth.user_id.to_string() {
                     return Err(AppError::Forbidden("Owner execution required".into()));
                 }
-                proxy_raw(
-                    &self.state,
-                    &self.auth,
-                    credential.raw_key.as_str(),
-                    request.method.as_str(),
-                    &request.relative_path,
-                    request.body,
-                    (!request.idempotency_key.is_empty())
-                        .then_some(request.idempotency_key.as_str()),
-                    request.destination,
-                    request.billing_policy,
-                    self.turn_usage.as_deref().filter(|id| id.turn_id == *turn),
-                )
+                box_nyxagent_future(|| {
+                    proxy_raw(
+                        &self.state,
+                        &self.auth,
+                        credential.raw_key.as_str(),
+                        request.method.as_str(),
+                        &request.relative_path,
+                        request.body,
+                        (!request.idempotency_key.is_empty())
+                            .then_some(request.idempotency_key.as_str()),
+                        request.destination,
+                        request.billing_policy,
+                        self.turn_usage.as_deref().filter(|id| id.turn_id == *turn),
+                    )
+                })
                 .await
             },
         )
@@ -3062,6 +3095,12 @@ pub(crate) async fn start_turn(
     .await
 }
 
+// Keep large future construction out of the caller's debug poll frame.
+#[inline(never)]
+fn box_nyxagent_future<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 pub(crate) async fn start_turn_with_voice(
     state: &AppState,
     auth: AuthUser,
@@ -3101,18 +3140,20 @@ pub(crate) async fn start_turn_with_voice(
                 && start.origin != TurnOrigin::Channel))
         && start.invocation_id.is_none()
     {
-        Some(Box::pin(restart_metadata(state, &auth, policy)).await)
+        Some(box_nyxagent_future(|| restart_metadata(state, &auth, policy)).await)
     } else {
         None
     };
-    let claim = Box::pin(engine::claim_turn(
-        &state.db,
-        &user_id,
-        &admitted,
-        &state.encryption_keys,
-        voice_request_id,
-        metadata,
-    ))
+    let claim = box_nyxagent_future(|| {
+        engine::claim_turn(
+            &state.db,
+            &user_id,
+            &admitted,
+            &state.encryption_keys,
+            voice_request_id,
+            metadata,
+        )
+    })
     .await?;
     let mut row = claim.conversation;
     let credential = claim.credential;
@@ -3135,7 +3176,7 @@ pub(crate) async fn start_turn_with_voice(
         text.push_str(&prelude);
     }
     credentials::validate_claimed(&state.db, &row, &credential).await?;
-    let driver = run_turn(
+    let driver = box_turn_driver(
         state.clone(),
         auth,
         row.clone(),
@@ -3150,10 +3191,24 @@ pub(crate) async fn start_turn_with_voice(
             cursor: 0,
             reset_notified: false,
         },
-    )
-    .in_current_span();
+    );
     state.shutdown.spawn(driver);
     Ok((row, receiver))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn box_turn_driver(
+    state: AppState,
+    auth: AuthUser,
+    row: AssistantConversation,
+    text: String,
+    credential: AssistantCredential,
+    policy: Option<BillingRoutePolicy>,
+    permit: DirectChatPermit,
+    events: Events,
+) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(run_turn(state, auth, row, text, credential, policy, permit, events).in_current_span())
 }
 
 pub(super) async fn restart_metadata(
@@ -3171,18 +3226,20 @@ pub(super) async fn restart_metadata(
             runtime::CapabilityLookup::Admission,
             |destination| async move {
                 let credential = slot.insert(metadata_credential(state, auth).await?);
-                proxy_raw(
-                    state,
-                    auth,
-                    credential.raw_key.as_str(),
-                    "GET",
-                    "v1/capabilities",
-                    None,
-                    None,
-                    Some(destination),
-                    policy,
-                    None,
-                )
+                box_nyxagent_future(|| {
+                    proxy_raw(
+                        state,
+                        auth,
+                        credential.raw_key.as_str(),
+                        "GET",
+                        "v1/capabilities",
+                        None,
+                        None,
+                        Some(destination),
+                        policy,
+                        None,
+                    )
+                })
                 .await
             },
         )
@@ -3195,7 +3252,7 @@ pub(super) async fn restart_metadata(
     let models = if deployment.is_some() {
         tokio::time::timeout_at(
             deadline,
-            live_model_info(state, auth, policy, credential.as_ref()),
+            box_nyxagent_future(|| live_model_info(state, auth, policy, credential.as_ref())),
         )
         .await
         .ok()
@@ -3374,16 +3431,18 @@ pub(crate) async fn run_turn(
     } else {
         turn_http_egress(&row, state.clone(), auth.clone())
     };
-    let settled = crate::services::assistant_nyxagent_runtime::run_owner_turn(
-        state.clone(),
-        egress,
-        row.clone(),
-        text,
-        credential,
-        policy,
-        permit,
-        events,
-    )
+    let settled = box_nyxagent_future(|| {
+        crate::services::assistant_nyxagent_runtime::run_owner_turn(
+            state.clone(),
+            egress,
+            row.clone(),
+            text,
+            credential,
+            policy,
+            permit,
+            events,
+        )
+    })
     .await;
     if let Some(settled) = settled {
         tracing::debug!(conversation_id = %row.id, message_id = %settled.message_id, "Assistant reply settled");

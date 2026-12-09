@@ -223,10 +223,12 @@ export function MachineDesktopPanel({
       }
     };
     let activity: DesktopActivity | undefined;
+    let paintRequest: number | null = null;
     const paint = () => {
+      paintRequest = null;
       if (disposed || !target || !hasFrame) return;
-      target.width = surface.width;
-      target.height = surface.height;
+      if (target.width !== surface.width) target.width = surface.width;
+      if (target.height !== surface.height) target.height = surface.height;
       const context = target.getContext("2d");
       if (!context) return;
       context.drawImage(surface, 0, 0);
@@ -240,6 +242,11 @@ export function MachineDesktopPanel({
         context.strokeStyle = "#ffffff";
         context.lineWidth = 2;
         context.stroke();
+      }
+    };
+    const schedulePaint = () => {
+      if (target && hasFrame && paintRequest === null) {
+        paintRequest = requestAnimationFrame(paint);
       }
     };
     ws.onopen = () => {
@@ -256,7 +263,7 @@ export function MachineDesktopPanel({
           activity = update;
           setAction(update.tool.replaceAll("_", " "));
           setActivityAt(Date.now());
-          paint();
+          schedulePaint();
           return;
         }
         const frame = desktopFrame(event.data, session.current);
@@ -298,7 +305,7 @@ export function MachineDesktopPanel({
                 ?.drawImage(next, rect?.x ?? 0, rect?.y ?? 0);
               hasFrame = true;
               lastFrame = frame.sequence;
-              paint();
+              schedulePaint();
             } finally {
               next.close();
             }
@@ -330,7 +337,7 @@ export function MachineDesktopPanel({
             if (message.controller !== "agent") {
               activity = undefined;
               setAction("");
-              paint();
+              schedulePaint();
             }
             setControls(message.controls === true);
             setController(
@@ -365,6 +372,7 @@ export function MachineDesktopPanel({
     };
     return () => {
       disposed = true;
+      if (paintRequest !== null) cancelAnimationFrame(paintRequest);
       surface.width = 0;
       surface.height = 0;
       socket.current = null;

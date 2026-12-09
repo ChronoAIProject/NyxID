@@ -153,55 +153,172 @@ it("clears authority after disconnect and reconnects with a fresh socket", () =>
   expect(Socket.instances).toHaveLength(2);
   expect(socket.close).toHaveBeenCalledOnce();
 });
-it("paints ordered dirty rectangles and requests a full frame when a base is missing", async () => {
-  const drawImage = vi.fn();
-  vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue({
-    drawImage,
-    clearRect: vi.fn(),
-  } as unknown as CanvasRenderingContext2D);
-  const close = vi.fn();
-  const decode = vi
-    .fn()
-    .mockResolvedValueOnce({ width: 1280, height: 800, close })
-    .mockResolvedValueOnce({ width: 64, height: 64, close });
-  vi.stubGlobal("createImageBitmap", decode);
-  const id = "12345678-1234-4234-8234-123456789abc";
-  const packet = (sequence: bigint, base: bigint) => {
-    const bytes = new Uint8Array(54 + 3);
-    bytes.set([78, 89, 88, 77, 1, 0]);
-    const hex = id.replaceAll("-", "");
-    for (let n = 0; n < 16; n++)
-      bytes[6 + n] = Number.parseInt(hex.slice(n * 2, n * 2 + 2), 16);
-    const view = new DataView(bytes.buffer);
-    view.setBigUint64(22, sequence);
-    bytes.set([78, 89, 88, 68], 30);
-    const rectangle =
-      base === 0n ? [1280, 800, 0, 0, 1280, 800] : [1280, 800, 64, 128, 64, 64];
-    rectangle.forEach((value, n) => view.setUint16(34 + n * 2, value));
-    view.setBigUint64(46, base);
-    return bytes.buffer;
+const desktopSession = "12345678-1234-4234-8234-123456789abc";
+
+function desktopPacket(kind: number, payload: Uint8Array, sequence = 0n) {
+  const bytes = new Uint8Array(30 + payload.length);
+  bytes.set([78, 89, 88, 77, kind, 0]);
+  const hex = desktopSession.replaceAll("-", "");
+  for (let n = 0; n < 16; n++)
+    bytes[6 + n] = Number.parseInt(hex.slice(n * 2, n * 2 + 2), 16);
+  new DataView(bytes.buffer).setBigUint64(22, sequence);
+  bytes.set(payload, 30);
+  return bytes.buffer;
+}
+
+function framePacket(sequence: bigint, base: bigint, x = 64, y = 128, width = 1280) {
+  const payload = new Uint8Array(24 + 3);
+  payload.set([78, 89, 88, 68]);
+  const view = new DataView(payload.buffer);
+  const rectangle = base === 0n ? [width, 800, 0, 0, width, 800] : [width, 800, x, y, 64, 64];
+  rectangle.forEach((value, n) => view.setUint16(4 + n * 2, value));
+  view.setBigUint64(16, base);
+  return desktopPacket(1, payload, sequence);
+}
+
+function cursorPacket(x: number, y: number) {
+  const payload = new TextEncoder().encode(
+    JSON.stringify({ tool: "move", cursor: { x, y } }),
+  );
+  return desktopPacket(11, payload);
+}
+
+function setupPresentation(target: HTMLElement) {
+  const visible = {
+    drawImage: vi.fn(), clearRect: vi.fn(), beginPath: vi.fn(),
+    arc: vi.fn(), fill: vi.fn(), stroke: vi.fn(),
   };
+  const offscreen = { drawImage: vi.fn() };
+  const getContext = vi.mocked(HTMLCanvasElement.prototype.getContext);
+  getContext.mockImplementation(function (this: HTMLCanvasElement) {
+    return (this === target ? visible : offscreen) as unknown as CanvasRenderingContext2D;
+  });
+  const pending = new Map<number, FrameRequestCallback>();
+  let nextId = 0;
+  const request = vi.fn((callback: FrameRequestCallback) => {
+    const id = nextId++;
+    pending.set(id, callback);
+    return id;
+  });
+  const cancel = vi.fn((id: number) => { pending.delete(id); });
+  vi.stubGlobal("requestAnimationFrame", request);
+  vi.stubGlobal("cancelAnimationFrame", cancel);
+  return {
+    visible, offscreen, request, cancel,
+    advanceFrame() {
+      const callbacks = [...pending.values()];
+      pending.clear();
+      act(() => callbacks.forEach((callback) => callback(performance.now())));
+    },
+  };
+}
+
+it("presents dependent dirty rectangles and the latest cursor in one canvas copy without resizing", async () => {
   render(<MachineDesktopPanel nodeId="node" />);
+  const target = screen.getByLabelText<HTMLCanvasElement>(/Machine screen/);
+  const { visible, offscreen, request, advanceFrame } = setupPresentation(target);
+  const setWidth = vi.spyOn(HTMLCanvasElement.prototype, "width", "set");
+  const setHeight = vi.spyOn(HTMLCanvasElement.prototype, "height", "set");
+  const close = vi.fn();
+  const firstPatch = { width: 64, height: 64, close };
+  const secondPatch = { width: 64, height: 64, close };
+  vi.stubGlobal("createImageBitmap", vi.fn()
+    .mockResolvedValueOnce({ width: 1280, height: 800, close })
+    .mockResolvedValueOnce(firstPatch)
+    .mockResolvedValueOnce(secondPatch));
   const socket = Socket.instances[0]!;
-  act(() =>
-    socket.message({ type: "connected", session_id: id, controller: "agent" }),
-  );
+  act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
   await act(async () => {
-    socket.onmessage?.({ data: packet(1n, 0n) });
-    socket.onmessage?.({ data: packet(2n, 1n) });
+    socket.onmessage?.({ data: cursorPacket(0.25, 0.25) });
+    socket.onmessage?.({ data: framePacket(1n, 0n) });
   });
-  expect(decode).toHaveBeenCalledTimes(2);
-  expect(drawImage).toHaveBeenCalledWith(
-    expect.objectContaining({ width: 64 }),
-    64,
-    128,
-  );
-  expect(close).toHaveBeenCalledTimes(2);
-  await act(async () => socket.onmessage?.({ data: packet(4n, 3n) }));
-  expect(decode).toHaveBeenCalledTimes(2);
-  expect(JSON.parse(socket.send.mock.lastCall![0])).toEqual({
-    type: "refresh_frame",
+  advanceFrame();
+  const surface = visible.drawImage.mock.lastCall![0];
+  expect(visible.arc).toHaveBeenLastCalledWith(320, 200, 9, 0, Math.PI * 2);
+  expect([target.width, target.height]).toEqual([1280, 800]);
+  visible.drawImage.mockClear();
+  visible.arc.mockClear();
+  offscreen.drawImage.mockClear();
+  request.mockClear();
+  setWidth.mockClear();
+  setHeight.mockClear();
+
+  await act(async () => {
+    socket.onmessage?.({ data: framePacket(2n, 1n) });
+    socket.onmessage?.({ data: cursorPacket(0.5, 0.75) });
+    socket.onmessage?.({ data: framePacket(3n, 2n, 192, 256) });
   });
+  expect(offscreen.drawImage.mock.calls).toEqual([
+    [firstPatch, 64, 128],
+    [secondPatch, 192, 256],
+  ]);
+  expect(close).toHaveBeenCalledTimes(3);
+  expect(socket.send).not.toHaveBeenCalled();
+  expect(request).toHaveBeenCalledOnce();
+  expect(visible.drawImage).not.toHaveBeenCalled();
+
+  advanceFrame();
+  expect(visible.drawImage.mock.calls).toEqual([[surface, 0, 0]]);
+  expect(visible.arc.mock.calls).toEqual([[640, 600, 9, 0, Math.PI * 2]]);
+  expect(setWidth).not.toHaveBeenCalled();
+  expect(setHeight).not.toHaveBeenCalled();
+});
+
+it("requests and presents a recovery frame after a missing base", async () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const target = screen.getByLabelText<HTMLCanvasElement>(/Machine screen/);
+  const { visible, request, advanceFrame } = setupPresentation(target);
+  const close = vi.fn();
+  const decode = vi.fn()
+    .mockResolvedValueOnce({ width: 1280, height: 800, close })
+    .mockResolvedValueOnce({ width: 1600, height: 800, close });
+  vi.stubGlobal("createImageBitmap", decode);
+  const socket = Socket.instances[0]!;
+  act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
+  await act(async () => socket.onmessage?.({ data: framePacket(1n, 0n) }));
+  advanceFrame();
+  const setWidth = vi.spyOn(HTMLCanvasElement.prototype, "width", "set");
+  const setHeight = vi.spyOn(HTMLCanvasElement.prototype, "height", "set");
+  request.mockClear();
+  visible.drawImage.mockClear();
+
+  await act(async () => socket.onmessage?.({ data: framePacket(4n, 3n) }));
+  expect(decode).toHaveBeenCalledOnce();
+  expect(socket.send.mock.calls).toEqual([[JSON.stringify({ type: "refresh_frame" })]]);
+  expect(request).not.toHaveBeenCalled();
+
+  await act(async () => socket.onmessage?.({ data: framePacket(5n, 0n, 0, 0, 1600) }));
+  advanceFrame();
+  expect(visible.drawImage).toHaveBeenCalledOnce();
+  expect([target.width, target.height]).toEqual([1600, 800]);
+  expect(setWidth.mock.contexts.filter((canvas) => canvas === target)).toHaveLength(1);
+  expect(setHeight.mock.contexts).not.toContain(target);
+});
+
+it.each(["session switch", "unmount"])("cancels pending canvas presentation on %s", async (reason) => {
+  const view = render(<MachineDesktopPanel nodeId="node" conversationId="old" />);
+  const target = screen.getByLabelText(/Machine screen/);
+  const { visible, request, cancel, advanceFrame } = setupPresentation(target);
+  vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue({ width: 1280, height: 800, close: vi.fn() }));
+  const socket = Socket.instances[0]!;
+  act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
+  await act(async () => {
+    socket.onmessage?.({ data: framePacket(1n, 0n) });
+    socket.onmessage?.({ data: cursorPacket(0.5, 0.75) });
+  });
+  expect(request).toHaveBeenCalledOnce();
+
+  if (reason === "session switch") {
+    view.rerender(<MachineDesktopPanel nodeId="node" conversationId="new" />);
+    expect(Socket.instances).toHaveLength(2);
+  } else {
+    view.unmount();
+  }
+  expect(socket.close).toHaveBeenCalledOnce();
+  expect(cancel).toHaveBeenCalledWith(request.mock.results[0]!.value);
+  advanceFrame();
+  expect(visible.drawImage).not.toHaveBeenCalled();
+  expect(visible.arc).not.toHaveBeenCalled();
 });
 
 it("remembers a collapsed strip per conversation and keeps its Stop control", () => {

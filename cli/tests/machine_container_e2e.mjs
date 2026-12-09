@@ -2,6 +2,7 @@
 // mounted read-only under /test. All credential values are generated in memory.
 import assert from 'node:assert/strict';
 import {contexts} from './machine_context_e2e.mjs';
+import {verifyMachineFonts} from './machine_fonts_e2e.mjs';
 import {spawn,spawnSync} from 'node:child_process';
 import {createHash,createHmac,randomBytes,randomUUID} from 'node:crypto';
 import {once} from 'node:events';
@@ -126,6 +127,7 @@ async function measureFrames(label,duration,action){
 try{
  run('python3',['/test/machine_native_host_e2e.py']);
  console.log('Native host: 200 first exchanges and socket-EOF exits with stdin open passed');
+ await verifyMachineFonts();
  const testDirectory=await fs.mkdtemp('/tmp/nyxid-browser-test-');await fs.chmod(testDirectory,0o755);
  run('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',`${testDirectory}/tls.key`,'-out',`${testDirectory}/tls.crt`,'-subj','/CN=NyxID local test','-addext','subjectAltName=IP:127.0.0.1','-addext','basicConstraints=critical,CA:TRUE']);
  run('runuser',['-u','browser','--','mkdir','-p','/home/browser/.pki/nssdb']);
@@ -272,8 +274,12 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
 
  // A small realistic task: filter a catalog, choose a result, complete a form,
  // choose priority and submit. Each extension action also observes the page.
- const savedTasks=[];
+ const savedTasks=[],ticketPosts=[];
  browserSite=http.createServer((req,res)=>{
+  if(req.method==='POST'&&req.url==='/ticket-form'){let body='';req.on('data',chunk=>{body+=chunk;});req.on('end',()=>{ticketPosts.push(body);res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket recorded</title><h1>Ticket recorded</h1>');});return;}
+  if(req.url==='/ticket-form'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket form</title><form method="post" action="/ticket-form"><input name="note" aria-label="Ticket note" value="draft"><button type="submit">Record ticket</button></form>');return;}
+  if(req.url==='/queue'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Shift queue</title><h1>Shift queue</h1><a href="/ticket">Open ticket 100</a><script>document.title="Shift queue ("+history.length+")";</script>');return;}
+  if(req.url==='/ticket'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket 100</title><h1>Ticket 100</h1><script>document.title="Ticket 100 ("+history.length+")";</script>');return;}
   if(req.url.startsWith('/event?')) {siteEvents.push(Object.fromEntries(new URL(req.url,'http://fixture').searchParams));res.end('ok');return;}
   if(req.url==='/trusted') {res.setHeader('content-type','text/html');res.end(`<!doctype html><title>Trusted interactions</title><style>body{padding:30px;font:20px sans-serif}button,a,input{display:block;margin:20px}</style>
    <button onclick="if(event.isTrusted && navigator.userActivation.isActive){window.open('/popup');fetch('/event?popup=trusted')}">Open popup</button>
@@ -370,6 +376,73 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
   } finally {process.kill(child.pid,'SIGCONT');}
   await healthySecure(scenario);
  }
+ // Fresh secure browser (#3378, #3381): kill Chromium so the next navigate starts
+ // on a brand-new window with omnibox focus, then verify trusted type stays in
+ // the page and two-navigate back/forward restore history without browser_unavailable.
+ process.kill(child.pid,'SIGSTOP');
+ try{for(const pid of await securePids())process.kill(pid,'SIGKILL');await delay(150);}
+ finally{process.kill(child.pid,'SIGCONT');}
+ const formPage=await browser('navigate',{url:browserUrl+'ticket-form'});
+ assert.equal(formPage.status,'ok',JSON.stringify(formPage));
+ const noteInput=formPage.snapshot.elements.find(e=>e.label==='Ticket note');
+ assert(noteInput,'ticket note input visible');
+ const typedNote=await browser('type',{ref:noteInput.ref,text:'approved 42'});
+ assert.equal(typedNote.status,'ok',JSON.stringify(typedNote));
+ assert.equal(typedNote.input_mode,'trusted');
+ assert.equal(typedNote.snapshot.url,browserUrl+'ticket-form','type must keep tab on form origin');
+ const beforeSubmit=await browser('snapshot');
+ assert.equal(beforeSubmit.snapshot.url,browserUrl+'ticket-form');
+ const recordButton=beforeSubmit.snapshot.elements.find(e=>e.label==='Record ticket');
+ assert(recordButton,'record ticket button visible');
+ const submittedTicket=await browser('click',{ref:recordButton.ref});
+ assert.equal(submittedTicket.status,'ok',JSON.stringify(submittedTicket));
+ await waitFor(()=>ticketPosts.length===1,'ticket form POST received',10000);
+ assert.equal(ticketPosts.length,1,'single click submits exactly one POST');
+ assert.equal(new URLSearchParams(ticketPosts[0]).get('note'),'approved 42');
+ assert.equal(submittedTicket.snapshot.url,browserUrl+'ticket-form');
+ // Direct navigate history (#3381): two navigates in one tab restore via back/forward.
+ const queueNav=await browser('navigate',{url:browserUrl+'queue'});
+ assert.equal(queueNav.status,'ok',JSON.stringify(queueNav));
+ const historyTab=queueNav.snapshot.tab_id;
+ const ticketNav=await browser('navigate',{tab_id:historyTab,url:browserUrl+'ticket'});
+ assert.equal(ticketNav.status,'ok',JSON.stringify(ticketNav));
+ assert.equal(ticketNav.snapshot.tab_id,historyTab);
+ assert.match(ticketNav.snapshot.title,/Ticket 100/);
+ const navBack=await browser('back',{tab_id:historyTab});
+ assert.equal(navBack.status,'ok',JSON.stringify(navBack));
+ assert.equal(navBack.snapshot.url,browserUrl+'queue');
+ assert.match(navBack.snapshot.title,/Shift queue/);
+ const afterBackSnap=await browser('snapshot',{tab_id:historyTab});
+ assert.equal(afterBackSnap.snapshot.url,browserUrl+'queue');
+ const navForward=await browser('forward',{tab_id:historyTab});
+ assert.equal(navForward.status,'ok',JSON.stringify(navForward));
+ assert.equal(navForward.snapshot.url,browserUrl+'ticket');
+ assert.match(navForward.snapshot.title,/Ticket 100/);
+ // Clean single-entry tab refuses back with no_back_history (never browser_unavailable),
+ // and ordinary link navigation still supports back and forward.
+ const cleanTab=await browser('tabs_new',{url:browserUrl+'queue'});
+ assert.equal(cleanTab.status,'ok',JSON.stringify(cleanTab));
+ const cleanTabId=cleanTab.snapshot.tab_id;
+ const noBackResult=await browser('back',{tab_id:cleanTabId});
+ assert.equal(noBackResult.status,'refused',JSON.stringify(noBackResult));
+ assert.match(noBackResult.reason,/^no_back_history/);
+ assert.notEqual(noBackResult.reason,'browser_unavailable');
+ assert.equal(noBackResult.snapshot.url,browserUrl+'queue');
+ const ticketLink=cleanTab.snapshot.elements.find(e=>e.label==='Open ticket 100');
+ assert(ticketLink,'queue link visible');
+ const viaLink=await browser('click',{tab_id:cleanTabId,ref:ticketLink.ref});
+ assert.equal(viaLink.status,'ok',JSON.stringify(viaLink));
+ assert.equal(viaLink.snapshot.url,browserUrl+'ticket');
+ const linkBack=await browser('back',{tab_id:cleanTabId});
+ assert.equal(linkBack.status,'ok',JSON.stringify(linkBack));
+ assert.equal(linkBack.snapshot.url,browserUrl+'queue');
+ assert.match(linkBack.snapshot.title,/Shift queue/);
+ const linkForward=await browser('forward',{tab_id:cleanTabId});
+ assert.equal(linkForward.status,'ok',JSON.stringify(linkForward));
+ assert.equal(linkForward.snapshot.url,browserUrl+'ticket');
+ assert.match(linkForward.snapshot.title,/Ticket 100/);
+ await browser('tabs_close',{tab_id:cleanTabId});
+ console.log('Fresh secure browser trusted form type/POST and direct/link history back/forward: passed');
  let observed=await browser('navigate',{url:browserUrl});
  assert.equal(observed.status,'ok',JSON.stringify(observed));
  assert.match(observed.snapshot.text,/Project catalog/);

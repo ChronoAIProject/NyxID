@@ -311,12 +311,16 @@ class WorkspaceTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         result = analyze_tree(root)
         excluded = set(result.excluded())
-        self.assertNotIn("backend/src/main.rs", excluded)
-        self.assertNotIn("cli/src/main.rs", excluded)
-        self.assertNotIn("cli/src/node/machine/runtime.rs", excluded)
-        self.assertNotIn("service-adapters/src/test_support.rs", excluded)
-        self.assertNotIn("cli/src/node/machine/native_desktop_linux.rs", excluded)
-        self.assertIn("machine-updater/src/kubernetes_credentials_tests.rs", excluded)
+        for kept in (
+            "backend/src/main.rs",
+            "cli/src/main.rs",
+            "cli/src/node/machine/runtime.rs",
+            "service-adapters/src/test_support.rs",
+            "cli/src/node/machine/native_desktop_linux.rs",
+        ):
+            self.assertIn(kept, result.files)
+            self.assertNotIn(kept, excluded)
+        self.assertIn("cli/src/test_support.rs", excluded)
         self.assertIn("backend/src/handlers/proxy_concurrency_tests.rs", excluded)
         for path in excluded:
             self.assertTrue(path.endswith(".rs"), path)

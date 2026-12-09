@@ -175,8 +175,19 @@ pub async fn update_settings(
     if let Some(v) = body.telegram_enabled {
         update_doc.insert("telegram_enabled", v);
     }
-    if let Some(v) = requested_mode.and_then(GlobalApprovalMode::stored) {
-        update_doc.insert("approval_required", v);
+    let mut unset_doc = doc! {};
+    match requested_mode {
+        Some(GlobalApprovalMode::WritesOnly) => {
+            update_doc.insert("approval_writes_only", true);
+            unset_doc.insert("approval_required", "");
+        }
+        Some(mode) => {
+            if let Some(v) = mode.stored() {
+                update_doc.insert("approval_required", v);
+            }
+            unset_doc.insert("approval_writes_only", "");
+        }
+        None => {}
     }
     if let Some(v) = body.approval_timeout_secs {
         debug_assert!(
@@ -197,8 +208,8 @@ pub async fn update_settings(
     }
 
     let mut update = doc! { "$set": update_doc };
-    if body.global_approval_mode == Some(GlobalApprovalMode::WritesOnly) {
-        update.insert("$unset", doc! { "approval_required": "" });
+    if !unset_doc.is_empty() {
+        update.insert("$unset", unset_doc);
     }
     state
         .db
@@ -215,7 +226,7 @@ pub async fn update_settings(
         Some(serde_json::json!({
             "telegram_enabled": updated.telegram_enabled,
             "approval_required": updated.approval_required,
-            "global_approval_mode": GlobalApprovalMode::from_stored(updated.approval_required),
+            "global_approval_mode": GlobalApprovalMode::of_channel(&updated),
             "approval_suspended": false,
             "approval_delivery_configured": delivery_configured(&state, &updated),
             "approval_timeout_secs": updated.approval_timeout_secs,
@@ -324,7 +335,7 @@ pub async fn telegram_disconnect(
         .await?;
 
     let updated_channel = notification_service::get_or_create_channel(&state.db, &user_id).await?;
-    let web_only = updated_channel.approval_required != Some(false)
+    let web_only = GlobalApprovalMode::of_channel(&updated_channel) != GlobalApprovalMode::Off
         && !delivery_configured(&state, &updated_channel);
 
     audit_service::log_for_user(
@@ -390,8 +401,8 @@ fn to_settings_response(
                 .is_some_and(|expires_at| expires_at > Utc::now()),
         telegram_username: channel.telegram_username.clone(),
         telegram_enabled: channel.telegram_enabled,
-        approval_required: channel.approval_required != Some(false),
-        global_approval_mode: GlobalApprovalMode::from_stored(channel.approval_required),
+        approval_required: GlobalApprovalMode::of_channel(channel) != GlobalApprovalMode::Off,
+        global_approval_mode: GlobalApprovalMode::of_channel(channel),
         approval_suspended: false,
         approval_delivery_configured: delivery_configured,
         approval_web_available: true,
@@ -482,7 +493,7 @@ mod tests {
             0
         );
         let Json(updated) = update_settings(
-            State(state),
+            State(state.clone()),
             crate::test_utils::test_auth_user(&owner),
             Json(request(
                 serde_json::json!({"approval_timeout_secs":60,"telegram_enabled":false}),
@@ -490,15 +501,43 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(updated.global_approval_mode, GlobalApprovalMode::WritesOnly);
+        assert_eq!(updated.global_approval_mode, GlobalApprovalMode::Off);
+        assert!(!updated.approval_required);
         assert_eq!(updated.approval_timeout_secs, 60);
-        let raw = db
-            .collection::<bson::Document>(COLLECTION_NAME)
-            .find_one(doc! {"user_id":&owner})
+        let raw = || async {
+            db.collection::<bson::Document>(COLLECTION_NAME)
+                .find_one(doc! {"user_id":&owner})
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let row = raw().await;
+        assert!(!row.contains_key("approval_required"));
+        assert!(!row.contains_key("approval_writes_only"));
+        // Writes only is stored as its own marker with the boolean removed, so
+        // replicas that only read the boolean still see Writes only.
+        for (mode, legacy, marker) in [
+            ("writes_only", None, Some(true)),
+            ("all", Some(true), None),
+            ("writes_only", None, Some(true)),
+            ("off", Some(false), None),
+        ] {
+            let Json(updated) = update_settings(
+                State(state.clone()),
+                crate::test_utils::test_auth_user(&owner),
+                Json(request(serde_json::json!({"global_approval_mode":mode}))),
+            )
             .await
-            .unwrap()
             .unwrap();
-        assert!(!raw.contains_key("approval_required"));
+            assert_eq!(
+                serde_json::to_value(updated.global_approval_mode).unwrap(),
+                mode
+            );
+            assert_eq!(updated.approval_required, mode != "off");
+            let row = raw().await;
+            assert_eq!(row.get_bool("approval_required").ok(), legacy, "{mode}");
+            assert_eq!(row.get_bool("approval_writes_only").ok(), marker, "{mode}");
+        }
         db.drop().await.unwrap();
     }
 
@@ -515,7 +554,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(first.approval_required && first.approval_web_available);
+        assert!(!first.approval_required && first.approval_web_available);
+        assert_eq!(first.global_approval_mode, GlobalApprovalMode::Off);
         assert!(!first.approval_suspended && !first.approval_delivery_configured);
         assert_eq!(first.approval_timeout_secs, 300);
         for required in [false, true] {
@@ -601,6 +641,7 @@ mod tests {
             approval_timeout_secs: 30,
             grant_expiry_days: 30,
             approval_required: Some(false),
+            approval_writes_only: None,
             group_mentions_enabled: true,
             push_enabled: false,
             push_devices: vec![],

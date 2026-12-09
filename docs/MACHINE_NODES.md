@@ -143,12 +143,13 @@ removable. The developer browser receives no saved logins. Change review resolve
 Separate and shared workspace requests display **Review machine access approval**
 beside the submission status. The link opens the NyxBot conversation and
 approval card identified by the server's response. The notice is scoped to the
-requested revision, and mode changes require owner approval. A context request
-starts with an explicit empty machine-login selection when the prior selection
-was inherited. The UI states this before the request and points to the machine
-login editor after approval. Healthy separated access places the shared-access
-option behind **Switch to shared legacy access (advanced)**. Missing selection
-and unavailable support keep recovery visible.
+requested revision. Mode changes require owner approval even in Full access.
+A closed request can be retried while selection is still required. A context
+request starts with an explicit empty machine-login selection when the prior
+selection was inherited. The UI states this before the request and points to
+the machine login editor after approval. Healthy separated access places the
+shared-access option behind **Switch to shared legacy access (advanced)**.
+Missing selection and unavailable support keep recovery visible.
 
 Capability saves parse and cache the server's returned machine options and reset
 the form to the accepted revision and values. A blocked draft names its machine
@@ -305,7 +306,7 @@ model knows when to use them. Names:
 |---|---|
 | `nyx__machine_list` | Machines the caller may use: name, id, status, OS, capabilities, roots, computer mode, confirmation setting |
 | `nyx__machine_exec` | Run a command. `{machine, command, cwd?, services? (explicit slugs or IDs; default empty), env?, stdin?, timeout_secs? (default 120, max node limit), background? }`. Foreground returns `{exit_code, stdout, stderr, truncated, duration_ms}`; background returns `{job_id}` |
-| `nyx__machine_job` | `{machine, job_id, wait_secs? (≤ 60), output_offset?}` → status, exit code, new output since the offset |
+| `nyx__machine_job` | `{machine, job_id, wait_secs? (≤ 60), output_offset?, stderr_offset?}` → status, exit code, new output since each offset |
 | `nyx__machine_job_cancel` | Cancel a job (kills its whole process group) |
 | `nyx__machine_list_files` | `{machine, path, depth?, glob?}` bounded listing |
 | `nyx__machine_read_file` | `{machine, path, offset?, limit?, encoding? text\|base64}` paginated; binary files as base64 only when asked |
@@ -319,7 +320,14 @@ model knows when to use them. Names:
   truncated at 10,000 characters (`docs/chat/08-nyxagent-engine.md`, Tool
   images). So results are compact JSON, streams are capped (head and tail kept,
   with `truncated` flags and byte counts), and reads, job output and listings
-  paginate. Hard caps are server-side and node-side.
+  paginate. Hard caps are server-side and node-side. Text pages from
+  `nyx__machine_read_file` (`encoding: "text"`) and `nyx__machine_job`
+  (`stdout` and `stderr`, each using its own byte offset) end on a UTF-8
+  character boundary by backing off at most 3 bytes and returning the consumed
+  source-byte offset; if `limit` is smaller than one UTF-8 character, a single
+  complete character is returned so paging makes progress without replacing
+  valid bytes, while genuinely invalid UTF-8 bytes keep lossy decoding and
+  `encoding: "base64"` returns exact byte slices.
 - **Images.** Screenshots and other images from `nyx__machine_computer` follow
   the existing tool-image pipeline: chat keys get a text note plus an owner-only
   conversation attachment; pixels never enter the result text. The driver's
@@ -719,6 +727,11 @@ logging to a website and then hand back the control to nyxbot".
     The web viewer uses the frontend's same-origin `/api/v1/` WebSocket proxy,
     preserving session cookies and the page's `connect-src 'self'` policy.
     `node_ws_url` is companion ingress and must not select the human viewer host.
+  - The web viewer composites JPEG updates in sequence on an offscreen canvas.
+    At most once per browser animation frame, it copies the latest composite
+    to the visible canvas and draws the current agent cursor. It resizes the
+    visible canvas only when the frame dimensions change and cancels pending
+    presentation when the viewer closes or switches sessions.
   - Cross-replica: follow the existing browser SSH terminal (`/ssh/{id}/terminal`)
     and node dispatch patterns, so the browser and the node can be on different
     replicas.
@@ -1253,7 +1266,7 @@ Shared checks and performance thresholds are unchanged.
 | Owner commands, jobs, files, git, services and attachments | Production CLI through real loopback WS; command cancellation/output tests, anchored file operations, job-token reconnect/expiry tests, real smart-HTTP clone/fetch/pull/push plus service proxy fixture; screenshot attachment ownership/magic/turn limits and container file transfers. |
 | Specialist grant and guest exclusion | `machine_specialist_permission_is_explicit_durable_and_revocable`, `machine_authority_owner_guest_org_membership_offline_and_capabilities`, MCP discovery/call authority matrix and live specialist gateway scope. |
 | Computer use and recovery | Production-image test verifies page text and indexed clicks through AT-SPI, warm cua actions, four driver crash/restart cycles without capability loss, and namespace-sandboxed renderers without the unsupported-flag infobar. |
-| Secure and developer browser paths | Extension tests cover stable refs, frame identity, bounded/paginated 500-row snapshots, protected-field refusal and deterministic CRX freshness. Container tests verify trusted popup/tab/file-chooser activation, overlay refusal, secure and dev cross-origin forms, dev CDP/console/network/attachments, local-file and secure-profile denial, and saved-login refusal in the dev browser. |
+| Secure and developer browser paths | Extension tests cover stable refs, frame identity, bounded/paginated 500-row snapshots, protected-field refusal and deterministic CRX freshness. Container tests verify Pan-CJK and color emoji font coverage and headless Chromium rendering, trusted popup/tab/file-chooser activation, overlay refusal, secure and dev cross-origin forms, dev CDP/console/network/attachments, local-file and secure-profile denial, and saved-login refusal in the dev browser. |
 | Automatic continuation and Stop | Backend tests exercise both upstream limits on the same bound session, 40-call windows with changed arguments/results, identical-sequence termination, text-only progress, atomic digest updates without raw data, retained context and diagnostic codes; quiet-stream Stop interrupts without waiting for a chunk. Container tests cancel a 30-second cua call, foreground command and gateway stream, fence late calls and prove the next turn works. |
 | Owner takeover and hand-back | Durable controller race/recovery tests, exact revision fencing, owner takeover shell/file/computer lockout and wake note, browser WS authorization, cross-replica relay; frontend display-switcher tests, independent controller state and legacy row migration, mutual X11 authentication denial, both display streams and real container input/hand-back tests. |
 | Saved login sign-in and privacy | Actual HTTPS username/password/TOTP sign-in in container Chromium; force-installed extension, policy denial, origin/field mismatch, password pinning, copy refusal, OS/socket isolation, encoded-output scrubbing and secret sweeps; backend storage/grant/org/card/opt-in tests and Saved logins form tests. |
@@ -1614,7 +1627,12 @@ a guided-update result before dispatch, not a timeout. `snapshot` returns the UR
 title, headings, visible text and labelled interactive elements with document-bound
 refs. `click`, `type`, `select`, `press`, `scroll`, `find`, `navigate`, `back`,
 `forward`, `tabs`, `tabs_new`, `tabs_switch`, `tabs_close` and `wait` return the
-updated compact snapshot in the same call. Navigation never replays an uncertain
+updated compact snapshot in the same call. `back` and `forward` traverse session
+history entries in frame 0 (including direct `navigate` entries as well as link
+navigations), falling back to browser tab history on non-script pages, and return
+a history-specific refusal (`no_back_history` or `no_forward_history`) with the
+current snapshot rather than `browser_unavailable` when no entry exists on a
+responsive tab. Navigation never replays an uncertain
 click. Password, current-password, new-password and one-time-code input values
 are excluded; `type` refuses those fields. Use `machine_fill_login` in the secure
 browser instead. Snapshots include visible child frames (including cross-origin
@@ -1625,9 +1643,19 @@ snapshot to a ref's subtree. `more`, `next_offset`, and per-frame markers explai
 truncation. Pages retain a bounded result budget even with hundreds of rows.
 
 Click/type/select/press use trusted OS input: the extension hit-tests the target
-with `elementFromPoint`, confirms keyboard focus and presentation readiness, and maps its rectangle through parent frames, browser UI
-and pixel scaling, and the supervisor sends XTest (Linux) or native cua input
-(macOS). Covered targets are refused. Actions still return a compact observation
+with `elementFromPoint`, confirms both document and element keyboard focus
+(`document.visibilityState === 'visible'`, `document.hasFocus()` and
+`document.activeElement === element`), reports whether the target is a text-entry
+field (`text_entry`), and checks presentation readiness, and maps its rectangle
+through parent frames, browser UI and pixel scaling, and the supervisor sends
+XTest (Linux) or native cua input (macOS). For `type` (and `press` on a
+`text_entry` target), the supervisor always clicks the hit-tested target once
+before sending keystrokes and re-verifies focus on the referenced element; if
+focus does not land on the target, it refuses with `input_not_focused` instead
+of typing outside the page. For `press` on non-text targets (such as buttons or
+links), the supervisor never clicks the target to focus it and requires verified
+focus before sending the key.
+Covered targets are refused. Actions still return a compact observation
 in the same call, including after a popup or native file chooser. An explicit
 `input_mode: "dom_fallback"` is available for compatibility and is labelled in
 the result; it cannot provide user activation. Owner control and Stop fence every
@@ -1778,8 +1806,9 @@ asynchronous work. Its native messaging port keeps the worker alive; disconnects
 reconnect with 500 ms–4 s backoff without replaying a lost action. Only an inbound
 native-host message resets the backoff: sending hello can precede an asynchronous
 connection failure. Extension update
-metadata uses the signed manifest's version. When the package hash changes, or an
-installed package is missing, a helper running as the browser user repairs only
+metadata uses the signed manifest's version. When the package hash changes, an
+installed file differs from the embedded extension package, or an installed
+package is missing, a helper running as the browser user repairs only
 that managed extension's registration in Preferences and Secure Preferences and
 removes its installed files before Chromium starts. Deleting files alone is
 insufficient: Chromium retains the policy-installed registration and does not
