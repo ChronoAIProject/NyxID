@@ -2635,7 +2635,7 @@ Polling remains a legacy DM-only fallback while `BILLING_ENABLED=false`. Paid de
 | GET | `/api/v1/admin/channel-bots/{id}/health` | Admin |
 | GET | `/api/v1/admin/channel-bots/webhook-rejections` | Admin; per-platform counters of unauthenticated rejections |
 
-CLI: `nyxid channel-bot health <id>` prints the diagnostics and the recommended action, and `nyxid channel-bot show <id>` appends the same block.
+CLI: `nyxid channel-bot health <id>` prints the diagnostics and the recommended action for managers; Member and Viewer responses print only mode and status. `nyxid channel-bot show <id>` appends the same role-specific block and displays `-` for an omitted credential source.
 
 **Diagnostics.** Only authenticated deliveries write the bot row:
 - `last_inbound_at`/`last_inbound_source` and `last_webhook_at` are stamped after billing admission.
