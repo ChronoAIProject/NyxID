@@ -1,30 +1,29 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { hookHarness } from "../assistant/assistantHookTestHarness";
+import { deferred, hookHarness } from "../assistant/assistantHookTestHarness";
 
-function setup(platform = "android") {
+function setup(platform = "android", opening?: Promise<{ type: string }>) {
   const listeners = new Map<string, Set<(state?: string) => void>>();
+  const appState = {
+    currentState: "active",
+    addEventListener: (event: string, listener: (state?: string) => void) => {
+      const callbacks = listeners.get(event) ?? new Set();
+      callbacks.add(listener);
+      listeners.set(event, callbacks);
+      return { remove: () => callbacks.delete(listener) };
+    },
+  };
   const h = hookHarness<(url: string) => Promise<boolean>>({
     "react-native": {
       Platform: { OS: platform },
-      AppState: {
-        currentState: "active",
-        addEventListener: (
-          event: string,
-          listener: (state?: string) => void,
-        ) => {
-          const callbacks = listeners.get(event) ?? new Set();
-          callbacks.add(listener);
-          listeners.set(event, callbacks);
-          return { remove: () => callbacks.delete(listener) };
-        },
-      },
+      AppState: appState,
     },
     "expo-web-browser": {
-      openBrowserAsync: async () => ({
-        type: platform === "android" ? "opened" : "dismiss",
-      }),
+      openBrowserAsync: async () =>
+        opening ?? {
+          type: platform === "android" ? "opened" : "dismiss",
+        },
     },
   });
   const { useAccountWebsite } = h.load(
@@ -36,6 +35,8 @@ function setup(platform = "android") {
   return {
     h,
     emit: (event: string, state?: string) => {
+      if (event === "change" && state !== undefined)
+        appState.currentState = state;
       for (const callback of listeners.get(event) ?? []) callback(state);
     },
     listeners,
@@ -92,6 +93,79 @@ test("unmount cancels a pending Android browser wait", async () => {
   await e.h.settle();
   e.h.unmount();
   assert.equal(await pending, false);
+  assert.ok(
+    [...e.listeners.values()].every((callbacks) => callbacks.size === 0),
+  );
+});
+
+for (const departedDuringLaunch of [false, true])
+  test(`a completed launch-time focus cycle is discarded and the next return still completes (departure during launch: ${departedDuringLaunch})`, async (t) => {
+    const opening = deferred<{ type: string }>();
+    const e = setup("android", opening.promise);
+    t.after(e.h.unmount);
+    let returned: boolean | undefined;
+    const pending = e.h
+      .value()("https://example.test/register")
+      .then((value) => {
+        returned = value;
+      });
+    e.emit("blur");
+    e.emit("focus");
+    // A fresh departure can precede the launch acknowledgement; its return is later.
+    if (departedDuringLaunch) e.emit("blur");
+    opening.resolve({ type: "opened" });
+    await e.h.settle();
+    assert.equal(returned, undefined);
+    if (!departedDuringLaunch) e.emit("blur");
+    e.emit("focus");
+    await pending;
+    assert.equal(returned, true);
+    assert.ok(
+      [...e.listeners.values()].every((callbacks) => callbacks.size === 0),
+    );
+  });
+
+test("a discarded launch-time focus cycle still permits a later foreground return", async (t) => {
+  const opening = deferred<{ type: string }>();
+  const e = setup("android", opening.promise);
+  t.after(e.h.unmount);
+  let returned: boolean | undefined;
+  const pending = e.h
+    .value()("https://example.test/orgs/example")
+    .then((value) => {
+      returned = value;
+    });
+  e.emit("blur");
+  e.emit("focus");
+  opening.resolve({ type: "opened" });
+  await e.h.settle();
+  assert.equal(returned, undefined);
+  e.emit("change", "background");
+  e.emit("change", "active");
+  await pending;
+  assert.equal(returned, true);
+});
+
+test("leaving the caller cancels after a launch-time focus cycle was discarded", async () => {
+  const opening = deferred<{ type: string }>();
+  const e = setup("android", opening.promise);
+  let returned: boolean | undefined;
+  const pending = e.h
+    .value()("https://example.test/register")
+    .then((value) => {
+      returned = value;
+    });
+  try {
+    e.emit("blur");
+    e.emit("focus");
+    opening.resolve({ type: "opened" });
+    await e.h.settle();
+    assert.equal(returned, undefined);
+  } finally {
+    e.h.unmount();
+    await pending;
+  }
+  assert.equal(returned, false);
   assert.ok(
     [...e.listeners.values()].every((callbacks) => callbacks.size === 0),
   );

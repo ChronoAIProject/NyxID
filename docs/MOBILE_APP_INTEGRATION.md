@@ -261,10 +261,16 @@ In **Account & security**, users can create an organization, join with an invita
 After the browser closes on iOS or the app returns to the foreground from the browser on Android, the app reloads the organization's membership data and refreshes the workspace services, agents, and groups queries. The refreshed membership determines the actions shown for the selected organization.
 
 Android also recognizes a return when the NyxID window loses and regains focus
-while remaining resumed, as in multi-window mode. An initial focus event or
-browser launch alone does not finish the wait. Registration uses the same
-return detection; it only restores sign-in guidance and never assumes that
-registration or verification succeeded.
+while remaining resumed, as in multi-window mode, once browser launch is
+acknowledged. A focus cycle completed while launch is pending is discarded;
+a later blur/focus cycle or background/foreground return can still finish the wait.
+A departure during launch remains eligible when focus returns afterward, and
+full background/foreground cycles retain fast-return behavior. An initial focus
+event or browser launch alone does not finish the wait. Unmounting the caller
+cancels its wait. Browser waiting does not disable sign-in or Settings
+navigation; their existing security guards still apply.
+Registration uses the same return detection; it only restores sign-in guidance
+and never assumes that registration or verification succeeded.
 
 ## Push Notification Setup
 

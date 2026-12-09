@@ -15,23 +15,30 @@ export function useAccountWebsite() {
       if (Platform.OS === "android") {
         // Chrome Custom Tabs report launch immediately. Subscribe before launch
         // so an immediate return also waits for the foreground transition.
-        let leftApp = false;
+        let backgrounded = false;
+        let blurred = false;
+        let launched = false;
         const returned = new Promise<boolean>((resolve) => {
           signal.addEventListener("abort", () => resolve(false), { once: true });
           const subscription = AppState.addEventListener("change", (state) => {
-            if (state === "background") leftApp = true;
-            if (state === "active" && leftApp) resolve(true);
+            if (state === "background") backgrounded = true;
+            if (state === "active" && backgrounded) resolve(true);
           });
-          // Multi-window Android can keep both activities resumed. Window focus
-          // still distinguishes returning to NyxID from merely opening a tab.
-          const blur = AppState.addEventListener("blur", () => { leftApp = true; });
+          // A completed focus cycle during launch can belong to transient system UI.
+          const blur = AppState.addEventListener("blur", () => { blurred = true; });
           const focus = AppState.addEventListener("focus", () => {
-            if (leftApp && AppState.currentState === "active") resolve(true);
+            if (blurred && AppState.currentState === "active") {
+              if (launched) resolve(true);
+              blurred = false;
+            }
           });
           stopWaiting = () => { subscription.remove(); blur.remove(); focus.remove(); };
         });
         const result = await openBrowserAsync(url);
-        if (result.type === "opened") return (await returned) && !signal.aborted;
+        if (result.type === "opened") {
+          launched = true;
+          return (await returned) && !signal.aborted;
+        }
         return false;
       }
 
