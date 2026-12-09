@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { deferred } from "../assistant/assistantHookTestHarness";
 import {
   preferencesFixture,
@@ -61,6 +62,70 @@ test("saved timezone updates the creation defaults for the same account epoch", 
     ),
   );
   screen.harness.unmount();
+});
+
+test("a creator settings read started before saving cannot replace the confirmed timezone", async () => {
+  const client = new QueryClient();
+  const screen = setupAutomationPreferences(undefined, client);
+  const response = deferred<{ timezone: string }>();
+  const queryKey = ["workspace", "automations", "settings", 1];
+  const options = {
+    queryKey,
+    queryFn: ({ signal }: { signal: AbortSignal }) => {
+      assert.equal(signal.aborted, false);
+      return response.promise;
+    },
+    retry: false,
+  };
+  const observer = new QueryObserver(client, options);
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    // The Automations list stays mounted behind the Settings sheet.
+    observer.setOptions({ ...options, enabled: false });
+    assert.equal(client.getQueryState(queryKey)?.fetchStatus, "fetching");
+    screen.field("Automation timezone", "Asia/Singapore");
+    screen.save();
+    await screen.settle();
+    assert.equal(observer.getCurrentResult().data?.timezone, "Asia/Singapore");
+    assert.equal(screen.back, 1);
+    response.resolve({ timezone: "UTC" });
+    await screen.settle();
+    assert.equal(observer.getCurrentResult().data?.timezone, "Asia/Singapore");
+  } finally {
+    response.resolve({ timezone: "UTC" });
+    unsubscribe();
+    screen.harness.unmount();
+    client.clear();
+  }
+});
+
+test("an account change during cache cancellation prevents publishing or leaving", async () => {
+  const client = new QueryClient();
+  const cancellation = deferred<void>();
+  const cancelQueries = client.cancelQueries.bind(client);
+  client.cancelQueries = async (...args) => {
+    await cancelQueries(...args);
+    await cancellation.promise;
+  };
+  const screen = setupAutomationPreferences(undefined, client);
+  try {
+    screen.field("Automation timezone", "Asia/Singapore");
+    screen.save();
+    await screen.settle();
+    assert.equal(screen.pending, true);
+    assert.equal(screen.cacheWrites.length, 0);
+    screen.switchAccount();
+    cancellation.resolve();
+    await screen.settle();
+    assert.equal(screen.pending, false);
+    assert.equal(screen.cacheWrites.length, 0);
+    assert.equal(screen.back, 0);
+  } finally {
+    cancellation.resolve();
+    await screen.settle();
+    screen.harness.unmount();
+    client.clear();
+  }
 });
 
 test("a previous account's save cannot update defaults or navigate the replacement account", async () => {

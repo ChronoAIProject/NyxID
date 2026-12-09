@@ -89,10 +89,14 @@ function AutomationPreferencesForm({
     mutationFn: (patch: AutomationPreferencesPatch) =>
       preferencesApi.update(patch, ensureAccount),
     onSuccess: async (result) => {
-      await client.cancelQueries({ queryKey, exact: true });
+      const settingsQueryKey = [...AUTOMATION_SETTINGS, epoch];
+      await Promise.all([
+        client.cancelQueries({ queryKey, exact: true }),
+        client.cancelQueries({ queryKey: settingsQueryKey, exact: true }),
+      ]);
       if (getAuthEpoch() !== epoch) return;
       client.setQueryData(queryKey, result);
-      client.setQueryData([...AUTOMATION_SETTINGS, epoch], {
+      client.setQueryData(settingsQueryKey, {
         timezone: result.timezone,
       });
       setTimezone(undefined);

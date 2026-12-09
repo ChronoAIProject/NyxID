@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { setImmediate } from "node:timers/promises";
+import type { QueryClient } from "@tanstack/react-query";
 import { hookHarness } from "../assistant/assistantHookTestHarness";
 
 type Element = { type: any; props: Record<string, any> };
@@ -21,6 +22,7 @@ export function setupAutomationPreferences(
     ...preferencesFixture,
     ...patch,
   }),
+  client?: QueryClient,
 ) {
   let saved: any = preferencesFixture;
   let guard: any;
@@ -68,10 +70,12 @@ export function setupAutomationPreferences(
         return mutation;
       },
       useQueryClient: () => ({
-        cancelQueries: async () => {},
+        cancelQueries: (...args: Parameters<QueryClient["cancelQueries"]>) =>
+          client?.cancelQueries(...args),
         setQueryData: (key: unknown[], value: unknown) => {
           if (key[0] === "account") saved = value;
           cacheWrites.push({ key: Array.from(key), value });
+          client?.setQueryData(key, value);
         },
         invalidateQueries: async ({ queryKey }: { queryKey: unknown[] }) => {
           invalidations.push(Array.from(queryKey));
