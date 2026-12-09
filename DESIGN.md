@@ -44,6 +44,52 @@ preference independent of the app.
 Keep each page focused: NyxBot shows the app and channels, How it works follows a
 request, Your agent explains client setup, Security explains permissions, Pricing
 explains billing, and Tools provides the directory. Solutions uses job tickets.
+Redesigned story heroes share one ground: the home page's violet glow under the
+header, a mono uppercase label, a staggered entrance, and paper objects in the
+home page's style showing a fictional job. Each page arranges them its own way, so
+the numbered trail is not repeated. How it works uses the trail (`StoryHero` with
+`trail`): four numbered stations; once the row is half on screen, a violet pulse
+travels the dashed line, stops inside each station, and lights it and its step dot.
+NyxBot uses the chat window (`StoryHero` with `chat`): a Telegram conversation in
+which the request, each app NyxBot used, typing dots and the reply appear in turn;
+every message is in the HTML and CSS alone reveals them. Your agent uses the
+wiring (`StoryHero` with `wiring`): a schematic on dotted paper with the clients on the
+left, NyxID (MCP, REST, model gateway, one scoped Agent Key per client) in the middle
+and the services on the right; the wires draw in. Security uses the
+vault (`StoryHero` with `vault`): an ink panel where CSS alone seals a fictional
+token with dots, one character at a time, then closes a violet lock; below it, the
+route shows the key exists only from NyxID onward. Reduced motion fades objects in
+order without movement and shows the token already sealed. Solutions' hero stacks the
+grid's own job tickets on the glow: the top ticket ticks its three steps, takes a
+rotated stamp ("Done" with a time, or a dashed "Waiting for your OK" for jobs that ask
+first) and slides away while the next comes forward, through every job. One CSS
+animation is its clock, so it pauses on hover, off screen and in background tabs;
+reduced motion shows one finished ticket. Each job page shows its workflow as a route
+(`SolutionRoute`): one stop per step with its app icons on a single line. When the route is 40% on
+screen a violet dot rides it once, easing into each stop and pausing while the stop lights with a
+soft ring. Where the job asks for your OK only sometimes, the stretches either side of that stop are
+dashed and a violet arc, the usual path, draws over it. Phones run the route down the left without
+the arc. The HTML is the finished route, so it reads complete without scripts or with reduced motion. Tools uses the orbit (`ToolOrbit`): NyxID at the centre, the chat apps
+you ask from on an inner ring and tools on an outer ring, with slowly turning dashed orbits. The logos rise in
+once; afterwards only the rings move, pausing on hover, off screen and in background tabs. Reduced motion
+shows the rings still. Its directory draws each tool as a logo tile. The Docs landing
+page (`/docs`) is a quiet index with no object: the glow, the mono label and a big headline, then one
+numbered row per way of using NyxID (name, one line, and a link to its first page) and the shared concepts
+as a numbered three-column list. Its content edges match the docs bar. Docs article pages open with a
+header (`DocArticleHeader`): a violet mono label for the surface and group, the title, the page's one-line
+summary and a faint glow behind the title only. They end with Previous and Next cards in reading order
+(`DocArticlePager`), and the sidebar marks the current page with a violet bar at its left edge. Pricing's hero leads with what you get and does not state the markup. Its answers sit under the headline:
+what it covers is a wide card on columns 1-2 ("More than 90 tools to connect", the catalog count rounded down
+to a ten, in violet, above a row of real tool logos and the rule that only services we supply come out of the
+balance); a monthly fee (none), using your own accounts (yes) and the cost (it follows the work) stack on
+columns 3-4. "What's included" follows: eight points on the offer (models and tools on one balance, no
+provider sign-ups, one itemised bill, payments and tax, keys staying with NyxID, approvals, chat channels,
+support). The 15% appears only lower down, in "How the price is worked out": the exact rule, one sentence
+tying the 15% to the offer above, and a small calculator (usage on a slider, Singapore GST on a switch) beside
+the receipt it fills in; the page loads showing the US$100 example, and the numbers change instantly while
+dragging. The questions list follows, beside its heading, and holds only what the page has not already said;
+each fact appears once. The page sits on one four-column grid: every second part (the hero lead, the
+stacked answers, the receipt) starts on column 3. All of its words come from `pricing-copy.json`.
 Use real app captures with fictional data; retain reduced-motion stills and visible
 availability labels. Shared navigation, locale/theme controls and the complete
 footer keep the pages connected. Production HTML links its page styles and contains
