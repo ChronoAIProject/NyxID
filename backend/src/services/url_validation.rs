@@ -72,12 +72,11 @@ pub(crate) async fn validate_public_http_url_with_limit(
     let resolved_addrs = if let Ok(ip) = normalized_host.parse::<std::net::IpAddr>() {
         vec![std::net::SocketAddr::new(ip, port)]
     } else {
-        tokio::net::lookup_host((normalized_host.as_str(), port))
+        resolve_public_url_host(&normalized_host, port)
             .await
             .map_err(|e| {
                 AppError::ValidationError(format!("Failed to resolve {field_name} host: {e}"))
             })?
-            .collect()
     };
 
     if resolved_addrs.is_empty() {
@@ -96,6 +95,29 @@ pub(crate) async fn validate_public_http_url_with_limit(
     }
 
     Ok(())
+}
+
+// Test DNS uses the same task-scoped resolver as direct destination checks.
+// Both callers still classify every answer using their ordinary SSRF policy.
+async fn resolve_public_url_host(
+    host: &str,
+    port: u16,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    #[cfg(test)]
+    if let Some(lookup) = crate::test_utils::test_public_url_lookup(host) {
+        return lookup
+            .await
+            .map(|addresses| {
+                addresses
+                    .map(|address| std::net::SocketAddr::new(address.ip(), port))
+                    .collect()
+            })
+            .map_err(|error| error.to_string());
+    }
+    tokio::net::lookup_host((host, port))
+        .await
+        .map(Iterator::collect)
+        .map_err(|error| error.to_string())
 }
 
 /// Validate a user-supplied advisory URL that is stored as display metadata.
