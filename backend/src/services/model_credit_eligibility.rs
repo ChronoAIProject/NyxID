@@ -21,7 +21,10 @@ use mongodb::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize)]
+pub const MAX_BODY_SIZE: usize = 16 * 1024;
+pub const MAX_MODEL_REQUEST_SIZE: usize = 8 * 1024;
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Query {
     pub version: u32,
@@ -29,7 +32,12 @@ pub struct Query {
     pub protocol: String,
     pub model: String,
     pub maximum_credits: Credits,
+    /// Exact UTF-8 body that the caller proposes to send to Chat Completions.
+    /// It is read only and never dispatched or persisted by this query.
+    #[serde(default)]
+    pub request_body: Option<String>,
 }
+crate::errors::redacted_debug!(Query);
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -66,7 +74,7 @@ impl Query {
         if self.maximum_credits <= Credits::ZERO
             || self.maximum_credits > Credits::from_whole(1_000_000)
             || self.model.is_empty()
-            || self.model.len() > 256
+            || self.model.chars().count() > 256
             || self.model.chars().any(char::is_control)
             || uuid::Uuid::parse_str(&self.connection_id).is_err()
         {
@@ -75,8 +83,55 @@ impl Query {
                     .into(),
             ));
         }
+        if let Some(body) = &self.request_body {
+            let request: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+                AppError::ValidationError("request_body must contain a JSON object".into())
+            })?;
+            if body.len() > MAX_MODEL_REQUEST_SIZE
+                || !request.is_object()
+                || request.get("model").and_then(serde_json::Value::as_str)
+                    != Some(self.model.as_str())
+            {
+                return Err(AppError::ValidationError(
+                    "request_body must be at most 8192 UTF-8 bytes and name the same model".into(),
+                ));
+            }
+        }
         Ok(())
     }
+}
+
+/// Coordination counters are the only writes; financial/request state is untouched.
+/// Share the owner budget across keys and replicas, including delegated clients.
+pub(crate) async fn enforce_observation_limit(
+    db: &Database,
+    actor: &str,
+    credential: &str,
+) -> AppResult<()> {
+    use crate::services::coordination_service::RateWindowStore;
+    for (namespace, key, maximum, seconds) in [
+        ("model_credit_owner", actor.to_owned(), 60, 3600),
+        (
+            "model_credit_credential",
+            format!("{actor}:{credential}"),
+            6,
+            60,
+        ),
+    ] {
+        if !RateWindowStore::admit(
+            db,
+            namespace,
+            &key,
+            maximum,
+            std::time::Duration::from_secs(seconds),
+        )
+        .await?
+        .allowed
+        {
+            return Err(AppError::RateLimited);
+        }
+    }
+    Ok(())
 }
 
 /// `actor` and the effective allowlist come exclusively from authenticated context.
@@ -89,6 +144,31 @@ pub async fn observe(
     query: &Query,
 ) -> AppResult<Observation> {
     query.validate()?;
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        observe_inner(db, billing, actor, scope, key_id, query),
+    )
+    .await
+    {
+        Ok(Err(AppError::DatabaseError(_) | AppError::Internal(_))) | Err(_) => {
+            Ok(Observation::new(
+                query,
+                Status::TemporarilyUnverifiable,
+                "funding_unavailable",
+            ))
+        }
+        Ok(result) => result,
+    }
+}
+
+async fn observe_inner(
+    db: &Database,
+    billing: &BillingService,
+    actor: &str,
+    scope: Option<&[String]>,
+    key_id: Option<&str>,
+    query: &Query,
+) -> AppResult<Observation> {
     let resolved = proxy_service::read_connection_authority(db, actor, &query.connection_id)
         .await?
         .ok_or_else(|| AppError::NotFound("Connection not found".into()))?;
@@ -99,6 +179,9 @@ pub async fn observe(
     let unsupported = |reason| Observation::new(query, Status::Unsupported, reason);
     if query.version != 1 || query.protocol != "openai_chat" {
         return Ok(unsupported("protocol_unsupported"));
+    }
+    if query.request_body.is_none() {
+        return Ok(unsupported("request_bound_required"));
     }
     let owner = db
         .collection::<UserService>(crate::models::user_service::COLLECTION_NAME)
@@ -193,6 +276,13 @@ pub async fn observe(
         BillingMetric::Tokens,
         Some(prices),
         billing.resale_enabled(),
+    )
+    .with_llm_request_bound(
+        "POST",
+        "/v1/chat/completions",
+        query.request_body.as_deref().map(str::as_bytes),
+        None,
+        billing.llm_body_limit(),
     );
     if ctx.resale.is_some() || !ctx.service_platform_billable {
         return Ok(unsupported("pricing_route_unsupported"));

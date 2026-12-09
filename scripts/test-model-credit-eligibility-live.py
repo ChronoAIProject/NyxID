@@ -8,6 +8,7 @@ admin setup secret/password via environment. No external provider is contacted.
 Run inside the backend container with the distribution python3-pymongo package.
 """
 import base64
+import copy
 import http.server
 import json
 import os
@@ -32,6 +33,7 @@ COUNTRY_TAX = os.environ.get("BILLING_AUTO_SG_GST_TAX_ASSIGNMENT", "false").lowe
 provider_calls = []
 model_calls = []
 fail_entitlement = False
+reset_observation_limits = True
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -74,6 +76,11 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 def call(method, path, body=None, token=None, statuses=(200,)):
+    # Independent cases reset only this disposable database's observation
+    # counters. Dedicated limiter cases below explicitly disable this reset.
+    if path == '/api/v1/llm/credit-eligibility' and reset_observation_limits:
+        db.coordination_rate_windows.delete_many({'namespace': {'$in': [
+            'model_credit_owner', 'model_credit_credential']}})
     headers = {'Content-Type': 'application/json'}
     if token:
         headers['Authorization'] = 'Bearer ' + token
@@ -123,7 +130,7 @@ def delegated_fixture(reference, scope, services):
 
 
 def run():
-    global fail_entitlement
+    global fail_entitlement, reset_observation_limits
     downstream = http.server.ThreadingHTTPServer(('127.0.0.1', 18081), Model)
     threading.Thread(target=downstream.serve_forever, daemon=True).start()
     suffix = secrets.token_hex(4)
@@ -174,8 +181,19 @@ def run():
     provider = http.server.ThreadingHTTPServer(('0.0.0.0', 18080), Provider)
     threading.Thread(target=provider.serve_forever, daemon=True).start()
     db.billing_migrations.update_one({'_id': 'exact-v2'}, {'$set': {'completed_at': now}}, upsert=True)
-    query = {'version': 1, 'connection_id': connection, 'protocol': 'openai_chat', 'model': 'fixture-model', 'maximum_credits': '0.25'}
+    message = {'model': 'fixture-model', 'messages': [{'role': 'user', 'content': 'hello'}]}
+    query = {'version': 1, 'connection_id': connection, 'protocol': 'openai_chat', 'model': 'fixture-model',
+             'maximum_credits': '0.25', 'request_body': json.dumps(message)}
     checks = []
+    if os.environ.get('BILLING_EXPECT_DISABLED') == 'true':
+        before = snapshot()
+        observed = call('POST', '/api/v1/llm/credit-eligibility', query, key)
+        assert observed['status'] == 'unsupported' and observed['reason'] == 'billing_not_required', observed
+        assert snapshot() == before and not model_calls and not provider_calls
+        print(json.dumps({'passed': 1, 'checks': ['disabled billing is unsupported without financial/provider effects'], 'model_calls': 0}, indent=2))
+        provider.shutdown()
+        downstream.shutdown()
+        return
     if COUNTRY_TAX:
         held_before = snapshot()
         held = call('POST', '/api/v1/llm/credit-eligibility', query, key)
@@ -323,6 +341,81 @@ def run():
     call('POST', proxy, message, key, (402,))
     assert len(model_calls) == calls_before
     checks.append('confirmed empty-wallet result agrees with actual proxy refusal without model dispatch')
+    # Request size, schema and caller authority through the actual HTTP route.
+    db.billing_wallet.update_one({'owner_id': owner}, {'$set': {'balance_credits': Decimal128('10'), 'reserved_credits': Decimal128('0')}})
+    query['maximum_credits'] = '0.25'
+    before = snapshot()
+    call('POST', '/api/v1/llm/credit-eligibility', {**query, 'padding': 'x' * 20000}, key, (413,))
+    large_inner = json.dumps({**message, 'messages': [{'role': 'user', 'content': 'x' * 9000}]})
+    call('POST', '/api/v1/llm/credit-eligibility', {**query, 'request_body': large_inner}, key, (400, 422))
+    no_body = {k: v for k, v in query.items() if k != 'request_body'}
+    count = len(provider_calls)
+    unbounded = call('POST', '/api/v1/llm/credit-eligibility', no_body, key)
+    assert (unbounded['status'], unbounded['reason']) == ('unsupported', 'request_bound_required')
+    assert len(provider_calls) == count
+    checks.append('route body limit rejects oversized JSON and missing request bounds read no provider')
+    unicode_model = '界' * 256
+    unicode_query = {**query, 'model': unicode_model, 'request_body': json.dumps({**message, 'model': unicode_model})}
+    assert call('POST', '/api/v1/llm/credit-eligibility', unicode_query, key)['status'] == 'eligible'
+    for invalid in ('界' * 257, 'model\u0085'):
+        call('POST', '/api/v1/llm/credit-eligibility', {**query, 'model': invalid}, key, (400, 422))
+    checks.append('model character limits accept 256 CJK codepoints and reject controls and excess')
+    foreign = copy.deepcopy(db.user_services.find_one({'_id': connection}))
+    foreign_id = str(uuid.uuid4())
+    foreign.update(_id=foreign_id, user_id=str(uuid.uuid4()), slug='foreign-' + suffix)
+    db.user_services.insert_one(foreign)
+    count = len(provider_calls)
+    call('POST', '/api/v1/llm/credit-eligibility', {**query, 'connection_id': foreign_id}, key, (404,))
+    assert len(provider_calls) == count
+    org = call('POST', '/api/v1/orgs', {'display_name': 'Eligibility org ' + suffix, 'slug': 'eligibility-org-' + suffix}, human, (200, 201))
+    org_id = org.get('id', org.get('org_id'))
+    assert org_id, org
+    org_connection = call('POST', '/api/v1/keys', {'service_slug': slug, 'label': 'Org fixture',
+                          'credential': secrets.token_urlsafe(24), 'target_org_id': org_id}, human, (200, 201))['id']
+    count = len(provider_calls)
+    org_read = call('POST', '/api/v1/llm/credit-eligibility', {**query, 'connection_id': org_connection}, human)
+    assert org_read['status'] == 'unsupported' and len(provider_calls) == count
+    db.user_services.delete_one({'_id': foreign_id})
+    checks.append('foreign personal connections return 404 and authorized org routes are unsupported without provider reads')
+    db.billing_wallet.update_one({'owner_id': owner}, {'$set': {'suspended': True}})
+    suspended_before = snapshot()
+    suspended = call('POST', '/api/v1/llm/credit-eligibility', query, key)
+    assert (suspended['status'], suspended['reason']) == ('insufficient', 'wallet_suspended')
+    assert snapshot() == suspended_before
+    count = len(model_calls)
+    call('POST', proxy, message, key, (402,))
+    assert len(model_calls) == count
+    db.billing_wallet.update_one({'owner_id': owner}, {'$set': {'suspended': False}})
+    checks.append('suspended wallet is nonretryable and agrees with real proxy refusal')
+    # A ceiling above the old one-token floor but below the default 4096-token
+    # output reservation cannot be called eligible. Repeat for n > 1.
+    for request, maximum in [(message, '0.0001'),
+                              ({**message, 'max_tokens': 100, 'max_completion_tokens': 200, 'n': 3}, '0.0005')]:
+        bounded_query = {**query, 'maximum_credits': maximum, 'request_body': json.dumps(request)}
+        db.billing_wallet.update_one({'owner_id': owner}, {'$set': {'balance_credits': Decimal128(maximum), 'reserved_credits': Decimal128('0')}})
+        bounded_before = snapshot()
+        refused = call('POST', '/api/v1/llm/credit-eligibility', bounded_query, key)
+        assert (refused['status'], refused['reason']) == ('unsupported', 'ceiling_below_admission_minimum'), refused
+        assert snapshot() == bounded_before
+        count = len(model_calls)
+        call('POST', proxy, request, key, (402,))
+        assert len(model_calls) == count
+    checks.append('shared admission bound covers default output, explicit caps and n; real proxy refuses before dispatch')
+    # Keep this sequence inside one fixed minute so the seventh call tests
+    # the published credential limit, not the crossing of two windows.
+    db.billing_wallet.update_one({'owner_id': owner}, {'$set': {'balance_credits': Decimal128('10'), 'reserved_credits': Decimal128('0')}})
+    if time.time() % 60 > 50:
+        time.sleep(61 - time.time() % 60)
+    db.coordination_rate_windows.delete_many({'namespace': {'$in': ['model_credit_owner', 'model_credit_credential']}})
+    reset_observation_limits = False
+    limit_before = snapshot()
+    for _ in range(6):
+        assert call('POST', '/api/v1/llm/credit-eligibility', query, key)['status'] == 'eligible'
+    count = len(provider_calls)
+    call('POST', '/api/v1/llm/credit-eligibility', query, key, (429,))
+    assert len(provider_calls) == count and snapshot() == limit_before
+    reset_observation_limits = True
+    checks.append('seventh credential query is rate limited without another provider read or financial write')
     print(json.dumps({'passed': len(checks), 'checks': checks, 'model_calls': len(model_calls)}, indent=2))
     provider.shutdown()
     downstream.shutdown()

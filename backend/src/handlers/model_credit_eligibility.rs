@@ -48,12 +48,41 @@ pub async fn observe(
             Observation::new(&query, Status::Unsupported, "credential_route_unsupported").into(),
         ));
     }
+    let actor = auth.user_id.to_string();
+    let credential = auth
+        .api_key_id
+        .as_deref()
+        .or(auth.acting_client_id.as_deref())
+        .or(auth.oauth_client_id.as_deref())
+        .unwrap_or("first_party");
+    // Fail closed if the shared limiter cannot be read; never reach funding.
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        model_credit_eligibility::enforce_observation_limit(&state.db, &actor, credential),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(crate::errors::AppError::RateLimited)) => {
+            return Err(crate::errors::AppError::RateLimited);
+        }
+        _ => {
+            return Ok(Json(
+                Observation::new(
+                    &query,
+                    Status::TemporarilyUnverifiable,
+                    "observation_limit_unavailable",
+                )
+                .into(),
+            ));
+        }
+    }
     let scope = (!auth.allow_all_services).then_some(auth.allowed_service_ids.as_slice());
     Ok(Json(
         model_credit_eligibility::observe(
             &state.db,
             &state.billing,
-            &auth.user_id.to_string(),
+            &actor,
             scope,
             auth.api_key_id.as_deref(),
             &query,

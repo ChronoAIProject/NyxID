@@ -680,7 +680,13 @@ The versioned request/response shapes are published in
 `POST /api/v1/llm/credit-eligibility` is an authenticated read-only funding
 observation for a proposed bounded model phase. It accepts `version: 1`, an
 existing `connection_id`, `protocol: "openai_chat"`, a nonempty `model` label and
-`maximum_credits`. The amount is a net monetary ceiling supplied by the caller,
+`maximum_credits`. A supported observation also supplies `request_body`, the exact
+UTF-8 JSON string to send to Chat Completions, including the same `model`. A
+missing body returns `unsupported` / `request_bound_required`. The envelope is
+limited to 16 KiB and the embedded body to 8 KiB of UTF-8; larger queries receive
+HTTP 413 or a validation error before funding reads. Model labels contain 1–256
+Unicode scalar values and no control characters. The amount is a net monetary
+ceiling supplied by the caller,
 not a prediction of token usage. It is an exact decimal string in Credits,
 greater than zero and at most 1,000,000, with at most twelve nonzero fractional
 digits. A supplied payer, wallet, pool, credential or tariff is rejected.
@@ -693,19 +699,41 @@ token-price lane. The route is the same connection's
 credential class, billing rollout, price-cache selection, entitlement and
 funding rules select the personal payer and tariff. Existing scoped monetary
 grants are applied before the remaining wallet share, with exact service limits,
-holds and tax. The ceiling must cover the proxy's existing one-unit admission floor; smaller
-ceilings return `unsupported` with `ceiling_below_admission_minimum`.
+holds and tax. The exact supplied body uses the proxy's shared
+`with_llm_request_bound` estimator: text input is estimated from its UTF-8 byte
+length, image input uses the same media rules, and output reserves the largest
+positive `max_tokens` / `max_completion_tokens` (default 4,096), clamped to
+1–131,072 per choice, times `n` clamped to 1–16. The cached token rate prices
+that input-plus-output bound with the same exact arithmetic as admission. The
+phase ceiling must cover this reservation; smaller ceilings return `unsupported`
+with `ceiling_below_admission_minimum`. Reusing an observation for a different
+body, including different whitespace, caps or choices, requires a new query.
 Any active unit allowance on the selected service (including
 definitions for other recipients), resale, multiple price components, organization
-resources, pooled/node/managed routes, assistant and durable credentials, and
+resources, pooled/node/managed routes, assistant credentials, and
 agent credential overrides and operation-scoped keys return `unsupported`; they are never guessed to be
 unfunded. A missing or stale dependency returns `temporarily_unverifiable`.
 
 Session callers and ordinary access tokens or General Agent Keys need the
 existing proxy capability. Delegated callers need `proxy` or `proxy:*`, with
 their effective service restrictions intact. Authorization precedes all funding
-reads. There is no caller-selected owner, and the response contains no wallet
-balance, grant inventory, provider account or other owner's identity.
+reads. Scheduled-invocation credentials are rejected by authentication before
+the handler; they do not receive an `unsupported` observation. There is no
+caller-selected owner. The response omits raw wallet balances, grant inventory,
+provider accounts and other owners' identities. The funding comparison itself
+is authorized information: repeated probes can infer the caller's available
+funding, including fine precision. Proxy scope deliberately grants this bounded
+comparison, not a guarantee of balance secrecy. Shared coordination counters
+limit each owner/credential to six attempts per fixed UTC minute and each owner
+to 60 attempts per UTC hour across credentials and replicas (HTTP 429). Owner
+attempts count even when the credential window refuses them. These limits bound
+probing and provider work; they do not eliminate inference over time.
+
+An observation that reaches entitlement validation makes an uncached Lago
+entitlement GET, as the real reservation gate does. No provider mutation is
+performed. Provider failures and the ten-second observation timeout return
+`temporarily_unverifiable`. The shared limiter has a separate two-second
+timeout and fails closed before funding reads.
 
 The response includes `version`, `status` (`eligible`, `insufficient`,
 `unsupported`, `temporarily_unverifiable`), a stable `reason`, `observed_at`,
@@ -717,14 +745,19 @@ the same ready country/profile/fingerprint evidence as proxy admission; missing
 or held readiness returns `temporarily_unverifiable` with `tax_unavailable`.
 Grant-only funding does not require wallet tax readiness. The query never
 reconciles readiness or assigns provider taxes. Busy settlement states are
-temporarily unverifiable; the query does not finish them.
+temporarily unverifiable; the query does not finish them. A suspended wallet
+returns `insufficient` / `wallet_suspended`, requiring owner action rather than
+blind retry. Disabled billing returns `unsupported` / `billing_not_required`.
 An eligible result means this ceiling fits the observed supported funding
 context. It does not reserve credits, promise future dispatch or validate a
 provider's model availability. Other spending and policy changes can invalidate
 the result immediately.
 
 The query creates no usage row, allowance period, wallet, hold, charge, dispatch
-permission or model call. It neither decrypts nor refreshes a credential and
+permission or model call. Only the existing coordination rate counters are
+written; wallet, usage, ledger, grant, allowance, tax and rate state remain
+unchanged. The embedded request body is neither stored nor logged. The query
+neither decrypts nor refreshes a credential and
 does not refresh tax or price caches. Dispatch repeats its ordinary authorization,
 pricing and funding checks. Atomic phase reservation is a separate contract.
 
@@ -734,7 +767,8 @@ pricing and funding checks. Atomic phase reservation is a separate contract.
   "connection_id": "3490fb26-7299-4c33-ae51-f30ec0243578",
   "protocol": "openai_chat",
   "model": "example-model",
-  "maximum_credits": "0.25"
+  "maximum_credits": "0.25",
+  "request_body": "{\"model\":\"example-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":128}"
 }
 ```
 
@@ -745,7 +779,7 @@ pricing and funding checks. Atomic phase reservation is a separate contract.
   "reason": "funded",
   "observed_at": "2026-12-08T00:00:00Z",
   "maximum_credits": "0.25",
-  "pricing_revision": "sha256:example"
+  "pricing_revision": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 }
 ```
 

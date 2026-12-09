@@ -399,6 +399,10 @@ impl BillingService {
         self.config.billing_enabled
     }
 
+    pub(crate) fn llm_body_limit(&self) -> usize {
+        self.config.llm_max_body_size
+    }
+
     pub fn resale_enabled(&self) -> bool {
         self.config.billing_resale_enabled
     }

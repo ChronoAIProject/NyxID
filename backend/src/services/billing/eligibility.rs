@@ -50,7 +50,19 @@ impl BillingService {
             Status::TemporarilyUnverifiable,
             "funding_unavailable",
         );
-        if !self.config.billing_enabled || self.config.billing_fail_closed || self.lago.is_none() {
+        if !self.config.billing_enabled {
+            result.status = Status::Unsupported;
+            result.reason = "billing_not_required";
+            return Ok(result);
+        }
+        if query.request_body.is_none()
+            || !ctx.has_llm_token_bound(crate::models::service_billing::BillingMetric::Tokens)
+        {
+            result.status = Status::Unsupported;
+            result.reason = "request_bound_required";
+            return Ok(result);
+        }
+        if self.config.billing_fail_closed || self.lago.is_none() {
             return Ok(result);
         }
         if !crate::services::feature_flag_service::billing_rollout_enabled(
@@ -96,8 +108,8 @@ impl BillingService {
         ))
         .map_err(|_| AppError::Internal("Could not encode pricing revision".into()))?;
         result.pricing_revision = Some(format!("sha256:{}", hex::encode(Sha256::digest(identity))));
-        // Legacy single-token lanes retain the proxy's one-unit admission
-        // floor. A smaller proposed phase cannot honestly predict admission.
+        // The caller's exact body has the same input/output/n bound as proxy
+        // admission. A smaller phase ceiling cannot fund its first request.
         // As in open_with_requirement, the authenticated rollout and selected
         // billable lane enable platform charging before estimating its layers.
         let priced = ctx.clone().with_platform_metering(true);
@@ -122,7 +134,8 @@ impl BillingService {
             return Ok(result);
         }
         if wallet.is_suspended() {
-            result.reason = "wallet_unavailable";
+            result.status = Status::Insufficient;
+            result.reason = "wallet_suspended";
             return Ok(result);
         }
         let Some(subscription) = wallet
@@ -188,7 +201,10 @@ impl BillingService {
             }
             let current = self.db.collection::<BillingWallet>(WALLETS).find_one(doc! {"_id": &wallet.id}).session(&mut session).await?
                 .ok_or_else(|| AppError::Conflict("Funding changed".into()))?;
-            if current.lago_subscription_id != wallet.lago_subscription_id || current.plan_kind != PlanKind::Prepaid || current.is_suspended() || current.stripe_enrollment.is_some() {
+            if current.is_suspended() {
+                return Ok((Status::Insufficient, "wallet_suspended"));
+            }
+            if current.lago_subscription_id != wallet.lago_subscription_id || current.plan_kind != PlanKind::Prepaid || current.stripe_enrollment.is_some() {
                 return Ok((Status::TemporarilyUnverifiable, "funding_changed"));
             }
             let mut remainder = query.maximum_credits;
