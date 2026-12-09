@@ -2567,7 +2567,7 @@ async fn catalog_pin_dispatch_check(via_node: bool) {
         if via_node {
             for priority in 0..if change == "http_fallback" { 1 } else { 2 } {
                 let node_id = uuid::Uuid::new_v4().to_string();
-                let material = crate::services::node_service::prepare_managed_credentials(
+                let material = crate::services::node_service::prepare_test_node_credentials(
                     &f.state.encryption_keys,
                     &node_id,
                     &f.owner,

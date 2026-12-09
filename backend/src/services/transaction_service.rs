@@ -61,6 +61,10 @@ enum CommitFailure {
 // Axum handlers as well as background workers. Only COMMIT is injectable;
 // callers cannot accidentally replay the transaction's proof consumption.
 #[async_trait::async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 trait Committer: Send {
     async fn try_commit(&mut self) -> Result<(), CommitFailure>;
 }

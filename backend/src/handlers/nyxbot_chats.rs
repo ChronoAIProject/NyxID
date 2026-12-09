@@ -200,7 +200,7 @@ fn without_owner_mark(text: &str) -> String {
 /// kept on one line, so no one can pass for the owner.
 /// A person's name as shared threads show it: one line, without the marks
 /// NyxID uses for attribution (`(owner)`, `Name:`).
-fn plain_name(name: &str) -> Option<String> {
+pub(super) fn plain_name(name: &str) -> Option<String> {
     let name = name
         .chars()
         .map(|c| {
@@ -833,7 +833,7 @@ async fn push_gateway_groups(
     let mut operation = "channel_update";
     let response = match response {
         Ok(response) if response.status == 200 && update.get("routing").is_some() => {
-            if let Some(version) = crate::services::nyxbot_gateway_policy::next_version(
+            if let Some(version) = crate::services::nyxbot_gateway_policy::committed_version(
                 &response.body,
                 expected_version,
             ) {
@@ -1439,6 +1439,21 @@ async fn load_chat(
         return Err(AppError::NotFound("Chat not found".into()));
     }
     Ok((row, chat))
+}
+
+/// Best-effort display metadata (`platform`, `label`) for an owner's chat
+/// destination when rendering an owner-only automation update review card.
+pub(crate) async fn chat_display(
+    state: &AppState,
+    owner: &str,
+    chat_id: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let (row, chat) = load_chat(state, owner, chat_id).await.ok()?;
+    let label = chat
+        .title
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| (!row.bot_label.trim().is_empty()).then_some(row.bot_label));
+    Some((Some(row.platform), label))
 }
 
 /// New per-chat settings; absent fields keep their value.

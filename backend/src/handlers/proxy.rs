@@ -27,6 +27,7 @@ use crate::downstream_disconnect::{
 };
 use crate::errors::{AppError, AppResult};
 use crate::models::api_key::ApiKeyPurpose;
+use crate::models::default_request_header::SecretHeaders;
 use crate::models::durable_operation_execution::DurableExecutionStatus;
 use crate::models::durable_operation_grant::DurableReplayPolicy;
 use crate::models::service_account::{COLLECTION_NAME as SERVICE_ACCOUNTS, ServiceAccount};
@@ -108,6 +109,7 @@ fn proxy_error_telemetry_fields(err: &AppError) -> (u16, u32) {
         AppError::ClientDisconnected => (499, 8012),
         AppError::WorkspaceDestinationsNotActivated => (503, 12300),
         AppError::LarkTransferUnavailable => (503, 13500),
+        AppError::CmaSandboxSlotOccupied { .. } => (409, 1004),
         AppError::ApiKeyScopeForbidden(_) => (403, 9000),
         AppError::ApiKeyScopeInactive => (403, 9001),
         AppError::ApiKeyScopeNotFound(_) => (404, 9002),
@@ -402,6 +404,11 @@ fn ensure_proxy_request_id(headers: &mut axum::http::HeaderMap) -> String {
     generated
 }
 
+/// Only the HTTP entry handler can mark a correlation value as server generated.
+/// Caller headers, including caller-supplied UUIDs, cannot construct this marker.
+#[derive(Clone)]
+struct GeneratedProxyRequestId(String);
+
 fn apply_proxy_request_id_header(response: &mut Response, request_id: &str) {
     if !response.headers().contains_key("x-request-id")
         && let Ok(value) = axum::http::HeaderValue::from_str(request_id)
@@ -514,7 +521,7 @@ pub(super) async fn execute_permission_request(
             is_auto_connected: false,
         }),
         TargetMode::CallerAddressed,
-        vec![],
+        vec![].into(),
         &mut String::new(),
     )
     .await
@@ -646,7 +653,8 @@ pub(super) async fn channel_guest_skill_download(
         vec![(
             skills::CAPABILITY_HEADER.into(),
             capability.as_str().to_owned(),
-        )],
+        )]
+        .into(),
         &mut String::new(),
     ))
     .await
@@ -1045,8 +1053,13 @@ async fn proxy_request_unthrottled(
                 .insert(ProxyExchangeStartedAt(started_at));
             let generated_id = !request.headers().contains_key("x-request-id");
             let request_id = ensure_proxy_request_id(request.headers_mut());
-            if generated_id && let Some(context) = auth_user.execution_permission.as_ref() {
-                context.bind_generated_correlation(&request_id);
+            if generated_id {
+                request
+                    .extensions_mut()
+                    .insert(GeneratedProxyRequestId(request_id.clone()));
+                if let Some(context) = auth_user.execution_permission.as_ref() {
+                    context.bind_generated_correlation(&request_id);
+                }
             }
             if let Some(context) = &auth_user.execution_permission {
                 context.bind_cancellation(request_cancellation(&request));
@@ -1179,7 +1192,7 @@ pub(crate) async fn proxy_request_inner(
                     is_auto_connected: true,
                 }),
                 TargetMode::CallerAddressed,
-                Vec::new(),
+                Vec::new().into(),
                 resolved_slug,
             ))
             .await;
@@ -1261,7 +1274,7 @@ pub(crate) async fn proxy_request_inner(
                     is_auto_connected: resolved.is_auto_connected,
                 }),
                 TargetMode::CallerAddressed,
-                Vec::new(),
+                Vec::new().into(),
                 resolved_slug,
             ))
             .await;
@@ -1352,7 +1365,7 @@ pub(crate) async fn proxy_request_inner(
                 is_auto_connected: resolved.is_auto_connected,
             }),
             TargetMode::CallerAddressed,
-            Vec::new(),
+            Vec::new().into(),
             resolved_slug,
         ))
         .await;
@@ -1442,8 +1455,13 @@ async fn proxy_request_by_slug_unthrottled(
                 .insert(ProxyExchangeStartedAt(started_at));
             let generated_id = !request.headers().contains_key("x-request-id");
             let request_id = ensure_proxy_request_id(request.headers_mut());
-            if generated_id && let Some(context) = auth_user.execution_permission.as_ref() {
-                context.bind_generated_correlation(&request_id);
+            if generated_id {
+                request
+                    .extensions_mut()
+                    .insert(GeneratedProxyRequestId(request_id.clone()));
+                if let Some(context) = auth_user.execution_permission.as_ref() {
+                    context.bind_generated_correlation(&request_id);
+                }
             }
             if let Some(context) = &auth_user.execution_permission {
                 context.bind_cancellation(request_cancellation(&request));
@@ -2685,7 +2703,7 @@ async fn proxy_request_by_selected_member(
                     is_auto_connected: resolved.is_auto_connected,
                 }),
                 TargetMode::CallerAddressed,
-                Vec::new(),
+                Vec::new().into(),
                 resolved_slug,
             )
         })
@@ -3027,7 +3045,7 @@ pub(crate) async fn proxy_request_by_slug_inner(
                     is_auto_connected: resolved.is_auto_connected,
                 }),
                 TargetMode::CallerAddressed,
-                Vec::new(),
+                Vec::new().into(),
                 resolved_slug,
             )
         })
@@ -3112,7 +3130,7 @@ pub(crate) async fn execute_proxy(
         request,
         None,
         TargetMode::CallerAddressed,
-        Vec::new(),
+        Vec::new().into(),
         resolved_slug,
     ))
     .await
@@ -3156,7 +3174,7 @@ pub(crate) async fn execute_admin_proxy(
     service_id: &str,
     path: &str,
     request: Request<Body>,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     resolved_slug: &mut String,
 ) -> AppResult<Response> {
     // Keep the very large proxy state machine off caller task stacks. This
@@ -3564,7 +3582,7 @@ async fn execute_proxy_inner(
     mut request: Request<Body>,
     pre_resolved: Option<PreResolved>,
     target_mode: TargetMode,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     resolved_slug: &mut String,
 ) -> AppResult<Response> {
     let connect = request.method() == http::Method::CONNECT;
@@ -3643,8 +3661,9 @@ async fn execute_proxy_inner(
 // the await site still reserves stack space for the unboxed temporary.
 /// Boxed so callers do not embed the resolution state machine in their frames.
 type ResolvedProxyExecutionFuture<'a> =
-    futures::future::BoxFuture<'a, AppResult<(ResolvedProxyExecution, Vec<(String, String)>)>>;
+    futures::future::BoxFuture<'a, AppResult<(ResolvedProxyExecution, SecretHeaders)>>;
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn resolve_proxy_execution<'a>(
     state: &'a AppState,
@@ -3654,7 +3673,7 @@ fn resolve_proxy_execution<'a>(
     request: &'a mut Request<Body>,
     pre_resolved: Option<PreResolved>,
     target_mode: TargetMode,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
 ) -> ResolvedProxyExecutionFuture<'a> {
     Box::pin(resolve_proxy_execution_inner(
         state,
@@ -3677,8 +3696,8 @@ async fn resolve_proxy_execution_inner(
     request: &mut Request<Body>,
     pre_resolved: Option<PreResolved>,
     target_mode: TargetMode,
-    mut extra_outbound_headers: Vec<(String, String)>,
-) -> AppResult<(ResolvedProxyExecution, Vec<(String, String)>)> {
+    mut extra_outbound_headers: SecretHeaders,
+) -> AppResult<(ResolvedProxyExecution, SecretHeaders)> {
     let permission_bound =
         auth_user.api_key_purpose == crate::models::api_key::ApiKeyPurpose::PermissionBound;
     if permission_bound && request.extensions().get::<PermissionIngress>().is_none() {
@@ -3978,15 +3997,17 @@ async fn resolve_proxy_execution_inner(
                 .as_deref()
                 .is_none_or(|owner| owner == user_id_str)
             && let (Some(ak_id), Some(us_id)) = (&auth_user.api_key_id, &pre.user_service_id)
-            && let Some(override_cred) = Box::pin(proxy_service::resolve_agent_credential_override(
-                &state.db,
-                &state.encryption_keys,
-                &user_id_str,
-                ak_id,
-                us_id,
-                &pre.target,
-                Some(&state.connection_expiry_notifier),
-            ))
+            && let Some(override_cred) = box_proxy_future(|| {
+                proxy_service::resolve_agent_credential_override(
+                    &state.db,
+                    &state.encryption_keys,
+                    &user_id_str,
+                    ak_id,
+                    us_id,
+                    &pre.target,
+                    Some(&state.connection_expiry_notifier),
+                )
+            })
             .await?
         {
             pre.target.credential = override_cred;
@@ -4022,11 +4043,9 @@ async fn resolve_proxy_execution_inner(
     } else if target_mode == TargetMode::AdminManaged {
         // Server-chosen platform target: resolve the admin row alone, with
         // no caller-owned routing state. See `execute_admin_proxy`.
-        let target = proxy_service::resolve_admin_proxy_target(
-            &state.db,
-            &state.encryption_keys,
-            service_id,
-        )
+        let target = box_proxy_future(|| {
+            proxy_service::resolve_admin_proxy_target(&state.db, &state.encryption_keys, service_id)
+        })
         .await?;
         let catalog_service_slug = target.catalog_slug.clone();
         let has_server_credential = true;
@@ -4082,12 +4101,9 @@ async fn resolve_proxy_execution_inner(
             has_server_credential,
             resolved_user_service_id,
             node_routing_required,
-        ) = Box::pin(resolve_via_downstream_service(
-            state,
-            auth_user,
-            &user_id_str,
-            service_id,
-        ))
+        ) = box_proxy_future(|| {
+            resolve_via_downstream_service(state, auth_user, &user_id_str, service_id)
+        })
         .await?;
         let catalog_service_slug = target.catalog_slug.clone();
         // Legacy path resolution succeeded — this is still personal
@@ -4189,7 +4205,7 @@ fn execute_resolved_proxy<'a>(
     service_id: &'a str,
     path: &'a str,
     mut request: Request<Body>,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     resolved_slug: &'a mut String,
     resolved: ResolvedProxyExecution,
 ) -> futures::future::BoxFuture<'a, AppResult<Response>> {
@@ -4307,6 +4323,7 @@ enum ProxyExecutionPhase<'a> {
 // Construct large futures outside the authorization poll frame: boxing at the
 // await site still leaves the unboxed temporary on that stack. Preserve the
 // existing allocation and concrete future type for the authorization calls.
+#[inline(never)]
 fn box_proxy_future<F>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>>
 where
     F: std::future::Future,
@@ -4315,6 +4332,7 @@ where
 }
 
 // Keep construction of the large dispatch future outside the guard's poll frame.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn execute_resolved_proxy_boxed<'a>(
     state: &'a AppState,
@@ -4322,7 +4340,7 @@ fn execute_resolved_proxy_boxed<'a>(
     service_id: &'a str,
     path: &'a str,
     request: Request<Body>,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     resolved_slug: &'a mut String,
     resolved: ResolvedProxyExecution,
     service_lease: Option<crate::services::service_concurrency_service::Lease>,
@@ -4353,7 +4371,7 @@ async fn execute_resolved_proxy_inner<'a>(
     service_id: &'a str,
     path: &'a str,
     request: Request<Body>,
-    mut extra_outbound_headers: Vec<(String, String)>,
+    mut extra_outbound_headers: SecretHeaders,
     resolved_slug: &'a mut String,
     resolved: ResolvedProxyExecution,
     service_lease: Option<crate::services::service_concurrency_service::Lease>,
@@ -4901,6 +4919,10 @@ async fn execute_resolved_proxy_inner<'a>(
         transfer.verify_target(&target, &method, path, query.as_deref())?;
     }
     let mut all_headers = request.headers().clone();
+    let generated_request_id = request
+        .extensions()
+        .get::<GeneratedProxyRequestId>()
+        .cloned();
     let durable_grant_id = single_system_header(
         &all_headers,
         durable_operation_grant_service::DURABLE_GRANT_HEADER,
@@ -5280,6 +5302,27 @@ async fn execute_resolved_proxy_inner<'a>(
         );
     }
 
+    let marked_supervisor_operation = crate::services::supervisor_write::marked_chat(
+        auth_user.assistant_chat.as_deref(),
+        effective_owner_for_approval
+            .as_deref()
+            .unwrap_or(&approval_owner_user_id),
+    ) && crate::services::supervisor_write::operation_family(
+        target.catalog_slug.as_deref().unwrap_or_default(),
+        &method_str,
+        path,
+    );
+    if marked_supervisor_operation
+        && (invocation_diagnostic_probe
+            || channel_guest_sheets.is_some()
+            || is_ws_candidate
+            || shared_connect
+            || streaming_body.is_some())
+    {
+        return Err(AppError::Forbidden(
+            "The required original-chat write review is unavailable on this transport".into(),
+        ));
+    }
     // Only enrolled callers can carry coverage; skip body/header preparation
     // entirely for everyone else (admit_http would return immediately).
     if let Some(execution_permission) = auth_user.execution_permission.as_ref()
@@ -5327,23 +5370,25 @@ async fn execute_resolved_proxy_inner<'a>(
                 .into();
             permission_headers = chatgpt_translator::execution_header_map();
         }
-        crate::services::execution_permission_dispatch::admit_http(
-            state,
-            auth_user,
-            resolved_user_service_id.as_deref(),
-            effective_owner_for_approval.as_deref(),
-            &mut target,
-            permission_method,
-            &permission_path,
-            permission_rest_path,
-            query.as_deref(),
-            &permission_body,
-            &permission_headers,
-            None,
-            &operation,
-            is_auto_connected_for_approval,
-            None,
-        )
+        box_proxy_future(|| {
+            crate::services::execution_permission_dispatch::admit_http(
+                state,
+                auth_user,
+                resolved_user_service_id.as_deref(),
+                effective_owner_for_approval.as_deref(),
+                &mut target,
+                permission_method,
+                &permission_path,
+                permission_rest_path,
+                query.as_deref(),
+                &permission_body,
+                &permission_headers,
+                None,
+                &operation,
+                is_auto_connected_for_approval,
+                None,
+            )
+        })
         .await
         .inspect_err(|error| request_audit.model_approval_error(error))?;
     }
@@ -5368,23 +5413,25 @@ async fn execute_resolved_proxy_inner<'a>(
             )
             .await?
         } else {
-            crate::services::assistant_service_execution::check_http_projected(
-                state,
-                auth_user,
-                resolved_user_service_id.as_deref(),
-                effective_owner_for_approval.as_deref(),
-                &target,
-                &method_str,
-                path,
-                query.as_deref(),
-                &body_bytes,
-                assistant_ack.as_deref(),
-                pool_authority
-                    .as_ref()
-                    .map(|authority| authority.pool_id.as_str()),
-                &all_headers,
-                &assistant_projection,
-            )
+            box_proxy_future(|| {
+                crate::services::assistant_service_execution::check_http_projected(
+                    state,
+                    auth_user,
+                    resolved_user_service_id.as_deref(),
+                    effective_owner_for_approval.as_deref(),
+                    &target,
+                    &method_str,
+                    path,
+                    query.as_deref(),
+                    &body_bytes,
+                    assistant_ack.as_deref(),
+                    pool_authority
+                        .as_ref()
+                        .map(|authority| authority.pool_id.as_str()),
+                    &all_headers,
+                    &assistant_projection,
+                )
+            })
             .await
             .inspect_err(|error| {
                 if matches!(error, AppError::AssistantModelAuthorityChanged) {
@@ -5634,10 +5681,17 @@ async fn execute_resolved_proxy_inner<'a>(
             let timeout_recipient = notify_user_ids.first().cloned().ok_or_else(|| {
                 AppError::Internal("approval recipient list unexpectedly empty".to_string())
             })?;
-            let channel =
-                notification_service::get_or_create_channel(&state.db, &timeout_recipient).await?;
-
-            let timeout_secs = channel.approval_timeout_secs;
+            let timeout_secs = if auth_user
+                .execution_permission
+                .as_ref()
+                .is_some_and(|c| c.supervisor().is_some())
+            {
+                notification_service::approval_timeout_secs(&state.db, &timeout_recipient).await?
+            } else {
+                notification_service::get_or_create_channel(&state.db, &timeout_recipient)
+                    .await?
+                    .approval_timeout_secs
+            };
             let mut request_operation = approval_service::ApprovalRequestOperation::from_descriptor(
                 &operation,
                 pending.resolution.grant_scope.clone(),
@@ -5653,16 +5707,74 @@ async fn execute_resolved_proxy_inner<'a>(
                     auth_user.api_key_id.as_deref(),
                 )
                 .await?;
-            let waiter = approval_service::ConnectedWait::for_service(
-                &state.db,
-                &pending.resolution.mode,
-                &mut request_operation,
-                &operation,
-                auth_user.assistant_chat.as_deref(),
-                timeout_secs,
-            )
+            let waiter = box_proxy_future(|| {
+                approval_service::ConnectedWait::for_service(
+                    &state.db,
+                    &pending.resolution.mode,
+                    &mut request_operation,
+                    &operation,
+                    auth_user.assistant_chat.as_deref(),
+                    timeout_secs,
+                )
+            })
             .await?;
-            let approval_request = box_proxy_future(|| {
+            let supervisor_effect = if node_route.is_none()
+                && streaming_body.is_none()
+                && !pending.resolution.from_org_policy
+            {
+                crate::services::supervisor_write::effect(
+                    target.catalog_slug.as_deref().unwrap_or_default(),
+                    &method_str,
+                    path,
+                    query.as_deref(),
+                    &body_bytes,
+                    !crate::services::supervisor_write::http_headers_allow_review(
+                        &all_headers,
+                        &[
+                            target.catalog_headers(),
+                            target.user_service_default_headers.as_slice(),
+                        ],
+                        generated_request_id
+                            .as_ref()
+                            .map(|id| id.0.as_str())
+                            .or_else(|| {
+                                auth_user
+                                    .execution_permission
+                                    .as_ref()
+                                    .and_then(|c| c.generated_request_id())
+                            }),
+                    ),
+                )
+            } else {
+                None
+            };
+            let supervisor = box_proxy_future(|| {
+                crate::services::supervisor_write::prepare(
+                    &state.db,
+                    auth_user.assistant_chat.as_deref(),
+                    resolved_user_service_id.as_deref(),
+                    &pending.primary_owner_user_id,
+                    &pending.resolution.mode,
+                    supervisor_effect,
+                    &target.base_url,
+                    service_id,
+                )
+            })
+            .await?;
+            if auth_user
+                .execution_permission
+                .as_ref()
+                .is_some_and(|c| c.supervisor().is_some())
+                && supervisor.is_none()
+            {
+                return Err(AppError::Forbidden(
+                    "The required original-chat write review is unavailable".into(),
+                ));
+            }
+            if let Some(review) = &supervisor {
+                request_operation.bind_supervisor_review(review.binding.clone(), timeout_secs);
+            }
+            let mut approval_request = box_proxy_future(|| {
                 approval_service::create_approval_request(
                     &state.db,
                     &state.config,
@@ -5685,6 +5797,21 @@ async fn execute_resolved_proxy_inner<'a>(
             })
             .await?;
 
+            if let Some(review) = &supervisor
+                && !box_proxy_future(|| {
+                    crate::handlers::nyxbot::deliver_supervisor_review(
+                        state,
+                        &approval_request,
+                        review,
+                    )
+                })
+                .await?
+            {
+                approval_request = box_proxy_future(|| {
+                    approval_service::fallback_supervisor_review(state, &approval_request)
+                })
+                .await?;
+            }
             if let Some(chat) = auth_user.assistant_chat.as_deref() {
                 crate::services::assistant_activity_decision::approval(
                     &state.db,
@@ -5696,26 +5823,40 @@ async fn execute_resolved_proxy_inner<'a>(
             }
             // Block until the user approves/rejects or timeout expires
             let req_id = approval_request.id.clone();
-            waiter
-                .wait(&approval_request, &downstream_cancellation, timeout_secs)
-                .await
-                .map_err(|error| {
-                    approval_service::map_wait_for_decision_error(
-                        error,
-                        &req_id,
-                        &state.config.frontend_url,
-                    )
-                })?;
-            approval_service::recheck_after_decision(
-                &state.db,
-                &approval_owner_user_id,
-                service_owner_for_approval,
-                service_id,
-                &operation,
-                is_auto_connected_for_approval,
-                auth_user.api_key_id.as_deref(),
-                &approval_request.approval_mode,
-            )
+            box_proxy_future(|| {
+                waiter.wait(&approval_request, &downstream_cancellation, timeout_secs)
+            })
+            .await
+            .map_err(|error| {
+                approval_service::map_wait_for_decision_error(
+                    error,
+                    &req_id,
+                    &state.config.frontend_url,
+                )
+            })?;
+            if let Some(permit) =
+                crate::services::supervisor_write::Permit::from_request(&approval_request)
+            {
+                assistant_decision
+                    .admission
+                    .as_mut()
+                    .ok_or_else(|| {
+                        AppError::Forbidden("Exact write admission is unavailable".into())
+                    })?
+                    .bind_supervisor(Some(permit));
+            }
+            box_proxy_future(|| {
+                approval_service::recheck_after_decision(
+                    &state.db,
+                    &approval_owner_user_id,
+                    service_owner_for_approval,
+                    service_id,
+                    &operation,
+                    is_auto_connected_for_approval,
+                    auth_user.api_key_id.as_deref(),
+                    &approval_request.approval_mode,
+                )
+            })
             .await?;
             if let Some(chat) = auth_user.assistant_chat.as_deref() {
                 crate::services::assistant_activity_decision::approval(
@@ -5896,7 +6037,7 @@ async fn execute_resolved_proxy_inner<'a>(
         let server_headers = if is_ws {
             &[][..]
         } else {
-            extra_outbound_headers.as_slice()
+            &extra_outbound_headers[..]
         };
         Box::pin(proxy_service::admit_caller_bearer(
             &state.db,
@@ -5998,7 +6139,7 @@ async fn execute_resolved_proxy_inner<'a>(
 
     // Build identity headers before the node/direct split so both proxy paths
     // preserve the same downstream identity and delegation context.
-    let mut identity_headers = Vec::new();
+    let mut identity_headers = SecretHeaders::default();
 
     if target.service.identity_propagation_mode != "none" {
         // Resolve the propagation principal — a human user OR a service account —
@@ -6046,7 +6187,8 @@ async fn execute_resolved_proxy_inner<'a>(
                 .await
                 {
                     Ok(assertion) => {
-                        identity_headers.push(("X-NyxID-Identity-Token".to_string(), assertion));
+                        identity_headers
+                            .push_secret(("X-NyxID-Identity-Token".to_string(), assertion));
                     }
                     Err(e) if require_identity_assertion => return Err(e),
                     Err(e) => {
@@ -6128,7 +6270,8 @@ async fn execute_resolved_proxy_inner<'a>(
             Some(&restrictions),
         ) {
             Ok(delegation_token) => {
-                identity_headers.push(("X-NyxID-Delegation-Token".to_string(), delegation_token));
+                identity_headers
+                    .push_secret(("X-NyxID-Delegation-Token".to_string(), delegation_token));
             }
             Err(e) => {
                 tracing::warn!(
@@ -9014,10 +9157,11 @@ pub(crate) fn build_downstream_ws_request(
 
     // [2] Identity propagation headers (best-effort -- these are internal)
     for (name, value) in identity_headers {
-        if let (Ok(hn), Ok(hv)) = (
+        if let (Ok(hn), Ok(mut hv)) = (
             reqwest::header::HeaderName::from_bytes(name.as_bytes()),
             reqwest::header::HeaderValue::from_str(value),
         ) {
+            hv.set_sensitive(true);
             headers.insert(hn, hv);
         }
     }
@@ -12341,6 +12485,13 @@ mod tests {
             proxy_error_telemetry_fields(&AppError::ApiKeyScopeForbidden("x".into())),
             (403, 9000)
         );
+        assert_eq!(
+            proxy_error_telemetry_fields(&AppError::CmaSandboxSlotOccupied {
+                message: "cma_sandbox_account_slot_occupied",
+                details: Box::new(serde_json::json!({})),
+            }),
+            (409, 1004)
+        );
     }
 
     #[test]
@@ -13540,7 +13691,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             &service.id,
             "error",
             proxy_request("/assistant/error"),
-            Vec::new(),
+            Vec::new().into(),
             &mut resolved_slug,
         )
         .await
@@ -14027,6 +14178,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             approval_timeout_secs: timeout_secs,
             grant_expiry_days: 30,
             approval_required: Some(false),
+            approval_writes_only: None,
             group_mentions_enabled: true,
             push_enabled: false,
             push_devices: vec![],
@@ -14175,7 +14327,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             Request::new(Body::empty()),
             None,
             super::TargetMode::CallerAddressed,
-            Vec::new(),
+            Vec::new().into(),
             &mut slug,
         );
         let size = std::mem::size_of_val(&future);
@@ -15097,10 +15249,10 @@ pub(crate) mod proxy_resolution_integration_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let default = catalog
-                .default_request_headers
-                .as_ref()
-                .unwrap()
+            let defaults = crate::services::default_header_service::catalog(Some(&enc), &catalog)
+                .await
+                .unwrap();
+            let default = defaults
                 .iter()
                 .find(|header| header.name.eq_ignore_ascii_case(header_name))
                 .unwrap();
@@ -16746,7 +16898,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             &service.id,
             "air/offer_requests",
             allowed,
-            Vec::new(),
+            Vec::new().into(),
             &mut resolved_slug,
         )
         .await
@@ -16763,7 +16915,7 @@ pub(crate) mod proxy_resolution_integration_tests {
                 proxy_request(&format!(
                     "/api/v1/proxy/s/operation-policy-rest/{blocked_path}"
                 )),
-                Vec::new(),
+                Vec::new().into(),
                 &mut resolved_slug,
             )
             .await
@@ -16832,7 +16984,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             &service.id,
             "status",
             proxy_request("/assistant/conversations"),
-            Vec::new(),
+            Vec::new().into(),
             &mut admin_slug,
         )
         .await
@@ -16911,7 +17063,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             &service.id,
             "status",
             proxy_request("/assistant/conversations"),
-            Vec::new(),
+            Vec::new().into(),
             &mut admin_slug,
         )
         .await
@@ -16952,7 +17104,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             &service.id,
             "status",
             proxy_request("/assistant/conversations"),
-            Vec::new(),
+            Vec::new().into(),
             &mut admin_slug,
         )
         .await
@@ -18905,7 +19057,7 @@ mod nyxagent_admission_tests {
                         &model.id,
                         path,
                         request,
-                        vec![],
+                        vec![].into(),
                         &mut String::new(),
                     ))
                     .await
@@ -19205,3 +19357,62 @@ mod real_work_tests;
 #[cfg(test)]
 #[path = "proxy/realtime_usage_tests.rs"]
 mod realtime_usage_tests;
+
+#[cfg(test)]
+mod guarded_ws_identity_header_tests {
+    #[test]
+    fn node_websocket_identity_headers_preserve_order_case_and_wire_bytes() {
+        use crate::models::default_request_header::SecretHeaders;
+        use crate::services::node_ws_manager::NodeWsProxyRequest;
+        let mut headers = SecretHeaders::default();
+        headers.push_secret((
+            "X-NyxID-Identity-Token".into(),
+            "nyx1955-dummy-node-ws-first".to_owned().into(),
+        ));
+        headers.push_secret((
+            "x-nyxid-identity-token".into(),
+            "nyx1955-dummy-node-ws-second".to_owned().into(),
+        ));
+        let request = NodeWsProxyRequest {
+            session_id: "session".into(),
+            service_slug: "fixture".into(),
+            base_url: "https://example.test".into(),
+            path: "/socket".into(),
+            query: None,
+            headers,
+            ws_frame_injections: vec![],
+        };
+        let wire = r#"{"session_id":"session","service_slug":"fixture","base_url":"https://example.test","path":"/socket","query":null,"headers":[["X-NyxID-Identity-Token","nyx1955-dummy-node-ws-first"],["x-nyxid-identity-token","nyx1955-dummy-node-ws-second"]],"ws_frame_injections":[]}"#;
+        assert_eq!(serde_json::to_string(&request).unwrap(), wire);
+        let decoded: NodeWsProxyRequest = serde_json::from_str(wire).unwrap();
+        assert_eq!(decoded.headers, request.headers);
+        assert!(!format!("{:?}", decoded.headers).contains("nyx1955-dummy"));
+    }
+
+    #[test]
+    fn downstream_websocket_identity_headers_keep_their_last_value() {
+        let dummy = "nyx1955-dummy-ws-identity";
+        let target = super::tests::make_target("https://example.test");
+        let identity = crate::models::default_request_header::SecretHeaders::from(vec![
+            ("X-NyxID-Identity-Token".into(), "first".into()),
+            ("x-nyxid-identity-token".into(), dummy.into()),
+        ]);
+        let request = super::build_downstream_ws_request(
+            "wss://example.test/socket",
+            &target,
+            &[],
+            &identity,
+            &[],
+            None,
+        )
+        .unwrap();
+        let values = request
+            .headers()
+            .get_all("x-nyxid-identity-token")
+            .iter()
+            .collect::<Vec<_>>();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].to_str().unwrap(), dummy);
+        assert!(!format!("{request:?}").contains(dummy));
+    }
+}

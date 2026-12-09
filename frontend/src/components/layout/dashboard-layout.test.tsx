@@ -11,6 +11,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
 import { DashboardLayout } from "./dashboard-layout";
+import { ALL_ITEMS } from "@/components/navigation/command-palette";
 
 const { mockOnboarding } = vi.hoisted(() => ({ mockOnboarding: vi.fn() }));
 
@@ -42,9 +43,9 @@ vi.mock("@/components/chrome/ambient-status-line", () => ({
 vi.mock("@/components/dashboard/theme-toggle", () => ({
   ThemeToggle: () => null,
 }));
-vi.mock("@/components/navigation/command-palette", () => ({
+vi.mock("@/components/navigation/command-palette", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/navigation/command-palette")>()),
   CommandPalette: () => null,
-  ALL_ITEMS: [],
 }));
 vi.mock("@/components/dashboard/sidebar", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/components/dashboard/sidebar")>()),
@@ -86,6 +87,32 @@ async function openMobileMenu(user: User) {
 afterEach(() => {
   useAuthStore.setState({ user: null });
   mockOnboarding.mockReset();
+});
+
+it.each([
+  ["Admin", account({ role: "admin", is_admin: true }), ALL_ITEMS.filter((item) => item.group === "admin").map((item) => item.label)],
+  ["Operator", account({ role: "operator" }), ALL_ITEMS.filter((item) => item.group === "admin" && !item.requiresAdminWrite).map((item) => item.label)],
+  ["Usage Viewer", account({ capabilities: { read_admin_usage: true } }), ["Usage"]],
+  ["Org-only Admin", account({ org_role: "admin" } as Partial<User>), []],
+  ["ordinary user", account({}), []],
+] as const)("filters every mobile admin search destination for %s", async (_, user, expected) => {
+  const menu = await openMobileMenu(user);
+  await userEvent.type(screen.getByPlaceholderText("Search..."), "/");
+  for (const item of ALL_ITEMS.filter((item) => item.group === "admin")) {
+    expect(Boolean(menu.queryByRole("button", { name: item.label }))).toBe(new Set<string>(expected).has(item.label));
+  }
+  expect(menu.getByRole("button", { name: /Connect a Service/ })).toBeInTheDocument();
+  expect(menu.getByRole("button", { name: /Create API key/ })).toBeInTheDocument();
+  expect(menu.getByRole("button", { name: /Review approvals/ })).toBeInTheDocument();
+});
+
+it("updates mobile search immediately after Usage permission is revoked", async () => {
+  const user = account({ capabilities: { read_admin_usage: true } });
+  const menu = await openMobileMenu(user);
+  await userEvent.type(screen.getByPlaceholderText("Search..."), "usage");
+  expect(menu.getByRole("button", { name: "Usage" })).toBeInTheDocument();
+  act(() => useAuthStore.setState({ user: { ...user, capabilities: {} } }));
+  expect(menu.queryByRole("button", { name: "Usage" })).not.toBeInTheDocument();
 });
 
 it.each([

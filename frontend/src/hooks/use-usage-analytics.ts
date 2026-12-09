@@ -1,7 +1,13 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api-client";
-import { analyticsPath, filterError } from "@/lib/usage-analytics";
 import {
+  analyticsBatchPath,
+  analyticsPath,
+  buildAnalyticsBatchPlan,
+  filterError,
+} from "@/lib/usage-analytics";
+import {
+  analyticsBatchResponseSchema,
   analyticsResponseSchema,
   type AnalyticsFilters,
   type AnalyticsPanel,
@@ -11,6 +17,15 @@ import { useAuthStore } from "@/stores/auth-store";
 
 /** Matches the backend's per-request id cap on `/admin/usage/identities`. */
 const IDENTITY_LABEL_BATCH = 100;
+const ANALYTICS_STALE_TIME = 60_000;
+
+export interface PanelAnalyticsState {
+  data: AnalyticsResult | undefined;
+  isPending: boolean;
+  isError: boolean;
+  error: Error | null;
+  refetch: () => Promise<unknown>;
+}
 
 export interface FilterOption {
   id: string;
@@ -86,9 +101,67 @@ export function useUsageAnalytics(
         ? sample(filters, panel)
         : analyticsResponseSchema.parse(await api.get<unknown>(path)),
     enabled: enabled && !filterError(filters),
-    staleTime: 30_000,
+    staleTime: ANALYTICS_STALE_TIME,
+    refetchOnWindowFocus: false,
     retry: false,
   });
+}
+
+export function useUsageAnalyticsBatch(
+  filters: AnalyticsFilters,
+  panels: readonly AnalyticsPanel[],
+  sample?: (
+    filters: AnalyticsFilters,
+    panel: AnalyticsPanel,
+  ) => AnalyticsResult,
+): Map<string, PanelAnalyticsState> {
+  const userId = useAuthStore((state) => state.user?.id);
+  const plan = buildAnalyticsBatchPlan(panels);
+  const validFilters = !filterError(filters);
+  const queries = useQueries({
+    queries: plan.chunks.map((chunk) => {
+      const path = analyticsBatchPath(filters, chunk);
+      return {
+        queryKey: [
+          "usage-analytics",
+          userId,
+          Boolean(sample),
+          "batch",
+          path,
+        ] as const,
+        queryFn: async (): Promise<AnalyticsResult[]> => {
+          if (sample) {
+            return chunk.map((key) =>
+              sample(filters, plan.representatives.get(key)!),
+            );
+          }
+          const parsed = analyticsBatchResponseSchema.parse(
+            await api.get<unknown>(path),
+          );
+          if (parsed.results.length !== chunk.length) {
+            throw new Error("Unexpected analytics batch response length");
+          }
+          return parsed.results;
+        },
+        enabled: validFilters && chunk.length > 0,
+        staleTime: ANALYTICS_STALE_TIME,
+        refetchOnWindowFocus: false,
+        retry: false,
+      };
+    }),
+  });
+  const states = new Map<string, PanelAnalyticsState>();
+  for (const [key, { chunkIndex, itemIndex }] of plan.locations) {
+    const query = queries[chunkIndex]!;
+    states.set(key, {
+      data: query.data?.[itemIndex],
+      isPending: query.isPending,
+      isError: query.isError,
+      error: query.error,
+      refetch: () => query.refetch(),
+    });
+  }
+  return states;
 }
 
 export function useAnalyticsLabels(

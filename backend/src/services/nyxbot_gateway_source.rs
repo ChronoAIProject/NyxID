@@ -16,6 +16,7 @@ pub const READINESS: &str = "nyxbot:native-gateway-v1";
 pub const DISCORD_INTENTS: u64 = 37_377;
 pub(crate) const MESSAGE_CONTENT_REQUIRED: &str = "discord_message_content_required";
 pub(crate) const MESSAGE_CONTENT_SETUP: &str = "For bot chat, open Discord Developer Portal > Bot > Privileged Gateway Intents, enable Message Content Intent and save your changes. Verified apps need Discord approval.";
+pub(crate) const MESSAGE_CONTENT_REGISTRATION_WARNING: &str = "Message Content Intent is off for this Discord application. For bot chat, open Discord Developer Portal > Bot > Privileged Gateway Intents, enable Message Content Intent and save your changes. Verified apps need Discord approval.";
 
 pub fn verified_bot_id(source: Option<&GatewaySource>) -> Option<&str> {
     match source {
@@ -286,7 +287,24 @@ pub(crate) async fn message_content_enabled(
     discord_id: &str,
     token: &str,
 ) -> AppResult<bool> {
-    let application = discord_bot_read(bot_id, token, "/applications/@me").await?;
+    #[cfg(test)]
+    {
+        let base = TEST_DISCORD_BASES.lock().unwrap().get(bot_id).cloned();
+        if let Some(base) = base {
+            return message_content_enabled_at(&base, discord_id, token).await;
+        }
+    }
+    #[cfg(not(test))]
+    let _ = bot_id;
+    message_content_enabled_at("https://discord.com/api/v10", discord_id, token).await
+}
+
+pub(crate) async fn message_content_enabled_at(
+    base: &str,
+    discord_id: &str,
+    token: &str,
+) -> AppResult<bool> {
+    let application = discord_read_at(base, token, "/applications/@me").await?;
     if application["id"].as_str() != Some(discord_id) {
         return Err(AppError::OAuthAuthorityUnavailable);
     }

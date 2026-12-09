@@ -56,6 +56,7 @@ const row: CmaSandbox = {
   cma_sandbox_id: "sbx-one",
   generation: 2,
   occupies_account_slot: true,
+  created_via: "nyxid",
   cancel_creation_available: false,
   admission_state: "associated",
   observation_state: "ready",
@@ -522,4 +523,74 @@ it("releases a confirmed no-resource creation without claiming a remote retireme
   expect(
     screen.queryByText(/allocation remains reserved/i),
   ).not.toBeInTheDocument();
+});
+
+it("lists linked CMA Sandboxes alongside NyxID Sandboxes without consuming the NyxID allocation or showing tracked-only actions", () => {
+  const linked: CmaSandbox = {
+    ...row,
+    id: "sbx_direct",
+    label: "Direct CMA Sandbox",
+    cma_sandbox_id: "sbx_direct",
+    generation: 1,
+    occupies_account_slot: false,
+    created_via: "cma",
+  };
+  mocks.list.mockReturnValue({
+    data: {
+      sandboxes: [row, linked],
+      occupied: 1,
+      limit: 1,
+      conflict: false,
+      inventory_complete: true,
+    },
+    refetch: vi.fn(),
+  });
+  render(<AssistantCmaSandboxesPage />);
+  expect(screen.getByText("Personal workspace")).toBeInTheDocument();
+  expect(screen.getByText("Direct CMA Sandbox")).toBeInTheDocument();
+  expect(screen.getByText("Created in NyxID")).toBeInTheDocument();
+  expect(screen.getByText("Created at CMA")).toBeInTheDocument();
+  expect(screen.getByText("1", { exact: true })).toBeInTheDocument();
+  expect(screen.getByText("/ 1 used")).toBeInTheDocument();
+  expect(
+    screen.getByText(/was created at CMA and does not use your NyxID Sandbox allocation/i),
+  ).toBeInTheDocument();
+  // Only the NyxID-created Sandbox exposes tracked-only controls.
+  expect(screen.getAllByRole("button", { name: "Pause" })).toHaveLength(1);
+  expect(
+    screen.getAllByRole("button", { name: "Retire environment" }),
+  ).toHaveLength(1);
+  expect(
+    screen.getAllByRole("button", { name: "Rename environment" }),
+  ).toHaveLength(1);
+  const detailLinks = screen.getAllByRole("link", { name: /view details/i });
+  expect(detailLinks).toHaveLength(2);
+  expect(detailLinks[1]).toHaveAttribute("href", "/assistant/sandboxes/sbx_direct");
+});
+
+it("renders linked CMA Sandboxes with 0 of 1 NyxID allocation used when no NyxID Sandbox exists", () => {
+  const linked: CmaSandbox = {
+    ...row,
+    id: "sbx_direct",
+    label: "Direct CMA Sandbox",
+    cma_sandbox_id: "sbx_direct",
+    generation: 1,
+    occupies_account_slot: false,
+    created_via: "cma",
+  };
+  mocks.list.mockReturnValue({
+    data: {
+      sandboxes: [linked],
+      occupied: 0,
+      limit: 1,
+      conflict: false,
+      inventory_complete: true,
+    },
+    refetch: vi.fn(),
+  });
+  render(<AssistantCmaSandboxesPage />);
+  expect(screen.getByText("Direct CMA Sandbox")).toBeInTheDocument();
+  expect(screen.getByText("0", { exact: true })).toBeInTheDocument();
+  expect(screen.getByText("/ 1 used")).toBeInTheDocument();
+  expect(screen.queryByText("Room for your next task")).not.toBeInTheDocument();
 });

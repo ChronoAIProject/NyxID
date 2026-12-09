@@ -56,7 +56,7 @@ docker compose up -d
 cargo run
 
 # In a separate terminal, start the frontend
-cd frontend && npm install && npm run dev
+cd frontend && npm ci && npm run dev
 ```
 
 The backend starts on `http://localhost:3001`, frontend on `http://localhost:3000`, and Mailpit web UI on `http://localhost:8025`.

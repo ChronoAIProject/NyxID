@@ -659,3 +659,73 @@ it("retains notification preferences beside the built-in specialist mode", () =>
     agent_update: false,
   });
 });
+
+it("parses optional automation_update review payloads on acknowledgements while keeping legacy cards valid", () => {
+  const base = {
+    id: "12345678-1234-4123-8123-123456789012",
+    kind: "action",
+    status: "pending",
+    summary: "Change a scheduled automation: id trig-1",
+    decider: "user",
+    decided_by: null,
+    reason: null,
+    service_slug: null,
+    service_name: null,
+    tool_name: "nyxid__update_schedule",
+    created_at: at,
+    decided_at: null,
+    expires_at: "2099-09-28T00:10:00Z",
+  };
+  expect(nyxAgentAcknowledgementSchema.parse(base).automation_update).toBeUndefined();
+  const parsed = nyxAgentAcknowledgementSchema.parse({
+    ...base,
+    automation_update: {
+      trigger_id: "trig-1",
+      source: "schedule",
+      changed_fields: ["instruction", "deliver_to"],
+      unchanged_fields: ["label", "paused", "schedule", "agent", "thread_policy", "overlap"],
+      current: {
+        label: "Morning Brief",
+        status: "active",
+        schedule: {
+          kind: "cron",
+          description: "At 09:00 every day, Asia/Singapore",
+          expression: "0 9 * * *",
+          timezone: "Asia/Singapore",
+        },
+        overlap: "skip",
+        agent_id: "agent-nyxbot",
+        agent_name: "NyxBot",
+        thread_policy: "home",
+        instruction: "Old prompt",
+        deliver_to: { type: "thread" },
+        confirmation_policy: "changes",
+      },
+      proposed: {
+        label: "Morning Brief",
+        status: "active",
+        schedule: {
+          kind: "cron",
+          description: "At 09:00 every day, Asia/Singapore",
+          expression: "0 9 * * *",
+          timezone: "Asia/Singapore",
+        },
+        overlap: "skip",
+        agent_id: "agent-nyxbot",
+        agent_name: "NyxBot",
+        thread_policy: "home",
+        instruction: "New prompt",
+        deliver_to: { type: "chat", chat_id: "chat-1", platform: "telegram", label: "Ops" },
+        confirmation_policy: "changes",
+      },
+    },
+  });
+  expect(parsed.automation_update?.stale).toBe(false);
+  expect(parsed.automation_update?.changed_fields).toEqual(["instruction", "deliver_to"]);
+  expect(parsed.automation_update?.proposed.deliver_to).toEqual({
+    type: "chat",
+    chat_id: "chat-1",
+    platform: "telegram",
+    label: "Ops",
+  });
+});

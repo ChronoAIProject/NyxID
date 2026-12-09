@@ -50,6 +50,8 @@ export const nyxBotQueryKeys = {
     ["assistant", "nyxagent", userId, "channels"] as const,
   channelChats: (userId: string | undefined, channelAgentId: string) =>
     ["assistant", "nyxagent", userId, "channels", channelAgentId, "chats"] as const,
+  histories: (userId: string | undefined) =>
+    ["assistant", "nyxagent", userId, "history"] as const,
   history: (userId: string | undefined, conversationId: string | null | undefined) =>
     ["assistant", "nyxagent", userId, "history", conversationId] as const,
 };

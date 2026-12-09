@@ -81,6 +81,10 @@ tokio::task_local! {
 pub(crate) enum ResumeOutcome {
     Receipt(String),
     Continue(Box<OwnerContinuation>),
+    SpecialistReadback {
+        instruction: String,
+        provider_notice: Option<&'static str>,
+    },
 }
 
 impl ResumeOutcome {
@@ -88,6 +92,7 @@ impl ResumeOutcome {
     pub(crate) fn into_text(self) -> String {
         match self {
             Self::Receipt(text) => text,
+            Self::SpecialistReadback { instruction, .. } => instruction,
             Self::Continue(continuation) => continuation.receipt_text,
         }
     }
@@ -418,3 +423,13 @@ impl OwnerContinuation {
         }
     }
 }
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReceiptInterruption {
+    pub request_id: String,
+    pub turn_id: String,
+    pub claim_id: String,
+}
+#[cfg(test)]
+tokio::task_local! { pub(crate) static RECEIPT_INTERRUPTION: std::sync::Arc<std::sync::Mutex<Vec<ReceiptInterruption>>>; }

@@ -812,25 +812,8 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
         .unwrap();
     let (pair, vendor, server) = vendors::mcp_fixture(&f.state, &f.owner).await;
     set_access_mode(&f, AccessMode::Nyxmode).await;
-    // Remove the old fixture's explicit bypass: absence is Writes-only.
-    f.state
-        .db
-        .collection::<bson::Document>(crate::models::notification_channel::COLLECTION_NAME)
-        .update_one(
-            doc! {"user_id":&f.owner},
-            doc! {"$unset":{"approval_required":""}},
-        )
-        .await
-        .unwrap();
-    assert!(
-        crate::services::approval_service::user_requires_approval(
-            &f.state.db,
-            &f.owner,
-            &crate::models::service_approval_config::ApprovalVerb::Write,
-        )
-        .await
-        .unwrap()
-    );
+    // Replace the old fixture's explicit bypass with Writes only.
+    crate::test_utils::set_test_writes_only_approval(&f.state.db, &f.owner).await;
     assert!(
         !crate::services::approval_service::user_requires_approval(
             &f.state.db,

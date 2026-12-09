@@ -20,7 +20,7 @@ use crate::{
     models::{approval_grant::ApprovalGrant, execution_permission::*},
 };
 
-mod authority;
+pub(crate) mod authority;
 pub(crate) mod descendants;
 mod diagnostics;
 pub(crate) mod machine;
@@ -30,6 +30,14 @@ pub(crate) mod tasks;
 
 pub const READINESS: &str = "permissions:execution-dispatch-v1";
 const MAX_CANDIDATES: i64 = 256;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static SUPERVISOR_POLICY_CLASSIFIED: Arc<dyn Fn(Database) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+    // Defensive branch coverage on corrected code, without crafting a request
+    // that selects an unsupported production transport.
+    pub(crate) static SUPERVISOR_LEGACY_TRANSPORT: Arc<dyn Fn(Database, bool, bool) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+}
 
 /// One authenticated HTTP/MCP call. Clones share its snapshot and decision;
 /// neither the context nor its operation identity can be deserialized.
@@ -50,6 +58,9 @@ pub(crate) struct RequestContext {
     descendant: Option<Arc<descendants::Descendant>>,
     authoring: std::sync::atomic::AtomicBool,
     generated_correlation: OnceLock<String>,
+    supervisor: OnceLock<Box<crate::models::approval_request::SupervisorOrigin>>,
+    supervisor_policy: OnceLock<(String, String)>,
+    optional_supervisor_write: std::sync::atomic::AtomicBool,
     resume: Option<Arc<proposals::Resume>>,
     drain: OnceLock<Drain>,
     authenticated_key: OnceLock<String>,
@@ -85,6 +96,21 @@ struct Drain {
 }
 
 impl RequestContext {
+    fn legacy_without_supervisor(&self) -> AppResult<()> {
+        // Optional classified policy also needs the real final-send binding.
+        // A legacy return before drain cannot preserve that authority snapshot.
+        if self.supervisor().is_some() || self.supervisor_policy.get().is_some() {
+            Err(refused())
+        } else {
+            Ok(())
+        }
+    }
+    pub(crate) fn supervisor(&self) -> Option<&crate::models::approval_request::SupervisorOrigin> {
+        self.supervisor.get().map(Box::as_ref)
+    }
+    pub(crate) fn generated_request_id(&self) -> Option<&str> {
+        self.generated_correlation.get().map(String::as_str)
+    }
     pub(crate) fn retains_path(&self, path: &str) -> bool {
         self.resume()
             .is_some_and(|resume| resume.effect.path == path)
@@ -119,7 +145,7 @@ impl RequestContext {
         if resume.version == 2 {
             return proposals::v2::attach_resume(auth, resume);
         }
-        if !matches!(resume.version, 1 | 3 | 4) {
+        if !matches!(resume.version, 1 | 3 | 4 | 5) {
             return Err(refused());
         }
         let chat = auth
@@ -140,6 +166,14 @@ impl RequestContext {
         context.operation_id = resume.effect_id.clone();
         if let Some(value) = resume.effect.generated_correlation.as_deref() {
             context.bind_generated_correlation(value);
+        }
+        if let Some(origin) = &resume.effect.supervisor {
+            if resume.version != 5 {
+                return Err(refused());
+            }
+            let _ = context.supervisor.set(origin.clone());
+        } else if resume.version == 5 {
+            return Err(refused());
         }
         context.resume = Some(Arc::new(resume));
         context.enable_authoring();
@@ -244,6 +278,26 @@ impl RequestContext {
     /// enrollment is disabled. Unsupported and unmarked paths never get here.
     pub(crate) fn check_drain<'a>(&'a self) -> futures::future::BoxFuture<'a, AppResult<()>> {
         Box::pin(async move {
+            if let Some((connection, key)) = self.supervisor_policy.get() {
+                let drain = self.drain.get().ok_or_else(refused)?;
+                let snapshot = self.authority.get().ok_or_else(refused)?;
+                if !snapshot.same(
+                    &authority::Snapshot::load(
+                        &drain.db,
+                        connection,
+                        key,
+                        self.source_credential.get().map(String::as_str),
+                    )
+                    .await?,
+                ) {
+                    return Err(refused());
+                }
+                let scope = (drain.db.clone(), snapshot.clone());
+                super::transaction_service::run_db_only(&drain.db, &scope, |tx, (db, snapshot)| {
+                    Box::pin(async move { snapshot.fence(db, tx).await })
+                })
+                .await?;
+            }
             if self.permit().is_some() {
                 return Ok(());
             } // Covered has stronger transactional fences.
@@ -328,6 +382,9 @@ impl RequestContext {
             descendant: None,
             authoring: std::sync::atomic::AtomicBool::new(false),
             generated_correlation: OnceLock::new(),
+            supervisor: OnceLock::new(),
+            supervisor_policy: OnceLock::new(),
+            optional_supervisor_write: std::sync::atomic::AtomicBool::new(false),
             resume: None,
             drain: OnceLock::new(),
             authenticated_key: OnceLock::new(),
@@ -416,6 +473,40 @@ fn encoding(_: impl std::fmt::Display) -> AppError {
 }
 fn refused() -> AppError {
     AppError::Forbidden("Execution permission is no longer valid for this operation".into())
+}
+fn refused_policy_denied() -> AppError {
+    AppError::Forbidden(
+        "Execution permission is no longer valid for this operation: an approval rule denies this operation".into(),
+    )
+}
+pub(super) fn refused_task_unsupported() -> AppError {
+    AppError::Forbidden(
+        "Execution permission is no longer valid for this operation: this task record uses an unsupported version".into(),
+    )
+}
+pub(super) fn refused_task_inactive() -> AppError {
+    AppError::Forbidden(
+        "Execution permission is no longer valid for this operation: this task is no longer active; start a new message or task".into(),
+    )
+}
+fn refused_prohibited(reason: contract::Prohibition) -> AppError {
+    let detail = match reason {
+        contract::Prohibition::Revoked => {
+            "a matching execution permission for this operation was revoked"
+        }
+        contract::Prohibition::Task => "this task is no longer active; start a new message or task",
+        contract::Prohibition::ClaimUsed => "this one-use permission was already consumed",
+        contract::Prohibition::Resource => "this operation is outside the allowed resource policy",
+        contract::Prohibition::UnsupportedVersion | contract::Prohibition::InvalidContract => {
+            "an existing execution permission record is incompatible with this server version"
+        }
+        contract::Prohibition::Guest
+        | contract::Prohibition::Ceiling
+        | contract::Prohibition::IneligibleDecider => return refused(),
+    };
+    AppError::Forbidden(format!(
+        "Execution permission is no longer valid for this operation: {detail}"
+    ))
 }
 fn uncertain() -> AppError {
     AppError::Conflict("Execution outcome is uncertain; the operation will not be repeated".into())
@@ -911,20 +1002,41 @@ pub(crate) fn prepare<'a>(
         if context.resume().is_none() && proposals::v2::eligible(context, chat) {
             proposals::v2::existing(state, context, chat, &effect, &digest, &authority).await?;
         }
-        // A completed one-operation permission belongs to its occurrence, not
-        // to the next status poll or external request. Still evaluate unknown
-        // versions and revocations of reusable/current-occurrence permissions.
-        let channel_request = chat
+        // When no eligible approval floor applies on a fresh call, do not
+        // evaluate historical execution grants or enter proposal authoring.
+        // Ceilings, live task/authority/binding checks, explicit Deny rules,
+        // and existing-effect deduplication above have already run.
+        if effect.floors.is_empty() && context.resume().is_none() {
+            let _ = context.decision.set(Resolution::Gap);
+            return Ok(None);
+        }
+        // A completed one-operation permission belongs to its occurrence, and a
+        // task-scoped permission belongs to its task; neither may prohibit a
+        // different occurrence or a brand-new live task. Still evaluate unknown
+        // versions and revocations of reusable or current-scope permissions.
+        let current_task = chat
             .and_then(|chat| chat.execution_task.as_ref())
-            .is_some_and(|task| task.channel_source.is_some());
-        let mut candidates: Vec<_> = rows.iter().filter(|grant| {
-            !(context.resume().is_none() && (proposals::v2::eligible(context, chat) || channel_request)
-                && grant.execution.as_ref().is_some_and(|permission| {
-                    permission.version == VERSION && permission.v1.as_ref().is_some_and(|contract| {
-                        matches!(&contract.validity, Validity::Operation { operation_id, .. } if operation_id != &context.operation_id)
-                    })
-                }))
-        }).collect();
+            .map(|task| &task.task);
+        let mut candidates: Vec<_> = rows
+            .iter()
+            .filter(|grant| {
+                !(context.resume().is_none()
+                    && grant.execution.as_ref().is_some_and(|permission| {
+                        permission.version == VERSION
+                            && permission.v1.as_ref().is_some_and(|contract| {
+                                match &contract.validity {
+                                    Validity::Operation { operation_id, .. } => {
+                                        operation_id != &context.operation_id
+                                    }
+                                    Validity::Task { task, .. } => {
+                                        current_task.is_some_and(|active| task != active)
+                                    }
+                                    _ => false,
+                                }
+                            })
+                    }))
+            })
+            .collect();
         candidates.sort_by_key(|row| {
             match row
                 .execution
@@ -1107,22 +1219,29 @@ pub(crate) fn prepare<'a>(
             context
                 .observation
                 .decide(diagnostics::Decision::prohibited(reason));
-            return Err(refused());
+            return Err(refused_prohibited(reason));
         }
         if context.resume().is_some() {
             return Err(refused());
+        }
+        if context
+            .optional_supervisor_write
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // AutoAllow can keep ordinary/covered execution. A new retained
+            // assigned PUT without the required durable source is unsupported;
+            // refuse before authoring a v4 that restoration cannot consume.
+            if effect.floors.is_empty() {
+                let _ = context.decision.set(Resolution::Gap);
+                return Ok(None);
+            }
+            return Err(AppError::Forbidden("This assigned ledger operation cannot retain the required source under its current approval policy; nothing was sent".into()));
         }
         context.observation.decide(diagnostics::Decision::gap(
             gaps.first()
                 .copied()
                 .unwrap_or(contract::Gap::MissingPermission),
         ));
-        // Voice can continue through ordinary dispatch when there is no
-        // outstanding approval to request, even without an execution grant.
-        if effect.floors.is_empty() && chat.is_some_and(|c| c.execution_voice_task) {
-            let _ = context.decision.set(Resolution::Gap);
-            return Ok(None);
-        }
         context.observation.stage(diagnostics::Stage::Proposal);
         super::assistant_model_observer::before_approval_request(None).await?;
         chat.map_or_else(super::approval_service::ApprovalOptions::default, |c| {
@@ -1276,6 +1395,9 @@ impl Permit {
                 descendant: None,
                 authoring: std::sync::atomic::AtomicBool::new(false),
                 generated_correlation: OnceLock::new(),
+                supervisor: OnceLock::new(),
+                supervisor_policy: OnceLock::new(),
+                optional_supervisor_write: std::sync::atomic::AtomicBool::new(false),
                 resume: None,
                 drain: OnceLock::new(),
                 authenticated_key: OnceLock::new(),
@@ -1842,9 +1964,111 @@ pub(crate) fn admit_http<'a>(
                 "legacy",
                 "legacy_unsupported_source",
             ));
-            return Ok(());
+            return context.legacy_without_supervisor();
         };
-        if method == "CONNECT"
+        let actor = auth.effective_approval_owner_user_id();
+        let owner = owner.unwrap_or(&actor);
+        // Recognize this independent floor before any legacy transport return,
+        // policy exemption or execution coverage. Rendering is deliberately a
+        // later step: an assigned write cannot shed its floor via unsafe inputs.
+        if owner == actor
+            && super::supervisor_write::marked_chat(auth.assistant_chat.as_deref(), owner)
+            && super::supervisor_write::operation_family(
+                target.catalog_slug.as_deref().unwrap_or_default(),
+                method,
+                path,
+            )
+        {
+            let classification = context
+                .authority(
+                    &state.db,
+                    connection,
+                    auth.api_key_id.as_deref().ok_or_else(refused)?,
+                )
+                .await?;
+            let policy = super::approval_service::resolve_org_aware_approval(
+                &state.db,
+                &actor,
+                owner,
+                &target.service.id,
+                descriptor,
+                auto_connected,
+                auth.api_key_id.as_deref(),
+            )
+            .await?;
+            #[cfg(test)]
+            if let Ok(hook) = SUPERVISOR_POLICY_CLASSIFIED.try_with(Clone::clone) {
+                hook(state.db.clone()).await;
+            }
+            if policy.effect == crate::models::service_approval_config::ApprovalEffect::Deny {
+                return Err(refused());
+            }
+            if !policy.from_org_policy || context.supervisor().is_some() {
+                let effect = super::supervisor_write::effect(
+                    target.catalog_slug.as_deref().unwrap_or_default(),
+                    method,
+                    path,
+                    query,
+                    body,
+                    !super::supervisor_write::http_headers_allow_review(
+                        headers,
+                        &[
+                            target.catalog_headers(),
+                            target.user_service_default_headers.as_slice(),
+                        ],
+                        context.generated_request_id(),
+                    ),
+                );
+                let captured = super::supervisor_write::capture_marked(
+                    &state.db,
+                    auth.assistant_chat.as_deref(),
+                    connection,
+                    owner,
+                    &target.service.id,
+                    &target.base_url,
+                    effect,
+                    &context.operation_id,
+                    context.supervisor(),
+                    context.resume().is_some_and(|r| r.supervisor_assignment),
+                    policy.required,
+                )
+                .await?;
+                match captured {
+                    Some(super::supervisor_write::MarkedWrite::Required(origin)) => {
+                        let _ = context.supervisor.set(origin);
+                    }
+                    Some(super::supervisor_write::MarkedWrite::Optional) => {
+                        context
+                            .optional_supervisor_write
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    None if context.supervisor().is_some() => return Err(refused()),
+                    None => {}
+                }
+                if context.supervisor().is_some()
+                    || context
+                        .optional_supervisor_write
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    let _ = context.supervisor_policy.set((
+                        connection.into(),
+                        auth.api_key_id.as_deref().ok_or_else(refused)?.into(),
+                    ));
+                }
+            }
+            if !classification.same(
+                &authority::Snapshot::load(
+                    &state.db,
+                    connection,
+                    auth.api_key_id.as_deref().ok_or_else(refused)?,
+                    context.source_credential.get().map(String::as_str),
+                )
+                .await?,
+            ) {
+                return Err(refused());
+            }
+        }
+        let unsupported_transport = method == "CONNECT"
             || headers.contains_key(axum::http::header::UPGRADE)
             || (auth.api_key_purpose != crate::models::api_key::ApiKeyPurpose::General
                 && context.native.is_none())
@@ -1855,13 +2079,27 @@ pub(crate) fn admit_http<'a>(
                     || c.platform_thread
                     || c.channel_adapter_origin.is_some()
                     || c.confirmation_policy.is_some()
-            })
-        {
+            });
+        #[cfg(test)]
+        let unsupported_transport =
+            unsupported_transport || SUPERVISOR_LEGACY_TRANSPORT.try_with(|_| ()).is_ok();
+        if unsupported_transport {
+            #[cfg(test)]
+            if let Ok(hook) = SUPERVISOR_LEGACY_TRANSPORT.try_with(Clone::clone) {
+                hook(
+                    state.db.clone(),
+                    context.supervisor().is_some(),
+                    context
+                        .optional_supervisor_write
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                )
+                .await;
+            }
             context.observation.decide(diagnostics::Decision::new(
                 "legacy",
                 "legacy_unsupported_transport",
             ));
-            return Ok(());
+            return context.legacy_without_supervisor();
         }
         if matches!(
             target.auth_method.as_str(),
@@ -1873,13 +2111,13 @@ pub(crate) fn admit_http<'a>(
                 "legacy",
                 "legacy_unsupported_transport",
             ));
-            return Ok(());
+            return context.legacy_without_supervisor();
         }
         if !context
             .admit_candidate(&state.db, auth.assistant_chat.as_deref())
             .await?
         {
-            return Ok(());
+            return context.legacy_without_supervisor();
         }
         context.observation.stage(diagnostics::Stage::Authority);
         // Preserve the proxy ingress's legacy-card retry decision. This only
@@ -1924,8 +2162,6 @@ pub(crate) fn admit_http<'a>(
                 auth.api_key_id.as_deref().ok_or_else(refused)?,
             )
             .await?;
-        let actor = auth.effective_approval_owner_user_id();
-        let owner = owner.unwrap_or(&actor);
         context.observation.stage(diagnostics::Stage::Policy);
         let (outcome, _) = approval(
             Some(context),
@@ -1947,8 +2183,11 @@ pub(crate) fn admit_http<'a>(
             context
                 .observation
                 .decide(diagnostics::Decision::new("hard_denial", "policy_denied"));
-            return Err(refused());
+            return Err(refused_policy_denied());
         }
+        let fresh_supervisor_decision = context.supervisor().is_some()
+            && matches!(&outcome, super::approval_service::ApprovalOutcome::NeedsApproval(p)
+                if p.resolution.fresh_decision && !p.resolution.from_org_policy && owner == actor);
         let mut floors = Vec::new();
         if matches!(outcome, super::approval_service::ApprovalOutcome::NeedsApproval(ref p) if !p.resolution.from_org_policy && !p.resolution.fresh_decision && owner == actor)
         {
@@ -2061,7 +2300,7 @@ pub(crate) fn admit_http<'a>(
         if floors.is_empty()
             && super::assistant_model_observer::stateless_for(&actor, &target.service.id)
         {
-            return Ok(());
+            return context.legacy_without_supervisor();
         }
         if floors.is_empty()
             && !(context.authoring_allowed()
@@ -2071,7 +2310,7 @@ pub(crate) fn admit_http<'a>(
                     .is_some_and(proposals::supported_chat)
                 || proposals::v2::eligible(context, auth.assistant_chat.as_deref()))
         {
-            return Ok(());
+            return context.legacy_without_supervisor();
         }
         let endpoint = context
             .resume()
@@ -2111,6 +2350,15 @@ pub(crate) fn admit_http<'a>(
             },
         )
         .await?;
+        if context.supervisor().is_some()
+            && permit.is_none()
+            && !(fresh_supervisor_decision && floors.is_empty() && context.drain.get().is_some())
+        {
+            return Err(refused());
+        }
+        // A key-specific Ask cannot be satisfied by an execution permission.
+        // With no other missing floor, its exact DM review uses the admitted
+        // drain/authority/task fences and the independent supervisor send claim.
         target.execution_permission = permit;
         Ok(())
     }))
@@ -2122,6 +2370,11 @@ pub(crate) fn approval_outcome(
     connection: Option<&str>,
     outcome: super::approval_service::ApprovalOutcome,
 ) -> super::approval_service::ApprovalOutcome {
+    // Coverage satisfies its declared personal-service floor, never the
+    // independently bound originating-owner DM decision for this exact call.
+    if context.is_some_and(|c| c.supervisor().is_some()) {
+        return outcome;
+    }
     if let Some(permit) = context.and_then(|c| c.permit())
         && owner == permit.subject.actor_user_id
         && connection
@@ -2212,7 +2465,7 @@ pub(crate) fn approval<'a>(
                 return Err(AppError::Forbidden("Mandatory organization operation review cannot be satisfied by an execution permission".into()));
             }
         }
-        let decision = super::approval_service::evaluate_for_chat(
+        let mut decision = super::approval_service::evaluate_for_chat(
             db,
             actor,
             owner,
@@ -2227,6 +2480,33 @@ pub(crate) fn approval<'a>(
             api_key_id,
         )
         .await?;
+        if context.supervisor().is_some() {
+            // Grant/access-mode exemptions apply to the service layer only.
+            // This pending request is one exact DM decision and mints no grant.
+            let resolution = super::approval_service::resolve_org_aware_approval(
+                db,
+                actor,
+                owner,
+                catalog,
+                descriptor,
+                auto_connected,
+                api_key_id,
+            )
+            .await?;
+            decision = (
+                super::supervisor_write::approval_outcome(
+                    resolution,
+                    decision.0,
+                    actor,
+                    owner,
+                    connection,
+                    requester_type,
+                    requester_id,
+                    chat,
+                )?,
+                None,
+            );
+        }
         cache.push((key, decision.clone()));
         Ok(decision)
     })

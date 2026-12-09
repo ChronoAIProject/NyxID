@@ -260,7 +260,7 @@ async fn rest_and_mcp_common_get_dispatch_accepts_connection_identity_difference
             .unwrap();
         let request = reqwest::Client::new()
             .get(format!("{}{route}", f.server.uri()))
-            .header("X-NyxID-Identity-Token", &assertion)
+            .header("X-NyxID-Identity-Token", assertion.as_str())
             .build()
             .unwrap();
         guard.before_send(&request).await.unwrap();
@@ -273,7 +273,7 @@ async fn rest_and_mcp_common_get_dispatch_accepts_connection_identity_difference
     let received = f.server.received_requests().await.unwrap();
     assert_eq!(received.len(), 2);
     for request in received {
-        assert_eq!(request.headers["x-nyxid-identity-token"], assertion);
+        assert_eq!(request.headers["x-nyxid-identity-token"], assertion.as_str());
     }
     assert_eq!(
         f.db.collection::<AssistantCmaSandbox>(
