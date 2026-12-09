@@ -3711,6 +3711,31 @@ test("chat input launch readiness follows editing offline, steering and screen v
   view.harness.unmount();
 });
 
+for (const platform of ["ios", "android"] as const) {
+  for (const modal of ["attachments", "connections"] as const) {
+    test(`${platform} Home and input launch eligibility wait for ${modal} to close`, (t) => {
+      const view = setup(undefined, false, platform);
+      t.after(() => view.harness.unmount());
+      Object.assign(view.props.route, { key: "home-route" });
+      const connection = Object.assign(view.connection, { open: false });
+      const check = (visible: boolean) => {
+        view.harness.render();
+        view.input().props.onInputLayout();
+        const home = view.all().find((node) => node.type === "NyxBotHome")!;
+        assert.equal(view.nativePerf.launchInput?.eligible, visible);
+        assert.equal(home.props.launchRouteKey, visible ? "home-route" : undefined);
+      };
+      check(true);
+      if (modal === "attachments") view.uploads.pickerVisible = true;
+      else connection.open = true;
+      check(false);
+      view.uploads.pickerVisible = false;
+      connection.open = false;
+      check(true);
+    });
+  }
+}
+
 test("transcript handlers forward frame boundaries while retaining scroll follow", () => {
   const view = setup("thread-a");
   assert.equal(view.nativePerf.frames.at(-1)?.focused, false);

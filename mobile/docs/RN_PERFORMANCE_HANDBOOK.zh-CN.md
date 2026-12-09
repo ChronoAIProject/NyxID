@@ -98,6 +98,8 @@ QA 看板提供冷启动、首帧、首屏内容、可交互、聊天卡顿、�
 
 按平台、阶段和 `target` 比较版本的 P50、P95 和样本数。每个阶段单独统计样本数。首次在设置里开启分享，只对后续符合条件的启动生效。
 
+NyxBot 首页的首屏内容和输入框测量共用页面遮挡条件。附件来源选择、原生附件选择器或连接菜单打开时，首页内容注册被撤回，尚未返回的原生测量作废；关闭后在同一启动和路由上重新注册，使用新的测量结果。
+
 **帧率图**读取 `mobile.perf_frames`。窗口的 `observed_fps` 为实际观测帧回调数除以经过的秒数。Android 窗口只在应用产生帧时收到回调，静止画面的低值也可能代表没有重绘需求。iOS 记录 CADisplayLink 回调频率。比较同平台、同场景和同构建类型，同时看慢帧占比。
 
 **iOS 每百次会话崩溃次数**使用事件 `mobile.store_reliability`，筛选 `source=app_store_connect` 和 `metric=crashes_per_100_sessions`。取同日 iPhone、iPad 和 iPod touch 的 `App Crashes` 次数，除以 `App Sessions Standard` 会话数，再乘以 100。例如 1.5 表示每百次会话发生 1.5 次崩溃。Apple 只提供同意共享且满足隐私门槛的汇总样本。导入处理过去 14 天的报告，等待五天完整性窗口，分子或分母缺失的日期留空。绘图按 `report_date` 取最近一次上报，以包含 Apple 的迟报和修订。[Apple 崩溃报告](https://developer.apple.com/documentation/analytics-reports/app-crashes) · [Apple 会话报告](https://developer.apple.com/documentation/analytics-reports/app-sessions)

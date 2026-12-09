@@ -663,16 +663,15 @@ export function AssistantScreen({
     (!running || guidance.canSteer);
   const voiceConversationVisible =
     !!voiceThread && voiceThread === assistant.conversationId;
+  const launchSurfaceVisible =
+    focused && !sheet && !connection.open && !uploads.pickerVisible;
   const launchInputLayout = useLaunchInput(
     "chat_composer",
-    focused &&
+    launchSurfaceVisible &&
       composerEditable &&
       !assistant.restricted &&
       !voiceConversationVisible &&
-      !dictation.active &&
-      !sheet &&
-      !connection.open &&
-      !uploads.pickerVisible,
+      !dictation.active,
     draftKey,
   );
   const voiceContext = useRef({
@@ -1627,7 +1626,7 @@ export function AssistantScreen({
         {homeVisible ? (
           <NyxBotHome
             key={getAuthEpoch()}
-            launchRouteKey={focused && !contextual && !sheet && !voiceThread ? route?.key : undefined}
+            launchRouteKey={launchSurfaceVisible && !contextual && !voiceThread ? route?.key : undefined}
                   widePanel={widePanel}
                   scrollProps={{
               style: styles.fill,

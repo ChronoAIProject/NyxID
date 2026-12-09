@@ -357,3 +357,29 @@ test("navigation during cold grant resolution cannot substitute a later page's c
   await tick();
   assert.deepEqual(x.events.map(e => e.milestone), ["app_active", "first_frame"]);
 });
+
+test("covering Home discards its pending content read and dismissal measures a fresh candidate", async (t) => {
+  const x = fixture();
+  t.after(x.launch.reset);
+  const coveredRead = deferred<number | null>();
+  x.measure(() => coveredRead.promise);
+  x.launch.splash();
+  x.launch.shell("home", true);
+  x.launch.state("active");
+  await tick();
+  const remove = x.launch.content("home", "assistant_home_greeting");
+  remove(); // A local modal withdraws content without changing the navigator route.
+  coveredRead.resolve(600);
+  await tick();
+  const contentEvents = () => x.events.filter((event) => event.milestone === "first_content_layout");
+  assert.deepEqual(contentEvents(), []);
+
+  x.measure(async () => 900);
+  x.launch.content("home", "assistant_home_greeting");
+  await tick();
+  assert.equal(contentEvents().length, 1);
+  assert.equal(contentEvents()[0]?.duration_ms, 900);
+  x.launch.content("home", "assistant_home_greeting");
+  await tick();
+  assert.equal(contentEvents().length, 1);
+});
