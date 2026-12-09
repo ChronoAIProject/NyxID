@@ -14,6 +14,25 @@ impl PlaybackLag {
         }
     }
 
+    pub(super) fn observe_session(
+        &mut self,
+        row: &crate::models::assistant_voice_session::VoiceSession,
+    ) {
+        if let Some(advance) = row.playback_advance.as_ref().filter(|advance| {
+            advance.generation == row.generation && advance.watermark_ms == row.playback_ms
+        }) {
+            self.observe(
+                advance.watermark_ms,
+                (advance.at - row.created_at).num_milliseconds(),
+            );
+        } else {
+            // Older writers can advance the watermark without its timestamp.
+            // Liveness timestamps cannot supply the missing playback evidence.
+            self.watermark_ms = row.playback_ms;
+            self.lag_ms = 0;
+        }
+    }
+
     pub(super) fn milliseconds(&self) -> i64 {
         self.lag_ms
     }

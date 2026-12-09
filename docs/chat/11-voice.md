@@ -1791,10 +1791,15 @@ overlap and nearby normalized partial-output matches. The guard reuses the
 matcher's closed command forms for `hangup`/`hang up` and Simplified/Traditional
 Mandarin equivalents, preserving English word boundaries and Mandarin subphrases
 without spaces. Negated, quoted and questioned commands remain ineligible for End.
-Its window includes the observed playback lag plus
-1,500 ms after output. Lag is sampled when the monotonic playback watermark
-advances, using that report's server timestamp; repeated/stale watermarks during
-silence do not extend old speech indefinitely. The comparison uses the existing
+Its window includes the observed playback lag plus 1,500 ms after output.
+Each advancing heartbeat atomically stores `playback_advance` with its watermark,
+server timestamp and generation alongside the monotonic playback maximum.
+The hangup tracker samples only a matching watermark/generation pair, so a later
+repeated or lower watermark cannot retime an earlier advance during silence.
+Missing or mismatched samples from older writers add no lag until a new valid
+advance arrives; `heartbeat_at` remains the independent liveness timestamp.
+This sampling rule applies to spoken End; §11 confirmation readback retains its
+separate server-elapsed playback boundary. The comparison uses the existing
 bounded in-memory recent-output buffer and pending output checkpoints. A later
 real command outside that window remains eligible. These checks supplement AEC;
 they do not establish acoustic speaker identity. Grok retains its relay-owned

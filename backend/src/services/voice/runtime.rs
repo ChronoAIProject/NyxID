@@ -829,7 +829,7 @@ async fn active(
             _=tick.tick()=>{
                 c.responses.heartbeat(state).await?;
                 *call=session::refresh(&state.db,call).await?;
-                c.hangup_playback_lag.observe(call.playback_ms, (call.heartbeat_at - call.created_at).num_milliseconds());
+                c.hangup_playback_lag.observe_session(call);
                 if call.end_requested {return Ok(requested_end_reason(call))};
                 if Utc::now()>=call.deadline {return Ok("time_limit")};
                 if let Transport::Grok(grok) = socket { measured_usage(state, call, grok.measured_ms()).await?; }

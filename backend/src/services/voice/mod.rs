@@ -30,6 +30,8 @@ pub(crate) mod links;
 pub mod openai;
 #[cfg(test)]
 mod openai_tests;
+#[cfg(test)]
+mod playback_tests;
 pub mod progress;
 pub mod receipt;
 mod responses;
