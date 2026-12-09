@@ -8,6 +8,7 @@ import { translateApp } from "../../i18n/appTranslation";
 import { mfaPrompt } from "./mfaPrompt";
 import { accountWebUrl } from "../account/accountWebHandoff";
 import { useAccountWebsite } from "../account/useAccountWebsite";
+import { ResendVerificationEmail } from "./ResendVerificationEmail";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as WebBrowser from "expo-web-browser";
 import { useIsFocused } from "@react-navigation/native";
@@ -713,6 +714,9 @@ export function AuthHomeScreen({ navigation }: Props) {
           ) : null}
 
           {/* Legal */}
+          {!mfaChallenge && (
+            <ResendVerificationEmail email={email} disabled={isAnyPending || registrationPending} />
+          )}
           <Text style={styles.legal}><Translation message="By continuing, you agree to {{terms}} and {{privacy}}." values={{ terms: <Text
               style={styles.legalLink}
               onPress={() => {

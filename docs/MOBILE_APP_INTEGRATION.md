@@ -151,6 +151,11 @@ The mobile app uses email/password login to obtain a JWT access token and refres
 
 When email registration is enabled, **Create account** opens the registration page on the configured NyxID website. Follow the verification instructions when prompted. After confirming the email address, **Return to the NyxID app** opens builds that use the standard `nyxid` scheme on iOS and Android. Users can also return to the app manually, including in builds with a custom scheme. Sign in from the app with the registered credentials to establish a native session.
 
+**Resend verification email** is available from email sign-in, including when
+new registration is disabled, and from the unverified email row in Account &
+security. Delivery, expiry, limits, and feedback follow the
+[public recovery contract](API.md#post-apiv1authresend-verification).
+
 ### Login
 
 ```

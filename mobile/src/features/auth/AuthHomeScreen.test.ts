@@ -94,6 +94,7 @@ function setup({
     props,
   });
   const harness = hookHarness<Element>({
+    "./ResendVerificationEmail": { ResendVerificationEmail: "ResendVerificationEmail" },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "../../i18n/LanguageProvider": { useAppLanguage: () => ({ language: appLocale(), t: translateApp }) },
     "expo-crypto": {
@@ -362,6 +363,9 @@ for (const emailEnabled of [false, true]) {
   test(`email login adopts the session when registration is ${emailEnabled ? "enabled" : "disabled"}`, async (t) => {
     const screen = setup({ emailEnabled });
     t.after(screen.harness.unmount);
+    screen.change("Email", "recovery@example.test");
+    const resend = elements(screen.harness.value()).find((node) => node.type === "ResendVerificationEmail");
+    assert.equal(resend?.props.email, "recovery@example.test", "existing accounts can recover even when signup is disabled");
     assert.equal(screen.input("Password").props.secureTextEntry, true);
     assert.equal(screen.social().length, 0);
     assert.equal(screen.submit().props.disabled, true);
