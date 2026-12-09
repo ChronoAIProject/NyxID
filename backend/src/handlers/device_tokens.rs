@@ -11,6 +11,7 @@ use crate::AppState;
 use crate::errors::{AppError, AppResult};
 use crate::models::notification_channel::{COLLECTION_NAME, DeviceToken, NotificationChannel};
 use crate::mw::auth::AuthUser;
+use crate::services::approval_policy::GlobalApprovalMode;
 use crate::services::{audit_service, notification_service};
 use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
 
@@ -398,7 +399,7 @@ pub async fn remove_device(
         .await?;
 
     let updated_channel = notification_service::get_or_create_channel(&state.db, &user_id).await?;
-    let web_only = updated_channel.approval_required != Some(false)
+    let web_only = GlobalApprovalMode::of_channel(&updated_channel) != GlobalApprovalMode::Off
         && !notification_service::approval_delivery_configured(
             &updated_channel,
             &state.config,
@@ -489,7 +490,7 @@ pub async fn remove_current_device(
 
     let updated_channel = notification_service::get_or_create_channel(&state.db, &user_id).await?;
     let web_only = token_was_present
-        && updated_channel.approval_required != Some(false)
+        && GlobalApprovalMode::of_channel(&updated_channel) != GlobalApprovalMode::Off
         && !notification_service::approval_delivery_configured(
             &updated_channel,
             &state.config,
@@ -984,6 +985,7 @@ mod tests {
             approval_timeout_secs: 30,
             grant_expiry_days: 30,
             approval_required: Some(true),
+            approval_writes_only: None,
             group_mentions_enabled: true,
             push_enabled: true,
             push_devices: vec![],
@@ -1010,6 +1012,7 @@ mod tests {
             approval_timeout_secs: 30,
             grant_expiry_days: 30,
             approval_required: Some(true),
+            approval_writes_only: None,
             group_mentions_enabled: true,
             push_enabled: true,
             push_devices: vec![],
@@ -1035,6 +1038,7 @@ mod tests {
             approval_timeout_secs: 30,
             grant_expiry_days: 30,
             approval_required: Some(true),
+            approval_writes_only: None,
             group_mentions_enabled: true,
             push_enabled: false,
             push_devices: vec![],
@@ -1152,6 +1156,7 @@ mod tests {
                         approval_timeout_secs: 30,
                         grant_expiry_days: 30,
                         approval_required: Some(approval_required),
+                        approval_writes_only: None,
                         group_mentions_enabled: true,
                         push_enabled: has_existing_device,
                         push_devices: if has_existing_device {
@@ -1220,6 +1225,7 @@ mod tests {
                 approval_timeout_secs: 30,
                 grant_expiry_days: 30,
                 approval_required: Some(true),
+                approval_writes_only: None,
                 group_mentions_enabled: true,
                 push_enabled: true,
                 push_devices: vec![old_device],
@@ -1326,6 +1332,7 @@ mod tests {
                 approval_timeout_secs: 30,
                 grant_expiry_days: 30,
                 approval_required: Some(true),
+                approval_writes_only: None,
                 group_mentions_enabled: true,
                 push_enabled: true,
                 // `$pull` removes every matching token. Duplicate legacy rows

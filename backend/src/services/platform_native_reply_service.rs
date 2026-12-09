@@ -559,3 +559,15 @@ where
     }
     super::shutdown::process().spawn_worker(work)
 }
+
+#[cfg(test)]
+#[test]
+fn native_reply_secret_debug_redacts_plaintext() {
+    let dummy = "nyx1955-dummy-discord-reply";
+    let value: DiscordReplySecret =
+        serde_json::from_value(serde_json::json!({"application_id":"123","token":dummy})).unwrap();
+    assert!(!format!("{value:?} {value:#?}").contains(dummy));
+}
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(DiscordReplySecret, std::fmt::Display);

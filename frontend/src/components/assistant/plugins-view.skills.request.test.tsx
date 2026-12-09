@@ -102,29 +102,28 @@ function puts(agent: string) {
 
 it("manages NyxBot by default and lists its attached skills", async () => {
   await openSkills();
-  expect(screen.getByRole("combobox", { name: "Agent for skills" })).toHaveTextContent("NyxBot");
+  expect(screen.getByRole("radio", { name: "NyxBot" })).toHaveAttribute("aria-checked", "true");
   const list = await screen.findByRole("region", { name: "Attached to NyxBot · 1/16" });
-  expect(within(list).getByText("Attached to NyxBot · 1/16")).toBeVisible();
+  expect(within(list).getByRole("heading", { name: "Attached to NyxBot" })).toBeVisible();
   expect(within(list).getByText("research")).toBeVisible();
   expect(within(list).getByText("1.0.0")).toBeVisible();
 });
 
 it("keeps the picker mounted while switching agents", async () => {
   const user = await openSkills();
-  const picker = screen.getByRole("combobox", { name: "Agent for skills" });
-  await user.click(picker);
+  const picker = screen.getByRole("radiogroup", { name: "Agent for skills" });
   // Destroyed agents keep their pins but are not offered for changes.
-  expect(screen.queryByRole("option", { name: "gone" })).not.toBeInTheDocument();
-  await user.click(screen.getByRole("option", { name: "Writer" }));
-  expect(screen.getByRole("combobox", { name: "Agent for skills" })).toBe(picker);
-  expect(picker).toHaveTextContent("Writer");
-  expect(await screen.findByText("Attached to Writer · 0/16")).toBeVisible();
+  expect(screen.queryByRole("radio", { name: "gone" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("radio", { name: "Writer" }));
+  expect(screen.getByRole("radiogroup", { name: "Agent for skills" })).toBe(picker);
+  expect(within(picker).getByRole("radio", { name: "Writer" })).toHaveAttribute("aria-checked", "true");
+  expect(await screen.findByRole("region", { name: "Attached to Writer · 0/16" })).toBeVisible();
 });
 
 it("marks attached catalog skills and attaches others at an exact version and sha256", async () => {
   const user = await openSkills();
-  await screen.findByText("Attached to NyxBot · 1/16");
-  await user.type(screen.getByPlaceholderText("Search the catalog..."), "writing");
+  await screen.findByRole("region", { name: "Attached to NyxBot · 1/16" });
+  await user.type(screen.getByPlaceholderText("Find a skill, like “weekly report”"), "writing");
   // An attached catalog result opens the agent's existing skill settings.
   expect(await screen.findByText("Research guide")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Attach research" })).not.toBeInTheDocument();
@@ -140,7 +139,7 @@ it("marks attached catalog skills and attaches others at an exact version and sh
       { ...pin("style", "style", "2.1.0", "b"), disabled: false },
     ],
   });
-  expect(await screen.findByText("Attached to NyxBot · 2/16")).toBeVisible();
+  expect(await screen.findByRole("region", { name: "Attached to NyxBot · 2/16" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Attach style" })).not.toBeInTheDocument();
 });
 
@@ -162,10 +161,10 @@ it("shows a refused change", async () => {
 it("browses the real empty catalog query and keeps the 16-skill cap", async () => {
   pins.nyxbot = Array.from({ length: 16 }, (_, i) => pin(`pin-${i}`, `Skill ${i}`, "1.0.0", "a"));
   const user = await openSkills();
-  expect(await screen.findByText("Attached to NyxBot · 16/16")).toBeVisible();
+  expect(await screen.findByRole("region", { name: "Attached to NyxBot · 16/16" })).toBeVisible();
   expect(fetchMock).toHaveBeenCalledWith(`${root}/skills/catalog?q=&page=1`, expect.anything());
   expect(screen.getByText("This agent already has 16 skills. Detach one first.")).toBeVisible();
-  await user.type(screen.getByPlaceholderText("Search the catalog..."), "writing");
+  await user.type(screen.getByPlaceholderText("Find a skill, like “weekly report”"), "writing");
   expect(await screen.findByRole("button", { name: "Attach style" })).toBeDisabled();
   expect(puts("nyxbot")).toEqual([]);
 });

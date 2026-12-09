@@ -65,8 +65,8 @@ describe("ApprovalCard", () => {
     );
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Approve and send" }));
-      fireEvent.click(screen.getByRole("button", { name: "Approve and send" }));
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
     });
     expect(onDecide).toHaveBeenCalledTimes(1);
     expect(onDecide).toHaveBeenCalledWith(true);
@@ -92,21 +92,17 @@ describe("ApprovalCard", () => {
     expect(screen.getByText("Nothing was sent.")).toBeInTheDocument();
   });
 
-  it("renders the purple pending treatment without a top highlight", () => {
+  it("keeps request facts and a clear decision on the shared assistant surface", () => {
     render(<ApprovalCard block={approval()} onDecide={vi.fn()} />);
-    const card = screen
-      .getByRole("heading", { name: "Approval required" })
-      .closest("section");
-    expect(card).toHaveClass("border-border", "bg-card");
-    expect(card?.className).not.toContain("warning");
-    expect(card?.querySelector('[class*="warning"]')).toBeNull();
-    expect(card?.firstElementChild).toHaveClass("flex", "border-b");
-    expect(screen.getByText("Pending")).toHaveClass("text-nyx-secondary-400");
-    expect(screen.getByText("Scope")).toBeInTheDocument();
-    expect(screen.getByText("lark-bot")).toBeInTheDocument();
-    expect(screen.getByText("nyxid_ag_...7f3d")).toBeInTheDocument();
-    expect(screen.getByText("per-request approval")).toBeInTheDocument();
-    expect(screen.getByText("Approve within 840 seconds")).toBeInTheDocument();
+    const card = screen.getByText("Waiting for your OK").closest("section");
+    expect(card).toHaveClass("bg-box", "rounded-[18px]");
+    expect(card?.firstElementChild).not.toHaveClass("border-b");
+    expect(screen.getByText("Where")).toBeVisible();
+    expect(screen.getByText("Uses")).toBeVisible();
+    expect(screen.getByText("lark-bot")).toBeVisible();
+    expect(screen.getByText("nyxid_ag_...7f3d")).toBeVisible();
+    expect(screen.getByText("Per-request approval: this OK covers only this request.")).toBeVisible();
+    expect(screen.getByText("Approve within 840 seconds")).toBeVisible();
   });
 
   it.each([
@@ -129,11 +125,11 @@ describe("ApprovalCard", () => {
     const { rerender } = render(<ApprovalCard block={block} onDecide={decide} onRequestAgain={requestAgain} />);
     act(() => { vi.advanceTimersByTime(70_000); });
     expect(screen.getByText("Approve within 10 seconds")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Approve and send" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
     act(() => { vi.advanceTimersByTime(15_000); });
     expect(screen.queryByText("Request expired")).toBeNull();
     expect(screen.queryByText("Nothing was sent.")).toBeNull();
-    expect(screen.getByRole("button", { name: "Approve and send" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
     expect(screen.queryByRole("button", { name: "Ask for a new confirmation" })).toBeNull();
     rerender(<ApprovalCard block={{ ...block, decision: "approved" }} onDecide={decide} />);
     expect(screen.getByText("Approved")).toBeVisible();
@@ -152,16 +148,8 @@ describe("ApprovalCard", () => {
         onDecide={vi.fn()}
       />,
     );
-    expect(screen.getByText("Pending")).toHaveClass(
-      "text-nyx-secondary-400",
-    );
-    expect(
-      screen
-        .getByRole("heading", { name: "Approval required" })
-        .closest("section")
-        ?.querySelector('[class*="warning"]'),
-    ).toBeNull();
-    expect(screen.getByText("grant · 1 h")).toBeInTheDocument();
+    expect(screen.getByText("Waiting for your OK")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
     expect(
       screen.getByText(/repeat lark-bot writes for the next 1 h/),
     ).toBeInTheDocument();
@@ -199,7 +187,7 @@ it("shows server-confirmed expiry, a working review link and a real fresh-reques
   render(<ApprovalCard block={{ ...approval("expired"), expires_at: new Date(NOW + 1).toISOString() }} onDecide={decide} onRequestAgain={request} reviewPath="/assistant/approvals" />);
   act(() => { vi.advanceTimersByTime(30_000); });
   expect(screen.getByText("Request expired")).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Approve and send" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
   expect(screen.getByRole("link", { name: "Open Approvals" })).toHaveAttribute("href", "/assistant/approvals");
   fireEvent.click(screen.getByRole("button", { name: "Ask for a new confirmation" }));
   expect(request).toHaveBeenCalledTimes(1);
@@ -231,11 +219,10 @@ it.each([
   [86400, "1 d", "1 天"],
 ] as const)("translates the countdown and %s-second grant explanation", async (seconds, english, chinese) => {
   render(<ApprovalCard block={{ ...approval(), approval_mode: "grant", grant_duration_sec: seconds }} onDecide={vi.fn()} />);
-  expect(screen.getByText(`grant · ${english}`)).toBeVisible();
-  expect(screen.getByText("expires in 14 min")).toBeVisible();
+  expect(screen.getByText(`Approving also allows repeat lark-bot writes for the next ${english} without asking again.`)).toBeVisible();
+  expect(screen.getByText("14 min left")).toBeVisible();
   await act(async () => { await appI18n.changeLanguage("zh-CN"); });
-  expect(screen.getByText(`授权 · ${chinese}`)).toBeVisible();
-  expect(screen.getByText("14 分钟后过期")).toBeVisible();
+  expect(screen.getByText("还剩 14 分钟")).toBeVisible();
   expect(screen.getByText(`批准后，接下来的 ${chinese} 内可重复向 lark-bot 写入，无需再次询问。`)).toBeVisible();
 });
 
@@ -247,4 +234,21 @@ it.each([
   expect(screen.getByText(english)).toBeVisible();
   await act(async () => { await appI18n.changeLanguage("zh-CN"); });
   expect(screen.getByText(chinese)).toBeVisible();
+});
+
+
+it.each([
+  [null, NOW + 60_000, "Decide in the original owner chat", true],
+  [null, NOW - 1, "Request expired", false],
+  ["expired", NOW + 60_000, "Request expired", false],
+  ["approved", NOW - 1, "Approved", false],
+  ["denied", NOW - 1, "Request denied", false],
+] as const)("keeps owner-chat thread card %s factual and has no web decision or pending review link", (decision, deadline, label, live) => {
+  const decide = vi.fn();
+  render(<ApprovalCard block={{...approval(decision), decision_destination: "originating_owner_chat", expires_at: new Date(deadline).toISOString()}} onDecide={decide} reviewPath="/assistant/approvals" />);
+  expect(screen.getByText(label)).toBeInTheDocument();
+  expect(screen.queryByRole("button", {name: /Approve|Deny/})).not.toBeInTheDocument();
+  expect(screen.queryByText("Review this request in your original private chat with NyxBot.") !== null).toBe(live);
+  if (live) expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  expect(decide).not.toHaveBeenCalled();
 });

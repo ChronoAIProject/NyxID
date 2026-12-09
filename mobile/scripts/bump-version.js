@@ -14,6 +14,13 @@
 const fs = require("fs");
 const path = require("path");
 
+const BUILD_PATTERNS = {
+  DEV_IOS_BUILD_NUMBER: /^(DEV_IOS_BUILD_NUMBER\s*=\s*)(\d*)\s*$/m,
+  DEV_ANDROID_VERSION_CODE: /^(DEV_ANDROID_VERSION_CODE\s*=\s*)(\d*)\s*$/m,
+  PROD_IOS_BUILD_NUMBER: /^(PROD_IOS_BUILD_NUMBER\s*=\s*)(\d*)\s*$/m,
+  PROD_ANDROID_VERSION_CODE: /^(PROD_ANDROID_VERSION_CODE\s*=\s*)(\d*)\s*$/m,
+};
+
 const target = process.argv[2];
 const profile = (process.argv[3] || "prod").toLowerCase();
 if (!["ios", "android", "both"].includes(target)) {
@@ -39,7 +46,7 @@ let content = fs.readFileSync(envFile, "utf8");
 for (const t of targets) {
   const key =
     t === "ios" ? `${PREFIX}_IOS_BUILD_NUMBER` : `${PREFIX}_ANDROID_VERSION_CODE`;
-  const re = new RegExp(`^(${key}\\s*=\\s*)(\\d*)\\s*$`, "m");
+  const re = BUILD_PATTERNS[key];
   const match = content.match(re);
   let current = 0;
   if (match) {

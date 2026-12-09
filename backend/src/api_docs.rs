@@ -28,6 +28,7 @@
         crate::handlers::admin_ownership::accept,
         crate::handlers::admin_usage::get_usage,
         crate::handlers::admin_usage::get_analytics,
+        crate::handlers::admin_usage::get_analytics_batch,
         crate::handlers::admin_usage::get_free_grants,
         crate::handlers::assistant_feedback::thread,
         crate::handlers::billing_benefits::get,
@@ -160,11 +161,13 @@
         crate::handlers::billing::get_turn_usage,
         crate::handlers::billing::work_export::export,
         crate::handlers::admin_billing::release_profile_tax_guard,
+        crate::handlers::admin_billing::reverify_country_tax,
         crate::handlers::admin_billing::list_fx_rates,
         crate::handlers::admin_billing::create_fx_rate,
         crate::handlers::admin_billing::supersede_fx_rate,
         crate::handlers::admin_billing::rederive_fx,
         crate::handlers::billing::get_profile,
+        crate::handlers::billing::get_country_tax,
         crate::handlers::billing::put_profile,
         crate::handlers::billing::sync_profile,
         crate::handlers::billing::get_wallet,
@@ -388,6 +391,9 @@
             crate::handlers::billing::BillChargeResponse,
             crate::handlers::billing::BillTaxResponse,
             crate::handlers::billing::BillingProfileResponse,
+            crate::handlers::billing::BillingCountryTaxResponse,
+            crate::models::billing_country_tax_state::CountryTaxReadiness,
+            crate::services::billing::country_tax::ReverifyCountryTax,
             crate::services::billing::profile::ProfileUpdate,
             crate::handlers::billing::SgdInvoiceEquivalentResponse,
             crate::handlers::billing::UsageInvoiceResponse,
@@ -479,6 +485,45 @@ impl utoipa::Modify for SecurityAddon {
 mod tests {
     use super::*;
     use utoipa::OpenApi;
+
+    #[test]
+    fn country_tax_paths_and_referenced_schemas_are_in_generated_openapi() {
+        let document = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &document["components"]["schemas"];
+        let get = &document["paths"]["/api/v1/billing/country-tax"]["get"];
+        assert_eq!(
+            get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/BillingCountryTaxResponse"
+        );
+        assert!(
+            schemas["BillingCountryTaxResponse"]["properties"]["status"]
+                .to_string()
+                .contains("#/components/schemas/CountryTaxReadiness")
+        );
+        let statuses = schemas["CountryTaxReadiness"]["enum"].as_array().unwrap();
+        for status in [
+            "ready",
+            "provider_retry_pending",
+            "tax_config_conflict",
+            "eu_auto_tax_guard_held",
+        ] {
+            assert!(statuses.contains(&serde_json::json!(status)), "{status}");
+        }
+        let post =
+            &document["paths"]["/api/v1/admin/billing/country-tax/{owner_id}/reverify"]["post"];
+        assert_eq!(
+            post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ReverifyCountryTax"
+        );
+        assert!(
+            schemas["ReverifyCountryTax"]["required"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("reason"))
+        );
+        assert!(post["responses"]["204"].is_object());
+        assert!(document["paths"]["/api/v1/billing/billing/country-tax"].is_null());
+    }
 
     #[test]
     fn organization_funding_routes_are_in_generated_openapi() {
@@ -671,4 +716,20 @@ mod tests {
         let preview = &document["components"]["schemas"]["AgentKeyLoginPreviewResponse"];
         assert!(!preview.to_string().contains("api_key"));
     }
+}
+
+#[cfg(test)]
+#[path = "secret_trait_tests.rs"]
+pub(crate) mod secret_trait_tests;
+
+#[cfg(test)]
+#[test]
+fn guarded_agent_key_credential_schema_remains_a_string() {
+    use utoipa::OpenApi;
+    let document = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    assert_eq!(
+        document["components"]["schemas"]["AgentKeyLoginDeliveryResponse"]["properties"]["credential"]
+            ["type"],
+        "string"
+    );
 }

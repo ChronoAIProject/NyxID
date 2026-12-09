@@ -335,10 +335,20 @@ pub async fn submitted(
     let db = &state.db;
     let response = match execution {
         Ok(McpToolExecutionOutcome::Response(response)) => Some(response),
-        Ok(McpToolExecutionOutcome::ProviderOutcomeUnknown(_)) => {
+        Ok(
+            McpToolExecutionOutcome::ProviderOutcomeUnknown(_)
+            | McpToolExecutionOutcome::ProviderResponseBodyError {
+                error_code: "response_body_read_failed",
+                ..
+            },
+        ) => {
             return ready(db, watch, None, "submission_uncertain", None).await;
         }
-        Ok(McpToolExecutionOutcome::ProviderUnreachable(_)) | Err(_) => None,
+        Ok(
+            McpToolExecutionOutcome::ProviderUnreachable(_)
+            | McpToolExecutionOutcome::ProviderResponseBodyError { .. },
+        )
+        | Err(_) => None,
     };
     // A server-authored consent/action card proves no provider dispatch took
     // place. Do not turn a pending human decision into a failed async event.

@@ -36,6 +36,8 @@ export const DISPLAY_SCALE_STEP = 0.01;
 export const DISPLAY_SCALE_DEFAULT = 1;
 /** New 1× uses the former 0.85× reading size on every themed surface. */
 export const DISPLAY_TEXT_BASE = 0.85;
+/** The assistant is drawn at full size: 1× renders its type scale at the px in DESIGN.md. */
+export const ASSISTANT_TEXT_BASE = 1;
 
 function validDisplayScale(value: unknown, snap = true): number {
   if (
@@ -56,6 +58,8 @@ export type SidebarMode = "expanded" | "collapsed" | "hover";
 export type SidebarId = "dashboard" | "assistant";
 
 export const SIDEBAR_WIDTH = { min: 180, max: 360, default: 200 } as const;
+/** The assistant sidebar opens at 240 px (DESIGN.md "Assistant sidebar"). */
+export const ASSISTANT_SIDEBAR_DEFAULT = 240;
 export const CHAT_CONTENT_WIDTH = { min: 520, max: 1600, default: 758 } as const;
 export const COMPOSER_MAX_HEIGHT = { min: 64, max: 1600, default: 92 } as const;
 
@@ -75,10 +79,10 @@ export function clampSidebarWidth(width: number): number {
   return Math.round(Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, width)));
 }
 
-function validSidebarWidth(value: unknown): number {
+function validSidebarWidth(value: unknown, fallback: number = SIDEBAR_WIDTH.default): number {
   return typeof value === "number" && Number.isFinite(value)
     ? clampSidebarWidth(value)
-    : SIDEBAR_WIDTH.default;
+    : fallback;
 }
 
 /** Where the dashboard sidebar mode lived before it joined display settings. */
@@ -162,7 +166,7 @@ const DISPLAY_DEFAULTS = {
   motion: "system",
   customColors: EMPTY_CUSTOM_COLORS,
   sidebarMode: "expanded",
-  sidebarWidths: { dashboard: SIDEBAR_WIDTH.default, assistant: SIDEBAR_WIDTH.default },
+  sidebarWidths: { dashboard: SIDEBAR_WIDTH.default, assistant: ASSISTANT_SIDEBAR_DEFAULT },
   chatContentWidth: CHAT_CONTENT_WIDTH.default,
   composerMaxHeight: COMPOSER_MAX_HEIGHT.default,
 } as const satisfies Partial<ThemeState>;
@@ -248,7 +252,7 @@ export const useThemeStore = create<ThemeState>()(
           composerMaxHeight: clampComposerMaxHeight(p.composerMaxHeight),
           sidebarWidths: {
             dashboard: validSidebarWidth((p.sidebarWidths as Record<string, unknown> | undefined)?.dashboard),
-            assistant: validSidebarWidth((p.sidebarWidths as Record<string, unknown> | undefined)?.assistant),
+            assistant: validSidebarWidth((p.sidebarWidths as Record<string, unknown> | undefined)?.assistant, ASSISTANT_SIDEBAR_DEFAULT),
           },
         };
       },

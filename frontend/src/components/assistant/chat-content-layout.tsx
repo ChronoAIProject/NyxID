@@ -16,7 +16,6 @@ export function ChatContentLayout({ children }: { readonly children: ReactNode }
   const [composerInset, setComposerInset] = useState<number | null>(null);
   const [headerCompact, setHeaderCompact] = useState(false);
   const [headerAnimate, setHeaderAnimate] = useState(true);
-  const [indexRail, setIndexRail] = useState(false);
   const gripSlot = useContext(ChatGripSlotContext);
   const compactRef = useRef(false);
   const headerAnchor = useRef<{ element: HTMLElement; scrollTop: number; viewportTop: number } | null>(null);
@@ -77,25 +76,15 @@ export function ChatContentLayout({ children }: { readonly children: ReactNode }
       if (transcript) observer.observe(transcript);
       else setScrollbar(0);
     }
-    // Streaming replies mutate the subtree many times a second; look for the
-    // index rail at most once a frame.
-    let railCheck = 0;
-    function checkRail() {
-      railCheck = 0;
-      setIndexRail(Boolean(element!.querySelector("[data-chat-index-rail]")));
-    }
     const mutations = new MutationObserver(() => {
       if (!transcript || !element.contains(transcript) || !composer || !element.contains(composer)) findTranscript();
-      if (!railCheck) railCheck = requestAnimationFrame(checkRail);
     });
     mutations.observe(element, { childList: true, subtree: true });
     element.addEventListener("scroll", scroll, { capture: true, passive: true });
     observer.observe(boundary);
     findTranscript();
-    checkRail();
     return () => {
       cancelAnimationFrame(measurementFrame);
-      cancelAnimationFrame(railCheck);
       observer.disconnect();
       mutations.disconnect();
       element.removeEventListener("scroll", scroll, true);
@@ -127,7 +116,6 @@ export function ChatContentLayout({ children }: { readonly children: ReactNode }
     "--chat-content-width": `${width}px`,
     "--assistant-scrollbar-width": `${scrollbar}px`,
     "--assistant-content-inset": "calc(var(--assistant-scrollbar-width) + var(--chat-index-width, 0px))",
-    ...(indexRail ? { "--chat-index-width": "var(--chat-index-track-width)" } : {}),
   } as CSSProperties;
   const grips = (
     <div className="group/edge pointer-events-none absolute inset-0" style={layoutVars}>
@@ -137,7 +125,7 @@ export function ChatContentLayout({ children }: { readonly children: ReactNode }
         data-chat-width-edge=""
         className={cn("pointer-events-auto absolute inset-x-0 top-0 hidden h-2 md:block", available < CHAT_CONTENT_WIDTH.min && "md:hidden")}
       />
-      <div ref={bounds} className="pointer-events-none absolute inset-y-0 left-4 right-[calc(var(--spacing)*4+var(--assistant-content-inset))] sm:left-6 sm:right-[calc(var(--spacing)*6+var(--assistant-content-inset))]">
+      <div ref={bounds} className="pointer-events-none absolute inset-y-0 left-4 right-[calc(var(--spacing)*4+var(--assistant-content-inset))] sm:left-6 sm:right-[calc(var(--spacing)*6+var(--assistant-content-inset))] md:left-10 md:right-[calc(var(--spacing)*10+var(--assistant-content-inset))]">
         <div className="relative mx-auto h-full w-full max-w-[var(--chat-content-width)]">
           {(["left", "right"] as const).map((side) => (
             <div

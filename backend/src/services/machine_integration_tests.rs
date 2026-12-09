@@ -2014,32 +2014,16 @@ async fn machine_watches_and_jobs_carry_validated_report_provenance() {
     f.state.db.drop().await.unwrap();
 }
 
-/// Job issuance combines the hosted runtime fence and assistant binding with
-/// the upstream report snapshot, without widening report authority after Stop.
+/// Job issuance keeps live report provenance without widening authority after Stop,
+/// and rejects retired hosted machine nodes.
 #[tokio::test]
-async fn hosted_machine_jobs_keep_runtime_binding_and_live_report_provenance() {
+async fn machine_jobs_keep_live_report_provenance_and_reject_retired_hosted_nodes() {
     use crate::models::{
         assistant_conversation::REPORT_PROVENANCE_V1,
         machine_job::{COLLECTION_NAME as JOBS, MachineJob, MachineJobBinding},
-        remote_machine::{COLLECTION_NAME as MACHINES, ManagedMachine},
     };
-    let f = orchestrator_fixture("hosted_machine_job_provenance").await;
-    let mut machine = node(&f, &f.owner).await;
-    machine.metadata =
-        Some(serde_json::from_value(json!({"provisioning_source":"managed_machine"})).unwrap());
-    let mut managed = super::remote_machine_service::CreateMachineInput::fixed(
-        &f.owner,
-        true,
-        "sha256:job-provenance-fixture",
-    )
-    .preview(&machine.id, chrono::Utc::now());
-    managed.runtime_generation = 7;
-    f.state
-        .db
-        .collection::<ManagedMachine>(MACHINES)
-        .insert_one(&managed)
-        .await
-        .unwrap();
+    let f = orchestrator_fixture("machine_job_provenance").await;
+    let machine = node(&f, &f.owner).await;
     let mut chat = f.chat.clone();
     chat.report_to = Some("nyxa-assigning".into());
     for (turn_live, turn_stopped) in [(true, false), (true, true), (false, false)] {
@@ -2051,7 +2035,7 @@ async fn hosted_machine_jobs_keep_runtime_binding_and_live_report_provenance() {
         let stored = machines::job(&f.state.db, &chat, &machine.id, &issued.id)
             .await
             .unwrap();
-        assert_eq!(stored.runtime_generation, Some(7));
+        assert_eq!(stored.runtime_generation, None);
         assert_eq!(
             stored.runtime_id,
             machine.machine.as_ref().unwrap().runtime_id,
@@ -2081,13 +2065,13 @@ async fn hosted_machine_jobs_keep_runtime_binding_and_live_report_provenance() {
         }
         assert!(stored.retain_until.is_none());
     }
-    for timeout in [0, 3601] {
-        assert!(matches!(
-            machines::issue_job(&f.state.db, &chat, &machine, timeout, Vec::new()).await,
-            Err(AppError::ValidationError(_))
-        ));
-    }
-    // Each admitted issuance inserts once; invalid hosted timeouts insert none.
+    let mut retired = machine.clone();
+    retired.metadata =
+        Some(serde_json::from_value(json!({"provisioning_source":"managed_machine"})).unwrap());
+    assert!(matches!(
+        machines::issue_job(&f.state.db, &chat, &retired, 30, Vec::new()).await,
+        Err(AppError::MachineNotAllowed)
+    ));
     assert_eq!(
         f.state
             .db

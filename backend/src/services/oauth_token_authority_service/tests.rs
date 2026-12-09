@@ -204,7 +204,7 @@ impl Fixture {
             .unwrap()
             .status()
     }
-    fn callbacks(&self, source: &Claims) -> Vec<String> {
+    fn callbacks(&self, source: &Claims) -> Vec<zeroize::Zeroizing<String>> {
         let restrictions = TokenRestrictionClaims::from_claims(source);
         let proxy = super::super::identity_service::generate_proxy_delegation_token(
             &self.state.jwt_keys,
@@ -231,7 +231,8 @@ impl Fixture {
                 .unwrap()
                 .strip_prefix("Bearer ")
                 .unwrap()
-                .to_owned(),
+                .to_owned()
+                .into(),
         ]
     }
 }
