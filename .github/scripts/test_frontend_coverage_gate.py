@@ -33,6 +33,7 @@ class FrontendCoverageGateTest(unittest.TestCase):
             "needs.coverage-cli-summary.result != 'skipped')",
         )
         self.assertIn("coverage-frontend", producer["needs"])
+        self.assertEqual(producer["permissions"], {"contents": "read"})
         measure_upload = jobs["coverage-frontend"]["steps"][-1]
         self.assertEqual(measure_upload["if"], "always()")
         self.assertIn("coverage-frontend.json", measure_upload["with"]["path"].splitlines())
@@ -44,7 +45,12 @@ class FrontendCoverageGateTest(unittest.TestCase):
         )
         self.assertEqual(self.comment["permissions"], {"actions": "read", "pull-requests": "write"})
         consumer = self.comment["jobs"]["comment"]
-        self.assertEqual(consumer["if"], "github.event.workflow_run.event == 'pull_request'")
+        self.assertEqual(
+            consumer["if"],
+            "github.event.workflow_run.event == 'pull_request' && "
+            "github.event.workflow_run.path == '.github/workflows/ci.yml' && "
+            "github.event.workflow_run.repository.id == github.event.repository.id",
+        )
         download, post = consumer["steps"]
         self.assertTrue(download["uses"].startswith("actions/download-artifact@"))
         self.assertEqual(download["with"]["name"], payload_upload["with"]["name"])
@@ -117,7 +123,10 @@ class FrontendCoverageGateTest(unittest.TestCase):
                         shutil.move(root / name, root / "payload" / name)
                     for head_repository_id in (1, 2):
                         with self.subTest(fork=head_repository_id != 1):
-                            body = self.run_comment_script(root, consumer_script, head_repository_id)
+                            conclusion = "failure" if exit_code else "success"
+                            body = self.run_comment_script(
+                                root, consumer_script, head_repository_id, conclusion
+                            )
                             status = "❌" if exit_code else "✅"
                             delta = "🔻 -0.01" if exit_code else "—  0.00"
                             self.assertIn("<!-- nyxid-coverage-report -->", body)
@@ -125,11 +134,28 @@ class FrontendCoverageGateTest(unittest.TestCase):
                                 f"| Frontend (vitest) | {pct:.2f}% | {threshold}% | {status} | {delta} |",
                                 body,
                             )
+            for head_repository_id, event_change in (
+                (1, "base-changed"),
+                (2, "head-changed"),
+                (2, "multiple-open-prs"),
+            ):
+                with self.subTest(event_change=event_change):
+                    self.assertEqual(
+                        self.run_comment_script(
+                            root, consumer_script, head_repository_id, "success", event_change
+                        ),
+                        "",
+                    )
 
-    def run_comment_script(self, root, script, head_repository_id):
+    def run_comment_script(self, root, script, head_repository_id, conclusion, event_change=""):
         harness = """
 const assert = require('node:assert/strict');
-const head = { ref: 'coverage-report', sha: 'a'.repeat(40), repo: { id: Number(process.argv[1]) } };
+const [headRepositoryId, conclusion, eventChange] = process.argv.slice(1);
+const head = {
+  ref: 'coverage-report',
+  sha: 'a'.repeat(40),
+  repo: { id: Number(headRepositoryId), owner: { login: 'contributor' } },
+};
 const base = { ref: 'dev', repo: { id: 1 } };
 const pr = { number: 42, state: 'open', head, base };
 const context = {
@@ -138,6 +164,7 @@ const context = {
     repository: base.repo,
     workflow_run: {
       event: 'pull_request',
+      conclusion,
       head_repository: head.repo,
       head_branch: head.ref,
       head_sha: head.sha,
@@ -149,12 +176,30 @@ const core = { info: () => {} };
 const marker = '<!-- nyxid-coverage-report -->';
 const fork = head.repo.id !== base.repo.id;
 const github = { rest: {
-  pulls: { get: async ({ pull_number }) => {
-    assert.equal(pull_number, pr.number);
-    return { data: pr };
-  } },
+  pulls: {
+    get: async ({ pull_number }) => {
+      assert.equal(pull_number, pr.number);
+      if (eventChange === 'base-changed') {
+        return { data: { ...pr, base: { ...base, ref: 'main' } } };
+      }
+      if (eventChange === 'head-changed') {
+        return { data: { ...pr, head: { ...head, sha: 'b'.repeat(40) } } };
+      }
+      return { data: pr };
+    },
+    list: async ({ state, head: headFilter, per_page }) => {
+      assert.equal(fork, true);
+      assert.equal(state, 'open');
+      assert.equal(headFilter, 'contributor:coverage-report');
+      assert.equal(per_page, 2);
+      return { data: eventChange === 'multiple-open-prs' ? [pr, { number: 43 }] : [pr] };
+    },
+  },
   issues: {
-    listComments: async () => ({ data: fork ? [{ id: 9, body: marker }] : [] }),
+    listComments: async () => {
+      assert.equal(eventChange, '');
+      return { data: fork ? [{ id: 9, body: marker }] : [] };
+    },
     createComment: async ({ issue_number, body }) => {
       assert.equal(fork, false);
       assert.equal(issue_number, pr.number);
@@ -169,7 +214,10 @@ const github = { rest: {
 } };
 """
         return subprocess.run(
-            ["node", "-e", harness + "\n(async () => {\n" + script + "\n})();", str(head_repository_id)],
+            [
+                "node", "-e", harness + "\n(async () => {\n" + script + "\n})();",
+                str(head_repository_id), conclusion, event_change,
+            ],
             cwd=root, check=True, capture_output=True, text=True,
         ).stdout
 
