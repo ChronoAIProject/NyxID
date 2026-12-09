@@ -359,7 +359,7 @@ impl Input {
             "type_text" => {
                 let text = args["text"]
                     .as_str()
-                    .filter(|s| s.len() <= 8192)
+                    .filter(|s| s.len() <= super::super::desktop::OWNER_TYPE_TEXT_CHUNK_MAX_BYTES)
                     .context("invalid text")?;
                 // Use the real keyboard map for ordinary text. Rebinding a
                 // single key between events races Chromium's map notifications.

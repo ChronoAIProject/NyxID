@@ -1,5 +1,184 @@
 const HEADER = 30;
 const MAGIC = [78, 89, 88, 77];
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+/** Maximum UTF-8 bytes accepted for one JSON-encoded desktop input frame. */
+export const DESKTOP_INPUT_MAX_BYTES = 16384;
+/** Maximum cumulative UTF-8 bytes the node accepts in one owner input field. */
+export const DESKTOP_OWNER_FIELD_MAX_BYTES = 16384;
+/** Maximum raw UTF-8 bytes accepted by a single `type_text` frame. */
+export const DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES = 8192;
+
+const TYPE_TEXT_WRAPPER_BYTES = textEncoder.encode(
+  JSON.stringify({ tool: "type_text", arguments: { text: "" } }),
+).length;
+
+function codePointUtf8Bytes(codePoint: number): number {
+  if (codePoint <= 0x7f) return 1;
+  if (codePoint <= 0x7ff) return 2;
+  if (codePoint <= 0xffff) return 3;
+  return 4;
+}
+
+function codePointJsonBytes(codePoint: number, utf8Bytes: number): number {
+  if (
+    codePoint === 0x22 || // "
+    codePoint === 0x5c || // \
+    codePoint === 0x08 || // \b
+    codePoint === 0x0c || // \f
+    codePoint === 0x0a || // \n
+    codePoint === 0x0d || // \r
+    codePoint === 0x09 // \t
+  )
+    return 2;
+  if (codePoint < 0x20 || (codePoint >= 0xd800 && codePoint <= 0xdfff))
+    return 6;
+  return utf8Bytes;
+}
+
+export function utf8ByteLength(text: string): number {
+  let total = 0;
+  for (const ch of text) {
+    total += codePointUtf8Bytes(ch.codePointAt(0)!);
+  }
+  return total;
+}
+
+/**
+ * Splits text into ordered `type_text` chunks that each satisfy the node's raw
+ * UTF-8 byte cap and serialized JSON frame cap without splitting a Unicode
+ * scalar value or UTF-16 surrogate pair.
+ */
+export function splitDesktopTextChunks(
+  text: string,
+  maxChunkTextBytes = DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES,
+  maxFrameBytes = DESKTOP_INPUT_MAX_BYTES,
+): string[] {
+  const maxJsonContentBytes = maxFrameBytes - TYPE_TEXT_WRAPPER_BYTES;
+  if (maxChunkTextBytes < 4 || maxJsonContentBytes < 6) {
+    throw new Error("Invalid desktop text chunk limit");
+  }
+  if (!text.length) return [];
+  const chunks: string[] = [];
+  let chunkStart = 0;
+  let index = 0;
+  let chunkUtf8Bytes = 0;
+  let chunkJsonBytes = 0;
+  for (const ch of text) {
+    const codePoint = ch.codePointAt(0)!;
+    const chUtf8 = codePointUtf8Bytes(codePoint);
+    const chJson = codePointJsonBytes(codePoint, chUtf8);
+    if (
+      index > chunkStart &&
+      (chunkUtf8Bytes + chUtf8 > maxChunkTextBytes ||
+        chunkJsonBytes + chJson > maxJsonContentBytes)
+    ) {
+      chunks.push(text.slice(chunkStart, index));
+      chunkStart = index;
+      chunkUtf8Bytes = 0;
+      chunkJsonBytes = 0;
+    }
+    chunkUtf8Bytes += chUtf8;
+    chunkJsonBytes += chJson;
+    index += ch.length;
+  }
+  if (index > chunkStart) {
+    chunks.push(text.slice(chunkStart, index));
+  }
+  return chunks;
+}
+
+export type DesktopPastePlan =
+  | { readonly kind: "empty" }
+  | {
+      readonly kind: "ok";
+      readonly bytes: number;
+      readonly chunks: readonly string[];
+    }
+  | {
+      readonly kind: "too_large";
+      readonly bytes: number;
+      readonly limitBytes: number;
+      readonly remainingBytes: number;
+      readonly usedFieldBytes: number;
+    };
+
+export function planDesktopPaste(
+  text: string,
+  usedFieldBytes = 0,
+): DesktopPastePlan {
+  if (!text.length) return { kind: "empty" };
+  const bytes = utf8ByteLength(text);
+  const used = Math.max(
+    0,
+    Math.min(DESKTOP_OWNER_FIELD_MAX_BYTES, Math.floor(usedFieldBytes)),
+  );
+  const remaining = Math.max(0, DESKTOP_OWNER_FIELD_MAX_BYTES - used);
+  if (bytes > remaining) {
+    return {
+      kind: "too_large",
+      bytes,
+      limitBytes: DESKTOP_OWNER_FIELD_MAX_BYTES,
+      remainingBytes: remaining,
+      usedFieldBytes: used,
+    };
+  }
+  return {
+    kind: "ok",
+    bytes,
+    chunks: splitDesktopTextChunks(text),
+  };
+}
+
+/**
+ * Mirrors the node's per-field `owner_text` UTF-8 byte counter
+ * (`cli/src/node/machine/desktop.rs`) without retaining typed characters.
+ */
+export class OwnerFieldTracker {
+  private readonly codePointBytes = new Uint8Array(
+    DESKTOP_OWNER_FIELD_MAX_BYTES,
+  );
+  private count = 0;
+  private totalBytes = 0;
+
+  get bytes(): number {
+    return this.totalBytes;
+  }
+
+  reset(): void {
+    this.count = 0;
+    this.totalBytes = 0;
+  }
+
+  record(tool: string, args: Record<string, unknown>): void {
+    if (tool === "type_text" && typeof args.text === "string") {
+      for (const ch of args.text) {
+        const len = codePointUtf8Bytes(ch.codePointAt(0)!);
+        if (this.count < this.codePointBytes.length) {
+          this.codePointBytes[this.count] = len;
+          this.count++;
+        }
+        this.totalBytes += len;
+      }
+    } else if (tool === "press_key" && args.key === "BACKSPACE") {
+      if (this.count > 0) {
+        this.count--;
+        this.totalBytes = Math.max(
+          0,
+          this.totalBytes - this.codePointBytes[this.count]!,
+        );
+      }
+    } else if (
+      tool === "click" ||
+      tool === "drag" ||
+      tool === "press_key" ||
+      tool === "hotkey"
+    ) {
+      this.reset();
+    }
+  }
+}
 export interface DesktopFrame {
   sequence: bigint;
   image: Blob;
@@ -82,11 +261,11 @@ export function desktopInput(
   tool: string,
   args: Record<string, unknown>,
 ): ArrayBuffer {
-  const data = new TextEncoder().encode(
+  const data = textEncoder.encode(
     JSON.stringify({ tool, arguments: args }),
   );
   if (
-    data.length > 16384 ||
+    data.length > DESKTOP_INPUT_MAX_BYTES ||
     !/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/.test(session)
   )
     throw new Error("Invalid desktop input");
@@ -230,14 +409,10 @@ export function desktopKey(key: string): string {
   return names[key] ?? key.toUpperCase();
 }
 
-export interface DesktopActivity {
-  tool: string;
-  cursor?: { x: number; y: number };
-}
-export function desktopActivity(
+function desktopControlPayload(
   buffer: ArrayBuffer,
   session: string,
-): DesktopActivity | undefined {
+): Record<string, unknown> | undefined {
   const bytes = new Uint8Array(buffer);
   if (
     bytes.length < HEADER ||
@@ -251,23 +426,105 @@ export function desktopActivity(
   ).join("");
   if (id !== session.replaceAll("-", "")) return;
   try {
-    const value = JSON.parse(
-      new TextDecoder().decode(bytes.slice(HEADER)),
-    ) as DesktopActivity;
-    if (!/^[a-z_]{1,40}$/.test(value.tool)) return;
-    const cursor = value.cursor;
-    if (
-      cursor &&
-      (!Number.isFinite(cursor.x) ||
-        !Number.isFinite(cursor.y) ||
-        cursor.x < 0 ||
-        cursor.x > 1 ||
-        cursor.y < 0 ||
-        cursor.y > 1)
-    )
+    const parsed: unknown = JSON.parse(textDecoder.decode(bytes.slice(HEADER)));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
       return;
-    return value;
+    return parsed as Record<string, unknown>;
   } catch {
     return;
   }
+}
+
+export interface DesktopActivity {
+  tool: string;
+  cursor?: { x: number; y: number };
+}
+export function desktopActivity(
+  buffer: ArrayBuffer,
+  session: string,
+): DesktopActivity | undefined {
+  const value = desktopControlPayload(buffer, session);
+  if (!value) return;
+  if (typeof value.tool !== "string" || !/^[a-z_]{1,40}$/.test(value.tool))
+    return;
+  const cursor = value.cursor as { x?: unknown; y?: unknown } | undefined;
+  if (
+    cursor &&
+    (typeof cursor.x !== "number" ||
+      typeof cursor.y !== "number" ||
+      !Number.isFinite(cursor.x) ||
+      !Number.isFinite(cursor.y) ||
+      cursor.x < 0 ||
+      cursor.x > 1 ||
+      cursor.y < 0 ||
+      cursor.y > 1)
+  )
+    return;
+  return {
+    tool: value.tool,
+    cursor: cursor
+      ? { x: cursor.x as number, y: cursor.y as number }
+      : undefined,
+  };
+}
+
+export type DesktopInputErrorReason =
+  | "field_limit_exceeded"
+  | "input_limit_exceeded"
+  | "text_limit_exceeded"
+  | "redactor_full"
+  | "input_queue_full"
+  | "input_refused";
+
+const INPUT_ERROR_REASONS = new Set<DesktopInputErrorReason>([
+  "field_limit_exceeded",
+  "input_limit_exceeded",
+  "text_limit_exceeded",
+  "redactor_full",
+  "input_queue_full",
+  "input_refused",
+]);
+
+export interface DesktopInputError {
+  readonly inputTool: string;
+  readonly reason: DesktopInputErrorReason;
+  readonly limitBytes?: number;
+  readonly code?: number;
+}
+
+export function desktopInputError(
+  buffer: ArrayBuffer,
+  session: string,
+): DesktopInputError | undefined {
+  const value = desktopControlPayload(buffer, session);
+  if (!value || value.event !== "input_error") return;
+  if (
+    typeof value.input_tool !== "string" ||
+    !/^[a-z_]{1,40}$/.test(value.input_tool)
+  )
+    return;
+  const rawReason = value.reason;
+  const reason: DesktopInputErrorReason =
+    typeof rawReason === "string" &&
+    INPUT_ERROR_REASONS.has(rawReason as DesktopInputErrorReason)
+      ? (rawReason as DesktopInputErrorReason)
+      : "input_refused";
+  const limitBytes =
+    typeof value.limit_bytes === "number" &&
+    Number.isInteger(value.limit_bytes) &&
+    value.limit_bytes > 0
+      ? value.limit_bytes
+      : undefined;
+  const code =
+    typeof value.code === "number" &&
+    Number.isInteger(value.code) &&
+    value.code > 0
+      ? value.code
+      : undefined;
+  return {
+    inputTool: value.input_tool,
+    reason,
+    limitBytes,
+    code,
+  };
 }

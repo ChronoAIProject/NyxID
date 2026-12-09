@@ -537,6 +537,8 @@ enum MachineError {
     SecureBrowser(#[from] browser::Failure),
     #[error("saved logins require the secure browser")]
     SecureBrowserRequired,
+    #[error(transparent)]
+    DesktopInput(#[from] desktop::DesktopInputFailure),
     #[error("machine operation refused")]
     File(FileFailure),
     #[error("machine operation refused")]
@@ -561,6 +563,9 @@ impl From<anyhow::Error> for MachineError {
         }
         if let Some(browser) = error.downcast_ref::<dev_browser::Failure>() {
             return Self::DevBrowser(*browser);
+        }
+        if let Some(desktop) = error.downcast_ref::<desktop::DesktopInputFailure>() {
+            return Self::DesktopInput(*desktop);
         }
         error.downcast::<Self>().unwrap_or(Self::Operation)
     }
@@ -645,6 +650,7 @@ impl MachineError {
                 12413,
                 Cow::Borrowed("saved logins require the secure browser; use browser=secure"),
             ),
+            Self::DesktopInput(failure) => (12407, Cow::Borrowed(failure.public_message())),
             Self::File(failure) if failure.reason == "disk_full" => (
                 12407,
                 Cow::Borrowed(
@@ -1334,6 +1340,26 @@ impl Runtime {
         }
     }
     pub async fn handle(self: &Arc<Self>, request: Request, signing_secret: &[u8]) -> Value {
+        self.handle_with_input_sequence(request, signing_secret, None)
+            .await
+    }
+
+    pub(super) async fn handle_desktop_input_frame(
+        self: &Arc<Self>,
+        request: Request,
+        signing_secret: &[u8],
+        sequence: u64,
+    ) -> Value {
+        self.handle_with_input_sequence(request, signing_secret, Some(sequence))
+            .await
+    }
+
+    async fn handle_with_input_sequence(
+        self: &Arc<Self>,
+        request: Request,
+        signing_secret: &[u8],
+        input_sequence: Option<u64>,
+    ) -> Value {
         if request.parameters.get("owner_job_access").is_some()
             && self.owner_job_access(&request).is_none()
         {
@@ -1436,7 +1462,9 @@ impl Runtime {
                 ReceiptExecutionGuard::new(self.operation_receipts.clone(), request_id.clone());
             let metadata_receipt = request.operation == Operation::Exec
                 && request.version == nyxid_machine::authority::EXTERNAL_VERSION;
-            let result = self.handle_uncached(request, signing_secret, true).await;
+            let result = self
+                .handle_uncached(request, signing_secret, true, input_sequence)
+                .await;
             let mut receipt = result.clone();
             if metadata_receipt && let Some(fields) = receipt.as_object_mut() {
                 fields.remove("stdout");
@@ -1446,7 +1474,8 @@ impl Runtime {
             receipt_guard.finish(receipt).await;
             return result;
         }
-        self.handle_uncached(request, signing_secret, false).await
+        self.handle_uncached(request, signing_secret, false, input_sequence)
+            .await
     }
 
     async fn handle_uncached(
@@ -1454,6 +1483,7 @@ impl Runtime {
         mut request: Request,
         signing_secret: &[u8],
         already_verified: bool,
+        input_sequence: Option<u64>,
     ) -> Value {
         if request.version == 2 {
             self.ensure_authority_watch();
@@ -1605,6 +1635,14 @@ impl Runtime {
                 .authority
                 .as_ref()
                 .is_some_and(|a| a.mode == "separated")
+                || (request.parameters["context_id"].as_str().is_some()
+                    && matches!(
+                        request.operation,
+                        Operation::DesktopOpen
+                            | Operation::DesktopClose
+                            | Operation::DesktopControl
+                            | Operation::DesktopInput
+                    ))
             {
                 return json!({"error":{"code":12419,"message":"separated_requires_linux: use a separate machine container or VM"}});
             }
@@ -1613,6 +1651,16 @@ impl Runtime {
         request.parameters["_machine_authority"] =
             serde_json::to_value(&request.authority).unwrap_or(Value::Null);
         request.parameters["_machine_request_id"] = json!(request.request_id);
+        if let Some(object) = request.parameters.as_object_mut() {
+            match input_sequence {
+                Some(sequence) => {
+                    object.insert("_desktop_input_sequence".into(), json!(sequence));
+                }
+                None => {
+                    object.remove("_desktop_input_sequence");
+                }
+            }
+        }
         let agent_operation = !matches!(
             request.operation,
             Operation::Cancel
@@ -1660,6 +1708,12 @@ impl Runtime {
                 if let MachineError::BrowserPolicyMismatch { setup_command } = &error {
                     result["error"]["reason"] = json!(browser::POLICY_MISMATCH_REASON);
                     result["error"]["setup_command"] = json!(setup_command);
+                }
+                if let MachineError::DesktopInput(failure) = &error {
+                    result["error"]["reason"] = json!(failure.reason());
+                    if let Some(limit_bytes) = failure.limit_bytes() {
+                        result["error"]["limit_bytes"] = json!(limit_bytes);
+                    }
                 }
                 if let MachineError::File(failure) = &error {
                     result["error"]["reason"] = json!(failure.reason);
@@ -2233,6 +2287,7 @@ impl Runtime {
                 control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2 + 1);
                 session.controller = viewer;
                 session.control_revision = revision;
+                session.last_input_sequence = 0;
                 session.budget.reset();
                 session.frame_revision += 1;
                 let text = std::mem::take(&mut session.owner_text);
@@ -2724,11 +2779,17 @@ impl Runtime {
         if let Some(task) = self.dev_desktop.capture.get() {
             task.abort();
         }
+        if let Some((_, task)) = self.dev_desktop.input_queue.get() {
+            task.abort();
+        }
         if let Some(browser) = self.browser.lock().await.take() {
             browser.stop().await;
         }
         self.dev_browser.lock().await.take();
         if let Some(task) = self.desktop.capture.get() {
+            task.abort();
+        }
+        if let Some((_, task)) = self.desktop.input_queue.get() {
             task.abort();
         }
         if let Some(driver) = &self.driver {
