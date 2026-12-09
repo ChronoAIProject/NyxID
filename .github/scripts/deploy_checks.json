@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "checks": {
+    "sm01.backend_health": {
+      "scenario": "SM-01",
+      "title": "Backend health and build metadata",
+      "runner": "sm01_backend_health",
+      "requires_account": false
+    },
+    "sm01.backend_ready": {
+      "scenario": "SM-01",
+      "title": "Backend readiness",
+      "runner": "sm01_backend_ready",
+      "requires_account": false
+    },
+    "sm01.public_config": {
+      "scenario": "SM-01",
+      "title": "Backend public configuration",
+      "runner": "sm01_public_config",
+      "requires_account": false
+    },
+    "sm01.oidc_discovery": {
+      "scenario": "SM-01",
+      "title": "OIDC discovery metadata",
+      "runner": "sm01_oidc_discovery",
+      "requires_account": false
+    },
+    "sm01.frontend_health": {
+      "scenario": "SM-01",
+      "title": "Frontend liveness",
+      "runner": "sm01_frontend_health",
+      "requires_account": false
+    },
+    "sm01.frontend_ready": {
+      "scenario": "SM-01",
+      "title": "Frontend static readiness",
+      "runner": "sm01_frontend_ready",
+      "requires_account": false
+    },
+    "sm01.frontend_build": {
+      "scenario": "SM-01",
+      "title": "Frontend build identity",
+      "runner": "sm01_frontend_build",
+      "requires_account": false
+    },
+    "sm01.frontend_assets": {
+      "scenario": "SM-01",
+      "title": "Frontend HTML shells and key static assets",
+      "runner": "sm01_frontend_assets",
+      "requires_account": false
+    },
+    "nyxbot.turn_and_channel": {
+      "scenario": "NYXBOT-01",
+      "title": "NyxBot single-turn and channel receipt",
+      "runner": "nyxbot_turn_and_channel",
+      "requires_account": true,
+      "rollback_on_fail": true
+    }
+  },
+  "environments": {
+    "staging": [
+      { "id": "sm01.backend_health", "enabled": true },
+      { "id": "sm01.backend_ready", "enabled": true },
+      { "id": "sm01.public_config", "enabled": true },
+      { "id": "sm01.oidc_discovery", "enabled": true },
+      { "id": "sm01.frontend_health", "enabled": true },
+      { "id": "sm01.frontend_ready", "enabled": true },
+      { "id": "sm01.frontend_build", "enabled": true },
+      { "id": "sm01.frontend_assets", "enabled": true },
+      { "id": "nyxbot.turn_and_channel", "enabled": true }
+    ],
+    "production": [
+      { "id": "sm01.backend_health", "enabled": true },
+      { "id": "sm01.backend_ready", "enabled": true },
+      { "id": "sm01.public_config", "enabled": true },
+      { "id": "sm01.oidc_discovery", "enabled": true },
+      { "id": "sm01.frontend_health", "enabled": true },
+      { "id": "sm01.frontend_ready", "enabled": true },
+      { "id": "sm01.frontend_build", "enabled": true },
+      { "id": "sm01.frontend_assets", "enabled": true },
+      { "id": "nyxbot.turn_and_channel", "enabled": true }
+    ]
+  }
+}

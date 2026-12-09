@@ -31,6 +31,7 @@ Agents can open each link with their file reader. Paths in Markdown links are re
 - Preserve BSON timestamp and UUID-string ID conventions. Register new production collections and collections losing their last production use in `personal_data_registry.rs`. Personal collections also need owner-index and inventory coverage. Follow [MongoDB patterns](docs/DEVELOPER_GUIDE.md#mongodb-patterns) and the [personal erasure inventory](docs/security/PERSONAL_ERASURE_INVENTORY.md).
 - Validate untrusted inputs, use PKCE where specified, and keep credentials out of source, logs, audit data, and responses. Use the existing cryptographic and authority boundaries. Read [security](docs/SECURITY.md) and the relevant feature contract.
 - For web work, follow the existing React, TanStack Query, Zustand, and UI patterns. Use `useAppForm` for forms and update all supported locales for new UI copy. See [frontend conventions](docs/DEVELOPER_GUIDE.md#frontend-conventions) and [localization](docs/MULTILINGUAL.md).
+  Install dependencies with `npm ci` in `frontend/` and follow the [frontend lockfile policy](frontend/README.md#dependency-installation).
 - Legacy references such as `CLAUDE.md §6` point to the [former numbered rules](docs/ENGINEERING_INDEX.md#former-numbered-rules).
 
 <!-- consensus-rnd:foundational-invariants:start version=1 sha256=180aef50d385eb24f73e772f75753fa61a2adde8407539bbacd586878d7e2166 -->

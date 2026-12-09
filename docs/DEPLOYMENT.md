@@ -85,7 +85,7 @@ The backend starts on `http://localhost:3001`. In development mode:
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
@@ -172,13 +172,67 @@ for update.
 ### NyxBot deployment check
 
 The staging and production deploy jobs hold their existing deployment slot
-through a private NyxBot check. After both apps serve the candidate, the job
-signs in on the backend health URL's HTTPS origin, submits one owner invocation
-to a fixed private thread, requires a completed root turn with reply text,
-then sends one fixed message to a private test channel. The channel must
-return a platform message ID. The check has a 90-second deadline. An uncertain
+through post-deploy SM-01 smoke checks, a private NyxBot check, and release
+acceptance summarization. One per-environment manifest
+(`.github/scripts/deploy_checks.json`) drives both execution and the Actions
+summary. Each environment entry enables a check (`enabled: true`) or disables
+it with a mandatory `na_reason` (`enabled: false`). All enabled checks are
+attempted and collected even when an earlier check fails or is skipped.
+
+After both apps serve the candidate, `.github/scripts/post_deploy_check.py`
+reads the live backend and frontend commits before checks begin and again
+before finalizing results. Without an account, it runs the SM-01 suite inside
+a shared 30-second deadline (allowing one retry per request on transport errors
+or HTTP 502/503/504, never on 403, other statuses or assertion failures):
+
+- `sm01.backend_health`: `GET /health` (`backend.version_url`) returns HTTP 200
+  JSON with `Cache-Control: no-store`, `status == "ok"`, `commit == GITHUB_SHA[:12]`,
+  non-empty `version`, and an `encryption` object.
+- `sm01.backend_ready`: `GET /ready` returns HTTP 200 with an empty body and
+  `Cache-Control: no-store`.
+- `sm01.public_config`: `GET /api/v1/public/config` returns HTTP 200 JSON with
+  `version` matching `/health`, valid HTTPS `frontend_url` and `mcp_url`
+  (`/mcp`), valid `wss://` `node_ws_url` (`/api/v1/nodes/ws`), string
+  `social_providers`, and boolean public flags.
+- `sm01.oidc_discovery`: `GET /.well-known/openid-configuration` returns HTTP
+  200 JSON with a non-empty `issuer`, `nyxid_api_origins` containing the probed
+  backend origin, valid `authorization_endpoint`, `token_endpoint` and
+  `jwks_uri`, `"code"` response type, `"RS256"` signing algorithm and `"S256"`
+  PKCE support.
+- `sm01.frontend_health`: `GET /frontend/health` returns HTTP 200 JSON
+  `{"status":"ok","component":"frontend"}` with `Cache-Control: no-store`.
+- `sm01.frontend_ready`: `GET /frontend/ready` returns HTTP 200 JSON
+  `{"status":"ok","component":"frontend"}` with `Cache-Control: no-store`.
+- `sm01.frontend_build`: `GET /build-version.json` (`frontend.version_url`)
+  returns HTTP 200 JSON (`no-store`) with `commit == buildId == GITHUB_SHA[:12]`
+  and a valid entry JS/CSS `assets` list; `GET /crash-build.json` returns HTTP
+  200 JSON with `app_build == GITHUB_SHA[:12]`, a UUID `artifact_id`, and
+  `app_version` (recorded in evidence without asserting a fixed value).
+- `sm01.frontend_assets`: `GET /` and `GET /assistant` return HTTP 200 HTML
+  with `<meta name="nyxid-build-id">` matching `GITHUB_SHA[:12]`, and the entry
+  JS/CSS assets listed in `/build-version.json` return HTTP 200 with non-empty
+  bodies and matching JS/CSS MIME types.
+
+When check credentials are configured, `nyxbot.turn_and_channel` signs in on
+the backend health URL's HTTPS origin, submits one owner invocation to a fixed
+private thread, requires a completed root turn with reply text, then sends one
+fixed message to a private test channel and requires a `message_id` and
+`platform_message_id`. The probe has a 90-second deadline. An uncertain
 admission or unfinished turn gets one bounded cancellation request by its
-original idempotency key. The check never retries a paid turn or a send.
+invocation idempotency key.
+
+To keep reruns of the same deployment idempotent, the job derives a
+deterministic RFC 4122 UUID v4 operation ID from `(environment, GITHUB_RUN_ID,
+GITHUB_SHA)`, omitting `GITHUB_RUN_ATTEMPT`. Channel sends always use this
+attempt-independent operation ID so a rerun within the backend's 24-hour claim
+window recovers the original delivery receipt without sending a second channel
+message. On rerun (`GITHUB_RUN_ATTEMPT >= 2`), the probe inspects prior attempt
+invocation keys first and reuses any completed or active invocation; only when
+every prior attempt's invocation is terminally `failed` or `cancelled` does it
+admit a new invocation under an attempt-scoped deterministic UUID v4. Logs,
+summaries, commit statuses and archives never expose credentials, target URLs,
+reply text, raw `message_id` or raw `platform_message_id`; they record only the
+operation ID, a 12-hex SHA-256 prefix of `platform_message_id`, and `replayed`.
 
 Configure each GitHub environment separately. Use a dedicated, unprivileged
 owner with a hard-capped model budget, a private model-only specialist thread,
@@ -194,15 +248,51 @@ owner invocations for this owner after the fleet supports them. See
 
 When check credentials are configured and both apps need updating, the job
 resolves both published manifests and pins each PATCH to its digest. The
-passing artifact name and JSON record the two digests actually applied. If
-registry lookup is unavailable, the usual SHA-tag rollout and check can
-proceed. Only a passing pair deployed by digest establishes a rollback target.
+passing `nyxbot-<env>-passed-<attempt>-<backend>-<frontend>` artifact name and
+JSON record the two digests actually applied. If registry lookup is
+unavailable, the usual SHA-tag rollout and check can proceed. Only a passing
+pair deployed by digest establishes a rollback target.
 
-Missing check secrets produce a visible skip. A passing check produces a JSON
-artifact retained for 90 days. Each record contains UTC time, environment,
-candidate commit, outcome, stage and rollback disposition. Failures keep the
-deploy job red, including after successful recovery. The alert includes the
-run link. Use the failed run's artifact and summary for incident history.
+An always-run (`!cancelled()`) summarization step
+(`.github/scripts/deploy_acceptance.py summarize <env>`) evaluates the check
+report against `.github/scripts/deploy_checks.json`, writes a Markdown summary
+to `GITHUB_STEP_SUMMARY`, archives `release-acceptance-<env>-<verdict>-<attempt>`
+(`release-acceptance.json`, retained 90 days) separately from
+`nyxbot-<env>-*`, and records release acceptance separately from rollback:
+
+- **Per-check statuses:** `PASS` (this run produced passing evidence), `FAIL`
+  (an assertion failed or a configured secret is malformed), `BLOCKED` (a
+  check secret is unset, account fields are incomplete, rollout failed, or the
+  report/evidence is missing or mismatched), and `N/A` (explicitly disabled in
+  the manifest with `na_reason`).
+- **Overall acceptance verdict:** `SUPERSEDED` if rollout, pre-check or
+  post-check identity sees a strict git descendant of `GITHUB_SHA` running on
+  either backend or frontend (linking the superseding workflow run when found);
+  else `FAIL` if any enabled check failed; else `BLOCKED` if any enabled check
+  is blocked; else `PASS` when every enabled check passed. An older, diverged
+  or unknown live commit is a `FAIL`, never `SUPERSEDED`.
+- **Commit status (`Release acceptance (staging)` / `Release acceptance (production)`):**
+  published via `POST repos/{owner}/{repo}/statuses/{sha}` (`statuses: write`)
+  with `target_url` pointing at the workflow run. `PASS` publishes `success`;
+  `FAIL` publishes `failure`; `BLOCKED` publishes `failure` when both check
+  secrets are configured or when blocked by a non-configuration cause such as a
+  missing report. No commit status is published when `BLOCKED` is caused only by
+  unset check secrets or incomplete account fields, or when `SUPERSEDED`. A
+  status publication error logs a warning and sets `status_published: false`
+  without failing the deploy or triggering rollback.
+
+Missing check secrets produce a visible skip (`outcome=skipped`, exit `0`) and
+a `BLOCKED` acceptance summary without failing the deploy workflow. An SM-01
+`FAIL` fails the check step (`outcome=failed`, exit `1`), withholds the
+`passed` rollback-baseline artifact and alerts `NYXID_CHECK_ALERT_URL` if set,
+but **does not trigger automatic rollback** (`rollback=none`). Automatic
+rollback runs only on existing configured NyxBot/channel probe failures.
+Mid-run supersession suppresses rollback and failure alerts and exits `0` with
+`outcome=superseded` (not eligible as a rollback baseline). An unexpected
+error in the smoke runner or the supersession comparison records the SM-01
+checks as `BLOCKED` (`check_error`), and an error in summarization logs a
+warning naming only the error type; neither fails the deploy job. Use the
+failed run's artifacts and summary for incident history.
 
 Before arming a pair, review **every** intervening release and the environment's
 actual migrations, feature activations, workers and external writers against
@@ -213,17 +303,18 @@ deploys and hold incompatible activations through the deploy/check/restore
 window. Leave the variable empty for a forward-fix release or uncertain fleet
 state. Configure the pair before the deploy job starts.
 
-On failure the job requires the same predecessor SHA observed at **both** live
-version endpoints before rollout and immediately before their respective updates.
-It verifies commit ancestry, the exact compatibility approval and an unexpired passing
-check artifact from the latest run and attempt of that SHA's branch
-publish workflow. That run must have succeeded. Both live apps must still serve the failed candidate.
-Restoration uses the same deployer and the two recorded digests, updating the backend first
-and verifying both apps together when the frontend is ready. A changed live
-pair, missing proof, expired receipt, partial start or already-current start
-blocks automatic restoration. An ambiguous PATCH stops the sequence. Inspect
-the reported disposition before rerunning a failed deployment since a rerun
-can redeploy the failed candidate.
+On NyxBot/channel probe failure the job requires the same predecessor SHA
+observed at **both** live version endpoints before rollout and immediately before
+their respective updates. It verifies commit ancestry, the exact compatibility
+approval and an unexpired passing check artifact from the latest run and
+attempt of that SHA's branch publish workflow. That run must have succeeded.
+Both live apps must still serve the failed candidate. Restoration uses the same
+deployer and the two recorded digests, updating the backend first and verifying
+both apps together when the frontend is ready. A changed live pair, missing
+proof, expired receipt, partial start or already-current start blocks automatic
+restoration. An ambiguous PATCH stops the sequence. Inspect the reported
+disposition before rerunning a failed deployment since a rerun can redeploy the
+failed candidate.
 
 ### Staging board status
 

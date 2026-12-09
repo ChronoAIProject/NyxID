@@ -45,7 +45,7 @@ cp .env.example .env
 cargo run --manifest-path backend/Cargo.toml
 
 # 4. Start frontend
-cd frontend && npm install && npm run dev
+cd frontend && npm ci && npm run dev
 
 # 5. Create initial admin
 curl -X POST http://localhost:3001/api/v1/auth/setup \

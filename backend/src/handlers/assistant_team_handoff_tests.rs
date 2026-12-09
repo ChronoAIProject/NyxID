@@ -18,6 +18,23 @@ enum Lane {
 
 use crate::handlers::assistant_handoff_test_upstream::{Cut, Upstream};
 
+// Construct test futures outside their caller's debug poll frame.
+#[inline(never)]
+fn run_exercise(
+    lane: Lane,
+    cut: Cut,
+    flag: bool,
+    compatible: bool,
+    warm: bool,
+) -> futures::future::BoxFuture<'static, std::collections::BTreeMap<String, usize>> {
+    Box::pin(exercise(lane, cut, flag, compatible, warm))
+}
+
+#[inline(never)]
+fn box_start_future<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 async fn exercise(
     lane: Lane,
     cut: Cut,
@@ -144,42 +161,44 @@ async fn exercise(
         first.db.run_command(doc! {"ping":1}).await.unwrap();
     }
     counts.lock().unwrap().clear();
-    let start = workers::TEST_WORKER.scope(previous, async {
-        if lane == Lane::Wake {
-            assistant_team::wake(&first, OWNER, &parent.id).await;
-            parent.id.clone()
-        } else if let Some(group) = &group {
-            assistant_group::post_and_follow(
-                &first,
-                OWNER,
-                &group.id,
-                &format!("@{} answer please", agent.name),
-                None,
-                &parent.id,
-            )
-            .await
-            .unwrap();
-            groups::member_thread(&fixture.db, OWNER, &group.id, &agent.id)
+    let start = box_start_future(|| {
+        workers::TEST_WORKER.scope(previous, async {
+            if lane == Lane::Wake {
+                assistant_team::wake(&first, OWNER, &parent.id).await;
+                parent.id.clone()
+            } else if let Some(group) = &group {
+                assistant_group::post_and_follow(
+                    &first,
+                    OWNER,
+                    &group.id,
+                    &format!("@{} answer please", agent.name),
+                    None,
+                    &parent.id,
+                )
                 .await
-                .unwrap()
-                .expect("member admitted")
-                .id
-        } else {
-            let assistant_team::Started::Turn { conversation, .. } = assistant_team::assign(
-                &first,
-                OWNER,
-                &agent,
-                "answer please",
-                Some(&parent.id),
-                None,
-                None,
-            )
-            .await
-            .unwrap() else {
-                panic!("assignment admission")
-            };
-            conversation.id
-        }
+                .unwrap();
+                groups::member_thread(&fixture.db, OWNER, &group.id, &agent.id)
+                    .await
+                    .unwrap()
+                    .expect("member admitted")
+                    .id
+            } else {
+                let assistant_team::Started::Turn { conversation, .. } = assistant_team::assign(
+                    &first,
+                    OWNER,
+                    &agent,
+                    "answer please",
+                    Some(&parent.id),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap() else {
+                    panic!("assignment admission")
+                };
+                conversation.id
+            }
+        })
     });
     let (id, mut measured) = if cut == Cut::None {
         // Measure the real request after both clients are connected. Holding
@@ -623,28 +642,28 @@ struct LegacyAdmission {
 #[tokio::test]
 async fn nyxbot_wake_takeover_consumes_event_once() {
     for cut in [Cut::BeforeCreated, Cut::MidAnswer, Cut::Stop, Cut::Lost] {
-        exercise(Lane::Wake, cut, true, true, false).await;
+        run_exercise(Lane::Wake, cut, true, true, false).await;
     }
 }
 
 #[tokio::test]
 async fn nyxbot_wake_costs_and_rollout() {
     for (enabled, compatible) in [(false, true), (true, false), (true, true)] {
-        exercise(Lane::Wake, Cut::None, enabled, compatible, true).await;
+        run_exercise(Lane::Wake, Cut::None, enabled, compatible, true).await;
     }
 }
 
 #[tokio::test]
 async fn assigned_specialist_takeover_and_publication() {
     for cut in [Cut::BeforeCreated, Cut::MidAnswer, Cut::Stop, Cut::Lost] {
-        exercise(Lane::Assignment, cut, true, true, false).await;
+        run_exercise(Lane::Assignment, cut, true, true, false).await;
     }
 }
 
 #[tokio::test]
 async fn personal_group_member_takeover_and_publication() {
     for cut in [Cut::BeforeCreated, Cut::MidAnswer, Cut::Stop, Cut::Lost] {
-        exercise(Lane::Member, cut, true, true, false).await;
+        run_exercise(Lane::Member, cut, true, true, false).await;
     }
 }
 
@@ -652,9 +671,9 @@ async fn personal_group_member_takeover_and_publication() {
 async fn team_lane_command_costs_and_rollout() {
     for lane in [Lane::Assignment, Lane::Member] {
         for warm in [false, true] {
-            let off = Box::pin(exercise(lane, Cut::None, false, true, warm)).await;
-            let on = Box::pin(exercise(lane, Cut::None, true, true, warm)).await;
-            let mixed = Box::pin(exercise(lane, Cut::None, true, false, warm)).await;
+            let off = run_exercise(lane, Cut::None, false, true, warm).await;
+            let on = run_exercise(lane, Cut::None, true, true, warm).await;
+            let mixed = run_exercise(lane, Cut::None, true, false, warm).await;
             assert_eq!(off, mixed);
             if warm {
                 // Enrolled settlement replaces one legacy marker insert with
@@ -680,18 +699,18 @@ async fn team_lane_command_costs_and_rollout() {
 #[tokio::test]
 async fn removed_group_member_stops_and_wakes_with_either_flag() {
     for flag in [false, true] {
-        exercise(Lane::Member, Cut::Remove, flag, true, false).await;
+        run_exercise(Lane::Member, Cut::Remove, flag, true, false).await;
     }
 }
 
 #[tokio::test]
 async fn deleting_group_retires_running_and_unconfirmed_member_windows() {
     for cut in [Cut::Delete, Cut::DeletePending] {
-        exercise(Lane::Member, cut, true, true, false).await;
+        run_exercise(Lane::Member, cut, true, true, false).await;
     }
 }
 
 #[tokio::test]
 async fn text_only_assignment_publishes_identical_event_once() {
-    exercise(Lane::Assignment, Cut::TextReport, true, true, false).await;
+    run_exercise(Lane::Assignment, Cut::TextReport, true, true, false).await;
 }

@@ -9863,3 +9863,88 @@ async fn assigned_action_continuation_retains_only_the_live_unmixed_assignment()
         db.drop().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn non_call_channel_turn_notes_and_recap_are_unchanged() {
+    let db = connect_transaction_test_database("non_call_channel_unchanged").await;
+    ensure_indexes(&db).await.unwrap();
+    for (platform, expected_budget) in [
+        (
+            "telegram",
+            "Destination: Telegram. One message holds 4,096 characters",
+        ),
+        (
+            "telnyx.messaging",
+            "Destination: the destination chat app. One message holds 2,000 characters",
+        ),
+    ] {
+        let mut row = stale_test_row(Utc::now());
+        row.guest_turn = true;
+        row.role = AgentRole::Subagent;
+        let origin = ChannelOrigin {
+            org_execution: None,
+            native_event_id: None,
+            nyxbot_channel_id: "channel-id".into(),
+            platform: platform.into(),
+            partition: "chat-1".into(),
+            thread: None,
+        };
+        row.channel = Some(origin.clone());
+        let turn = row.active_turn.as_mut().unwrap();
+        turn.origin = TurnOrigin::Channel;
+        turn.asked_from = Some(origin);
+
+        let note = channel_note(&row);
+        assert!(
+            note.contains("Replies are delivered as plain text messages"),
+            "non-call platform {platform} must keep chat-app note: {note}"
+        );
+        assert!(
+            note.contains("yes 4821"),
+            "non-call platform {platform} must keep chat confirmation-code guidance"
+        );
+        assert!(
+            note.contains(expected_budget),
+            "non-call platform {platform} must keep channel_length_note: {note}"
+        );
+        assert!(
+            !note.contains("live phone call"),
+            "non-call platform {platform} must not receive phone-call note"
+        );
+
+        let mut specialist =
+            crate::services::assistant_team_service::ensure_nyxbot(&db, &row.user_id)
+                .await
+                .unwrap();
+        specialist.id = format!("specialist-{platform}");
+        specialist.kind = crate::models::assistant_agent::AgentKind::Specialist;
+        specialist.voice_instructions = Some("Phone voice guidance only".into());
+        let prompt = base_prompt(&row, Some(&specialist));
+        assert!(
+            !prompt.contains("Phone voice guidance only"),
+            "non-call platform {platform} must not receive agent.voice_instructions"
+        );
+
+        let mut prior = recap_owner_message(1, "Earlier reply.".into());
+        prior.conversation_id = row.id.clone();
+        prior.user_id = row.user_id.clone();
+        prior.role = "assistant".into();
+        prior.author = None;
+        prior.origin = Some(TurnOrigin::Channel);
+        prior.turn_metadata = Some(crate::models::assistant_message::TurnMetadata {
+            channel_delivery: Some(crate::models::assistant_message::ChannelDelivery {
+                status: "generated_not_confirmed".into(),
+                heard_prefix_chars: None,
+                heard_prefix_matches_sent: false,
+            }),
+            ..Default::default()
+        });
+        let rendered = recap(&db, &row, &[prior], "turn-next").await.unwrap();
+        let expected_line = "assistant: Earlier reply. [Generated response; delivery/hearing is generated_not_confirmed. Do not assume the caller heard it. Completed tool effects must not be replayed automatically.]";
+        assert!(
+            rendered.contains(expected_line),
+            "non-call platform {platform} recap must remain byte-identical: {rendered}"
+        );
+    }
+    db.drop().await.unwrap();
+}

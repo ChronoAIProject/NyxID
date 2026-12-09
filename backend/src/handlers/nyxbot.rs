@@ -7229,6 +7229,12 @@ pub(super) async fn deliver_to_for_turn(
     let _ = deliver_from_source(state, row, origin, text, images, decision, source).await;
 }
 
+// Keep large future construction out of the caller's debug poll frame.
+#[inline(never)]
+fn box_nyxbot_future<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 pub(crate) async fn deliver_supervisor_review(
     state: &AppState,
     request: &crate::models::approval_request::ApprovalRequest,
@@ -7241,7 +7247,11 @@ pub(crate) async fn deliver_supervisor_review(
         .as_deref()
         .ok_or(AppError::AssistantTurnRequired)?;
     let text = supervisor_write::review_text(request, review);
-    match supervisor_review(state, &binding.source.channel, &request.id, &text).await {
+    match box_nyxbot_future(|| {
+        supervisor_review(state, &binding.source.channel, &request.id, &text)
+    })
+    .await
+    {
         Ok(()) => {}
         Err(AppError::Conflict(reason)) if reason == "supervisor_review_not_sent" => {
             supervisor_write::before_review(&state.db, request).await?;

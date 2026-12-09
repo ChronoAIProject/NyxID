@@ -718,6 +718,11 @@ logging to a website and then hand back the control to nyxbot".
     The web viewer uses the frontend's same-origin `/api/v1/` WebSocket proxy,
     preserving session cookies and the page's `connect-src 'self'` policy.
     `node_ws_url` is companion ingress and must not select the human viewer host.
+  - The web viewer composites JPEG updates in sequence on an offscreen canvas.
+    At most once per browser animation frame, it copies the latest composite
+    to the visible canvas and draws the current agent cursor. It resizes the
+    visible canvas only when the frame dimensions change and cancels pending
+    presentation when the viewer closes or switches sessions.
   - Cross-replica: follow the existing browser SSH terminal (`/ssh/{id}/terminal`)
     and node dispatch patterns, so the browser and the node can be on different
     replicas.
