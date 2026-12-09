@@ -838,7 +838,8 @@ per fixed minute, and five per normalized email address per fixed hour. Address
 normalization trims outer whitespace and lowercases the address. The same
 budgets apply to unknown addresses; rate-limited requests return HTTP 429,
 `rate_limited` (1005), with `Retry-After`. Only hashed keys enter the rate-window
-records. Invalid email addresses return HTTP 400 validation errors.
+records. Invalid email addresses return HTTP 400 validation errors with the fixed
+message `Invalid email address`; diagnostics omit the submitted address.
 
 For an eligible active password account, issuance atomically replaces the hashed
 verifier and gives the new verifier a 24-hour expiry. Older links stop working;

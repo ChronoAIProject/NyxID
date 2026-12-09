@@ -35,7 +35,7 @@ pub(crate) async fn resend(
 ) -> AppResult<Json<ResendResponse>> {
     body.email = email_verification_service::normalize_email(&body.email);
     body.validate()
-        .map_err(|error| AppError::ValidationError(error.to_string()))?;
+        .map_err(|_| AppError::ValidationError("Invalid email address".into()))?;
     let ip = super::login_client_context::resolve_client_ip(&headers, peer, &state)?;
     let token = email_verification_service::prepare_resend(
         &state.db,
@@ -74,7 +74,90 @@ mod tests {
         routing::post,
     };
     use mongodb::bson::doc;
+    use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn assert_private_validation_error(email: String) {
+        use axum::response::IntoResponse;
+
+        let db = connect_test_database("email_verification_redaction")
+            .await
+            .unwrap();
+        let error = resend(
+            State(test_app_state_with_config(db, test_app_config())),
+            ConnectInfo("127.0.0.1:34000".parse().unwrap()),
+            HeaderMap::new(),
+            Json(ResendRequest {
+                email: email.clone(),
+                from_mobile: false,
+            }),
+        )
+        .await
+        .err()
+        .expect("invalid addresses must be refused");
+        let display = error.to_string();
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        let response = tracing::subscriber::with_default(subscriber, || error.into_response());
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let public: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(public["error"], "validation_error");
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("Client error"),
+            "the refusal must exercise the log sink"
+        );
+        for (kind, text) in [
+            (
+                "public response",
+                String::from_utf8(bytes.to_vec()).unwrap(),
+            ),
+            ("Display", display),
+            ("log", logged),
+        ] {
+            assert!(
+                !text.contains(&email),
+                "{kind} must omit the submitted address"
+            );
+            assert!(
+                !text.contains("redaction-marker"),
+                "{kind} must omit address fragments"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_email_format_is_redacted_from_public_error_display_and_logs() {
+        assert_private_validation_error("redaction-marker@example.test second@example.test".into())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn excessive_email_length_is_redacted_from_public_error_display_and_logs() {
+        assert_private_validation_error(format!("{}@example.test", "redaction-marker".repeat(20),))
+            .await;
+    }
 
     #[tokio::test]
     async fn responses_and_throttles_do_not_disclose_account_state() {
