@@ -2687,6 +2687,11 @@ async fn execute_turn_inner(
     let settings = crate::services::assistant_settings_service::get(&state.db, &row.user_id)
         .await
         .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
+    decisions.push_str(&engine::call_time_note(
+        row,
+        settings.timezone.as_deref(),
+        Utc::now(),
+    ));
     let mut guidance = guidance.to_owned();
     let system_guidance = crate::services::assistant_system_skills_service::guidance(
         &state.db,
@@ -3017,7 +3022,9 @@ async fn execute_turn_inner(
         .as_ref()
         .and_then(|source| source.window.as_ref())
         .map(|window| window.key.clone());
+    let phone_call = engine::is_phone_call_conversation(row);
     let mut completed = String::new();
+    let mut completed_stream = String::new();
     let mut emitted = String::new();
     let mut first_output_recorded = false;
     let mut input = text;
@@ -3888,7 +3895,7 @@ async fn execute_turn_inner(
         let mut last_transport_activity = tokio::time::Instant::now();
         let mut last_semantic_progress = tokio::time::Instant::now();
         let mut running_response_id: Option<String> = None;
-        let streamed: Result<(), TurnError> = async {
+        let streamed: Result<(), TurnError> = Box::pin(async {
             loop {
                 let next = if received {
                     let timeout = stream_timeout(
@@ -3961,45 +3968,68 @@ async fn execute_turn_inner(
                 if decoder.terminal.is_some() {
                     break;
                 }
-                let held = engine::secret_prefix_suffix(
-                    partial,
-                    &[
-                        credential.raw_key.as_str(),
-                        context.binding.marker.as_deref().unwrap_or(""),
-                    ],
-                );
-                let safe_end = partial.len() - held.len();
-                let visible = &partial[..safe_end];
-                let cursor = running_response_id.as_deref().zip(decoder.sequence);
-                if visible != emitted
-                    && (!background || cursor.is_some())
-                    && (!background || held.is_empty() || !visible.starts_with(&emitted))
-                {
-                    let upstream = cursor.filter(|_| background).map(|(id, sequence)| {
-                        subscriber::checkpoint(
-                            &request_key, id, sequence, visible.strip_prefix(&completed).unwrap_or(""),
-                            &decoder.output, &raw,
-                        )
-                    });
-                    if let Some(suffix) = visible.strip_prefix(&emitted) {
-                        events.publish_text(state, row,
-                            "block.delta", json!({"block_id":block_id,"text":suffix}), upstream, running_response_id.as_deref(),
-                        ).await?;
+                let next_event = {
+                    let stream_owned;
+                    let stream_source: &str = if phone_call {
+                        let final_raw = decoder.final_answer_text();
+                        stream_owned = completed_stream.clone()
+                            + &context.redact(&final_raw.replace(credential.raw_key.as_str(), "[redacted]"));
+                        stream_owned.as_str()
                     } else {
-                        events.publish_text(state, row,
-                            "block.completed",
-                            json!({"block_id":block_id,"block":{"type":"text","block_id":block_id,"text":visible}}),
-                            upstream, running_response_id.as_deref(),
-                        ).await?;
+                        partial.as_str()
+                    };
+                    let held = engine::secret_prefix_suffix(
+                        stream_source,
+                        &[
+                            credential.raw_key.as_str(),
+                            context.binding.marker.as_deref().unwrap_or(""),
+                        ],
+                    );
+                    let safe_end = stream_source.len() - held.len();
+                    let visible = &stream_source[..safe_end];
+                    let cursor = running_response_id.as_deref().zip(decoder.sequence);
+                    if visible != emitted
+                        && (!background || cursor.is_some())
+                        && (!background || held.is_empty() || !visible.starts_with(&emitted))
+                    {
+                        let upstream = cursor.filter(|_| background).map(|(id, sequence)| {
+                            subscriber::checkpoint(
+                                &request_key, id, sequence, visible.strip_prefix(&completed).unwrap_or(""),
+                                &decoder.output, &raw,
+                            )
+                        });
+                        let (kind, payload) = if let Some(suffix) = visible.strip_prefix(&emitted) {
+                            ("block.delta", json!({"block_id":block_id,"text":suffix}))
+                        } else {
+                            (
+                                "block.completed",
+                                json!({"block_id":block_id,"block":{"type":"text","block_id":block_id,"text":visible}}),
+                            )
+                        };
+                        emitted = visible.to_owned();
+                        Some((kind, payload, upstream))
+                    } else {
+                        None
                     }
-                    emitted = visible.to_owned();
+                };
+                if let Some((kind, payload, upstream)) = next_event {
+                    events
+                        .publish_text(
+                            state,
+                            row,
+                            kind,
+                            payload,
+                            upstream,
+                            running_response_id.as_deref(),
+                        )
+                        .await?;
                 }
                 if decoder.reader_error.is_some() {
                     break;
                 }
             }
             Ok(())
-        }
+        })
         .await;
         if background && (streamed.is_err() || decoder.terminal.is_none()) {
             if let Err(error) = streamed
@@ -4062,6 +4092,8 @@ async fn execute_turn_inner(
         })? {
             return Err(TurnError::new("cancelled"));
         }
+        let round_final_raw = phone_call.then(|| decoder.final_answer_text());
+        let commentary_only = decoder.commentary_only;
         let mut result = decoder.terminal.ok_or_else(|| {
             let mut error = TurnError::internal("invalid_stream", "stream");
             error.response_id = running_response_id.map(String::into_boxed_str);
@@ -4113,6 +4145,9 @@ async fn execute_turn_inner(
             });
             tool_images.unsupported(state, row).await;
             events.emit("turn.notice", json!({"code":"image_input_unavailable","message":crate::services::assistant_upload_service::MODEL_IMAGE_FALLBACK}));
+        }
+        if phone_call && commentary_only {
+            result.text.clear();
         }
         result.text = context.redact(
             &result
@@ -4217,28 +4252,45 @@ async fn execute_turn_inner(
             .await
             {
                 Ok(true) => {
-                    emit_text_suffix(
-                        state,
-                        row,
-                        events,
-                        block_id,
-                        &mut emitted,
-                        partial,
-                        result.response_id.as_deref(),
-                    )
-                    .await?;
-                    if !partial.is_empty() {
-                        events
-                            .publish_text(
-                                state,
-                                row,
-                                "block.delta",
-                                json!({"block_id":block_id,"text":"\n\n"}),
-                                None,
-                                result.response_id.as_deref(),
-                            )
-                            .await?;
-                        emitted.push_str("\n\n");
+                    let next_stream = if phone_call {
+                        let round_stream = completed_stream.clone()
+                            + &context.redact(
+                                &round_final_raw
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .replace(credential.raw_key.as_str(), "[redacted]"),
+                            );
+                        (!round_stream.is_empty()).then_some(round_stream)
+                    } else {
+                        Some(partial.clone())
+                    };
+                    if let Some(target) = next_stream {
+                        emit_text_suffix(
+                            state,
+                            row,
+                            events,
+                            block_id,
+                            &mut emitted,
+                            &target,
+                            result.response_id.as_deref(),
+                        )
+                        .await?;
+                        if !target.is_empty() {
+                            events
+                                .publish_text(
+                                    state,
+                                    row,
+                                    "block.delta",
+                                    json!({"block_id":block_id,"text":"\n\n"}),
+                                    None,
+                                    result.response_id.as_deref(),
+                                )
+                                .await?;
+                            emitted.push_str("\n\n");
+                            if phone_call {
+                                completed_stream = format!("{target}\n\n");
+                            }
+                        }
                     }
                     completed = if partial.is_empty() {
                         String::new()

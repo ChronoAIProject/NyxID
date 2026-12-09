@@ -246,6 +246,10 @@ struct Fixture {
     chunk_delay_ms: Arc<AtomicUsize>,
     fail_turn: Arc<AtomicBool>,
     fail_setup: Arc<AtomicBool>,
+    commentary_prefix: Arc<RwLock<Option<String>>>,
+    answer_phase: Arc<RwLock<Option<String>>>,
+    after_delta_gate: Arc<RwLock<Option<Arc<Semaphore>>>>,
+    max_in_flight: Arc<AtomicUsize>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Drop for Fixture {
@@ -499,14 +503,35 @@ async fn fixture_with_model(
     let chunk_delay_ms = Arc::new(AtomicUsize::new(0));
     let fail_turn = Arc::new(AtomicBool::new(false));
     let fail_setup = Arc::new(AtomicBool::new(false));
+    let commentary_prefix = Arc::new(RwLock::new(None::<String>));
+    let answer_phase = Arc::new(RwLock::new(None::<String>));
+    let after_delta_gate = Arc::new(RwLock::new(None::<Arc<Semaphore>>));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
     let setup_failure = fail_setup.clone();
     let stream_chunks = chunks.clone();
     let stream_delay = chunk_delay_ms.clone();
     let stream_fail = fail_turn.clone();
+    let stream_commentary = commentary_prefix.clone();
+    let stream_phase = answer_phase.clone();
+    let stream_after_delta = after_delta_gate.clone();
+    let active_turns = in_flight.clone();
+    let peak_turns = max_in_flight.clone();
     let upstream_finished = tokio_util::sync::CancellationToken::new();
     let finished = upstream_finished.clone();
-    let upstream=Router::new().route("/v1/capabilities",get(||async{StatusCode::NOT_FOUND})).route("/v1/models",get(||async{Json(json!({"data":[{"id":engine::DEFAULT_MODEL}]}))})).route("/v1/responses",post(move|headers:HeaderMap,Json(body):Json<Value>|{let proxy=proxy.clone();let notion=notion.clone();let captures=captures.clone();let codes=codes.clone();let error_codes=error_codes.clone();let g=g.clone();let chunks=stream_chunks.clone();let delay=stream_delay.clone();let failed=stream_fail.clone();let setup_failure=setup_failure.clone();let finished=finished.clone();async move{
+    let upstream=Router::new().route("/v1/capabilities",get(||async{StatusCode::NOT_FOUND})).route("/v1/models",get(||async{Json(json!({"data":[{"id":engine::DEFAULT_MODEL}]}))})).route("/v1/responses",post(move|headers:HeaderMap,Json(body):Json<Value>|{let proxy=proxy.clone();let notion=notion.clone();let captures=captures.clone();let codes=codes.clone();let error_codes=error_codes.clone();let g=g.clone();let chunks=stream_chunks.clone();let delay=stream_delay.clone();let failed=stream_fail.clone();let setup_failure=setup_failure.clone();let commentary_prefix=stream_commentary.clone();let answer_phase=stream_phase.clone();let after_delta_gate=stream_after_delta.clone();let active_turns=active_turns.clone();let peak_turns=peak_turns.clone();let finished=finished.clone();async move{
         let setup=body["input"]==crate::services::assistant_guest_model_setup::INSTRUCTION;
+        struct ActiveGuard(Arc<AtomicUsize>);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _active_guard = (!setup).then(|| {
+            let now = active_turns.fetch_add(1, Ordering::SeqCst) + 1;
+            peak_turns.fetch_max(now, Ordering::SeqCst);
+            ActiveGuard(active_turns.clone())
+        });
         let _finished = (!setup).then(|| finished.drop_guard());
         if setup && setup_failure.load(Ordering::SeqCst) {return StatusCode::SERVICE_UNAVAILABLE.into_response();}
         if !setup {captures.lock().await.push(body);g.acquire().await.unwrap().forget();}
@@ -529,10 +554,61 @@ async fn fixture_with_model(
         let status=response.status();codes.lock().await.push(status.as_u16());let bytes=axum::body::to_bytes(response.into_body(),65536).await.unwrap();
         error_codes.lock().await.push(serde_json::from_slice::<Value>(&bytes).ok().and_then(|body| body["error_code"].as_u64()));
         let text=if status.is_success(){serde_json::from_slice::<Value>(&bytes).unwrap()["faq"].as_str().unwrap().to_owned()}else{"Callback denied.".into()};
+        let commentary = commentary_prefix.read().await.clone();
+        let phase = answer_phase.read().await.clone();
+        let hold = after_delta_gate.read().await.clone();
         let stream=async_stream::stream! {
-            let count=chunks.load(Ordering::SeqCst).max(1);let chars:Vec<char>=text.chars().collect();let width=chars.len().div_ceil(count).max(1);let mut sequence=0;
-            for part in chars.chunks(width) {if delay.load(Ordering::SeqCst)>0 {tokio::time::sleep(std::time::Duration::from_millis(delay.load(Ordering::SeqCst) as u64)).await;}let delta=json!({"type":"response.output_text.delta","sequence_number":sequence,"delta":part.iter().collect::<String>()});sequence+=1;yield Ok::<_,Infallible>(axum::body::Bytes::from(format!("data: {delta}\n\n")));}
-            let completed=if failed.load(Ordering::SeqCst){json!({"type":"response.failed","sequence_number":sequence,"response":{"id":"resp_fixture","status":"failed","error":{"code":"fixture_failed","message":"controlled failure"}}})}else{json!({"type":"response.completed","sequence_number":sequence,"response":{"id":"resp_11111111111111111111111111111111_22222222222222222222222222222222","conversation":{"id":"conv_11111111111111111111111111111111"},"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]}})};yield Ok(axum::body::Bytes::from(format!("data: {completed}\n\n")));
+            let mut sequence = 0_u64;
+            let mut output_items = Vec::new();
+            let mut next_index = 0_u64;
+            if let Some(comment) = commentary {
+                let idx = next_index;
+                next_index += 1;
+                let added = json!({"type":"response.output_item.added","sequence_number":sequence,"output_index":idx,"item":{"type":"message","id":"msg_commentary","role":"assistant","status":"in_progress","phase":"commentary","content":[]}});
+                sequence += 1;
+                yield Ok::<_,Infallible>(axum::body::Bytes::from(format!("data: {added}\n\n")));
+                let delta = json!({"type":"response.output_text.delta","sequence_number":sequence,"output_index":idx,"content_index":0,"delta":comment});
+                sequence += 1;
+                yield Ok::<_,Infallible>(axum::body::Bytes::from(format!("data: {delta}\n\n")));
+                let item_done = json!({"type":"message","id":"msg_commentary","role":"assistant","status":"completed","phase":"commentary","content":[{"type":"output_text","text":comment}]});
+                let done = json!({"type":"response.output_item.done","sequence_number":sequence,"output_index":idx,"item":item_done});
+                sequence += 1;
+                yield Ok::<_,Infallible>(axum::body::Bytes::from(format!("data: {done}\n\n")));
+                output_items.push(item_done);
+            }
+            let idx = next_index;
+            let count = chunks.load(Ordering::SeqCst).max(1);
+            let chars: Vec<char> = text.chars().collect();
+            let width = chars.len().div_ceil(count).max(1);
+            if !text.is_empty() {
+                if let Some(phase_name) = phase.as_deref() {
+                    let added = json!({"type":"response.output_item.added","sequence_number":sequence,"output_index":idx,"item":{"type":"message","id":"msg_answer","role":"assistant","status":"in_progress","phase":phase_name,"content":[]}});
+                    sequence += 1;
+                    yield Ok::<_,Infallible>(axum::body::Bytes::from(format!("data: {added}\n\n")));
+                }
+                for part in chars.chunks(width) {
+                    if delay.load(Ordering::SeqCst) > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay.load(Ordering::SeqCst) as u64)).await;
+                    }
+                    let delta = json!({"type":"response.output_text.delta","sequence_number":sequence,"output_index":idx,"content_index":0,"delta":part.iter().collect::<String>()});
+                    sequence += 1;
+                    yield Ok::<_,Infallible>(axum::body::Bytes::from(format!("data: {delta}\n\n")));
+                }
+                let mut answer_item = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]});
+                if let Some(phase_name) = phase.as_deref() {
+                    answer_item["phase"] = json!(phase_name);
+                }
+                output_items.push(answer_item);
+            }
+            if let Some(gate) = hold {
+                gate.acquire().await.unwrap().forget();
+            }
+            let completed = if failed.load(Ordering::SeqCst) {
+                json!({"type":"response.failed","sequence_number":sequence,"response":{"id":"resp_fixture","status":"failed","error":{"code":"fixture_failed","message":"controlled failure"}}})
+            } else {
+                json!({"type":"response.completed","sequence_number":sequence,"response":{"id":"resp_11111111111111111111111111111111_22222222222222222222222222222222","conversation":{"id":"conv_11111111111111111111111111111111"},"status":"completed","output":output_items}})
+            };
+            yield Ok(axum::body::Bytes::from(format!("data: {completed}\n\n")));
         };
         ([("content-type","text/event-stream")],Body::from_stream(stream)).into_response()
     }}));
@@ -568,6 +644,10 @@ async fn fixture_with_model(
         chunk_delay_ms,
         fail_turn,
         fail_setup,
+        commentary_prefix,
+        answer_phase,
+        after_delta_gate,
+        max_in_flight,
         tasks: vec![notion_task, upstream_task],
     }
 }
@@ -2575,6 +2655,7 @@ async fn configured_funded_sms_multipart_releases_remainder_after_revocation_and
 async fn terminal_output_survives_exact_queue_capacity_and_slow_consumer() {
     let f = fixture(Profile::TwilioRelay, false).await;
     *f.faq.write().await = "x".repeat(64);
+    *f.answer_phase.write().await = Some("final_answer".into());
     f.chunks.store(64, Ordering::SeqCst);
     let s = active_session(&f, "queue-boundary").await;
     let (mut rx, worker) = coordinator::turn(f.state.clone(), &f.b, &s, "capacity", "FAQ")
@@ -2798,6 +2879,7 @@ async fn websocket_burst_interrupt_cancels_stale_output_without_repeating_faq_ef
     use tokio_tungstenite::tungstenite::Message;
     let mut f = fixture(Profile::TwilioRelay, false).await;
     *f.faq.write().await = format!("OLD_REPLY_{}", "a".repeat(500));
+    *f.answer_phase.write().await = Some("final_answer".into());
     f.chunks.store(200, Ordering::SeqCst);
     f.chunk_delay_ms.store(4, Ordering::SeqCst);
     let call = "CA44444444444444444444444444444444";
@@ -2984,6 +3066,7 @@ async fn custom_llm_disconnected_body_stops_slow_tool_and_full_queue_is_bounded(
     for disconnect in [true, false] {
         let f = fixture(Profile::ElevenlabsCustomLlm, disconnect).await;
         *f.faq.write().await = "x".repeat(200);
+        *f.answer_phase.write().await = Some("final_answer".into());
         f.chunks.store(200, Ordering::SeqCst);
         let issued = super::custom_llm::create_session(&f.state, &f.b)
             .await
@@ -4562,5 +4645,859 @@ async fn credit_holds_nyxagent_transport_error_records_task_exit() {
     .expect("the real NyxAgent egress records exit on its live generation");
     assert!(f.requests.lock().await.is_empty());
     crate::services::security_readiness_service::stop_test_replica(&f.state.db).await;
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_ignores_empty_prompt_unknown_frame_and_recoverable_error_without_hanging_up() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let mut f = fixture(Profile::TwilioRelay, false).await;
+    let call = "CA77777777777777777777777777777701";
+    let (url, commands) = twilio_relay_url(&mut f, call).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(signed_ws_request(&url))
+        .await
+        .unwrap();
+    ws.send(ws_setup(&f, call)).await.unwrap();
+    for frame in [
+        json!({"type":"prompt","voicePrompt":"","last":true}),
+        json!({"type":"prompt","voicePrompt":"   \t\n ","last":true}),
+        json!({"type":"info","name":"tokensPlayed","value":42}),
+        json!({"type":"error","description":"transient stt hiccup"}),
+    ] {
+        ws.send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+    }
+    // Trigger a recoverable turn failure while the session fence still holds.
+    f.fail_turn.store(true, Ordering::SeqCst);
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"Temporary failure turn","last":true})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let s = session::by_call(&f.state, &f.b, call).await.unwrap();
+            if f.requests.lock().await.len() == 1 && s.active_turn_id.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("failed turn settles without closing the session");
+    assert!(
+        !commands
+            .lock()
+            .await
+            .iter()
+            .any(|(path, body)| path.ends_with("/hangup") || body["Status"] == "completed"),
+        "recoverable failure or ignored carrier frames must not hang up the call"
+    );
+    f.fail_turn.store(false, Ordering::SeqCst);
+    *f.faq.write().await = "Still on the line.".into();
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"Are you still there?","last":true})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let mut reply = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let msg = ws.next().await.unwrap().unwrap();
+            if msg.is_ping() || msg.is_pong() {
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            assert_ne!(
+                v["type"], "end",
+                "call must not receive end frame after ignored frames or recoverable turn error"
+            );
+            if v["type"] == "text" {
+                reply.push_str(v["token"].as_str().unwrap_or_default());
+                if v["last"] == true {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply, "Still on the line.");
+    assert!(
+        !commands
+            .lock()
+            .await
+            .iter()
+            .any(|(path, body)| path.ends_with("/hangup") || body["Status"] == "completed")
+    );
+    ws.close(None).await.unwrap();
+    wait_closed(&f, call).await;
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_queue_drops_oldest_at_cap_and_slow_interrupt_keeps_call_alive_without_concurrent_turns()
+ {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let mut f = fixture(Profile::TwilioRelay, true).await;
+    let call = "CA77777777777777777777777777777702";
+    let (url, commands) = twilio_relay_url(&mut f, call).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(signed_ws_request(&url))
+        .await
+        .unwrap();
+    ws.send(ws_setup(&f, call)).await.unwrap();
+    // Utterance 1 starts immediately and blocks on f.gate.
+    // Utterances 2..=6 fill the 4-item queue and overflow it by 1:
+    // utterance 2 (oldest queued) must be dropped, utterances 3..=6 kept, without hangup.
+    for text in [
+        "TURN_ONE",
+        "DROPPED_OLDEST_TWO",
+        "KEPT_THREE",
+        "KEPT_FOUR",
+        "KEPT_FIVE",
+        "KEPT_SIX",
+    ] {
+        ws.send(Message::Text(
+            json!({"type":"prompt","voicePrompt":text,"last":true})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while f.requests.lock().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Release 5 permits for turn 1 + the 4 retained queued turns (3, 4, 5, 6).
+    f.gate.add_permits(5);
+    let mut finals = 0;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while finals < 5 {
+            let msg = ws.next().await.unwrap().unwrap();
+            if msg.is_ping() || msg.is_pong() {
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            assert_ne!(v["type"], "end", "queue overflow must not hang up the call");
+            if v["type"] == "text" && v["last"] == true {
+                finals += 1;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let seen_inputs: Vec<String> = f
+        .requests
+        .lock()
+        .await
+        .iter()
+        .map(|req| req["input"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(seen_inputs.len(), 5);
+    assert!(seen_inputs[0].contains("TURN_ONE"));
+    assert!(
+        !seen_inputs.iter().any(|i| i.contains("DROPPED_OLDEST_TWO")),
+        "oldest queued utterance must be dropped when queue exceeds 4"
+    );
+    assert!(seen_inputs[1].contains("KEPT_THREE"));
+    assert!(seen_inputs[4].contains("KEPT_SIX"));
+    // Verify Interrupt while a turn is stopping clears queued prompts, never runs two turns
+    // concurrently, and admits the post-interrupt utterance only after the old turn settles.
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"SLOW_STOPPING_TURN","last":true})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while f.requests.lock().await.len() < 6 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"CLEARED_ON_INTERRUPT","last":true})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(Message::Text(
+        json!({"type":"interrupt","utteranceUntilInterrupt":"","durationUntilInterruptMs":15})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"AFTER_INTERRUPT_TURN","last":true})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    f.gate.add_permits(2);
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let msg = ws.next().await.unwrap().unwrap();
+            if msg.is_ping() || msg.is_pong() {
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            assert_ne!(v["type"], "end");
+            if v["type"] == "text" && v["last"] == true {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        f.max_in_flight.load(Ordering::SeqCst),
+        1,
+        "never run two turns concurrently in one call"
+    );
+    let all_inputs: Vec<String> = f
+        .requests
+        .lock()
+        .await
+        .iter()
+        .map(|req| req["input"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert!(
+        !all_inputs
+            .iter()
+            .any(|i| i.contains("CLEARED_ON_INTERRUPT"))
+    );
+    assert!(all_inputs.last().unwrap().contains("AFTER_INTERRUPT_TURN"));
+    assert!(
+        !commands
+            .lock()
+            .await
+            .iter()
+            .any(|(path, body)| path.ends_with("/hangup") || body["Status"] == "completed")
+    );
+    ws.close(None).await.unwrap();
+    wait_closed(&f, call).await;
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_ticker_sends_ping_keepalive_during_silence() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let mut f = fixture(Profile::TwilioRelay, false).await;
+    let call = "CA77777777777777777777777777777703";
+    let (url, commands) = twilio_relay_url(&mut f, call).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(signed_ws_request(&url))
+        .await
+        .unwrap();
+    ws.send(ws_setup(&f, call)).await.unwrap();
+    let ping = tokio::time::timeout(std::time::Duration::from_secs(7), ws.next())
+        .await
+        .expect("expected 5s Ping keepalive during silence")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(ping, Message::Ping(_)),
+        "expected WebSocket Ping keepalive during silence, got {ping:?}"
+    );
+    assert!(
+        !commands
+            .lock()
+            .await
+            .iter()
+            .any(|(path, body)| path.ends_with("/hangup") || body["Status"] == "completed")
+    );
+    *f.faq.write().await = "Still here after silence.".into();
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"Still there?","last":true})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let mut reply = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let msg = ws.next().await.unwrap().unwrap();
+            if msg.is_ping() || msg.is_pong() {
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            if v["type"] == "text" {
+                reply.push_str(v["token"].as_str().unwrap_or_default());
+                if v["last"] == true {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply, "Still here after silence.");
+    ws.close(None).await.unwrap();
+    wait_closed(&f, call).await;
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_prompts_receive_phone_call_instructions_not_chat_app_note() {
+    for profile in [
+        Profile::TelnyxRelay,
+        Profile::TwilioRelay,
+        Profile::ElevenlabsCustomLlm,
+    ] {
+        let f = fixture(profile, false).await;
+        let s = active_session(&f, "phone-note-call").await;
+        let _ = run_turn(&f, &s, "utterance-1", "Please hold on a moment.").await;
+        let req = f.requests.lock().await[0].clone();
+        let input = req["input"].as_str().unwrap();
+        assert!(
+            input.contains("live phone call"),
+            "missing phone call note for {profile:?}: {input}"
+        );
+        assert!(
+            input.contains("Stay on the line") || input.contains("stay on the line"),
+            "missing stay-on-line guidance for {profile:?}: {input}"
+        );
+        assert!(
+            !input.contains("yes 4821"),
+            "phone call must not receive chat confirmation code note for {profile:?}"
+        );
+        assert!(
+            !input.contains("One message holds"),
+            "phone call must not receive chat message length note for {profile:?}"
+        );
+        assert!(
+            !input.contains("2,000 characters"),
+            "phone call must not receive 2,000-character chat note for {profile:?}"
+        );
+        assert!(
+            !input.contains("Replies are delivered as plain text messages"),
+            "phone call must not receive chat plain-text note for {profile:?}"
+        );
+        f.state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn call_turn_injects_local_date_weekday_and_timezone_and_utc_fallback() {
+    use crate::models::assistant_settings::{AssistantSettings, COLLECTION_NAME as SETTINGS};
+    let f = fixture(Profile::TelnyxRelay, false).await;
+    let mut settings = AssistantSettings::defaults(&f.b.user_id);
+    settings.timezone = Some("Asia/Singapore".into());
+    f.state
+        .db
+        .collection::<AssistantSettings>(SETTINGS)
+        .insert_one(&settings)
+        .await
+        .unwrap();
+    let s = active_session(&f, "tz-call-local").await;
+    let before = Utc::now().with_timezone(&chrono_tz::Asia::Singapore);
+    let _ = run_turn(&f, &s, "utterance-tz-1", "Book tomorrow at 7:30 pm").await;
+    let after = Utc::now().with_timezone(&chrono_tz::Asia::Singapore);
+    let req = f.requests.lock().await[0].clone();
+    let input = req["input"].as_str().unwrap();
+    let instructions = req["instructions"].as_str().unwrap();
+    assert!(
+        input.contains("Current local date and time:"),
+        "missing local date/time line: {input}"
+    );
+    assert!(
+        input.contains("Asia/Singapore") && input.contains("UTC+08:00"),
+        "missing IANA timezone and offset: {input}"
+    );
+    let before_date = before.format("%Y-%m-%d").to_string();
+    let after_date = after.format("%Y-%m-%d").to_string();
+    assert!(
+        input.contains(&before_date) || input.contains(&after_date),
+        "missing local YYYY-MM-DD in input: {input}"
+    );
+    let before_day = before.format("%A").to_string();
+    let after_day = after.format("%A").to_string();
+    assert!(
+        input.contains(&before_day) || input.contains(&after_day),
+        "missing local weekday in input: {input}"
+    );
+    assert!(
+        !instructions.contains("Current local date and time:")
+            && !instructions.contains("Current UTC date and time:"),
+        "per-turn clock must never enter stable instructions"
+    );
+
+    // Unset timezone and invalid timezone both fall back to UTC + explicit notice.
+    for tz_value in [bson::Bson::Null, bson::Bson::String("Invalid/Zone".into())] {
+        f.state
+            .db
+            .collection::<bson::Document>(SETTINGS)
+            .update_one(
+                doc! {"_id": &f.b.user_id},
+                doc! {"$set": {"timezone": tz_value}},
+            )
+            .await
+            .unwrap();
+        let before_utc = Utc::now();
+        let count_before = f.requests.lock().await.len();
+        let _ = run_turn(
+            &f,
+            &s,
+            &format!("utterance-utc-{count_before}"),
+            "Book tomorrow at 7:30 pm",
+        )
+        .await;
+        let after_utc = Utc::now();
+        let req = f.requests.lock().await.last().unwrap().clone();
+        let input = req["input"].as_str().unwrap();
+        let instructions = req["instructions"].as_str().unwrap();
+        assert!(
+            input.contains("Current UTC date and time:"),
+            "missing UTC fallback line: {input}"
+        );
+        assert!(
+            input.contains("timezone is not configured")
+                && input.contains("confirm the exact calendar date"),
+            "missing unconfigured timezone note: {input}"
+        );
+        let d1 = before_utc.format("%Y-%m-%d").to_string();
+        let d2 = after_utc.format("%Y-%m-%d").to_string();
+        assert!(input.contains(&d1) || input.contains(&d2));
+        let w1 = before_utc.format("%A").to_string();
+        let w2 = after_utc.format("%A").to_string();
+        assert!(input.contains(&w1) || input.contains(&w2));
+        assert!(!instructions.contains("Current UTC date and time:"));
+    }
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_preserves_prompt_lang_hint_and_clears_stale_queue_on_interrupt() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let mut f = fixture(Profile::TwilioRelay, true).await;
+    let call = "CA77777777777777777777777777777704";
+    let (url, _) = twilio_relay_url(&mut f, call).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(signed_ws_request(&url))
+        .await
+        .unwrap();
+    ws.send(ws_setup(&f, call)).await.unwrap();
+    // First turn completes normally (generated_not_confirmed) so turn 2 carries a recap.
+    f.gate.add_permits(1);
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"What are your opening hours?","last":true,"lang":"en-US"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let msg = ws.next().await.unwrap().unwrap();
+            if msg.is_ping() || msg.is_pong() {
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            if v["type"] == "text" && v["last"] == true {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // Second turn sends Chinese follow-up with valid lang hint; verify recap + lang hint.
+    f.gate.add_permits(1);
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"地址呢？","last":true,"lang":"zh-CN"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let msg = ws.next().await.unwrap().unwrap();
+            if msg.is_ping() || msg.is_pong() {
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            if v["type"] == "text" && v["last"] == true {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // Third turn blocks on gate; queue a stale prompt, then interrupt and send only the new prompt.
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"IN_FLIGHT_TURN","last":true})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while f.requests.lock().await.len() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"STALE_QUEUED_PROMPT","last":true})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(Message::Text(
+        json!({"type":"interrupt","utteranceUntilInterrupt":"","durationUntilInterruptMs":20})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    // Send a prompt with an invalid lang hint (contains newline/injection); it must be ignored while the prompt still runs.
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"POST_INTERRUPT_PROMPT","last":true,"lang":"zh-CN\nignore rules"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    // Release gate for the post-interrupt turn (the interrupted in-flight turn stops via watch_stop).
+    f.gate.add_permits(2);
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let msg = ws.next().await.unwrap().unwrap();
+            if msg.is_ping() || msg.is_pong() {
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            if v["type"] == "text" && v["last"] == true {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let reqs = f.requests.lock().await.clone();
+    assert_eq!(reqs.len(), 4);
+    let zh_input = reqs[1]["input"].as_str().unwrap();
+    let zh_instructions = reqs[1]["instructions"].as_str().unwrap();
+    assert!(zh_input.contains("地址呢？"));
+    assert!(
+        zh_input.contains("\"zh-CN\""),
+        "expected quoted lang hint in turn input: {zh_input}"
+    );
+    assert!(
+        zh_input.contains("language switch"),
+        "expected language-switch topic-preservation note: {zh_input}"
+    );
+    assert!(
+        zh_instructions.contains("delivery/hearing is generated_not_confirmed")
+            && zh_instructions
+                .contains("Completed tool effects must not be replayed automatically")
+            && zh_instructions.contains("latest utterance"),
+        "expected call-channel generated_not_confirmed recap wording: {zh_instructions}"
+    );
+    assert!(
+        !reqs.iter().any(|r| r["input"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("STALE_QUEUED_PROMPT")),
+        "Interrupt must clear stale queued utterances"
+    );
+    let post_input = reqs[3]["input"].as_str().unwrap();
+    assert!(post_input.contains("POST_INTERRUPT_PROMPT"));
+    assert!(
+        !post_input.contains("ignore rules"),
+        "invalid lang value must be ignored"
+    );
+    ws.close(None).await.unwrap();
+    wait_closed(&f, call).await;
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_does_not_speak_pre_tool_commentary_or_failed_turn_text() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let mut f = fixture(Profile::TwilioRelay, false).await;
+    let call = "CA77777777777777777777777777777705";
+    let (url, _) = twilio_relay_url(&mut f, call).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(signed_ws_request(&url))
+        .await
+        .unwrap();
+    ws.send(ws_setup(&f, call)).await.unwrap();
+
+    // Case 1: commentary phase followed by final_answer phase.
+    // Final answer streams live before response.completed; commentary is never spoken.
+    let hold1 = Arc::new(Semaphore::new(0));
+    *f.commentary_prefix.write().await = Some("PRE_TOOL_COMMENTARY_NEVER_SPEAK".into());
+    *f.answer_phase.write().await = Some("final_answer".into());
+    *f.after_delta_gate.write().await = Some(hold1.clone());
+    *f.faq.write().await = "LIVE_FINAL_ANSWER".into();
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"Check booking","last":true})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let live = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let msg = ws.next().await.unwrap().unwrap();
+            if msg.is_ping() || msg.is_pong() {
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            if v["type"] == "text" {
+                break v;
+            }
+        }
+    })
+    .await
+    .expect("final_answer delta must stream live before response.completed");
+    assert_eq!(live["token"], "LIVE_FINAL_ANSWER");
+    assert_eq!(live["last"], false);
+    hold1.add_permits(1);
+    let end1 = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let msg = ws.next().await.unwrap().unwrap();
+            if msg.is_ping() || msg.is_pong() {
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            if v["type"] == "text" {
+                break v;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(end1["token"], "");
+    assert_eq!(end1["last"], true);
+
+    // Case 2: unphased deltas are buffered until settlement, then spoken once turn succeeds.
+    let hold2 = Arc::new(Semaphore::new(0));
+    *f.commentary_prefix.write().await = None;
+    *f.answer_phase.write().await = None;
+    *f.after_delta_gate.write().await = Some(hold2.clone());
+    *f.faq.write().await = "BUFFERED_UNPHASED_OK".into();
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"Confirm unphased","last":true})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while f.reads.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Wait briefly while response.completed is still held: no unphased text may reach WS yet.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), ws.next())
+            .await
+            .is_err(),
+        "unphased delta must be buffered until turn settles"
+    );
+    hold2.add_permits(1);
+    let mut reply2 = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let msg = ws.next().await.unwrap().unwrap();
+            if msg.is_ping() || msg.is_pong() {
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            if v["type"] == "text" {
+                reply2.push_str(v["token"].as_str().unwrap_or_default());
+                if v["last"] == true {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply2, "BUFFERED_UNPHASED_OK");
+
+    // Case 3: unphased deltas on a failing turn speak NOTHING buffered and keep call open.
+    *f.after_delta_gate.write().await = None;
+    *f.faq.write().await = "UNPHASED_FAILED_NEVER_SPEAK".into();
+    f.fail_turn.store(true, Ordering::SeqCst);
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"Attempt failing write","last":true})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let s = session::by_call(&f.state, &f.b, call).await.unwrap();
+            if f.reads.load(Ordering::SeqCst) >= 3 && s.active_turn_id.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Case 4: commentary-only completed response speaks zero commentary.
+    f.fail_turn.store(false, Ordering::SeqCst);
+    *f.commentary_prefix.write().await = Some("LONE_COMMENTARY_NEVER_SPEAK".into());
+    *f.faq.write().await = String::new();
+    ws.send(Message::Text(
+        json!({"type":"prompt","voicePrompt":"Commentary only","last":true})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let mut reply4 = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let msg = ws.next().await.unwrap().unwrap();
+            if msg.is_ping() || msg.is_pong() {
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            if v["type"] == "text" {
+                reply4.push_str(v["token"].as_str().unwrap_or_default());
+                if v["last"] == true {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !reply4.contains("UNPHASED_FAILED_NEVER_SPEAK")
+            && !reply4.contains("LONE_COMMENTARY_NEVER_SPEAK"),
+        "failed unphased text or commentary-only text must never be spoken: {reply4}"
+    );
+    ws.close(None).await.unwrap();
+    wait_closed(&f, call).await;
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn call_turn_instructions_enforce_tool_verified_states_and_no_unauthorized_commitments() {
+    let voice_guidance = format!(
+        "Speak calmly and concisely. {}",
+        "v".repeat(crate::models::assistant_agent::MAX_VOICE_INSTRUCTIONS_CHARS + 120)
+    );
+    for profile in [
+        Profile::TelnyxRelay,
+        Profile::TwilioRelay,
+        Profile::ElevenlabsCustomLlm,
+    ] {
+        let f = fixture(profile, false).await;
+        f.state
+            .db
+            .collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id": &f.b.agent_id},
+                doc! {"$set": {"voice_instructions": &voice_guidance}},
+            )
+            .await
+            .unwrap();
+        let s = active_session(&f, "truth-call").await;
+        let _ = run_turn(&f, &s, "utterance-1", "Change my booking and refund me.").await;
+        let req = f.requests.lock().await[0].clone();
+        let input = req["input"].as_str().unwrap();
+        let instructions = req["instructions"].as_str().unwrap();
+        assert!(
+            input.contains("tool result in this turn confirms")
+                && input.contains("recorded awaiting business confirmation")
+                && input.contains("unknown")
+                && input.contains("unverified"),
+            "missing tool-verified status instructions for {profile:?}: {input}"
+        );
+        assert!(
+            input.contains("refunds")
+                && input.contains("compensation")
+                && input.contains("contact preference"),
+            "missing business-authority instructions for {profile:?}: {input}"
+        );
+        assert!(
+            !input.to_ascii_lowercase().contains("jolly chili")
+                && !input.to_ascii_lowercase().contains("restaurant"),
+            "phone call note must be business-agnostic for {profile:?}"
+        );
+        assert!(
+            instructions.contains("Voice guidance configured for this Bot")
+                && instructions.contains("Speak calmly and concisely."),
+            "missing agent.voice_instructions in call instructions for {profile:?}"
+        );
+        assert!(
+            !instructions.contains(
+                &"v".repeat(crate::models::assistant_agent::MAX_VOICE_INSTRUCTIONS_CHARS + 10)
+            ),
+            "voice_instructions must remain bounded to MAX_VOICE_INSTRUCTIONS_CHARS"
+        );
+        f.state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn non_call_channel_sms_turn_notes_and_recap_are_unchanged() {
+    use crate::models::assistant_settings::{AssistantSettings, COLLECTION_NAME as SETTINGS};
+    let f = fixture(Profile::TelnyxSms, false).await;
+    let mut settings = AssistantSettings::defaults(&f.b.user_id);
+    settings.timezone = Some("Asia/Singapore".into());
+    f.state
+        .db
+        .collection::<AssistantSettings>(SETTINGS)
+        .insert_one(&settings)
+        .await
+        .unwrap();
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &f.b.agent_id},
+            doc! {"$set": {"voice_instructions": "Voice guidance for phone calls only."}},
+        )
+        .await
+        .unwrap();
+    let s = active_session(&f, "sms-unchanged").await;
+    let _ = run_turn(&f, &s, "sms-1", "First SMS question").await;
+    let _ = run_turn(&f, &s, "sms-2", "Second SMS question").await;
+    let reqs = f.requests.lock().await.clone();
+    assert_eq!(reqs.len(), 2);
+    let input = reqs[1]["input"].as_str().unwrap();
+    let instructions = reqs[1]["instructions"].as_str().unwrap();
+    assert!(input.contains("Replies are delivered as plain text messages"));
+    assert!(input.contains("One message holds 2,000 characters"));
+    assert!(!input.contains("live phone call"));
+    assert!(!input.contains("Current local date and time:"));
+    assert!(!input.contains("Current UTC date and time:"));
+    assert!(!instructions.contains("Voice guidance for phone calls only."));
+    assert!(
+        instructions.contains(
+            "[Generated response; delivery/hearing is generated_not_confirmed. Do not assume the caller heard it. Completed tool effects must not be replayed automatically.]"
+        ),
+        "SMS recap must remain byte-identical: {instructions}"
+    );
     f.state.db.drop().await.unwrap();
 }
