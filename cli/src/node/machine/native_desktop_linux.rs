@@ -202,6 +202,7 @@ impl Input {
             "ESC" | "ESCAPE" => 0xff1b,
             "BACKSPACE" => 0xff08,
             "DELETE" => 0xffff,
+            "INSERT" => 0xff63,
             "LEFT" => 0xff51,
             "UP" => 0xff52,
             "RIGHT" => 0xff53,
@@ -233,16 +234,40 @@ impl Input {
             .map(|index| index as u8 + setup.min_keycode)
             .context("key unavailable")
     }
-    fn send_ctrl_v(&self) -> Result<()> {
-        let ctrl = self.keycode("CTRL")?;
-        let v = self.keycode("v")?;
-        self.event(KEY_PRESS_EVENT, ctrl, 0, 0)?;
-        let stroke_result = self.stroke(v);
-        // Release Control even when authority is lost mid-stroke so the human
+    fn is_authority_loss(err: &anyhow::Error) -> bool {
+        let msg = err.to_string();
+        msg.contains("desktop controller changed") || msg.contains("machine turn stopped")
+    }
+
+    fn log_paste_x_error(op: &'static str, err: &anyhow::Error) {
+        if err
+            .downcast_ref::<super::super::desktop::DesktopInputFailure>()
+            .is_none()
+            && !Self::is_authority_loss(err)
+        {
+            tracing::warn!(
+                stage = "x_error",
+                op,
+                error = %err,
+                "X11 clipboard paste encountered an X11 error"
+            );
+        }
+    }
+
+    fn send_paste_shortcut(&self) -> Result<()> {
+        // Use Shift+Insert rather than Ctrl+V: Chromium reads CLIPBOARD via a
+        // browser-process pre-read on Ctrl+V before Blink drains preceding
+        // XTest keystrokes, whereas Shift+Insert reads CLIPBOARD only when the
+        // focused widget actually executes the paste.
+        let shift = self.keycode("SHIFT")?;
+        let insert = self.keycode("INSERT")?;
+        self.event(KEY_PRESS_EVENT, shift, 0, 0)?;
+        let stroke_result = self.stroke(insert);
+        // Release Shift even when authority is lost mid-stroke so the human
         // never inherits a stuck modifier.
         let release_result: Result<()> = (|| {
             self.connection
-                .xtest_fake_input(KEY_RELEASE_EVENT, ctrl, 0, self.root, 0, 0, 0)?
+                .xtest_fake_input(KEY_RELEASE_EVENT, shift, 0, self.root, 0, 0, 0)?
                 .check()?;
             Ok(())
         })();
@@ -255,9 +280,13 @@ impl Input {
     fn paste_via_clipboard(&self, bytes: &[u8]) -> Result<()> {
         super::clipboard::check_payload_size(bytes)?;
         self.check_authority()?;
-        let (clipboard_conn, screen) = connect(self.display, self.endpoint.clone())?;
+        let (clipboard_conn, screen) = connect(self.display, self.endpoint.clone())
+            .inspect_err(|err| Self::log_paste_x_error("connect", err))?;
         let clipboard_root = clipboard_conn.setup().roots[screen].root;
-        let window = clipboard_conn.generate_id()?;
+        let window = clipboard_conn
+            .generate_id()
+            .map_err(anyhow::Error::from)
+            .inspect_err(|err| Self::log_paste_x_error("generate_id", err))?;
         clipboard_conn
             .create_window(
                 x11rb::COPY_DEPTH_FROM_PARENT,
@@ -271,8 +300,10 @@ impl Input {
                 WindowClass::INPUT_OUTPUT,
                 x11rb::COPY_FROM_PARENT,
                 &CreateWindowAux::new(),
-            )?
-            .check()?;
+            )
+            .map_err(anyhow::Error::from)
+            .and_then(|cookie| cookie.check().map_err(anyhow::Error::from))
+            .inspect_err(|err| Self::log_paste_x_error("create_window", err))?;
 
         let mut ownership_claimed = false;
         let mut ownership_lost = false;
@@ -280,7 +311,12 @@ impl Input {
 
         let paste_result = (|| -> Result<()> {
             let intern = |name: &[u8]| -> Result<Atom> {
-                Ok(clipboard_conn.intern_atom(false, name)?.reply()?.atom)
+                clipboard_conn
+                    .intern_atom(false, name)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|cookie| cookie.reply().map_err(anyhow::Error::from))
+                    .map(|reply| reply.atom)
+                    .inspect_err(|err| Self::log_paste_x_error("intern_atom", err))
             };
             let atoms = super::clipboard::SelectionAtoms {
                 clipboard: intern(b"CLIPBOARD")?,
@@ -292,19 +328,33 @@ impl Input {
             };
             clipboard_atom = Some(atoms.clipboard);
             clipboard_conn
-                .set_selection_owner(window, atoms.clipboard, x11rb::CURRENT_TIME)?
-                .check()?;
+                .set_selection_owner(window, atoms.clipboard, x11rb::CURRENT_TIME)
+                .map_err(anyhow::Error::from)
+                .and_then(|cookie| cookie.check().map_err(anyhow::Error::from))
+                .inspect_err(|err| Self::log_paste_x_error("set_selection_owner", err))?;
             let current_owner = clipboard_conn
-                .get_selection_owner(atoms.clipboard)?
-                .reply()?
+                .get_selection_owner(atoms.clipboard)
+                .map_err(anyhow::Error::from)
+                .and_then(|cookie| cookie.reply().map_err(anyhow::Error::from))
+                .inspect_err(|err| Self::log_paste_x_error("get_selection_owner", err))?
                 .owner;
             if current_owner != window {
+                tracing::warn!(
+                    stage = "owner_mismatch",
+                    expected_window = window,
+                    actual_owner = current_owner,
+                    "X11 clipboard paste could not claim CLIPBOARD ownership"
+                );
                 return Err(super::super::desktop::DesktopInputFailure::PasteNotAccepted.into());
             }
             ownership_claimed = true;
-            clipboard_conn.flush()?;
+            clipboard_conn
+                .flush()
+                .map_err(anyhow::Error::from)
+                .inspect_err(|err| Self::log_paste_x_error("flush_claim", err))?;
 
-            self.send_ctrl_v()?;
+            self.send_paste_shortcut()
+                .inspect_err(|err| Self::log_paste_x_error("send_paste_shortcut", err))?;
 
             let send_notify = |req: &SelectionRequestEvent, reply_property: Atom| -> bool {
                 let notify = SelectionNotifyEvent {
@@ -316,23 +366,30 @@ impl Input {
                     target: req.target,
                     property: reply_property,
                 };
-                let sent = (|| -> Result<()> {
-                    clipboard_conn
-                        .send_event(false, req.requestor, EventMask::NO_EVENT, notify)?
-                        .check()?;
-                    Ok(())
-                })()
-                .is_ok();
+                let sent = clipboard_conn
+                    .send_event(false, req.requestor, EventMask::NO_EVENT, notify)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|cookie| cookie.check().map_err(anyhow::Error::from))
+                    .inspect_err(|err| Self::log_paste_x_error("send_selection_notify", err))
+                    .is_ok();
                 let _ = clipboard_conn.flush();
                 sent
             };
 
-            let deadline = std::time::Instant::now() + super::clipboard::CLIPBOARD_DELIVERY_TIMEOUT;
+            let mut wait = super::clipboard::ClipboardWaitState::new(std::time::Instant::now());
+            let mut targets_replies: u32 = 0;
+            let mut text_replies: u32 = 0;
+            let mut refused_targets: u32 = 0;
             loop {
                 self.check_authority()?;
                 let mut progressed = false;
-                while let Some(event) = clipboard_conn.poll_for_event()? {
+                while let Some(event) = clipboard_conn
+                    .poll_for_event()
+                    .map_err(anyhow::Error::from)
+                    .inspect_err(|err| Self::log_paste_x_error("poll_for_event", err))?
+                {
                     progressed = true;
+                    let now = std::time::Instant::now();
                     match event {
                         Event::SelectionRequest(req) => {
                             let info = super::clipboard::SelectionRequestInfo {
@@ -349,46 +406,82 @@ impl Input {
                                     property,
                                     targets,
                                 } => {
-                                    let ok = (|| -> Result<()> {
-                                        clipboard_conn
-                                            .change_property32(
-                                                PropMode::REPLACE,
-                                                req.requestor,
-                                                property,
-                                                atoms.atom,
-                                                &targets,
-                                            )?
-                                            .check()?;
-                                        Ok(())
-                                    })()
-                                    .is_ok();
-                                    let _ =
+                                    wait.note_request(now);
+                                    let ok = clipboard_conn
+                                        .change_property32(
+                                            PropMode::REPLACE,
+                                            req.requestor,
+                                            property,
+                                            atoms.atom,
+                                            &targets,
+                                        )
+                                        .map_err(anyhow::Error::from)
+                                        .and_then(|cookie| {
+                                            cookie.check().map_err(anyhow::Error::from)
+                                        })
+                                        .inspect_err(|err| {
+                                            Self::log_paste_x_error("change_property_targets", err)
+                                        })
+                                        .is_ok();
+                                    let sent =
                                         send_notify(&req, if ok { property } else { x11rb::NONE });
+                                    if ok && sent {
+                                        targets_replies = targets_replies.saturating_add(1);
+                                    }
                                 }
                                 super::clipboard::SelectionAction::SendText {
                                     property,
                                     target_atom,
                                 } => {
-                                    let ok = (|| -> Result<()> {
-                                        clipboard_conn
-                                            .change_property8(
-                                                PropMode::REPLACE,
-                                                req.requestor,
-                                                property,
-                                                target_atom,
-                                                bytes,
-                                            )?
-                                            .check()?;
-                                        Ok(())
-                                    })()
-                                    .is_ok();
+                                    let ok = clipboard_conn
+                                        .change_property8(
+                                            PropMode::REPLACE,
+                                            req.requestor,
+                                            property,
+                                            target_atom,
+                                            bytes,
+                                        )
+                                        .map_err(anyhow::Error::from)
+                                        .and_then(|cookie| {
+                                            cookie.check().map_err(anyhow::Error::from)
+                                        })
+                                        .inspect_err(|err| {
+                                            Self::log_paste_x_error("change_property_text", err)
+                                        })
+                                        .is_ok();
                                     let sent =
                                         send_notify(&req, if ok { property } else { x11rb::NONE });
                                     if ok && sent {
-                                        return Ok(());
+                                        text_replies = text_replies.saturating_add(1);
+                                        wait.note_text_delivered(now);
                                     }
                                 }
                                 super::clipboard::SelectionAction::Refuse => {
+                                    wait.note_request(now);
+                                    refused_targets = refused_targets.saturating_add(1);
+                                    if refused_targets <= 32 {
+                                        let target_name = if req.target == x11rb::NONE {
+                                            "NONE".to_owned()
+                                        } else {
+                                            clipboard_conn
+                                                .get_atom_name(req.target)
+                                                .ok()
+                                                .and_then(|cookie| cookie.reply().ok())
+                                                .map(|reply| {
+                                                    super::clipboard::sanitize_atom_name(
+                                                        &reply.name,
+                                                    )
+                                                })
+                                                .unwrap_or_else(|| "<unknown>".to_owned())
+                                        };
+                                        tracing::warn!(
+                                            stage = "refused_target",
+                                            target = %target_name,
+                                            target_atom = req.target,
+                                            selection_atom = req.selection,
+                                            "X11 clipboard paste refused unsupported selection target"
+                                        );
+                                    }
                                     let _ = send_notify(&req, x11rb::NONE);
                                 }
                             }
@@ -397,15 +490,55 @@ impl Input {
                             if clear.owner == window && clear.selection == atoms.clipboard =>
                         {
                             ownership_lost = true;
+                            if wait.has_delivered() {
+                                tracing::warn!(
+                                    stage = "selection_clear",
+                                    targets_replies,
+                                    text_replies,
+                                    refused_targets,
+                                    "X11 clipboard paste lost ownership during post-delivery settle"
+                                );
+                                return Ok(());
+                            }
+                            tracing::warn!(
+                                stage = "selection_clear",
+                                targets_replies,
+                                text_replies,
+                                refused_targets,
+                                "X11 clipboard paste lost ownership before text delivery"
+                            );
                             return Err(
                                 super::super::desktop::DesktopInputFailure::PasteNotAccepted.into(),
+                            );
+                        }
+                        Event::Error(err) => {
+                            tracing::warn!(
+                                stage = "x_error",
+                                op = "event",
+                                error_kind = ?err.error_kind,
+                                major_opcode = err.major_opcode,
+                                minor_opcode = err.minor_opcode,
+                                "X11 clipboard paste received X11 protocol error event"
                             );
                         }
                         _ => {}
                     }
                 }
-                if std::time::Instant::now() >= deadline {
-                    return Err(super::super::desktop::DesktopInputFailure::PasteNotAccepted.into());
+                match wait.poll(std::time::Instant::now()) {
+                    super::clipboard::WaitDecision::Delivered => return Ok(()),
+                    super::clipboard::WaitDecision::TimedOut => {
+                        tracing::warn!(
+                            stage = "deadline_expired",
+                            targets_replies,
+                            text_replies,
+                            refused_targets,
+                            "X11 clipboard paste timed out before any text target was requested"
+                        );
+                        return Err(
+                            super::super::desktop::DesktopInputFailure::PasteNotAccepted.into()
+                        );
+                    }
+                    super::clipboard::WaitDecision::Continue => {}
                 }
                 if !progressed {
                     std::thread::sleep(super::clipboard::CLIPBOARD_POLL_SLICE);
@@ -415,7 +548,7 @@ impl Input {
 
         // Always release clipboard ownership (if still held) and destroy the
         // selection window so pasted bytes are never retained in the remote
-        // clipboard and a late Ctrl+V cannot double-insert.
+        // clipboard and a late paste shortcut cannot double-insert.
         if ownership_claimed
             && !ownership_lost
             && let Some(clipboard) = clipboard_atom

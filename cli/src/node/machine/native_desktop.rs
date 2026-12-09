@@ -230,14 +230,14 @@ pub(super) mod input {
 #[cfg(any(target_os = "linux", test))]
 pub(super) mod clipboard {
     use super::super::desktop::{DesktopInputFailure, OWNER_TYPE_TEXT_CHUNK_MAX_BYTES};
-    #[cfg(target_os = "linux")]
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Maximum single-chunk payload accepted for X11 CLIPBOARD selection insertion.
     /// Matches `OWNER_TYPE_TEXT_CHUNK_MAX_BYTES` so no INCR transfer is needed.
     pub const MAX_CLIPBOARD_BYTES: usize = OWNER_TYPE_TEXT_CHUNK_MAX_BYTES;
-    #[cfg(target_os = "linux")]
     pub const CLIPBOARD_DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+    pub const CLIPBOARD_POST_DELIVERY_QUIET: Duration = Duration::from_millis(100);
+    pub const CLIPBOARD_POST_DELIVERY_MAX: Duration = Duration::from_secs(1);
     #[cfg(target_os = "linux")]
     pub const CLIPBOARD_POLL_SLICE: Duration = Duration::from_millis(5);
 
@@ -373,6 +373,88 @@ pub(super) mod clipboard {
         } else {
             SelectionAction::Refuse
         }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WaitDecision {
+        Continue,
+        Delivered,
+        TimedOut,
+    }
+
+    /// Tracks the X11 CLIPBOARD paste handshake lifecycle.
+    ///
+    /// Before the first text target reply (`UTF8_STRING`/`STRING`/`TEXT`), the
+    /// handshake waits up to `CLIPBOARD_DELIVERY_TIMEOUT`. After a text target
+    /// is served, it remains owner through a brief quiescence window
+    /// (`CLIPBOARD_POST_DELIVERY_QUIET` with no further `SelectionRequest`s,
+    /// capped at `CLIPBOARD_POST_DELIVERY_MAX`) so requestors such as Chromium
+    /// Blink can finish trailing `TARGETS` probes before committing the paste.
+    #[derive(Debug, Clone, Copy)]
+    pub struct ClipboardWaitState {
+        deadline: Instant,
+        delivered_at: Option<Instant>,
+        last_request_at: Option<Instant>,
+    }
+
+    impl ClipboardWaitState {
+        pub fn new(started_at: Instant) -> Self {
+            Self {
+                deadline: started_at + CLIPBOARD_DELIVERY_TIMEOUT,
+                delivered_at: None,
+                last_request_at: None,
+            }
+        }
+
+        pub fn has_delivered(&self) -> bool {
+            self.delivered_at.is_some()
+        }
+
+        pub fn note_request(&mut self, at: Instant) {
+            self.last_request_at = Some(at);
+        }
+
+        pub fn note_text_delivered(&mut self, at: Instant) {
+            self.delivered_at.get_or_insert(at);
+            self.last_request_at = Some(at);
+        }
+
+        pub fn poll(&self, now: Instant) -> WaitDecision {
+            if let Some(delivered_at) = self.delivered_at {
+                let quiet_since = self.last_request_at.unwrap_or(delivered_at);
+                if now.saturating_duration_since(quiet_since) >= CLIPBOARD_POST_DELIVERY_QUIET
+                    || now.saturating_duration_since(delivered_at) >= CLIPBOARD_POST_DELIVERY_MAX
+                {
+                    return WaitDecision::Delivered;
+                }
+                return WaitDecision::Continue;
+            }
+            if now >= self.deadline {
+                WaitDecision::TimedOut
+            } else {
+                WaitDecision::Continue
+            }
+        }
+    }
+
+    /// Sanitize an X11 atom name for metadata-only warning logs: printable ASCII
+    /// up to 64 bytes, replacing non-printable bytes with `?`.
+    pub fn sanitize_atom_name(bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return "<empty>".to_owned();
+        }
+        let mut out = String::with_capacity(bytes.len().min(64));
+        for &b in bytes.iter().take(64) {
+            if (0x20..=0x7e).contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push('?');
+            }
+        }
+        if bytes.len() > 64 {
+            out.push_str("...");
+        }
+        out
     }
 }
 
@@ -1307,6 +1389,69 @@ mod tests {
         assert_eq!(
             check_payload_size(&vec![b'x'; MAX_CLIPBOARD_BYTES + 1]),
             Err(DesktopInputFailure::TextLimitExceeded)
+        );
+    }
+
+    #[test]
+    fn clipboard_wait_state_serves_trailing_targets_and_bounds_quiescence() {
+        use super::clipboard::{
+            CLIPBOARD_DELIVERY_TIMEOUT, CLIPBOARD_POST_DELIVERY_MAX, CLIPBOARD_POST_DELIVERY_QUIET,
+            ClipboardWaitState, WaitDecision, sanitize_atom_name,
+        };
+
+        let t0 = Instant::now();
+        let mut wait = ClipboardWaitState::new(t0);
+        assert!(!wait.has_delivered());
+        assert_eq!(wait.poll(t0), WaitDecision::Continue);
+
+        // Non-text TARGETS probes never mark delivery; deadline still expires.
+        wait.note_request(t0 + Duration::from_millis(50));
+        assert!(!wait.has_delivered());
+        assert_eq!(
+            wait.poll(t0 + CLIPBOARD_DELIVERY_TIMEOUT - Duration::from_millis(1)),
+            WaitDecision::Continue
+        );
+        assert_eq!(
+            wait.poll(t0 + CLIPBOARD_DELIVERY_TIMEOUT),
+            WaitDecision::TimedOut
+        );
+
+        // Once text is delivered, stay alive through trailing TARGETS probes and
+        // complete once CLIPBOARD_POST_DELIVERY_QUIET elapses with no new request.
+        let mut delivered = ClipboardWaitState::new(t0);
+        let t_text = t0 + Duration::from_millis(1_800);
+        delivered.note_text_delivered(t_text);
+        assert!(delivered.has_delivered());
+        assert_eq!(delivered.poll(t_text), WaitDecision::Continue);
+        let t_trailing = t_text + Duration::from_millis(40);
+        delivered.note_request(t_trailing);
+        assert_eq!(
+            delivered.poll(t_trailing + CLIPBOARD_POST_DELIVERY_QUIET - Duration::from_millis(1)),
+            WaitDecision::Continue
+        );
+        assert_eq!(
+            delivered.poll(t_trailing + CLIPBOARD_POST_DELIVERY_QUIET),
+            WaitDecision::Delivered
+        );
+
+        // Continuous trailing requests cannot extend post-delivery settle past the cap.
+        let mut capped = ClipboardWaitState::new(t0);
+        capped.note_text_delivered(t_text);
+        let t_near_cap = t_text + CLIPBOARD_POST_DELIVERY_MAX - Duration::from_millis(10);
+        capped.note_request(t_near_cap);
+        assert_eq!(capped.poll(t_near_cap), WaitDecision::Continue);
+        assert_eq!(
+            capped.poll(t_text + CLIPBOARD_POST_DELIVERY_MAX),
+            WaitDecision::Delivered
+        );
+
+        // Atom name sanitization keeps printable ASCII and bounds length.
+        assert_eq!(sanitize_atom_name(b"text/html"), "text/html");
+        assert_eq!(sanitize_atom_name(b""), "<empty>");
+        assert_eq!(sanitize_atom_name(b"BAD\n\x00\xffATOM"), "BAD???ATOM");
+        assert_eq!(
+            sanitize_atom_name(&[b'A'; 70]),
+            format!("{}...", "A".repeat(64))
         );
     }
 }

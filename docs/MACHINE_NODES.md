@@ -771,13 +771,15 @@ logging to a website and then hand back the control to nyxbot".
     keyboard map; if any character is unmapped (such as CJK, emoji, or accented
     characters), the node inserts the whole chunk (`<= 8,192` bytes) through a
     dedicated X11 `CLIPBOARD` selection connection (`TARGETS`, `UTF8_STRING`,
-    `STRING`, `TEXT`), sends `Ctrl+V` with guaranteed `Control` release, waits
-    up to 10 seconds while polling controller authority until a text target is
-    delivered, then releases clipboard ownership and destroys the temporary
-    selection window so pasted bytes are not retained in the remote clipboard.
-    On timeout or clipboard refusal, ownership is released without falling back
-    to keystroke typing, and the node emits an `input_error` with reason
-    `paste_not_accepted`.
+    `STRING`, `TEXT`), sends `Shift+Insert` with guaranteed `Shift` release,
+    waits up to 10 seconds while polling controller authority for a text target
+    request and a brief post-delivery quiescence window (100 ms idle, capped at
+    1 s) so follow-up target probes complete, then releases clipboard ownership
+    and destroys the temporary selection window so pasted bytes are not retained
+    in the remote clipboard. On timeout or clipboard refusal, ownership is
+    released without falling back to keystroke typing, the node logs a
+    metadata-only warning for the failing stage without logging text, and it
+    emits an `input_error` with reason `paste_not_accepted`.
   - Capture runs at 30 Hz with changed 64-pixel tile detection, merging dirty
     tiles into a JPEG rectangle. Idle screens send no frames. Each rectangle
     identifies its base sequence; missed frames request a fresh complete frame.

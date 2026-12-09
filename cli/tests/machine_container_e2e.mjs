@@ -298,7 +298,9 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
       x:Math.round(screenX+uiX+box.left+box.width/2),
       y:Math.round(screenY+uiY+box.top+box.height/2),
       submit_x:Math.round(screenX+uiX+btn.left+btn.width/2),
-      submit_y:Math.round(screenY+uiY+btn.top+btn.height/2)
+      submit_y:Math.round(screenY+uiY+btn.top+btn.height/2),
+      blur_x:Math.round(screenX+uiX+box.right+80),
+      blur_y:Math.round(screenY+uiY+box.top+40)
      }));
     }
     window.addEventListener('load',emitReady);
@@ -1113,28 +1115,73 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  assert.equal((await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:true,revision:11})).controller,'owner');
  sendOwnerBinary(11,'click',{x:Number(pasteReady.x),y:Number(pasteReady.y),button:'left',count:1});
  await waitFor(()=>siteEvents.slice(pasteBefore).some(e=>e.paste==='focused'),'owner-paste textarea focused',15000);
+ const pasteInputErrors=since=>frames.slice(since).flatMap(f=>{
+  if(f.kind!==11||f.session!==session.replaceAll('-','')||!f.payload)return [];
+  try{
+   const msg=JSON.parse(f.payload);
+   return msg.event==='input_error'?[msg]:[];
+  }catch{return [];}
+ });
+ const pasteErrorsStart=frames.length;
  // Send all chunks back-to-back without sleeping to verify strict ordered FIFO execution.
  for(const chunk of pasteChunks)sendOwnerBinary(11,'type_text',{text:chunk});
  sendOwnerBinary(11,'click',{x:Number(pasteReady.submit_x),y:Number(pasteReady.submit_y),button:'left',count:1});
- await waitFor(()=>pastePosts.length>pastePostsBefore,'owner-paste submission received',45000);
+ try{
+  await waitFor(()=>pastePosts.length>pastePostsBefore,'owner-paste submission received',45000);
+ }catch(error){
+  const inputErrors=pasteInputErrors(pasteErrorsStart);
+  console.error('Owner-paste submission timeout input_error frames:',JSON.stringify(inputErrors));
+  throw new Error(`${error.message}; input_errors=${JSON.stringify(inputErrors)}`);
+ }
  {
   const got=String(pastePosts.at(-1));
   if(got!==pastePayload){
+   const inputErrors=pasteInputErrors(pasteErrorsStart);
+   console.error('Owner-paste mismatch input_error frames:',JSON.stringify(inputErrors));
    let i=0;
    while(i<Math.min(got.length,pastePayload.length)&&got[i]===pastePayload[i])i++;
    const around=text=>JSON.stringify(text.slice(Math.max(0,i-40),i+40));
-   assert.fail(`remote textarea must receive full multi-chunk paste verbatim: got ${got.length} chars, expected ${pastePayload.length}; first difference at ${i}: got ${around(got)} expected ${around(pastePayload)}`);
+   assert.fail(`remote textarea must receive full multi-chunk paste verbatim: got ${got.length} chars, expected ${pastePayload.length}; first difference at ${i}: got ${around(got)} expected ${around(pastePayload)}; input_errors=${JSON.stringify(inputErrors)}`);
   }
  }
- // Short single non-ASCII owner `type_text` (IME-commit style) into the same textarea.
- const shortPostsBefore=pastePosts.length;
+ // Short single non-ASCII owner `type_text` (QA #3443 mixed CJK+ASCII note, 35 UTF-8 bytes)
+ // into the same textarea: verify exact UTF-8 bytes arrive verbatim.
+ const shortNonAscii='已签收 TKT-344301-final-approved';
+ assert.equal(Buffer.byteLength(shortNonAscii,'utf8'),35);
+ const shortPostsBefore=pastePosts.length,shortErrorsStart=frames.length;
  sendOwnerBinary(11,'click',{x:Number(pasteReady.x),y:Number(pasteReady.y),button:'left',count:1});
  sendOwnerBinary(11,'hotkey',{keys:['CTRL','A']});
  sendOwnerBinary(11,'press_key',{key:'BACKSPACE'});
- sendOwnerBinary(11,'type_text',{text:'交接'});
+ sendOwnerBinary(11,'type_text',{text:shortNonAscii});
  sendOwnerBinary(11,'click',{x:Number(pasteReady.submit_x),y:Number(pasteReady.submit_y),button:'left',count:1});
- await waitFor(()=>pastePosts.length>shortPostsBefore,'owner short non-ASCII type_text submission received',15000);
- assert.equal(pastePosts.at(-1),'交接','remote textarea must receive short non-ASCII type_text verbatim');
+ try{
+  await waitFor(()=>pastePosts.length>shortPostsBefore,'owner short non-ASCII type_text submission received',15000);
+ }catch(error){
+  const inputErrors=pasteInputErrors(shortErrorsStart);
+  console.error('Owner short non-ASCII type_text timeout input_error frames:',JSON.stringify(inputErrors));
+  throw new Error(`${error.message}; input_errors=${JSON.stringify(inputErrors)}`);
+ }
+ {
+  const gotShort=String(pastePosts.at(-1));
+  if(gotShort!==shortNonAscii||Buffer.compare(Buffer.from(gotShort,'utf8'),Buffer.from(shortNonAscii,'utf8'))!==0){
+   const inputErrors=pasteInputErrors(shortErrorsStart);
+   console.error('Owner short non-ASCII type_text mismatch input_error frames:',JSON.stringify(inputErrors));
+   assert.fail(`remote textarea must receive short non-ASCII type_text verbatim: got ${JSON.stringify(gotShort)} (${Buffer.byteLength(gotShort,'utf8')} bytes) expected ${JSON.stringify(shortNonAscii)} (${Buffer.byteLength(shortNonAscii,'utf8')} bytes); input_errors=${JSON.stringify(inputErrors)}`);
+  }
+ }
+ // Unfocused non-ASCII paste must not silently succeed: Chromium never requests
+ // CLIPBOARD text when no editable field is focused, so the node must emit
+ // paste_not_accepted, log a metadata-only deadline_expired warning, and never
+ // fall back to typing.
+ const unfocusedText='未聚焦文本-UNFOCUSED-3443';
+ const notAcceptedBefore=frames.length,unfocusedPostsBefore=pastePosts.length;
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.blur_x),y:Number(pasteReady.blur_y),button:'left',count:1});
+ sendOwnerBinary(11,'type_text',{text:unfocusedText});
+ await waitFor(()=>pasteInputErrors(notAcceptedBefore).some(msg=>msg.tool===''&&msg.input_tool==='type_text'&&msg.reason==='paste_not_accepted'),'unfocused non-ASCII paste emits paste_not_accepted',20000);
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.submit_x),y:Number(pasteReady.submit_y),button:'left',count:1});
+ await waitFor(()=>pastePosts.length>unfocusedPostsBefore,'post-refusal textarea check submission received',15000);
+ assert.equal(pastePosts.at(-1),shortNonAscii,'refused clipboard paste must not fall back to typing into the textarea');
+ assert(output.join('').includes('deadline_expired'),'node must log metadata-only deadline_expired warning on unaccepted paste');
  const errorsBefore=frames.length;
  sendOwnerBinary(11,'type_text',{text:'z'.repeat(8193)});
  await waitFor(()=>frames.slice(errorsBefore).some(f=>{
@@ -1145,8 +1192,10 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
   }catch{return false;}
  }),'over-limit type_text refusal emitted on desktop activity stream',15000);
  assert.equal((await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:12})).controller,'agent');
- assert(!output.join('').includes(pasteMarker),'node logs must not contain owner-pasted text');
- console.log(`Owner long paste (${pastePayload.length} chars / ${Buffer.byteLength(pastePayload,'utf8')} UTF-8 bytes across ${pasteChunks.length} binary chunks + refusal notice): passed`);
+ for(const secretText of [pasteMarker,'已签收','TKT-344301','未聚焦文本','UNFOCUSED-3443']){
+  assert(!output.join('').includes(secretText),`node logs must not contain owner-pasted text (${secretText})`);
+ }
+ console.log(`Owner long paste (${pastePayload.length} chars / ${Buffer.byteLength(pastePayload,'utf8')} UTF-8 bytes across ${pasteChunks.length} binary chunks + short 35-byte CJK + unfocused paste_not_accepted + over-limit refusal): passed`);
  // Enroll only after the legacy regression matrix: v1 remains functional until
  // an explicit restricted assignment is installed, then cannot widen it.
  assert(profile.authority_versions.includes(2));
