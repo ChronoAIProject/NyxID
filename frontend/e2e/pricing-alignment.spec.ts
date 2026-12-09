@@ -4,8 +4,6 @@ import { mockDashboard } from "./managed-onboarding-fixtures";
 import {
   paidServiceBilling,
   pricingModel,
-  runtimeBilling,
-  runtimeRate,
 } from "../src/test/pricing-alignment-fixture";
 
 test.afterEach(async ({ page }, info) => {
@@ -238,17 +236,6 @@ async function fixtures(
       ],
     }),
   );
-  await page.route("**/api/v1/admin/billing/runtime", (route) =>
-    route.fulfill({ json: runtimeBilling }),
-  );
-  await page.route("**/api/v1/admin/billing/runtime/rates", (route) =>
-    route.fulfill({ json: runtimeRate }),
-  );
-  await page.route("**/api/v1/admin/billing/runtime/rates/*/resync", (route) =>
-    route.fulfill({
-      json: { rate_version: runtimeRate.rate_version, synced: false },
-    }),
-  );
   await page.route("**/api/v1/admin/billing/fx-rates", (route) =>
     route.fulfill({
       json: [
@@ -321,7 +308,7 @@ test("Platform Models makes NyxBot costs and component units discoverable", asyn
   ).toHaveAttribute("href", "/models");
 });
 
-test("admin billing shows Services, CMA, runtime management and SGD rates", async ({
+test("admin billing shows Services, CMA and SGD rates", async ({
   page,
 }) => {
   await fixtures(page);
@@ -334,24 +321,10 @@ test("admin billing shows Services, CMA, runtime management and SGD rates", asyn
   await expect(
     page.getByText("CMA Sandbox rates", { exact: true }),
   ).toBeVisible();
-  await expect(
-    page.getByText("0.000040 credits / machine running second"),
-  ).toBeVisible();
-  await expect(
-    page.getByLabel("Approved credits per running second"),
-  ).toHaveAttribute("readonly", "");
-  await page
-    .getByRole("button", { name: "Stage approved runtime rate" })
-    .click();
-  await expect(page.getByText(/Runtime rate staged\./)).toBeVisible();
-  await page.getByRole("button", { name: "Resync", exact: true }).click();
-  await expect(
-    page.getByText(/Runtime rate is not synchronized/),
-  ).toBeVisible();
   await expect(page.getByText(/1 USD = 1\.234567890001 SGD/)).toBeVisible();
 });
 
-test("operator can inspect runtime history without write controls or FX requests", async ({
+test("operator can inspect CMA rates without write controls or FX requests", async ({
   page,
 }) => {
   await fixtures(page, "operator");
@@ -362,11 +335,11 @@ test("operator can inspect runtime history without write controls or FX requests
   });
   await page.goto("/admin/billing?tab=settings");
   await expect(
-    page.getByText("0.000040 credits / machine running second"),
+    page.getByText("CMA Sandbox rates", { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", {
-      name: /Stage approved|Retire runtime|Publish rate version/,
+      name: /Publish rate version/,
     }),
   ).toHaveCount(0);
   expect(fxRequests).toEqual([]);

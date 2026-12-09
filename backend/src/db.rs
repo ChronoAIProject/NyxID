@@ -411,6 +411,49 @@ pub(crate) async fn ensure_lark_base_write_indexes(
     Ok(())
 }
 
+/// Retain only the minimal indexes for historical hosted-machine collections
+/// still queried by erasure, account export, or billing plan/reconcile reads.
+async fn ensure_retained_remote_machine_indexes(
+    db: &Database,
+) -> Result<(), mongodb::error::Error> {
+    db.collection::<Document>("managed_machines")
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"owner_id": 1, "resource_state": 1})
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(crate::models::machine_runtime_billing::RATE_COLLECTION)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"lago_metric_code": 1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(crate::models::machine_free_slot::COLLECTION_NAME)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"machine_id": 1})
+                .options(
+                    IndexOptions::builder()
+                        .unique(true)
+                        .partial_filter_expression(doc! {"machine_id": {"$type": "string"}})
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>("machine_orphan_inventory")
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"state": 1, "created_at": 1, "_id": 1})
+                .build(),
+        )
+        .await?;
+    Ok(())
+}
+
 async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
     Box::pin(schema::ensure_assistant_execution_indexes(db)).await?;
 
@@ -498,12 +541,7 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
     Box::pin(crate::services::machine_access_service::ensure_indexes(db))
         .await
         .map_err(|_| mongodb::error::Error::custom("Machine authority index migration failed"))?;
-    crate::services::remote_machine_service::ensure_indexes(db).await?;
-    crate::services::remote_machine_events::ensure_indexes(db).await?;
-    crate::services::remote_machine_bootstrap::ensure_indexes(db).await?;
-    crate::services::billing::machine_runtime::ensure_indexes(db)
-        .await
-        .map_err(|error| mongodb::error::Error::custom(error.to_string()))?;
+    ensure_retained_remote_machine_indexes(db).await?;
     crate::services::billing::sandbox_runtime::ensure_indexes(db)
         .await
         .map_err(|_| mongodb::error::Error::custom("Sandbox billing index migration failed"))?;

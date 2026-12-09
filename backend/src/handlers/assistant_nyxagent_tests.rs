@@ -3085,6 +3085,7 @@ async fn approval_wait_2705_history_surfaces_every_linked_proxy_card() {
         activity_outcome: None,
         activity_execution: None,
         execution_proposal: None,
+        supervisor_write: None,
         assistant_group: None,
         id: uuid::Uuid::new_v4().to_string(),
         user_id: OWNER.to_string(),
@@ -3234,6 +3235,7 @@ async fn history_returns_plain_language_presentation_for_sheets_approval() {
         activity_outcome: None,
         activity_execution: None,
         execution_proposal: None,
+        supervisor_write: None,
         assistant_group: None,
         id: uuid::Uuid::new_v4().to_string(),
         user_id: OWNER.to_string(),
@@ -5762,7 +5764,7 @@ async fn proxy_model_billing_refusals_settle_with_specific_code_and_original_ups
             &model.id,
             "v1/responses",
             request,
-            vec![],
+            vec![].into(),
             &mut String::new(),
         ))
         .await

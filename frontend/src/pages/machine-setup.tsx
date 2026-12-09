@@ -2,9 +2,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { isEligibleMachineSpecialist } from "@/lib/machine-agent-eligibility";
 import { useAuthStore } from "@/stores/auth-store";
-import { useRemoteMachineAdmission } from "@/hooks/use-remote-machine-admission";
 import { Label, FieldHelp } from "@/components/ui/label";
-import { RemoteMachineCreate } from "@/components/machines/remote-machine-create";
 import { MachineSeparationSupport } from "@/components/shared/machine-isolation";
 import { useVerifiedUpdaterImage } from "@/hooks/use-machines";
 import { useEffect, useRef, useState } from "react";
@@ -28,7 +26,6 @@ import {
 } from "@/components/ui/grouped-fields";
 import { GroupedDialogActions } from "@/components/ui/grouped-form";
 import { GroupedPage, GroupedDecisionDraft } from "@/components/ui/grouped-dialog";
-import { useGroupedDraftGuard } from "@/lib/grouped-drafts";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -95,22 +92,17 @@ export function MachineSetupPage() {
 
 function MachineSetupContent() {
   useUiTranslation();
-  const guard = useGroupedDraftGuard();
   const search = useSearch({ strict: false }) as {
     setup?: string;
-    where?: "hosted" | MachineChoices["where"];
+    where?: MachineChoices["where"];
   };
   const navigate = useNavigate();
-  const remoteAdmission = useRemoteMachineAdmission();
   const initialSelfHostedWhere: MachineChoices["where"] | undefined =
     search.where === "this_computer" ||
     search.where === "vm" ||
     search.where === "docker"
       ? search.where
       : undefined;
-  const [hosted, setHosted] = useState(
-    !search.setup && !initialSelfHostedWhere,
-  );
   const [id, setId] = useState(search.setup);
   const setup = useMachineSetup(id);
   const create = useCreateMachineSetup();
@@ -225,45 +217,23 @@ function MachineSetupContent() {
         description={translateUi("Choose where the machine runs.")}
       />
       <Tabs
-        value={hosted ? "hosted" : where}
-        onValueChange={async (value) => {
-          if (
-            (value === "hosted") !== Boolean(hosted) &&
-            guard &&
-            !(await guard.confirmDiscard())
-          )
-            return;
-          setHosted(value === "hosted");
-          if (value === "hosted") {
-            const resetBaseline: MachineChoices = {
-              ...baseline.current,
-              where: initialSelfHostedWhere ?? "this_computer",
-            };
-            baseline.current = resetBaseline;
-            form.reset(resetBaseline);
-            setError(undefined);
-          } else {
-            const wasDirty = form.formState.isDirty;
-            const nextBaseline: MachineChoices = {
-              ...baseline.current,
-              where: value as MachineChoices["where"],
-            };
-            baseline.current = nextBaseline;
-            form.reset(nextBaseline, {
-              keepDirtyValues: true,
-              keepDirty: wasDirty,
-              keepErrors: true,
-              keepTouched: true,
-            });
-          }
+        value={where}
+        onValueChange={(value) => {
+          const wasDirty = form.formState.isDirty;
+          const nextBaseline: MachineChoices = {
+            ...baseline.current,
+            where: value as MachineChoices["where"],
+          };
+          baseline.current = nextBaseline;
+          form.reset(nextBaseline, {
+            keepDirtyValues: true,
+            keepDirty: wasDirty,
+            keepErrors: true,
+            keepTouched: true,
+          });
         }}
       >
         <TabsList aria-label={translateUi("Choose where the machine runs.")}>
-          <TabsTrigger
-            value="hosted"
-            disabled={locked}
-            className="px-2 sm:px-3"
-          >{translateUi("Managed by NyxID")}</TabsTrigger>
           <TabsTrigger
             value="this_computer"
             disabled={locked}
@@ -278,30 +248,15 @@ function MachineSetupContent() {
         </TabsList>
       </Tabs>
       <div className="space-y-1">
-        {!hosted && <h2 className="type-card-title">{organizationOwned ? translateUi("Organization connection") : translateUi("Personal connection")}</h2>}
-        <p className="text-14 text-muted-foreground">{hosted
-          ? remoteAdmission
-            ? translateUi("NyxID creates and runs this machine for you. Review the workspace and billing terms below.")
-            : translateUi("NyxID creates and runs this machine for you.")
-          : {
-              this_computer: translateUi("Connect this computer by running the setup command on it."),
-              vm: translateUi("Connect a VM you already manage by running the setup command inside it."),
-              docker: translateUi("Run the setup command on your Docker host to start a machine container."),
-            }[where]}</p>
+        <h2 className="type-card-title">{organizationOwned ? translateUi("Organization connection") : translateUi("Personal connection")}</h2>
+        <p className="text-14 text-muted-foreground">{{
+          this_computer: translateUi("Connect this computer by running the setup command on it."),
+          vm: translateUi("Connect a VM you already manage by running the setup command inside it."),
+          docker: translateUi("Run the setup command on your Docker host to start a machine container."),
+        }[where]}</p>
       </div>
-      {!hosted && <SetupSafety docker={where === "docker"} />}
-      {hosted ? (
-        <RemoteMachineCreate
-          onCancel={() => void navigate({ to: "/assistant/machines" })}
-          onCreated={(machineId, operationId) =>
-            void navigate({
-              to: "/assistant/machines",
-              search: { machine: machineId, operation: operationId },
-            })
-          }
-        />
-      ) : (
-        <Form {...form}>
+      <SetupSafety docker={where === "docker"} />
+      <Form {...form}>
           <form onSubmit={form.handleSubmit(submit)} className="space-y-6">
             <GroupedList title={translateUi("Machine")}>
               <FormField
@@ -499,8 +454,7 @@ function MachineSetupContent() {
             )}
           </form>
         </Form>
-      )}
-      {!hosted && command ? (
+      {command ? (
         <GroupedList
           title={translateUi("Run on your machine")}
           footer={translateUi("Single-use command, shown only here. Do not paste it into chat. It expires in 15 minutes.")}

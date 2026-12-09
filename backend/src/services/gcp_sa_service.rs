@@ -1068,3 +1068,41 @@ mod tests {
         assert!(stored.error_message.is_some());
     }
 }
+
+#[cfg(test)]
+mod guarded_secret_1955_tests {
+    use super::*;
+    #[tokio::test]
+    async fn mint_diagnostics_redact_submitted_private_key_through_http_errors() {
+        let dummy = "nyx1955-dummy-gcp-key";
+        let raw = serde_json::json!({"client_email":"test@example.test","private_key":[dummy]})
+            .to_string();
+        let error = token_request(&raw, DEFAULT_GCP_SA_SCOPE).unwrap_err();
+        assert!(!format!("{error} {error:?}").contains(dummy));
+        let value = MintedToken {
+            access_token: dummy.into(),
+            expires_in_secs: 900,
+        };
+        assert!(!format!("{value:?}").contains(dummy));
+        let db = crate::test_utils::connect_test_database("nyx1955_mint_invalid")
+            .await
+            .unwrap();
+        let keys = crate::test_utils::test_encryption_keys();
+        let error = mint_for_install(
+            &db,
+            &keys,
+            "owner",
+            "owner",
+            "service",
+            &raw,
+            DEFAULT_GCP_SA_SCOPE,
+        )
+        .await
+        .unwrap_err();
+        crate::api_docs::secret_trait_tests::assert_error_redacted(error, dummy).await;
+        db.drop().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(MintedToken, std::fmt::Display);

@@ -31,3 +31,12 @@ impl From<serde_json::Error> for CloudAuthError {
         CloudAuthError::InvalidCredential("malformed_json")
     }
 }
+
+#[cfg(test)]
+#[test]
+fn credential_parse_error_display_and_debug_redact_submitted_material() {
+    let dummy = "nyx1955-dummy-cloud-auth";
+    let raw=serde_json::json!({"access_key_id":"test","secret_access_key":[dummy],"region":"r","service":"s"}).to_string();
+    let error = crate::aws_sigv4::AwsCredentials::from_json(&raw).unwrap_err();
+    assert!(!format!("{error} {error:?}").contains(dummy));
+}

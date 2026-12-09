@@ -6323,13 +6323,7 @@ async fn sheets_put_requires_one_action_card_then_one_service_approval() {
         .await;
     sheets_connection(&f, &server.uri()).await;
     set_access_mode(&f, crate::models::assistant_settings::AccessMode::Nyxmode).await;
-    db.collection::<bson::Document>(crate::models::notification_channel::COLLECTION_NAME)
-        .update_one(
-            doc! {"user_id": &f.owner},
-            doc! {"$unset": {"approval_required": ""}},
-        )
-        .await
-        .unwrap();
+    crate::test_utils::set_test_writes_only_approval(db, &f.owner).await;
     flags::mutate(
         db,
         feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,

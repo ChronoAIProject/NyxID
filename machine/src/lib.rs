@@ -2,12 +2,10 @@
 
 pub mod authority;
 pub mod binary;
-pub mod bootstrap;
 pub mod config;
 pub mod context;
 pub mod desktop;
 pub mod gateway;
-pub mod managed;
 pub mod signing;
 pub mod text;
 pub mod update;

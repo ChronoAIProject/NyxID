@@ -335,15 +335,7 @@ async fn fixture_with_model(
     )
     .await
     .unwrap();
-    assert!(
-        crate::services::approval_service::user_requires_approval(
-            &state.db,
-            &owner,
-            &crate::models::service_approval_config::ApprovalVerb::Write
-        )
-        .await
-        .unwrap()
-    );
+    crate::test_utils::set_test_writes_only_approval(&state.db, &owner).await;
     let mut b = binding(profile, &owner);
     let auth = if profile == Profile::ElevenlabsCustomLlm {
         "header"
@@ -1652,6 +1644,7 @@ async fn admitted_funded_call_settles_frozen_usage_once_after_price_and_credenti
         wallet_id: wallet.id.clone(),
         total_reserved_credits: hold,
         layers: vec![LayerReservation {
+            country_tax_required: false,
             metric: BillingMetric::VoiceSeconds,
             lago_metric_code: ctx.platform_lago_metric_code.clone(),
             layer: BillingLayer::Platform,

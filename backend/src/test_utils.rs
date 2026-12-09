@@ -244,6 +244,30 @@ pub(crate) async fn connect_test_database(prefix: &str) -> Option<mongodb::Datab
     Some(db)
 }
 
+/// Store an explicit Writes only preference. The production default (nothing
+/// stored) is Off, so fixtures that need write approval opt in here.
+pub(crate) async fn set_test_writes_only_approval(db: &mongodb::Database, user_id: &str) {
+    let channel = crate::services::notification_service::get_or_create_channel(db, user_id)
+        .await
+        .expect("create explicit fixture approval preference");
+    db.collection::<mongodb::bson::Document>(crate::models::notification_channel::COLLECTION_NAME)
+        .update_one(
+            mongodb::bson::doc! { "_id": &channel.id },
+            mongodb::bson::doc! {
+                "$set": { "approval_writes_only": true },
+                "$unset": { "approval_required": "" },
+            },
+        )
+        .await
+        .expect("store fixture Writes only preference");
+    assert_eq!(
+        crate::services::approval_service::user_approval_mode(db, user_id)
+            .await
+            .expect("read effective fixture approval preference"),
+        crate::services::approval_policy::GlobalApprovalMode::WritesOnly,
+    );
+}
+
 /// Explicit actor preference for fixtures exercising execution independently
 /// of generic approval. Database/user constructors keep the production default;
 /// callers opt in at the request setup and per-service required policies still
@@ -2000,6 +2024,7 @@ pub(crate) fn test_app_config() -> AppConfig {
         admin_mfa_enforcement: Default::default(),
         auth_verification_legacy_cutoff_at: None,
         internal_bind_addr: "127.0.0.1:3002".to_string(),
+        metrics_bind_addr: None,
         internal_advertise_url: "http://127.0.0.1:3002".to_string(),
         internal_dispatch_hmac_key: None,
         internal_auth_max_skew_secs: 30,
@@ -2059,6 +2084,8 @@ pub(crate) fn test_app_config() -> AppConfig {
         billing_enabled: false,
         billing_allocations_enabled: false,
         billing_stripe_purchases: None,
+        billing_stripe_checkout_buyer_details: false,
+        billing_country_tax: Default::default(),
         lago_api_url: None,
         lago_wallet_transfer_v1: false,
         lago_api_key: None,
@@ -2270,7 +2297,6 @@ pub(crate) fn test_app_state_with_config(db: mongodb::Database, config: AppConfi
         refusal_throttle: Arc::new(crate::mw::refusal_throttle::RefusalThrottle::default()),
         shutdown: crate::services::shutdown::Runtime::default(),
         crash_reports: Arc::new(Default::default()),
-        local_machine_platform: None,
         db: db.clone(),
         config: config.clone(),
         jwt_keys,
@@ -2291,9 +2317,6 @@ pub(crate) fn test_app_state_with_config(db: mongodb::Database, config: AppConfi
         ),
         developer_webhook_dispatcher,
         encryption_keys,
-        managed_bootstrap_verifier: Arc::new(
-            crate::services::remote_machine_bootstrap::UnavailableBootstrapTicketVerifier,
-        ),
         node_ws_manager,
         replica_identity,
         node_dispatch,
@@ -3134,13 +3157,6 @@ pub async fn scoped_specialist_auth(
     crate::mw::auth::api_key_auth_user(&state.db, &key, None, None, None)
         .await
         .unwrap()
-}
-
-/// Replaces unavailable local platform I/O configuration only. All owner auth,
-/// quote, funding, lifecycle, source fences and outbox code remains production.
-pub(crate) struct LocalMachinePlatform {
-    pub profile: crate::models::remote_machine::MachineProfileSpec,
-    pub readiness: crate::services::remote_machine_manager::PlatformReadiness,
 }
 
 /// Construct and poll the large native lifecycle journey futures on a scoped
@@ -4316,3 +4332,6 @@ mod tests {
         }
     }
 }
+
+#[path = "live_browser_tests.rs"]
+pub(crate) mod live_browser;

@@ -58,6 +58,7 @@ export interface TelegramDisconnectResponse {
 }
 
 export interface ApprovalRequestItem {
+  readonly decision_destination?: "originating_owner_chat" | null;
   readonly grant_expiry_days?: number | null;
   readonly execution_proposal?: ExecutionProposal | null;
   readonly id: string;

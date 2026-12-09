@@ -62,8 +62,62 @@ pub struct StripeFinanceCorrection {
     pub acknowledged_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StripeCheckoutParamsVersion {
+    #[default]
+    Legacy,
+    BuyerDetailsV1,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StripeProfileCaptureState {
+    Pending,
+    Applied,
+    Skipped,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StripeProfileCaptureReason {
+    StaleProfileVersion,
+    AuthorityLost,
+    OwnerUnavailable,
+    InvalidField,
+    NoChange,
+    AmbiguousTaxId,
+    UenWithoutCompany,
+    LegacyOrder,
+    AttemptsExhausted,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct StripeProfileCapture {
+    pub state: StripeProfileCaptureState,
+    pub reason_code: Option<StripeProfileCaptureReason>,
+    pub attempts: u32,
+    #[serde(default, with = "crate::models::bson_datetime::optional")]
+    pub next_attempt_at: Option<DateTime<Utc>>,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StripeCustomerResyncStatus {
+    Pending,
+    Done,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 pub struct StripePurchase {
+    #[serde(default)]
+    pub checkout_params_version: StripeCheckoutParamsVersion,
+    #[serde(default)]
+    pub profile_version_at_checkout: Option<i64>,
+    #[serde(default)]
+    pub initiated_by_user_id: Option<String>,
+    #[serde(default)]
+    pub profile_capture: Option<StripeProfileCapture>,
+    #[serde(default)]
+    pub customer_resync: Option<StripeCustomerResyncStatus>,
     pub account_id: String,
     #[serde(default)]
     pub livemode: bool,
