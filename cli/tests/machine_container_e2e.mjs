@@ -278,6 +278,44 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
   if(req.url==='/ticket-form'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket form</title><form method="post" action="/ticket-form"><input name="note" aria-label="Ticket note" value="draft"><button type="submit">Record ticket</button></form>');return;}
   if(req.url==='/queue'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Shift queue</title><h1>Shift queue</h1><a href="/ticket">Open ticket 100</a><script>document.title="Shift queue ("+history.length+")";</script>');return;}
   if(req.url==='/ticket'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket 100</title><h1>Ticket 100</h1><script>document.title="Ticket 100 ("+history.length+")";</script>');return;}
+  if(req.url.startsWith('/kanban')){
+   const round=new URL(req.url,'http://fixture').searchParams.get('round')||'1';
+   res.setHeader('content-type','text/html');
+   res.end(`<!doctype html><title>Kanban fixture</title>
+   <style>body{margin:0;padding:30px;font:20px sans-serif;display:flex;gap:40px}section{width:320px;height:360px;border:2px solid #333;padding:20px;box-sizing:border-box}#card{width:240px;height:80px;background:#4a90e2;color:#fff;padding:16px}</style>
+   <section id="pending"><h2>Pending</h2><p id="card" draggable="true">Ticket 44</p></section>
+   <section id="assigned"><h2>Assigned</h2></section>
+   <script>
+    const round=${JSON.stringify(round)};
+    const send=data=>fetch('/event?'+new URLSearchParams({round,...data}));
+    const card=document.querySelector('#card'),assigned=document.querySelector('#assigned'),pending=document.querySelector('#pending');
+    card.addEventListener('pointerdown',e=>send({kanban:'pointerdown',x:Math.round(e.clientX),y:Math.round(e.clientY)}));
+    card.addEventListener('dragstart',e=>{e.dataTransfer.setData('text/plain',card.id);send({kanban:'dragstart',x:Math.round(e.clientX),y:Math.round(e.clientY)});});
+    card.addEventListener('dragend',e=>send({kanban:'dragend',x:Math.round(e.clientX),y:Math.round(e.clientY),parent:card.parentElement.id,pending:pending.querySelectorAll('#card').length,assigned:assigned.querySelectorAll('#card').length,title:document.title}));
+    assigned.addEventListener('dragenter',e=>send({kanban:'dragenter',x:Math.round(e.clientX),y:Math.round(e.clientY)}));
+    assigned.addEventListener('dragover',e=>e.preventDefault());
+    assigned.addEventListener('drop',e=>{
+     e.preventDefault();
+     const id=e.dataTransfer.getData('text/plain');
+     if(id)assigned.append(document.getElementById(id));
+     document.title='Ticket 44 assigned';
+     send({kanban:'drop',x:Math.round(e.clientX),y:Math.round(e.clientY),parent:card.parentElement.id});
+    });
+    window.addEventListener('load',()=>{
+     const uiX=(outerWidth-innerWidth)/2,uiY=outerHeight-innerHeight-uiX;
+     const cardRect=card.getBoundingClientRect(),assignedRect=assigned.getBoundingClientRect();
+     send({
+      kanban:'ready',
+      from_x:Math.round(screenX+uiX+cardRect.left+cardRect.width/2),
+      from_y:Math.round(screenY+uiY+cardRect.top+cardRect.height/2),
+      to_x:Math.round(screenX+uiX+assignedRect.left+assignedRect.width/2),
+      edge_x:Math.round(screenX+uiX+assignedRect.left+8),
+      to_y:Math.round(screenY+uiY+assignedRect.top+assignedRect.height/2)
+     });
+    });
+   </script>`);
+   return;
+  }
   if(req.url.startsWith('/event?')) {siteEvents.push(Object.fromEntries(new URL(req.url,'http://fixture').searchParams));res.end('ok');return;}
   if(req.url==='/trusted') {res.setHeader('content-type','text/html');res.end(`<!doctype html><title>Trusted interactions</title><style>body{padding:30px;font:20px sans-serif}button,a,input{display:block;margin:20px}</style>
    <button onclick="if(event.isTrusted && navigator.userActivation.isActive){window.open('/popup');fetch('/event?popup=trusted')}">Open popup</button>
@@ -810,6 +848,55 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  assert(performanceSamples[0].bytes_per_second<1024,'idle bandwidth should be near zero');
  assert(latencies[9]<=limits.inputMs,`input-to-frame p95 ${latencies[9]} ms exceeds ${limits.inputMs} ms`);
  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:4});
+ // Issue #3385: owner takeover HTML5 drag-and-drop on Linux XTest must deliver
+ // paced held motion events and settle on the target so Chromium fires
+ // dragenter/dragover/drop and moves the card, both on initial takeover (via
+ // the production binary Kind::Input frame path) and after hand-back + reopen.
+ for(const [round,takeRev,releaseRev,useBinary,durationMs,dropEdge] of [
+  ['1',5,6,true,420,false],
+  ['2',7,8,false,0,true]
+ ]){
+  const before=siteEvents.length;
+  const nav=await browser('navigate',{url:`${browserUrl}kanban?round=${round}`});
+  assert.equal(nav.status,'ok',`kanban round ${round} navigate: ${JSON.stringify(nav)}`);
+  await waitFor(()=>siteEvents.slice(before).some(e=>e.kanban==='ready'&&e.round===round),`kanban round ${round} ready`,15000);
+  const ready=siteEvents.slice(before).find(e=>e.kanban==='ready'&&e.round===round);
+  const dragArgs={
+   from_x:Number(ready.from_x),
+   from_y:Number(ready.from_y),
+   to_x:Number(dropEdge?ready.edge_x:ready.to_x),
+   to_y:Number(ready.to_y),
+   button:'left',
+   duration_ms:durationMs
+  };
+  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:true,revision:takeRev});
+  if(useBinary){
+   const signedInput=request('desktop_input',{display:'secure',session_id:session,context_id:null,viewer_id:'test-owner',revision:takeRev,tool:'drag',arguments:dragArgs});
+   const payload=Buffer.from(JSON.stringify(signedInput));
+   const packet=Buffer.alloc(30+payload.length);
+   packet.write('NYXM');packet[4]=2;packet[5]=0;
+   Buffer.from(session.replaceAll('-',''),'hex').copy(packet,6);
+   packet.writeBigUInt64BE(BigInt(takeRev),22);
+   payload.copy(packet,30);
+   socket.send(packet);
+  }else{
+   const dragged=await call('desktop_input',{session_id:session,viewer_id:'test-owner',revision:takeRev,tool:'drag',arguments:dragArgs});
+   assert.equal(dragged.accepted,true,`kanban round ${round} desktop_input: ${JSON.stringify(dragged)}`);
+  }
+  await waitFor(()=>siteEvents.slice(before).some(e=>e.kanban==='dragend'&&e.round===round),`kanban round ${round} dragend`,15000);
+  const roundEvents=siteEvents.slice(before).filter(e=>e.round===round&&e.kanban!=='ready');
+  const names=roundEvents.map(e=>e.kanban);
+  const end=roundEvents.find(e=>e.kanban==='dragend');
+  for(const expected of ['pointerdown','dragstart','dragenter','drop','dragend']){
+   assert(names.includes(expected),`kanban round ${round} missing ${expected}; got ${JSON.stringify(roundEvents)}`);
+  }
+  assert.equal(end.parent,'assigned',`kanban round ${round} card parent: ${JSON.stringify(roundEvents)}`);
+  assert.equal(end.pending,'0',`kanban round ${round} pending count: ${JSON.stringify(roundEvents)}`);
+  assert.equal(end.assigned,'1',`kanban round ${round} assigned count: ${JSON.stringify(roundEvents)}`);
+  assert.equal(end.title,'Ticket 44 assigned',`kanban round ${round} title: ${JSON.stringify(roundEvents)}`);
+  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:releaseRev});
+ }
+ console.log('Owner takeover HTML5 drag-and-drop (binary Kind::Input + re-takeover edge drop): passed');
  // Enroll only after the legacy regression matrix: v1 remains functional until
  // an explicit restricted assignment is installed, then cannot widen it.
  assert(profile.authority_versions.includes(2));

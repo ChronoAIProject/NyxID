@@ -149,7 +149,7 @@ impl Input {
     pub fn stop_when(&mut self, stopped: Option<tokio::sync::watch::Receiver<bool>>) {
         self.stopped = stopped;
     }
-    fn event(&self, kind: u8, detail: u8, x: i16, y: i16) -> Result<()> {
+    fn check_authority(&self) -> Result<()> {
         if self.stopped.as_ref().is_some_and(|s| *s.borrow()) {
             bail!("machine turn stopped");
         }
@@ -160,10 +160,17 @@ impl Input {
         {
             bail!("desktop controller changed");
         }
+        Ok(())
+    }
+    fn raw_event(&self, kind: u8, detail: u8, x: i16, y: i16) -> Result<()> {
         self.connection
             .xtest_fake_input(kind, detail, 0, self.root, x, y, 0)?
             .check()?;
         Ok(())
+    }
+    fn event(&self, kind: u8, detail: u8, x: i16, y: i16) -> Result<()> {
+        self.check_authority()?;
+        self.raw_event(kind, detail, x, y)
     }
     fn point(&self, args: &Value, x: &str, y: &str) -> Result<()> {
         let x = args[x].as_f64().context("missing pointer x")? as i16;
@@ -226,25 +233,37 @@ impl Input {
         self.authority = Some((control, revision));
         match tool {
             "move_cursor" => self.point(args, "x", "y")?,
-            "click" | "drag" => {
-                let button = match args["button"].as_str().unwrap_or("left") {
-                    "left" => 1,
-                    "middle" => 2,
-                    "right" => 3,
-                    _ => bail!("unsupported button"),
-                };
-                if tool == "drag" {
-                    self.point(args, "from_x", "from_y")?;
-                } else {
-                    self.point(args, "x", "y")?;
-                }
+            "click" => {
+                let button = super::drag::parse_button(args)?;
+                self.point(args, "x", "y")?;
                 for _ in 0..args["count"].as_u64().unwrap_or(1).clamp(1, 3) {
                     self.event(BUTTON_PRESS_EVENT, button, 0, 0)?;
-                    if tool == "drag" {
-                        self.point(args, "to_x", "to_y")?;
-                    }
                     self.event(BUTTON_RELEASE_EVENT, button, 0, 0)?;
                 }
+            }
+            "drag" => {
+                let plan = super::drag::DragPlan::from_args(args)?;
+                super::drag::execute_drag(
+                    &plan,
+                    || self.check_authority(),
+                    |action| match action {
+                        super::drag::DragAction::Move(x, y) => {
+                            self.raw_event(MOTION_NOTIFY_EVENT, 0, x, y)
+                        }
+                        super::drag::DragAction::Press(button) => {
+                            self.raw_event(BUTTON_PRESS_EVENT, button, 0, 0)
+                        }
+                        super::drag::DragAction::Release(button) => {
+                            let release = self.raw_event(BUTTON_RELEASE_EVENT, button, 0, 0);
+                            let _ = self.connection.flush();
+                            release
+                        }
+                        super::drag::DragAction::Sleep(delay) => {
+                            std::thread::sleep(delay);
+                            Ok(())
+                        }
+                    },
+                )?;
             }
             "scroll" => {
                 self.point(args, "x", "y")?;
