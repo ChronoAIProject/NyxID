@@ -57,6 +57,61 @@ afterEach(async () => {
 });
 
 describe("VerifyEmailPage", () => {
+  it("preserves a valid link across reload before explicit verification", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      `/verify-email/confirm#token=${token}&from=mobile`,
+    );
+    const firstLoad = render(<VerifyEmailPage />);
+    firstLoad.unmount();
+    render(<VerifyEmailPage />);
+
+    expect(screen.getByRole("button", { name: "Verify email" })).toBeEnabled();
+    expect(post).not.toHaveBeenCalled();
+    expect(window.location.hash).toBe(`#token=${token}&from=mobile`);
+    post.mockResolvedValueOnce({ message: "verified" });
+    fireEvent.click(screen.getByRole("button", { name: "Verify email" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Email verified",
+    );
+    expect(post).toHaveBeenCalledWith("/auth/verify-email", { token });
+    expect(window.location.hash).toBe("");
+    expect(
+      screen.getByRole("link", { name: "Return to the NyxID app" }),
+    ).toBeVisible();
+  });
+
+  it("keeps the new fragment when an old response wins the hashchange event race", async () => {
+    let finishOld!: () => void;
+    post.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finishOld = resolve;
+      }),
+    );
+    window.history.replaceState(
+      null,
+      "",
+      `/verify-email/confirm#token=${token}`,
+    );
+    render(<VerifyEmailPage />);
+    fireEvent.click(screen.getByRole("button", { name: "Verify email" }));
+
+    const freshFragment = `#token=${"cd".repeat(32)}&from=mobile`;
+    await act(async () => {
+      window.location.hash = freshFragment;
+      finishOld();
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Verify email" }),
+      ).toBeEnabled(),
+    );
+    expect(window.location.hash).toBe(freshFragment);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
   it("uses an explicit confirmation and offers a credential-free return to the app", async () => {
     window.history.replaceState(
       null,
@@ -167,7 +222,7 @@ describe("VerifyEmailPage", () => {
     ).toBeEnabled();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByRole("status")).toBeNull();
-    expect(window.location.hash).toBe("");
+    expect(window.location.hash).toBe(`#token=${freshToken}&from=mobile`);
     expect(post).toHaveBeenCalledTimes(2);
 
     post.mockResolvedValueOnce({ message: "verified" });
@@ -239,6 +294,7 @@ describe("VerifyEmailPage", () => {
       ).toBeDisabled();
       expect(screen.queryByRole("status")).toBeNull();
       expect(screen.queryByRole("alert")).toBeNull();
+      expect(window.location.hash).toBe(`#token=${freshToken}&from=mobile`);
       expect(post).toHaveBeenCalledTimes(2);
 
       await act(async () => finishNew());

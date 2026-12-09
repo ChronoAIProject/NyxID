@@ -13,6 +13,7 @@ function readVerificationLink(hash: string) {
         ? tokens[0]
         : undefined,
     fromMobile: params.get("from") === "mobile",
+    fragment: hash,
   };
 }
 
@@ -23,11 +24,6 @@ export function VerifyEmailPage() {
   }));
   useEffect(() => {
     const pathname = window.location.pathname;
-    const stripFragment = () => {
-      if (window.location.hash) {
-        window.history.replaceState(window.history.state, "", pathname);
-      }
-    };
     const onHashChange = (event: HashChangeEvent) => {
       const location = new URL(event.newURL);
       if (
@@ -38,10 +34,8 @@ export function VerifyEmailPage() {
       // Each event retains its link even if another navigation is already queued.
       const next = readVerificationLink(location.hash);
       setLink((current) => ({ ...next, revision: current.revision + 1 }));
-      stripFragment();
     };
     window.addEventListener("hashchange", onHashChange);
-    stripFragment();
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
@@ -50,6 +44,7 @@ export function VerifyEmailPage() {
       key={link.revision}
       token={link.token}
       fromMobile={link.fromMobile}
+      fragment={link.fragment}
     />
   );
 }
@@ -57,6 +52,7 @@ export function VerifyEmailPage() {
 function VerificationConfirmation({
   token,
   fromMobile,
+  fragment,
 }: ReturnType<typeof readVerificationLink>) {
   useUiTranslation();
   const [status, setStatus] = useState<
@@ -64,6 +60,7 @@ function VerificationConfirmation({
   >(token ? "ready" : "invalid");
   const submitting = useRef(false);
   const mounted = useRef(true);
+  const pathname = useRef(window.location.pathname);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -71,15 +68,24 @@ function VerificationConfirmation({
     };
   }, []);
 
+  // The URL changes before hashchange is delivered or the new state is rendered.
+  const current = () =>
+    mounted.current &&
+    window.location.pathname === pathname.current &&
+    window.location.hash === fragment;
+
   async function verify() {
-    if (!token || submitting.current) return;
+    if (!token || submitting.current || !current()) return;
     submitting.current = true;
     setStatus("pending");
     try {
       await api.post("/auth/verify-email", { token });
-      if (mounted.current) setStatus("verified");
+      if (current()) {
+        window.history.replaceState(window.history.state, "", pathname.current);
+        setStatus("verified");
+      }
     } catch (error) {
-      if (mounted.current)
+      if (current())
         setStatus(
           error instanceof ApiError && [400, 404].includes(error.status)
             ? "invalid"
