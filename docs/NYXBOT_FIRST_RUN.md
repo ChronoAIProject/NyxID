@@ -88,7 +88,9 @@ a replay on the native app starts at the questions. It then has three parts:
 - the user has no `assistant_conversations` row.
 
 Existing NyxBot users are therefore never interrupted, and no backfill is
-needed. The web intro appears on first run. Returning web users can explicitly
+needed. The web intro appears on first-run Home. A recognized account panel in
+the URL takes precedence, including a link to Chats & channels. Closing the
+panel lets the intro appear on eligible Home. Returning web users can explicitly
 reopen the workspace tour from [Learn](SKILL_TEMPLATES.md#signed-in-learn).
 It opens the existing tour without resetting onboarding answers or the Home
 draft, and dismissing it does not reopen it after a reload.

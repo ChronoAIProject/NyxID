@@ -993,11 +993,11 @@ function NyxAgentThreadPage() {
   const introShown = useRef(false);
   const pendingStep = useRef<{ readonly step: NextStep; readonly at: number } | undefined>(undefined);
   useEffect(() => {
-    if (onboarding.data?.show_intro && home && !touring && !search.tour && !introShown.current) {
+    if (onboarding.data?.show_intro && home && !search.panel && !touring && !search.tour && !introShown.current) {
       introShown.current = true;
       setIntroOpen(true);
     }
-  }, [onboarding.data?.show_intro, home, touring, search.tour]);
+  }, [onboarding.data?.show_intro, home, search.panel, touring, search.tour]);
   function startNextStep(step: NextStep) {
     if (chat.isStreaming) {
       toast.info(translateUi("NyxBot is still replying"), {
@@ -1404,7 +1404,7 @@ function NyxAgentThreadPage() {
             }}
           />
         ) : null}
-        {introOpen && onboarding.data ? (
+        {introOpen && !search.panel && onboarding.data ? (
           <FirstRunIntro
             open
             state={onboarding.data}

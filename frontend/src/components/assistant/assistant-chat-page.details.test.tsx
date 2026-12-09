@@ -7,6 +7,7 @@ import type {
   AvatarConfig,
   AvatarMood,
 } from "@/lib/assistant/agent-avatar-model";
+import type { AssistantOnboarding } from "@/schemas/assistant-onboarding";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 
 /**
@@ -17,6 +18,7 @@ import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
  */
 const state = vi.hoisted(() => ({
   search: {} as Record<string, unknown>,
+  showIntro: false,
   navigations: [] as { search: unknown; replace?: boolean }[],
   sheet: [] as { agentId?: string; tab?: string; open: boolean }[],
   threads: [] as { id: string }[],
@@ -43,6 +45,15 @@ const state = vi.hoisted(() => ({
 }));
 const specialist = { id: "agent-researcher", kind: "specialist", name: "researcher", status: "idle", can_use: true };
 const nyxbot = { id: "agent-nyxbot", kind: "nyxbot", name: "NyxBot", status: "idle", can_use: true };
+const firstRun: AssistantOnboarding = {
+  show_intro: true,
+  suggestions_hidden: false,
+  intro_version: 1,
+  profile: null,
+  topics: [],
+  work_styles: [],
+  recommendations: [],
+};
 vi.mock("@tanstack/react-router", async (original) => ({
   ...await original<typeof import("@tanstack/react-router")>(),
   useNavigate: () => (options: { search: unknown; replace?: boolean }) => {
@@ -129,7 +140,8 @@ vi.mock("./nyxbot-agent-details", () => ({
 }));
 vi.mock("./nyxbot-home", () => ({ NyxBotHome: () => <div>Home</div> }));
 vi.mock("@/hooks/use-assistant-onboarding", () => ({
-  useAssistantOnboarding: () => ({ data: undefined }),
+  useAssistantOnboarding: () => ({ data: state.showIntro ? firstRun : undefined }),
+  useSaveOnboarding: () => ({ mutateAsync: vi.fn() }),
   useHideSuggestions: () => ({ mutate: () => undefined }),
   useShowSuggestions: () => ({ mutate: () => undefined }),
 }));
@@ -147,6 +159,7 @@ beforeEach(() => {
   state.snapshot = undefined;
   state.conversation = undefined;
   state.search = {};
+  state.showIntro = false;
   state.navigations = [];
   state.sheet = [];
   state.threads = [];
@@ -156,11 +169,45 @@ beforeEach(() => {
 afterEach(cleanup);
 
 function mount() {
-  return render(<QueryClientProvider client={new QueryClient()}><NyxAgentAssistantChatPage /></QueryClientProvider>);
+  const client = new QueryClient();
+  const page = () => <QueryClientProvider client={client}><NyxAgentAssistantChatPage /></QueryClientProvider>;
+  const view = render(page());
+  return () => view.rerender(page());
 }
 function lastSheet() {
   return state.sheet[state.sheet.length - 1];
 }
+
+it("defers first-run Welcome until the requested account panel is closed", () => {
+  state.showIntro = true;
+  const channels = { panel: "nyxbot", panelTab: "channels" };
+  state.search = channels;
+  const rerender = mount();
+  expect(screen.queryByRole("button", { name: "Skip for now" })).not.toBeInTheDocument();
+
+  state.search = {};
+  rerender();
+  expect(screen.getByRole("button", { name: "Skip for now" })).toBeVisible();
+
+  state.search = channels;
+  rerender();
+  expect(screen.queryByRole("button", { name: "Skip for now" })).not.toBeInTheDocument();
+});
+
+it.each([{}, { panel: "unknown", panelTab: "channels" }])("shows first-run Welcome on Home for %j", (search) => {
+  state.showIntro = true;
+  state.search = search;
+  mount();
+  expect(screen.getByRole("button", { name: "Skip for now" })).toBeVisible();
+});
+
+it("opens an agent's Channels tab without first-run Welcome", () => {
+  state.showIntro = true;
+  state.search = { agent: specialist.id, details: "channels" };
+  mount();
+  expect(lastSheet()).toEqual({ agentId: specialist.id, tab: "channels", open: true });
+  expect(screen.queryByRole("button", { name: "Skip for now" })).not.toBeInTheDocument();
+});
 
 it("opens the sheet from the URL on the linked agent and section, and closes it by dropping the section", async () => {
   state.search = { agent: specialist.id, details: "grants" };
