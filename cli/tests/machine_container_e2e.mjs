@@ -279,7 +279,8 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
   if(req.url==='/queue'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Shift queue</title><h1>Shift queue</h1><a href="/ticket">Open ticket 100</a><script>document.title="Shift queue ("+history.length+")";</script>');return;}
   if(req.url==='/ticket'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket 100</title><h1>Ticket 100</h1><script>document.title="Ticket 100 ("+history.length+")";</script>');return;}
   if(req.url.startsWith('/kanban')){
-   const round=new URL(req.url,'http://fixture').searchParams.get('round')||'1';
+   const requested=new URL(req.url,'http://fixture').searchParams.get('round');
+   const round=requested==='2'?'2':'1';
    res.setHeader('content-type','text/html');
    res.end(`<!doctype html><title>Kanban fixture</title>
    <style>body{margin:0;padding:30px;font:20px sans-serif;display:flex;gap:40px}section{width:320px;height:360px;border:2px solid #333;padding:20px;box-sizing:border-box}#card{width:240px;height:80px;background:#4a90e2;color:#fff;padding:16px}</style>
