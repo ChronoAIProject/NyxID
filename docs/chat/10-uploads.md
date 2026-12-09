@@ -994,7 +994,12 @@ An ingress-generated HTTP 413 below these limits indicates that a proxy's body
 limit needs updating. Invalid/encrypted documents and extraction deadlines return
 HTTP 400 with a fixed actionable message. When the extraction worker cannot start,
 exits unexpectedly or fails to return a readable result, uploads return HTTP 503
-with `attachment_extraction_unavailable` and can be retried. No filenames or content are logged.
+with `attachment_extraction_unavailable` and can be retried. The backend logs a
+warning naming the failed step (`locate`, `spawn`, `exchange`, `wait`, `exit`,
+`protocol` or `decode`) with an error kind or the worker's exit status or signal;
+worker exit code 2 means extraction failed without a document refusal and 3 a
+parser panic; running out of the worker's memory limit usually ends it with a
+signal. No filenames or content are logged.
 
 
 ## Generated Sandbox files
