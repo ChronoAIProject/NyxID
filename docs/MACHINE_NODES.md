@@ -304,7 +304,7 @@ model knows when to use them. Names:
 |---|---|
 | `nyx__machine_list` | Machines the caller may use: name, id, status, OS, capabilities, roots, computer mode, confirmation setting |
 | `nyx__machine_exec` | Run a command. `{machine, command, cwd?, services? (explicit slugs or IDs; default empty), env?, stdin?, timeout_secs? (default 120, max node limit), background? }`. Foreground returns `{exit_code, stdout, stderr, truncated, duration_ms}`; background returns `{job_id}` |
-| `nyx__machine_job` | `{machine, job_id, wait_secs? (≤ 60), output_offset?}` → status, exit code, new output since the offset |
+| `nyx__machine_job` | `{machine, job_id, wait_secs? (≤ 60), output_offset?, stderr_offset?}` → status, exit code, new output since each offset |
 | `nyx__machine_job_cancel` | Cancel a job (kills its whole process group) |
 | `nyx__machine_list_files` | `{machine, path, depth?, glob?}` bounded listing |
 | `nyx__machine_read_file` | `{machine, path, offset?, limit?, encoding? text\|base64}` paginated; binary files as base64 only when asked |
@@ -318,7 +318,14 @@ model knows when to use them. Names:
   truncated at 10,000 characters (`docs/chat/08-nyxagent-engine.md`, Tool
   images). So results are compact JSON, streams are capped (head and tail kept,
   with `truncated` flags and byte counts), and reads, job output and listings
-  paginate. Hard caps are server-side and node-side.
+  paginate. Hard caps are server-side and node-side. Text pages from
+  `nyx__machine_read_file` (`encoding: "text"`) and `nyx__machine_job`
+  (`stdout` and `stderr`, each using its own byte offset) end on a UTF-8
+  character boundary by backing off at most 3 bytes and returning the consumed
+  source-byte offset; if `limit` is smaller than one UTF-8 character, a single
+  complete character is returned so paging makes progress without replacing
+  valid bytes, while genuinely invalid UTF-8 bytes keep lossy decoding and
+  `encoding: "base64"` returns exact byte slices.
 - **Images.** Screenshots and other images from `nyx__machine_computer` follow
   the existing tool-image pipeline: chat keys get a text note plus an owner-only
   conversation attachment; pixels never enter the result text. The driver's

@@ -2297,6 +2297,10 @@ impl Runtime {
         roots: Vec<PathBuf>,
     ) -> Result<Value> {
         if operation == Operation::ReadFile {
+            let encoding = parameters["encoding"].as_str().unwrap_or("text").to_owned();
+            if !matches!(encoding.as_str(), "text" | "base64") {
+                bail!("invalid encoding");
+            }
             let mut parameters = parameters;
             parameters["scrub_context"] =
                 serde_json::json!(self.redactor.lock().await.max_pattern_bytes());
@@ -2321,8 +2325,7 @@ impl Runtime {
                 .lock()
                 .await
                 .redact_window(&bytes, skip, skip + count);
-            let encoding = parameters["encoding"].as_str().unwrap_or("text");
-            let content = match encoding {
+            let content = match encoding.as_str() {
                 "base64" => STANDARD.encode(&clean),
                 "text" => String::from_utf8_lossy(&clean).into_owned(),
                 _ => bail!("invalid encoding"),
@@ -2677,6 +2680,7 @@ fn execute_file(request: FileRequest) -> Result<Value> {
             p["offset"].as_u64().unwrap_or(0),
             p["limit"].as_u64().unwrap_or(4096) as usize,
             p["scrub_context"].as_u64().unwrap_or(0) as usize,
+            p["encoding"].as_str().unwrap_or("text"),
         ),
         Operation::WriteFile => {
             let content = string(p, "content")?;
@@ -3916,5 +3920,250 @@ mod authority_runtime_tests {
                 .await["error"]["code"],
             12421
         );
+    }
+
+    #[tokio::test]
+    async fn read_file_text_paging_preserves_multibyte_utf8_across_page_boundary_and_base64_stays_exact()
+     {
+        let (root, runtime, mut authority, _receiver) = fixture().await;
+        let expected = format!("{}中tail", "a".repeat(4095));
+        assert_eq!(expected.len(), 4102);
+        std::fs::write(root.path().join("workspace/shift.txt"), expected.as_bytes()).unwrap();
+
+        let mut offset = 0u64;
+        let mut pages = Vec::new();
+        let mut offsets = Vec::new();
+        loop {
+            authority.lease_id = uuid::Uuid::new_v4().to_string();
+            let page = runtime
+                .handle(
+                    signed(
+                        &runtime,
+                        Operation::ReadFile,
+                        json!({
+                            "path": "shift.txt",
+                            "encoding": "text",
+                            "limit": 4096,
+                            "offset": offset,
+                            "conversation_id": authority.conversation_id,
+                            "turn_id": authority.turn_id,
+                        }),
+                        Some(authority.clone()),
+                    ),
+                    b"authority test",
+                )
+                .await;
+            assert!(page.get("error").is_none(), "{page}");
+            assert_eq!(page["encoding"], "text");
+            assert_eq!(page["size"], expected.len() as u64);
+            let next = page["offset"].as_u64().unwrap();
+            assert!(next > offset, "paging must advance: {page}");
+            offsets.push(next);
+            pages.push(page["content"].as_str().unwrap().to_owned());
+            offset = next;
+            if page["has_more"] != true {
+                break;
+            }
+            assert!(pages.len() < 10);
+        }
+        assert_eq!(offsets, vec![4095, 4102]);
+        assert_eq!(pages.concat(), expected);
+        assert_eq!(offset, expected.len() as u64);
+
+        let mut b64_offset = 0u64;
+        let mut b64_offsets = Vec::new();
+        let mut raw = Vec::new();
+        loop {
+            authority.lease_id = uuid::Uuid::new_v4().to_string();
+            let page = runtime
+                .handle(
+                    signed(
+                        &runtime,
+                        Operation::ReadFile,
+                        json!({
+                            "path": "shift.txt",
+                            "encoding": "base64",
+                            "limit": 4096,
+                            "offset": b64_offset,
+                            "conversation_id": authority.conversation_id,
+                            "turn_id": authority.turn_id,
+                        }),
+                        Some(authority.clone()),
+                    ),
+                    b"authority test",
+                )
+                .await;
+            assert!(page.get("error").is_none(), "{page}");
+            assert_eq!(page["encoding"], "base64");
+            let chunk = STANDARD.decode(page["content"].as_str().unwrap()).unwrap();
+            raw.extend_from_slice(&chunk);
+            let next = page["offset"].as_u64().unwrap();
+            b64_offsets.push(next);
+            b64_offset = next;
+            if page["has_more"] != true {
+                break;
+            }
+            assert!(b64_offsets.len() < 10);
+        }
+        assert_eq!(b64_offsets, vec![4096, 4102]);
+        assert_eq!(raw, expected.as_bytes());
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_file_text_paging_handles_small_limits_invalid_utf8_and_redaction() {
+        let (root, runtime, mut authority, _receiver) = fixture().await;
+        let read_all = |runtime: Arc<Runtime>,
+                        mut auth: nyxid_machine::authority::Authority,
+                        path: &'static str,
+                        limit: usize| async move {
+            let mut offset = 0u64;
+            let mut content = String::new();
+            let mut offsets = Vec::new();
+            loop {
+                auth.lease_id = uuid::Uuid::new_v4().to_string();
+                let page = runtime
+                    .handle(
+                        signed(
+                            &runtime,
+                            Operation::ReadFile,
+                            json!({
+                                "path": path,
+                                "encoding": "text",
+                                "limit": limit,
+                                "offset": offset,
+                                "conversation_id": auth.conversation_id,
+                                "turn_id": auth.turn_id,
+                            }),
+                            Some(auth.clone()),
+                        ),
+                        b"authority test",
+                    )
+                    .await;
+                assert!(page.get("error").is_none(), "{page}");
+                let next = page["offset"].as_u64().unwrap();
+                assert!(next > offset, "stalled on {path} limit={limit}: {page}");
+                offsets.push(next);
+                content.push_str(page["content"].as_str().unwrap());
+                offset = next;
+                if page["has_more"] != true {
+                    break;
+                }
+                assert!(offsets.len() < 64, "too many pages on {path}");
+            }
+            (content, offsets)
+        };
+
+        // 1. Small limits (1, 2, 3) smaller than multi-byte chars advance one complete char.
+        let small = "é中🌿a";
+        std::fs::write(root.path().join("workspace/small.txt"), small.as_bytes()).unwrap();
+        for limit in [1usize, 2, 3] {
+            let (content, offsets) =
+                read_all(runtime.clone(), authority.clone(), "small.txt", limit).await;
+            assert_eq!(content, small, "limit={limit}");
+            assert_eq!(
+                *offsets.last().unwrap(),
+                small.len() as u64,
+                "limit={limit}"
+            );
+        }
+
+        // 2. Multi-page CJK log reproduces source identically.
+        let big_log = "交接日志条目-中🌿\n".repeat(450);
+        assert!(big_log.len() > 10_000);
+        std::fs::write(root.path().join("workspace/log.txt"), big_log.as_bytes()).unwrap();
+        let (content, offsets) =
+            read_all(runtime.clone(), authority.clone(), "log.txt", 4096).await;
+        assert_eq!(content, big_log);
+        assert_eq!(*offsets.last().unwrap(), big_log.len() as u64);
+
+        // 3. Genuinely invalid UTF-8 bytes keep lossy decoding without corrupting valid splits.
+        let mut invalid = vec![0xFF];
+        invalid.extend(std::iter::repeat_n(b'a', 4094));
+        invalid.extend_from_slice("中".as_bytes());
+        invalid.extend_from_slice(&[0xC3, b'x', 0xE4, 0xB8, b'y', 0xED, 0xA0, 0x80]);
+        std::fs::write(root.path().join("workspace/invalid.bin"), &invalid).unwrap();
+        let (content, offsets) =
+            read_all(runtime.clone(), authority.clone(), "invalid.bin", 4096).await;
+        assert_eq!(offsets, vec![4095, invalid.len() as u64]);
+        assert_eq!(content, String::from_utf8_lossy(&invalid));
+
+        // 4. Redaction still scrubs secrets immediately after a limit=1 expanded emoji
+        //    and multibyte secrets straddling a page boundary.
+        runtime
+            .redactor
+            .lock()
+            .await
+            .register("TOP_SECRET_VALUE")
+            .unwrap();
+        runtime.redactor.lock().await.register("秘密").unwrap();
+        std::fs::write(
+            root.path().join("workspace/secret_small.txt"),
+            "🌿TOP_SECRET_VALUE".as_bytes(),
+        )
+        .unwrap();
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let p1 = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::ReadFile,
+                    json!({
+                        "path": "secret_small.txt",
+                        "encoding": "text",
+                        "limit": 1,
+                        "offset": 0,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(p1["content"], "🌿");
+        assert_eq!(p1["offset"], 4);
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let p2 = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::ReadFile,
+                    json!({
+                        "path": "secret_small.txt",
+                        "encoding": "text",
+                        "limit": 1,
+                        "offset": 4,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(p2["content"], "[redacted]");
+        assert!(!p2.to_string().contains("TOP_SECRET"));
+
+        let boundary_secret = format!("{}秘密tail", "a".repeat(4095));
+        std::fs::write(
+            root.path().join("workspace/secret_boundary.txt"),
+            boundary_secret.as_bytes(),
+        )
+        .unwrap();
+        let (redacted_content, redacted_offsets) = read_all(
+            runtime.clone(),
+            authority.clone(),
+            "secret_boundary.txt",
+            4096,
+        )
+        .await;
+        assert_eq!(redacted_offsets, vec![4095, boundary_secret.len() as u64]);
+        assert_eq!(
+            redacted_content,
+            format!("{}[redacted]tail", "a".repeat(4095))
+        );
+
+        runtime.shutdown().await;
     }
 }

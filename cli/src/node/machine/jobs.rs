@@ -511,12 +511,13 @@ impl Jobs {
                 json!({"job_id":id,"status":"finished","exit_code":state.exit_code,"stdout":"","stderr":"","stdout_bytes":state.stdout.total_bytes(),"stderr_bytes":state.stderr.total_bytes(),"output_offset":state.stdout.total_bytes(),"stderr_offset":state.stderr.total_bytes(),"truncated":true,"output_available":false,"output_unavailable_reason":reason,"timed_out":state.timed_out}),
             );
         }
+        let stream_open = state.finished.is_none();
         let read = |ring: &OutputRing, offset| {
             if summary {
                 let (bytes, truncated) = ring.summary_redacted(3000, &redactor);
                 (ring.total_bytes(), bytes, truncated)
             } else {
-                ring.read_redacted(offset, 3000, &redactor)
+                ring.read_redacted_text(offset, 3000, stream_open, &redactor)
             }
         };
         let (next, stdout, out_truncated) = read(&state.stdout, offset);
@@ -1087,5 +1088,203 @@ mod tests {
         assert!(result["stdout"].as_str().unwrap().ends_with("END"));
         assert_eq!(result["stdout_bytes"], 20008);
         assert!(result.to_string().len() < 9000);
+    }
+
+    #[tokio::test]
+    async fn background_job_paging_preserves_multibyte_cjk_and_emoji_in_stdout_and_stderr() {
+        for (name, expected, expected_first_offset) in [
+            ("cjk", format!("{}班 END", "x".repeat(2999)), 2999u64),
+            ("emoji", format!("{}🌿 END", "x".repeat(2999)), 2999u64),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::write(temp.path().join("shift.txt"), expected.as_bytes()).unwrap();
+            let roots = Roots::new(&[temp.path().into()], &[]).unwrap();
+            let jobs = Jobs::new(
+                &Default::default(),
+                Arc::new(Mutex::new(Redactor::default())),
+            );
+            let id = uuid::Uuid::new_v4().to_string();
+            jobs.start(
+                Exec {
+                    scope: Default::default(),
+                    job_id: id.clone(),
+                    command: "cat shift.txt; cat shift.txt >&2".into(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    stdin: None,
+                    timeout_secs: Some(10),
+                    background: true,
+                },
+                &Identity::resolve(None).unwrap(),
+                &roots,
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+            let first = jobs.result(&id, 10, 0, 0).await.unwrap();
+            assert_eq!(first["status"], "finished", "{name}");
+            assert_eq!(first["truncated"], false, "{name}");
+            assert_eq!(first["stdout_bytes"], expected.len() as u64, "{name}");
+            assert_eq!(first["stderr_bytes"], expected.len() as u64, "{name}");
+            assert_eq!(first["output_offset"], expected_first_offset, "{name}");
+            assert_eq!(first["stderr_offset"], expected_first_offset, "{name}");
+
+            let mut stdout = first["stdout"].as_str().unwrap().to_owned();
+            let mut stderr = first["stderr"].as_str().unwrap().to_owned();
+            let mut offset = first["output_offset"].as_u64().unwrap();
+            let mut stderr_offset = first["stderr_offset"].as_u64().unwrap();
+            let mut pages = 1;
+            while offset < expected.len() as u64 || stderr_offset < expected.len() as u64 {
+                let page = jobs.result(&id, 0, offset, stderr_offset).await.unwrap();
+                stdout.push_str(page["stdout"].as_str().unwrap());
+                stderr.push_str(page["stderr"].as_str().unwrap());
+                let next_out = page["output_offset"].as_u64().unwrap();
+                let next_err = page["stderr_offset"].as_u64().unwrap();
+                assert!(
+                    next_out > offset || next_err > stderr_offset,
+                    "{name}: paging stalled: {page}"
+                );
+                offset = next_out;
+                stderr_offset = next_err;
+                pages += 1;
+                assert!(pages < 10, "{name}: too many pages");
+            }
+            assert_eq!(offset, expected.len() as u64, "{name}");
+            assert_eq!(stderr_offset, expected.len() as u64, "{name}");
+            assert_eq!(stdout, expected, "{name}: stdout mismatch");
+            assert_eq!(stderr, expected, "{name}: stderr mismatch");
+        }
+    }
+
+    #[tokio::test]
+    async fn background_job_streams_backoff_independently_and_hold_midstream_utf8_until_complete() {
+        let temp = tempfile::tempdir().unwrap();
+        let expected_out = format!("{}班 OUT", "x".repeat(2999));
+        let expected_err = format!("{}🌿 ERR", "y".repeat(2998));
+        std::fs::write(temp.path().join("out.txt"), expected_out.as_bytes()).unwrap();
+        std::fs::write(temp.path().join("err.txt"), expected_err.as_bytes()).unwrap();
+        let roots = Roots::new(&[temp.path().into()], &[]).unwrap();
+        let jobs = Jobs::new(
+            &Default::default(),
+            Arc::new(Mutex::new(Redactor::default())),
+        );
+        let identity = Identity::resolve(None).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        jobs.start(
+            Exec {
+                scope: Default::default(),
+                job_id: id.clone(),
+                command: "cat out.txt; cat err.txt >&2".into(),
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: Some(10),
+                background: true,
+            },
+            &identity,
+            &roots,
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let p1 = jobs.result(&id, 10, 0, 0).await.unwrap();
+        assert_eq!(p1["status"], "finished");
+        assert_eq!(p1["output_offset"], 2999);
+        assert_eq!(p1["stderr_offset"], 2998);
+        let p2 = jobs
+            .result(
+                &id,
+                0,
+                p1["output_offset"].as_u64().unwrap(),
+                p1["stderr_offset"].as_u64().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            format!(
+                "{}{}",
+                p1["stdout"].as_str().unwrap(),
+                p2["stdout"].as_str().unwrap()
+            ),
+            expected_out
+        );
+        assert_eq!(
+            format!(
+                "{}{}",
+                p1["stderr"].as_str().unwrap(),
+                p2["stderr"].as_str().unwrap()
+            ),
+            expected_err
+        );
+        assert_eq!(p2["output_offset"], expected_out.len() as u64);
+        assert_eq!(p2["stderr_offset"], expected_err.len() as u64);
+
+        // Live running job emitting a split 4-byte emoji across a FIFO gate:
+        // polling while running holds back the partial lead byte instead of
+        // replacing it, then emits the intact emoji once the rest arrives.
+        let stream_id = uuid::Uuid::new_v4().to_string();
+        jobs.start(
+            Exec {
+                scope: Default::default(),
+                job_id: stream_id.clone(),
+                command: "mkfifo gate; printf 'hello\\360'; IFS= read -r _ < gate; printf '\\237\\214\\277done'".into(),
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: Some(10),
+                background: true,
+            },
+            &identity,
+            &roots,
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let job = jobs.jobs.lock().await[&stream_id].clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if job.state.lock().await.stdout.total_bytes() >= 6 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let live = jobs.result(&stream_id, 0, 0, 0).await.unwrap();
+        assert_eq!(live["status"], "running");
+        assert_eq!(live["stdout"], "hello");
+        assert_eq!(live["output_offset"], 5);
+        tokio::fs::write(temp.path().join("gate"), b"go\n")
+            .await
+            .unwrap();
+        let done = jobs.result(&stream_id, 10, 5, 0).await.unwrap();
+        assert_eq!(done["status"], "finished");
+        assert_eq!(done["stdout"], "🌿done");
+        assert_eq!(done["output_offset"], 13);
+
+        // Genuinely truncated invalid UTF-8 byte is flushed as U+FFFD once finished.
+        let bad_id = uuid::Uuid::new_v4().to_string();
+        jobs.start(
+            Exec {
+                scope: Default::default(),
+                job_id: bad_id.clone(),
+                command: "printf 'ok\\344'".into(),
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: Some(10),
+                background: true,
+            },
+            &identity,
+            &roots,
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let bad = jobs.result(&bad_id, 10, 0, 0).await.unwrap();
+        assert_eq!(bad["status"], "finished");
+        assert_eq!(bad["stdout"], "ok\u{FFFD}");
+        assert_eq!(bad["output_offset"], 3);
     }
 }

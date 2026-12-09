@@ -805,4 +805,100 @@ mod tests {
         );
         runtime.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn external_and_owner_job_and_file_paging_keep_utf8_characters_intact() {
+        let (root, runtime, mut a, _rx) = fixture().await;
+        let file_text = format!("{}中tail", "a".repeat(4095));
+        let job_text = format!("{}🌿 END", "x".repeat(2999));
+        std::fs::write(
+            root.path().join("workspace/shift.txt"),
+            file_text.as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(root.path().join("workspace/job.txt"), job_text.as_bytes()).unwrap();
+
+        let mut file_auth = a.clone();
+        file_auth.job_id = None;
+        let mut offset = 0u64;
+        let mut joined_file = String::new();
+        loop {
+            file_auth.lease_id = uuid::Uuid::new_v4().to_string();
+            let page = runtime
+                .handle(
+                    signed(
+                        &runtime,
+                        Operation::ReadFile,
+                        json!({"path":"shift.txt","encoding":"text","limit":4096,"offset":offset}),
+                        file_auth.clone(),
+                    ),
+                    b"external-node-test",
+                )
+                .await;
+            assert!(page.get("error").is_none(), "{page}");
+            joined_file.push_str(page["content"].as_str().unwrap());
+            offset = page["offset"].as_u64().unwrap();
+            if page["has_more"] != true {
+                break;
+            }
+        }
+        assert_eq!(joined_file, file_text);
+        assert_eq!(offset, file_text.len() as u64);
+
+        let started = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Exec,
+                    json!({"job_id":a.job_id,"command":"cat job.txt; cat job.txt >&2","background":true,"timeout_secs":10}),
+                    a.clone(),
+                ),
+                b"external-node-test",
+            )
+            .await;
+        assert!(started.get("error").is_none(), "{started}");
+
+        // Wait via external Operation::Job, then page both streams through external and owner paths.
+        a.lease_id = uuid::Uuid::new_v4().to_string();
+        let first = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Job,
+                    json!({"job_id":a.job_id,"wait_secs":10,"output_offset":0,"stderr_offset":0}),
+                    a.clone(),
+                ),
+                b"external-node-test",
+            )
+            .await;
+        assert_eq!(first["status"], "finished", "{first}");
+        assert_eq!(first["output_offset"], 2999);
+        assert_eq!(first["stderr_offset"], 2999);
+
+        let mut owner_req = signed_owner(&runtime, &a, Operation::Job);
+        owner_req.parameters["output_offset"] = json!(2999);
+        owner_req.parameters["stderr_offset"] = json!(2999);
+        owner_req.signature = nyxid_machine::signing::sign(&owner_req, b"external-node-test");
+        let second = runtime.handle(owner_req, b"external-node-test").await;
+        assert!(second.get("error").is_none(), "{second}");
+        assert_eq!(
+            format!(
+                "{}{}",
+                first["stdout"].as_str().unwrap(),
+                second["stdout"].as_str().unwrap()
+            ),
+            job_text
+        );
+        assert_eq!(
+            format!(
+                "{}{}",
+                first["stderr"].as_str().unwrap(),
+                second["stderr"].as_str().unwrap()
+            ),
+            job_text
+        );
+        assert_eq!(second["output_offset"], job_text.len() as u64);
+        assert_eq!(second["stderr_offset"], job_text.len() as u64);
+        runtime.shutdown().await;
+    }
 }
