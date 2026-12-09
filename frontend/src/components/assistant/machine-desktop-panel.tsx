@@ -48,6 +48,8 @@ const STATUS_DOT: Record<DesktopStatus, string> = {
   offline: "bg-destructive",
 };
 
+const CURSOR_MOVE_INTERVAL_MS = 40;
+
 function StatusDot({ status, label, pulse = false }: { readonly status: DesktopStatus; readonly label: string; readonly pulse?: boolean }) {
   useUiTranslation();
   return (
@@ -127,7 +129,15 @@ export function MachineDesktopPanel({
   const socket = useRef<WebSocket | null>(null);
   const session = useRef("");
   const sequence = useRef(0n);
-  const lastMove = useRef(0);
+  const hasControls = useRef(false);
+  const lastMove = useRef(-Infinity);
+  const pendingMove = useRef<{ x: number; y: number } | null>(null);
+  const moveTimer = useRef<number | null>(null);
+  const cancelPendingMove = useCallback(() => {
+    if (moveTimer.current !== null) window.clearTimeout(moveTimer.current);
+    moveTimer.current = null;
+    pendingMove.current = null;
+  }, []);
   const pointer = useRef<{
     x: number;
     y: number;
@@ -145,6 +155,11 @@ export function MachineDesktopPanel({
   const [attempt, setAttempt] = useState(0);
   const [connected, setConnected] = useState(false);
   const [controls, setControls] = useState(false);
+  const updateControls = useCallback((allowed: boolean) => {
+    hasControls.current = allowed;
+    if (!allowed) cancelPendingMove();
+    setControls(allowed);
+  }, [cancelPendingMove]);
   const [controller, setController] = useState("agent");
   const [action, setAction] = useState("");
   const [error, setError] = useState<string>();
@@ -190,12 +205,15 @@ export function MachineDesktopPanel({
   }, [onStatus, status]);
   const contexts = useMachineContexts(nodeId);
   const control = useCallback((type: string, note?: string) => {
-    if (socket.current?.readyState === WebSocket.OPEN)
+    if (socket.current?.readyState === WebSocket.OPEN) {
+      if (type === "hand_back") cancelPendingMove();
       socket.current.send(JSON.stringify({ type, note }));
-  }, []);
+    }
+  }, [cancelPendingMove]);
   useEffect(() => {
     const target = canvas.current;
     setConnected(false);
+    updateControls(false);
     setError(undefined);
     setStalled(false);
     const ws = new WebSocket(
@@ -203,6 +221,7 @@ export function MachineDesktopPanel({
     );
     session.current = "";
     sequence.current = 0n;
+    lastMove.current = -Infinity;
     pointer.current = null;
     ws.binaryType = "arraybuffer";
     socket.current = ws;
@@ -252,7 +271,7 @@ export function MachineDesktopPanel({
     ws.onopen = () => {
       if (!disposed) {
         setConnected(false);
-        setControls(false);
+        updateControls(false);
         setAction("");
       }
     };
@@ -330,7 +349,7 @@ export function MachineDesktopPanel({
             session.current = message.session_id;
             sequence.current = 0n;
             setConnected(true);
-            setControls(false);
+            updateControls(false);
             setError(undefined);
           }
           if (message.type === "state" || message.type === "connected") {
@@ -339,7 +358,7 @@ export function MachineDesktopPanel({
               setAction("");
               schedulePaint();
             }
-            setControls(message.controls === true);
+            updateControls(message.controls === true);
             setController(
               typeof message.controller === "string"
                 ? message.controller
@@ -360,7 +379,7 @@ export function MachineDesktopPanel({
     ws.onclose = () => {
       if (!disposed) {
         setConnected(false);
-        setControls(false);
+        updateControls(false);
         setError("Desktop disconnected. Reconnect to continue.");
       }
     };
@@ -372,6 +391,7 @@ export function MachineDesktopPanel({
     };
     return () => {
       disposed = true;
+      cancelPendingMove();
       if (paintRequest !== null) cancelAnimationFrame(paintRequest);
       surface.width = 0;
       surface.height = 0;
@@ -383,22 +403,36 @@ export function MachineDesktopPanel({
       ws.close();
       target?.getContext("2d")?.clearRect(0, 0, target.width, target.height);
     };
-  }, [nodeId, conversationId, attempt, display, contextId]);
+  }, [nodeId, conversationId, attempt, display, contextId, cancelPendingMove, updateControls]);
   const input = useCallback(
     (tool: string, args: Record<string, unknown>) => {
+      const ws = socket.current;
       if (
-        !controls ||
-        socket.current?.readyState !== WebSocket.OPEN ||
-        socket.current.bufferedAmount > 65536
+        !hasControls.current ||
+        ws?.readyState !== WebSocket.OPEN ||
+        ws.bufferedAmount > 65536 ||
+        !session.current
       )
-        return;
-      if (session.current)
-        socket.current.send(
-          desktopInput(session.current, ++sequence.current, tool, args),
-        );
+        return false;
+      ws.send(desktopInput(session.current, ++sequence.current, tool, args));
+      return true;
     },
-    [controls],
+    [],
   );
+  const flushCursorMove = useCallback(function flushCursorMove() {
+    moveTimer.current = null;
+    const position = pendingMove.current;
+    if (!position) return;
+
+    const remaining = lastMove.current + CURSOR_MOVE_INTERVAL_MS - performance.now();
+    if (remaining > 0) {
+      moveTimer.current = window.setTimeout(flushCursorMove, Math.ceil(remaining));
+      return;
+    }
+
+    pendingMove.current = null;
+    if (input("move_cursor", position)) lastMove.current = performance.now();
+  }, [input]);
   const point = (event: { clientX: number; clientY: number }) => {
     const target = canvas.current;
     return target
@@ -582,19 +616,16 @@ export function MachineDesktopPanel({
           aria-label={translateUi("Machine screen. Take control to use mouse and keyboard.")}
           className={`block ${pane ? "" : "max-h-[65vh] "}w-full rounded-xl bg-background object-contain focus:outline-none focus:ring-1 focus:ring-primary ${controls ? "cursor-crosshair" : "cursor-default"}`}
           onPointerMove={(event) => {
+            if (!hasControls.current || pointer.current) return;
             const position = point(event);
-            if (
-              position &&
-              !pointer.current &&
-              performance.now() - lastMove.current > 40
-            ) {
-              lastMove.current = performance.now();
-              input("move_cursor", position);
-            }
+            if (!position) return;
+            pendingMove.current = position;
+            if (moveTimer.current === null) flushCursorMove();
           }}
           onPointerDown={(event) => {
             const position = point(event);
             if (!controls || !position) return;
+            cancelPendingMove();
             event.preventDefault();
             event.currentTarget.focus();
             event.currentTarget.setPointerCapture(event.pointerId);

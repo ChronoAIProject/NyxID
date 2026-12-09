@@ -671,6 +671,11 @@ logging to a website and then hand back the control to nyxbot".
   - **Take control** switches the controller to the owner. The owner's mouse,
     keyboard (including typing and shortcuts), scroll and clipboard paste in the
     panel drive the machine.
+  - The web viewer sends the first eligible cursor move immediately and sends
+    at most one move every 40 ms. It keeps the latest valid position during each
+    interval and sends it when the interval ends, subject to the current control
+    and socket checks. A pointer press, hand-back, loss of control, connection
+    change or closure, or viewer unmount cancels the pending move.
   - **Hand back** returns control to the agent, with an optional note (e.g.
     "logged in").
   - **Stop** stops the agent's turn (existing Stop).

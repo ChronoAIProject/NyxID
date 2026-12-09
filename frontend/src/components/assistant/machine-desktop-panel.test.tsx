@@ -457,3 +457,147 @@ it("labels an unattributed persisted context as Unknown agent", () => {
   fireEvent.click(screen.getByRole("combobox", { name: "Desktop context" }));
   expect(screen.getByRole("option", { name: /Unknown agent · Owner session/ })).toBeInTheDocument();
 });
+
+function grantDesktopControl(socket: Socket) {
+  act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  act(() => socket.message({ type: "state", controller: "owner", controls: true }));
+  socket.send.mockClear();
+}
+
+function setupCursorInput() {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const view = render(<MachineDesktopPanel nodeId="node" />);
+  const canvas = screen.getByLabelText<HTMLCanvasElement>(/Machine screen/);
+  vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1280, 800));
+  canvas.setPointerCapture = vi.fn();
+  canvas.releasePointerCapture = vi.fn();
+  const socket = Socket.instances[0]!;
+  const move = (clientX: number, clientY = clientX) => fireEvent.pointerMove(canvas, { clientX, clientY });
+  move(5);
+  expect(socket.send).not.toHaveBeenCalled();
+  grantDesktopControl(socket);
+  return { view, canvas, socket, move };
+}
+
+function sentDesktopInputs(socket: Socket) {
+  return socket.send.mock.calls.flatMap(([frame]) =>
+    frame instanceof ArrayBuffer
+      ? [JSON.parse(new TextDecoder().decode(new Uint8Array(frame).slice(30))) as unknown]
+      : [],
+  );
+}
+
+it("sends A immediately and only the final valid move C at the end of the window", () => {
+  const { socket, move } = setupCursorInput();
+  move(10, 15);
+  expect(sentDesktopInputs(socket)).toEqual([
+    { tool: "move_cursor", arguments: { x: 10, y: 15 } },
+  ]);
+  act(() => vi.advanceTimersByTime(10));
+  move(20, 25);
+  act(() => vi.advanceTimersByTime(10));
+  move(30, 35);
+  move(-1, 35);
+  act(() => vi.advanceTimersByTime(19));
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  act(() => vi.advanceTimersByTime(1));
+  expect(sentDesktopInputs(socket)).toEqual([
+    { tool: "move_cursor", arguments: { x: 10, y: 15 } },
+    { tool: "move_cursor", arguments: { x: 30, y: 35 } },
+  ]);
+  act(() => vi.advanceTimersByTime(80));
+  expect(socket.send).toHaveBeenCalledTimes(2);
+});
+
+it("spaces continuously queued moves by at least 40 ms", () => {
+  const { socket, move } = setupCursorInput();
+  const sentAt: number[] = [];
+  socket.send.mockImplementation(() => { sentAt.push(performance.now()); });
+  for (let x = 10; x <= 130; x += 10) {
+    move(x);
+    act(() => vi.advanceTimersByTime(10));
+  }
+  act(() => vi.advanceTimersByTime(30));
+  expect(sentAt).toEqual([0, 40, 80, 120, 160]);
+  expect(sentDesktopInputs(socket).at(-1)).toEqual({ tool: "move_cursor", arguments: { x: 130, y: 130 } });
+});
+
+it.each([
+  { tool: "click", clientX: 52, clientY: 61, args: { button: "left", count: 1, x: 52, y: 61 } },
+  {
+    tool: "drag", clientX: 90, clientY: 110,
+    args: { button: "left", from_x: 50, from_y: 60, to_x: 90, to_y: 110, duration_ms: 40 },
+  },
+])("cancels the queued move on pointer press and uses the $tool coordinates", ({ tool, clientX, clientY, args }) => {
+  const { canvas, socket, move } = setupCursorInput();
+  move(10);
+  move(20);
+  fireEvent.pointerDown(canvas, { pointerId: 1, clientX: 50, clientY: 60, button: 0 });
+  move(70);
+  act(() => vi.advanceTimersByTime(40));
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  fireEvent.pointerUp(canvas, { pointerId: 1, clientX, clientY });
+  expect(sentDesktopInputs(socket)).toEqual([
+    { tool: "move_cursor", arguments: { x: 10, y: 10 } },
+    { tool, arguments: args },
+  ]);
+});
+
+it.each(["hand back", "lose control", "close", "switch", "unmount"])(
+  "discards a pending move on %s",
+  async (action) => {
+    const { view, socket, move } = setupCursorInput();
+    move(10);
+    move(20);
+    switch (action) {
+      case "hand back":
+        await act(async () => fireEvent.submit(screen.getByRole("button", { name: "Hand back" }).closest("form")!));
+        expect(JSON.parse(socket.send.mock.lastCall![0])).toEqual({ type: "hand_back", note: "" });
+        break;
+      case "lose control":
+        // A grant before the timer expires must not revive the old move.
+        act(() => {
+          socket.message({ type: "state", controller: "agent", controls: false });
+          socket.message({ type: "state", controller: "owner", controls: true });
+        });
+        break;
+      case "close":
+        act(() => socket.onclose?.());
+        expect(screen.getByRole("button", { name: "Reconnect" })).toBeVisible();
+        break;
+      case "switch":
+        view.rerender(<MachineDesktopPanel nodeId="other-node" />);
+        expect(socket.close).toHaveBeenCalledOnce();
+        grantDesktopControl(Socket.instances[1]!);
+        break;
+      case "unmount":
+        view.unmount();
+        expect(socket.close).toHaveBeenCalledOnce();
+        break;
+    }
+    act(() => vi.advanceTimersByTime(40));
+    expect(sentDesktopInputs(socket)).toEqual([{ tool: "move_cursor", arguments: { x: 10, y: 10 } }]);
+    if (action === "switch") {
+      const replacement = Socket.instances[1]!;
+      expect(replacement.send).not.toHaveBeenCalled();
+      move(30);
+      expect(sentDesktopInputs(replacement)).toEqual([{ tool: "move_cursor", arguments: { x: 30, y: 30 } }]);
+    }
+  },
+);
+
+it.each(["closed", "backlogged"])("checks a %s socket when the queued move is due", (condition) => {
+  const { socket, move } = setupCursorInput();
+  move(10);
+  move(20);
+  if (condition === "closed") socket.readyState = 3;
+  else socket.bufferedAmount = 65537;
+  act(() => vi.advanceTimersByTime(40));
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  socket.readyState = Socket.OPEN;
+  socket.bufferedAmount = 0;
+  move(30);
+  expect(sentDesktopInputs(socket).at(-1)).toEqual({ tool: "move_cursor", arguments: { x: 30, y: 30 } });
+  expect(socket.send).toHaveBeenCalledTimes(2);
+});
