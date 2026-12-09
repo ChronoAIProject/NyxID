@@ -2,8 +2,8 @@
 """Check real HTTP projections with disposable Docker MongoDB fixtures.
 
 Run in the backend container with python3-pymongo, the running server's setup
-secret/password, and NYXID_LIVE_DATABASE naming a nyxid_issue* database. Inactive
-synthetic bots avoid provider registration, polling, model calls and paid work.
+secret/password, and NYXID_LIVE_DATABASE naming a nyxid_issue* database. Synthetic bots use no provider registration, polling, model calls or paid work.
+The failed webhook fixture is enabled only while exercising active-bot lists.
 """
 import json
 import os
@@ -94,10 +94,19 @@ def run():
         health = call('GET', path + '/health', token=callers[role])
         assert set(health) == {'id', 'platform', 'label', 'platform_bot_username', 'user_id', 'mode', 'status', 'webhook_registered', 'can_write'}
         assert health['can_write'] is False
-        for query in ('?org_id=' + org, '?scope=all'):
-            listed = call('GET', '/api/v1/channel-bots' + query, token=callers[role])['bots']
-            listed = next(row for row in listed if row['id'] == bot_id)
-            assert 'credential_source' not in listed and 'gateway_state' not in listed
+        # Lists contain only enabled bots. User-credential Lark webhook bots
+        # have no polling worker; this failed fixture registers no provider.
+        db.channel_bots.update_one({'_id': bot_id}, {'$set': {'is_active': True}})
+        try:
+            for query in ('?org_id=' + org, '?scope=all'):
+                listed = call('GET', '/api/v1/channel-bots' + query, token=callers[role])['bots']
+                if role == 'viewer' and query == '?scope=all':
+                    assert not any(row['id'] == bot_id for row in listed)
+                    continue  # Unified inventory retains its existing can_proxy ACL.
+                listed = next(row for row in listed if row['id'] == bot_id)
+                assert 'credential_source' not in listed and 'gateway_state' not in listed
+        finally:
+            db.channel_bots.update_one({'_id': bot_id}, {'$set': {'is_active': False}})
         checks.append(role + ' Health and both bot list scopes omit management diagnostics')
         call('PATCH', path, {'label': 'unauthorized'}, callers[role], (403,))
     call('GET', path, token=callers['outsider'], statuses=(404, 403))
