@@ -16,16 +16,13 @@ use crate::{
     AppState,
     models::{
         assistant_action_receipt::COLLECTION_NAME as RECEIPTS,
-        remote_machine::{
-            AuthorizationState, COLLECTION_NAME as MACHINES, ManagedMachine, ResourceState,
-        },
-        remote_machine_operation::COLLECTION_NAME as OPERATIONS,
-        remote_machine_outbox::COLLECTION_NAME as OUTBOX,
         user::{COLLECTION_NAME as USERS, User, UserType},
     },
-    services::{key_service, personal_data_registry, remote_machine_service as lifecycle},
+    services::{key_service, personal_data_registry},
     test_utils::{connect_transaction_test_database, test_app_state, test_user},
 };
+
+const MACHINES: &str = "managed_machines";
 
 const DIRECT: &str = "/api/v1/users/me";
 const ASSISTANT: &str = "/api/v1/assistant/actions/org/account/delete";
@@ -50,9 +47,6 @@ impl Fixture {
         crate::services::personal_erasure_service::ensure_indexes(&db)
             .await
             .unwrap();
-        lifecycle::ensure_indexes(&db)
-            .await
-            .expect("lifecycle indexes");
         // The mounted profile read resolves the seeded platform role IDs even
         // for an ordinary owner. Match production startup before using that
         // read to prove each credential is valid.
@@ -67,19 +61,18 @@ impl Fixture {
             .await
             .expect("insert human owner");
         let machine = Uuid::new_v4().to_string();
-        let mut retained = lifecycle::CreateMachineInput::fixed(
-            &owner,
-            true,
-            "registry.test/node@sha256:0123456789abcdef",
-        )
-        .preview(&machine, Utc::now());
-        retained.resource_state = ResourceState::Paused;
-        retained.authorization_state = AuthorizationState::Revoked;
-        retained.sandbox_uid = Some(Uuid::new_v4().to_string());
-        retained.pvc_uid = Some(Uuid::new_v4().to_string());
-        retained.pvc_name = Some("retained-workspace".into());
-        db.collection::<ManagedMachine>(MACHINES)
-            .insert_one(retained)
+        db.collection::<Document>(MACHINES)
+            .insert_one(doc! {
+                "_id": &machine,
+                "owner_id": &owner,
+                "resource_state": "paused",
+                "authorization_state": "revoked",
+                "cleanup_state": "none",
+                "writer_admitted": false,
+                "sandbox_uid": Uuid::new_v4().to_string(),
+                "pvc_uid": Uuid::new_v4().to_string(),
+                "pvc_name": "retained-workspace",
+            })
             .await
             .expect("insert paused retained workspace");
         let state = test_app_state(db);
@@ -180,23 +173,17 @@ impl Fixture {
             None | Some(Bson::Null)
         ));
         let machine = self.machine_document().await;
-        assert!(matches!(
-            machine.get("deletion_basis"),
-            None | Some(Bson::Null)
-        ));
         assert_eq!(machine.get_str("resource_state"), Ok("paused"));
-        for collection in [RECEIPTS, OPERATIONS, OUTBOX] {
-            assert_eq!(
-                self.state
-                    .db
-                    .collection::<Document>(collection)
-                    .count_documents(doc! {})
-                    .await
-                    .expect("count effects"),
-                0,
-                "denied input must not reserve or mutate {collection}"
-            );
-        }
+        assert_eq!(
+            self.state
+                .db
+                .collection::<Document>(RECEIPTS)
+                .count_documents(doc! {})
+                .await
+                .expect("count effects"),
+            0,
+            "denied input must not reserve or mutate {RECEIPTS}"
+        );
     }
 
     async fn machine_document(&self) -> Document {
@@ -295,7 +282,7 @@ impl Fixture {
         [(oauth, false), (key.full_key, true)]
     }
 
-    async fn assert_durable_owner_basis_and_idempotent_cleanup(&self, started: bson::DateTime) {
+    async fn assert_durable_owner_basis_and_idempotent_cleanup(&self) {
         assert!(
             self.state
                 .db
@@ -324,35 +311,13 @@ impl Fixture {
         .unwrap();
         assert_eq!(replay.id, job.id);
         let before = self.machine_document().await;
-        let basis = before
-            .get_document("deletion_basis")
-            .expect("durable consent basis");
-        assert_eq!(basis.get_str("owner_id"), Ok(self.owner.as_str()));
-        assert_eq!(basis.get_str("source"), Ok("account_owner"));
-        assert_eq!(basis.get_str("policy_version"), Ok(POLICY));
-        let accepted = basis
-            .get_datetime("accepted_at")
-            .expect("BSON consent timestamp");
-        assert!(*accepted >= started && *accepted <= bson::DateTime::now());
-        let basis = basis.clone();
         let pvc = before
             .get_str("pvc_uid")
             .expect("retained PVC UID")
             .to_owned();
-        assert_eq!(
-            Box::pin(lifecycle::suspend_ineligible(&self.state.db))
-                .await
-                .expect("owner deletion recovery sweep"),
-            1
-        );
-        assert_eq!(
-            Box::pin(lifecycle::suspend_ineligible(&self.state.db))
-                .await
-                .expect("replayed recovery sweep"),
-            0
-        );
-        // Exercise the same durable worker used in production. Allocated
-        // runtime/volume evidence is still absent: completion must stay pending.
+        // Exercise the same durable worker used in production. A non-deleted
+        // retained managed_machines row halts the machine domain in
+        // operator_action until the volume is removed and the row updated.
         for _ in 0..24 {
             self.state
                 .db
@@ -386,16 +351,18 @@ impl Fixture {
                 .unwrap();
         assert_eq!(pending.id, job.id);
         assert!(pending.completed_at.is_none());
-        assert!(
-            pending
-                .domains
-                .iter()
-                .any(|domain| domain.domain == "machine"
-                    && domain.status != crate::models::personal_erasure::DomainStatus::Complete)
+        assert_eq!(
+            pending.status,
+            crate::models::personal_erasure::ErasureStatus::OperatorAction
         );
-        // The account row is removed before Machine cleanup completes; the
-        // durable owner barrier still refuses writes and the Machine record
-        // keeps its own deletion basis below.
+        assert!(pending.domains.iter().any(|domain| {
+            domain.domain == "machine"
+                && domain.status == crate::models::personal_erasure::DomainStatus::OperatorAction
+                && domain.reason.as_deref() == Some("machine_lifecycle_reconciliation_required")
+        }));
+        // The account row is removed before manual volume reconciliation; the
+        // durable owner barrier still refuses writes and the retained row stays
+        // untouched in MongoDB.
         assert!(
             self.state
                 .db
@@ -410,35 +377,8 @@ impl Fixture {
             Err(crate::errors::AppError::Conflict(_))
         ));
         let after = self.machine_document().await;
-        assert_eq!(after.get_document("deletion_basis"), Ok(&basis));
-        assert_eq!(after.get_str("resource_state"), Ok("deleting"));
-        assert_eq!(after.get_str("authorization_state"), Ok("revoked"));
-        assert_eq!(after.get_bool("writer_admitted"), Ok(false));
+        assert_eq!(after.get_str("resource_state"), Ok("paused"));
         assert_eq!(after.get_str("pvc_uid"), Ok(pvc.as_str()));
-        assert_eq!(
-            self.state
-                .db
-                .collection::<Document>(OPERATIONS)
-                .count_documents(doc! {"machine_id":&self.machine,"action":"delete"})
-                .await
-                .expect("cleanup operation count"),
-            1
-        );
-        assert_eq!(
-            self.state
-                .db
-                .collection::<Document>(OUTBOX)
-                .count_documents(doc! {"machine_id":&self.machine,"kind":"delete_sandbox"})
-                .await
-                .expect("cleanup outbox count"),
-            1
-        );
-        assert!(
-            lifecycle::finalize_unallocated_delete(&self.state.db, &self.machine)
-                .await
-                .expect("cleanup still requires physical evidence")
-                .is_none()
-        );
     }
 }
 
@@ -580,7 +520,6 @@ async fn assistant_account_delete_rejects_valid_oauth_and_api_key_before_receipt
 async fn direct_owner_account_delete_retains_policy_basis_while_physical_cleanup_is_pending_and_replayed()
  {
     let f = Fixture::new("direct_account_durable_basis").await;
-    let started = bson::DateTime::now();
     let response = f
         .request(
             &f.human_token,
@@ -595,8 +534,7 @@ async fn direct_owner_account_delete_retains_policy_basis_while_physical_cleanup
     assert_eq!(response.1["status"], "accepted");
     assert!(response.1["completed_at"].is_null());
     assert_retained_collections(&response.1);
-    f.assert_durable_owner_basis_and_idempotent_cleanup(started)
-        .await;
+    f.assert_durable_owner_basis_and_idempotent_cleanup().await;
 
     let admin_id = Uuid::new_v4().to_string();
     let mut admin = test_user(&admin_id, UserType::Person);
@@ -651,7 +589,6 @@ async fn direct_owner_account_delete_retains_policy_basis_while_physical_cleanup
 async fn assistant_owner_account_delete_retains_policy_basis_while_physical_cleanup_is_pending_and_replayed()
  {
     let f = Fixture::new("assistant_account_durable_basis").await;
-    let started = bson::DateTime::now();
     let response = f
         .request(
             &f.human_token,
@@ -675,7 +612,6 @@ async fn assistant_owner_account_delete_retains_policy_basis_while_physical_clea
         .expect("read completed action receipt")
         .expect("receipt exists");
     assert_eq!(receipt.get_str("status"), Ok("completed"));
-    f.assert_durable_owner_basis_and_idempotent_cleanup(started)
-        .await;
+    f.assert_durable_owner_basis_and_idempotent_cleanup().await;
     f.state.db.drop().await.expect("drop fixture");
 }

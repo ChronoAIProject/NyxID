@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { machineGrantListSchema, machineGrantReadSchema, machineGrantSchema, machineGrantSelectionSchema, readMachineConsentScope } from "./machine-grants";
+import { machineGrantReadSchema, machineGrantSchema, machineGrantSelectionSchema, readMachineConsentScope } from "./machine-grants";
 
 it("tolerates an older response and distinguishes a future OAuth status", () => {
   const legacy = { grant: null, source_and_grant_valid: false };
@@ -69,11 +69,6 @@ describe("Machine grant contracts", () => {
     const row = { id: "grant", source: { kind: "api_key", api_key_id: "key", api_key_state_version_at_approval: 1 }, revision: 1, policy_revision: 1, status: "active", expires_at: "unknown", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", revoked_at: null, revoked_reason: null, assignments: {} };
     expect(machineGrantSchema.safeParse(row).success).toBe(false);
     expect(machineGrantSchema.safeParse({ ...row, expires_at: "2026-12-01T00:00:00+00:00" }).success).toBe(true);
-  });
-  it("distinguishes legacy absent pagination from a terminal page and rejects empty cursors", () => {
-    expect(machineGrantListSchema.parse({ external_grants: [] }).next_cursor).toBeUndefined();
-    expect(machineGrantListSchema.parse({ external_grants: [], next_cursor: null }).next_cursor).toBeNull();
-    expect(machineGrantListSchema.safeParse({ external_grants: [], next_cursor: "" }).success).toBe(false);
   });
   it("accepts fully legacy checks but rejects partial or contradictory independent validity", () => {
     const legacy = { grant: null, source_and_grant_valid: true };

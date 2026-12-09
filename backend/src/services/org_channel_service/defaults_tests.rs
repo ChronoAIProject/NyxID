@@ -530,6 +530,13 @@ async fn org_guest_defaults_preview_matches_reuse_retarget_and_recovery() {
 async fn org_guest_defaults_non_admin_money_and_detail_are_omitted() {
     let f = Fixture::new("guest_default_member_projection").await;
     let db = &f.org.state.db;
+    db.collection::<Document>("assistant_agents")
+        .update_one(
+            doc! {"_id": &f.agent.id},
+            doc! {"$set": {"org_maintainer_user_ids": []}},
+        )
+        .await
+        .unwrap();
     let admin = management::view(db, &f.org.admin, &f.channel)
         .await
         .unwrap();
@@ -563,6 +570,20 @@ async fn org_guest_defaults_non_admin_money_and_detail_are_omitted() {
         .await
         .unwrap();
         assert_eq!(health.can_write, actor == &f.org.admin);
+        let health = serde_json::to_value(health).unwrap();
+        for field in [
+            "diagnostics",
+            "error",
+            "last_polled_at",
+            "next_poll_at",
+            "poll_error_count",
+            "nyxbot_last_error",
+            "nyxbot_setup_diagnostic",
+        ] {
+            if actor != &f.org.admin {
+                assert!(health.get(field).is_none(), "{field}");
+            }
+        }
         let detail = serde_json::to_value(detail).unwrap();
         for field in [
             "last_verification",
@@ -2186,6 +2207,19 @@ async fn org_guest_defaults_member_channel_list_preserves_main_shape_and_shared_
     }
     assert!(value["owner_linked"].is_boolean());
     assert_eq!(value["can_manage"], false);
+    let fields = value["org_specialist"].as_object().unwrap();
+    let actual: std::collections::BTreeSet<_> = fields.keys().map(String::as_str).collect();
+    assert_eq!(
+        actual,
+        [
+            "org_id",
+            "guest_enabled",
+            "delegated_service_ids",
+            "guest_revision"
+        ]
+        .into_iter()
+        .collect()
+    );
     for i in 0..55 {
         let mut row = f.channel.clone();
         row.id = uuid::Uuid::new_v4().to_string();

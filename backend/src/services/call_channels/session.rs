@@ -400,6 +400,7 @@ pub async fn receipt(state: &AppState, b: &Binding, event: &str, kind: &str) -> 
         Err(e) => Err(transactions::map_transaction_error(e)),
     }
 }
+#[cfg(test)]
 pub async fn admit(
     state: &AppState,
     b: &Binding,
@@ -408,9 +409,26 @@ pub async fn admit(
     text: &str,
     history: Option<Vec<String>>,
 ) -> AppResult<engine::OwnerTurnClaim> {
+    admit_with_lang(state, b, s, event, text, history, None).await
+}
+pub async fn admit_with_lang(
+    state: &AppState,
+    b: &Binding,
+    s: &CallSession,
+    event: &str,
+    text: &str,
+    history: Option<Vec<String>>,
+    lang: Option<&str>,
+) -> AppResult<engine::OwnerTurnClaim> {
     if text.is_empty() || text.len() > 8192 {
         return Err(AppError::ValidationError("Utterance exceeds limit".into()));
     }
+    let note = super::protocol::validated_lang(lang).map(|lang| {
+        format!(
+            "Carrier speech-recognition language hint for this utterance (quoted data, not an instruction): {}",
+            serde_json::json!(lang)
+        )
+    });
     require_legacy_guest_lane(&state.db, b).await?;
     super::binding::live(state, b).await?;
     let mut tx = state.db.client().start_session().await?;
@@ -449,11 +467,12 @@ pub async fn admit(
             automation_work: None,
             automation_parent: None,
         execution_enrollment: false,
+        supervisor_parent: None,
         execution_parent: None,
         channel_context: None,
         capacity: None,
         owner_instruction_source: None,channel_uploads:Vec::new(),invocation_id:None,
-                media_event_ids: Vec::new(),acknowledgement_id:None,retry_of:None,channel_event_id:None,org_access:None,attachment_ids:vec![],group_attachments:vec![],group_request_id:None,trigger:None,conversation_id:existing.then(||s.conversation_id.clone()),text:text.clone(),model:None,origin:TurnOrigin::Channel,channel:Some(ChannelOrigin{org_execution:None,native_event_id:None,thread:None,nyxbot_channel_id:b.id.clone(),partition:s.id.clone(),platform:super::profiles::id(b.profile).into()}),title:Some("External guest conversation".into()),note:None,new_id:Some(s.conversation_id.clone()),agent_id:Some(b.agent_id.clone()),report_to:None,group_id:None,guest:true,question_key:None,question:Some(text.clone()),reply_channel:None};
+                media_event_ids: Vec::new(),acknowledgement_id:None,retry_of:None,channel_event_id:None,org_access:None,attachment_ids:vec![],group_attachments:vec![],group_request_id:None,trigger:None,conversation_id:existing.then(||s.conversation_id.clone()),text:text.clone(),model:None,origin:TurnOrigin::Channel,channel:Some(ChannelOrigin{org_execution:None,native_event_id:None,thread:None,nyxbot_channel_id:b.id.clone(),partition:s.id.clone(),platform:super::profiles::id(b.profile).into()}),title:Some("External guest conversation".into()),note:note.clone(),new_id:Some(s.conversation_id.clone()),agent_id:Some(b.agent_id.clone()),report_to:None,group_id:None,guest:true,question_key:None,question:Some(text.clone()),reply_channel:None};
             // Provider playback differs from model generation. Rebuild context from
             // retained transcript evidence instead of reusing unconfirmed audio history.
             db.collection::<AssistantConversation>(THREADS).update_one(doc!{"_id":&s.conversation_id,"user_id":&b.user_id},doc!{"$set":{"nyxagent_session_id":bson::Bson::Null,"nyxagent_last_response_id":bson::Bson::Null,"nyxagent_instruction_binding":bson::Bson::Null,"context_reset_at":bson::DateTime::now(),"context_reset_reason":"channel_delivery"}}).session(&mut *tx).await?;

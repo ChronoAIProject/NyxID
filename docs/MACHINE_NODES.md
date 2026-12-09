@@ -124,9 +124,7 @@ before the request.
 Machine settings links open the exact editor through
 `/assistant?agent=<agent>&details=grants&machine=<node>`. The initial link opens
 its target once; leaving it with Back and switching tabs does not reopen it.
-Closing the unified Machines → Details sheet clears its `/assistant/machines?machine=<node>` selection and preserves the Saved logins tab when it was selected. Details → Access preselects the assigned specialist for a hosted machine. A known self-hosted machine
-visible to an organization member opens a maintenance-status notice when the
-member cannot manage it; it never opens the remote-machine tombstone view.
+Closing the unified Machines → Details sheet clears its `/assistant/machines?machine=<node>` selection and preserves the Saved logins tab when it was selected. A known machine visible to an organization member opens a maintenance-status notice when the member cannot manage it.
 Setup assignment pickers exclude shared, destroyed and non-maintainable specialists and enforce the selected owner. Details → Access also offers same-organization read-only specialists with membership editing disabled. Their detailed workspace and capability settings are visible only to maintainers; the view does not request those settings for non-maintainers.
 
 **Saved logins on this machine** shows inherited, explicit-empty and selected
@@ -720,6 +718,11 @@ logging to a website and then hand back the control to nyxbot".
     The web viewer uses the frontend's same-origin `/api/v1/` WebSocket proxy,
     preserving session cookies and the page's `connect-src 'self'` policy.
     `node_ws_url` is companion ingress and must not select the human viewer host.
+  - The web viewer composites JPEG updates in sequence on an offscreen canvas.
+    At most once per browser animation frame, it copies the latest composite
+    to the visible canvas and draws the current agent cursor. It resizes the
+    visible canvas only when the frame dimensions change and cancels pending
+    presentation when the viewer closes or switches sessions.
   - Cross-replica: follow the existing browser SSH terminal (`/ssh/{id}/terminal`)
     and node dispatch patterns, so the browser and the node can be on different
     replicas.
@@ -1923,7 +1926,7 @@ their existing authority semantics. Preferences are checked before the card; a
 model declaration is not human target selection. See
 [NyxBot execution](NYXBOT_SERVICE_EXECUTION.md).
 
-Externally authorized Remote Machine jobs use their existing source and machine
+Externally authorized Machine jobs use their existing source and machine
 grants instead of NyxBot chat consent. Authorized Apps shows the saved OAuth
 and Machine permission status, including which source or grant check blocks
 Machine access. The owner starts initial approval or reauthorization from the

@@ -1273,7 +1273,6 @@ export function ChannelBotDetailPage() {
       <DetailRow label={translateUi("Bot Username")} value={bot.platform_bot_username || "-"} />
       <DetailRow label={translateUi("Status")} value={statusLabel(bot.status)} />
     </DetailSection>
-    <ChannelBotHealthCard botId={bot.id} />
   </div>;
 
   return (

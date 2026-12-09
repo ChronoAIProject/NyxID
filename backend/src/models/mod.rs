@@ -14,9 +14,11 @@ pub mod assistant_wire_log;
 pub mod audit_log;
 pub mod auth_device_code;
 pub mod authorization_code;
+pub mod billing_country_tax_state;
 pub mod billing_credit_transfer;
 pub mod billing_funding_link;
 pub mod billing_fx;
+pub mod billing_lago_customer_claim;
 pub mod billing_ledger;
 pub mod billing_plan_sync;
 pub mod billing_profile;
@@ -233,10 +235,6 @@ pub mod assistant_voice;
 pub mod assistant_voice_session;
 pub mod machine_access;
 pub mod machine_free_slot;
-pub mod remote_machine;
-pub mod remote_machine_bootstrap;
-pub mod remote_machine_operation;
-pub mod remote_machine_outbox;
 pub mod service_concurrency;
 pub mod service_preference;
 
@@ -254,11 +252,8 @@ pub mod machine_oauth_consent_request;
 pub mod machine_external_execution;
 pub mod machine_external_grant;
 
-pub mod remote_machine_event;
-
 pub mod platform_installation;
 pub mod platform_manager_delivery;
-pub mod remote_machine_storage;
 
 pub mod channel_adapter;
 pub mod platform_public_contract;

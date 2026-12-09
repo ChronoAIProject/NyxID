@@ -174,7 +174,7 @@ pub async fn redeem(
         },
         codes::Delivery::AgentKey(delivery) => AuthDevicePollResponse::AgentKey {
             delivery: Box::new(super::auth_agent_key::DeliveryResponse {
-                credential: delivery.credential.to_string(),
+                credential: delivery.credential,
                 credential_id: delivery.credential_id,
                 credential_expires_at: delivery.credential_expires_at,
                 label: delivery.label,
@@ -253,4 +253,24 @@ pub async fn revoke(
     )
     .await?;
     Ok(Json(serde_json::json!({"ok": true})))
+}
+
+#[cfg(test)]
+#[test]
+fn guarded_login_code_agent_key_delivery_preserves_json_wire_bytes() {
+    use super::auth_agent_key::guarded_delivery_tests::{WIRE, fixture};
+    let response = AuthDevicePollResponse::AgentKey {
+        delivery: Box::new(fixture()),
+    };
+    let wire = serde_json::to_string(&response).unwrap();
+    assert_eq!(
+        wire,
+        format!("{{\"auth_kind\":\"agent_key\",{}", &WIRE[1..])
+    );
+    let decoded: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(
+        decoded["credential"].as_str(),
+        Some("nyx1955-dummy-delivery")
+    );
+    assert_eq!(serde_json::to_value(&response).unwrap(), decoded);
 }

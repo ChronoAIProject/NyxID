@@ -63,10 +63,11 @@ def run():
         'bot_token_encrypted': Binary(b''), 'webhook_secret_hash': 'local-unused', 'webhook_registered': False,
         'status': 'failed', 'is_active': False, 'app_id': 'private-business-id', 'connection_id': 'private-connection',
         'poll_cursor': 'private-cursor', 'poll_error_count': 4, 'error': 'private-diagnostic',
+        'diagnostics': {'last_webhook_error': {'code': '10005', 'reason': 'private-health-error', 'at': now}, 'consecutive_errors': 2},
         'app_secret_encrypted': Binary(b'fixture'), 'lark_verification_token_encrypted': Binary(b'fixture'),
         'lark_encrypt_key_encrypted': Binary(b'fixture'), 'last_polled_at': now, 'created_at': now, 'updated_at': now})
     db.assistant_agents.insert_one({'_id': agent_id, 'user_id': org, 'kind': 'specialist', 'name': 'fixture',
-        'created_by': 'user', 'model': 'fixture', 'grants': {}, 'created_at': now, 'updated_at': now})
+        'created_by': 'user', 'model': 'fixture', 'grants': {}, 'org_maintainer_user_ids': [], 'created_at': now, 'updated_at': now})
     db.nyxbot_channels.insert_one({'_id': channel_id, 'user_id': admin_id, 'channel_bot_id': bot_id, 'bot_owner_id': org,
         'platform': 'lark', 'bot_label': 'Projection helper', 'transport': 'direct', 'status': 'failed',
         'route_api_key_id': str(uuid.uuid4()), 'agent_id': agent_id, 'org_specialist': {'version': 1, 'org_id': org,
@@ -80,6 +81,9 @@ def run():
     assert full['app_id'] == 'private-business-id' and full['connection_id'] == 'private-connection'
     assert full['error'] == 'private-diagnostic' and full['conversations_count'] == 0
     checks.append('organization Admin retains full management detail')
+    admin_health = call('GET', path + '/health', token=admin)
+    assert admin_health['error'] == 'private-diagnostic' and admin_health['poll_error_count'] == 4
+    assert admin_health['diagnostics']['last_webhook_error']['reason'] == 'private-health-error'
     allowed = {'id', 'platform', 'label', 'platform_bot_username', 'status', 'is_active', 'webhook_registered',
                'user_id', 'created_at', 'updated_at', 'can_manage'}
     for role in ('member', 'viewer'):
@@ -87,6 +91,14 @@ def run():
         assert set(detail) == allowed and detail['can_manage'] is False
         assert detail['id'] == bot_id and detail['label'] == full['label']
         checks.append(role + ' receives only the allowlisted bot projection')
+        health = call('GET', path + '/health', token=callers[role])
+        assert set(health) == {'id', 'platform', 'label', 'platform_bot_username', 'user_id', 'mode', 'status', 'webhook_registered', 'can_write'}
+        assert health['can_write'] is False
+        for query in ('?org_id=' + org, '?scope=all'):
+            listed = call('GET', '/api/v1/channel-bots' + query, token=callers[role])['bots']
+            listed = next(row for row in listed if row['id'] == bot_id)
+            assert 'credential_source' not in listed and 'gateway_state' not in listed
+        checks.append(role + ' Health and both bot list scopes omit management diagnostics')
         call('PATCH', path, {'label': 'unauthorized'}, callers[role], (403,))
     call('GET', path, token=callers['outsider'], statuses=(404, 403))
     checks.append('outsiders remain refused and non-admin writes remain refused')
@@ -97,7 +109,7 @@ def run():
     assert amounts <= set(admin_view) and not amounts.intersection(member_view)
     assert admin_view['spent_today_credits'] == '0.125' and admin_view['reserved_today_credits'] == '0.25'
     assert member_view['can_manage'] is False and admin_view['can_manage'] is True
-    checks.append('Member specialist settings omit all four amounts while Admin retains exact values')
+    checks.append('Member settings omit amounts and Admin outside maintainer list retains exact amounts and management rights')
     for role in ('viewer', 'outsider'):
         call('GET', settings, token=callers[role], statuses=(403, 404))
     checks.append('Viewer and outsider specialist settings ACLs remain enforced')
@@ -110,7 +122,7 @@ def run():
     inventory = '/api/v1/assistant/nyxagent/channels'
     admin_rows = call('GET', inventory, token=admin)['channel_agents']
     admin_row = next(row for row in admin_rows if row['id'] == channel_id)
-    assert admin_row['can_manage'] is True
+    assert admin_row['can_manage'] is False  # Admin is outside the specialist maintainer list.
     assert 'default_daily_credits' in admin_row['org_specialist']
     db.nyxbot_channels.update_one({'_id': channel_id}, {'$set': {'user_id': members['viewer']}})
     viewer_rows = call('GET', inventory, token=callers['viewer'])['channel_agents']
@@ -118,8 +130,25 @@ def run():
     assert viewer_row['can_manage'] is False
     assert not amounts.intersection(viewer_row['org_specialist'])
     checks.append('downgraded transport creator cannot read amounts through personal channel inventory')
+    # Missing manager configuration is projected consistently without provider IO.
+    manager_id = str(uuid.uuid4())
+    manager = dict(bot_snapshot)
+    manager.update(_id=manager_id, platform='telegram-new', credential_source='telegram_manager',
+                   platform_bot_id='missing-manager', status='active', is_active=True, webhook_registered=True)
+    db.channel_bots.insert_one(manager)
+    for role in ('admin', 'member', 'viewer'):
+        detail = call('GET', '/api/v1/channel-bots/' + manager_id, token=callers[role])
+        listed = call('GET', '/api/v1/channel-bots?org_id=' + org, token=callers[role])['bots']
+        item = next(row for row in listed if row['id'] == manager_id)
+        health = call('GET', '/api/v1/channel-bots/' + manager_id + '/health', token=callers[role])
+        assert detail['status'] == item['status'] == health['status'] == 'failed'
+        assert not detail['webhook_registered'] and not item['webhook_registered'] and not health['webhook_registered']
+    assert db.channel_bots.find_one({'_id': manager_id})['status'] == 'active'
+    db.channel_bots.update_one({'_id': manager_id}, {'$set': {'is_active': False}})
+    checks.append('missing Telegram manager status is consistent for Admin Member Viewer detail list and Health without changing stored status')
     db.org_memberships.update_one({'org_user_id': org, 'member_user_id': members['member']}, {'$set': {'revoked_at': datetime.utcnow()}})
     call('GET', path, token=callers['member'], statuses=(403, 404))
+    call('GET', path + '/health', token=callers['member'], statuses=(403, 404))
     call('GET', settings, token=callers['member'], statuses=(403, 404))
     assert db.channel_bots.find_one({'_id': bot_id}) == bot_snapshot
     checks.append('revocation takes effect on subsequent reads and projection reads preserve the bot record')

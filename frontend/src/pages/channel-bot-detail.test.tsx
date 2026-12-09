@@ -163,7 +163,7 @@ vi.mock("@/hooks/use-channel-activities", () => ({
 it("uses membership for read-only settings with main's detail response and no can_write field", () => {
   render(<ChannelBotDetailPage />);
   expect(screen.getByText("An organization admin can change these settings.")).toBeVisible();
-  expect(screen.getByRole("region", { name: "Channel health" })).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Channel health" })).not.toBeInTheDocument();
   expect(apiKeys).toHaveBeenCalledWith({ orgId: "org-1", enabled: false });
   expect(screen.queryByRole("button", { name: /Delete Bot|Add Route|Verify/i })).not.toBeInTheDocument();
 });

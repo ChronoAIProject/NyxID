@@ -2647,6 +2647,14 @@ Forged or mis-targeted deliveries (`signature`, `target`, `platform_mismatch`) n
 
 Verify and Resubscribe finish with a live read-only check: NyxID's callback must be a valid webhook in `GET /2/webhooks`, and every selected event must be subscribed with the bot's tag in `GET /2/activity/subscriptions`. A missing subscription persists `registered: false` with `subscription_missing` or `webhook_missing`. Missing platform webhook credentials on Resubscribe persist `webhook_unconfigured`.
 
+**Read projections.** Owner and organization Admin Health responses include the
+management diagnostics and recovery advice. Member and Viewer Health responses
+contain only `id`, `platform`, `label`, `platform_bot_username`, `user_id`, `mode`,
+`status`, `webhook_registered` and `can_write: false`. Stored errors, polling
+counters/timestamps, diagnostics, NyxBot setup/restore evidence and recovery advice
+are omitted. The web read-only detail shows the shared bot status; diagnostic and
+recovery cards require management rights. See [bot detail and list projections](chat/09-nyxbot-orchestrator.md#guest-settings-and-binding-recovery).
+
 **Failure codes and actions.** One recommendation function (`services/channel_bot_health.rs`) serves Health, the `channel_bot_failed` audit and the owner notice:
 
 | `failure_reason` / reply `reason` | Meaning | `recommended_action` |

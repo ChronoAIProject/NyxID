@@ -106,11 +106,26 @@ pub(crate) async fn load(
 }
 
 /// Use one owner snapshot and one agent query for the channel page.
+pub(crate) struct ChannelPageRights {
+    pub(crate) manageable_agents: std::collections::HashSet<String>,
+    pub(crate) amount_owners: std::collections::HashSet<String>,
+}
+
 pub(crate) async fn manageable_agents(
     db: &Database,
     actor: &str,
     channels: &[NyxbotChannel],
 ) -> AppResult<std::collections::HashSet<String>> {
+    Ok(channel_page_rights(db, actor, channels)
+        .await?
+        .manageable_agents)
+}
+
+pub(crate) async fn channel_page_rights(
+    db: &Database,
+    actor: &str,
+    channels: &[NyxbotChannel],
+) -> AppResult<ChannelPageRights> {
     use crate::services::org_agent_service::{owners_for_page, specialist_rights};
     use futures::TryStreamExt;
     let owners = channels
@@ -119,7 +134,10 @@ pub(crate) async fn manageable_agents(
         .collect();
     let owners = owners_for_page(db, actor, owners).await?;
     if owners.is_empty() {
-        return Ok(Default::default());
+        return Ok(ChannelPageRights {
+            manageable_agents: Default::default(),
+            amount_owners: Default::default(),
+        });
     }
     let pairs: std::collections::HashSet<_> = channels
         .iter()
@@ -137,7 +155,12 @@ pub(crate) async fn manageable_agents(
         .await?
         .try_collect()
         .await?;
-    Ok(agents
+    let amount_owners = owners
+        .iter()
+        .filter(|(_, (acl, _))| acl.can_write())
+        .map(|(id, _)| id.clone())
+        .collect();
+    let manageable_agents = agents
         .into_iter()
         .filter(|agent| {
             pairs.contains(&(agent.id.as_str(), agent.user_id.as_str()))
@@ -147,7 +170,11 @@ pub(crate) async fn manageable_agents(
                 })
         })
         .map(|agent| agent.id)
-        .collect())
+        .collect();
+    Ok(ChannelPageRights {
+        manageable_agents,
+        amount_owners,
+    })
 }
 
 pub(crate) struct GuestViewInputs {
@@ -180,10 +207,11 @@ pub(crate) async fn view_inputs(
         .collection::<AssistantAgent>("assistant_agents")
         .find_one(doc! {"_id":&row.agent_id,"user_id":&b.org_id,"destroyed_at":null})
         .await?;
-    let admin = agent.as_ref().is_some_and(|a| {
-        let rights = crate::services::org_agent_service::specialist_rights(actor, a, &access);
-        rights.can_govern && rights.can_maintain
-    });
+    // Guest settings use organization administration rights, as does PUT.
+    let admin = matches!(
+        access,
+        crate::services::org_service::OwnerAccess::AsOrgAdmin { .. }
+    );
     let services = match agent.as_ref() {
         Some(agent) => guest_services(db, agent).await?,
         None => Vec::new(),

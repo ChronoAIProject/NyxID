@@ -17,6 +17,10 @@ pub enum SubmitOutcome {
     Failed,
 }
 #[async_trait::async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait CrashReportExporter: Send + Sync {
     fn destination_id(&self) -> &str;
     async fn submit(&self, report: &SanitizedReport<'_>) -> SubmitOutcome;

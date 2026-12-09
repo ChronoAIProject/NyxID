@@ -128,6 +128,9 @@ pub async fn visible_nodes(db: &Database, chat: &ChatAuthority) -> AppResult<Vec
                 "$in":owners
             },
             "is_active":true,
+            "metadata.provisioning_source": {
+                "$nin": node_service::HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice()
+            },
             "machine.version":nyxid_machine::PROTOCOL_VERSION as i64,
             "$or":[{
                 "machine.shell":true
@@ -149,6 +152,9 @@ pub fn granted(chat: &ChatAuthority, node: &Node) -> bool {
 }
 
 pub fn capable(node: &Node, operation: Operation) -> AppResult<()> {
+    if node_service::is_retired_hosted_node(node) {
+        return Err(AppError::MachineNotAllowed);
+    }
     if node.status != NodeStatus::Online {
         return Err(AppError::NodeOffline(
             "Machine is offline; ask the owner to start its daemon".into(),
@@ -239,22 +245,10 @@ pub fn issue_job_with_id<'a>(
             .map(|profile| profile.runtime_id.clone())
             .filter(|id| uuid::Uuid::parse_str(id).is_ok())
             .ok_or_else(|| AppError::NodeOffline("Machine runtime has not connected".into()))?;
-        let runtime_generation = if super::remote_machine_runtime::is_managed(node) {
-            if timeout == 0 || timeout > 3600 {
-                return Err(AppError::ValidationError(
-                    "Managed command timeout must be 1 to 3600 seconds".into(),
-                ));
-            }
-            let machine = super::remote_machine_service::managed_machine_for_node(db, &node.id)
-                .await?
-                .ok_or(AppError::MachineNotAllowed)?;
-            Some(
-                u64::try_from(machine.runtime_generation)
-                    .map_err(|_| AppError::MachineAuthorityStale)?,
-            )
-        } else {
-            None
-        };
+        if node_service::is_retired_hosted_node(node) {
+            return Err(AppError::MachineNotAllowed);
+        }
+        let runtime_generation = None;
         let job = MachineJob {
             automation_run_id: chat.automation_work.as_ref().map(|w| w.run_id.clone()),
             execution_task: super::execution_permission_dispatch::tasks::child(chat),
@@ -447,6 +441,9 @@ pub async fn resolve_grant_change(
                     "$in":&owners
                 },
                 "is_active":true,
+                "metadata.provisioning_source": {
+                    "$nin": node_service::HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice()
+                },
                 "machine.version":nyxid_machine::PROTOCOL_VERSION as i64
             })
             .await?

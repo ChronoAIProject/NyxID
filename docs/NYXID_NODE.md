@@ -1120,9 +1120,7 @@ after provisioning. Existing containers and stored assignments keep their
 recorded choice; change an existing container's intent through `node setup`
 inside it rather than passing a new choice to Docker start/restart.
 
-The Docker CLI uses self-hosted registration and sets
-`NYXID_MACHINE_MANAGED=0`, including when its image reference is locally tagged
-with the node-only image. It forwards `NYXID_NODE_URL`, `NYXID_NODE_TOKEN` and
+The Docker CLI uses self-hosted registration. It forwards `NYXID_NODE_URL`, `NYXID_NODE_TOKEN` and
 configured CA certificates only to the selected node container. The probe gets
 none of these variables or certificate mounts. Image-declared anonymous volumes
 may be created for the probe; Docker removes them with its `--rm` container.
@@ -1140,15 +1138,7 @@ you explicitly remove them. If you remove the container but keep its volumes,
 the next start performs fresh preflight and requires an explicit legacy choice
 on an unsupported host before it can reopen a legacy identity.
 
-For a self-hosted browserless node-only image, explicitly set
-`NYXID_MACHINE_MANAGED=0` and `NYXID_MACHINE_SEPARATION=shared-legacy` after
-reviewing the warning above. Missing selection defaults to automatic and
-refuses before registration because this image has no managed Chromium;
-`require-separated` also refuses. Unknown or empty selections are rejected.
-Existing node-only config volumes retain their stored intent. **A separate
-container per agent is the recommended isolation model for node-only
-containers**; containers share the host kernel and do not provide a VM boundary.
-Full machine images also read `NYXID_MACHINE_SEPARATION` during first setup.
+Machine images read `NYXID_MACHINE_SEPARATION` during first setup.
 
 The profile adds clone/unshare/setns to the Moby default; no additional
 capabilities are needed. Agent commands, file workers, cua and Chromium inherit

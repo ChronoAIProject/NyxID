@@ -70,6 +70,9 @@ test.beforeEach(async ({ page }) => {
   await page.route("**/api/v1/channel-bots?**", (route) =>
     route.fulfill({ json: { bots: [], total: 0 } }),
   );
+  await page.route("**/api/v1/channel-bots/*/guest-setup", (route) =>
+    route.fulfill({ json: { available: false, enabled: false, bot_revision: 0 } }),
+  );
 });
 
 test.afterEach(({ page }) => {
@@ -305,20 +308,23 @@ test("NyxBot settings ask before destructive actions in Auto; Full access delete
 }) => {
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   await openNyxBotSettings(page);
-  const settings = page.getByRole("dialog", { name: "NyxBot settings", exact: true });
-  const mode = settings.getByRole("combobox", { name: "Access mode" });
-  await expect(mode).toHaveText("Auto");
+  const settings = page.getByRole("dialog").filter({ has: page.getByRole("region", { name: "NyxBot settings", exact: true }) });
+  await settings.getByRole("button", { name: "Permissions Auto", exact: true }).click();
+  const mode = settings.getByRole("radiogroup", { name: "Access mode", exact: true });
+  await expect(mode.getByRole("radio", { name: /^Auto / })).toBeChecked();
   const bar = settings.getByRole("region", { name: "Unsaved changes" });
   await expect(bar).toHaveCount(0);
-  await mode.click();
-  await page.getByRole("option", { name: "Full access", exact: true }).click();
-  await expect(mode).toHaveText("Full access");
-  await expect(settings.getByRole("alert")).toContainText("without asking you first");
+  await mode.getByRole("radio", { name: /^Full access / }).click();
+  await expect(mode.getByRole("radio", { name: /^Full access / })).toBeChecked();
+  await expect(settings.getByRole("alert")).toContainText("Deletions cannot be undone");
   await bar.getByRole("button", { name: "Save changes" }).click();
   await page.getByRole("dialog", { name: "Review changes" }).getByRole("button", { name: "Save changes" }).click();
   await expect(bar).toHaveCount(0);
 
+  // Return through the page's back control before opening its channel page.
+  await settings.getByRole("button", { name: "NyxBot settings", exact: true }).click();
   // Channel bots: connect one (to NyxBot by default) and get a one-time owner link.
+  await settings.getByRole("button", { name: /^Chats & channels / }).click();
   await settings.getByRole("button", { name: "Connect another bot", exact: true }).click();
   await page.getByRole("button", { name: "Connect NyxID Approvals", exact: true }).click();
   const link = page.getByRole("region", { name: "Owner link" });
@@ -341,9 +347,8 @@ test("NyxBot settings ask before destructive actions in Auto; Full access delete
   await expect(page.getByRole("button", { name: "Allow", exact: true })).toHaveCount(0);
   await page.reload();
   await openNyxBotSettings(page);
-  await expect(
-    settings.getByRole("combobox", { name: "Access mode" }),
-  ).toHaveText("Full access");
+  await settings.getByRole("button", { name: "Permissions Full access", exact: true }).click();
+  await expect(settings.getByRole("radio", { name: /^Full access / })).toBeChecked();
 });
 
 function agentsNav(page: import("@playwright/test").Page) {
@@ -363,31 +368,32 @@ test("the Agents list pins NyxBot, opens a specialist's thread, and forgets a me
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   const nav = agentsNav(page);
   const nyxbot = nav.getByRole("button", { name: "NyxBot — your personal agent" });
-  await expect(nyxbot).toHaveAttribute("aria-expanded", "true");
+  await expect(nyxbot).toBeVisible();
   const researcher = nav.getByRole("button", { name: /^researcher, specialist/ });
   await expect(researcher).toBeVisible();
   // The landing is the NyxBot home.
   await expect(homeHeading(page)).toBeVisible();
 
   await researcher.click();
-  await expect(researcher).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByRole("navigation", { name: "Threads with researcher" })).toBeVisible();
   // Selecting an agent lands on its latest thread.
   await expect(page).toHaveURL(/c=nyxa-[a-f0-9]{32}/);
-  await expect(page.getByRole("heading", { name: "researcher" })).toBeVisible();
+  await expect(page.getByLabel("Conversation controls", { exact: true }).getByRole("heading", { name: "researcher", exact: true })).toBeVisible();
   await expect(page.getByText("Specialist", { exact: true })).toBeVisible();
   await expect(page.getByRole("article", { name: "Message from NyxBot" })).toContainText(
     "Find the three most urgent open GitHub issues.",
   );
   await expect(page.getByText("Found 3 urgent issues: #12, #15 and #18.")).toBeVisible();
   await expect(
-    nav.getByRole("group", { name: "Threads with researcher" }).getByRole("button", {
+    page.getByRole("navigation", { name: "Threads with researcher" }).getByRole("button", {
       name: "researcher",
       exact: true,
     }),
   ).toBeVisible();
 
-  await page.getByRole("button", { name: "Agent details" }).click();
+  await page.getByLabel("Conversation controls", { exact: true }).getByRole("button", { name: "Agent details", exact: true }).click();
   const details = page.getByRole("dialog", { name: "Agent details" });
+  await details.getByRole("tab", { name: "Memory", exact: true }).click();
   const memory = details.getByRole("list", { name: "researcher memory" });
   await expect(memory).toContainText("The user wants weekly issue digests on Mondays.");
   await memory
@@ -397,7 +403,8 @@ test("the Agents list pins NyxBot, opens a specialist's thread, and forgets a me
   await expect(memory).toContainText("Label urgent issues with the p0 tag.");
   await page.keyboard.press("Escape");
   await page.reload();
-  await page.getByRole("button", { name: "Agent details" }).click();
+  await page.getByLabel("Conversation controls", { exact: true }).getByRole("button", { name: "Agent details", exact: true }).click();
+  await details.getByRole("tab", { name: "Memory", exact: true }).click();
   await expect(
     page.getByRole("dialog", { name: "Agent details" }).getByRole("list", {
       name: "researcher memory",
@@ -419,27 +426,27 @@ test("creating an agent opens its home thread, and each agent keeps its own thre
   await dialog.getByRole("button", { name: "Create agent" }).click();
   await expect(page.getByRole("dialog", { includeHidden: true })).toHaveCount(0);
   await expect(page).toHaveURL(/c=nyxa-[a-f0-9]{32}/);
-  await expect(page.getByRole("heading", { name: "writer" })).toBeVisible();
+  await expect(page.getByLabel("Conversation controls", { exact: true }).getByRole("heading", { name: "writer", exact: true })).toBeVisible();
   const writer = nav.getByRole("button", { name: /^writer, specialist/ });
-  await expect(writer).toHaveAttribute("aria-expanded", "true");
+  await expect(writer).toBeVisible();
 
   await sendMessage(page, "Use GitHub");
   await expect(page.getByText("GitHub lookup succeeded.")).toBeVisible();
   await settled(page);
   // A second thread with the same agent.
-  await nav.getByRole("button", { name: "New chat with writer" }).click();
-  await expect(page.getByRole("heading", { name: "writer" })).toBeVisible();
+  await page.getByRole("button", { name: "New chat with writer" }).click();
+  await expect(page.getByLabel("Conversation controls", { exact: true }).getByRole("heading", { name: "writer", exact: true })).toBeVisible();
   await sendMessage(page, "Summarize the changelog");
   await expect(page.getByText("Working on it: Summarize the changelog")).toBeVisible();
   await settled(page);
-  const threads = nav.getByRole("group", { name: "Threads with writer" });
+  const threads = page.getByRole("navigation", { name: "Threads with writer" });
   await expect(threads.getByRole("button", { name: "Summarize the changelog", exact: true })).toBeVisible();
   await expect(threads.getByRole("button", { name: "writer", exact: true })).toBeVisible();
 
   // NyxBot's threads are separate.
   await nav.getByRole("button", { name: "NyxBot — your personal agent" }).click();
-  await expect(page.getByRole("heading", { name: "NyxBot", exact: true })).toBeVisible();
-  await expect(nav.getByRole("group", { name: "Threads with NyxBot" })).not.toContainText(
+  await expect(page.getByLabel("Conversation controls", { exact: true }).getByRole("heading", { name: "NyxBot", exact: true })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "Threads with NyxBot" })).not.toContainText(
     "Summarize the changelog",
   );
 });
@@ -497,7 +504,8 @@ test("NyxBot delegates to a sidebar specialist and is woken by its reply", async
 test("channel bots can be relinked to a specialist", async ({ page }) => {
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   await openNyxBotSettings(page);
-  const settings = page.getByRole("dialog", { name: "NyxBot settings", exact: true });
+  const settings = page.getByRole("dialog").filter({ has: page.getByRole("region", { name: "NyxBot settings", exact: true }) });
+  await settings.getByRole("button", { name: /^Chats & channels / }).click();
   await settings.getByRole("button", { name: "Connect another bot", exact: true }).click();
   await page.getByRole("button", { name: "Connect NyxID Approvals", exact: true }).click();
   await page.getByRole("button", { name: "Back to Channels", exact: true }).click();
@@ -513,7 +521,7 @@ test("channel bots can be relinked to a specialist", async ({ page }) => {
   const researcher = agentsNav(page).getByRole("button", { name: /^researcher, specialist/ });
   await expect(researcher).toContainText("Telegram");
   await researcher.click();
-  await page.getByRole("button", { name: "Agent details" }).click();
+  await page.getByLabel("Conversation controls", { exact: true }).getByRole("button", { name: "Agent details", exact: true }).click();
   const details = page.getByRole("dialog", { name: "Agent details" });
   await details.getByRole("tab", { name: "Channels", exact: true }).click();
   await expect(
@@ -526,7 +534,8 @@ test("a bot's chats: who can talk, how it answers, and posting are set per chat"
 }) => {
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   await openNyxBotSettings(page);
-  const settings = page.getByRole("dialog", { name: "NyxBot settings", exact: true });
+  const settings = page.getByRole("dialog").filter({ has: page.getByRole("region", { name: "NyxBot settings", exact: true }) });
+  await settings.getByRole("button", { name: /^Chats & channels / }).click();
   await settings.getByRole("button", { name: "Connect another bot", exact: true }).click();
   await page.getByRole("button", { name: "Connect NyxID Approvals", exact: true }).click();
   await page.getByRole("button", { name: "Back to Channels", exact: true }).click();
@@ -554,7 +563,7 @@ test("a bot's chats: who can talk, how it answers, and posting are set per chat"
   await page.getByRole("option", { name: "Anyone" }).click();
   await expect(access).toContainText("Anyone");
   await page.reload();
-  const reopened = page.getByRole("dialog", { name: "NyxBot settings", exact: true });
+  const reopened = page.getByRole("dialog").filter({ has: page.getByRole("region", { name: "NyxBot settings", exact: true }) });
   const list = reopened.getByRole("list", { name: "Connected channel bots" });
   await expect(
     list.getByRole("combobox", { name: "Who can talk to NyxID Approvals in private chats" }),
@@ -574,8 +583,8 @@ test("destroying a specialist makes its threads read-only; it can then be delete
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   const nav = agentsNav(page);
   await nav.getByRole("button", { name: /^researcher, specialist/ }).click();
-  await expect(page.getByRole("heading", { name: "researcher" })).toBeVisible();
-  await page.getByRole("button", { name: "Agent details" }).click();
+  await expect(page.getByLabel("Conversation controls", { exact: true }).getByRole("heading", { name: "researcher", exact: true })).toBeVisible();
+  await page.getByLabel("Conversation controls", { exact: true }).getByRole("button", { name: "Agent details", exact: true }).click();
   const details = page.getByRole("dialog", { name: "Agent details" });
   await details.getByRole("region", { name: "Danger zone" }).getByRole("button", { name: "Destroy" }).click();
   await page.getByRole("dialog", { name: "Destroy researcher?" }).getByRole("button", { name: "Destroy" }).click();
@@ -587,7 +596,7 @@ test("destroying a specialist makes its threads read-only; it can then be delete
   await nav.getByRole("button", { name: "Show destroyed (1)" }).click();
   await expect(nav.getByRole("button", { name: "researcher, specialist, Destroyed" })).toBeVisible();
 
-  await page.getByRole("button", { name: "Agent details" }).click();
+  await page.getByLabel("Conversation controls", { exact: true }).getByRole("button", { name: "Agent details", exact: true }).click();
   await page.getByRole("dialog", { name: "Agent details" }).getByRole("button", { name: "Delete permanently" }).click();
   await page
     .getByRole("dialog", { name: "Delete researcher permanently?" })
@@ -614,7 +623,7 @@ test.describe("assistant navigation leaves an open thread and stays there", () =
           await settled(page);
         } else {
           await agentsNav(page).getByRole("button", { name: /^researcher, specialist/ }).click();
-          await expect(page.getByRole("heading", { name: "researcher" })).toBeVisible();
+          await expect(page.getByLabel("Conversation controls", { exact: true }).getByRole("heading", { name: "researcher", exact: true })).toBeVisible();
         }
         await expect(page).toHaveURL(/\/assistant\?.*c=nyxa-[a-f0-9]{32}/);
 
@@ -758,7 +767,8 @@ test("chat width resizes the transcript and composer together, persists, and fit
   expect((await composer.boundingBox())!.width).toBeCloseTo(expanded!.width - 16, 0);
   await openAccountMenu(page);
   await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
-  await page.getByRole("tab", { name: "Display", exact: true }).click();
+  await page.getByRole("button", { name: "Display", exact: true }).click();
+  await page.getByRole("tab", { name: "Layout", exact: true }).click();
   await expect(page.getByRole("slider", { name: "Chat content width" })).toHaveValue(String(Math.round(expanded!.width - 16)));
   await page.getByRole("button", { name: "Reset chat content width" }).click();
   expect((await composer.boundingBox())!.width).toBeCloseTo(original!.width, 0);
@@ -788,7 +798,8 @@ test("display settings share chat width and composer height across chats and rel
   async function openDisplay() {
     await page.getByRole("button", { name: "Account menu" }).click();
     await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
-    await page.getByRole("tab", { name: "Display", exact: true }).click();
+    await page.getByRole("button", { name: "Display", exact: true }).click();
+    await page.getByRole("tab", { name: "Layout", exact: true }).click();
   }
   const settings = page.getByRole("dialog", { name: "Account Settings" });
   await openDisplay();
@@ -816,7 +827,7 @@ test("display settings share chat width and composer height across chats and rel
   await page.getByRole("separator", { name: "Resize composer" }).press("ArrowDown");
   await expectLayout(536, savedHeight - 24);
 
-  await agentsNav(page).getByRole("button", { name: "New chat with researcher" }).click();
+  await page.getByRole("button", { name: "New chat with researcher" }).click();
   await expectLayout(536, savedHeight - 24);
   await agentsNav(page).getByRole("button", { name: "Create new agent", exact: true }).click();
   await page.getByRole("menuitem", { name: "Crew" }).click();
@@ -837,14 +848,16 @@ test("display settings share chat width and composer height across chats and rel
   await openDisplay();
   await expect(page.getByRole("slider", { name: "Chat content width" })).toHaveValue("536");
   await expect(page.getByRole("slider", { name: "Maximum composer height" })).toHaveValue(String(savedHeight - 24));
+  await page.getByRole("tab", { name: "Appearance", exact: true }).click();
   await page.getByRole("button", { name: "Reset display settings" }).click();
+  await page.getByRole("tab", { name: "Layout", exact: true }).click();
   await expect(page.getByRole("slider", { name: "Chat content width" })).toHaveValue("758");
   await expect(page.getByRole("slider", { name: "Maximum composer height" })).toHaveValue("92");
 });
 
 test("chat scroll fades follow hidden content at both edges and inside code blocks", async ({ page }) => {
   // Short enough that the compact sidebar still overflows.
-  await page.setViewportSize({ width: 1280, height: 480 });
+  await page.setViewportSize({ width: 1280, height: 320 });
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   // The whole sidebar column scrolls as one area around the agents list.
   const sidebar = page.locator("[data-scroll-fade]").filter({ has: agentsNav(page) });

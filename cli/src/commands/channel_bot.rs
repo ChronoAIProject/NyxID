@@ -726,7 +726,7 @@ pub async fn run(command: ChannelBotCommands) -> Result<()> {
                     eprintln!("Platform:       {platform}");
                     eprintln!(
                         "Credentials:    {}",
-                        bot["credential_source"].as_str().unwrap_or("user")
+                        bot["credential_source"].as_str().unwrap_or("-")
                     );
                     eprintln!("Label:          {label}");
                     eprintln!("Bot ID:         {bot_user_id}");

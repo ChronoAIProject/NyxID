@@ -188,7 +188,8 @@ fn ensure_verify_material_present(
 
 #[derive(Debug, Serialize)]
 pub struct ChannelBotItem {
-    pub credential_source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_source: Option<String>,
     pub id: String,
     pub platform: String,
     pub label: String,
@@ -394,11 +395,9 @@ pub struct ChannelBotDiagnosticsResponse {
     pub failure_reason: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct ChannelBotHealthResponse {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub answer_delivery: Option<crate::services::channel_bot_health::answer::Delivery>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub discord_intake: Option<crate::services::channel_bot_health::discord::Intake>,
     pub diagnostics: ChannelBotDiagnosticsResponse,
     pub id: String,
@@ -415,19 +414,64 @@ pub struct ChannelBotHealthResponse {
     pub error: Option<String>,
     pub recommended_action: &'static str,
     pub recommended_action_text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub recommendation_cause: Option<String>,
     /// Whether the caller may run the recovery action (owner write access).
     pub can_write: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub nyxbot_status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub nyxbot_setup_diagnostic:
         Option<crate::services::channel_bot_health::nyxbot::SetupDiagnostic>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub nyxbot_last_error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub nyxbot_restore_state: Option<String>,
+}
+
+impl serde::Serialize for ChannelBotHealthResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut response = serializer.serialize_struct(
+            "ChannelBotHealthResponse",
+            if self.can_write { 23 } else { 9 },
+        )?;
+        response.serialize_field("id", &self.id)?;
+        response.serialize_field("platform", &self.platform)?;
+        response.serialize_field("label", &self.label)?;
+        response.serialize_field("platform_bot_username", &self.platform_bot_username)?;
+        response.serialize_field("user_id", &self.user_id)?;
+        response.serialize_field("mode", &self.mode)?;
+        response.serialize_field("status", &self.status)?;
+        response.serialize_field("webhook_registered", &self.webhook_registered)?;
+        response.serialize_field("can_write", &self.can_write)?;
+        if self.can_write {
+            if let Some(value) = &self.answer_delivery {
+                response.serialize_field("answer_delivery", value)?;
+            }
+            if let Some(value) = &self.discord_intake {
+                response.serialize_field("discord_intake", value)?;
+            }
+            response.serialize_field("diagnostics", &self.diagnostics)?;
+            response.serialize_field("poll_error_count", &self.poll_error_count)?;
+            response.serialize_field("last_polled_at", &self.last_polled_at)?;
+            response.serialize_field("next_poll_at", &self.next_poll_at)?;
+            response.serialize_field("error", &self.error)?;
+            response.serialize_field("recommended_action", &self.recommended_action)?;
+            response.serialize_field("recommended_action_text", &self.recommended_action_text)?;
+            if let Some(value) = &self.recommendation_cause {
+                response.serialize_field("recommendation_cause", value)?;
+            }
+            if let Some(value) = &self.nyxbot_status {
+                response.serialize_field("nyxbot_status", value)?;
+            }
+            if let Some(value) = &self.nyxbot_setup_diagnostic {
+                response.serialize_field("nyxbot_setup_diagnostic", value)?;
+            }
+            if let Some(value) = &self.nyxbot_last_error {
+                response.serialize_field("nyxbot_last_error", value)?;
+            }
+            if let Some(value) = &self.nyxbot_restore_state {
+                response.serialize_field("nyxbot_restore_state", value)?;
+            }
+        }
+        response.end()
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1132,7 +1176,7 @@ fn discord_gateway_state(bot: &crate::models::channel_bot::ChannelBot) -> Option
 
 fn bot_to_item(bot: &crate::models::channel_bot::ChannelBot) -> ChannelBotItem {
     ChannelBotItem {
-        credential_source: bot.credential_source.clone(),
+        credential_source: Some(bot.credential_source.clone()),
         id: bot.id.clone(),
         platform: bot.platform.clone(),
         label: bot.label.clone(),
@@ -1591,7 +1635,27 @@ pub async fn list_bots(
     };
     channel_bot_service::apply_manager_configuration_status(&state.db, &mut bots).await?;
     let total = bots.len() as u64;
-    let items = bots.iter().map(bot_to_item).collect();
+    let owners = crate::services::org_agent_service::owners_for_page(
+        &state.db,
+        &actor,
+        bots.iter().map(|bot| bot.user_id.as_str()).collect(),
+    )
+    .await?;
+    let items = bots
+        .iter()
+        .map(|bot| {
+            let mut item = bot_to_item(bot);
+            let can_manage = bot.user_id == actor
+                || owners
+                    .get(&bot.user_id)
+                    .is_some_and(|(access, _)| access.can_write());
+            if !can_manage {
+                item.credential_source = None;
+                item.gateway_state = None;
+            }
+            item
+        })
+        .collect();
     Ok(Json(ChannelBotListResponse { bots: items, total }))
 }
 
@@ -1607,6 +1671,11 @@ pub async fn get_bot(
     if !access.can_read() {
         return Err(AppError::ChannelBotNotFound(bot_id));
     }
+    channel_bot_service::apply_manager_configuration_status(
+        &state.db,
+        std::slice::from_mut(&mut bot),
+    )
+    .await?;
     if !access.can_write() {
         return Ok(Json(ChannelBotReadResponse::Member(
             ChannelBotMemberResponse {
@@ -1637,11 +1706,6 @@ pub async fn get_bot(
         .await?;
 
     let (permission_setup_url, permission_setup_scopes) = lark_permission_payload(&bot);
-    channel_bot_service::apply_manager_configuration_status(
-        &state.db,
-        std::slice::from_mut(&mut bot),
-    )
-    .await?;
 
     Ok(Json(ChannelBotReadResponse::Management(Box::new(
         ChannelBotDetailResponse {
@@ -1774,7 +1838,12 @@ pub async fn health(
     Path(bot_id): Path<String>,
 ) -> AppResult<Json<ChannelBotHealthResponse>> {
     let actor = auth_user.user_id.to_string();
-    let (owner, bot) = resolve_bot_owner_for_read(&state, &actor, &bot_id).await?;
+    let (owner, mut bot) = resolve_bot_owner_for_read(&state, &actor, &bot_id).await?;
+    channel_bot_service::apply_manager_configuration_status(
+        &state.db,
+        std::slice::from_mut(&mut bot),
+    )
+    .await?;
     let can_write = org_service::resolve_owner_access(&state.db, &actor, &owner)
         .await?
         .can_write();
@@ -2138,7 +2207,8 @@ mod tests {
         }
         let gateway = serde_json::to_value(health_for(&bot, true, false)).unwrap();
         assert!(gateway.get("discord_intake").is_none());
-        assert_eq!(gateway["recommended_action"], "gateway");
+        assert!(gateway.get("recommended_action").is_none());
+        assert!(gateway.get("diagnostics").is_none());
         assert_eq!(gateway["can_write"], false);
     }
 
