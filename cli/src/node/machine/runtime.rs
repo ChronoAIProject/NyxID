@@ -529,6 +529,8 @@ enum MachineError {
     Driver(#[from] cua::DriverError),
     #[error("managed browser unavailable")]
     Browser,
+    #[error("browser_policy_extension_mismatch")]
+    BrowserPolicyMismatch { setup_command: String },
     #[error(transparent)]
     DevBrowser(#[from] dev_browser::Failure),
     #[error(transparent)]
@@ -548,6 +550,11 @@ impl From<anyhow::Error> for MachineError {
         }
         if let Some(driver) = error.downcast_ref::<cua::DriverError>() {
             return Self::Driver(driver.clone());
+        }
+        if let Some(mismatch) = error.downcast_ref::<browser::PolicyMismatchError>() {
+            return Self::BrowserPolicyMismatch {
+                setup_command: mismatch.setup_command.clone(),
+            };
         }
         if let Some(browser) = error.downcast_ref::<browser::Failure>() {
             return Self::SecureBrowser(*browser);
@@ -619,6 +626,13 @@ impl MachineError {
                 Cow::Borrowed(
                     "managed browser unavailable; complete browser policy setup and restart the node",
                 ),
+            ),
+            Self::BrowserPolicyMismatch { setup_command } => (
+                12413,
+                Cow::Owned(format!(
+                    "{}: installed managed browser policy or native-messaging manifest names a different extension ID than this node requires; rerun setup to update managed browser policies: {setup_command}",
+                    browser::POLICY_MISMATCH_REASON
+                )),
             ),
             Self::DevBrowser(error) => (12413, Cow::Borrowed(error.message())),
             Self::SecureBrowser(error) => (12413, Cow::Borrowed(error.message())),
@@ -695,19 +709,30 @@ fn cache_status(
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct PersistedCustodyKey {
+    generation: u64,
     status: crate::node::custody::Status,
     diagnostic: Option<crate::node::custody::Diagnostic>,
     observed_at_ms: i64,
+    browser_policy_mismatch: Option<nyxid_machine::BrowserPolicyMismatch>,
+    saved_login_ready: bool,
 }
 
-impl From<crate::node::custody::StatusSnapshot> for PersistedCustodyKey {
-    fn from(snapshot: crate::node::custody::StatusSnapshot) -> Self {
+impl PersistedCustodyKey {
+    fn new(
+        generation: u64,
+        snapshot: crate::node::custody::StatusSnapshot,
+        profile: Option<&MachineProfile>,
+    ) -> Self {
         Self {
+            generation,
             status: snapshot.status,
             diagnostic: snapshot.diagnostic,
             observed_at_ms: snapshot.observed_at_ms,
+            browser_policy_mismatch: profile
+                .and_then(|profile| profile.browser_policy_mismatch.clone()),
+            saved_login_ready: profile.is_some_and(|profile| profile.saved_login_ready),
         }
     }
 }
@@ -771,8 +796,9 @@ fn write_latest_status_once(
     let (profile, snapshot, key, generation) = {
         let mut state = status_state.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = custody.status_snapshot();
-        let key = PersistedCustodyKey::from(snapshot);
-        if !state.dirty && state.last_persisted == Some(key) {
+        let key =
+            PersistedCustodyKey::new(state.generation, snapshot, state.latest_profile.as_ref());
+        if !state.dirty && state.last_persisted.as_ref() == Some(&key) {
             return Ok(false);
         }
         let Some(mut profile) = state.latest_profile.clone() else {
@@ -791,7 +817,18 @@ fn write_latest_status_once(
         snapshot.observed_at_ms,
     )?;
     let mut state = status_state.lock().unwrap_or_else(|e| e.into_inner());
-    if state.generation == generation {
+    let current_mismatch = state
+        .latest_profile
+        .as_ref()
+        .and_then(|profile| profile.browser_policy_mismatch.as_ref());
+    let current_saved_login_ready = state
+        .latest_profile
+        .as_ref()
+        .is_some_and(|profile| profile.saved_login_ready);
+    if state.generation == generation
+        && current_mismatch == key.browser_policy_mismatch.as_ref()
+        && current_saved_login_ready == key.saved_login_ready
+    {
         state.last_persisted = Some(key);
     }
     Ok(true)
@@ -802,6 +839,7 @@ pub struct Runtime {
     status_directory: PathBuf,
     status_state: Arc<std::sync::Mutex<StatusSnapshotState>>,
     status_disk_lock: Arc<std::sync::Mutex<()>>,
+    policy_root: PathBuf,
     upgrading: Arc<std::sync::atomic::AtomicBool>,
     operation_admission: Arc<tokio::sync::RwLock<()>>,
     config: Config,
@@ -827,6 +865,8 @@ pub struct Runtime {
     dev_desktop: desktop::Desktop,
     desktop_secret: Mutex<Option<zeroize::Zeroizing<Vec<u8>>>>,
     browser: Mutex<Option<browser::Browser>>,
+    stale_extension_ids: std::sync::Mutex<Vec<String>>,
+    browser_policy_reconcile_failed: std::sync::atomic::AtomicBool,
     dev_browser: Mutex<Option<dev_browser::DevBrowser>>,
     clipboard_files: Mutex<Vec<tempfile::NamedTempFile>>,
     operation_receipts: Arc<OperationReceipts>,
@@ -882,6 +922,7 @@ impl Runtime {
             status_directory: config_dir.to_owned(),
             status_state: Arc::new(std::sync::Mutex::new(StatusSnapshotState::default())),
             status_disk_lock: Arc::new(std::sync::Mutex::new(())),
+            policy_root: PathBuf::from("/"),
             upgrading: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             operation_admission: Arc::new(tokio::sync::RwLock::new(())),
             config: config.clone(),
@@ -907,6 +948,8 @@ impl Runtime {
             dev_desktop: desktop::Desktop::default(),
             desktop_secret: Mutex::new(None),
             browser: Mutex::new(None),
+            stale_extension_ids: std::sync::Mutex::new(Vec::new()),
+            browser_policy_reconcile_failed: std::sync::atomic::AtomicBool::new(false),
             dev_browser: Mutex::new(None),
             clipboard_files: Mutex::new(Vec::new()),
             operation_receipts: Arc::new(OperationReceipts::default()),
@@ -1027,16 +1070,18 @@ impl Runtime {
         let computer_permissions: Option<nyxid_machine::ComputerPermissions> = None;
         let computer_ready = computer_ready(&tools, computer_permissions.as_ref());
         let isolated = self.browser_identities_isolated();
-        let saved_login_ready =
-            if self.config.browser_enabled() && self.config.managed_browser.is_some() {
-                self.ensure_browser().await.is_ok()
-                    && match self.browser.lock().await.as_ref() {
-                        Some(browser) => browser.ready().await,
-                        None => false,
-                    }
-            } else {
-                false
-            };
+        let browser_policy_mismatch = self.reconcile_or_check_browser_policy().await;
+        let saved_login_ready = if browser_policy_mismatch.is_some() {
+            false
+        } else if self.config.browser_enabled() && self.config.managed_browser.is_some() {
+            self.ensure_browser().await.is_ok()
+                && match self.browser.lock().await.as_ref() {
+                    Some(browser) => browser.ready().await,
+                    None => false,
+                }
+        } else {
+            false
+        };
         let mut separation_evidence = self.separation_evidence().await;
         // Refresh parent custody here (outside `self.contexts.lock()`) after
         // slower driver/browser/separation probes so cold-start reports carry
@@ -1080,6 +1125,7 @@ impl Runtime {
             commands_isolated: Some(custody.command == crate::node::custody::Observation::Denied),
             saved_login_ready,
             browser_tools: self.config.browser_enabled(),
+            browser_policy_mismatch,
         };
         {
             let mut state = self.status_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1127,7 +1173,7 @@ impl Runtime {
             return (false, None);
         };
         let isolated = self.browser_identities_isolated();
-        let changed = apply_custody_to_profile(&mut profile, isolated, snapshot.status);
+        let mut changed = apply_custody_to_profile(&mut profile, isolated, snapshot.status);
         if changed && let Some(object) = machine_json.as_object_mut() {
             object.insert("commands_isolated".into(), json!(profile.commands_isolated));
             object.insert("browser_isolated".into(), json!(profile.browser_isolated));
@@ -1138,13 +1184,18 @@ impl Runtime {
                 object.insert("separated".into(), json!(separated));
             }
         }
-        let key = PersistedCustodyKey::from(snapshot);
-        let should_spawn = {
+        let (should_spawn, latest_mismatch) = {
             let mut state = self.status_state.lock().unwrap_or_else(|e| e.into_inner());
             if state.latest_profile.is_none() {
-                state.latest_profile = Some(profile);
+                state.latest_profile = Some(profile.clone());
             }
-            if state.last_persisted == Some(key) && !state.dirty {
+            let latest_mismatch = state
+                .latest_profile
+                .as_ref()
+                .and_then(|latest| latest.browser_policy_mismatch.clone());
+            let key =
+                PersistedCustodyKey::new(state.generation, snapshot, state.latest_profile.as_ref());
+            let should_spawn = if state.last_persisted.as_ref() == Some(&key) && !state.dirty {
                 false
             } else {
                 state.dirty = true;
@@ -1154,21 +1205,70 @@ impl Runtime {
                     state.writer_active = true;
                     true
                 }
-            }
+            };
+            (should_spawn, latest_mismatch)
         };
+        if profile.browser_policy_mismatch != latest_mismatch {
+            changed = true;
+            if let Some(object) = machine_json.as_object_mut() {
+                match &latest_mismatch {
+                    Some(mismatch) => {
+                        object.insert("browser_policy_mismatch".into(), json!(mismatch));
+                        object.insert("saved_login_ready".into(), json!(false));
+                    }
+                    None => {
+                        object.remove("browser_policy_mismatch");
+                    }
+                }
+            }
+        }
         if !should_spawn {
             return (changed, None);
         }
+        (changed, self.spawn_status_writer(isolated))
+    }
+
+    fn update_status_browser_policy_mismatch(
+        &self,
+        mismatch: Option<nyxid_machine::BrowserPolicyMismatch>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let should_spawn = {
+            let mut state = self.status_state.lock().unwrap_or_else(|e| e.into_inner());
+            let latest = state.latest_profile.as_mut()?;
+            let saved_login_changed = mismatch.is_some() && latest.saved_login_ready;
+            if latest.browser_policy_mismatch == mismatch && !saved_login_changed {
+                return None;
+            }
+            latest.browser_policy_mismatch = mismatch;
+            if latest.browser_policy_mismatch.is_some() {
+                latest.saved_login_ready = false;
+            }
+            state.generation = state.generation.wrapping_add(1);
+            state.dirty = true;
+            if state.writer_active {
+                false
+            } else {
+                state.writer_active = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return None;
+        }
+        self.spawn_status_writer(self.browser_identities_isolated())
+    }
+
+    fn spawn_status_writer(&self, isolated: bool) -> Option<tokio::task::JoinHandle<()>> {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             let mut state = self.status_state.lock().unwrap_or_else(|e| e.into_inner());
             state.writer_active = false;
-            return (changed, None);
+            return None;
         };
         let directory = self.status_directory.clone();
         let custody = self.custody.clone();
         let status_state = self.status_state.clone();
         let status_disk_lock = self.status_disk_lock.clone();
-        let handle = runtime.spawn_blocking(move || {
+        Some(runtime.spawn_blocking(move || {
             let _guard = StatusWriterGuard {
                 state: status_state.clone(),
             };
@@ -1182,9 +1282,13 @@ impl Runtime {
                 ) {
                     Ok(wrote) => {
                         let mut state = status_state.lock().unwrap_or_else(|e| e.into_inner());
-                        let current_key = PersistedCustodyKey::from(custody.status_snapshot());
+                        let current_key = PersistedCustodyKey::new(
+                            state.generation,
+                            custody.status_snapshot(),
+                            state.latest_profile.as_ref(),
+                        );
                         // Without a profile there is nothing to write; never spin.
-                        if (!state.dirty && state.last_persisted == Some(current_key))
+                        if (!state.dirty && state.last_persisted.as_ref() == Some(&current_key))
                             || (!wrote && state.latest_profile.is_none())
                         {
                             state.writer_active = false;
@@ -1199,8 +1303,7 @@ impl Runtime {
                     }
                 }
             }
-        });
-        (changed, Some(handle))
+        }))
     }
 
     fn custody_identities(&self) -> [Option<process::Identity>; 3] {
@@ -1894,6 +1997,10 @@ impl Runtime {
                 }
                 let (code, message) = error.public();
                 let mut result = json!({"error":{"code":code,"message":message}});
+                if let MachineError::BrowserPolicyMismatch { setup_command } = &error {
+                    result["error"]["reason"] = json!(browser::POLICY_MISMATCH_REASON);
+                    result["error"]["setup_command"] = json!(setup_command);
+                }
                 if let MachineError::File(failure) = &error {
                     result["error"]["reason"] = json!(failure.reason);
                     if let Some(exit_code) = failure.exit_code {
@@ -2574,11 +2681,131 @@ impl Runtime {
         Ok(())
     }
 
+    fn can_reconcile_browser_policy(
+        &self,
+        managed: &nyxid_machine::config::ManagedBrowserConfig,
+    ) -> bool {
+        #[cfg(any(target_os = "linux", test))]
+        let is_parent = self.context_binding.is_none();
+        #[cfg(not(any(target_os = "linux", test)))]
+        let is_parent = true;
+        is_parent
+            && !managed.container
+            && self.policy_root == Path::new("/")
+            && unsafe { libc::geteuid() } == 0
+            && self.config.browser_user.is_some()
+    }
+
+    async fn reconcile_or_check_browser_policy(
+        &self,
+    ) -> Option<nyxid_machine::BrowserPolicyMismatch> {
+        if !self.config.browser_enabled() {
+            return None;
+        }
+        let managed = self.config.managed_browser.as_ref()?;
+        if managed.container {
+            return None;
+        }
+        let pin = browser::extension_pin();
+        let mut status = browser::inspect_policy_in(&self.policy_root, managed, &pin)?;
+        if matches!(
+            status,
+            browser::PolicyStatus::ExtensionIdMismatch { .. }
+                | browser::PolicyStatus::PackageHashMismatch { .. }
+        ) && self.can_reconcile_browser_policy(managed)
+            && !self
+                .browser_policy_reconcile_failed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let old_ids = match &status {
+                browser::PolicyStatus::ExtensionIdMismatch {
+                    policy, manifest, ..
+                } => [policy.clone(), manifest.clone()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|id| browser::is_extension_id(id) && id != &pin.extension_id)
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            let mut browser_guard = self.browser.lock().await;
+            if let Some(active) = browser_guard.take() {
+                active.stop().await;
+            }
+            match browser::install_system_browser_for(&managed.binary, managed.update_port) {
+                Ok(()) => {
+                    if !old_ids.is_empty()
+                        && let Ok(mut pending) = self.stale_extension_ids.lock()
+                    {
+                        for id in old_ids {
+                            if !pending.contains(&id) {
+                                pending.push(id);
+                            }
+                        }
+                    }
+                    tracing::info!(
+                        reason = "privileged_browser_policy_reconciled",
+                        expected_extension_id = %pin.extension_id,
+                        "reconciled managed browser policies for updated extension"
+                    );
+                    if let Some(refreshed) =
+                        browser::inspect_policy_in(&self.policy_root, managed, &pin)
+                    {
+                        status = refreshed;
+                    }
+                }
+                Err(_) => {
+                    // A failed root repair stays failed until the supervisor restarts,
+                    // so later calls do not stop a running browser to retry it.
+                    self.browser_policy_reconcile_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(
+                        reason = "privileged_browser_policy_reconcile_failed",
+                        expected_extension_id = %pin.extension_id,
+                        "failed to reconcile managed browser policies for updated extension"
+                    );
+                }
+            }
+        }
+        if let browser::PolicyStatus::ExtensionIdMismatch {
+            expected,
+            policy,
+            manifest,
+        } = status
+        {
+            let setup_command =
+                browser::recovery_setup_command(&self.config, &self.status_directory);
+            tracing::warn!(
+                reason = browser::POLICY_MISMATCH_REASON,
+                expected_extension_id = %expected,
+                policy_extension_id = policy.as_deref().unwrap_or("missing"),
+                manifest_extension_id = manifest.as_deref().unwrap_or("missing"),
+                setup_command = %setup_command,
+                "managed browser policy extension ID mismatch; rerun setup to update managed browser policies"
+            );
+            return Some(nyxid_machine::BrowserPolicyMismatch {
+                reason: browser::POLICY_MISMATCH_REASON.into(),
+                setup_command,
+            });
+        }
+        None
+    }
+
     async fn ensure_browser(&self) -> Result<()> {
         self.require_custody().await?;
         let Some(config) = self.config.managed_browser.as_ref() else {
             return Ok(());
         };
+        if let Some(mismatch) = self.reconcile_or_check_browser_policy().await {
+            let _ = self.update_status_browser_policy_mismatch(Some(mismatch.clone()));
+            if let Some(active) = self.browser.lock().await.take() {
+                active.stop().await;
+            }
+            return Err(browser::PolicyMismatchError {
+                setup_command: mismatch.setup_command,
+            }
+            .into());
+        }
+        let _ = self.update_status_browser_policy_mismatch(None);
         let mut browser = self.browser.lock().await;
         for attempt in 0..2 {
             if let Some(active) = browser.as_ref()
@@ -2588,17 +2815,28 @@ impl Runtime {
                 *browser = None;
             }
             if browser.is_none() {
-                *browser = Some(
-                    browser::Browser::launch(
-                        &config.data_dir,
-                        &self.browser_identity,
-                        &config.binary,
-                        config.update_port,
-                        config.container,
-                        attempt > 0,
-                    )
-                    .await?,
-                );
+                let clear_ids = self
+                    .stale_extension_ids
+                    .lock()
+                    .map(|mut pending| std::mem::take(&mut *pending))
+                    .unwrap_or_default();
+                let launched = browser::Browser::launch(
+                    &config.data_dir,
+                    &self.browser_identity,
+                    &config.binary,
+                    config.update_port,
+                    config.container,
+                    attempt > 0,
+                    &clear_ids,
+                )
+                .await;
+                if launched.is_err()
+                    && !clear_ids.is_empty()
+                    && let Ok(mut pending) = self.stale_extension_ids.lock()
+                {
+                    pending.extend(clear_ids);
+                }
+                *browser = Some(launched?);
             }
             let active = browser.as_ref().expect("launched");
             // Each separated browser process owns its cold-start deadline
@@ -4844,6 +5082,242 @@ mod authority_runtime_tests {
             redacted_content,
             format!("{}[redacted]tail", "a".repeat(4095))
         );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mismatched_browser_policy_refuses_secure_browser_fast_with_reason_and_command() {
+        use nyxid_machine::config::ManagedBrowserConfig;
+        let root = tempfile::tempdir().unwrap();
+        let policy_root = tempfile::tempdir().unwrap();
+        let node_dir = root.path().join(".nyxid-node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::create_dir_all(root.path().join("workspace")).unwrap();
+
+        // Install a stale policy naming a different extension ID than this binary's pin.
+        let old_id = "a".repeat(32);
+        let browser_bin = if cfg!(target_os = "macos") {
+            let p_dir = policy_root.path().join("Library/Managed Preferences");
+            let m_dir = policy_root
+                .path()
+                .join("Library/Google/Chrome/NativeMessagingHosts");
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::create_dir_all(&m_dir).unwrap();
+            let plist_val: plist::Value = serde_json::from_value(json!({
+                "ExtensionInstallForcelist": [format!("{old_id};http://127.0.0.1:32248/update.xml")],
+                "ExtensionSettings": {
+                    "*": {"installation_mode": "blocked"},
+                    &old_id: {"installation_mode": "force_installed", "update_url": "http://127.0.0.1:32248/update.xml"}
+                }
+            }))
+            .unwrap();
+            let mut bytes = Vec::new();
+            plist_val.to_writer_xml(&mut bytes).unwrap();
+            std::fs::write(p_dir.join("com.google.Chrome.plist"), bytes).unwrap();
+            std::fs::write(
+                m_dir.join("dev.nyxid.machine_filler.json"),
+                serde_json::to_vec(&json!({
+                    "name": browser::NATIVE_HOST,
+                    "path": "/opt/nyxid/machine-browser/native-host",
+                    "type": "stdio",
+                    "allowed_origins": [format!("chrome-extension://{old_id}/")]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        } else {
+            let p_dir = policy_root.path().join("etc/chromium/policies/managed");
+            let m_dir = policy_root
+                .path()
+                .join("etc/chromium/native-messaging-hosts");
+            let dpkg = policy_root.path().join("var/lib/dpkg/info");
+            let bin_dir = policy_root.path().join("usr/lib/chromium");
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::create_dir_all(&m_dir).unwrap();
+            std::fs::create_dir_all(&dpkg).unwrap();
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let fake_browser = bin_dir.join("chromium");
+            std::fs::write(&fake_browser, b"fake").unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&fake_browser, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let list = dpkg.join("chromium.list");
+                std::fs::write(&list, "/usr/lib/chromium/chromium\n").unwrap();
+                std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            std::fs::write(
+                p_dir.join("nyxid.json"),
+                serde_json::to_vec(&json!({
+                    "ExtensionInstallForcelist": [format!("{old_id};http://127.0.0.1:32248/update.xml")],
+                    "ExtensionSettings": {
+                        "*": {"installation_mode": "blocked"},
+                        &old_id: {"installation_mode": "force_installed", "update_url": "http://127.0.0.1:32248/update.xml"}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                m_dir.join("dev.nyxid.machine_filler.json"),
+                serde_json::to_vec(&json!({
+                    "name": browser::NATIVE_HOST,
+                    "path": "/opt/nyxid/machine-browser/native-host",
+                    "type": "stdio",
+                    "allowed_origins": [format!("chrome-extension://{old_id}/")]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            PathBuf::from("/usr/lib/chromium/chromium")
+        };
+
+        let config = Config {
+            shell: true,
+            files: true,
+            browser: Some(true),
+            allow_root: true,
+            roots: vec![root.path().join("workspace")],
+            managed_browser: Some(ManagedBrowserConfig {
+                binary: browser_bin,
+                data_dir: node_dir.join("managed-desktop"),
+                update_port: 32248,
+                container: false,
+            }),
+            ..Default::default()
+        };
+        let mut runtime = Runtime::new(&config, "node", &node_dir).unwrap();
+        Arc::get_mut(&mut runtime).unwrap().policy_root = policy_root.path().to_path_buf();
+
+        let profile = runtime.profile().await;
+        assert!(!profile.saved_login_ready);
+        let mismatch = profile
+            .browser_policy_mismatch
+            .as_ref()
+            .expect("profile must report browser_policy_mismatch");
+        assert_eq!(mismatch.reason, browser::POLICY_MISMATCH_REASON);
+        assert!(
+            mismatch
+                .setup_command
+                .contains("node setup --machine --browser"),
+            "{}",
+            mismatch.setup_command
+        );
+
+        let started = std::time::Instant::now();
+        let result = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Browser,
+                    json!({
+                        "browser": "secure",
+                        "action": "snapshot",
+                        "conversation_id": "conv",
+                        "turn_id": "turn",
+                    }),
+                    None,
+                ),
+                b"authority test",
+            )
+            .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "mismatch refusal must fail fast without waiting for Chromium"
+        );
+        assert_eq!(result["error"]["code"], 12413);
+        assert_eq!(result["error"]["reason"], browser::POLICY_MISMATCH_REASON);
+        assert_eq!(result["error"]["setup_command"], mismatch.setup_command);
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&mismatch.setup_command)
+        );
+        let fill = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::FillLogin,
+                    json!({
+                        "browser": "secure",
+                        "field": "password",
+                        "allowed_origins": ["https://example.com"],
+                        "value": "never-echoed-secret",
+                        "conversation_id": "conv",
+                        "turn_id": "turn",
+                    }),
+                    None,
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(fill["error"]["code"], 12413);
+        assert_eq!(fill["error"]["reason"], browser::POLICY_MISMATCH_REASON);
+        assert_eq!(fill["error"]["setup_command"], mismatch.setup_command);
+        assert!(!fill.to_string().contains("never-echoed-secret"));
+
+        // Verify the single status writer persisted browser_policy_mismatch to machine-status.json
+        // and preserves/updates it when custody or policy mismatch changes.
+        let status_path = node_dir.join("machine-status.json");
+        let cached_doc: Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        assert_eq!(
+            cached_doc["browser_policy_mismatch"]["reason"],
+            json!(browser::POLICY_MISMATCH_REASON)
+        );
+        assert_eq!(
+            cached_doc["browser_policy_mismatch"]["setup_command"],
+            json!(mismatch.setup_command)
+        );
+        assert_eq!(cached_doc["saved_login_ready"], json!(false));
+
+        // Unchanged custody + unchanged browser_policy_mismatch must not rewrite machine-status.json.
+        let mut advertised = serde_json::to_value(&profile).unwrap();
+        std::fs::remove_file(&status_path).unwrap();
+        let (changed, handle) = runtime.reconcile_live_custody_inner(&mut advertised);
+        assert!(!changed);
+        assert!(handle.is_none());
+        assert!(!status_path.exists());
+
+        // Clearing browser_policy_mismatch must mark the persisted key dirty, write through the
+        // single writer, and reconcile into the advertised capabilities payload.
+        let clear_handle = runtime.update_status_browser_policy_mismatch(None);
+        clear_handle
+            .expect("clearing browser_policy_mismatch must persist via single writer")
+            .await
+            .unwrap();
+        let cleared_doc: Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        assert!(cleared_doc.get("browser_policy_mismatch").is_none());
+        let (reconciled, second_handle) = runtime.reconcile_live_custody_inner(&mut advertised);
+        assert!(reconciled);
+        assert!(second_handle.is_none());
+        assert!(advertised.get("browser_policy_mismatch").is_none());
+
+        // Setting a new mismatch after clearing must rewrite machine-status.json and reconcile.
+        let set_handle = runtime.update_status_browser_policy_mismatch(Some(mismatch.clone()));
+        set_handle
+            .expect("setting browser_policy_mismatch must persist via single writer")
+            .await
+            .unwrap();
+        let updated_doc: Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        assert_eq!(
+            updated_doc["browser_policy_mismatch"]["setup_command"],
+            json!(mismatch.setup_command)
+        );
+        let (reconciled_again, third_handle) =
+            runtime.reconcile_live_custody_inner(&mut advertised);
+        assert!(reconciled_again);
+        assert!(third_handle.is_none());
+        assert_eq!(
+            advertised["browser_policy_mismatch"]["setup_command"],
+            json!(mismatch.setup_command)
+        );
+        assert_eq!(advertised["saved_login_ready"], json!(false));
 
         runtime.shutdown().await;
     }

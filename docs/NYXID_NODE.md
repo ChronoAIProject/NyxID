@@ -1070,14 +1070,22 @@ password fields against reveal toggles until submit/navigation. The native
 socket is inaccessible to the agent OS user on separated machines. Values and
 common encodings are scrubbed from machine text, file and job outputs.
 
-Setup requests administrator access once for the policies. Declining (or using
-`--skip-browser-policy`) leaves filling unavailable and preserves other machine
-features. On single-user hosts, filling is additionally off until the owner
-acknowledges the warning and enables it in Assistant → Machines settings: agent commands run
-as the same user as the browser and could read typed values. Prefer the
-container or a separated VM. Only the human owner can change this setting or
-`machine_confirm` (`none`, `changes`, `all`). A login can also require a card
-for every sign-in.
+Setup requests administrator access for the policies. On separated Linux VMs
+(`--separate-users`), the privileged native updater automatically clears stale
+extension registrations and reinstalls managed browser policies when a release
+changes the extension ID or package hash. On unprivileged single-user Linux and
+macOS installs, an update that changes the extension ID reports
+`browser_policy_extension_mismatch` in tool refusals, `nyxid node machine
+status`, and node logs with the exact setup rerun command (preserving the
+existing node registration, update port, browser path, and profile settings);
+see [MACHINE_NODES.md](MACHINE_NODES.md#rollout-and-container-upgrades).
+Declining admin policy installation (or using `--skip-browser-policy`) leaves
+filling unavailable and preserves other machine features. On single-user hosts,
+filling is additionally off until the owner acknowledges the warning and enables
+it in Assistant → Machines settings: agent commands run as the same user as the
+browser and could read typed values. Prefer the container or a separated VM.
+Only the human owner can change this setting or `machine_confirm` (`none`,
+`changes`, `all`). A login can also require a card for every sign-in.
 
 The approved website and managed browser profile are trusted recipients; a
 website that deliberately re-displays a password as text could make it visible

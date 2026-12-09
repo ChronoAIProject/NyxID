@@ -54,6 +54,547 @@ const EXTENSION_FILES: &[(&str, &[u8])] = &[
 ];
 const MAX_NATIVE: usize = 128 * 1024;
 pub const NATIVE_HOST: &str = "dev.nyxid.machine_filler";
+pub const POLICY_MISMATCH_REASON: &str = nyxid_machine::BROWSER_POLICY_MISMATCH_REASON;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct ExtensionPin {
+    pub version: String,
+    pub extension_id: String,
+    pub sha256: String,
+}
+
+pub fn extension_pin() -> ExtensionPin {
+    serde_json::from_str(PIN).expect("embedded extension pin")
+}
+
+pub fn is_extension_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| matches!(b, b'a'..=b'p'))
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("browser_policy_extension_mismatch")]
+pub struct PolicyMismatchError {
+    pub setup_command: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyStatus {
+    Current,
+    ExtensionIdMismatch {
+        expected: String,
+        policy: Option<String>,
+        manifest: Option<String>,
+    },
+    PackageHashMismatch {
+        expected_sha256: String,
+        installed_sha256: Option<String>,
+    },
+    Missing,
+}
+
+fn read_bounded_nofollow(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+fn pick_extension_id<'a>(
+    candidates: impl IntoIterator<Item = &'a str>,
+    expected: &str,
+) -> Option<String> {
+    let mut matched = false;
+    for candidate in candidates {
+        if !is_extension_id(candidate) {
+            continue;
+        }
+        if candidate != expected {
+            return Some(candidate.to_owned());
+        }
+        matched = true;
+    }
+    matched.then(|| expected.to_owned())
+}
+
+fn policy_extension_id_from_json(value: &Value, expected: &str) -> Option<String> {
+    let forcelist = value
+        .get("ExtensionInstallForcelist")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|entry| entry.split_once(';').map(|(id, _)| id));
+    let settings = value
+        .get("ExtensionSettings")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(key, entry)| {
+            key.as_str() != "*"
+                && entry.get("installation_mode").and_then(Value::as_str) == Some("force_installed")
+        })
+        .map(|(key, _)| key.as_str());
+    pick_extension_id(forcelist.chain(settings), expected)
+}
+
+fn policy_extension_id_from_plist(value: &plist::Value, expected: &str) -> Option<String> {
+    let dict = value.as_dictionary()?;
+    let forcelist = dict
+        .get("ExtensionInstallForcelist")
+        .and_then(plist::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(plist::Value::as_string)
+        .filter_map(|entry| entry.split_once(';').map(|(id, _)| id));
+    let settings = dict
+        .get("ExtensionSettings")
+        .and_then(plist::Value::as_dictionary)
+        .into_iter()
+        .flatten()
+        .filter(|(key, entry)| {
+            key.as_str() != "*"
+                && entry
+                    .as_dictionary()
+                    .and_then(|d| d.get("installation_mode"))
+                    .and_then(plist::Value::as_string)
+                    == Some("force_installed")
+        })
+        .map(|(key, _)| key.as_str());
+    pick_extension_id(forcelist.chain(settings), expected)
+}
+
+fn manifest_extension_id_from_json(value: &Value, expected: &str) -> Option<String> {
+    let origins = value
+        .get("allowed_origins")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|origin| {
+            origin
+                .strip_prefix("chrome-extension://")
+                .and_then(|rest| rest.strip_suffix('/'))
+        });
+    pick_extension_id(origins, expected)
+}
+
+pub fn inspect_policy_at(
+    system_root: &Path,
+    macos: bool,
+    layout: super::browser_layout::Layout,
+    expected: &ExtensionPin,
+) -> PolicyStatus {
+    let policy_id = if macos {
+        read_bounded_nofollow(
+            &system_root.join("Library/Managed Preferences/com.google.Chrome.plist"),
+            256 * 1024,
+        )
+        .and_then(|bytes| plist::from_bytes::<plist::Value>(&bytes).ok())
+        .and_then(|value| policy_extension_id_from_plist(&value, &expected.extension_id))
+    } else {
+        read_bounded_nofollow(
+            &system_root.join(layout.policies()).join("nyxid.json"),
+            256 * 1024,
+        )
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| policy_extension_id_from_json(&value, &expected.extension_id))
+    };
+    let manifest_path = if macos {
+        system_root.join("Library/Google/Chrome/NativeMessagingHosts/dev.nyxid.machine_filler.json")
+    } else {
+        system_root
+            .join(layout.native_hosts())
+            .join("dev.nyxid.machine_filler.json")
+    };
+    let manifest_id = read_bounded_nofollow(&manifest_path, 256 * 1024)
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| manifest_extension_id_from_json(&value, &expected.extension_id));
+
+    if policy_id
+        .as_deref()
+        .is_some_and(|id| id != expected.extension_id)
+        || manifest_id
+            .as_deref()
+            .is_some_and(|id| id != expected.extension_id)
+    {
+        return PolicyStatus::ExtensionIdMismatch {
+            expected: expected.extension_id.clone(),
+            policy: policy_id,
+            manifest: manifest_id,
+        };
+    }
+    if policy_id.is_none() || manifest_id.is_none() {
+        return PolicyStatus::Missing;
+    }
+    let installed_sha256 = read_bounded_nofollow(
+        &system_root.join("opt/nyxid/machine-browser/filler.crx"),
+        8 * 1024 * 1024,
+    )
+    .map(|bytes| hex::encode(Sha256::digest(&bytes)));
+    if installed_sha256.as_deref() != Some(expected.sha256.as_str()) {
+        return PolicyStatus::PackageHashMismatch {
+            expected_sha256: expected.sha256.clone(),
+            installed_sha256,
+        };
+    }
+    PolicyStatus::Current
+}
+
+pub fn inspect_policy_in(
+    system_root: &Path,
+    managed: &nyxid_machine::config::ManagedBrowserConfig,
+    expected: &ExtensionPin,
+) -> Option<PolicyStatus> {
+    if managed.container {
+        return None;
+    }
+    if cfg!(target_os = "macos") {
+        return Some(inspect_policy_at(
+            system_root,
+            true,
+            super::browser_layout::Layout::GoogleChrome,
+            expected,
+        ));
+    }
+    let layout = super::browser_layout::Layout::detect_at(system_root, &managed.binary).ok()?;
+    Some(inspect_policy_at(system_root, false, layout, expected))
+}
+
+pub fn inspect_policy(
+    managed: &nyxid_machine::config::ManagedBrowserConfig,
+    expected: &ExtensionPin,
+) -> Option<PolicyStatus> {
+    inspect_policy_in(Path::new("/"), managed, expected)
+}
+
+/// Return any valid extension IDs currently named by the installed managed
+/// browser policy or native-host manifest, independent of this binary's pin.
+pub fn installed_policy_extension_ids(
+    managed: &nyxid_machine::config::ManagedBrowserConfig,
+) -> Vec<String> {
+    // Compare against a sentinel that can never be a valid extension ID so
+    // `inspect_policy` extracts any installed IDs unconditionally.
+    let sentinel = ExtensionPin {
+        version: String::new(),
+        extension_id: String::new(),
+        sha256: String::new(),
+    };
+    let mut ids = Vec::new();
+    if let Some(PolicyStatus::ExtensionIdMismatch {
+        policy, manifest, ..
+    }) = inspect_policy(managed, &sentinel)
+    {
+        for id in [policy, manifest].into_iter().flatten() {
+            if is_extension_id(&id) && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+#[derive(serde::Deserialize)]
+struct NativeMeta {
+    profile: Option<String>,
+    #[serde(default)]
+    system: bool,
+}
+
+fn read_native_meta(config_dir: &Path) -> Option<NativeMeta> {
+    let bytes = read_bounded_nofollow(&config_dir.join("machine-update/native.json"), 4096)?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    match shlex::try_quote(&text) {
+        Ok(quoted) => quoted.into_owned(),
+        Err(_) => text.into_owned(),
+    }
+}
+
+pub fn install_supervisor_binary() -> Result<PathBuf> {
+    let directory = Path::new("/opt/nyxid/bin");
+    std::fs::create_dir_all(directory)?;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))?;
+    let path = directory.join("nyxid");
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+    std::io::copy(
+        &mut std::fs::File::open(std::env::current_exe()?)?,
+        &mut temp,
+    )?;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    temp.persist(&path)?;
+    Ok(path)
+}
+
+pub fn install_system_browser_for(browser_bin: &Path, port: u16) -> Result<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("Managed browser installation needs administrator access");
+    }
+    if port == 0 {
+        bail!("Managed extension update port must be fixed");
+    }
+    let layout = if cfg!(target_os = "linux") {
+        super::browser_layout::Layout::detect(browser_bin)?
+    } else {
+        super::browser_layout::Layout::GoogleChrome
+    };
+    let installed = install_supervisor_binary()?;
+    install(
+        Path::new("/"),
+        &installed,
+        &format!("http://127.0.0.1:{port}/update.xml"),
+        cfg!(target_os = "macos"),
+        layout,
+    )?;
+    if cfg!(target_os = "linux") && std::env::var_os("NYXID_MACHINE_CONTAINER").is_some() {
+        let secure = Identity::resolve(Some("browser"))?;
+        let dev = Identity::resolve(Some("devbrowser"))?;
+        install_container_policies(Path::new("/"), layout, secure.gid, dev.gid)?;
+    }
+    Ok(())
+}
+
+pub fn recovery_setup_command(config: &nyxid_machine::config::Config, config_dir: &Path) -> String {
+    recovery_setup_command_for(config, config_dir, dirs::home_dir().as_deref(), None)
+}
+
+pub fn recovery_setup_command_for(
+    config: &nyxid_machine::config::Config,
+    config_dir: &Path,
+    home: Option<&Path>,
+    explicit_config: Option<&Path>,
+) -> String {
+    let is_container = config.managed_browser.as_ref().is_some_and(|b| b.container);
+    let config_separate =
+        !is_container && config.agent_user.is_some() && config.browser_user.is_some();
+    let active_exists = config_dir.join("machine-update/active").exists();
+
+    let (separate, profile_arg, binary, custom_config_arg) = if config_dir.file_name()
+        == Some(std::ffi::OsStr::new("node"))
+        && config_dir
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|root| root == Path::new("/var/lib/nyxid-machine"))
+        && let Some(name) = config_dir
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .filter(|n| valid_profile_name(n))
+    {
+        let binary = if active_exists {
+            format!("/var/lib/nyxid-machine/{name}/node/machine-update/active")
+        } else {
+            "nyxid".into()
+        };
+        (
+            true,
+            (name != "default").then(|| name.to_owned()),
+            binary,
+            None,
+        )
+    } else if let Some(home) = home
+        && config_dir == home.join(".nyxid-node")
+    {
+        let binary = if active_exists {
+            "~/.nyxid-node/machine-update/active".into()
+        } else {
+            "nyxid".into()
+        };
+        (config_separate, None, binary, None)
+    } else if let Some(home) = home
+        && config_dir
+            .parent()
+            .is_some_and(|parent| parent == home.join(".nyxid-node/profiles"))
+        && let Some(name) = config_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| valid_profile_name(n))
+    {
+        let binary = if active_exists {
+            format!("~/.nyxid-node/profiles/{name}/machine-update/active")
+        } else {
+            "nyxid".into()
+        };
+        (
+            config_separate,
+            (name != "default").then(|| name.to_owned()),
+            binary,
+            None,
+        )
+    } else {
+        let meta = read_native_meta(config_dir);
+        let separate = config_separate || meta.as_ref().is_some_and(|m| m.system);
+        let profile = meta
+            .and_then(|m| m.profile)
+            .filter(|p| p != "default" && valid_profile_name(p));
+        if let Some(explicit) = explicit_config {
+            let binary = if explicit.join("machine-update/active").exists() {
+                shell_quote_path(&explicit.join("machine-update/active"))
+            } else {
+                "nyxid".into()
+            };
+            (separate, profile, binary, Some(shell_quote_path(explicit)))
+        } else {
+            (separate, profile, "nyxid".into(), None)
+        }
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    if separate {
+        parts.push("sudo".into());
+    }
+    parts.push(binary);
+    parts.push("node".into());
+    parts.push("setup".into());
+    if config.shell && config.files {
+        parts.push("--machine".into());
+    } else {
+        if config.shell {
+            parts.push("--shell".into());
+        }
+        if config.files {
+            parts.push("--files".into());
+        }
+    }
+    if config.computer {
+        parts.push("--computer".into());
+    }
+    if config.browser == Some(true) || !config.computer {
+        parts.push("--browser".into());
+    }
+    if separate {
+        parts.push("--separate-users".into());
+    }
+    if let Some(profile) = profile_arg {
+        parts.push("--profile".into());
+        parts.push(profile);
+    }
+    if let Some(custom) = custom_config_arg {
+        parts.push("--config".into());
+        parts.push(custom);
+    }
+    parts.join(" ")
+}
+
+fn embedded_extension_name() -> String {
+    EXTENSION_FILES
+        .iter()
+        .find_map(|(name, bytes)| (*name == "manifest.json").then_some(*bytes))
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .and_then(|manifest| manifest["name"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "NyxID saved login filler".into())
+}
+
+fn executable_accessible_to(path: &Path, identity: &Identity) -> bool {
+    let Ok(resolved) = path.canonicalize() else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(&resolved) else {
+        return false;
+    };
+    let mode = meta.mode();
+    let file_exec = if meta.uid() == identity.uid {
+        mode & 0o100 != 0
+    } else if meta.gid() == identity.gid {
+        mode & 0o010 != 0
+    } else {
+        mode & 0o001 != 0
+    };
+    if !file_exec {
+        return false;
+    }
+    for ancestor in resolved.ancestors().skip(1) {
+        let Ok(meta) = std::fs::metadata(ancestor) else {
+            return false;
+        };
+        let mode = meta.mode();
+        let dir_exec = if meta.uid() == identity.uid {
+            mode & 0o100 != 0
+        } else if meta.gid() == identity.gid {
+            mode & 0o010 != 0
+        } else {
+            mode & 0o001 != 0
+        };
+        if !dir_exec {
+            return false;
+        }
+    }
+    true
+}
+
+fn file_sha256(path: &Path) -> Option<[u8; 32]> {
+    use std::io::Read;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buf).ok()?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buf[..count]);
+    }
+    Some(hasher.finalize().into())
+}
+
+pub(crate) fn verified_system_helper(path: &Path) -> Option<PathBuf> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 || meta.mode() & 0o001 == 0 {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+/// Prefer `current_exe()`, falling back to the root-owned `/opt/nyxid/bin/nyxid`
+/// copy when a root supervisor runs from a `0700` update directory that a
+/// dropped non-root browser identity cannot traverse, provided its SHA-256
+/// matches the running binary.
+pub(crate) fn helper_executable(identity: &Identity) -> Result<PathBuf> {
+    let current = std::env::current_exe()?;
+    if unsafe { libc::geteuid() } == 0
+        && identity.uid != 0
+        && !executable_accessible_to(&current, identity)
+        && let Some(system_copy) = verified_system_helper(Path::new("/opt/nyxid/bin/nyxid"))
+        && let (Some(current_hash), Some(system_hash)) =
+            (file_sha256(&current), file_sha256(&system_copy))
+        && current_hash == system_hash
+    {
+        return Ok(system_copy);
+    }
+    Ok(current)
+}
 
 pub fn pin() -> Value {
     serde_json::from_str(PIN).expect("embedded extension pin")
@@ -381,10 +922,15 @@ pub fn install(
 
 /// Runs as the browser user, with Chromium stopped. Deleting the package alone
 /// leaves Chromium's policy-install registration intact: it will not reinstall
-/// the same version. Clear only this extension's registration and integrity MAC
-/// in both preference stores, so force-install starts a fresh signed download.
-/// Cookies, website storage and every unrelated preference remain untouched.
+/// the same version. Clear only managed NyxID extension registrations and
+/// integrity MACs in both preference stores, so force-install starts a fresh
+/// signed download. Cookies, website storage and every unrelated preference
+/// remain untouched.
 pub fn refresh_extension(profile: &Path, force: bool) -> Result<()> {
+    refresh_extension_with_ids(profile, force, &[])
+}
+
+pub fn refresh_extension_with_ids(profile: &Path, force: bool, clear_ids: &[String]) -> Result<()> {
     if unsafe { libc::geteuid() } == 0 {
         bail!("Extension cache refresh must run as the browser user");
     }
@@ -392,6 +938,7 @@ pub fn refresh_extension(profile: &Path, force: bool) -> Result<()> {
         .as_str()
         .context("extension id")?
         .to_owned();
+    let expected_name = embedded_extension_name();
     for entry in std::fs::read_dir(profile)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -408,9 +955,49 @@ pub fn refresh_extension(profile: &Path, force: bool) -> Result<()> {
                     })
             })
         });
-        if !force && present {
-            continue;
+        let mut ids_to_clear = std::collections::BTreeSet::new();
+        if force || !present {
+            ids_to_clear.insert(id.clone());
         }
+        for explicit in clear_ids {
+            if is_extension_id(explicit) {
+                ids_to_clear.insert(explicit.clone());
+            }
+        }
+        // Detect any previous NyxID filler extension directories left behind by
+        // an earlier extension ID, leaving unrelated extensions untouched.
+        if let Ok(ext_entries) = std::fs::read_dir(directory.join("Extensions")) {
+            for ext in ext_entries.take(256).filter_map(Result::ok) {
+                if !ext.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let Some(ext_id) = ext.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if ext_id == id || !is_extension_id(&ext_id) {
+                    continue;
+                }
+                let is_previous_nyxid =
+                    std::fs::read_dir(ext.path()).ok().is_some_and(|versions| {
+                        versions.take(16).filter_map(Result::ok).any(|version| {
+                            version.file_type().is_ok_and(|kind| kind.is_dir())
+                                && read_bounded_nofollow(
+                                    &version.path().join("manifest.json"),
+                                    64 * 1024,
+                                )
+                                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                                .and_then(|manifest| manifest["name"].as_str().map(str::to_owned))
+                                .as_deref()
+                                    == Some(expected_name.as_str())
+                        })
+                    });
+                if is_previous_nyxid {
+                    ids_to_clear.insert(ext_id);
+                }
+            }
+        }
+
+        let mut loaded_prefs: Vec<(PathBuf, Value)> = Vec::new();
         for filename in ["Preferences", "Secure Preferences"] {
             let path = directory.join(filename);
             let mut input = match std::fs::OpenOptions::new()
@@ -429,8 +1016,29 @@ pub fn refresh_extension(profile: &Path, force: bool) -> Result<()> {
             let mut bytes = Zeroizing::new(Vec::new());
             use std::io::Read;
             input.read_to_end(&mut bytes)?;
-            let mut preferences: Value =
+            let preferences: Value =
                 serde_json::from_slice(&bytes).context("Invalid browser preferences")?;
+            if let Some(settings) = preferences
+                .pointer("/extensions/settings")
+                .and_then(Value::as_object)
+            {
+                for (ext_id, entry) in settings {
+                    if ext_id != &id
+                        && is_extension_id(ext_id)
+                        && entry.get("location").and_then(Value::as_i64) == Some(7)
+                        && entry.pointer("/manifest/name").and_then(Value::as_str)
+                            == Some(expected_name.as_str())
+                    {
+                        ids_to_clear.insert(ext_id.clone());
+                    }
+                }
+            }
+            loaded_prefs.push((path, preferences));
+        }
+        if ids_to_clear.is_empty() {
+            continue;
+        }
+        for (path, mut preferences) in loaded_prefs {
             for pointer in [
                 "/extensions/settings",
                 "/protection/macs/extensions/settings",
@@ -439,16 +1047,20 @@ pub fn refresh_extension(profile: &Path, force: bool) -> Result<()> {
                     .pointer_mut(pointer)
                     .and_then(Value::as_object_mut)
                 {
-                    settings.remove(&id);
+                    for ext_id in &ids_to_clear {
+                        settings.remove(ext_id);
+                    }
                 }
             }
             let bytes = Zeroizing::new(serde_json::to_vec(&preferences)?);
             write_owned(&path, &bytes, 0o600)?;
         }
-        match std::fs::remove_dir_all(&installed) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        for ext_id in &ids_to_clear {
+            match std::fs::remove_dir_all(directory.join("Extensions").join(ext_id)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
     Ok(())
@@ -637,6 +1249,7 @@ impl Browser {
         port: u16,
         container: bool,
         repair: bool,
+        clear_ids: &[String],
     ) -> Result<Self> {
         protected_runtime_parent(directory)?;
         // Keep per-context Unix socket paths below sockaddr_un.sun_path even
@@ -677,17 +1290,37 @@ impl Browser {
         runtime_directory(&profile, identity.uid, identity.gid, 0o700)?;
         let package_hash = hex::encode(Sha256::digest(PACKAGE));
         let marker = run.join("extension-package-sha256");
-        let force =
-            repair || std::fs::read_to_string(&marker).ok().as_deref() != Some(&package_hash);
+        let id_marker = run.join("extension-id");
+        let pin_id = extension_pin().extension_id;
+        let previous_id = std::fs::read_to_string(&id_marker)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| is_extension_id(value) && value != &pin_id);
+        let force = repair
+            || previous_id.is_some()
+            || !clear_ids.is_empty()
+            || std::fs::read_to_string(&marker).ok().as_deref() != Some(&package_hash);
         // Always check for a missing installed directory, even with a current
         // package marker (including profiles damaged by the old refresh path).
-        let mut refresh = Command::new(std::env::current_exe()?);
+        let mut refresh = Command::new(helper_executable(identity)?);
         identity.prepare(&mut refresh)?;
         refresh
             .args(["node", "machine-browser-refresh"])
             .arg(&profile);
         if force {
             refresh.arg("--force");
+        }
+        let mut explicit_clear = std::collections::BTreeSet::new();
+        if let Some(old_id) = &previous_id {
+            explicit_clear.insert(old_id.as_str());
+        }
+        for old_id in clear_ids {
+            if is_extension_id(old_id) && old_id != &pin_id {
+                explicit_clear.insert(old_id.as_str());
+            }
+        }
+        for old_id in explicit_clear {
+            refresh.args(["--clear-id", old_id]);
         }
         let result = refresh
             .stdin(std::process::Stdio::null())
@@ -699,6 +1332,7 @@ impl Browser {
             bail!("Managed extension refresh failed");
         }
         write_owned(&marker, package_hash.as_bytes(), 0o600)?;
+        write_owned(&id_marker, pin_id.as_bytes(), 0o600)?;
         let mut command = Command::new(binary);
         identity.prepare(&mut command)?;
         identity.desktop_env(&mut command);
@@ -1683,5 +2317,255 @@ mod tests {
             assert_eq!(policy["RemoteDebuggingAllowed"], false);
             assert_eq!(policy["NativeMessagingUserLevelHosts"], false);
         }
+    }
+
+    #[test]
+    fn refresh_extension_clears_previous_nyxid_extension_and_preserves_unrelated() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("Default");
+        std::fs::create_dir(&profile).unwrap();
+        let old_id = "a".repeat(32);
+        let new_id = extension_pin().extension_id;
+        assert_ne!(old_id, new_id);
+        let old_manifest = json!({
+            "manifest_version": 3,
+            "name": "NyxID saved login filler",
+            "version": "1.0.1"
+        });
+        let prefs = json!({
+            "extensions": {
+                "settings": {
+                    &old_id: {"location": 7, "manifest": old_manifest},
+                    "unrelated": {"location": 1, "manifest": {"name": "Other Extension"}}
+                }
+            },
+            "protection": {
+                "macs": {
+                    "extensions": {
+                        "settings": {
+                            &old_id: "old-mac",
+                            "unrelated": "keep-mac"
+                        }
+                    }
+                }
+            },
+            "other": {"keep": "website preferences"}
+        });
+        for file in ["Preferences", "Secure Preferences"] {
+            std::fs::write(profile.join(file), serde_json::to_vec(&prefs).unwrap()).unwrap();
+        }
+        let old_dir = profile.join("Extensions").join(&old_id).join("1.0.1_0");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(
+            old_dir.join("manifest.json"),
+            serde_json::to_vec(&old_manifest).unwrap(),
+        )
+        .unwrap();
+
+        refresh_extension(root.path(), true).unwrap();
+
+        assert!(
+            !profile.join("Extensions").join(&old_id).exists(),
+            "previous NyxID extension directory must be removed"
+        );
+        for file in ["Preferences", "Secure Preferences"] {
+            let repaired: Value =
+                serde_json::from_slice(&std::fs::read(profile.join(file)).unwrap()).unwrap();
+            assert!(
+                repaired["extensions"]["settings"].get(&old_id).is_none(),
+                "old extension ID must be removed from {file}"
+            );
+            assert!(
+                repaired["protection"]["macs"]["extensions"]["settings"]
+                    .get(&old_id)
+                    .is_none(),
+                "old extension MAC must be removed from {file}"
+            );
+            assert_eq!(
+                repaired["extensions"]["settings"]["unrelated"],
+                prefs["extensions"]["settings"]["unrelated"]
+            );
+            assert_eq!(
+                repaired["protection"]["macs"]["extensions"]["settings"]["unrelated"],
+                "keep-mac"
+            );
+            assert_eq!(repaired["other"], prefs["other"]);
+        }
+    }
+
+    #[test]
+    fn inspect_policy_detects_linux_and_macos_extension_id_and_package_hash_mismatches() {
+        use super::super::browser_layout::Layout;
+        let current = extension_pin();
+        let other_id = "a".repeat(32);
+        let other_hash = "0".repeat(64);
+        assert_ne!(other_id, current.extension_id);
+
+        for (macos, layout) in [
+            (false, Layout::DebianChromium),
+            (false, Layout::SnapChromium),
+            (false, Layout::GoogleChrome),
+            (true, Layout::GoogleChrome),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let executable = root.path().join("test-cli");
+            std::fs::write(&executable, b"test executable").unwrap();
+            assert_eq!(
+                inspect_policy_at(root.path(), macos, layout, &current),
+                PolicyStatus::Missing
+            );
+            install(
+                root.path(),
+                &executable,
+                "http://127.0.0.1:32248/update.xml",
+                macos,
+                layout,
+            )
+            .unwrap();
+            assert_eq!(
+                inspect_policy_at(root.path(), macos, layout, &current),
+                PolicyStatus::Current
+            );
+
+            // Simulated newer binary with a different extension ID.
+            let next_id_pin = ExtensionPin {
+                version: "1.0.3".into(),
+                extension_id: other_id.clone(),
+                sha256: other_hash.clone(),
+            };
+            assert_eq!(
+                inspect_policy_at(root.path(), macos, layout, &next_id_pin),
+                PolicyStatus::ExtensionIdMismatch {
+                    expected: other_id.clone(),
+                    policy: Some(current.extension_id.clone()),
+                    manifest: Some(current.extension_id.clone()),
+                }
+            );
+
+            // Simulated newer binary with the same extension ID but updated CRX package hash.
+            let next_hash_pin = ExtensionPin {
+                version: "1.0.3".into(),
+                extension_id: current.extension_id.clone(),
+                sha256: other_hash.clone(),
+            };
+            assert_eq!(
+                inspect_policy_at(root.path(), macos, layout, &next_hash_pin),
+                PolicyStatus::PackageHashMismatch {
+                    expected_sha256: other_hash.clone(),
+                    installed_sha256: Some(current.sha256.clone()),
+                }
+            );
+
+            // Only the native-host manifest names a stale extension ID.
+            let manifest_path = if macos {
+                root.path().join(
+                    "Library/Google/Chrome/NativeMessagingHosts/dev.nyxid.machine_filler.json",
+                )
+            } else {
+                root.path()
+                    .join(layout.native_hosts())
+                    .join("dev.nyxid.machine_filler.json")
+            };
+            std::fs::write(
+                &manifest_path,
+                serde_json::to_vec(&json!({
+                    "name": NATIVE_HOST,
+                    "path": "/opt/nyxid/machine-browser/native-host",
+                    "type": "stdio",
+                    "allowed_origins": [format!("chrome-extension://{other_id}/")]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                inspect_policy_at(root.path(), macos, layout, &current),
+                PolicyStatus::ExtensionIdMismatch {
+                    expected: current.extension_id.clone(),
+                    policy: Some(current.extension_id.clone()),
+                    manifest: Some(other_id.clone()),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_setup_command_matches_install_mode_and_profile_without_leaking_paths() {
+        use nyxid_machine::config::{Config, ManagedBrowserConfig};
+        let home = tempfile::tempdir().unwrap();
+        let default_dir = home.path().join(".nyxid-node");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        let base_config = Config {
+            shell: true,
+            files: true,
+            browser: Some(true),
+            managed_browser: Some(ManagedBrowserConfig {
+                binary: PathBuf::from("/usr/bin/chromium"),
+                data_dir: default_dir.join("managed-desktop"),
+                update_port: 32248,
+                container: false,
+            }),
+            ..Default::default()
+        };
+
+        // Single-user default without native updater -> no outer sudo.
+        let cmd = recovery_setup_command_for(&base_config, &default_dir, Some(home.path()), None);
+        assert_eq!(cmd, "nyxid node setup --machine --browser");
+        assert!(!cmd.starts_with("sudo "));
+
+        // Single-user default with native updater active binary -> invokes active binary via ~.
+        std::fs::create_dir_all(default_dir.join("machine-update")).unwrap();
+        std::fs::write(default_dir.join("machine-update/active"), b"bin").unwrap();
+        let cmd = recovery_setup_command_for(&base_config, &default_dir, Some(home.path()), None);
+        assert_eq!(
+            cmd,
+            "~/.nyxid-node/machine-update/active node setup --machine --browser"
+        );
+        assert!(!cmd.contains(home.path().to_str().unwrap()));
+
+        // Single-user named profile with --computer.
+        let profile_dir = home.path().join(".nyxid-node/profiles/work");
+        std::fs::create_dir_all(profile_dir.join("machine-update")).unwrap();
+        std::fs::write(profile_dir.join("machine-update/active"), b"bin").unwrap();
+        let computer_config = Config {
+            computer: true,
+            ..base_config.clone()
+        };
+        let cmd =
+            recovery_setup_command_for(&computer_config, &profile_dir, Some(home.path()), None);
+        assert_eq!(
+            cmd,
+            "~/.nyxid-node/profiles/work/machine-update/active node setup --machine --computer --browser --profile work"
+        );
+
+        // Separated Linux VM default and named profile -> outer sudo + --separate-users.
+        let sep_config = Config {
+            agent_user: Some("nyxagent-prod".into()),
+            browser_user: Some("nyxbrowser-prod".into()),
+            ..base_config.clone()
+        };
+        let cmd = recovery_setup_command_for(
+            &sep_config,
+            Path::new("/var/lib/nyxid-machine/default/node"),
+            Some(home.path()),
+            None,
+        );
+        assert_eq!(
+            cmd,
+            "sudo nyxid node setup --machine --browser --separate-users"
+        );
+
+        let cmd = recovery_setup_command_for(
+            &sep_config,
+            Path::new("/var/lib/nyxid-machine/prod/node"),
+            Some(home.path()),
+            None,
+        );
+        assert_eq!(
+            cmd,
+            "sudo nyxid node setup --machine --browser --separate-users --profile prod"
+        );
     }
 }
