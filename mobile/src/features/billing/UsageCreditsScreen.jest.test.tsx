@@ -131,6 +131,19 @@ test("organization refresh follows current membership before reading any protect
   await tick(5);
   expect(screen.getByText("Paid")).toBeTruthy();
 
+  for (const [status, label] of [
+    ["paid_credits_pending", "Paid, credits pending"],
+    ["credits_available", "Credits available"],
+    ["reversal_review", "Payment under review"],
+    ["payment_reversed", "Payment reversed"],
+    ["future_status", "Status unavailable"],
+  ]) {
+    topupStatus = status!;
+    await fireEvent.press(screen.getByTestId("pull-refresh"));
+    await tick(5);
+    expect(screen.getByText(label!)).toBeTruthy();
+  }
+
   orgRole = "member";
   mockRequest.mockClear();
   await fireEvent.press(screen.getByTestId("pull-refresh"));

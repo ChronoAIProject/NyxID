@@ -220,7 +220,10 @@ Unavailable wallet data never becomes a zero balance. Billing records include
 the current bill and tax breakdown, paginated invoices, and recharge history.
 Usage history expands each service into its model, metric, layer, quantity and
 funding amounts. Purchase status comes from recharge history and the wallet
-balance comes from the wallet view. Pull to refresh and foreground checks
+balance comes from the wallet view. Recharge labels distinguish paid credits
+pending delivery, available credits, payment review, and reversed payments,
+following the [purchase lifecycle](../../docs/BILLING_UI_GLOSSARY.md#6-top-up-history-card).
+Unknown future payment states display an unavailable status. Pull to refresh and foreground checks
 reread the server.
 
 The billing account selector follows the signed-in person's active

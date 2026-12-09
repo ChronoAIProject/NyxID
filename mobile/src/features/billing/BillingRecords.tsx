@@ -73,6 +73,14 @@ const amount = (value: string, currency: string) =>
 
 function paymentStatus(value: string) {
   switch (value) {
+    case "paid_credits_pending":
+      return t("Paid, credits pending");
+    case "credits_available":
+      return t("Credits available");
+    case "reversal_review":
+      return t("Payment under review");
+    case "payment_reversed":
+      return t("Payment reversed");
     case "paid":
     case "succeeded":
       return t("Paid");
