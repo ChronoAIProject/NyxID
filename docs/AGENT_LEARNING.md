@@ -286,8 +286,8 @@ when present, must match an active `assistant_agent_learning_skill_roots` row,
 the current exact SHA-256 and the current agent owner; a proposal cannot
 improve an arbitrary attached B2 skill.
 
-The server enforces the byte limit before parsing and checks the draft's JSON
-object shape for both model-generated and authored proposals. It rejects
+The server enforces the model-output byte limit before parsing and checks the
+proposal's JSON object shape. The raw proposal decoder rejects
 duplicate object keys and more than three nested containers, including the
 root object. It validates UTF-8, text, path and base-pin constraints, then
 computes a keyed fingerprint over the canonical draft plus agent and base
@@ -1123,6 +1123,15 @@ The learning status response is flat and includes `enabled`, `threshold`, `org_o
 The personal native editor uses the create/resume and save routes specified in
 [Editable pin controls and routes](AGENT_SKILLS.md#editable-pin-controls-and-routes).
 These editor operations retain explicit publication review in every access mode.
+
+The editor save route captures the inner `draft` as raw JSON, applies the
+[authored byte ceiling](#owner-requested-skill-authoring), and checks duplicate
+keys and the proposal's three-container depth bound before constructing a JSON
+object. The enclosing `{revision, draft}` request is outside that inner depth
+budget. Repeated members, including nested or escaped-equivalent keys, are
+refused without changing the saved revision or text. The existing source-specific
+content rules and revision fence still apply after decoding. Legacy structured
+draft endpoints retain their existing input normalization.
 
 The durable skill-approval outbox and authored-draft generation claims require
 all backend replicas and assistant workers to run this version before enabling

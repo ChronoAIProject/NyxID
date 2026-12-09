@@ -1,5 +1,32 @@
 use super::*;
+use crate::errors::skill_draft::SkillDraftValidation as Diagnostic;
 use crate::services::assistant_skill_authoring::{self as authoring, PublicationMode};
+use serde_json::value::RawValue;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftEditBody {
+    #[serde(default)]
+    revision: Option<i64>,
+    // Value would discard repeated members before the draft validator sees them.
+    draft: Box<RawValue>,
+}
+
+impl DraftEditBody {
+    fn into_edit_body(self) -> AppResult<EditBody> {
+        let raw = self.draft.get();
+        let maximum = authoring::validation::MAX_BYTES;
+        if raw.len() > maximum {
+            return Err(Diagnostic::size("draft", "bytes", maximum, raw.len()).into());
+        }
+        let draft = crate::unique_json::from_slice_with_max_depth(raw.as_bytes(), 3)
+            .map_err(|_| Diagnostic::at("invalid_shape", "draft"))?;
+        Ok(EditBody {
+            revision: self.revision,
+            draft,
+        })
+    }
+}
 
 pub async fn edit(
     State(state): State<AppState>,
@@ -22,7 +49,7 @@ pub async fn edit_draft(
     State(state): State<AppState>,
     auth: AuthUser,
     Path((agent_id, proposal_id)): Path<(String, String)>,
-    Json(body): Json<EditBody>,
+    Json(body): Json<DraftEditBody>,
 ) -> AppResult<Json<serde_json::Value>> {
     crate::handlers::login_client_context::require_first_party_human(&auth)?;
     if body.revision.is_none() {
@@ -33,7 +60,7 @@ pub async fn edit_draft(
         auth,
         agent_id,
         proposal_id,
-        body,
+        body.into_edit_body()?,
         PublicationMode::ReviewOnly,
     )
     .await

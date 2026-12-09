@@ -6,7 +6,7 @@ use regex::Regex;
 use std::{collections::HashSet, sync::LazyLock};
 
 pub(super) const MAX_CHARS: usize = 7_500;
-pub(super) const MAX_BYTES: usize = 4 * MAX_CHARS;
+pub(crate) const MAX_BYTES: usize = 4 * MAX_CHARS;
 
 pub(super) fn invalid(rule: &'static str, field: &str) -> AppError {
     Diagnostic::at(rule, field).into()

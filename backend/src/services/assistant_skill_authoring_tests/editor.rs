@@ -5,6 +5,9 @@ use axum::{
     extract::{Path, State},
 };
 
+#[path = "editor_wire.rs"]
+mod wire;
+
 async fn attached_fixture(name: &str, mode: AccessMode) -> (Fixture, MockServer, String) {
     let f = fixture(name).await;
     let server = setup_ornn(&f).await;
