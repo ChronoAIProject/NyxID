@@ -62,3 +62,27 @@ test("saved timezone updates the creation defaults for the same account epoch", 
   );
   screen.harness.unmount();
 });
+
+test("a previous account's save cannot update defaults or navigate the replacement account", async () => {
+  const response = deferred<unknown>();
+  const screen = setupAutomationPreferences(() => response.promise);
+  screen.field("Automation timezone", "Asia/Singapore");
+  screen.save();
+  await screen.settle();
+  screen.switchAccount();
+  response.resolve({ ...preferencesFixture, timezone: "Asia/Singapore" });
+  await screen.settle();
+  assert.equal(screen.cacheWrites.length, 0);
+  assert.equal(screen.back, 0);
+  screen.harness.unmount();
+});
+
+test("invalid budgets retain the draft without sending a settings write", () => {
+  const screen = setupAutomationPreferences();
+  screen.field("Runs per hour", "0");
+  screen.save();
+  assert.equal(screen.patches.length, 0);
+  assert(screen.guard.discardOnClose);
+  assert.equal(screen.back, 0);
+  screen.harness.unmount();
+});
