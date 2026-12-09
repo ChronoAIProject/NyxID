@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { deferred, hookHarness } from "../assistant/assistantHookTestHarness";
 import { agentSchema } from "./agentContracts";
+import { orgGuestSettingsSchema } from "./orgGuestContracts";
 import type * as ChannelWeb from "./useChannelWebHandoff";
 
 const connectionId = "22222222-2222-4222-8222-222222222222";
@@ -10,8 +12,16 @@ const connectionId = "22222222-2222-4222-8222-222222222222";
 function setup() {
   const opened: string[] = [];
   const alerts: string[] = [];
-  const refreshed: Array<Array<string | number>> = [];
+  const refreshed: unknown[][] = [];
   const browser = deferred<{ type: string }>();
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  const invalidate = client.invalidateQueries.bind(client);
+  client.invalidateQueries = (filters, options) => {
+    if (filters?.queryKey) refreshed.push(Array.from(filters.queryKey));
+    return invalidate(filters, options);
+  };
   let listener: (state: string) => void = () => {};
   let epoch = 7;
   const appState = {
@@ -50,11 +60,6 @@ function setup() {
     },
     { URL },
   );
-  const client = {
-    invalidateQueries: ({ queryKey }: { queryKey: Array<string | number> }) => {
-      refreshed.push(Array.from(queryKey));
-    },
-  };
   const module = harness.load(
     fileURLToPath(new URL("./useChannelWebHandoff.ts", import.meta.url)),
   ) as typeof ChannelWeb;
@@ -66,6 +71,7 @@ function setup() {
     alerts,
     refreshed,
     browser,
+    client,
     switchAccount: () => epoch++,
     moveTo(state: string) {
       appState.currentState = state;
@@ -90,9 +96,88 @@ test("iOS cancellation refreshes the original agent and its chat list once", asy
   assert.deepEqual(handoff.refreshed, [
     ["workspace", "agents"],
     ["workspace", "drawer-chats", 7, "first"],
+    ["workspace", "collaboration", 7, "org-guest-settings"],
   ]);
   assert.equal(handoff.flush().opening, false);
   assert.deepEqual(handoff.alerts, []);
+});
+
+test("iOS browser dismissal refreshes an open organization guest policy and revision without an AppState transition", async (t) => {
+  const handoff = setup();
+  const key = [
+    "workspace",
+    "collaboration",
+    7,
+    "org-guest-settings",
+    connectionId,
+  ];
+  const otherAccountKey = [
+    "workspace",
+    "collaboration",
+    8,
+    "org-guest-settings",
+    connectionId,
+  ];
+  const unrelatedKey = ["workspace", "collaboration", 7, "identity"];
+  const previous = orgGuestSettingsSchema.parse({
+    channel_id: connectionId,
+    org_id: "office",
+    can_manage: true,
+    guest_enabled: false,
+    guest_revision: "before-web-edit",
+    grants_ready: true,
+    guest_policy_mode: "grants",
+  });
+  const saved = {
+    ...previous,
+    guest_enabled: true,
+    guest_revision: "after-web-edit",
+    effective_guest_services: [
+      {
+        id: "calendar",
+        label: "Calendar",
+        access: "read" as const,
+        limited_operations: false,
+      },
+    ],
+  };
+  handoff.client.setQueryData(key, previous);
+  handoff.client.setQueryData(otherAccountKey, previous);
+  handoff.client.setQueryData(unrelatedKey, { user_id: "current" });
+  let reads = 0;
+  const observer = new QueryObserver(handoff.client, {
+    queryKey: key,
+    queryFn: async () => {
+      reads++;
+      return saved;
+    },
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  t.after(() => {
+    unsubscribe();
+    handoff.client.clear();
+  });
+  assert.equal(
+    observer.getCurrentResult().data?.guest_revision,
+    previous.guest_revision,
+  );
+  const opening = handoff
+    .flush()
+    .openChannels({ agentId: "first", connectionId });
+  handoff.browser.resolve({ type: "dismiss" });
+  await opening;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  assert.equal(reads, 1);
+  assert.deepEqual(observer.getCurrentResult().data, saved);
+  assert.equal(
+    handoff.client.getQueryState(otherAccountKey)?.isInvalidated,
+    false,
+  );
+  assert.equal(
+    handoff.client.getQueryState(unrelatedKey)?.isInvalidated,
+    false,
+  );
 });
 
 test("Android launches the global channel settings and refreshes on return", async () => {
@@ -109,6 +194,7 @@ test("Android launches the global channel settings and refreshes on return", asy
   assert.deepEqual(handoff.refreshed, [
     ["workspace", "agents"],
     ["workspace", "drawer-chats", 7],
+    ["workspace", "collaboration", 7, "org-guest-settings"],
   ]);
 });
 
@@ -120,16 +206,35 @@ test("a browser result arriving after the app returns still refreshes", async ()
   assert.equal(handoff.refreshed.length, 0);
   handoff.browser.resolve({ type: "opened" });
   await opening;
-  assert.equal(handoff.refreshed.length, 2);
+  assert.equal(handoff.refreshed.length, 3);
 });
 
 test("an obsolete account's dismissal leaves the current account's caches alone", async () => {
   const handoff = setup();
+  const previousKey = [
+    "workspace",
+    "collaboration",
+    7,
+    "org-guest-settings",
+    connectionId,
+  ];
+  const newKey = [
+    "workspace",
+    "collaboration",
+    8,
+    "org-guest-settings",
+    connectionId,
+  ];
+  handoff.client.setQueryData(previousKey, { guest_revision: "previous" });
+  handoff.client.setQueryData(newKey, { guest_revision: "current" });
   const opening = handoff.flush().openChannels({ agentId: "first" });
   handoff.switchAccount();
   handoff.browser.resolve({ type: "dismiss" });
   await opening;
   assert.deepEqual(handoff.refreshed, []);
+  assert.equal(handoff.client.getQueryState(previousKey)?.isInvalidated, false);
+  assert.equal(handoff.client.getQueryState(newKey)?.isInvalidated, false);
+  handoff.client.clear();
   assert.equal(handoff.flush().opening, false);
 });
 

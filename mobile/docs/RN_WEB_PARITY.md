@@ -60,8 +60,10 @@ organization admin's maintainable specialist opens its Channels tab from
 Agent details. Existing bot rows link to the exact connection. The web
 session checks current access and manages registration, binding changes,
 reconnection and disconnection using the platform catalog. Returning from
-the browser re-reads the agent and channel summaries and the originating
-chat list.
+the browser re-reads the agent and channel summaries, the originating chat
+list, and any open organization guest settings for the account. The guest
+settings read includes the current policy, effective services and revision,
+even when closing the iOS browser leaves the app in the foreground.
 
 The following existing Web capabilities are **not yet migrated** by this first increment:
 

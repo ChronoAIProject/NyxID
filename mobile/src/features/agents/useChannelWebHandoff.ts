@@ -6,6 +6,7 @@ import { translateApp } from "../../i18n/appTranslation";
 import { getAuthEpoch } from "../../lib/auth/authEpoch";
 import { getFrontendUrl } from "../../lib/domains";
 import type { AssistantAgent } from "./agentContracts";
+import { orgGuestSettingsKey } from "./orgGuestContracts";
 
 export function canManageAgentChannels(agent: AssistantAgent): boolean {
   return (
@@ -56,6 +57,9 @@ export function useChannelWebHandoff() {
         queryKey: handoff.agentId
           ? [...historyKey, handoff.agentId]
           : historyKey,
+      });
+      void client.invalidateQueries({
+        queryKey: orgGuestSettingsKey(handoff.epoch),
       });
     },
     [client],
