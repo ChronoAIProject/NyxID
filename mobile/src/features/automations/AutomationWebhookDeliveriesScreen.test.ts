@@ -2,11 +2,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ApiError } from "../../lib/api/ApiError";
-import type { WebhookDeliveryHistory } from "../../lib/api/automationWebhookDeliveriesTransport";
+import type {
+  WebhookDelivery,
+  WebhookDeliveryHistory,
+} from "../../lib/api/automationWebhookDeliveriesTransport";
 import { hookHarness } from "../assistant/assistantHookTestHarness";
 
 type Element = { type: unknown; props: Record<string, any> };
 type AlertAction = { text: string; onPress: () => void };
+type HarnessScreen = (props: {
+  navigation: { isFocused: () => boolean };
+  route: { params: { id: string } };
+}) => { type: (props: Element["props"]) => Element; props: Element["props"] };
 
 function nodes(root: Element): Element[] {
   const children = [root.props.children].flat(Infinity);
@@ -21,6 +28,15 @@ function nodes(root: Element): Element[] {
 }
 
 const triggerId = "edeb649c-c1bc-4811-a57b-af7f5debaf4c";
+const delivery: WebhookDelivery = {
+  event_id: "retained-event",
+  status: "failed",
+  attempts: 1,
+  last_status_code: 503,
+  replay_available: true,
+  created_at: "2026-12-08T02:00:00Z",
+  updated_at: "2026-12-08T02:00:00Z",
+};
 const history: WebhookDeliveryHistory = {
   webhook: {
     trigger_label: "QA Webhook",
@@ -28,17 +44,7 @@ const history: WebhookDeliveryHistory = {
     revision: 123,
     can_redeliver: true,
   },
-  deliveries: [
-    {
-      event_id: "retained-event",
-      status: "failed",
-      attempts: 1,
-      last_status_code: 503,
-      replay_available: true,
-      created_at: "2026-12-08T02:00:00Z",
-      updated_at: "2026-12-08T02:00:00Z",
-    },
-  ],
+  deliveries: [delivery],
   page: 1,
   per_page: 20,
   total: 1,
@@ -102,9 +108,11 @@ function mountHistory({
         });
         if (options.method !== "POST") return latest;
         if (postError) throw postError;
+        const [selected] = latest.deliveries;
+        assert(selected);
         return {
           delivery: {
-            ...latest.deliveries[0],
+            ...selected,
             status: "delivered",
             attempts: 2,
           },
@@ -120,7 +128,7 @@ function mountHistory({
     fileURLToPath(
       new URL("./AutomationWebhookDeliveriesScreen.tsx", import.meta.url),
     ),
-  );
+  ) as { AutomationWebhookDeliveriesScreen: HarnessScreen };
   const child = AutomationWebhookDeliveriesScreen({
     navigation: { isFocused: () => true },
     route: { params: { id: triggerId } },
@@ -139,7 +147,9 @@ function mountHistory({
         Array.from(actions, ({ text }) => text),
         ["Cancel", "Replay delivery"],
       );
-      return actions;
+      const [cancel, confirm] = actions;
+      assert(cancel && confirm);
+      return { cancel, confirm };
     },
     async notices() {
       await new Promise<void>((resolve) => setImmediate(resolve));
@@ -156,12 +166,12 @@ test("replay requires confirmation and refuses an attempt changed since review",
   const screen = mountHistory({
     latest: {
       ...history,
-      deliveries: [{ ...history.deliveries[0], attempts: 2 }],
+      deliveries: [{ ...delivery, attempts: 2 }],
     },
   });
-  screen.showConfirmation()[0].onPress();
+  screen.showConfirmation().cancel.onPress();
   assert.equal(screen.requests.length, 0);
-  screen.showConfirmation()[1].onPress();
+  screen.showConfirmation().confirm.onPress();
   assert.deepEqual(await screen.notices(), [
     "This delivery is no longer available for replay. Review the refreshed history.",
   ]);
@@ -190,14 +200,16 @@ test("replay distinguishes an explicit server refusal from a lost response", asy
   ] as const;
   for (const [postError, message] of cases) {
     const screen = mountHistory({ postError });
-    screen.showConfirmation()[1].onPress();
+    screen.showConfirmation().confirm.onPress();
     assert.deepEqual(await screen.notices(), [message]);
     assert.deepEqual(
       screen.requests.map(({ method }) => method),
       ["GET", "POST"],
     );
+    const [, replay] = screen.requests;
+    assert(replay);
     assert.equal(
-      JSON.stringify(screen.requests[1].body),
+      JSON.stringify(replay.body),
       JSON.stringify({
         event_id: "retained-event",
         expected_revision: 123,
