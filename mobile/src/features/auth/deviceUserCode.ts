@@ -180,11 +180,17 @@ const stagingQrTrust: AuthDeviceQrTrustPolicy = {
 };
 
 export function extractCameraLoginRequest(raw: string) {
+  // Classify staging first: a development build can also trust these hosts.
+  const staging = /^https:\/\//i.test(raw.trim()) ? extractLoginRequestFromQr(raw, stagingQrTrust) : null;
+  if (staging) return {
+    kind: staging.kind === "device" ? "staging-device" as const : "staging-agent-key" as const,
+    environment: "staging" as const,
+    userCode: staging.userCode,
+  };
   const local = extractLoginRequestFromQr(raw);
-  if (local) return local;
-  if (!/^https:\/\//i.test(raw.trim())) return null;
-  const staging = extractLoginRequestFromQr(raw, stagingQrTrust);
-  return staging?.kind === "device"
-    ? { kind: "staging-device" as const, userCode: staging.userCode }
-    : null;
+  if (local) return {
+    ...local,
+    environment: /^https?:\/\//i.test(raw.trim()) ? "production" as const : "unpinned" as const,
+  };
+  return null;
 }

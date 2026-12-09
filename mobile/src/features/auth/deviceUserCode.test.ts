@@ -118,13 +118,29 @@ test("camera routes only exact staging HTTPS device QR origins", async () => {
   const path = "/login/device?user_code=ABCD-EFGH";
   for (const host of ["staging.nyxid.ai", "staging-api.nyxid.ai:443"]) {
     assert.deepEqual(extractCameraLoginRequest(`https://${host}${path}`), {
-      kind: "staging-device", userCode: "ABCDEFGH",
+      kind: "staging-device", environment: "staging", userCode: "ABCDEFGH",
     });
   }
   for (const url of [
     `http://staging.nyxid.ai${path}`, `https://staging.nyxid.ai.other.test${path}`,
     `https://user@staging.nyxid.ai${path}`, `https://staging.nyxid.ai:8443${path}`,
     `https://staging.nyxid.ai${path}&user_code=ZYXW-VTSR`,
-    "https://staging.nyxid.ai/login/agent-key?user_code=ABCD-EFGH",
   ]) assert.equal(extractCameraLoginRequest(url), null);
+});
+
+test("camera pins both staging kinds, production HTTPS, and leaves custom schemes unpinned", async () => {
+  const { extractCameraLoginRequest } = await import("./deviceUserCode");
+  for (const kind of ["device", "agent-key"]) {
+    for (const host of ["staging.nyxid.ai", "staging-api.nyxid.ai"]) {
+      assert.deepEqual(extractCameraLoginRequest(`https://${host}/login/${kind}?user_code=ABCD-EFGH`), {
+        kind: `staging-${kind}`, environment: "staging", userCode: "ABCDEFGH",
+      });
+    }
+    assert.equal(extractCameraLoginRequest(`nyxid://login/${kind}?user_code=ABCD-EFGH`)?.environment, "unpinned");
+    const { hookHarness } = await import("../assistant/assistantHookTestHarness");
+    const { fileURLToPath } = await import("node:url");
+    const h = hookHarness({ "../../lib/env": { IS_DEV_BUILD: false, NYXID_APP_SCHEME: "nyxid", NYXID_TRUSTED_API_BASE_URLS: ["https://api.nyxid.ai/api/v1"], NYXID_TRUSTED_FRONTEND_URLS: ["https://nyxid.ai"], NYXID_UNIVERSAL_LINK_HOST: "api.nyxid.ai" } });
+    const parser = h.load(fileURLToPath(new URL("./deviceUserCode.ts", import.meta.url))) as typeof import("./deviceUserCode");
+    assert.equal(parser.extractCameraLoginRequest(`https://nyxid.ai/login/${kind}?user_code=ABCD-EFGH`)?.environment, "production");
+  }
 });

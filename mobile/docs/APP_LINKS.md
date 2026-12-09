@@ -36,7 +36,11 @@ distribution still apply. No new domain, SDK or link-record database is needed.
    iOS Universal Links / Android App Links can open an installed, associated app
    directly at the public preview; no camera is needed for the same-phone link.
    The app extracts only the public code and uses its embedded, configured API.
-   A scanned URL never selects the API destination. A configured URL does not
+   Camera scans bind recognized HTTPS origins to their fixed production or staging
+   environment; manual/custom-scheme codes use the production-first resolution
+   and independent staging authentication in the
+   [staging QR contract](../../docs/DEVICE_LOGIN_PROTOCOL.md#production-ios-approvals-for-staging).
+   A scanned URL cannot supply an arbitrary API destination. A configured URL does not
    detect installation or establish live association; actual handoff depends on
    the browser and OS. There is no preopened/blank tab or same-tab redirect.
 4. The user reviews the request, signs in or verifies their session if needed,

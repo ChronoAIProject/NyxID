@@ -213,10 +213,12 @@ describe("WebDeviceLogin", () => {
     deviceState.request = nativeRequest;
   }
 
-  it.each([false, true])("keeps the frontend QR usable by installed scanners when coarse pointer is %s", async (coarse) => {
+  it.each([
+    [false, "default"], [true, "default"], [false, "signin"], [true, "signin"],
+  ] as const)("keeps the frontend QR image usable with coarse pointer %s and appearance %s", async (coarse, appearance) => {
     pendingNativeRequest();
     coarsePointer = coarse;
-    render(<WebDeviceLogin isOpen allowAppHandoff />);
+    render(<WebDeviceLogin isOpen allowAppHandoff appearance={appearance} />);
     await screen.findByAltText("QR code to continue with the NyxID app");
     expect(mockQrToDataURL).toHaveBeenCalledWith(
       nativeRequest.verification_uri_complete, expect.anything(),
@@ -227,10 +229,10 @@ describe("WebDeviceLogin", () => {
     expect(mockStart).not.toHaveBeenCalled();
   });
 
-  it("only the ready opted-in mobile QR opens a confirmation, without a direct QR href", async () => {
+  it.each(["default", "signin"] as const)("only the ready opted-in %s mobile QR opens a confirmation, without a direct QR href", async (appearance) => {
     pendingNativeRequest();
     const user = userEvent.setup();
-    render(<WebDeviceLogin isOpen allowAppHandoff />);
+    render(<WebDeviceLogin isOpen allowAppHandoff appearance={appearance} />);
     const qr = await screen.findByRole("button", { name: "Open NyxID app from QR code" });
     expect(qr).not.toHaveAttribute("href");
     expect(qr).not.toHaveAttribute("tabindex", "-1");

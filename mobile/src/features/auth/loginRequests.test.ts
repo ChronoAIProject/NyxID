@@ -63,23 +63,7 @@ function setup(sharedResolver?: typeof Resolver, renderManualModal = false) {
   let device: () => Promise<ReturnType<typeof preview>> = async () => preview();
   let agent: () => Promise<ReturnType<typeof preview>> = async () => preview();
   let decision: () => Promise<void> = async () => {};
-  const stagingBinding = {
-    request_id: "11111111-1111-4111-8111-111111111111",
-    production_user: "22222222-2222-4222-8222-222222222222",
-    staging_user: "33333333-3333-4333-8333-333333333333",
-  };
   const api = {
-    previewStagingDevice: async (code: string, binding?: typeof stagingBinding) => {
-      calls.push(binding ? "staging-refresh" : "staging-preview");
-      if (binding) assert.deepEqual(binding, stagingBinding);
-      return { ...authDevicePreviewSchema.parse(await device()), stagingBinding };
-    },
-    decideStagingDevice: async (action: string, code: string, binding: typeof stagingBinding) => {
-      calls.push("staging-" + action);
-      assert.deepEqual(binding, stagingBinding);
-      decisionCodes.push(code);
-      return decision();
-    },
     previewAuthDevice: async () => {
       calls.push("device");
       return authDevicePreviewSchema.parse(await device());
@@ -144,7 +128,14 @@ function setup(sharedResolver?: typeof Resolver, renderManualModal = false) {
   };
   const harness = hookHarness<Element>(
     {
-      "react/jsx-runtime": {
+      "./stagingQr": {
+      checkStagingQrEligibility: async () => "eligible",
+      openStagingBrowser: async (_code: string, _kind: string, guard: () => void) => { guard(); },
+      dismissStagingBrowser() {},
+    },
+    "../../lib/auth/sessionStore": { authSessionGeneration: () => 0 },
+    "../../lib/auth/authAccount": { getAuthAccountId: () => "primary", subscribeAuthAccount: () => () => {} },
+    "react/jsx-runtime": {
         jsx: (type: unknown, props: Element["props"]) =>
           renderManualModal && typeof type === "function"
             ? type(props)
@@ -214,6 +205,13 @@ function setup(sharedResolver?: typeof Resolver, renderManualModal = false) {
       },
       "../../lib/api/errorMessages": {
         resolveAuthDeviceErrorMessage,
+      },
+      "../../lib/api/stagingPublicPreviewApi": {
+        previewStagingRequest: async (_code: string, kind: string) => {
+          calls.push("staging-preview");
+          return { ...preview(), ...await (kind === "device" ? device() : agent()), staging: kind, supports_grant_choice: false };
+        },
+        stagingPreviewCooldownMs: () => 0,
       },
       "../../lib/api/mobileApi": { mobileApi: api },
       "../../lib/api/agentKeyLoginApi": { agentKeyLoginApi: keyApi },
@@ -598,6 +596,7 @@ test("handoff expires in ten seconds, consumes once, and review requires a separ
   const env = setup();
   env.resolver.handoffLoginRequest("ABCDEFGH", {
     kind: "device",
+    environment: "production",
     preview: preview(),
   });
   env.mount("device", { user_code: "ABCDEFGH" });
@@ -610,6 +609,7 @@ test("handoff expires in ten seconds, consumes once, and review requires a separ
   const expired = setup();
   expired.resolver.handoffLoginRequest("ABCDEFGH", {
     kind: "device",
+    environment: "production",
     preview: preview(),
   });
   expired.advance(10001);
@@ -1262,6 +1262,7 @@ for (const kind of ["device", "agent-key"] as const) {
         // A new linked request can become terminal while the old read awaits.
         env.resolver.handoffLoginRequest("EFGHABCD", {
           kind,
+          environment: "production",
           preview: preview("expired"),
         });
         env.params().user_code = "EFGHABCD";
@@ -1653,7 +1654,7 @@ for (const kind of ["device", "agent-key"] as const) {
       const result = deferred<void>();
       env.setDecision(() => result.promise);
       await env.press("Reject");
-      env.resolver.handoffLoginRequest("EFGHABCD", { kind, preview: preview(status) });
+      env.resolver.handoffLoginRequest("EFGHABCD", { kind, environment: "production", preview: preview(status) });
       env.params().user_code = "EFGHABCD";
       env.harness.render();
       result.resolve();
@@ -2561,17 +2562,18 @@ test("removing a delayed linked code or editing it cancels its automatic preview
   }
 });
 
-for (const [button, action] of [["Approve staging account session", "approve"], ["Reject", "deny"]]) {
-  test(`a staging device scan keeps the reviewed request bound through ${action}`, async () => {
+for (const kind of ["device", "agent-key"] as const) {
+  test(`a staging ${kind} scan uses isolated browser review with no native decision`, async (t) => {
     const env = setup();
+    t.after(() => env.harness.unmount());
     env.mount("device", { start_scanner: true });
-    const scanner = env.nodes().find((node) => node.type === "DeviceCodeScanner")!;
-    (scanner.props.onCode as (code: string, kind: string) => void)("ABCDEFGH", "staging-device");
+    const scanner = elements(env.harness.value()).find((node) => node.type === "DeviceCodeScanner")!;
+    (scanner.props.onCode as Function)("ABCDEFGH", `staging-${kind}`, "staging");
     await env.harness.settle();
     assert.deepEqual(env.calls, ["staging-preview"]);
     env.advance(750);
-    await env.press(button!);
-    assert.deepEqual(env.calls, ["staging-preview", "staging-" + action]);
-    assert.deepEqual(env.decisionCodes, ["ABCDEFGH"]);
+    await env.press("Continue to staging");
+    assert.deepEqual(env.calls, ["staging-preview", "staging-preview"]);
+    assert.deepEqual(env.decisionCodes, []);
   });
 }

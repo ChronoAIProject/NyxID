@@ -113,8 +113,10 @@ association hosts. Do not infer those values from the branch, a production
 flag or example configuration. For each production and staging smoke row,
 record the actual serving frontend/backend revisions, tested mobile artifact
 or parser revision, fixture alias, method, UTC window, expected/observed result
-and evidence path. A production-to-staging approval also records the existing
-feature-flag/account prerequisites in the
+and evidence path. Staging approval from the production app also records the
+ChronoAI membership/flag gate, separate staging account ID and email, ephemeral
+browser sign-in/MFA, approval and denial, unchanged production session, and
+flag-enabled non-member refusal defined in the
 [staging QR contract](../../docs/DEVICE_LOGIN_PROTOCOL.md#production-ios-approvals-for-staging).
 
 | Required coverage for each build | Acceptance evidence |

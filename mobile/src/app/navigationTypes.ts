@@ -60,9 +60,9 @@ type SharedEntryParamList = {
   TermsOfService: undefined;
   PrivacyPolicy: undefined;
   OpenSourceNotices: undefined;
-  DeviceLogin: { user_code?: string; start_scanner?: boolean; staging_scan?: true } | undefined;
+  DeviceLogin: { user_code?: string; start_scanner?: boolean; staging_scan?: true; staging_kind?: "device" | "agent-key"; production_scan?: true } | undefined;
   AgentKeyLogin:
-    | { user_code?: string; flow?: "agent-key" | "device"; mint?: boolean }
+    | { user_code?: string; flow?: "agent-key" | "device"; mint?: boolean; production_scan?: true }
     | undefined;
 };
 
