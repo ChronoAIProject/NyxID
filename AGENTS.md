@@ -15,6 +15,7 @@ Agents can open each link with their file reader. Paths in Markdown links are re
 
 - Update the owning spec in the same PR when a change affects behavior, an interface, a limit, a flag, an environment variable, an error, or an architectural invariant. Write new contracts before or alongside the implementation.
 - Edit the owning section in place and describe current behavior in present tense. Keep necessary compatibility and rollout requirements with the contract. Link to the owning section when another guide needs the same fact.
+- Keep the spec's existing structure. Do not restructure, split or move specs unless the task asks for it.
 - Report pre-existing contract and implementation disagreements in the PR. Open a separate issue only at the request of the person you are working with.
 - Put repository-wide workflow and rules here. Put subsystem rules in the owning spec and add or update its entry in the engineering index if readers need a different entry point. Keep the index as links and descriptions of when to read them.
 - Check relative paths and heading anchors when moving or renaming sections, including inbound references and the Claude entry point. See [maintaining engineering docs](docs/ENGINEERING_INDEX.md#maintaining-engineering-docs).

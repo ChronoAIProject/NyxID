@@ -56,7 +56,7 @@ contracts.
 | 4. Frontend Patterns | [Frontend conventions](DEVELOPER_GUIDE.md#frontend-conventions), [localization](MULTILINGUAL.md) |
 | 5. Security | [Security](SECURITY.md), [contracts by subsystem](#contracts-by-subsystem) |
 | 5a. Vendor URN Namespace | [Vendor URNs](OIDC.md#vendor-urn-namespace) |
-| 6. Node Proxy Conventions | [Proxy architecture](NODE_PROXY_ARCHITECTURE.md), [WebSocket auth frames](WS_FRAME_INJECTION.md), [SSH node keys](SSH_NODE_KEY_AUTH.md), [Machine nodes](MACHINE_NODES.md) |
+| 6. Node Proxy Conventions | [Proxy architecture](NODE_PROXY_ARCHITECTURE.md), [WebSocket auth frames](WS_FRAME_INJECTION.md), [SSH node keys](SSH_NODE_KEY_AUTH.md), [Certificate-mode SSH host-key pinning](site/cli/guides/ssh-node.md#cert-mode-manage-host-key-pins), [Host-key pin commands](site/cli/reference/node.md#node-ssh-cert-host-key-local-cert-mode-host-pins), [Machine nodes](MACHINE_NODES.md) |
 | 7. OpenClaw Integration | [OpenClaw](OPENCLAW_INTEGRATION.md) |
 | 8. Streamlined Services Architecture | [AI Services](AI_SERVICES_ARCHITECTURE.md) |
 | 9. Agent Isolation | [Agent Isolation](AGENT_ISOLATION.md) |

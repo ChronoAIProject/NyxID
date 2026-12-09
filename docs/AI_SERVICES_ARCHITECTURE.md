@@ -618,7 +618,8 @@ custom, gateway-URL and node-routed destinations retain their existing rules.
 
 In HTTP and WebSocket paths, propagate the caller's User-Agent unless
 `UserService.custom_user_agent` or `DownstreamService.custom_user_agent`
-sets the service override. With neither value, use `NyxID-Proxy/{version}`.
+sets the service override. When neither the caller nor the service supplies a
+User-Agent, use `NyxID-Proxy/{version}`.
 Drop a configured legacy identity header named `User-Agent` so it cannot
 override that precedence.
 
