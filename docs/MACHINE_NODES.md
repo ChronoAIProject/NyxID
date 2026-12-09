@@ -595,8 +595,22 @@ calls, and revoking a connection works immediately.
 - **Forwarding.** Requests to `$NYXID_GATEWAY_URL/s/{slug}/{path}` are forwarded
   over the node's WebSocket as a node-signed "machine service call" and
   streamed back. Streaming responses and large downloads are streamed, not
-  buffered. `Content-Encoding` and `Content-Length` are forwarded together on
-  both relay hops; compressed SDK and git responses keep their original bytes.
+  buffered. Both relay hops share `nyxid-machine`'s end-to-end response-header
+  allowlist (`content-type`, `content-encoding`, `content-length`,
+  `content-language`, `content-disposition`, `cache-control`, `etag`,
+  `last-modified`, `expires`, `vary`, `accept-ranges`, `content-range`,
+  `retry-after`, `location`, `operation-location`, `content-location`), keeping
+  `Content-Encoding` and `Content-Length` together on compressed SDK and git
+  responses while dropping hop-by-hop, credential-bearing (`set-cookie`,
+  `www-authenticate`, `proxy-authenticate`), CORS and `link` headers. Bodyless
+  responses (`304`, `204`, `1xx`, `HEAD`) complete with an empty body
+  (`204`/`1xx` omit `Content-Length`). On the server hop, `Location`,
+  `Operation-Location` and `Content-Location` resolve against the service base
+  URL and rewrite same-service targets into gateway coordinates
+  (`/s/{slug}/...` or `/git/{host}/...`), dropping values outside the base path
+  or carrying userinfo or injected credentials; cross-origin `Location` is
+  forwarded verbatim only on 3xx redirects to explicit-scheme, non-loopback,
+  non-metadata targets without userinfo or credentials.
 - **Server-side execution.** NyxID runs the call through the existing proxy
   pipeline (`execute_proxy`) with the identity and authority of the chat key
   whose machine operation started that job: NyxBot's services, or the
