@@ -144,7 +144,7 @@ function browserFixture() {
   const rows = [new Element(), new Element(), new Element(), new Element()];
   rows[1].type = 'password'; rows[2].autocomplete = 'section-login current-password'; rows[3].autocomplete = 'one-time-code';
   let typed = 0;
-  const document = {title: 'Fixture', readyState: 'complete', body: {}, activeElement: rows[0],
+  const document = {title: 'Fixture', readyState: 'complete', visibilityState: 'visible', hasFocus: () => true, body: {}, activeElement: rows[0],
     querySelectorAll(selector) { return selector.includes('h1') ? [] : rows; },
     getElementById() {}, createTreeWalker() { return {nextNode() {return null;}}; },
     execCommand() { typed++; return true; },
@@ -152,14 +152,20 @@ function browserFixture() {
   document.body.querySelectorAll = document.querySelectorAll;
   document.elementFromPoint = () => document.activeElement;
   let painted = 0;
-  const context = vm.createContext({document, crypto:{randomUUID}, HTMLInputElement:Element, HTMLSelectElement:class {},
+  const historyMoves = [];
+  const history = {
+    length: 1,
+    back() { historyMoves.push('back'); },
+    forward() { historyMoves.push('forward'); },
+  };
+  const context = vm.createContext({document, history, crypto:{randomUUID}, HTMLInputElement:Element, HTMLSelectElement:class {},
     TextEncoder, NodeFilter:{SHOW_TEXT:4}, location:{href:origin}, getComputedStyle:()=>({}),
     setTimeout, clearTimeout, requestAnimationFrame:callback=>{painted++;queueMicrotask(callback);},
     innerWidth:1280,innerHeight:720,outerWidth:1280,outerHeight:800,devicePixelRatio:1,screenX:0,screenY:0,scrollX:0,scrollY:0,
     Event:class {}, window:{},
   });
   vm.runInContext(source('browser-actions'), context);
-  return {api:context.NyxIdBrowser, rows, document, typed:()=>typed, painted:()=>painted};
+  return {api:context.NyxIdBrowser, rows, document, history, historyMoves, typed:()=>typed, painted:()=>painted};
 }
 
 test('browser refs remain stable, protected inputs cannot be typed or read, and snapshots are bounded', async () => {
@@ -188,6 +194,46 @@ test('trusted keyboard preparation confirms focus and presentation without readi
   assert.equal(fixture.document.activeElement,fixture.rows[0]);
   assert.equal(fixture.painted(),2);
   assert.equal(fixture.typed(),0,'preflight does not dispatch input');
+});
+
+test('trusted keyboard preparation reports focused false when browser chrome holds OS focus', async () => {
+  const fixture=browserFixture();
+  const ref=fixture.api.snapshot().elements[0].ref;
+  fixture.document.hasFocus=()=>false;
+  const omnibox=await fixture.api.act({action:'_prepare',input_action:'type',ref,text:'approved 42'});
+  assert.equal(fixture.document.activeElement,fixture.rows[0]);
+  assert.equal(omnibox.focused,false,'activeElement inside an unfocused document must not skip OS focus transfer');
+  assert.equal(omnibox.text_entry,true);
+  fixture.document.hasFocus=()=>true;
+  fixture.document.visibilityState='hidden';
+  const hidden=await fixture.api.act({action:'_prepare',input_action:'type',ref,text:'approved 42'});
+  assert.equal(hidden.focused,false,'hidden documents must not report keyboard focus');
+  // Submit inputs and buttons/links must never be classified as text_entry.
+  fixture.document.visibilityState='visible';
+  const submit=new fixture.rows[0].constructor();
+  submit.type='submit';
+  const button={...new fixture.rows[0].constructor(),tagName:'BUTTON',type:'button',
+    getClientRects:()=>[{}],getBoundingClientRect:()=>({left:10,top:10,right:110,bottom:40}),
+    scrollIntoView(){},contains(e){return e===this;},closest(s){return s.includes('button')?this:null;},
+    getAttribute(){return 'Record ticket';},matches(s){return s.includes('button');},
+    focus(){fixture.document.activeElement=this;}};
+  fixture.rows.push(submit,button);
+  const snap=fixture.api.snapshot();
+  const submitPrep=await fixture.api.act({action:'_prepare',input_action:'press',ref:snap.elements[4].ref,key:'Enter'});
+  assert.equal(submitPrep.text_entry,false);
+  const buttonPrep=await fixture.api.act({action:'_prepare',input_action:'press',ref:snap.elements[5].ref,key:'Enter'});
+  assert.equal(buttonPrep.text_entry,false);
+});
+
+test('content history action traverses session history only when entries exist', async () => {
+  const fixture=browserFixture();
+  const plain=value=>JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(await fixture.api.act({action:'_history',direction:'back'})),{moved:false,length:1});
+  assert.deepEqual(fixture.historyMoves,[]);
+  fixture.history.length=3;
+  assert.deepEqual(plain(await fixture.api.act({action:'_history',direction:'back'})),{moved:true,length:3});
+  assert.deepEqual(plain(await fixture.api.act({action:'_history',direction:'forward'})),{moved:true,length:3});
+  assert.deepEqual(fixture.historyMoves,['back','forward']);
 });
 
 test('partially visible tall frames retain their visible intersection', () => {
@@ -219,6 +265,132 @@ test('browser navigation waits for a loaded document and never replays a click w
   assert.equal(result.status,'ok');assert.equal(result.snapshot.tab_id,'12');
   assert.equal(result.snapshot.tabs[0].id,'12');
   await assert.rejects(api.perform({action:'navigate',url:'file:///etc/passwd'}),/invalid_url/);
+});
+
+test('back and forward restore direct-navigate history and refuse cleanly without browser_unavailable', async () => {
+  function eventBus() {
+    const handlers=new Set();
+    return {
+      addListener(fn){handlers.add(fn);},
+      removeListener(fn){handlers.delete(fn);},
+      emit(...args){for(const fn of Array.from(handlers))fn(...args);},
+      size:()=>handlers.size,
+    };
+  }
+  const onBeforeNavigate=eventBus(), onCommitted=eventBus(), onHistoryStateUpdated=eventBus(),
+    onReferenceFragmentUpdated=eventBus(), onErrorOccurred=eventBus(), onUpdated=eventBus();
+  const pages={
+    'http://127.0.0.1:4100/queue':{title:'Shift queue',text:'Shift queue',doc:'doc-queue'},
+    'http://127.0.0.1:4100/ticket':{title:'Ticket 100',text:'Ticket 100',doc:'doc-ticket'},
+    'about:blank':{title:'about:blank',text:'',doc:'doc-blank',noScript:true},
+  };
+  let stack=['about:blank'], index=0, goBackCalls=0, goForwardCalls=0;
+  const tab=()=>({id:12,url:stack[index],title:pages[stack[index]].title,active:true,status:'complete'});
+  const chrome={
+    webNavigation:{
+      onBeforeNavigate,onCommitted,onHistoryStateUpdated,onReferenceFragmentUpdated,onErrorOccurred,
+      getAllFrames:async()=>[{frameId:0,parentFrameId:-1,documentId:pages[stack[index]].doc}],
+    },
+    tabs:{
+      onUpdated,
+      query:async()=>[tab()],
+      get:async()=>tab(),
+      update:async(_id,{url})=>{
+        stack=stack.slice(0,index+1);stack.push(url);index=stack.length-1;return tab();
+      },
+      goBack:async()=>{
+        goBackCalls++;
+        // Model Chromium's History Manipulation Intervention on direct navigates.
+        throw new Error('Cannot find a next page in history.');
+      },
+      goForward:async()=>{
+        goForwardCalls++;
+        throw new Error('Cannot find a next page in history.');
+      },
+      sendMessage:async(_id,request)=>{
+        const current=pages[stack[index]];
+        if(current.noScript)throw new Error('Could not establish connection.');
+        if(request.action==='_history'){
+          if(stack.length<=1)return {status:'ok',snapshot:{moved:false,length:1}};
+          const next=index+(request.direction==='back'?-1:1);
+          if(next>=0&&next<stack.length){
+            index=next;
+            const targetUrl=stack[index];
+            queueMicrotask(()=>{
+              onBeforeNavigate.emit({tabId:12,frameId:0,url:targetUrl});
+              onCommitted.emit({tabId:12,frameId:0,url:targetUrl});
+            });
+          }
+          return {status:'ok',snapshot:{moved:true,length:stack.length}};
+        }
+        return {status:'ok',snapshot:{url:stack[index],title:current.title,text:current.text,ready:'complete',elements:[],headings:[],total:0,more:{elements:false,text:false}}};
+      },
+    },
+  };
+  const context=vm.createContext({chrome,URL,TextEncoder,Date,setTimeout:(cb)=>setTimeout(cb,0),clearTimeout});
+  const api=vm.runInContext(source('browser-background')+'\nNyxIdBrowserBackground',context);
+
+  const nav1=await api.perform({action:'navigate',url:'http://127.0.0.1:4100/queue'});
+  assert.equal(nav1.status,'ok');assert.equal(nav1.snapshot.url,'http://127.0.0.1:4100/queue');
+  const nav2=await api.perform({action:'navigate',url:'http://127.0.0.1:4100/ticket'});
+  assert.equal(nav2.status,'ok');assert.equal(nav2.snapshot.url,'http://127.0.0.1:4100/ticket');
+
+  const back1=await api.perform({action:'back'});
+  assert.equal(back1.status,'ok',JSON.stringify(back1));
+  assert.equal(back1.snapshot.url,'http://127.0.0.1:4100/queue');
+  assert.equal(back1.snapshot.title,'Shift queue');
+  assert.equal(goBackCalls,0,'direct-navigate back uses session history instead of UI goBack');
+
+  const fwd1=await api.perform({action:'forward'});
+  assert.equal(fwd1.status,'ok',JSON.stringify(fwd1));
+  assert.equal(fwd1.snapshot.url,'http://127.0.0.1:4100/ticket');
+
+  // Forward at end of history refuses with a history-specific reason, never browser_unavailable.
+  const fwdEnd=await api.perform({action:'forward'});
+  assert.equal(fwdEnd.status,'refused',JSON.stringify(fwdEnd));
+  assert.match(fwdEnd.reason,/^no_forward_history/);
+  assert.notEqual(fwdEnd.reason,'browser_unavailable');
+  assert.equal(fwdEnd.snapshot.url,'http://127.0.0.1:4100/ticket');
+
+  // Multi-entry tab already at index 0 refuses back cleanly when no navigation occurs.
+  stack=['http://127.0.0.1:4100/queue','http://127.0.0.1:4100/ticket'];index=0;
+  const startBack=await api.perform({action:'back'});
+  assert.equal(startBack.status,'refused',JSON.stringify(startBack));
+  assert.match(startBack.reason,/^no_back_history/);
+  assert.equal(startBack.snapshot.url,'http://127.0.0.1:4100/queue');
+
+  // Single-entry tab refuses back immediately with no_back_history and a live snapshot.
+  stack=['http://127.0.0.1:4100/queue'];index=0;
+  const noBack=await api.perform({action:'back'});
+  assert.equal(noBack.status,'refused',JSON.stringify(noBack));
+  assert.match(noBack.reason,/^no_back_history/);
+  assert.equal(noBack.snapshot.url,'http://127.0.0.1:4100/queue');
+
+  // Non-script page (e.g. about:blank / error page) falls back to chrome.tabs.goBack
+  // and turns missing-history errors into no_back_history, never browser_unavailable.
+  stack=['about:blank'];index=0;
+  const blankBack=await api.perform({action:'back'});
+  assert.equal(blankBack.status,'refused',JSON.stringify(blankBack));
+  assert.match(blankBack.reason,/^no_back_history/);
+  assert.equal(goBackCalls,1);
+
+  // Non-script page with a real forward entry still traverses through chrome.tabs.goForward.
+  stack=['about:blank','http://127.0.0.1:4100/queue'];index=0;
+  chrome.tabs.goForward=async()=>{
+    goForwardCalls++;
+    index=1;
+    queueMicrotask(()=>{
+      onBeforeNavigate.emit({tabId:12,frameId:0,url:stack[1]});
+      onCommitted.emit({tabId:12,frameId:0,url:stack[1]});
+    });
+  };
+  const blankFwd=await api.perform({action:'forward'});
+  assert.equal(blankFwd.status,'ok',JSON.stringify(blankFwd));
+  assert.equal(blankFwd.snapshot.url,'http://127.0.0.1:4100/queue');
+  assert.equal(goForwardCalls,1);
+  assert.equal(onBeforeNavigate.size(),0,'listeners cleaned up');
+  assert.equal(onCommitted.size(),0,'listeners cleaned up');
+  assert.equal(onUpdated.size(),0,'listeners cleaned up');
 });
 
 test('large pages paginate every element and queries narrow labels without reading values', () => {
