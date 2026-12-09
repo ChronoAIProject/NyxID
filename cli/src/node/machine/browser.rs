@@ -1522,7 +1522,7 @@ mod tests {
             for file in ["Preferences", "Secure Preferences"] {
                 std::fs::write(profile.join(file), serde_json::to_vec(&prefs).unwrap()).unwrap();
             }
-            let installed = profile.join("Extensions").join(&id).join("1.0.2_0");
+            let installed = profile.join("Extensions").join(&id).join("1.0.3_0");
             if force {
                 std::fs::create_dir_all(&installed).unwrap();
                 for (name, bytes) in EXTENSION_FILES {
@@ -1566,7 +1566,7 @@ mod tests {
         for file in ["Preferences", "Secure Preferences"] {
             std::fs::write(profile.join(file), serde_json::to_vec(&prefs).unwrap()).unwrap();
         }
-        let installed = profile.join("Extensions").join(&id).join("1.0.2_0");
+        let installed = profile.join("Extensions").join(&id).join("1.0.3_0");
         std::fs::create_dir_all(&installed).unwrap();
         for (name, bytes) in EXTENSION_FILES {
             std::fs::write(installed.join(name), bytes).unwrap();

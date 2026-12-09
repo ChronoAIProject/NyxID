@@ -1968,14 +1968,80 @@ impl Runtime {
                                 if prepared["status"] == "refused" {
                                     return Ok::<_, anyhow::Error>(prepared);
                                 }
-                                self.browser_native_input(
-                                    &parameters,
-                                    &prepared["snapshot"],
-                                    nyxid_machine::desktop::Display::Dev,
-                                )
-                                .await?;
+                                if parameters["action"] == "select" {
+                                    let Some(select_token) = prepared["snapshot"]["select_token"]
+                                        .as_str()
+                                        .map(str::to_owned)
+                                    else {
+                                        return Ok::<_, anyhow::Error>(json!({
+                                            "status": "refused",
+                                            "reason": "select_not_applied: browser actions script is out of date and could not verify selection; restart the node to refresh the developer browser",
+                                        }));
+                                    };
+                                    let already_selected =
+                                        prepared["snapshot"]["already_selected"] == true;
+                                    if !already_selected {
+                                        self.browser_native_input(
+                                            &parameters,
+                                            &prepared["snapshot"],
+                                            nyxid_machine::desktop::Display::Dev,
+                                        )
+                                        .await?;
+                                    }
+                                    let mut verify = parameters.clone();
+                                    if let Some(object) = verify.as_object_mut() {
+                                        object.remove("text");
+                                        object.remove("key");
+                                        object.remove("value");
+                                    }
+                                    verify["action"] = json!("_verify_select");
+                                    verify["tab_id"] = prepared["snapshot"]["tab_id"].clone();
+                                    verify["select_token"] = json!(select_token);
+                                    let max_attempts = if already_selected {
+                                        1
+                                    } else {
+                                        browser_input::SELECT_VERIFY_ATTEMPTS
+                                    };
+                                    for attempt in 0..max_attempts {
+                                        if !already_selected {
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                35,
+                                            ))
+                                            .await;
+                                        }
+                                        let last = attempt + 1 == max_attempts;
+                                        verify["finish"] = json!(last);
+                                        let verified = browser.action(&verify).await?;
+                                        if verified["status"] != "ok" {
+                                            return Ok::<_, anyhow::Error>(verified);
+                                        }
+                                        if verified["snapshot"]["matched"] == true {
+                                            break;
+                                        }
+                                        if last {
+                                            return Ok::<_, anyhow::Error>(json!({
+                                                "status": "refused",
+                                                "reason": browser_input::select_refusal_reason(
+                                                    &verified["snapshot"],
+                                                ),
+                                            }));
+                                        }
+                                    }
+                                } else {
+                                    self.browser_native_input(
+                                        &parameters,
+                                        &prepared["snapshot"],
+                                        nyxid_machine::desktop::Display::Dev,
+                                    )
+                                    .await?;
+                                }
                                 tokio::time::sleep(std::time::Duration::from_millis(35)).await;
                                 let mut observe = parameters.clone();
+                                if let Some(object) = observe.as_object_mut() {
+                                    object.remove("text");
+                                    object.remove("key");
+                                    object.remove("value");
+                                }
                                 observe["action"] = json!("snapshot");
                                 let mut result = browser.action(&observe).await?;
                                 result["input_mode"] = json!("trusted");
