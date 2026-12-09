@@ -64,8 +64,8 @@ function setup(
       Switch: "Switch",
       Platform: { OS: platform },
       AppState: {
-        addEventListener: (_event: string, listener: (state: string) => void) => {
-          appStateListeners.add(listener);
+        addEventListener: (event: string, listener: (state: string) => void) => {
+          if (event === "change") appStateListeners.add(listener);
           return { remove: () => appStateListeners.delete(listener) };
         },
       },

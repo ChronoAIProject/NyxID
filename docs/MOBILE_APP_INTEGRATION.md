@@ -255,6 +255,12 @@ In **Account & security**, users can create an organization, join with an invita
 
 After the browser closes on iOS or the app returns to the foreground from the browser on Android, the app reloads the organization's membership data and refreshes the workspace services, agents, and groups queries. The refreshed membership determines the actions shown for the selected organization.
 
+Android also recognizes a return when the NyxID window loses and regains focus
+while remaining resumed, as in multi-window mode. An initial focus event or
+browser launch alone does not finish the wait. Registration uses the same
+return detection; it only restores sign-in guidance and never assumes that
+registration or verification succeeded.
+
 ## Push Notification Setup
 
 ### Platform Setup (FCM / APNs)

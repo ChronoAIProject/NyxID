@@ -148,10 +148,10 @@ function setup({
       AppState: {
         currentState: "active",
         addEventListener: (
-          _event: string,
+          event: string,
           listener: (state: string) => void,
         ) => {
-          appStateListeners.push(listener);
+          if (event === "change") appStateListeners.push(listener);
           return { remove: () => {} };
         },
       },
