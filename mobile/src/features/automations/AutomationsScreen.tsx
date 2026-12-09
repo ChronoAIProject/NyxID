@@ -278,7 +278,7 @@ export function AutomationsScreen({
   }>();
   const accountId = getAuthAccountId();
   const [handledSetup, setHandledSetup] = useState<string>();
-  const [creationUncertain, setCreationUncertain] = useState(false);
+  const [creationUncertainAt, setCreationUncertainAt] = useState<number>();
   const setupId = route.params?.setupId;
   const setupPending = !!setupId && setupId !== handledSetup && !editor;
   const setup = useQuery({
@@ -292,12 +292,6 @@ export function AutomationsScreen({
     retry: false,
     gcTime: 0,
   });
-  useEffect(() => {
-    if (!setupPending || !setup.data || !runtime.active || !runtime.online)
-      return;
-    setEditor({ watchId: setupId, prefill: setup.data });
-  }, [runtime.active, runtime.online, setup.data, setupId, setupPending]);
-
   function closeEditor() {
     if (editor?.watchId) setHandledSetup(editor.watchId);
     setEditor(undefined);
@@ -317,6 +311,30 @@ export function AutomationsScreen({
     retry: false,
     refetchInterval: runtime.active ? 15_000 : false,
   });
+  const creationUncertain = creationUncertainAt !== undefined;
+  const awaitingCreateReview =
+    creationUncertain &&
+    (!list.isSuccess ||
+      list.isFetching ||
+      list.dataUpdatedAt === creationUncertainAt);
+  useEffect(() => {
+    if (
+      awaitingCreateReview ||
+      !setupPending ||
+      !setup.data ||
+      !runtime.active ||
+      !runtime.online
+    )
+      return;
+    setEditor({ watchId: setupId, prefill: setup.data });
+  }, [
+    awaitingCreateReview,
+    runtime.active,
+    runtime.online,
+    setup.data,
+    setupId,
+    setupPending,
+  ]);
   const agents = useAgents(runtime.active);
   const zone = useAutomationZone(runtime.active);
   const settings = useQuery({
@@ -358,10 +376,10 @@ export function AutomationsScreen({
           settings.isPending ||
           settings.isError ||
           (setupPending && !setup.error) ||
-          (creationUncertain && list.isFetching)
+          awaitingCreateReview
         }
         onPress={() => {
-          setCreationUncertain(false);
+          setCreationUncertainAt(undefined);
           setHandledSetup(setupId);
           setEditor({});
         }}
@@ -393,7 +411,10 @@ export function AutomationsScreen({
           watchId={editor.watchId}
           onDismiss={closeEditor}
           onCreateUncertain={() => {
-            setCreationUncertain(true);
+            setCreationUncertainAt(list.dataUpdatedAt);
+            setSearch("");
+            setStatus("all");
+            setAgentId("");
             closeEditor();
             void list.refetch();
           }}

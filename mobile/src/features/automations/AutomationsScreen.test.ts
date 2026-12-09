@@ -88,6 +88,12 @@ function setup(
   const queries: any[] = [];
   let nextPages = 0;
   let refetches = 0;
+  let listState = {
+    isSuccess: true,
+    isFetching: false,
+    dataUpdatedAt: 1,
+    error: undefined as Error | undefined,
+  };
   const cursor = { before: at, before_id: id };
   const response = (data: unknown) => ({
     data,
@@ -184,7 +190,7 @@ function setup(
       }),
       useQuery: (options: any) => {
         queries.push(options);
-        return response(
+        const result = response(
           options.queryKey.includes("agents")
             ? {
                 agents: [
@@ -213,6 +219,10 @@ function setup(
                 ? { timezone: zone }
                 : trigger,
         );
+        return options.queryKey[1] === "automations" &&
+          options.queryKey[2] === "list"
+          ? { ...result, ...listState }
+          : result;
       },
       useInfiniteQuery: (options: any) => {
         queries.push(options);
@@ -290,6 +300,10 @@ function setup(
     cursor,
     nextPages: () => nextPages,
     refetches: () => refetches,
+    setListState: (state: Partial<typeof listState>) => {
+      listState = { ...listState, ...state };
+      harness.render();
+    },
   };
 }
 
@@ -475,8 +489,10 @@ test("native creation opens the editor and the saved automation detail", () => {
   }
 });
 
-test("uncertain creation returns to refreshed history without claiming success", () => {
+test("uncertain creation requires a successful list refresh before another create", () => {
   const env = setup("AutomationsScreen", { params: {} });
+  env.control("Search automations").props.onChangeText("Webhook reminder");
+  env.harness.flush();
   env.control("Create automation").props.onPress();
   env.harness.flush();
   env
@@ -488,6 +504,20 @@ test("uncertain creation returns to refreshed history without claiming success",
   assert.equal(env.routes.length, 0);
   assert(!env.all().some((node) => node.type === "AutomationEditor"));
   assert.match(env.text(), /Creation may have completed/);
+  assert.equal(env.control("Search automations").props.value, "");
+  assert.equal(env.control("Create automation").props.disabled, true);
+
+  env.setListState({ isSuccess: false, error: new Error("List unavailable") });
+  assert.equal(env.control("Create automation").props.disabled, true);
+  const retry = env
+    .rows()
+    .find((row) => row.props.accessibilityLabel === "Retry automations");
+  assert.ok(retry);
+  retry.props.onPress();
+  assert.equal(env.refetches(), 2);
+
+  env.setListState({ isSuccess: true, error: undefined, dataUpdatedAt: 2 });
+  assert.equal(env.control("Create automation").props.disabled, false);
   env.harness.unmount();
 });
 

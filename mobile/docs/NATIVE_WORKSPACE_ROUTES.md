@@ -191,7 +191,8 @@ only when no preference is saved. A refreshed preference updates an untouched
 new draft; an edited timezone and an existing schedule keep their own choice.
 History continues to display in the phone's local time.
 After a dispatched create has an uncertain outcome, the editor disables
-resubmission and returns to a refreshed task list for review. A confirmed
+resubmission and returns to the unfiltered task list for review. The list must
+refresh successfully before opening another create form. A confirmed
 validation or authorization refusal remains correctable. Lost one-time webhook
 credentials require rotation in Studio; the native client never repeats a create
 to recover them. The trigger API has no general create-idempotency contract.
