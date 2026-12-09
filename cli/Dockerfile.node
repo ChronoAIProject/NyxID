@@ -14,7 +14,7 @@
 #     nyxid-node
 
 # -- Stage 1: Build --------------------------------------------------------
-FROM rust:1.93-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 
 # libdbus-1-dev is required at compile time by the keyring crate
 RUN apt-get update \

@@ -35,7 +35,7 @@ This guide covers deploying NyxID in development, staging, and production enviro
 
 | Tool       | Version   | Purpose                              |
 |------------|-----------|--------------------------------------|
-| Rust       | 1.85+     | Backend compiler (edition 2024)      |
+| Rust       | 1.100+    | Backend compiler (edition 2024)      |
 | Node.js    | 20+       | Frontend build tooling               |
 | MongoDB    | 7.0+      | Primary database                     |
 | Docker     | 24+       | Container runtime (optional)         |

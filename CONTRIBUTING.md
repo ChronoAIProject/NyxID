@@ -33,7 +33,7 @@ Be respectful, constructive, and inclusive. Harassment, discrimination, and bad-
 
 | Tool       | Version   | Purpose                              |
 |------------|-----------|--------------------------------------|
-| Rust       | 1.85+     | Backend and node-agent compiler      |
+| Rust       | 1.100+    | Backend and node-agent compiler      |
 | Node.js    | 20+       | Frontend build tooling               |
 | MongoDB    | 8.0       | Primary database                     |
 | Docker     | 24+       | Run MongoDB and Mailpit via Compose  |

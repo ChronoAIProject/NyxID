@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 
-TOOLCHAIN = '1.98.1'
+TOOLCHAIN = '1.100.1'
 
 
 def missing_prerequisite(*, components=(), tools=()):

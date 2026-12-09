@@ -1,5 +1,5 @@
 # NyxID machine supervisor with isolated browser and command users.
-FROM rust:1.98.1-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 
 # libdbus-1-dev is required at compile time by the keyring crate
 RUN apt-get update \
