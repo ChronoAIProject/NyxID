@@ -107,18 +107,29 @@ acquire() {
     "$source_file" "$lists_dir" "${@:2}"
 }
 
+# Hosted setup steps run under a five-minute limit and fetch a small set. The
+# machine image's desktop set is about 330 MB, so a healthy primary mirror can
+# take most of a minute; give container builds room before failing over.
+if [[ "$container" == true ]]; then
+  primary_budget=150s
+  fallback_budget=240s
+else
+  primary_budget=60s
+  fallback_budget=120s
+fi
+
 prepare_source primary "$archive" "$security"
-echo 'Ubuntu acquisition: primary (60s budget).'
-if acquire 60s "$@"; then
+echo "Ubuntu acquisition: primary ($primary_budget budget)."
+if acquire "$primary_budget" "$@"; then
   echo 'Ubuntu acquisition satisfied by primary.'
 else
   primary_status=$?
   if [[ "$architecture" != amd64 ]]; then
     exit "$primary_status"
   fi
-  echo "Ubuntu primary acquisition failed ($primary_status); trying fixed Azure mirror (120s budget)." >&2
+  echo "Ubuntu primary acquisition failed ($primary_status); trying fixed Azure mirror ($fallback_budget budget)." >&2
   prepare_source fallback "$scheme://azure.archive.ubuntu.com/ubuntu" "$scheme://azure.archive.ubuntu.com/ubuntu"
-  acquire 120s "$@"
+  acquire "$fallback_budget" "$@"
   echo 'Ubuntu acquisition satisfied by fallback (azure.archive.ubuntu.com).'
 fi
 
