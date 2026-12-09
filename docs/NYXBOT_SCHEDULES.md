@@ -418,7 +418,7 @@ assume, that schedules and triggers do not slow NyxID or NyxBot down:
   - frontend forms and preview;
   - the benchmarks.
 - **Existing tests.** The existing trigger, NyxBot, channel and billing suites
-  stay green. Run `cargo fmt`, `clippy -D warnings` (Rust 1.98.1), the CLI
+  stay green. Run `cargo fmt`, `clippy -D warnings` (Rust 1.100.1), the CLI
   tests if touched, and the frontend lint, tests and build.
 
 ## Implementation and operations
