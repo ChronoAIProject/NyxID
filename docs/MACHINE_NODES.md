@@ -392,6 +392,16 @@ model knows when to use them. Names:
 - **Environment hygiene.**
   - Child processes get a clean environment: an allowlist (PATH, HOME, USER,
     LANG/LC_*, TERM=dumb, SHELL, TMPDIR) plus request-provided `env`, bounded.
+  - Request-provided `env` values of at least 8 UTF-8 bytes (and their common
+    encodings: base64, base64url, hex, percent-encoding) are scrubbed only from
+    the output of the job that declared them (live streaming, foreground
+    summaries and retained/paginated reads) within a bounded aggregate per-job
+    scrub registry; values under 8 bytes are not registered, and request `env`
+    values never enter the process-wide session redactor.
+  - Process-wide session redaction covers node-injected credentials across all
+    machine outputs — saved-login values of any non-empty length (including
+    6-digit TOTP codes) and job-bound service gateway tokens — plus owner
+    desktop input of at least 8 UTF-8 bytes.
   - They never inherit NyxID or node secrets: tokens, signing secret, keychain
     or credential-store paths, `NYXID_*` variables.
   - File tools refuse the node's own config/credential directories even inside
