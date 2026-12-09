@@ -153,8 +153,14 @@ pub async fn run(command: Commands, config: Option<&str>, profile: Option<&str>)
                 .filter(|_| fresh)
                 .and_then(|row| row.credential_custody)
                 .unwrap_or_default();
+            let custody_diagnostic = cached
+                .as_ref()
+                .filter(|_| fresh)
+                .and_then(|row| row.credential_custody_diagnostic)
+                .filter(|_| !custody.all_denied());
             if let Some(row) = cached.as_mut() {
                 row.apply_custody(custody);
+                row.credential_custody_diagnostic = custody_diagnostic;
             }
             let commands_isolated = custody.command == crate::node::custody::Observation::Denied;
             let mut status = match cached.as_ref() {
@@ -167,7 +173,13 @@ pub async fn run(command: Commands, config: Option<&str>, profile: Option<&str>)
             };
             status["commands_isolated"] = serde_json::json!(commands_isolated);
             status["credential_custody"] = serde_json::to_value(custody)?;
+            if let Some(diagnostic) = custody_diagnostic {
+                status["credential_custody_diagnostic"] = serde_json::to_value(diagnostic)?;
+            }
             if !fresh {
+                if let Some(object) = status.as_object_mut() {
+                    object.remove("credential_custody_diagnostic");
+                }
                 status["browser_isolated"] = serde_json::json!(false);
                 status["readiness"] =
                     serde_json::json!("unknown; cached custody observation expired");
@@ -177,6 +189,9 @@ pub async fn run(command: Commands, config: Option<&str>, profile: Option<&str>)
             eprintln!(
                 "Read-only status: cached daemon observation; no browsers or live probes started."
             );
+            if let Some(diagnostic) = custody_diagnostic {
+                eprintln!("{}", diagnostic.public_message());
+            }
             if let Some(reason) = cached
                 .as_ref()
                 .and_then(|row| row.profile.separated.as_ref())
@@ -227,8 +242,25 @@ struct CachedStatus {
     observed_at_ms: i64,
     #[serde(default)]
     credential_custody: Option<crate::node::custody::Status>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_diagnostic",
+        skip_serializing_if = "Option::is_none"
+    )]
+    credential_custody_diagnostic: Option<crate::node::custody::Diagnostic>,
     #[serde(flatten)]
     profile: nyxid_machine::MachineProfile,
+}
+
+fn deserialize_optional_diagnostic<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<crate::node::custody::Diagnostic>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
 }
 impl CachedStatus {
     fn apply_custody(&mut self, custody: crate::node::custody::Status) {
@@ -280,6 +312,7 @@ mod tests {
             let mut row = CachedStatus {
                 observed_at_ms: 0,
                 credential_custody: None,
+                credential_custody_diagnostic: None,
                 profile: nyxid_machine::MachineProfile {
                     commands_isolated: Some(true),
                     browser_isolated: true,
@@ -310,6 +343,7 @@ mod tests {
         let mut row = CachedStatus {
             observed_at_ms: 0,
             credential_custody: None,
+            credential_custody_diagnostic: None,
             profile: nyxid_machine::MachineProfile {
                 separated: Some(nyxid_machine::context::Support {
                     available: true,
@@ -326,5 +360,81 @@ mod tests {
             support.reason.as_deref(),
             Some("separated_capabilities_not_reported")
         );
+    }
+
+    #[test]
+    fn cached_status_diagnostic_is_additive_and_optional() {
+        let legacy_json = serde_json::json!({
+            "observed_at_ms": 12345,
+            "credential_custody": {
+                "command": "denied",
+                "browser": "denied",
+                "developer": "denied"
+            },
+            "version": nyxid_machine::PROTOCOL_VERSION,
+            "shell": true,
+            "files": true
+        });
+        let legacy: CachedStatus = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.credential_custody_diagnostic.is_none());
+        let serialized_legacy = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            serialized_legacy
+                .get("credential_custody_diagnostic")
+                .is_none()
+        );
+
+        let diag = crate::node::custody::Diagnostic {
+            check: crate::node::custody::FailureKind::ProbeTimeout,
+            role: Some(crate::node::custody::Role::Command),
+        };
+        let with_diag = CachedStatus {
+            observed_at_ms: 12345,
+            credential_custody: Some(Status::default()),
+            credential_custody_diagnostic: Some(diag),
+            profile: nyxid_machine::MachineProfile::default(),
+        };
+        let encoded = serde_json::to_value(&with_diag).unwrap();
+        assert_eq!(
+            encoded["credential_custody_diagnostic"]["check"],
+            "probe_timeout"
+        );
+        assert_eq!(encoded["credential_custody_diagnostic"]["role"], "command");
+        let decoded: CachedStatus = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.credential_custody_diagnostic, Some(diag));
+    }
+
+    #[test]
+    fn read_status_tolerates_unknown_diagnostic_enum_values_from_newer_daemons() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad_diag in [
+            serde_json::json!({"check": "future_custody_check_v2", "role": "command"}),
+            serde_json::json!({"check": "probe_timeout", "role": "future_worker_role"}),
+            serde_json::json!("unexpected_string_shape"),
+        ] {
+            let payload = serde_json::json!({
+                "observed_at_ms": 987654,
+                "credential_custody": {
+                    "command": "denied",
+                    "browser": "denied",
+                    "developer": "denied"
+                },
+                "credential_custody_diagnostic": bad_diag,
+                "version": nyxid_machine::PROTOCOL_VERSION,
+                "shell": true,
+                "files": true
+            });
+            std::fs::write(
+                dir.path().join("machine-status.json"),
+                serde_json::to_vec(&payload).unwrap(),
+            )
+            .unwrap();
+            let parsed = read_status(dir.path())
+                .expect("unknown diagnostic values must not break machine-status.json parsing");
+            assert_eq!(parsed.observed_at_ms, 987654);
+            assert!(parsed.credential_custody.unwrap().all_denied());
+            assert!(parsed.profile.shell);
+            assert!(parsed.credential_custody_diagnostic.is_none());
+        }
     }
 }
