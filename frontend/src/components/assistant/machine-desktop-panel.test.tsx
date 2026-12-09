@@ -1,5 +1,10 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { MachineDesktopPage } from "@/pages/machine-desktop";
+import { getAssistantIdentityUserId, transitionAssistantIdentity } from "@/lib/assistant/identity";
+import { useAuthStore } from "@/stores/auth-store";
+import type { User } from "@/types/api";
 import { MachineDesktopPanel } from "./machine-desktop-panel";
 const { contexts } = vi.hoisted(() => ({ contexts: vi.fn() }));
 vi.mock("@/hooks/use-public-config", () => ({
@@ -349,6 +354,81 @@ async function drawFullFrame(socket: Socket, presentation: ReturnType<typeof set
   await act(async () => socket.onmessage?.({ data: framePacket(1n, 0n) }));
   presentation.advanceFrame();
 }
+
+it("cancels the previous account's desktop work on the same standalone route", async () => {
+  const originalAuth = useAuthStore.getState();
+  const originalIdentity = getAssistantIdentityUserId();
+  const root = createRootRoute();
+  const desktop = createRoute({
+    getParentRoute: () => root,
+    path: "/assistant/machines/$nodeId/desktop",
+    component: MachineDesktopPage,
+  });
+  const path = "/assistant/machines/node/desktop";
+  const router = createRouter({
+    routeTree: root.addChildren([desktop]),
+    history: createMemoryHistory({ initialEntries: [path] }),
+  });
+  const switchTo = (id: string) => useAuthStore.getState().setUser({ id } as User);
+  switchTo("first-account");
+  let unmount: (() => void) | undefined;
+  try {
+    await router.load();
+    ({ unmount } = render(<RouterProvider router={router} />));
+    const firstCanvas = await screen.findByLabelText(/Machine screen/);
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const first = Socket.instances[0]!;
+    const firstPresentation = setupPresentation(firstCanvas);
+    act(() => first.message({ type: "connected", session_id: desktopSession }));
+    await drawFullFrame(first, firstPresentation);
+    fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+    act(() => first.message({ type: "state", controller: "owner", controls: true }));
+    expect(screen.getByRole("button", { name: "Hand back" })).toBeEnabled();
+
+    const oldMessage = first.onmessage;
+    await act(async () => oldMessage?.({ data: framePacket(2n, 0n) }));
+    act(() => switchTo("second-account"));
+    const secondCanvas = screen.getByLabelText(/Machine screen/);
+    expect(secondCanvas).not.toBe(firstCanvas);
+    expect(first.close).toHaveBeenCalledOnce();
+    expect(firstPresentation.visible.clearRect).toHaveBeenCalled();
+    firstPresentation.advanceFrame();
+    expect(firstPresentation.visible.drawImage).toHaveBeenCalledOnce();
+    expect(Socket.instances).toHaveLength(2);
+    const second = Socket.instances[1]!;
+    const secondPresentation = setupPresentation(secondCanvas);
+    act(() => second.message({ type: "connected", session_id: desktopSession, controls: true }));
+    expect(screen.getByText("Waiting for the desktop image…")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Take control" })).toBeDisabled();
+    await drawFullFrame(second, secondPresentation);
+    act(() => second.message({ type: "state", controller: "owner", controls: true }));
+    fireEvent.keyDown(secondCanvas, { key: "x" });
+    expect(second.send).not.toHaveBeenCalled();
+
+    act(() => second.onclose?.({ code: 1006 }));
+    expect(screen.getByText("Reconnecting to the desktop… (1/4)")).toBeVisible();
+    act(() => switchTo("first-account"));
+    expect(router.state.location.pathname).toBe(path);
+    expect(Socket.instances).toHaveLength(3);
+    const third = Socket.instances[2]!;
+    act(() => third.message({ type: "connected", session_id: desktopSession }));
+    await drawFullFrame(third, setupPresentation(screen.getByLabelText(/Machine screen/)));
+    for (let i = 0; i < 4; i++) {
+      act(() => vi.advanceTimersByTime(10_000));
+      act(() => third.message({ type: "state", controller: "agent", controls: false }));
+    }
+    expect(Socket.instances).toHaveLength(3);
+    expect(first.send.mock.calls).toEqual([[JSON.stringify({ type: "take_control" })]]);
+    expect(second.send).not.toHaveBeenCalled();
+    expect(third.send).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Take control" })).toBeEnabled();
+  } finally {
+    unmount?.();
+    useAuthStore.setState(originalAuth);
+    transitionAssistantIdentity(originalIdentity);
+  }
+});
 
 it("presents dependent dirty rectangles and the latest cursor in one canvas copy without resizing", async () => {
   render(<MachineDesktopPanel nodeId="node" />);

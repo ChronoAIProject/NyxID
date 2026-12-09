@@ -771,6 +771,10 @@ logging to a website and then hand back the control to nyxbot".
     offers manual retry. An explicit authority or policy refusal ends automatic
     recovery and shows the available reason. Closing the viewer or changing its
     desktop target cancels pending recovery.
+  - The standalone Web route binds its viewer to the signed-in assistant
+    identity. An account switch clears the old canvas and input state, closes
+    the old connection, and cancels its timers even when the URL stays the
+    same. The replacement viewer starts with a fresh connection.
   - A connection reveals the desktop and enables takeover only after its own
     `connected` message and a drawn full frame. Both viewers request a full
     frame on the same socket after 12 seconds without a first draw and use
