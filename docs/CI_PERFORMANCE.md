@@ -22,6 +22,15 @@ with one read-only GitHub comparison. Run `scripts/cut-release.sh` with your own
 `gh` login to open the PR at the commit staging runs. Keeping that branch fixed
 lets later merges into `dev` proceed without restarting the release PR's CI.
 
+PR coverage reports include measured components even when a coverage gate fails.
+The read-only CI run uploads a report artifact when it has a coverage summary.
+After the run completes, the default-branch `Coverage PR Comment` workflow
+downloads that run's artifact and checks the open PR's head repository, branch
+and commit against GitHub's run metadata before posting. Fork runs can supply
+the candidate PR number through the artifact when the run has no linked PRs.
+Live verification of consumer changes requires the workflow on the default
+branch and a fresh completed PR run with coverage.
+
 A fixed `release/* -> main` PR can share its head SHA with a `dev` push. The
 required `CI Pipeline` check rollup on that SHA includes both events' check
 runs; a successful PR run does not replace a failed or cancelled push gate.
