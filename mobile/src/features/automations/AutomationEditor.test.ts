@@ -7,6 +7,35 @@ import {
   setupAutomationEditor,
 } from "./automationEditorTestHarness";
 
+for (const [thread, confirmation, expectedWarnings] of [
+  ["default", "changes", 0],
+  ["home", "changes", 1],
+  ["dedicated", "destructive", 1],
+  ["home", "destructive", 2],
+] as const) {
+  test(`webhook warnings cover ${thread} thread with ${confirmation} confirmation`, () => {
+    const editor = setupAutomationEditor();
+    editor.select("Source", "webhook");
+    editor.select("Thread", thread);
+    editor.select("Confirm webhook actions", confirmation);
+    const warnings = editor
+      .nodes()
+      .filter(
+        (node) =>
+          node.type === "Notice" &&
+          node.props.message?.startsWith("Webhook content"),
+      );
+    assert.equal(warnings.length, expectedWarnings);
+    if (confirmation === "destructive")
+      assert(
+        warnings.some((node) =>
+          node.props.message.includes("without confirmation"),
+        ),
+      );
+    editor.harness.unmount();
+  });
+}
+
 test("create submits a reviewed schedule once and navigates to the saved task", async () => {
   const editor = setupAutomationEditor();
   editor.field("Name", "Morning reminder");

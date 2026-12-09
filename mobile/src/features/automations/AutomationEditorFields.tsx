@@ -125,14 +125,6 @@ export function AutomationEditorFields({
       ? draft.timezone.trim()
       : defaultTimezone;
   const channelTitle = t("Chat (posting must be allowed)");
-  const securityWarning =
-    draft.source === "webhook" && draft.delivery === "assistant"
-      ? draft.thread === "home"
-        ? "Webhook content in your home thread can influence future actions. Use this only for sources you trust."
-        : draft.confirmation === "destructive"
-          ? "Webhook content can request changes without confirmation. Use this only for sources you trust."
-          : undefined
-      : undefined;
 
   return (
     <>
@@ -297,7 +289,21 @@ export function AutomationEditorFields({
                 {fieldError("chat")}
               </View>
             )}
-            {securityWarning && <Notice message={t(securityWarning)} />}
+            {draft.source === "webhook" && draft.thread === "home" && (
+              <Notice
+                message={t(
+                  "Webhook content in your home thread can influence future actions. Use this only for sources you trust.",
+                )}
+              />
+            )}
+            {draft.source === "webhook" &&
+              draft.confirmation === "destructive" && (
+                <Notice
+                  message={t(
+                    "Webhook content can request changes without confirmation. Use this only for sources you trust.",
+                  )}
+                />
+              )}
           </>
         ) : draft.delivery === "webhook" ? (
           input("webhookUrl", "Delivery HTTPS URL", {

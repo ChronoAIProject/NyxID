@@ -121,7 +121,8 @@ And a new **delivery**:
   action card for every changing call. HTTP semantics, NyxID markers and catalog
   contracts share the guest classifier; there are no tool-name word lists.
   The owner may explicitly choose `destructive` after a warning, permitting
-  ordinary changes without a card. The run waits for the owner and notifies them;
+  ordinary changes without a card. The native editor shows both the home-thread
+  and confirmation-policy warnings when both choices apply. The run waits for the owner and notifies them;
   Auto and Ask every time enforce this policy; Full access bypasses it with an automatic receipt whose reason is `webhook`.
 - **Delivery of results.** Optional `deliver_to`:
   - a chat of one of the owner's channel bots (by chat ID from
