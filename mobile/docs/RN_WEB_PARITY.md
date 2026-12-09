@@ -57,7 +57,7 @@ an explicit “Continue on the web” handoff, preserving its path and query par
 The following existing Web capabilities are **not yet migrated** by this first increment:
 
 - Chat steering submission remains a follow-up. Historical steering may be displayed. Conversation and crew attachment upload/download/preview are included; native reply voting is omitted by user decision (2026-10-28).
-- Operation-level grants, native advanced Triggers rotation/delivery replay and full Channel management. Native Automations is read-only; creation and changes belong to NyxBot. Native exact-version Skills and Learning review/publication are implemented.
+- Operation-level grants, native advanced Triggers secret rotation and full Channel management. Native delivery history/replay and timezone/budget preferences are available; see the [native route inventory](NATIVE_WORKSPACE_ROUTES.md#canonical-links-and-native-scope) for automation management scope. Native exact-version Skills and Learning review/publication are implemented.
 - Organization creation/membership/invites and organization resource creation beyond the crew journey, Billing authoring, full Studio resources including service pools/Agent Keys, Developer OAuth apps and role-gated Admin modules.
 - Credential Nodes and SSH management, specialized device-code/BYO OAuth/SSH connection setup, OAuth scope editing and full shared-grant cascade review. These currently require the corresponding Web setup.
 
