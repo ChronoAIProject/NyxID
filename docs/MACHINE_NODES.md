@@ -1618,7 +1618,12 @@ a guided-update result before dispatch, not a timeout. `snapshot` returns the UR
 title, headings, visible text and labelled interactive elements with document-bound
 refs. `click`, `type`, `select`, `press`, `scroll`, `find`, `navigate`, `back`,
 `forward`, `tabs`, `tabs_new`, `tabs_switch`, `tabs_close` and `wait` return the
-updated compact snapshot in the same call. Navigation never replays an uncertain
+updated compact snapshot in the same call. `back` and `forward` traverse session
+history entries in frame 0 (including direct `navigate` entries as well as link
+navigations), falling back to browser tab history on non-script pages, and return
+a history-specific refusal (`no_back_history` or `no_forward_history`) with the
+current snapshot rather than `browser_unavailable` when no entry exists on a
+responsive tab. Navigation never replays an uncertain
 click. Password, current-password, new-password and one-time-code input values
 are excluded; `type` refuses those fields. Use `machine_fill_login` in the secure
 browser instead. Snapshots include visible child frames (including cross-origin
@@ -1629,9 +1634,19 @@ snapshot to a ref's subtree. `more`, `next_offset`, and per-frame markers explai
 truncation. Pages retain a bounded result budget even with hundreds of rows.
 
 Click/type/select/press use trusted OS input: the extension hit-tests the target
-with `elementFromPoint`, confirms keyboard focus and presentation readiness, and maps its rectangle through parent frames, browser UI
-and pixel scaling, and the supervisor sends XTest (Linux) or native cua input
-(macOS). Covered targets are refused. Actions still return a compact observation
+with `elementFromPoint`, confirms both document and element keyboard focus
+(`document.visibilityState === 'visible'`, `document.hasFocus()` and
+`document.activeElement === element`), reports whether the target is a text-entry
+field (`text_entry`), and checks presentation readiness, and maps its rectangle
+through parent frames, browser UI and pixel scaling, and the supervisor sends
+XTest (Linux) or native cua input (macOS). For `type` (and `press` on a
+`text_entry` target), the supervisor always clicks the hit-tested target once
+before sending keystrokes and re-verifies focus on the referenced element; if
+focus does not land on the target, it refuses with `input_not_focused` instead
+of typing outside the page. For `press` on non-text targets (such as buttons or
+links), the supervisor never clicks the target to focus it and requires verified
+focus before sending the key.
+Covered targets are refused. Actions still return a compact observation
 in the same call, including after a popup or native file chooser. An explicit
 `input_mode: "dom_fallback"` is available for compatibility and is labelled in
 the result; it cannot provide user activation. Owner control and Stop fence every
@@ -1782,8 +1797,9 @@ asynchronous work. Its native messaging port keeps the worker alive; disconnects
 reconnect with 500 ms–4 s backoff without replaying a lost action. Only an inbound
 native-host message resets the backoff: sending hello can precede an asynchronous
 connection failure. Extension update
-metadata uses the signed manifest's version. When the package hash changes, or an
-installed package is missing, a helper running as the browser user repairs only
+metadata uses the signed manifest's version. When the package hash changes, an
+installed file differs from the embedded extension package, or an installed
+package is missing, a helper running as the browser user repairs only
 that managed extension's registration in Preferences and Secure Preferences and
 removes its installed files before Chromium starts. Deleting files alone is
 insufficient: Chromium retains the policy-installed registration and does not
