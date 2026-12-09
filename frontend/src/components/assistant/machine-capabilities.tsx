@@ -305,7 +305,7 @@ export function MachineCapabilityForm({
     <>
       <GroupedRow>
         <div className="space-y-2">
-          <p>{translateUi("If shell commands are allowed, they run with the permissions of the machine’s command user and can access files and credentials outside the workspace.")}</p>
+          <p>{translateUi("If shell commands are allowed, they run as the machine’s command user and may read node tokens, signing secrets, and stored credentials, even outside the workspace.")}</p>
           <details className="text-warning">
             <summary className="cursor-pointer">{translateUi("Shared access risks")}</summary>
             <p className="mt-2">{translateUi(SHARED_LEGACY_WARNING)}</p>

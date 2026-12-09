@@ -496,7 +496,7 @@
   "Idempotency key": "Idempotency key",
   "Idle": "Idle",
   "Idle expiry {{value1}}. ": "Idle expiry {{value1}}. ",
-  "If shell commands are allowed, they run with the permissions of the machine’s command user and can access files and credentials outside the workspace.": "If shell commands are allowed, they run with the permissions of the machine’s command user and can access files and credentials outside the workspace.",
+  "If shell commands are allowed, they run as the machine’s command user and may read node tokens, signing secrets, and stored credentials, even outside the workspace.": "If shell commands are allowed, they run as the machine’s command user and may read node tokens, signing secrets, and stored credentials, even outside the workspace.",
   "If the assistant hears its own voice, use headphones or Hold to talk.": "If the assistant hears its own voice, use headphones or Hold to talk.",
   "Image received. This agent version cannot view it, or it exceeds its image limits. Ask your agent to save it to a machine, or try a smaller image.": "Image received. This agent version cannot view it, or it exceeds its image limits. Ask your agent to save it to a machine, or try a smaller image.",
   "Image unavailable": "Image unavailable",

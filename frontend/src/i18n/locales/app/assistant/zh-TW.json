@@ -496,7 +496,7 @@
   "Idempotency key": "冪等鍵",
   "Idle": "閒置",
   "Idle expiry {{value1}}. ": "閒置到期 {{value1}}。 ",
-  "If shell commands are allowed, they run with the permissions of the machine’s command user and can access files and credentials outside the workspace.": "如果允許執行命令，命令會以機器上執行命令的使用者身分執行，並可存取工作區之外的檔案和憑證。",
+  "If shell commands are allowed, they run as the machine’s command user and may read node tokens, signing secrets, and stored credentials, even outside the workspace.": "如果允許執行 Shell 指令，指令會以機器上執行指令的使用者身分執行，可能讀取節點權杖、簽章金鑰和已儲存的憑證，包括工作區之外的這些資料。",
   "If the assistant hears its own voice, use headphones or Hold to talk.": "如果助理聽到了自己的聲音，請使用耳機或「按住說話」。",
   "Image received. This agent version cannot view it, or it exceeds its image limits. Ask your agent to save it to a machine, or try a smaller image.": "已收到圖片。此代理程式版本無法檢視它，或圖片超出了其限制。請讓你的代理程式將其儲存到機器上，或嘗試更小的圖片。",
   "Image unavailable": "圖片不可用",

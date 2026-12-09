@@ -189,6 +189,10 @@ it("keeps missing evidence actionable with flags off and requires affirmative le
   expect(
     screen.queryByRole("button", { name: "Save capabilities" }),
   ).not.toBeInTheDocument();
+  const risks = screen.getByText("Shared access risks").closest("details");
+  expect(risks).not.toHaveAttribute("open");
+  expect(screen.getByText(/may read node tokens, signing secrets, and stored credentials/)).toBeVisible();
+  expect(screen.getByText(/Workspace roots constrain file tools/)).not.toBeVisible();
   const request = screen.getByRole("button", { name: "Request approval for shared access" });
   expect(request).toBeDisabled();
   fireEvent.click(screen.getByRole("switch", { name: "I choose shared access and understand the risk of running commands." }));
@@ -196,7 +200,6 @@ it("keeps missing evidence actionable with flags off and requires affirmative le
   await waitFor(() => expect(contextSave).toHaveBeenCalledWith({ node: "node", selection: { mode: "shared_legacy", expected_revision: 3, capabilities: off, saved_login_ids: [] } }));
   expect(await screen.findByRole("link", { name: "Review machine access approval" })).toBeInTheDocument();
   expect(screen.getByText("Approval requested. Review the request to continue.")).toBeInTheDocument();
-  expect(screen.getByText(/may read node tokens, signing secrets and stored credentials/)).toBeInTheDocument();
 });
 
 it("keeps owner selection available with capability editing off and removes the pending review in a read-only view", async () => {

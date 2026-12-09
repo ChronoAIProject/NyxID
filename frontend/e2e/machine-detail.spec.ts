@@ -484,6 +484,10 @@ test("reviews workspace approval inside Details for a Personal connection machin
   await expect(panel.getByText("This agent needs your approval to use this machine. Choose an access option below.", { exact: true })).toBeVisible();
   const request = panel.getByRole("button", { name: "Request approval for shared access", exact: true });
   const reviewLink = panel.getByRole("link", { name: "Review machine access approval", exact: true });
+  const riskDetails = panel.locator("details").filter({ hasText: "Shared access risks" });
+  await expect(riskDetails).toHaveJSProperty("open", false);
+  await expect(panel.getByText(/may read node tokens, signing secrets, and stored credentials/)).toBeVisible();
+  await expect(riskDetails.getByText(/Workspace roots constrain file tools/)).toBeHidden();
   await expect(request).toBeDisabled();
   await expect(reviewLink).toHaveCount(0);
   await panel.getByRole("switch", { name: "I choose shared access and understand the risk of running commands.", exact: true }).click();
