@@ -41,6 +41,12 @@ const METADATA_ONLY_RETENTION_HOURS: i64 = 72;
 const MAX_LABEL_LEN: usize = 128;
 const MAX_EVENT_ID_LEN: usize = 128;
 
+mod replay_claim;
+
+#[cfg(test)]
+#[path = "trigger_service/replay_tests.rs"]
+mod replay_tests;
+
 #[derive(Debug)]
 pub struct CreateInput {
     pub source: TriggerSource,
@@ -86,6 +92,7 @@ crate::errors::redacted_debug!(CreatedTrigger, UpdatedTrigger, RotatedDeliverySe
 #[cfg(test)]
 tokio::task_local! {
     static UPDATE_COMMITTED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    static REPLAY_CONFIGURATION_READ: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
 pub enum WebhookAdmission {
@@ -1365,35 +1372,12 @@ pub async fn redeliver(
     } else {
         trigger
     };
-    let mut claim_filter = doc! {
-        "_id": &record.id,
-        "trigger_id": &trigger.id,
-        "expires_at": { "$gt": bson::DateTime::now() },
-    };
-    if let Some(expectation) = expectation {
-        claim_filter.insert("attempts", i64::from(expectation.attempts));
-        claim_filter.insert("status", doc! { "$in": ["delivered", "failed"] });
+    #[cfg(test)]
+    if let Ok((entered, release)) = REPLAY_CONFIGURATION_READ.try_with(Clone::clone) {
+        entered.notify_one();
+        release.notified().await;
     }
-    let claimed = db
-        .collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES)
-        .update_one(
-            claim_filter,
-            doc! {
-                "$set": {
-                    "status": "pending",
-                    "updated_at": bson::DateTime::from_chrono(Utc::now()),
-                },
-                "$unset": { "delivered_at": "" },
-            },
-        )
-        .await?;
-    if claimed.matched_count == 0 {
-        return Err(if expectation.is_some() {
-            AppError::Conflict("The delivery changed. Refresh its history before replaying.".into())
-        } else {
-            AppError::TriggerDeliveryRecordNotFound
-        });
-    }
+    replay_claim::claim(db, &trigger, &record, expectation).await?;
     let outcome = deliver_webhook_body(
         encryption_keys,
         &trigger,
@@ -1417,10 +1401,7 @@ fn check_replay_revision(
     expectation: Option<ReplayExpectation<'_>>,
 ) -> AppResult<()> {
     if expectation.is_some_and(|value| value.revision != trigger.updated_at.timestamp_millis()) {
-        return Err(AppError::Conflict(
-            "The webhook configuration changed. Refresh its delivery history before replaying."
-                .into(),
-        ));
+        return Err(replay_claim::configuration_changed());
     }
     Ok(())
 }
@@ -1993,7 +1974,7 @@ mod tests {
         db.drop().await.unwrap();
     }
 
-    async fn webhook_trigger(keys: &EncryptionKeys, url: String) -> Trigger {
+    pub(super) async fn webhook_trigger(keys: &EncryptionKeys, url: String) -> Trigger {
         let mut trigger = trigger(
             TriggerVerification::Token {
                 location: TriggerTokenLocation::Bearer,
@@ -2277,6 +2258,21 @@ mod tests {
         assert_eq!(updated.status, TriggerDeliveryRecordStatus::Delivered);
         assert_eq!(updated.attempts, 1);
         assert!(updated.delivered_at.is_some());
+        let admitted_trigger = get_for_actor(&db, &trigger.user_id, &trigger.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            admitted_trigger.updated_at.timestamp_millis(),
+            trigger.updated_at.timestamp_millis(),
+            "replay preserves the configuration generation used by active runs"
+        );
+        let admission = db
+            .collection::<bson::Document>(TRIGGERS)
+            .find_one(doc! {"_id": &trigger.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admission.get_i64("run_version").unwrap(), 1);
         let (headers, body) = rx.recv().await.unwrap();
         assert_eq!(headers["X-NyxID-Event"], "trigger.event");
         assert_eq!(headers["X-NyxID-Delivery-Id"], "event-1");
