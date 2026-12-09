@@ -99,6 +99,9 @@ def run():
         db.channel_bots.update_one({'_id': bot_id}, {'$set': {'is_active': True}})
         try:
             for query in ('?org_id=' + org, '?scope=all'):
+                if role == 'viewer' and query.startswith('?org_id='):
+                    call('GET', '/api/v1/channel-bots' + query, token=callers[role], statuses=(403,))
+                    continue
                 listed = call('GET', '/api/v1/channel-bots' + query, token=callers[role])['bots']
                 if role == 'viewer' and query == '?scope=all':
                     assert not any(row['id'] == bot_id for row in listed)
@@ -107,7 +110,7 @@ def run():
                 assert 'credential_source' not in listed and 'gateway_state' not in listed
         finally:
             db.channel_bots.update_one({'_id': bot_id}, {'$set': {'is_active': False}})
-        checks.append(role + ' Health and both bot list scopes omit management diagnostics')
+        checks.append(role + ' Health and bot list access preserve non-admin projections and existing list ACLs')
         call('PATCH', path, {'label': 'unauthorized'}, callers[role], (403,))
     call('GET', path, token=callers['outsider'], statuses=(404, 403))
     checks.append('outsiders remain refused and non-admin writes remain refused')
@@ -147,11 +150,15 @@ def run():
     db.channel_bots.insert_one(manager)
     for role in ('admin', 'member', 'viewer'):
         detail = call('GET', '/api/v1/channel-bots/' + manager_id, token=callers[role])
-        listed = call('GET', '/api/v1/channel-bots?org_id=' + org, token=callers[role])['bots']
-        item = next(row for row in listed if row['id'] == manager_id)
         health = call('GET', '/api/v1/channel-bots/' + manager_id + '/health', token=callers[role])
-        assert detail['status'] == item['status'] == health['status'] == 'failed'
-        assert not detail['webhook_registered'] and not item['webhook_registered'] and not health['webhook_registered']
+        assert detail['status'] == health['status'] == 'failed'
+        assert not detail['webhook_registered'] and not health['webhook_registered']
+        if role == 'viewer':
+            call('GET', '/api/v1/channel-bots?org_id=' + org, token=callers[role], statuses=(403,))
+        else:
+            listed = call('GET', '/api/v1/channel-bots?org_id=' + org, token=callers[role])['bots']
+            item = next(row for row in listed if row['id'] == manager_id)
+            assert item['status'] == 'failed' and not item['webhook_registered']
     assert db.channel_bots.find_one({'_id': manager_id})['status'] == 'active'
     db.channel_bots.update_one({'_id': manager_id}, {'$set': {'is_active': False}})
     checks.append('missing Telegram manager status is consistent for Admin Member Viewer detail list and Health without changing stored status')
