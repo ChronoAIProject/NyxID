@@ -6,13 +6,13 @@
 
 在 Web 上，浏览器提供绘制、交互等计时，采集器把数据发往分析平台，再由看板展示。RN 原生页面由 Android / iOS 绘制。要回答同样的体验问题，工程师需要从操作系统、RN 代码或构建工具拿到相应观测值。PostHog 能分析发给它的数值。它的 Web Vitals 面板适用于网页，包括单独接入网页采集的 WebView 内容。[PostHog Web Vitals](https://posthog.com/docs/web-analytics/web-vitals) · [RN 性能指南](https://reactnative.dev/docs/0.83/performance)
 
-| 想知道什么 | 数据从哪里来 | 日常去哪里看 | 有异常时怎么查 |
-|---|---|---|---|
-| 上架版本是否启动变慢、无响应变多 | 平台在符合条件的设备上收集的数据 | Google Play Console → Android vitals；Xcode Organizer → Metrics，按需使用 MetricKit | Android Macrobenchmark / Perfetto；iOS Instruments → App Launch、Time Profiler |
-| 用户要多久才能打字、看到回复，哪个版本受影响 | RN 客户端在指定时刻计时，按本机许可直接发往 PostHog | PostHog 按版本、平台、场景看趋势和样本数 | 在真机复现，给网络、JS 和原生显示分别计时 |
-| 滚动或键盘动画哪一帧卡住 | Android 帧截止时间、iOS 动画停顿；开发包另提供 JS/UI FPS | 实验室看系统轨迹；需要线上场景趋势时把原生统计按一次交互汇总 | Android Perfetto FrameTimeline；iOS Instruments → Animation Hitches；针对 JS 更新用 React Profiler |
-| 安装或升级要多下载多少 | 产物字节数、按设备交付的包和商店估算 | CI 构建报告、Play Console、App Store Connect / App Thinning Size Report | 比较相同配置下的 Hermes 业务包、原生库、图片和字体 |
-| 新版本是否更吃内存，用户是否因为内存紧张被中断 | Apple 和 Google 汇总的正式版数据 | iOS 看 Xcode Organizer → Metrics，Android 看 Play Console → Android vitals | 用 Instruments 或 Android Studio Memory Profiler 重复长聊天、打开图片和退出页面，观察占用能否回落 |
+| 想知道什么                                     | 数据从哪里来                                             | 日常去哪里看                                                                        | 有异常时怎么查                                                                                     |
+| ---------------------------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| 上架版本是否启动变慢、无响应变多               | 平台在符合条件的设备上收集的数据                         | Google Play Console → Android vitals；Xcode Organizer → Metrics，按需使用 MetricKit | Android Macrobenchmark / Perfetto；iOS Instruments → App Launch、Time Profiler                     |
+| 用户要多久才能打字、看到回复，哪个版本受影响   | RN 客户端在指定时刻计时，按本机许可直接发往 PostHog      | PostHog 按版本、平台、场景看趋势和样本数                                            | 在真机复现，给网络、JS 和原生显示分别计时                                                          |
+| 滚动或键盘动画哪一帧卡住                       | Android 帧截止时间、iOS 动画停顿；开发包另提供 JS/UI FPS | 实验室看系统轨迹；需要线上场景趋势时把原生统计按一次交互汇总                        | Android Perfetto FrameTimeline；iOS Instruments → Animation Hitches；针对 JS 更新用 React Profiler |
+| 安装或升级要多下载多少                         | 产物字节数、按设备交付的包和商店估算                     | CI 构建报告、Play Console、App Store Connect / App Thinning Size Report             | 比较相同配置下的 Hermes 业务包、原生库、图片和字体                                                 |
+| 新版本是否更吃内存，用户是否因为内存紧张被中断 | Apple 和 Google 汇总的正式版数据                         | iOS 看 Xcode Organizer → Metrics，Android 看 Play Console → Android vitals          | 用 Instruments 或 Android Studio Memory Profiler 重复长聊天、打开图片和退出页面，观察占用能否回落  |
 
 Android vitals 和 Apple 的平台报告各有分发、用户共享设置和聚合条件。侧载 QA APK 或 Ad Hoc IPA 的日常验证以真机本地数据为主。不同来源的分母和刷新频率应写在图表描述里。[Android vitals](https://developer.android.google.cn/topic/performance/vitals?hl=zh-cn) · [Apple MetricKit](https://developer.apple.com/documentation/metrickit)
 
@@ -78,27 +78,27 @@ QA 看板提供冷启动、首帧、首屏内容、可交互、聊天卡顿、�
 
 运行时事件还会附带本次进程内的匿名 `distinct_id`、事件 UUID、时间戳和客户端库版本。匿名身份只保存在内存，应用进程重启后更换，不绑定 NyxID 账号，也不发送持久设备标识。接收服务仍可看到网络连接的 IP；关闭 GeoIP 解析不等于隐藏连接 IP。关闭分享停止未来观测并使未发送样本失效，不删除已经接收的事件；已接收数据的保留周期由项目配置决定。
 
-| 事件 | 一条代表什么 | 字段和测量边界 |
-|---|---|---|
-| `mobile.perf_launch` | 一次已授权、被抽中的启动达到一个阶段 | `startup_kind` 为 cold 或 hot。各阶段共用原生单调时钟起点，用 `duration_ms` 记录 `app_active`、`first_frame`、`interaction_ready`，以及冷启动的 `first_content_layout`。用 `origin_source`、`measurement_source` 和 `target` 区分平台、终点和控件。 |
-| `mobile.perf_chat_turn` | 一轮通过输入框发送的聊天 | `headers_ms`、`first_text_ms`、`first_text_commit_ms` 均从发送操作起算；`duration_ms` 在轮次终态时冻结。 `outcome` 为 completed、no_text、cancelled、error 或 timeout。能看到正文但结束后两秒仍未观察到提交时，省略提交耗时。|
-| `mobile.perf_frames` | 聊天页内一次可观测的拖动或流式输出窗口 | `scenario` 区分 chat_drag、chat_drag_during_stream 和 chat_streaming。`measurement_source`、`duration_ms`、`sample_count`、`over_budget_count` 及 `interval_p50_ms`、`interval_p95_ms`、`interval_max_ms` 描述这一窗口。Android 采 Window FrameMetrics，`frozen_frame_count` 计数超过 700 ms 的实际绘制；可用时含 `dropped_callback_count`。iOS 的 `long_display_link_interval_count` 计数超过 700 ms 的 CADisplayLink 回调间隔。两端在有效窗口结束后读取 `peak_rss_bytes`，不能读取时省略。Apple 官方动画停顿数据在 Instruments 或 Organizer 核对。|
-| `mobile.perf_memory_pressure` | 本机开启分享期间，系统送达的警告及可归因的内存终止 | `signal` 区分 warning 和 termination，`source` 区分系统来源，`app_state` 为 foreground、background 或 unknown，`count` 为次数。按上报时间汇总。 |
-| `mobile.perf_js_tasks` | 每次进入前台或在前台开启分享，抽取一次约 10 秒的连续窗口 | `rn_longtask` 表示 RN 能观测已完成的 ≥50 ms JS 任务，报告 `task_count`、最长任务 `max_task_ms` 和超过阈值的累计 `blocked_ms`。如运行时未提供该能力，每 250 ms 测一次定时器延迟，来源为 `event_loop_lag`，单列 `stall_count`、`max_lag_ms`。延迟次数与长任务次数口径不同。窗口中途进后台或撤回即丢弃。 |
-| `mobile.perf_artifact` | 构建工具读取最终产物后发送一次 | `size_bytes` 是文件字节数。按 `platform`、`build_number`、`build_configuration` 和 `artifact_kind` 分组；同构建重报时按最新值显示。APK、AAB、IPA 分别比较。iOS 模拟器的 `simulator_app_uncompressed` 是 .app 内普通文件的逻辑大小之和，跳过符号链接。 |
+| 事件                          | 一条代表什么                                             | 字段和测量边界                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ----------------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mobile.perf_launch`          | 一次已授权、被抽中的启动达到一个阶段                     | `startup_kind` 为 cold 或 hot。各阶段共用原生单调时钟起点，用 `duration_ms` 记录 `app_active`、`first_frame`、`interaction_ready`，以及冷启动的 `first_content_layout`。用 `origin_source`、`measurement_source` 和 `target` 区分平台、终点和控件。                                                                                                                                                                                                                                                                                                  |
+| `mobile.perf_chat_turn`       | 一轮通过输入框发送的聊天                                 | `headers_ms`、`first_text_ms`、`first_text_commit_ms` 均从发送操作起算；`duration_ms` 在轮次终态时冻结。 `outcome` 为 completed、no_text、cancelled、error 或 timeout。能看到正文但结束后两秒仍未观察到提交时，省略提交耗时。                                                                                                                                                                                                                                                                                                                        |
+| `mobile.perf_frames`          | 聊天页内一次可观测的拖动或流式输出窗口                   | `scenario` 区分 chat_drag、chat_drag_during_stream 和 chat_streaming。`measurement_source`、`duration_ms`、`sample_count`、`over_budget_count` 及 `interval_p50_ms`、`interval_p95_ms`、`interval_max_ms` 描述这一窗口。Android 采 Window FrameMetrics，`frozen_frame_count` 计数超过 700 ms 的实际绘制；可用时含 `dropped_callback_count`。iOS 的 `long_display_link_interval_count` 计数超过 700 ms 的 CADisplayLink 回调间隔。两端在有效窗口结束后读取 `peak_rss_bytes`，不能读取时省略。Apple 官方动画停顿数据在 Instruments 或 Organizer 核对。 |
+| `mobile.perf_memory_pressure` | 本机开启分享期间，系统送达的警告及可归因的内存终止       | `signal` 区分 warning 和 termination，`source` 区分系统来源，`app_state` 为 foreground、background 或 unknown，`count` 为次数。按上报时间汇总。                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `mobile.perf_js_tasks`        | 每次进入前台或在前台开启分享，抽取一次约 10 秒的连续窗口 | `rn_longtask` 表示 RN 能观测已完成的 ≥50 ms JS 任务，报告 `task_count`、最长任务 `max_task_ms` 和超过阈值的累计 `blocked_ms`。如运行时未提供该能力，每 250 ms 测一次定时器延迟，来源为 `event_loop_lag`，单列 `stall_count`、`max_lag_ms`。延迟次数与长任务次数口径不同。窗口中途进后台或撤回即丢弃。                                                                                                                                                                                                                                                |
+| `mobile.perf_artifact`        | 构建工具读取最终产物后发送一次                           | `size_bytes` 是文件字节数。按 `platform`、`build_number`、`build_configuration` 和 `artifact_kind` 分组；同构建重报时按最新值显示。APK、AAB、IPA 分别比较。iOS 模拟器的 `simulator_app_uncompressed` 是 .app 内普通文件的逻辑大小之和，跳过符号链接。                                                                                                                                                                                                                                                                                                |
 
 **启动图应怎样读**。比较同一平台、构建号和启动类型下各阶段的耗时。
 
-| 看板 | 起点到终点 | 读数边界 |
-|---|---|---|
+| 看板           | 起点到终点                                                                                                                                                                                             | 读数边界                                                                                                                                                                                                            |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 冷启动与热启动 | Android 冷启动从系统的进程启动时点计，热启动从同一 Activity 经后台重新进入 started 状态计，到 Activity 恢复。iOS 冷启动从 didFinishLaunching 计，热启动从 willEnterForeground 计，到 didBecomeActive。 | iOS 冷启动读数从回调开始，系统加载和 pre-main 用 Instruments 单独核验。Android 排除主线程已经空闲才创建首个 Activity 的预启动进程。同一 Activity 的短暂失焦可继续原有观测，只有真正退到后台再返回才开启一轮热启动。 |
-| 首帧展示 | 从同一次启动的起点计到应用窗口的第一个可观测帧。Android 用窗口帧指标回调；iOS 用窗口提交后的一次显示节奏回调估算。 | 这是客户端可观测的显示时点；屏幕上是否有业务内容、物理像素哪一刻点亮，可对照系统轨迹或录像。 |
-| 首屏内容布局 | 冷启动到启动图消失、初始路由无遮挡、默认入口标题完成非零布局并获得一次动画帧回调机会。 | `target=login_welcome` 为登录页欢迎标题，`assistant_home_greeting` 为 NyxBot 首页问候语。其它深链入口和热启动缺少这个样本。像素实际呈现及网络内容就绪需要分别核验。 |
-| 关键交互可用 | 从同一起点计到当前路由无遮挡、已启用的登录邮箱输入框或聊天输入框布局完成并通过就绪检查。 | 每个启动最多一个目标。无对应输入框的页面没有该样本。测试时应实际点击控件并输入字符，检查其在同一页面响应；人的思考或打字等待时间不计入线上耗时。 |
+| 首帧展示       | 从同一次启动的起点计到应用窗口的第一个可观测帧。Android 用窗口帧指标回调；iOS 用窗口提交后的一次显示节奏回调估算。                                                                                     | 这是客户端可观测的显示时点；屏幕上是否有业务内容、物理像素哪一刻点亮，可对照系统轨迹或录像。                                                                                                                        |
+| 首屏内容布局   | 冷启动到启动图消失、初始路由无遮挡、默认入口标题完成非零布局并获得一次动画帧回调机会。                                                                                                                 | `target=login_welcome` 为登录页欢迎标题，`assistant_home_greeting` 为 NyxBot 首页问候语。其它深链入口和热启动缺少这个样本。像素实际呈现及网络内容就绪需要分别核验。                                                 |
+| 关键交互可用   | 从同一起点计到当前路由无遮挡、已启用的登录邮箱输入框或聊天输入框布局完成并通过就绪检查。                                                                                                               | 每个启动最多一个目标。无对应输入框的页面没有该样本。测试时应实际点击控件并输入字符，检查其在同一页面响应；人的思考或打字等待时间不计入线上耗时。                                                                    |
 
 按平台、阶段和 `target` 比较版本的 P50、P95 和样本数。每个阶段单独统计样本数。首次在设置里开启分享，只对后续符合条件的启动生效。
 
-NyxBot 首页的首屏内容和输入框测量共用页面遮挡条件。附件来源选择、原生附件选择器或连接菜单打开时，首页内容注册被撤回，尚未返回的原生测量作废；关闭后在同一启动和路由上重新注册，使用新的测量结果。
+NyxBot 首页的首屏内容和输入框测量共用页面遮挡条件。附件来源选择、原生附件选择器、连接菜单、聊天选项菜单、待发送图片全屏预览或听写语言选择器打开时，内容和输入框注册被撤回，尚未返回的原生测量作废。聊天选项、图片预览和听写语言浮层在退出完成前保留遮挡标记；多个浮层都关闭后，在同一启动和路由上重新注册，使用新的测量结果。即使浮层在旧测量返回前已打开并关闭，旧结果也不能补报。
 
 **帧率图**读取 `mobile.perf_frames`。窗口的 `observed_fps` 为实际观测帧回调数除以经过的秒数。Android 窗口只在应用产生帧时收到回调，静止画面的低值也可能代表没有重绘需求。iOS 记录 CADisplayLink 回调频率。比较同平台、同场景和同构建类型，同时看慢帧占比。
 
@@ -154,18 +154,18 @@ adb -s "$device" shell dumpsys gfxinfo "$pkg" framestats > nyxid-frames.txt
 
 ## 5. 从一次实验到每次发版
 
-| 时机 | 执行动作 | 留下什么 |
-|---|---|---|
-| 开发中有人反馈卡 | 记录页面、具体手势、消息长度、是否流式和可重复条件，用 Dev Menu 缩小范围 | 一条可复现步骤和对应轨迹时间区间 |
-| 每次构建 | 按平台和架构保存精确产物大小，与同配置上一构建比较 | 构建号、字节数、增量和主要变化文件 |
-| 发布候选包 | 固定真机比较稳定版与候选版，交替运行，分别测启动到可用、长聊滚动、键盘和聊天首文字 | 中位数/范围、各指标分母、最差轨迹、失败次数 |
-| 新版开始有用户 | 按平台和构建看 PostHog 趋势、样本覆盖和结果分布，同时看商店内存占用、低内存终止和无响应指标 | 受影响版本、平台、设备档位、渠道和影响范围 |
-| 收到告警 | 先查埋点口径、分母、版本流量和设备构成是否改变，再找可复现的慢场景；修复后重做同机对照 | 指标前后值、相同口径的线上复核和残余问题 |
+| 时机             | 执行动作                                                                                    | 留下什么                                    |
+| ---------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| 开发中有人反馈卡 | 记录页面、具体手势、消息长度、是否流式和可重复条件，用 Dev Menu 缩小范围                    | 一条可复现步骤和对应轨迹时间区间            |
+| 每次构建         | 按平台和架构保存精确产物大小，与同配置上一构建比较                                          | 构建号、字节数、增量和主要变化文件          |
+| 发布候选包       | 固定真机比较稳定版与候选版，交替运行，分别测启动到可用、长聊滚动、键盘和聊天首文字          | 中位数/范围、各指标分母、最差轨迹、失败次数 |
+| 新版开始有用户   | 按平台和构建看 PostHog 趋势、样本覆盖和结果分布，同时看商店内存占用、低内存终止和无响应指标 | 受影响版本、平台、设备档位、渠道和影响范围  |
+| 收到告警         | 先查埋点口径、分母、版本流量和设备构成是否改变，再找可复现的慢场景；修复后重做同机对照      | 指标前后值、相同口径的线上复核和残余问题    |
 
 告警从稳定版的自然波动推导。例如团队可试行“相对稳定版本上升至少 20%，且绝对增加至少 200 ms，达到团队约定的最低样本量并持续两个观察窗口”作为**启动 P95** 的候选规则。这是试运行参数；慢帧率有自己的分母和波动，崩溃/ANR 参考各平台口径。样本少的内测以真机逐次结果为主。
 
 **每次验收记录一行即可**
 
-| 场景及起止点 | 设备 / 系统 / 刷新率 | 基线与候选构建 | 次数 / 观察帧 / 失败数 | 前后数值与单位 | 轨迹时间段 | 结论 |
-|---|---|---|---|---|---|---|
-| 示例：已登录冷启动到输入框接受首个字符 | 填实测条件 | 填两个原生构建号 | 分别填写 | 中位数和范围 | 附文件与时间点 | 改善 / 持平 / 退化 / 数据不足 |
+| 场景及起止点                           | 设备 / 系统 / 刷新率 | 基线与候选构建   | 次数 / 观察帧 / 失败数 | 前后数值与单位 | 轨迹时间段     | 结论                          |
+| -------------------------------------- | -------------------- | ---------------- | ---------------------- | -------------- | -------------- | ----------------------------- |
+| 示例：已登录冷启动到输入框接受首个字符 | 填实测条件           | 填两个原生构建号 | 分别填写               | 中位数和范围   | 附文件与时间点 | 改善 / 持平 / 退化 / 数据不足 |

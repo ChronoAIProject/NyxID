@@ -6,8 +6,14 @@ import {
   type TextInput,
   type LayoutChangeEvent,
 } from "react-native";
-import { createLaunchMonitor, type ContentTarget, type InputTarget } from "./launchRuntime";
+import {
+  createLaunchMonitor,
+  type ContentTarget,
+  type InputTarget,
+} from "./launchRuntime";
 import { nativePerformance } from "./nativePerformance";
+import { useLaunchSurfaceState } from "./launchSurface";
+import { launchSurfaceState } from "./launchSurfaceState";
 import {
   beginPerformanceSample,
   getPerformanceColdGrant,
@@ -48,19 +54,27 @@ export function useLaunchShell(route: string | undefined, clear: boolean) {
 }
 
 // Record a laid-out heading on the initial route after giving React Native a frame.
-export function useLaunchContentLayout(target: ContentTarget, routeKey: string | undefined) {
+export function useLaunchContentLayout(
+  target: ContentTarget,
+  routeKey: string | undefined,
+) {
+  const surface = useLaunchSurfaceState();
   const [laidOut, setLaidOut] = useState(false);
   useEffect(() => {
-    if (!laidOut || !routeKey) return;
+    if (!laidOut || !routeKey || surface.covered) return;
     let remove: (() => void) | undefined;
     const frame = requestAnimationFrame(() => {
-      remove = launch.content(routeKey, target);
+      remove = launch.content(
+        routeKey,
+        target,
+        () => launchSurfaceState.getSnapshot() === surface,
+      );
     });
     return () => {
       cancelAnimationFrame(frame);
       remove?.();
     };
-  }, [target, routeKey, laidOut]);
+  }, [target, routeKey, laidOut, surface]);
   return (event: LayoutChangeEvent) => {
     const { width, height } = event.nativeEvent.layout;
     setLaidOut(width > 0 && height > 0);
@@ -75,6 +89,7 @@ export function useLaunchInput(
   enabled: boolean,
   identity: string,
 ) {
+  const surface = useLaunchSurfaceState();
   const [layoutScope, setLayoutScope] = useState<string>();
   const key = useRef({});
   const input = useRef<(() => TextInput | null) | undefined>(undefined);
@@ -101,15 +116,18 @@ export function useLaunchInput(
       });
     });
   const stable = useRef(false);
-  stable.current = enabled && layoutScope === identity;
+  stable.current = enabled && layoutScope === identity && !surface.covered;
   useEffect(() => {
-    if (!enabled || layoutScope !== identity) return;
+    if (!enabled || layoutScope !== identity || surface.covered) return;
     let cleanup: (() => void) | undefined;
     const frame = requestAnimationFrame(() => {
       cleanup = launch.input(
         key.current,
         target,
-        () => stable.current && AppState.currentState === "active",
+        () =>
+          stable.current &&
+          AppState.currentState === "active" &&
+          launchSurfaceState.getSnapshot() === surface,
         visible,
       );
     });
@@ -117,7 +135,7 @@ export function useLaunchInput(
       cancelAnimationFrame(frame);
       cleanup?.();
     };
-  }, [target, identity, enabled, layoutScope]);
+  }, [target, identity, enabled, layoutScope, surface]);
   return (event: LayoutChangeEvent, currentInput: () => TextInput | null) => {
     input.current = currentInput;
     const { width, height } = event.nativeEvent.layout;
