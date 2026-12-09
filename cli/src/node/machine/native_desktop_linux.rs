@@ -259,7 +259,17 @@ impl Input {
             "click" => {
                 let button = super::drag::parse_button(args)?;
                 let pos = self.point(args, "x", "y")?;
-                for _ in 0..super::input::parse_click_count(args) {
+                for n in 0..super::input::parse_click_count(args) {
+                    if n > 0 {
+                        super::input::wait_post_hotkey_settle(
+                            super::input::MULTI_CLICK_GAP,
+                            || self.check_authority(),
+                            |delay| {
+                                std::thread::sleep(delay);
+                                Ok(())
+                            },
+                        )?;
+                    }
                     self.event(BUTTON_PRESS_EVENT, button, 0, 0)?;
                     self.last_button_press = Some(super::drag::LastButtonPress {
                         at: std::time::Instant::now(),

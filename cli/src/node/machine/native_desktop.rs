@@ -169,6 +169,13 @@ pub(super) mod input {
     #[cfg(any(target_os = "linux", test))]
     const AUTHORITY_POLL_SLICE_MS: u64 = 25;
 
+    /// Gap between the press/release pairs of one `count: 2..=3` click frame.
+    /// Back-to-back XTest pairs can arrive with one server timestamp, which
+    /// Chromium may not count as separate clicks. 30 ms stays well inside the
+    /// multi-click window (the same idea as xdotool's default click delay).
+    #[cfg(target_os = "linux")]
+    pub const MULTI_CLICK_GAP: Duration = Duration::from_millis(30);
+
     pub fn parse_click_count(args: &Value) -> u64 {
         args["count"]
             .as_u64()
