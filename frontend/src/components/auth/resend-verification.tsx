@@ -33,9 +33,11 @@ function ResendVerificationForm({
     resolver: zodResolver(resendVerificationSchema),
     defaultValues: { email: email ?? "" },
   });
+  const recipient = form.watch("email").trim().toLowerCase();
   const busy = useRef(false);
   const mounted = useRef(true);
   const [feedback, setFeedback] = useState<{
+    recipient: string;
     error: boolean;
     message: string;
   }>();
@@ -57,6 +59,7 @@ function ResendVerificationForm({
       });
       if (mounted.current)
         setFeedback({
+          recipient: values.email.trim().toLowerCase(),
           error: false,
           message:
             "If this account needs verification, a new link will be sent. Check your inbox.",
@@ -64,6 +67,7 @@ function ResendVerificationForm({
     } catch (error) {
       if (mounted.current)
         setFeedback({
+          recipient: values.email.trim().toLowerCase(),
           error: true,
           message:
             error instanceof ApiError && error.status === 429
@@ -104,7 +108,7 @@ function ResendVerificationForm({
       >
         {translateUi("Resend verification email")}
       </Button>
-      {feedback && (
+      {feedback?.recipient === recipient && (
         <p
           role={feedback.error ? "alert" : "status"}
           className="type-body text-muted-foreground"

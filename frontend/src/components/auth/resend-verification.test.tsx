@@ -164,3 +164,49 @@ it.each([false, true])(
     });
   },
 );
+
+it.each([false, true])(
+  "editable recovery hides feedback after the recipient changes (error: %s)",
+  async (failed) => {
+    let finish!: () => void;
+    post.mockReturnValueOnce(
+      new Promise<void>((resolve, reject) => {
+        finish = () =>
+          failed
+            ? reject(
+                new ApiError(429, {
+                  error: "rate_limited",
+                  error_code: 1005,
+                  message: "Please wait",
+                }),
+              )
+            : resolve();
+      }),
+    );
+    render(<ResendVerification />);
+    fireEvent.change(screen.getByLabelText("Email"), {
+      target: { value: "before@example.test" },
+    });
+    fireEvent.submit(screen.getByRole("form"));
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+    fireEvent.change(screen.getByLabelText("Email"), {
+      target: { value: "after@example.test" },
+    });
+    await act(async () => finish());
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    post.mockResolvedValue({ message: "accepted" });
+    fireEvent.submit(screen.getByRole("form"));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Check your inbox",
+    );
+    expect(post).toHaveBeenLastCalledWith("/auth/resend-verification", {
+      email: "after@example.test",
+      from_mobile: false,
+    });
+    fireEvent.change(screen.getByLabelText("Email"), {
+      target: { value: "third@example.test" },
+    });
+    expect(screen.queryByRole("status")).toBeNull();
+  },
+);
