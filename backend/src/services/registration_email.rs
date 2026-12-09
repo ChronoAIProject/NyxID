@@ -106,14 +106,21 @@ pub(crate) fn dispatch(
     }
     let transport = transport.port(port).timeout(Some(SEND_DEADLINE)).build();
     runtime.spawn(async move {
-        if !matches!(
-            tokio::time::timeout(SEND_DEADLINE, transport.send(message)).await,
-            Ok(Ok(_))
-        ) {
+        if !deliver(&transport, message).await {
             // Relay responses can include mailbox addresses. Log an event only.
             tracing::warn!("Registration verification email delivery failed");
         }
     });
+}
+
+pub(super) async fn deliver(
+    transport: &AsyncSmtpTransport<Tokio1Executor>,
+    message: Message,
+) -> bool {
+    matches!(
+        tokio::time::timeout(SEND_DEADLINE, transport.send(message)).await,
+        Ok(Ok(_))
+    )
 }
 
 #[cfg(test)]

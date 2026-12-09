@@ -149,6 +149,7 @@ pub mod developer_webhook_service;
 pub mod device_code_service;
 pub mod dpop_jti_cache;
 pub mod durable_operation_grant_service;
+pub(crate) mod email_verification_service;
 #[allow(
     dead_code,
     reason = "Census capture ships before the family observers and admin runner"

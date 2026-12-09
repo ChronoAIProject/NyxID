@@ -819,6 +819,35 @@ Legacy first-party tokens without `sid` retain their existing compatibility beha
 
 ---
 
+#### POST /api/v1/auth/resend-verification
+
+Request a fresh password-account verification email. This public recovery route
+accepts `email` (a valid address, at most 254 characters) and optional
+`from_mobile` (boolean, default false). It is available independently of the
+registration feature flag; delivery requires the configured registration SMTP
+mode. Unknown, inactive, verified, passwordless, deleting, and ineligible accounts
+receive the same HTTP 200 response:
+
+```json
+{"message":"If this account needs verification, a new link will be sent. Check your inbox."}
+```
+
+The route consumes shared MongoDB rate windows before looking up an account:
+five attempts per source IP per fixed minute, one per normalized email address
+per fixed minute, and five per normalized email address per fixed hour. Address
+normalization trims outer whitespace and lowercases the address. The same
+budgets apply to unknown addresses; rate-limited requests return HTTP 429,
+`rate_limited` (1005), with `Retry-After`. Only hashed keys enter the rate-window
+records. Invalid email addresses return HTTP 400 validation errors.
+
+For an eligible active password account, issuance atomically replaces the hashed
+verifier and gives the new verifier a 24-hour expiry. Older links stop working;
+the new link is single-use. SMTP delivery remains asynchronous and best effort.
+A failed or lost delivery, or an expired link, can be recovered by requesting a
+new link after the rate limit permits it. Responses never disclose account
+existence, verification state, a verifier, or delivery success. Verification and
+sign-in remain separate actions.
+
 #### POST /api/v1/auth/verify-email
 
 Verify a user's email address by redeeming a one-time registration token. Newly issued tokens expire after 24 hours. Each source IP may attempt verification five times per minute. The verification link opens the frontend's `/verify-email/confirm` page. Confirming there sends the token to this endpoint. Sign-in remains a separate step using the ordinary browser or native session flow.
