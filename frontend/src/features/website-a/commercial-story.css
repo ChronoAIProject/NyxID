@@ -64,70 +64,10 @@
   color: var(--site-faint);
 }
 
-/* pricing: the basis of the 15% as three ruled columns */
-.website-a.nyx-public .st-commercial .stc-basis {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0 clamp(20px, 3vw, 40px);
-  list-style: none;
-  border-top: 1px solid var(--site-rule-strong);
-}
-.website-a.nyx-public .st-commercial .stc-basis li { padding-top: 22px; }
-.website-a.nyx-public .st-commercial .stc-basis svg { color: var(--site-violet); }
-.website-a.nyx-public .st-commercial .stc-basis h3 { margin-top: 14px; font-size: 18px; }
-.website-a.nyx-public .st-commercial .stc-basis p { margin-top: 8px; font-size: 15px; line-height: 1.55; }
+/* pricing: the three markup promises as one list beside the worked receipt */
 
-/* pricing: the payment choice as one ruled comparison that shows who pays whom */
-.website-a.nyx-public .st-commercial .stc-choice {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  border-top: 1px solid var(--site-rule-strong);
-}
-.website-a.nyx-public .st-commercial .stc-path { padding: 28px clamp(20px, 3vw, 40px) 32px 0; }
-.website-a.nyx-public .st-commercial .stc-path + .stc-path { padding-left: clamp(20px, 3vw, 40px); border-left: 1px solid var(--site-rule); }
-.website-a.nyx-public .st-commercial .stc-pill {
-  display: inline-flex;
-  align-items: center;
-  min-height: 28px;
-  padding: 3px 12px;
-  border: 1px solid var(--site-rule-strong);
-  border-radius: 999px;
-  font-size: 13px;
-  line-height: 1.4;
-  color: var(--site-body);
-}
-.website-a.nyx-public .st-commercial .stc-path h3,
-.website-a.nyx-public .st-commercial .stc-credit h3 { margin-top: 16px; }
-.website-a.nyx-public .st-commercial .stc-path p,
-.website-a.nyx-public .st-commercial .stc-credit p { margin-top: 8px; max-width: 46ch; font-size: 15.5px; line-height: 1.6; }
-.website-a.nyx-public .st-commercial .stc-flow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 24px; list-style: none; }
-.website-a.nyx-public .st-commercial .stc-flow li { display: inline-flex; align-items: center; gap: 8px; }
-.website-a.nyx-public .st-commercial .stc-flow li > span {
-  display: inline-flex;
-  align-items: center;
-  min-height: 34px;
-  padding: 6px 12px;
-  border-radius: 10px;
-  background: var(--site-recess);
-  font-size: 13.5px;
-  line-height: 1.4;
-  color: var(--site-ink);
-}
-.website-a.nyx-public .st-commercial .stc-flow svg { flex: none; color: var(--site-faint); }
-.website-a.nyx-public .st-commercial .stc-credit {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px clamp(20px, 3vw, 40px);
-  padding-top: 28px;
-  border-top: 1px solid var(--site-rule);
-}
-.website-a.nyx-public .st-commercial .stc-credit .stc-self-host { align-self: end; }
-.website-a.nyx-public .st-commercial .stc-credit .stc-self-host p { margin-top: 0; font-size: 14.5px; color: var(--site-faint); }
+.website-a.nyx-public .st-commercial .stc-basis-split .stc-receipt-basis { max-width: none; margin: 0; }
 
-/* pricing: questions beside their heading */
-.website-a.nyx-public .st-commercial .stc-faq { align-items: start; }
-.website-a.nyx-public .st-commercial .stc-faq > :first-child { position: sticky; top: 112px; }
-.website-a.nyx-public .st-commercial .stc-faq h2 + p { margin-top: 16px; }
 .website-a.nyx-public .st-commercial .stc-inline-link { color: var(--site-ink); text-decoration: underline 1px; text-underline-offset: 4px; }
 .website-a.nyx-public .st-commercial .stc-inline-link:hover { text-decoration-thickness: 2px; }
 
@@ -365,13 +305,8 @@
 
 /* ---- smaller screens: one column; reading order headline → example → explanation ---- */
 @media (max-width: 900px) {
-  .website-a.nyx-public .st-commercial :is(.stc-credit, .stc-contact-grid) { grid-template-columns: minmax(0, 1fr); }
-  .website-a.nyx-public .st-commercial :is(.stc-contact-intro, .stc-faq > :first-child) { position: static; }
-  .website-a.nyx-public .st-commercial .stc-basis { grid-template-columns: minmax(0, 1fr); }
-  .website-a.nyx-public .st-commercial .stc-basis li { padding-bottom: 22px; border-bottom: 1px solid var(--site-rule); }
-  .website-a.nyx-public .st-commercial .stc-choice { grid-template-columns: minmax(0, 1fr); }
-  .website-a.nyx-public .st-commercial .stc-path { padding-right: 0; }
-  .website-a.nyx-public .st-commercial .stc-path + .stc-path { padding-left: 0; border-top: 1px solid var(--site-rule); border-left: 0; }
+  .website-a.nyx-public .st-commercial .stc-contact-grid { grid-template-columns: minmax(0, 1fr); }
+  .website-a.nyx-public .st-commercial .stc-contact-intro { position: static; }
   .website-a.nyx-public .st-commercial .stc-count { flex-basis: 100%; margin-left: 0; }
 }
 @media (max-width: 700px) {
@@ -392,4 +327,133 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .website-a.nyx-public .st-commercial * { transition: none !important; }
+}
+
+/*
+ * Pricing: a merchant's questions, answered in the order of the 8 Dec 2026 pricing decision.
+ * Layout: one four-column grid with 48px gutters for the whole page. Every two-part row starts
+ * its second part on column 3, so the hero lead, the "Why 15%?" list and the receipt share one
+ * left edge with the third answer.
+ * Spacing: 64px on each side of every section divider, 40px from a heading to its content,
+ * 32px on each side of every divider inside the hero. Phones use 44 / 28 / 24.
+ */
+.website-a.nyx-public .st-commercial.stc-pricing { --price-gutter: 48px; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-qhero { --trail-ease: cubic-bezier(.23,1,.32,1); padding: 64px 0; }
+.website-a.nyx-public .st-commercial.stc-pricing :is(.stc-qhead, .stc-answers, .stc-offer-grid, .stc-basis-split) { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); column-gap: var(--price-gutter); align-items: start; }
+
+/* hero head: the label across the top, then the headline and the lead start on the same line */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-qhead { row-gap: 24px; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-qhead > .st-ground-label { grid-column: 1 / -1; margin: 0; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-qhead > h1 { grid-column: 1 / 3; margin: 0; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-qside { grid-column: 3 / 5; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-qside .st-lead { margin-top: 0; }
+
+/* the answers: the tool count as a wide card on columns 1-2 (with the logos it talks about), the other three stacked on columns 3-4 */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-answers { margin: 64px 0 0; padding-top: 32px; border-top: 1px solid var(--site-ink); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-question { margin: 0; font-family: var(--site-mono); font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--site-faint); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-tools-card { grid-column: 1 / 3; position: relative; isolation: isolate; overflow: hidden; display: grid; align-content: start; gap: 16px; padding: 28px; border: 1px solid var(--site-rule); border-radius: 20px; background: var(--site-surface); }
+/* a little of the page's violet glow in the card's corner */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-tools-card::before { content: ""; position: absolute; z-index: -1; right: -80px; top: -80px; width: 340px; height: 260px; background: radial-gradient(closest-side, rgba(151, 117, 250, .16), transparent); pointer-events: none; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-tools-answer { margin: 0; font-size: clamp(30px, 3vw, 44px); font-weight: 600; letter-spacing: -.04em; line-height: 1.04; color: var(--site-violet); text-wrap: balance; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-tools-logos { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 0; padding: 0; list-style: none; }
+/* brand marks are drawn for white, so their tiles stay white in both modes */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-tools-logos li { display: grid; place-items: center; width: 40px; height: 40px; border: 1px solid var(--site-rule); border-radius: 11px; background: #fff; animation: stc-logo-pop 420ms cubic-bezier(.23, 1, .32, 1) both; animation-delay: calc(var(--i) * 35ms + 420ms); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-tools-logos img { width: 20px; height: 20px; object-fit: contain; }
+@keyframes stc-logo-pop { from { opacity: 0; transform: translateY(6px) scale(.94); } }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-tools-text { margin: 0; max-width: 52ch; font-size: 15.5px; line-height: 1.55; color: var(--site-body); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-answer-stack { grid-column: 3 / 5; display: grid; margin: 0; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-answer-stack > div { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); column-gap: 24px; row-gap: 6px; padding: 20px 0; border-top: 1px solid var(--site-rule); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-answer-stack > div:first-child { padding-top: 0; border-top: 0; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-answer-stack dt { grid-column: 1 / -1; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-answer-stack dd { margin: 0; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-answer-stack .stc-answer { font-size: 26px; font-weight: 600; letter-spacing: -.035em; line-height: 1.1; color: var(--site-ink); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-answer-stack .stc-answer-text { font-size: 15px; line-height: 1.55; color: var(--site-body); }
+
+/* "What's included": the offer, four across on the page's grid; a short rule over each point instead of boxes */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-offer-grid { row-gap: 40px; margin: 0; padding: 0; list-style: none; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-offer-grid li { display: grid; align-content: start; gap: 10px; padding-top: 20px; border-top: 1px solid var(--site-rule); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-offer-icon { display: grid; place-items: center; width: 36px; height: 36px; margin-bottom: 6px; border-radius: 10px; background: var(--site-soft); color: var(--site-violet); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-offer-grid h3 { font-size: 17px; font-weight: 600; letter-spacing: -.02em; line-height: 1.3; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-offer-grid p { margin: 0; font-size: 15px; line-height: 1.55; color: var(--site-body); }
+/* under the rule, one sentence ties the 15% to the offer above rather than listing it again */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-basis-why { max-width: 52ch; margin: 16px 0 0; font-size: 16px; line-height: 1.6; color: var(--site-body); }
+
+/* every section heading the same way: the heading, then its content 40px below */
+.website-a.nyx-public .st-commercial.stc-pricing .st-section-head { display: block; margin-bottom: 40px; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-basis-split { row-gap: 40px; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-basis-copy { grid-column: 1 / 3; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-basis-copy > .st-lead { margin: 0; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-basis-split > figure { grid-column: 3 / 5; }
+
+/* the calculator under the rule: usage on a slider, Singapore GST on a switch; the receipt beside it follows */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc { margin-top: 40px; padding-top: 32px; border-top: 1px solid var(--site-rule); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc .st-ground-label { margin: 0 0 20px; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-row { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-row label { font-size: 15px; color: var(--site-body); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-row output { font-family: var(--site-mono); font-size: 28px; font-variant-numeric: tabular-nums; letter-spacing: -.02em; color: var(--site-ink); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-range { -webkit-appearance: none; appearance: none; display: block; width: 100%; height: 24px; margin: 14px 0 0; background: transparent; cursor: pointer; touch-action: pan-y; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-range:focus-visible { outline: none; }
+/* each browser's track and thumb need their own rule: one unknown pseudo-element would void a shared one */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-range::-webkit-slider-runnable-track { height: 4px; border-radius: 99px; background: linear-gradient(to right, var(--site-violet) var(--fill), var(--site-rule-strong) var(--fill)); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-range::-moz-range-track { height: 4px; border-radius: 99px; background: linear-gradient(to right, var(--site-violet) var(--fill), var(--site-rule-strong) var(--fill)); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-range::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; box-sizing: border-box; width: 20px; height: 20px; margin-top: -8px; border: 2px solid var(--site-violet); border-radius: 50%; background: var(--site-surface); box-shadow: 0 1px 3px rgba(23, 23, 26, .2); transition: transform 160ms cubic-bezier(.23, 1, .32, 1), box-shadow 160ms ease; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-range::-moz-range-thumb { box-sizing: border-box; width: 20px; height: 20px; border: 2px solid var(--site-violet); border-radius: 50%; background: var(--site-surface); box-shadow: 0 1px 3px rgba(23, 23, 26, .2); transition: transform 160ms cubic-bezier(.23, 1, .32, 1), box-shadow 160ms ease; }
+/* the thumb grows a little while held, so the drag feels picked up */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-range:active::-webkit-slider-thumb { transform: scale(1.15); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-range:active::-moz-range-thumb { transform: scale(1.15); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-range:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px color-mix(in srgb, var(--site-violet) 28%, transparent); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-range:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 4px color-mix(in srgb, var(--site-violet) 28%, transparent); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-scale { display: flex; justify-content: space-between; margin-top: 6px; font-family: var(--site-mono); font-size: 11.5px; color: var(--site-faint); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-switch { position: relative; display: flex; align-items: center; gap: 12px; margin-top: 24px; font-size: 15px; line-height: 1.4; color: var(--site-ink); cursor: pointer; }
+/* the real checkbox stays in place for keyboards and screen readers; the track is its picture */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-switch input { position: absolute; width: 1px; height: 1px; margin: 0; opacity: 0; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-switch-track { position: relative; flex: none; width: 36px; height: 20px; border-radius: 99px; background: var(--site-rule-strong); transition: background-color 200ms ease; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-switch-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(23, 23, 26, .25); transition: transform 200ms cubic-bezier(.23, 1, .32, 1); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-switch input:checked + .stc-switch-track { background: var(--site-violet); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-switch input:checked + .stc-switch-track::after { transform: translateX(16px); }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-calc-switch input:focus-visible + .stc-switch-track { outline: 2px solid var(--site-violet); outline-offset: 2px; }
+/* the two GST lines ease in when the switch turns on; the numbers themselves change instantly while dragging */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-lines .is-gst { transition: opacity 200ms ease-out, transform 200ms cubic-bezier(.23, 1, .32, 1); }
+@starting-style {
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-lines .is-gst { opacity: 0; transform: translateY(-4px); }
+}
+/* questions: heading on columns 1-2, the list on columns 3-4 */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-faq > .st-wrap { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); column-gap: var(--price-gutter); align-items: start; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-faq .st-section-head { grid-column: 1 / 3; margin: 0; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-faq .stc-faq-list { grid-column: 3 / 5; }
+/* the receipt's dashed rule runs the full width of the receipt, like its rows */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-ticket-head { max-width: none; }
+/* the questions list's last line is the divider before the closing line, so the closing line draws none of its own */
+.website-a.nyx-public .st-commercial.stc-pricing .st-next { padding-top: 0; }
+.website-a.nyx-public .st-commercial.stc-pricing .st-next-inner { padding-top: 0; border-top: 0; }
+
+@media (max-width: 960px) {
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-offer-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 900px) {
+  .website-a.nyx-public .st-commercial.stc-pricing :is(.stc-qhead, .stc-answers, .stc-basis-split) { grid-template-columns: minmax(0, 1fr); }
+  /* named one by one so each matches the specificity of the desktop rule it replaces */
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-qhead > h1 { grid-column: 1 / -1; }
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-qside { grid-column: 1 / -1; }
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-basis-copy { grid-column: 1 / -1; }
+  .website-a.nyx-public .st-commercial.stc-pricing :is(.stc-tools-card, .stc-answer-stack) { grid-column: 1 / -1; }
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-answers { row-gap: 28px; }
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-faq > .st-wrap { display: block; }
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-faq .st-section-head { margin-bottom: 40px; }
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-basis-split > figure { grid-column: 1 / -1; }
+}
+@media (max-width: 700px) {
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-qhero { padding: 36px 0 44px; }
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-qhead { row-gap: 20px; }
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-answers { margin-top: 40px; padding-top: 24px; }
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-tools-card { padding: 22px; }
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-answer-stack > div { grid-template-columns: minmax(0, 1fr); }
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-offer-grid { grid-template-columns: minmax(0, 1fr); row-gap: 28px; }
+  .website-a.nyx-public .st-commercial.stc-pricing .st-section-head,
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-faq .st-section-head { margin-bottom: 28px; }
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-basis-split { row-gap: 28px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .website-a.nyx-public .st-commercial .stc-qhero .st-rise { animation-name: st-vault-show; }
+  .website-a.nyx-public .st-commercial.stc-pricing .stc-tools-logos li { animation: none; }
 }

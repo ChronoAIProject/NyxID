@@ -66,7 +66,7 @@ export const titles: Record<string, string> = {
   "/how-it-works": "How NyxID connects AI to your world, safely.",
   "/security": "Your passwords never reach the AI.",
   "/agents": "Already use an AI agent? Plug it into NyxID.",
-  "/pricing": "Pay as you go. 15% markup.",
+  "/pricing": "Pay as you go. No subscription.",
   "/integrations": "Connect the tools you already use.",
   "/blog": "Guides, stories & updates",
   "/contact": "Talk to us",
@@ -94,7 +94,7 @@ export const descriptions: Record<string, string> = {
   "/agents":
     "Claude, ChatGPT, Cursor, Codex or your own script: point it at NyxID and it gets scoped access to your services, AI models and machines, without ever holding a password. NyxID is open source: self-host it, or use ours.",
   "/pricing":
-    "Services we pay for on your behalf include a 15% markup. Bring your own provider account and pay no platform fee.",
+    "One prepaid balance for the models, SMS, calls and machines we supply. Connect your own accounts for everything else. No monthly fee.",
   "/integrations":
     "Connect apps, AI providers and voice services with your own accounts or credentials.",
   "/blog": "Practical ideas for putting AI to work, safely.",
