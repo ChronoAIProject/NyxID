@@ -1612,11 +1612,33 @@ binary, restarts the node service and rolls back if it fails to reconnect within
 180 seconds. Existing native nodes can install it with
 `nyxid node machine-updater install` (use `--profile`, `--config` or `--system`
 for a named profile, custom config directory or separated VM). Run as the node
-supervisor user. Managed browser policy installation still requires administrator
-access; its native host remains a framing-only bridge compatible across these
-updates. A supervisor-owned package hash refreshes only the force-installed
-extension cache on browser startup, preserving the profile and cookies even when
-a signed package is refreshed without changing its extension version.
+supervisor user. On a separated Linux VM (`--separate-users`), when an activated
+update pins a different extension ID or signed package hash than the installed
+managed policy, the privileged updater stops the node service, clears previous
+managed extension registrations from Chromium's Preferences and Secure
+Preferences as the browser user, re-runs managed browser installation for the
+new binary (preserving the existing update port, browser path, ACLs and profile
+settings), and restarts the node service; rollback restores the previous
+binary's browser installation the same way. If a root supervisor starts with
+out-of-date managed policies (for example on a transition from an earlier
+controller), it reconciles them before launching Chromium. If that repair
+fails, the supervisor does not retry it until it restarts, and an extension ID
+mismatch is reported as on unprivileged installs.
+
+On unprivileged native installs (single-user Linux and macOS), the updater
+cannot write root-owned managed policies. If an update changes the pinned
+extension ID, the node refuses secure browser and saved-login requests fast with
+`12413` (`reason: "browser_policy_extension_mismatch"`), publishes
+`browser_policy_mismatch` in `MachineProfile`, logs a warning, and reports the
+mismatch in `nyxid node machine status`; each includes the exact setup rerun
+command for that install (including `--profile` and `--separate-users` when they
+apply, and the updater-managed active binary when present). Rerunning setup
+reuses the saved node identity, preserves the existing update port, browser path
+and computer mode, reinstalls the managed policies for the active binary and
+restarts the daemon. A supervisor-owned package hash and extension ID marker
+refresh only the managed NyxID extension registrations on browser startup,
+clearing previous NyxID filler extension IDs while preserving unrelated
+extensions, profiles and cookies.
 
 Existing official-container identity volumes automatically adopt the separate
 `devbrowser` identity. On a separated Linux VM, rerun `nyxid node setup --machine
@@ -1831,23 +1853,29 @@ asynchronous work. Its native messaging port keeps the worker alive; disconnects
 reconnect with 500 ms–4 s backoff without replaying a lost action. Only an inbound
 native-host message resets the backoff: sending hello can precede an asynchronous
 connection failure. Extension update
-metadata uses the signed manifest's version. When the package hash changes, an
-installed file differs from the embedded extension package, or an installed
-package is missing, a helper running as the browser user repairs only
-that managed extension's registration in Preferences and Secure Preferences and
-removes its installed files before Chromium starts. Deleting files alone is
-insufficient: Chromium retains the policy-installed registration and does not
-reinstall the same version. Cookie stores, website storage and unrelated settings
-are preserved. This also repairs profiles damaged by 0.41.0 on their first launch.
+metadata uses the signed manifest's version. When the package hash or pinned
+extension ID changes, an installed file differs from the embedded extension
+package, or an installed package is missing, a helper running as the browser
+user clears managed NyxID extension registrations (including any previous NyxID
+filler extension ID) in Preferences and Secure Preferences and removes their
+installed files before Chromium starts. Deleting files alone is insufficient:
+Chromium retains the policy-installed registration and does not reinstall the
+same version. Cookie stores, website storage, unrelated extensions and unrelated
+settings are preserved.
 
 The supervisor waits 12 seconds for the extension handshake per attempt and gives
 a still-running browser another five seconds to reconnect before one automatic
 repair/relaunch. Ordinary native-host reconnections preserve Chromium and its tabs.
-Persistent failure returns 12413 with
-specific extension recovery guidance; diagnostics contain fixed metadata only.
+When installed managed browser policies or the native-messaging host manifest
+name a different extension ID than the running binary's pin, the supervisor
+fails secure browser operations immediately with 12413 (`reason:
+"browser_policy_extension_mismatch"`) and the exact setup command rather than
+waiting on a failing handshake; persistent generic handshake failure returns
+12413 with extension recovery guidance. Diagnostics contain fixed metadata only.
 A process lock prevents a second supervisor from replacing the live socket.
 `nyxid node machine status` reads the daemon's cached capabilities (with observation
-time) and checks OS file access; it never starts Chromium/cua or binds sockets.
+time), checks installed managed browser policy pins read-only and checks OS file
+access; it never starts Chromium/cua or binds sockets.
 
 Machine-tool search shares service-tool word matching and ranks complete matches
 first. Unsupported computer calls (12416) include a bounded `computer_tools` list
