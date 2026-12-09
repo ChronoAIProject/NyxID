@@ -20,6 +20,8 @@ mod echo;
 pub mod execution;
 pub mod grok;
 pub mod grok_runtime;
+#[cfg(test)]
+mod hangup_session_tests;
 mod link_handles;
 pub(crate) mod links;
 pub mod openai;
