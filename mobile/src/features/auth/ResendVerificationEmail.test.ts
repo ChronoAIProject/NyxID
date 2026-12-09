@@ -52,6 +52,10 @@ function setup(email = "person@example.test", settings = false) {
     hold: (promise: Promise<void>) => {
       pending = promise;
     },
+    setEmail: (value: string) => {
+      email = value;
+      h.render();
+    },
     replace: () => {
       epoch++;
     },
@@ -137,4 +141,51 @@ test("unmount aborts the public recovery request", async () => {
   e.h.unmount();
   assert.equal(e.calls[0]!.options.signal.aborted, true);
   gate.resolve();
+});
+
+for (const restore of [false, true])
+  for (const failed of [false, true])
+    test(`recipient changes suppress a late ${failed ? "error" : "response"}${restore ? " even after changing back" : ""}`, async (t) => {
+      const e = setup("before@example.test");
+      t.after(e.h.unmount);
+      const gate = deferred<void>();
+      e.hold(gate.promise);
+      if (failed)
+        e.fail(
+          new ApiError({
+            statusCode: 429,
+            errorCode: 1005,
+            errorKey: "rate_limited",
+            message: "Please wait",
+          }),
+        );
+      e.button().props.onPress();
+      await e.h.settle();
+      e.setEmail("after@example.test");
+      if (restore) e.setEmail("before@example.test");
+      gate.resolve();
+      await e.h.settle();
+      assert.equal(e.feedback(), undefined);
+      assert.equal(e.button().props.disabled, false);
+      e.fail(undefined);
+      e.button().props.onPress();
+      await e.h.settle();
+      assert.equal(e.calls.length, 2);
+      assert.equal(
+        e.calls[1]!.options.body.email,
+        restore ? "before@example.test" : "after@example.test",
+      );
+      assert.match(e.feedback(), /Check your inbox/);
+    });
+
+test("changing the recipient clears completed feedback without restoring it on a change back", async (t) => {
+  const e = setup("before@example.test");
+  t.after(e.h.unmount);
+  e.button().props.onPress();
+  await e.h.settle();
+  assert.match(e.feedback(), /Check your inbox/);
+  e.setEmail("after@example.test");
+  assert.equal(e.feedback(), undefined);
+  e.setEmail("before@example.test");
+  assert.equal(e.feedback(), undefined);
 });

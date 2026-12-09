@@ -24,24 +24,46 @@ export function ResendVerificationEmail({
 }) {
   useAppLanguage();
   const { isConnected } = useNetworkStatus();
+  const normalizedEmail = email.trim().toLowerCase();
+  const recipient = useRef({ email: normalizedEmail, version: 0 });
+  if (recipient.current.email !== normalizedEmail) {
+    recipient.current = {
+      email: normalizedEmail,
+      version: recipient.current.version + 1,
+    };
+  }
+  const recipientVersion = recipient.current.version;
   const active = useRef<AbortController | null>(null);
   const [pending, setPending] = useState(false);
   const [feedback, setFeedback] = useState<{
     message: string;
     error: boolean;
+    recipientVersion: number;
   }>();
   useEffect(() => () => active.current?.abort(), []);
 
   async function resend() {
-    if (disabled || !isConnected || active.current) return;
+    if (
+      disabled ||
+      !isConnected ||
+      active.current ||
+      recipientVersion !== recipient.current.version
+    )
+      return;
     if (!verificationEmailSchema.safeParse(email).success) {
-      setFeedback({ message: "Enter a valid email address.", error: true });
+      setFeedback({
+        message: "Enter a valid email address.",
+        error: true,
+        recipientVersion,
+      });
       return;
     }
     const controller = new AbortController();
     const epoch = getAuthEpoch();
     const current = () =>
-      !controller.signal.aborted && epoch === getAuthEpoch();
+      !controller.signal.aborted &&
+      epoch === getAuthEpoch() &&
+      recipientVersion === recipient.current.version;
     active.current = controller;
     setPending(true);
     setFeedback(undefined);
@@ -53,6 +75,7 @@ export function ResendVerificationEmail({
       );
       if (current())
         setFeedback({
+          recipientVersion,
           message:
             "If this account needs verification, a new link will be sent. Check your inbox.",
           error: false,
@@ -60,6 +83,7 @@ export function ResendVerificationEmail({
     } catch (error) {
       if (current())
         setFeedback({
+          recipientVersion,
           message:
             isApiError(error) && error.statusCode === 429
               ? "Please wait before requesting another verification email."
@@ -77,6 +101,8 @@ export function ResendVerificationEmail({
     disabled: disabled || pending || !isConnected,
     onPress: () => void resend(),
   };
+  const currentFeedback =
+    feedback?.recipientVersion === recipientVersion ? feedback : undefined;
   return (
     <>
       {settings ? (
@@ -84,10 +110,10 @@ export function ResendVerificationEmail({
       ) : (
         <PrimaryButton {...props} kind="ghost" />
       )}
-      {feedback && (
+      {currentFeedback && (
         <Notice
-          tone={feedback.error ? "error" : "info"}
-          message={translateApp(feedback.message)}
+          tone={currentFeedback.error ? "error" : "info"}
+          message={translateApp(currentFeedback.message)}
         />
       )}
     </>
