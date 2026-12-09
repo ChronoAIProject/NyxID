@@ -16,7 +16,7 @@ start Docker, and run from the repository root:
 # Service-pool HTTP, billing, inspection, assistant-policy and AI routes.
 python3 scripts/backend-tests.py --tier pool
 
-# Complete startup/index-upgrade/concurrency tests and scoped-schema parity.
+# Startup signals/migration restarts, index upgrades/races and scoped index checks.
 python3 scripts/backend-tests.py --tier schema
 
 # Representative export volume and indexed query-plan assertions.
@@ -139,16 +139,24 @@ scoped helper composes the same production functions in `backend/src/db/schema.r
 | Feature flags, coordination and service concurrency | Live policy, fences and concurrency admission |
 
 The NyxAgent authority helper excludes recursive channel/media/voice initialization;
-the full initializer still includes it. Billing retains the complete extracted
-financial domain rather than selecting only successful test paths. Fresh fixture
-databases are preserved inside scenario loops; their mutable data is never shared
+the full initializer still includes it. Extracting authority indexes places seven
+message/agent authority indexes before the channel/group initializers; their
+collection definitions and options are shared, but this internal NyxAgent order
+is not preserved. The domain calls in `db.rs` retain their production order.
+Billing retains the complete extracted financial domain rather than selecting
+only successful test paths. Fresh fixture databases are preserved inside scenario loops; their mutable data is never shared
 across concurrent tests or Tokio runtimes.
 
-`db::schema::tests` compares each scoped index against full production startup,
-including key order and all options, checks idempotence and excludes unrelated
-domains. It exercises real E11000 partial uniqueness for user email, active service
-slugs and pending approvals, an eight-way pool unique-key race, transaction abort,
-TTL definitions and fixture isolation. Existing startup, migration/index upgrade
+`db::schema::tests` checks in one direction that each scoped index exists in full
+production startup with identical key order and options. It also checks
+idempotence and excludes unrelated domains. It does not require every production
+index on a scoped collection: other domains add indexes there, such as
+`shared_pool_scope` from shared-agent execution or the usage-rollup indexes on
+`audit_log` and `assistant_conversations`. A new fixture execution path must
+explicitly include and validate those domain dependencies; this check alone does
+not establish their coverage. It exercises real E11000 partial uniqueness for
+user email, active service slugs and pending approvals, an eight-way pool
+unique-key race, transaction abort, TTL definitions and fixture isolation. Existing startup, migration/index upgrade
 and concurrent startup tests retain full initialization.
 
 ## CI depth and infrastructure failures
@@ -166,13 +174,29 @@ measurement and retains evidence for 30 days. Run it before releases that change
 fixture initialization, domain index dependencies or database lifecycle behavior.
 It does not replace or weaken the regular correctness or coverage gate.
 
-`ci_resources.py --mongodb` checks the dedicated Docker database before launching
-and throughout billing smoke, ordinary and coverage execution. If Docker probes
-fail, the replica loses primary status or the container exits, it stops the whole
-test process group and returns infrastructure code 125, even if a TERM handler
-exits zero. JUnit from earlier runs is removed before database startup, and jobs
-that never executed cannot stage it. Raw logs remain diagnostic evidence; absent
+`ci_resources.py --mongodb` checks the dedicated Docker database before launching,
+every 15 seconds during billing smoke, ordinary and coverage execution, and once
+after the child exits. Each check allows three consecutive probe failures with
+one second between attempts; a successful retry clears the incident. This also
+applies to preflight and the final check, so a single slow `mongosh` start cannot
+turn a green shard into infrastructure exit 125. Each Docker subprocess has a
+five-second timeout, bounding one complete check to at most 32 seconds of probe
+and retry waits. Periodic and final checks are serialized. A Docker-confirmed
+exited or OOM-killed container fails immediately without retries. Persistent
+probe/primary failures or a confirmed exit stop the whole test process group and
+return infrastructure code 125, even if a TERM handler exits zero. JUnit from
+earlier runs is removed before database startup, and jobs that never executed cannot stage it. Raw logs remain diagnostic evidence; absent
 or incomplete execution is never reported as a passing suite.
+
+For the first `dev` push that introduces this wrapper, a maintainer observes the
+full `CI` run: inspect `Backend Test`, all backend coverage shards and report
+staging, then the full identity/coverage summary. Download resource JSONL,
+MongoDB logs/terminal state and fresh JUnit before retrying any failed job.
+Distinguish dependency exit 125 from an assertion failure and record whether the
+probe exhausted its three attempts. If the new wrapper or fixture causes a
+repeatable failure, revert its introducing merge through the normal reviewed
+`dev` PR path and rerun the full gate. The fast PR checks do not constitute this
+first full execution; keep it as an explicit merge/release acceptance step.
 
 An OOMKilled container is evidence about that container. VM/global OOM requires VM
 kernel evidence. Disk-full and FD pressure are different conditions; absent errno

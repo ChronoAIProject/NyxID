@@ -5,12 +5,21 @@ import resource
 import re
 import sys
 import subprocess
+import threading
+from time import sleep
 
 from ci_resources import command_output, read_optional, snapshot
 
 
 CONTAINER = "nyxid-test-mongodb"
 PROBE_TIMEOUT = 5
+CHECK_ATTEMPTS = 3
+RETRY_DELAY = 1
+HEALTH_INTERVAL = 15
+
+
+class MongoContainerExited(RuntimeError):
+    """Docker confirmed the container stopped; retrying cannot make it healthy."""
 
 
 def docker_output(*arguments):
@@ -29,16 +38,38 @@ class MongoTestRuntime:
     def __init__(self, container=CONTAINER, port=27017):
         self.container = container
         self.port = port
+        # The periodic monitor and final check can overlap at process exit.
+        # Serialize complete checks so they never launch competing mongosh probes.
+        self._check_lock = threading.Lock()
 
     def check(self):
+        # Require consecutive failures within this bounded check. A successful
+        # retry clears the incident, including the final check of a green shard.
+        with self._check_lock:
+            for attempt in range(CHECK_ATTEMPTS):
+                try:
+                    self._check_once()
+                    return
+                except MongoContainerExited:
+                    raise
+                except RuntimeError as error:
+                    if attempt + 1 == CHECK_ATTEMPTS:
+                        raise RuntimeError(
+                            f"test MongoDB unavailable after {CHECK_ATTEMPTS} consecutive probes: {error}"
+                        ) from error
+                    sleep(RETRY_DELAY)
+
+    def _check_once(self):
         try:
             state = json.loads(docker_output("inspect", self.container, "--format", "{{json .State}}"))
         except (ValueError, TypeError) as error:
             raise RuntimeError("test MongoDB container state is invalid") from error
-        if not isinstance(state, dict) or not state.get("Running"):
-            oom = state.get("OOMKilled") if isinstance(state, dict) else None
-            code = state.get("ExitCode") if isinstance(state, dict) else None
-            raise RuntimeError(f"test MongoDB exited: oom_killed={oom}, exit_code={code}")
+        if not isinstance(state, dict) or not isinstance(state.get("Running"), bool):
+            raise RuntimeError("test MongoDB container state is invalid")
+        if not state["Running"]:
+            raise MongoContainerExited(
+                f"test MongoDB exited: oom_killed={state.get('OOMKilled')}, exit_code={state.get('ExitCode')}"
+            )
         result = docker_output(
             "exec", self.container, "mongosh", "--port", str(self.port), "--quiet", "--eval",
             'const h=db.adminCommand({hello:1}); '

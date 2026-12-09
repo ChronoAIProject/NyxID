@@ -66,6 +66,9 @@ async fn service_pool_schema_matches_production_indexes_and_excludes_unrelated_d
         scoped_count * 100 <= full_count * 30,
         "scoped indexes {scoped_count}, production indexes {full_count}: require >=70% reduction"
     );
+    // One-directional dependency check: every installed scoped index must match
+    // production. Other domains can add indexes to the same collections; their
+    // presence in production does not opt those execution paths into this fixture.
     for (collection, indexes) in &before {
         let actual = &after[collection];
         assert_eq!(indexes.len(), actual.len(), "idempotence: {collection}");

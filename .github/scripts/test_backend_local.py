@@ -159,6 +159,11 @@ class BackendLocalLifecycleTests(unittest.TestCase):
         args = local.arguments(["--container", "borrowed", "--port", "29401"])
         self.assertEqual(args.port, 29401)
 
+    def test_schema_selection_includes_restart_at_every_write_migrations(self):
+        self.assertIn("test(db::startup_migration_tests::)", local.FILTERS["schema"])
+        for domain in ("db::tests::", "db::index_tests::", "db::schema::tests::", "startup_signal_tests::"):
+            self.assertIn(f"test({domain})", local.FILTERS["schema"])
+
     def test_docker_published_listening_and_advertised_ports_agree(self):
         with patch.object(local, "checked") as checked:
             local.start_database("owned", 29401, "mongo-pinned")

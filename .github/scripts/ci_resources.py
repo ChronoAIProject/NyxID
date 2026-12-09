@@ -281,7 +281,7 @@ def main():
         parser.error("use an alphanumeric phase label and a command")
     health_check = None
     if args.mongodb:
-        from mongodb_test_runtime import MongoTestRuntime
+        from mongodb_test_runtime import HEALTH_INTERVAL, MongoTestRuntime
         try:
             port = int(os.environ.get("NYXID_TEST_MONGODB_PORT", "27017"))
             if not 1 <= port <= 65535:
@@ -294,7 +294,8 @@ def main():
         )
         print("[test-mongodb] " + json.dumps(runtime.preflight()), flush=True)
         health_check = runtime.check
-    return run(args.label, args.command, health_check=health_check)
+    return run(args.label, args.command, health_check=health_check,
+               health_interval=HEALTH_INTERVAL if args.mongodb else 5)
 
 
 if __name__ == "__main__":
