@@ -3,6 +3,94 @@ use std::collections::VecDeque;
 use base64::{Engine, engine::general_purpose};
 use zeroize::Zeroizing;
 
+/// Choose the byte length (relative to `start`) for a UTF-8 text page in `bytes`.
+///
+/// Callers must populate `bytes` with at least 3 bytes of lookahead past
+/// `start + limit` (and at least 4 bytes from `start` when `0 < limit < 4`)
+/// whenever more source bytes already exist.
+///
+/// - If the raw page `[start..start + raw_len]` ends inside a multi-byte UTF-8
+///   character (or a multi-byte maximal ill-formed prefix whose remaining bytes
+///   follow in the source), back off to its leading byte (at most 3 bytes) when
+///   that leaves at least one byte.
+/// - If backing off would leave zero bytes because `limit` is smaller than the
+///   single valid UTF-8 character at `start` (e.g. `limit` is 1..=3 for a 2..=4
+///   byte character), consume that complete single character so paging makes
+///   progress without corrupting valid UTF-8.
+/// - If `stream_open` is true and `bytes` ends at the live tail of an unfinished
+///   stream with an incomplete valid UTF-8 prefix, back off (even to 0) so the
+///   in-flight bytes stay buffered until they complete or the stream closes.
+/// - Genuinely invalid UTF-8 bytes keep normal lossy decoding behavior and are
+///   never expanded past `limit`.
+pub fn utf8_page_len(bytes: &[u8], start: usize, limit: usize, stream_open: bool) -> usize {
+    let available = bytes.len().saturating_sub(start);
+    if limit == 0 || available == 0 {
+        return 0;
+    }
+    let raw_len = limit.min(available);
+    let window = &bytes[start..start + raw_len];
+
+    let mut cont = 0;
+    while cont < raw_len && cont < 3 && (window[raw_len - 1 - cont] & 0xC0) == 0x80 {
+        cont += 1;
+    }
+    if cont == raw_len || cont == 3 {
+        return raw_len;
+    }
+
+    let lead_pos = raw_len - 1 - cont;
+    let tail = &window[lead_pos..raw_len];
+    match std::str::from_utf8(tail) {
+        Ok(_) => return raw_len,
+        Err(err) if err.error_len().is_some() => return raw_len,
+        Err(_) => {}
+    }
+
+    let remaining_after_raw = available - raw_len;
+    if remaining_after_raw == 0 {
+        return if stream_open { lead_pos } else { raw_len };
+    }
+
+    let candidate_len = (available - lead_pos).min(4);
+    let candidate = &bytes[start + lead_pos..start + lead_pos + candidate_len];
+    match std::str::from_utf8(candidate) {
+        Ok(text) => {
+            if lead_pos > 0 {
+                lead_pos
+            } else {
+                text.chars().next().map_or(raw_len, char::len_utf8)
+            }
+        }
+        Err(err) if err.valid_up_to() > 0 => {
+            if lead_pos > 0 {
+                lead_pos
+            } else {
+                let valid = &candidate[..err.valid_up_to()];
+                std::str::from_utf8(valid)
+                    .ok()
+                    .and_then(|text| text.chars().next())
+                    .map_or(raw_len, char::len_utf8)
+            }
+        }
+        Err(err) => match err.error_len() {
+            None => {
+                if stream_open || lead_pos > 0 {
+                    lead_pos
+                } else {
+                    raw_len
+                }
+            }
+            Some(err_len) => {
+                if lead_pos > 0 && err_len > tail.len() {
+                    lead_pos
+                } else {
+                    raw_len
+                }
+            }
+        },
+    }
+}
+
 /// Bounded output with absolute offsets, including bytes lost to truncation.
 pub struct OutputRing {
     head: Vec<u8>,
@@ -75,20 +163,53 @@ impl OutputRing {
         } else {
             self.head.len()
         };
-        let head_end = requested_head.min(safe_head);
+        let head_cap = requested_head.min(safe_head);
+        let head_end = {
+            let len = utf8_page_len(&self.head, 0, head_cap, self.end > self.head.len() as u64);
+            if len > head_cap { 0 } else { len }
+        };
         let mut output = redactor.redact_window(&self.head, 0, head_end);
-        if head_end < requested_head {
+        if safe_head < requested_head {
             output.extend_from_slice(b"[redacted]");
         }
         output.extend_from_slice(b"\n[truncated]\n");
         let tail_limit = limit.saturating_sub(requested_head);
-        let (_, tail, _) = self.read_redacted(
-            self.end.saturating_sub(tail_limit as u64),
-            tail_limit,
-            redactor,
-        );
+        let raw_tail_start = self.end.saturating_sub(tail_limit as u64);
+        let tail_start = self.align_tail_start(raw_tail_start);
+        let adjusted_tail_limit = self.end.saturating_sub(tail_start) as usize;
+        let (_, tail, _) = self.read_redacted(tail_start, adjusted_tail_limit, redactor);
         output.extend(tail);
         (output, true)
+    }
+
+    fn align_tail_start(&self, raw_start: u64) -> u64 {
+        let ring_start = self.end.saturating_sub(self.bytes.len() as u64);
+        let pos = raw_start.max(ring_start).min(self.end);
+        let idx = (pos - ring_start) as usize;
+        if idx == 0 || idx >= self.bytes.len() || (self.bytes[idx] & 0xC0) != 0x80 {
+            return pos;
+        }
+        for back in 1..=3.min(idx) {
+            let lead = idx - back;
+            if (self.bytes[lead] & 0xC0) != 0x80 {
+                let len = (self.bytes.len() - lead).min(4);
+                let mut candidate = [0u8; 4];
+                for (slot, byte) in candidate[..len].iter_mut().enumerate() {
+                    *byte = self.bytes[lead + slot];
+                }
+                let valid_prefix = match std::str::from_utf8(&candidate[..len]) {
+                    Ok(text) => text,
+                    Err(err) => std::str::from_utf8(&candidate[..err.valid_up_to()]).unwrap_or(""),
+                };
+                if let Some(char_len) = valid_prefix.chars().next().map(char::len_utf8)
+                    && lead + char_len > idx
+                {
+                    return ring_start + (lead + char_len) as u64;
+                }
+                break;
+            }
+        }
+        pos
     }
 
     pub fn read(&self, offset: u64, limit: usize) -> (u64, Vec<u8>, bool) {
@@ -105,19 +226,36 @@ impl OutputRing {
     }
 
     /// Re-apply the live scrub registry, including patterns registered after
-    /// the output was captured. Read context around both pagination boundaries.
+    /// the output was captured. Read context around both pagination boundaries
+    /// and align the page end to a UTF-8 character boundary.
     pub fn read_redacted(
         &self,
         offset: u64,
         limit: usize,
         redactor: &Redactor,
     ) -> (u64, Vec<u8>, bool) {
+        self.read_redacted_text(offset, limit, false, redactor)
+    }
+
+    /// Like `read_redacted`, with `stream_open` indicating that the backing
+    /// process is still running so an incomplete UTF-8 prefix at the live ring
+    /// tail should wait for its remaining bytes or stream EOF.
+    pub fn read_redacted_text(
+        &self,
+        offset: u64,
+        limit: usize,
+        stream_open: bool,
+        redactor: &Redactor,
+    ) -> (u64, Vec<u8>, bool) {
         let start = self.end.saturating_sub(self.bytes.len() as u64);
         let offset = offset.max(start).min(self.end);
-        let end = offset.saturating_add(limit as u64).min(self.end);
+        if limit == 0 || offset == self.end {
+            return (offset, Vec::new(), start > 0);
+        }
+        let max_end = offset.saturating_add(limit.max(4) as u64).min(self.end);
         let padding = redactor.max_pattern_bytes() as u64;
         let context_start = offset.saturating_sub(padding).max(start);
-        let context_end = end.saturating_add(padding).min(self.end);
+        let context_end = max_end.saturating_add(padding.max(3)).min(self.end);
         let bytes = Zeroizing::new(
             self.bytes
                 .iter()
@@ -126,6 +264,10 @@ impl OutputRing {
                 .copied()
                 .collect::<Vec<_>>(),
         );
+        let skip = (offset - context_start) as usize;
+        let at_ring_tail = context_end == self.end;
+        let page_len = utf8_page_len(&bytes, skip, limit, stream_open && at_ring_tail);
+        let end = offset + page_len as u64;
         // A discarded prefix can contain the beginning of a newly registered
         // secret. Hide the uncertain boundary rather than expose its suffix.
         let uncertain_end = if start > 0 {
@@ -370,5 +512,147 @@ mod tests {
             assert_eq!(redactor.redact(&value), "[redacted]");
         }
         assert_eq!(redactor.redact("ordinary output"), "ordinary output");
+    }
+
+    #[test]
+    fn utf8_page_len_keeps_multibyte_chars_intact_across_limits_and_preserves_invalid_bytes() {
+        // Every 2-, 3-, and 4-byte UTF-8 character across every small and normal limit.
+        let sample = "aé中🌿b班c";
+        for limit in 1..=sample.len() + 2 {
+            let mut offset = 0usize;
+            let mut joined = String::new();
+            let mut pages = 0;
+            while offset < sample.len() {
+                let len = utf8_page_len(sample.as_bytes(), offset, limit, false);
+                assert!(len > 0, "limit={limit} offset={offset} stalled");
+                let page = sample
+                    .get(offset..offset + len)
+                    .expect("valid UTF-8 char boundary");
+                if limit >= 4 {
+                    assert!(len <= limit, "limit={limit} offset={offset} len={len}");
+                } else {
+                    assert!(
+                        len <= limit || page.chars().count() == 1,
+                        "limit={limit} offset={offset} len={len} page={page:?}"
+                    );
+                }
+                joined.push_str(page);
+                offset += len;
+                pages += 1;
+                assert!(pages <= sample.len() + 1);
+            }
+            assert_eq!(joined, sample, "limit={limit}");
+            assert_eq!(offset, sample.len(), "limit={limit}");
+        }
+
+        // Genuinely invalid UTF-8 preserves whole-buffer lossy decoding and never
+        // turns invalid bytes into valid characters or hides them.
+        let invalid_cases: &[&[u8]] = &[
+            b"aaa\xFFtail",
+            b"aaa\xC3tail",
+            b"aaa\x80tail",
+            b"aaa\xED\xA0\x80tail",
+            b"aaa\xE4\xB8tail",
+            b"aaa\xF0\x9F\x8Ctail",
+            b"aaa\xE4",
+            b"aaa\xF0\x9F",
+            b"\xFFaaa\xE4\xB8\xADtail",
+        ];
+        for raw in invalid_cases {
+            let expected = String::from_utf8_lossy(raw).into_owned();
+            for limit in [4usize, 5, 6] {
+                let mut offset = 0usize;
+                let mut joined = String::new();
+                while offset < raw.len() {
+                    let len = utf8_page_len(raw, offset, limit, false);
+                    assert!(len > 0 && len <= limit);
+                    joined.push_str(&String::from_utf8_lossy(&raw[offset..offset + len]));
+                    offset += len;
+                }
+                assert_eq!(joined, expected, "raw={raw:?} limit={limit}");
+            }
+            // Limit 1 must still make progress and never expand invalid bytes past limit.
+            let mut offset = 0usize;
+            while offset < raw.len() {
+                let len = utf8_page_len(raw, offset, 1, false);
+                assert!(len > 0);
+                if std::str::from_utf8(&raw[offset..offset + len]).is_err() {
+                    assert_eq!(len, 1, "invalid sequence must not expand past limit=1");
+                }
+                offset += len;
+            }
+            assert_eq!(offset, raw.len());
+        }
+
+        // Unfinished live stream holds back trailing incomplete UTF-8 until completion or EOF.
+        let partial = b"hello\xF0\x9F";
+        assert_eq!(utf8_page_len(partial, 0, 100, true), 5);
+        assert_eq!(utf8_page_len(partial, 5, 100, true), 0);
+        assert_eq!(utf8_page_len(partial, 5, 100, false), 2);
+        assert_eq!(utf8_page_len(partial, 0, 0, false), 0);
+    }
+
+    #[test]
+    fn output_ring_paging_and_summary_keep_utf8_and_redaction_boundaries_intact() {
+        let mut ring = OutputRing::with_head(8192);
+        let payload = format!("{}班{}🌿tail", "x".repeat(2999), "y".repeat(2998));
+        ring.push(payload.as_bytes());
+        let redactor = Redactor::default();
+        let mut offset = 0u64;
+        let mut collected = String::new();
+        let mut offsets = Vec::new();
+        while offset < ring.total_bytes() {
+            let (next, chunk, truncated) = ring.read_redacted(offset, 3000, &redactor);
+            assert!(!truncated);
+            assert!(next > offset);
+            offsets.push(next);
+            collected.push_str(std::str::from_utf8(&chunk).expect("valid utf8 page"));
+            offset = next;
+        }
+        assert_eq!(collected, payload);
+        assert_eq!(offsets[0], 2999);
+
+        // Limit smaller than one character makes progress with the full character
+        // while still redacting a secret immediately following it.
+        let mut small = OutputRing::with_head(1024);
+        small.push("🌿SECRET_TAIL".as_bytes());
+        let mut secret_redactor = Redactor::default();
+        secret_redactor.register("SECRET_TAIL").unwrap();
+        let (next, first, _) = small.read_redacted(0, 1, &secret_redactor);
+        assert_eq!(next, 4);
+        assert_eq!(std::str::from_utf8(&first).unwrap(), "🌿");
+        let (next2, second, _) = small.read_redacted(next, 1, &secret_redactor);
+        assert_eq!(next2, 5);
+        assert_eq!(second, b"[redacted]");
+
+        // Truncated foreground summary never splits UTF-8 at head or tail and never
+        // expands head past redaction's safe_head bound.
+        let mut long = OutputRing::with_head(8192);
+        let text = format!(
+            "{}班{}🌿{}",
+            "h".repeat(1499),
+            "m".repeat(2000),
+            "t".repeat(1498)
+        );
+        long.push(text.as_bytes());
+        let (summary, truncated) = long.summary_redacted(3000, &Redactor::default());
+        assert!(truncated);
+        let summary_text = std::str::from_utf8(&summary).expect("summary must be valid UTF-8");
+        assert!(summary_text.starts_with(&"h".repeat(1499)));
+        assert!(summary_text.contains("\n[truncated]\n"));
+        assert!(summary_text.ends_with(&"t".repeat(1498)));
+
+        let mut guarded = OutputRing::with_head(64);
+        let secret = "12345"; // percent-encoded form is 15 bytes -> safe_head = 16 - 15 = 1
+        guarded.push("🌿".as_bytes());
+        guarded.push(secret.as_bytes());
+        guarded.push(&[b'z'; 100]);
+        let mut r = Redactor::default();
+        r.register(secret).unwrap();
+        assert_eq!(r.max_pattern_bytes(), 15);
+        let (summary, _) = guarded.summary_redacted(20, &r);
+        let summary_text = std::str::from_utf8(&summary).unwrap();
+        assert!(summary_text.starts_with("[redacted]"));
+        assert!(!summary_text.contains(secret));
     }
 }
