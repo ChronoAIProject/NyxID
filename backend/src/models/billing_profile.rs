@@ -37,6 +37,10 @@ impl std::fmt::Debug for BillingAddress {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct BillingProfile {
+    #[serde(default)]
+    pub stripe_resync_epoch: i64,
+    #[serde(default)]
+    pub checkout_tax_id_closed: bool,
     #[serde(rename = "_id")]
     pub id: String,
     pub owner_id: String,

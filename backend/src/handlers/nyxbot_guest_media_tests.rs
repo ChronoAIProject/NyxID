@@ -151,7 +151,8 @@ async fn channel_guest_media_first_message_setup_wait_image_owner_view_and_exact
         uploads::chat_bytes(&state.db, &state.encryption_keys, &chat, id, true)
             .await
             .unwrap()
-            .1,
+            .1
+            .as_slice(),
         native_png()
     );
     assert!(uploads::for_chat(&state.db, &chat, id).await.is_err());
@@ -218,7 +219,8 @@ async fn channel_guest_media_first_message_setup_wait_image_owner_view_and_exact
         uploads::owner_read(&state.db, &state.encryption_keys, OWNER, &row.id, id)
             .await
             .unwrap()
-            .1,
+            .1
+            .as_slice(),
         native_png()
     );
     assert!(
@@ -577,7 +579,8 @@ async fn channel_guest_media_document_input_is_bounded_untrusted_and_owner_retai
         )
         .await
         .unwrap()
-        .1,
+        .1
+        .as_slice(),
         bytes
     );
     server.abort();
@@ -654,7 +657,8 @@ async fn channel_guest_truncated_png_retains_original_names_without_signature_fa
             )
             .await
             .unwrap()
-            .1,
+            .1
+            .as_slice(),
             bytes
         );
         server.abort();

@@ -51,7 +51,7 @@ export function ApprovalSetupWizard({
     {
       label: "Turn on approval protection",
       description:
-        "Choose Writes only (default), All requests, or Off in approval settings. Auto-connected services remain available unless you add an explicit per-service policy.",
+        "Choose Writes only or All requests in approval settings; approval is Off by default. Auto-connected services remain available unless you add an explicit per-service policy.",
       done: approvalEnabled,
     },
   ];

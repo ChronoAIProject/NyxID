@@ -83,6 +83,10 @@ async fn ensure_unclaimed_system_role(
         "name":spec.name,"description":spec.description,"permissions":permissions_vec(spec.permissions),"is_default":spec.is_default,"updated_at":bson::DateTime::from_chrono(now)
     }}).return_document(mongodb::options::ReturnDocument::After).await? { return Ok(Some(role)); }
     if roles.find_one(doc! {"slug":spec.slug}).await?.is_some() {
+        tracing::warn!(
+            slug = spec.slug,
+            "Role slug collision; skipping system-role seeding"
+        );
         return Ok(None);
     }
     let role = Role {
@@ -102,9 +106,16 @@ async fn ensure_unclaimed_system_role(
         Err(error) if matches!(error.kind.as_ref(),mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(e)) if e.code == 11000) =>
         {
             // A winner's assignments retain their original meaning.
-            Ok(roles
+            let winner = roles
                 .find_one(doc! {"slug":spec.slug,"is_system":true,"client_id":null})
-                .await?)
+                .await?;
+            if winner.is_none() {
+                tracing::warn!(
+                    slug = spec.slug,
+                    "Role slug collision; skipping system-role seeding"
+                );
+            }
+            Ok(winner)
         }
         Err(error) => Err(error.into()),
     }
@@ -1139,7 +1150,23 @@ mod tests {
             .await
             .expect("insert custom role");
 
-        seed_system_roles(&db).await.expect("seed roles");
+        let log = tempfile::NamedTempFile::new().expect("collision log");
+        let writer = log.reopen().expect("log writer");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().expect("clone log writer"))
+            .finish();
+        use tracing::instrument::WithSubscriber;
+        seed_system_roles(&db)
+            .with_subscriber(subscriber)
+            .await
+            .expect("seed roles");
+        let warning = std::fs::read_to_string(log.path()).expect("read collision warning");
+        assert!(warning.contains("WARN"));
+        assert!(warning.contains(USAGE_VIEWER_ROLE_SLUG));
+        assert!(warning.contains("Role slug collision; skipping system-role seeding"));
+        assert!(!warning.contains(&custom.id));
 
         let stored = db
             .collection::<Role>(ROLES)

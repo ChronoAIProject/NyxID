@@ -905,7 +905,7 @@ async fn pool_ai_codex_node_transport_preserves_headers_and_local_destination() 
         let node = Uuid::new_v4().to_string();
         let now = bson::DateTime::now();
         fixture.state.db.collection::<Document>("nodes").insert_one(doc! {"_id":&node,"user_id":fixture.auth.user_id.to_string(),"name":"Codex node","status":"online","is_active":true,"auth_token_hash":"test","created_at":now,"updated_at":now,"connection_owner":{"instance_name":&fixture.state.replica_identity.instance_name,"generation_id":&fixture.state.replica_identity.generation_id,"connection_id":"socket","internal_base_url":"http://127.0.0.1","claimed_at":now,"renewed_at":now,"expires_at":bson::DateTime::from_chrono(chrono::Utc::now()+chrono::Duration::minutes(5)),"http_cancellation":true}}).await.unwrap();
-        let credentials = crate::services::node_service::prepare_managed_credentials(
+        let credentials = crate::services::node_service::prepare_test_node_credentials(
             &fixture.state.encryption_keys,
             &node,
             &fixture.auth.user_id.to_string(),

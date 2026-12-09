@@ -8,7 +8,7 @@
     "commitmentLabel": "Our pricing policy",
     "commitmentHeading": "One clear markup:",
     "commitmentHighlight": "15%.",
-    "commitmentDescription": "Models are priced at the provider’s published API rate plus 15%. Tools, SMS, calls and remote machines are priced at supplier cost plus 15% when we pay for them on your behalf.",
+    "commitmentDescription": "Models are priced at the provider’s published API rate plus 15%. Tools, SMS and calls are priced at supplier cost plus 15% when we pay for them on your behalf.",
     "checks": [
       {
         "title": "Clear price basis",
@@ -50,7 +50,7 @@
       {
         "badge": "We pay providers",
         "title": "Usage plus 15%",
-        "text": "Use the provider accounts we supply. Your prepaid balance pays for models, tools, SMS, calls and machine time at the rates described above."
+        "text": "Use the provider accounts we supply. Your prepaid balance pays for models, tools, SMS and calls at the rates described above."
       },
       {
         "badge": "Your own accounts",
@@ -73,7 +73,7 @@
       },
       {
         "question": "How is the markup calculated?",
-        "answer": "Multiply the model provider’s published API price, or the supplier cost of tools, SMS, calls and remote machines, by 1.15. Applicable GST is added separately. The example above shows both the price before GST and the Singapore price including GST."
+        "answer": "Multiply the model provider’s published API price, or the supplier cost of tools, SMS and calls, by 1.15. Applicable GST is added separately. The example above shows both the price before GST and the Singapore price including GST."
       },
       {
         "question": "What are credits?",
@@ -107,7 +107,7 @@
     "commitmentLabel": "定价政策",
     "commitmentHeading": "统一、透明的加成：",
     "commitmentHighlight": "15%。",
-    "commitmentDescription": "模型按服务商公布的 API 价格加成 15%。工具、短信、通话和远程机器，在由我们代付时，按供应商成本加成 15%。",
+    "commitmentDescription": "模型按服务商公布的 API 价格加成 15%。工具、短信和通话，在由我们代付时，按供应商成本加成 15%。",
     "checks": [
       {
         "title": "明确的计价基准",
@@ -138,7 +138,7 @@
       {
         "badge": "我们代付",
         "title": "用量加成 15%",
-        "text": "使用我们提供的服务商账号。模型、工具、短信、通话和机器用量按上述规则计费，从预付余额中扣除。"
+        "text": "使用我们提供的服务商账号。模型、工具、短信和通话按上述规则计费，从预付余额中扣除。"
       },
       {
         "badge": "自带账号",
@@ -161,7 +161,7 @@
       },
       {
         "question": "加成如何计算？",
-        "answer": "模型按服务商公布的 API 价格，工具、短信、通话和远程机器按供应商成本，统一乘以 1.15。适用的 GST 另计。上方示例同时列出不含 GST 的价格和新加坡含 GST 的价格。"
+        "answer": "模型按服务商公布的 API 价格，工具、短信和通话按供应商成本，统一乘以 1.15。适用的 GST 另计。上方示例同时列出不含 GST 的价格和新加坡含 GST 的价格。"
       },
       {
         "question": "积分是什么？",

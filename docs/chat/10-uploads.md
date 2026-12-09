@@ -212,7 +212,13 @@ base64 `body` for published, active, stored catalog operations whose request mod
 is Binary. This generic capability is always available and performs no feature-flag
 read; `assistant:attachment-writes` continues to gate only the separate managed
 Lark attachment/Base-write paths.
-This includes system overlays and Catalog-Manager-created catalog rows. The
+This includes system overlays (whether `UserEndpoint.openapi_spec_url` is unset
+or equals the active system catalog's own default hosted overlay URL with clean
+`http`/`https`, no userinfo/query/fragment, and exact compiled overlay path for
+that slug) and Catalog-Manager-created catalog rows. When a system catalog
+connection inherits its default hosted overlay URL, discovery rebinds matching
+published `Binary` operations to their stored `ServiceEndpoint` rows so they
+carry durable UUIDs, contract digests and target metadata. The
 override applies only when rendering MCP discovery and search; stored endpoint
 contracts, contract digests, `/mcp/config`, exact descriptors and non-chat
 discovery keep their existing base64 schema. Optional capability lookup errors
@@ -224,7 +230,10 @@ Supply exactly one of the two inputs. Use base64 `body` for content the assistan
 wrote itself, such as a note to save as `notes.txt`; use `attachment_id` to move an
 existing uploaded or downloaded file without reconstructing its bytes. Discovery
 expresses this choice with `oneOf`, and dispatch refuses both inputs together for
-eligible generic chat operations. Body-only calls retain the original byte parser
+eligible generic chat operations. Binary MCP uploads also refuse empty decoded
+base64 bodies and empty resolved attachment content with an error before any
+provider request is sent, so NyxID never creates a zero-byte file or reports a
+successful upload on empty bytes. Body-only calls retain the original byte parser
 and perform no attachment-capability lookups. When a declared parameter/body field
 owns `attachment_id`, or the caller is ineligible, NyxID preserves the original
 argument parser and never interprets that field as a file handle.
@@ -255,7 +264,7 @@ failover shares the same buffer; a post-dispatch failure remains an unknown prov
 and never triggers automatic resend. Audit records contain metadata only.
 
 This handle capability refuses guests, ordinary API keys, delegated/relay/service
-account callers, specialists outside their grants, mounted
+account callers, specialists outside their grants, custom or remote mounted
 instance specifications, generic proxy calls, Raw/Multipart modes and async,
 durable or exact execution. Node-routed uploads are refused because the final
 HTTP attachment egress guard cannot fence node transport. Lark's separate

@@ -1,23 +1,10 @@
 import { test, type Page, type Route } from "@playwright/test";
-import type {
-  RemoteMachine,
-  RemoteMachineOperation,
-} from "../src/schemas/machines";
-import type { MachineGrant } from "../src/schemas/machine-grants";
-import {
-  remoteMachineFixture,
-  remoteMachineOperationFixture,
-  remoteMachinePaidQuoteFixture,
-  remoteMachinePlatformFixture,
-} from "../src/test/remote-machine-fixture";
 import { billingWallet, billingReadiness } from "../src/test/billing-fixture";
 import type { z } from "zod";
 import type { assistantAgentListSchema } from "../src/schemas/assistant-nyxagent";
-import type { ApiKey } from "../src/types/api";
 
 export const machineId = "11111111-1111-4111-8111-111111111111";
 export const otherMachineId = "22222222-2222-4222-8222-222222222222";
-export const operationId = "delete-original";
 const createdAt = "2026-10-14T01:00:00Z";
 export const emptyCapabilities = {
   shell: false,
@@ -45,90 +32,6 @@ export const agent = {
   last_active_at: createdAt,
 } satisfies z.input<typeof assistantAgentListSchema>["agents"][number];
 
-export const sourceKey: ApiKey = {
-  id: "parent-key",
-  name: "Fixture parent Key",
-  description: null,
-  key_prefix: "fixture",
-  scopes: "proxy:read proxy:write",
-  purpose: "general",
-  state_version: 3,
-  created_at: createdAt,
-  last_used_at: null,
-  expires_at: null,
-  is_active: true,
-  allowed_node_ids: [machineId, otherMachineId],
-  allowed_service_ids: ["33333333-3333-4333-8333-333333333333"],
-  allow_all_nodes: false,
-  allow_all_services: false,
-  allowed_nodes: [],
-  allowed_services: [],
-  platform: null,
-  callback_url: null,
-  rate_limit_per_second: null,
-  rate_limit_burst: null,
-  bindings_count: 0,
-};
-
-export function deleteOperation(
-  patch: Partial<RemoteMachineOperation> = {},
-): RemoteMachineOperation {
-  return {
-    ...remoteMachineOperationFixture,
-    id: operationId,
-    machine_id: machineId,
-    action: "delete",
-    state: "reconciling",
-    cleanup_state: "pending",
-    retry_count: 153,
-    delete_retry_attempts: 10,
-    delete_retry_limit: 10,
-    delete_retry_stopped: true,
-    deadline_at: "2026-10-15T01:00:00Z",
-    error_code: "delete_kubernetes_access_denied",
-    error_message: "Platform access denied; operator intervention required.",
-    ...patch,
-  };
-}
-
-export function sourceGrant(multiple: boolean): MachineGrant {
-  const assignment = {
-    capabilities: { ...emptyCapabilities, shell: true, files: true },
-    mode: "shared_legacy",
-    revision: 4,
-    saved_login_ids: [],
-    file_roots: ["/workspace"],
-    service_ids: ["33333333-3333-4333-8333-333333333333"],
-  };
-  return {
-    id: "source-machine-grant",
-    source: {
-      kind: "api_key",
-      api_key_id: "parent-key",
-      api_key_state_version_at_approval: 3,
-    },
-    revision: 7,
-    policy_revision: 1,
-    status: "active",
-    expires_at: "2099-01-01T00:00:00Z",
-    created_at: createdAt,
-    updated_at: createdAt,
-    revoked_at: null,
-    revoked_reason: null,
-    assignments: {
-      [machineId]: assignment,
-      ...(multiple
-        ? {
-            [otherMachineId]: {
-              ...assignment,
-              file_roots: ["/other-workspace"],
-            },
-          }
-        : {}),
-    },
-  };
-}
-
 export interface ApiWrite {
   path: string;
   method: string;
@@ -136,18 +39,13 @@ export interface ApiWrite {
   key?: string;
 }
 export interface MachineMock {
-  machine: RemoteMachine;
-  operation: RemoteMachineOperation | null;
-  grant: MachineGrant | null;
+  machineName: string;
   assigned: boolean;
   writes: ApiWrite[];
   reads: string[];
   unknown: string[];
   agents: boolean;
   capabilitiesEditable: boolean;
-  admissions: boolean;
-  listed: boolean;
-  detailStatus: number;
 }
 
 export async function fixtureError(
@@ -184,43 +82,41 @@ export async function installMachineMock(
     });
   });
   const state: MachineMock = {
-    machine: {
-      ...remoteMachineFixture,
-      node_id: machineId,
-      name: "fixture-machine",
-      resource_state: "ready",
-      authorization_state: "active",
-      active_operation_id: null,
-      revision: 58,
-    },
-    operation: null,
-    grant: null,
+    machineName: "fixture-machine",
     assigned: false,
     writes: [],
     reads: [],
     unknown: [],
     agents: false,
     capabilitiesEditable: true,
-    admissions: true,
-    listed: true,
-    detailStatus: 200,
     ...options,
   };
   const node = () => ({
     id: machineId,
-    name: state.machine.name,
+    name: state.machineName,
     owner: { kind: "user", id: "test-user", display_name: "Fixture owner" },
     status: "online",
     is_connected: true,
-    metadata: { provisioning_source: "remote_machine" },
+    metadata: { provisioning_source: "manual", agent_version: "0.72.0", os: "linux", arch: "amd64", ip_address: null },
     machine_confirm: "changes",
+    allow_single_user_saved_logins: false,
     machine: {
+      version: 1,
       shell: true,
       files: true,
       browser: true,
       computer: true,
       computer_ready: true,
-      isolated: true,
+      computer_mode: "standard",
+      cua_version: null,
+      computer_tools: [],
+      browser_isolated: true,
+      commands_isolated: true,
+      saved_login_ready: true,
+      os: "linux",
+      arch: "amd64",
+      roots: ["/workspace"],
+      authority_versions: [2],
     },
   });
   await page.routeWebSocket("**/*", (socket) => {
@@ -284,81 +180,15 @@ export async function installMachineMock(
           enabled_features: [
             "experimental:ai-assistant",
             "assistant:machine-capabilities",
-            ...(state.admissions ? ["experimental:remote-machines"] : []),
           ],
         },
       };
-    else if (path === "/remote-machines")
-      body = {
-        machines: state.listed ? [state.machine] : [],
-        next_cursor: null,
-      };
-    else if (path === `/remote-machines/${machineId}`) {
-      if (state.detailStatus !== 200)
-        return fixtureError(
-          route,
-          state.detailStatus,
-          state.detailStatus === 403
-            ? "This machine is unavailable to this account."
-            : "Fixture machine read failed.",
-        );
-      body = { machine: state.machine };
-    } else if (
-      path === `/remote-machine-operations/${operationId}` &&
-      state.operation
-    )
-      body = { operation: state.operation };
-    else if (path === `/remote-machines/${machineId}/operations`)
-      body = {
-        operations: state.operation ? [state.operation] : [],
-        next_cursor: null,
-      };
-    else if (path === "/remote-machine-entitlement")
-      body = {
-        eligible: true,
-        free_slot_available: false,
-        machine_id: machineId,
-        reason: null,
-        policy_version: "remote-machine-mvp",
-        policy: remoteMachinePaidQuoteFixture.policy,
-        platform: remoteMachinePlatformFixture,
-      };
     else if (path === "/nodes")
-      body = {
-        nodes: state.machine.resource_state === "deleted" ? [] : [node()],
-      };
+      body = { nodes: [node()] };
     else if (path === `/nodes/${machineId}`) body = node();
+    else if (path === "/machines/updates") body = [];
     else if (path === `/machines/${machineId}/activity`)
-      body = { machine_name: state.machine.name, entries: [], agents: [], next_cursor: null };
-    else if (path === `/remote-machines/${machineId}/usage`)
-      body = {
-        available: false,
-        stale: true,
-        received_at: null,
-        workspace: null,
-        temporary: null,
-        disk_full: false,
-        write_limit_bytes: 1048576,
-        recovery: "Remove unneeded files through an authorized client.",
-      };
-    else if (path === `/remote-machines/${machineId}/events`)
-      body = { events: [], next_cursor: null };
-    else if (path === `/remote-machines/${machineId}/grants`)
-      body = {
-        external_grants: state.grant?.assignments[machineId]
-          ? [state.grant]
-          : [],
-        next_cursor: null,
-      };
-    else if (path === `/remote-machines/${machineId}/jobs`)
-      body = {
-        jobs: [],
-        next_cursor: null,
-        has_more: false,
-        output_persisted: false,
-      };
-    else if (path === "/machine-confirmations")
-      body = { confirmations: [], next_cursor: null };
+      body = { machine_name: state.machineName, entries: [], agents: [], next_cursor: null };
     else if (path === "/assistant/nyxagent/agents")
       body = {
         limits: {
@@ -395,7 +225,7 @@ export async function installMachineMock(
         ? [
             {
               node_id: machineId,
-              name: state.machine.name,
+              name: state.machineName,
               revision: 8,
               protocol_v2: true,
               can_edit: state.capabilitiesEditable,
@@ -413,21 +243,6 @@ export async function installMachineMock(
             },
           ]
         : [];
-    else if (path === "/api-keys/parent-key") body = sourceKey;
-    else if (path === "/api-keys/parent-key/machine-grant")
-      body = {
-        grant: state.grant,
-        source_valid: true,
-        source_validity_reason: null,
-        grant_valid: state.grant?.status === "active",
-        grant_validity_reason:
-          state.grant?.status === "active"
-            ? null
-            : state.grant
-              ? "revoked"
-              : "missing",
-        source_and_grant_valid: state.grant?.status === "active",
-      };
     else if (path === "/billing/wallet/readiness")
       body = billingReadiness(billingWallet({
         owner_id: "test-user",

@@ -1428,6 +1428,45 @@
       "revoked": false
     }
   ],
+  "billing_country_tax_states": [
+    {
+      "_id": "fixture-country-tax-state",
+      "owner_id": "fixture-owner",
+      "status": "provider_retry_pending",
+      "reason": "conditional_assignment_retry",
+      "revision": 1,
+      "lago_customer_id": "fixture-lago-customer",
+      "evaluated_profile_version": 1,
+      "country": "SG",
+      "verified_country": "SG",
+      "managed_country": "SG",
+      "managed_tax_code": "sg_gst_9",
+      "effective_tax_fingerprint": "fixture-tax-fingerprint",
+      "pending_checkout_id": "fixture-checkout",
+      "pending_operation": {
+        "operation_id": "fixture-country-operation",
+        "customer_external_id": "fixture-owner",
+        "expected_customer_id": "fixture-lago-customer",
+        "expected_billing_entity_code": "fixture-sg-entity",
+        "expected_customer_country": "SG",
+        "expected_currency": "USD",
+        "expected_timezone": "UTC",
+        "tax_code": "sg_gst_9",
+        "expected_rate_percent": "9"
+      },
+      "attempts": 1,
+      "next_retry_at": {
+        "$date": {
+          "$numberLong": "1700000120000"
+        }
+      },
+      "updated_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
   "billing_invoice_fx_snapshots": [
     {
       "_id": "fixture-snapshot",

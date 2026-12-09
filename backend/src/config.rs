@@ -630,6 +630,8 @@ pub struct AppConfig {
     pub auth_verification_legacy_cutoff_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Dedicated private listener for inter-replica traffic.
     pub internal_bind_addr: String,
+    /// Dedicated private Prometheus listener; never served by the business router.
+    pub metrics_bind_addr: Option<String>,
     /// Peer-reachable base URL for this exact replica.
     pub internal_advertise_url: String,
     /// Optional 32-byte hex override for the internal request HMAC key.
@@ -753,6 +755,8 @@ pub struct AppConfig {
     /// later phases wire the charging gate behind it.
     pub billing_enabled: bool,
     pub billing_stripe_purchases: Option<crate::services::billing::stripe::StripeSettings>,
+    pub billing_stripe_checkout_buyer_details: bool,
+    pub billing_country_tax: crate::services::billing::country_tax::CountryTaxPolicy,
     /// Enable allocation policy authoring only after every billing writer is upgraded.
     pub billing_allocations_enabled: bool,
     /// Lago API URL for later phases. Empty means no Lago sink configured.
@@ -976,6 +980,7 @@ impl std::fmt::Debug for AppConfig {
             )
             .field("instance_name", &self.instance_name)
             .field("internal_bind_addr", &self.internal_bind_addr)
+            .field("metrics_bind_addr", &self.metrics_bind_addr)
             .field("internal_advertise_url", &"[REDACTED]")
             .field(
                 "internal_dispatch_hmac_key",
@@ -1651,6 +1656,7 @@ impl AppConfig {
                 env::var("SECURITY_ROLLOUT_DRAINED").is_ok_and(|v| v == "true"),
             ).expect("invalid security rollout configuration"),
             internal_bind_addr,
+            metrics_bind_addr: env::var("METRICS_BIND_ADDR").ok(),
             internal_advertise_url,
             internal_dispatch_hmac_key: env::var("INTERNAL_DISPATCH_HMAC_KEY")
                 .ok()
@@ -1864,6 +1870,8 @@ impl AppConfig {
                 .unwrap_or(crate::services::cloud_response_cache::DEFAULT_MAX_ENTRIES),
             billing_enabled: parse_bool_env("BILLING_ENABLED", false),
             billing_stripe_purchases,
+            billing_stripe_checkout_buyer_details: parse_bool_env("BILLING_STRIPE_CHECKOUT_BUYER_DETAILS", false),
+            billing_country_tax: crate::services::billing::country_tax::CountryTaxPolicy::from_env(),
             billing_allocations_enabled: parse_bool_env("BILLING_ALLOCATIONS_ENABLED", false),
             lago_wallet_transfer_v1: env::var("LAGO_WALLET_TRANSFER_CAPABILITY").is_ok_and(|value| value == "v1"),
             lago_api_url: env::var("LAGO_API_URL")
@@ -2149,6 +2157,15 @@ impl AppConfig {
         }
         if self.ssh_max_tunnel_duration_secs == 0 {
             panic!("SSH_MAX_TUNNEL_DURATION_SECS must be greater than 0");
+        }
+    }
+
+    /// Reject an invalid private metrics address before starting workers.
+    pub fn validate_metrics_config(&self) {
+        if let Some(address) = self.metrics_bind_addr.as_deref() {
+            address
+                .parse::<std::net::SocketAddr>()
+                .expect("METRICS_BIND_ADDR must be a socket address");
         }
     }
 
@@ -2449,6 +2466,7 @@ mod tests {
             admin_mfa_enforcement: Default::default(),
             auth_verification_legacy_cutoff_at: None,
             internal_bind_addr: "127.0.0.1:3002".to_string(),
+            metrics_bind_addr: None,
             internal_advertise_url: "http://127.0.0.1:3002".to_string(),
             internal_dispatch_hmac_key: None,
             internal_auth_max_skew_secs: 30,
@@ -2510,6 +2528,8 @@ mod tests {
             billing_enabled: false,
             billing_allocations_enabled: false,
             billing_stripe_purchases: None,
+            billing_stripe_checkout_buyer_details: false,
+            billing_country_tax: Default::default(),
             lago_api_url: None,
             lago_wallet_transfer_v1: false,
             lago_api_key: None,

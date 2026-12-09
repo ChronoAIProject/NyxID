@@ -154,7 +154,6 @@ describe("feature flag catalog", () => {
       BILLING: "experimental:billing",
       CMA_SANDBOX_BILLING: "experimental:cma-sandbox-billing",
       CMA_SANDBOX_RATE_SYNC: "experimental:cma-sandbox-rate-sync",
-      REMOTE_MACHINES: "experimental:remote-machines",
       SERVICE_MONITORING: "services:monitoring",
       AEVATAR_CHAT_WIRE_LOG: "experimental:aevatar-chat-wire-log",
       DIRECT_CHAT_ENGINE: "experimental:direct-chat-engine",

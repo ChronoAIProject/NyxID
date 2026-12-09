@@ -38,27 +38,6 @@ pub struct RuntimeFundingCandidates {
     maximum_quantity: i64,
 }
 
-pub type MachineFundingCandidates = RuntimeFundingCandidates;
-
-pub async fn prepare_machine_window_funding(
-    db: &mongodb::Database,
-    owner_id: &str,
-    runtime_service_id: Option<&str>,
-    runtime_service_slug: &str,
-    now: DateTime<Utc>,
-) -> AppResult<MachineFundingCandidates> {
-    prepare_runtime_window_funding(
-        db,
-        owner_id,
-        runtime_service_id,
-        runtime_service_slug,
-        BillingMetric::MachineRunningSeconds,
-        MAX_RUNTIME_WINDOW_SECONDS,
-        now,
-    )
-    .await
-}
-
 /// Allocation units reuse the exact same allowances, grants and wallet holds.
 /// The lifecycle caller binds this finite quantity to its durable funded window.
 #[allow(clippy::too_many_arguments)]
@@ -159,7 +138,7 @@ async fn prepare_runtime_window_funding(
         }
     }
     periods.sort_by(|left, right| super::expiry_order(left.period_end, right.period_end));
-    Ok(MachineFundingCandidates {
+    Ok(RuntimeFundingCandidates {
         owner_id: owner_id.into(),
         service_id: runtime_service_id.map(str::to_owned),
         service_slug: runtime_service_slug.into(),
@@ -167,72 +146,6 @@ async fn prepare_runtime_window_funding(
         metric,
         maximum_quantity,
     })
-}
-
-impl RuntimeFundingCandidates {
-    /// Advisory outside-transaction check only. Admission reloads every benefit.
-    pub async fn benefits_cover(
-        &self,
-        db: &mongodb::Database,
-        seconds: i64,
-        rate: Credits,
-    ) -> AppResult<bool> {
-        let allowance = self.periods.iter().try_fold(0_i64, |sum, p| {
-            sum.checked_add(super::super::allowances::available_period_quantity(p))
-                .ok_or_else(|| AppError::Internal("Machine allowance overflow".into()))
-        })?;
-        let remaining = seconds.saturating_sub(allowance).max(0);
-        if remaining == 0 {
-            return Ok(true);
-        }
-        let mut needed = rate.checked_mul(remaining)?;
-        for grant in
-            super::super::grants::list_active_for_user(db, &self.owner_id, Utc::now()).await?
-        {
-            if super::super::grants::service_scope_applies(
-                &grant.scope,
-                self.service_id.as_deref(),
-                Some(&self.service_slug),
-            ) {
-                needed = needed.checked_sub(
-                    super::super::service_limits::available_for_service(
-                        &grant,
-                        self.service_id.as_deref(),
-                        Some(&self.service_slug),
-                    )?
-                    .min(needed),
-                )?;
-            }
-        }
-        Ok(needed == Credits::ZERO)
-    }
-}
-
-/// Reserve a single finite Machine window in a caller-owned transaction.
-///
-/// The frozen rate is supplied by the accepted runtime contract; this function
-/// never reads the mutable price cache. It always uses real account availability
-/// (including pending Lago debits and purchased-credit expiry), even for wallets
-/// with a payment instrument and overdraft allowance. Service reservations use
-/// these exact same wallet, allowance-period and grant fields, so MongoDB write
-/// conflicts serialize concurrent consumers without a Machine-only balance.
-#[allow(clippy::too_many_arguments)]
-pub async fn reserve_machine_window_in_session(
-    db: &mongodb::Database,
-    session: &mut mongodb::ClientSession,
-    owner_id: &str,
-    wallet_id: &str,
-    candidates: &MachineFundingCandidates,
-    layer: LayerReservation,
-    now: DateTime<Utc>,
-) -> AppResult<BillingReservation> {
-    if candidates.metric != BillingMetric::MachineRunningSeconds {
-        return Err(AppError::ValidationError(
-            "Machine funding requires its own runtime metric".into(),
-        ));
-    }
-    reserve_runtime_window_in_session(db, session, owner_id, wallet_id, candidates, layer, now)
-        .await
 }
 
 /// Caller must atomically persist every returned hold with its usage/evidence row.
@@ -500,7 +413,7 @@ pub async fn reserve_runtime_window_in_session(
 
 fn validate_layer(
     owner_id: &str,
-    candidates: &MachineFundingCandidates,
+    candidates: &RuntimeFundingCandidates,
     layer: &LayerReservation,
 ) -> AppResult<()> {
     if owner_id != candidates.owner_id

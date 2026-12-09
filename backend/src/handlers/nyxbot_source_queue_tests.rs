@@ -1407,6 +1407,7 @@ fn verified_context(
         text_completeness: None,
         channel_guest: None,
         org_origin: None,
+        sender_id: None,
         source_event_id: event.id.clone(),
         channel_id: channel.id.clone(),
         channel_bot_id: channel.channel_bot_id.clone(),

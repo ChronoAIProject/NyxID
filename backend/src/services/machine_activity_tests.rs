@@ -134,6 +134,7 @@ async fn machine_receipt_jobs_finish_cancel_and_do_not_resurrect_late_outcomes()
         label: "nyx__machine_exec".into(),
         status: "completed".into(),
         failure: None,
+        service_outcome: None,
         started_at: Utc::now(),
         ended_at: Some(Utc::now()),
         machine: Some(Box::new(receipt(
@@ -697,6 +698,7 @@ async fn machine_group_receipts_strip_private_refs_and_refuse_preview_consent() 
             label: "nyx__machine_exec".into(),
             status: "completed".into(),
             failure: None,
+            service_outcome: None,
             started_at: Utc::now(),
             ended_at: Some(Utc::now()),
         },

@@ -4385,7 +4385,7 @@ Forward any HTTP request to a registered downstream service. NyxID resolves the 
 
 **Connection enforcement:** An active `UserServiceConnection` is always required before proxying. For `connection` category services, the per-user encrypted credential is used. For `internal` category services, the service-level master credential is used. `provider` services are not proxyable.
 
-**Path validation:** Paths containing `..` or `//` are rejected to prevent path traversal attacks.
+**Path validation:** Proxy paths allow colons in path segments and percent-encoded valid UTF-8 text, and reject raw or nested percent-encoded traversal (`.`, `..`), `//`, `%2f`, backslashes, `?`, `#`, NUL/control characters, invalid UTF-8 sequences, and scheme/host injection (see [Path Traversal Prevention](SECURITY.md#path-traversal-prevention)).
 
 **Auth:** Required
 
@@ -4412,7 +4412,7 @@ Forward any HTTP request to a registered downstream service. NyxID resolves the 
 
 **Streaming:** If the client sends `Accept: text/event-stream` or the upstream responds with `Content-Type: text/event-stream`, NyxID forwards the SSE stream without buffering and strips `content-length`.
 
-**Transaction Approval:** When the resolved approval policy requires approval and the request uses a non-session auth method (API key, delegated token, service account, or access token), the proxy checks for an existing grant in grant mode. Otherwise it persists a pending request and **holds the HTTP connection open** until approval, rejection, or timeout. Notification delivery is attempted when configured; an unavailable provider or missing channel never authorizes execution. Review and decide pending requests in `/approvals/history`, using **Refresh** to discover requests created after the page opened. Approval continues the original held request on the same connection, so the caller must not re-send it; rejection, expiry or timeout returns HTTP 403 `approval_failed` (code `7001`). An absent global preference uses **Writes only**: read-class operations proceed without approval, while write and destructive operations require it. Explicit stored true selects **All requests** and false selects **Off**; existing booleans keep their meaning. Lazy notification settings creation preserves the absent preference. The implicit global default exempts auto-connected (auto-provisioned, credential-free) services; explicit per-service and org `ServiceApprovalConfig` policies retain their precedence and existing grant semantics. Direct browser sessions (session cookie auth) bypass approval requirements; explicit Deny rules still refuse execution. Upgrade and drain all serving replicas and participating workers before relying on this contract; see [security rollout readiness](SECURITY_ROLLOUT_READINESS.md).
+**Transaction Approval:** When the resolved approval policy requires approval and the request uses a non-session auth method (API key, delegated token, service account, or access token), the proxy checks for an existing grant in grant mode. Otherwise it persists a pending request and **holds the HTTP connection open** until approval, rejection, or timeout. Notification delivery is attempted when configured; an unavailable provider or missing channel never authorizes execution. Review and decide pending requests in `/approvals/history`, using **Refresh** to discover requests created after the page opened. Approval continues the original held request on the same connection, so the caller must not re-send it; rejection, expiry or timeout returns HTTP 403 `approval_failed` (code `7001`). With no stored global preference, global approval is **Off**. **Writes only** lets read-class operations proceed and requires approval for write and destructive operations; **All requests** requires approval for every operation. The global preference exempts auto-connected (auto-provisioned, credential-free) services; explicit per-service and org `ServiceApprovalConfig` policies retain their precedence and existing grant semantics. Direct browser sessions (session cookie auth) bypass approval requirements; explicit Deny rules still refuse execution. Upgrade and drain all serving replicas and participating workers before relying on this contract; see [security rollout readiness](SECURITY_ROLLOUT_READINESS.md).
 
 **Approval controls** apply to authenticated proxy requests.
 
@@ -4602,7 +4602,7 @@ Three access modes are available:
 
 Streaming is supported for providers that expose SSE-compatible streaming APIs. When the request sets `"stream": true`, NyxID returns `text/event-stream` and forwards or translates provider SSE events on the fly.
 
-**Transaction Approval:** LLM gateway endpoints share the blocking approval flow described under [Proxy](#proxy). Required programmatic requests wait for approval, rejection, or expiry independently of notification availability. The unset **Writes only** preference allows read-class generation under the catalog inference metadata and closed stateless request contract. Provider storage, resource effects and unknown request extensions remain writes. Explicit true still gates reads and explicit false allows writes; explicit per-service/org policies, auto-connected exemptions and grant semantics retain their documented behavior. Pending requests remain available in web Approval History when delivery is unavailable.
+**Transaction Approval:** LLM gateway endpoints share the blocking approval flow described under [Proxy](#proxy). Required programmatic requests wait for approval, rejection, or expiry independently of notification availability. The **Writes only** preference allows read-class generation under the catalog inference metadata and closed stateless request contract. Provider storage, resource effects and unknown request extensions remain writes. Explicit true still gates reads and explicit false allows writes; explicit per-service/org policies, auto-connected exemptions and grant semantics retain their documented behavior. Pending requests remain available in web Approval History when delivery is unavailable.
 
 #### GET /api/v1/llm/status
 
@@ -7696,8 +7696,8 @@ curl -X DELETE http://localhost:3001/api/v1/admin/users/user-uuid-here/roles/rol
 
 Platform-wide usage reports live under `/api/v1/admin/usage`
 (`GET /admin/usage`, `GET /admin/usage/analytics`,
-`GET /admin/usage/identities`, and `GET`/`PUT /admin/usage/workspace`). The
-full query and response contract is in
+`GET /admin/usage/analytics/batch`, `GET /admin/usage/identities`, and
+`GET`/`PUT /admin/usage/workspace`). The full query and response contract is in
 [BILLING_ANALYTICS.md](BILLING_ANALYTICS.md#api-and-reporting-semantics).
 
 **Auth:** Admin or Operator, or any user holding the
@@ -8588,7 +8588,7 @@ Authorization: Bearer <access_token>
 }
 ```
 
-`global_approval_mode` is `writes_only` (the unset default), `all`, or `off`.
+`global_approval_mode` is `off` (the unset default), `writes_only`, or `all`.
 Writes only requires approval for write and destructive operations and allows reads;
 All requests requires approval for every verb; Off removes only the global fallback.
 Explicit per-service rules and organization policies retain their precedence.
@@ -8597,12 +8597,12 @@ clients must use `global_approval_mode` to distinguish them. Older servers omit
 that field: a stored/returned true means All requests, and false means Off.
 
 New channels leave the stored preference absent and use a 300-second timeout.
-Lazy settings reads and tool-approval creation never choose a preference. Stored
-true/false rows retain their exact behavior, including rows from the unreleased
-W9.3 lazy-creation build. They have no reliable provenance marker and are never
-silently reset. An owner can explicitly select Writes only to clear the choice.
-A missing preference on any row means writes-only; existing timeout values and
-the legacy missing-timeout default of 30 seconds remain unchanged.
+Lazy settings reads and tool-approval creation never choose a preference. A
+missing preference on any row means Off. Stored true/false rows retain their
+exact behavior, including rows from the unreleased W9.3 lazy-creation build.
+Existing timeout values and the legacy missing-timeout default of 30 seconds
+remain unchanged. Storage and migration of the Writes only choice are described
+in [security rollout readiness](SECURITY_ROLLOUT_READINESS.md#required-approval-and-delivery).
 
 Approval enforcement is independent of notification delivery. This server returns
 `approval_suspended: false` and `approval_web_available: true`: pending requests
@@ -8610,8 +8610,6 @@ can be decided in Approval History without Telegram or push.
 `approval_delivery_configured` reports enabled registration plus initialized
 provider configuration; it does not promise a successful send. Older servers may
 omit these fields or report suspension, so clients retain cautious channel guidance.
-Upgrade and drain every old replica before relying on write approval for new
-users; see [security rollout readiness](SECURITY_ROLLOUT_READINESS.md).
 
 
 **curl:**
@@ -8641,8 +8639,9 @@ Content-Type: application/json
 ```
 
 All fields are optional. Only provided fields are updated. `global_approval_mode`
-accepts `writes_only`, `all`, or `off`. Selecting `writes_only` clears the stored
-boolean. The legacy `approval_required` write remains supported: true selects
+accepts `writes_only`, `all`, or `off`. Selecting `writes_only` stores the Writes
+only marker and clears the stored boolean; `all` and `off` store the boolean and
+clear the marker. The legacy `approval_required` write remains supported: true selects
 All requests, false selects Off. Conflicting mode/boolean writes return 400;
 omitting both preserves the current choice. The authorization evidence endpoint
 also includes `global_approval_mode`.
@@ -9682,76 +9681,40 @@ turns with the flag enabled. Upgrade all replicas before enabling the flag.
 
 ## Remote Machines
 
-Owner routes require a first-party human session; API-key, service-account,
-delegated and relay credentials are rejected. Quote, create, resume and rekey
-also require the `experimental:remote-machines` flag and a ready platform
-configuration (see [ENV.md](ENV.md#remote-machine-runtime-funding-and-bootstrap-verification));
-pause and delete do not. A create, resume or rekey whose exact request was
-already accepted (same idempotency key and body) can be recovered while platform
-probes are unavailable; the flag check still applies.
-
-Create always requires an `Idempotency-Key` and the current policy
-acknowledgements (`policy_version`, `data_policy_version`,
-`acknowledge_shared_environment`). A free-slot create (`free_slot: true`) needs
-nothing more. A paid create or resume additionally requires an accepted
-`quote_id` and `accept_account_balance: true`.
-Request and response fields, profile/rate rules, bounded reads and deletion are
-specified in
-[Remote Machine source recovery and owner read contracts](REMOTE_NYX_MACHINE_FINAL_READ_CONTRACTS.md).
+Hosted Remote Machines are retired. Only the mobile compatibility list route
+remains mounted so released mobile clients do not error on boot; every other
+hosted Remote Machine and runtime-billing route is absent.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/v1/remote-machine-entitlement` | Entitlement and advisory billing preflight for a profile. |
-| POST | `/api/v1/remote-machine-quotes` | Quote a new Machine or the resume of an existing one. |
-| GET | `/api/v1/remote-machines` | Owner Machines, cursor-paged; `include_deleted=true` adds retained records. |
-| POST | `/api/v1/remote-machines` | Create a Machine: free slot, or paid from an accepted quote (`Idempotency-Key` required; see above). |
-| GET | `/api/v1/remote-machines/{machine_id}` | Machine detail. |
-| DELETE | `/api/v1/remote-machines/{machine_id}` | Delete the Machine and its workspace (`Idempotency-Key` required). |
-| POST | `/api/v1/remote-machines/{machine_id}/actions` | Owner lifecycle action: `pause`, `resume`, `rekey` or `delete` (`Idempotency-Key` required). |
-| POST | `/api/v1/remote-machines/{machine_id}/rekey` | Fenced owner-authorized credential recovery (`Idempotency-Key` required). |
-| GET | `/api/v1/remote-machines/{machine_id}/events` | Lifecycle events, `(created_at, _id)` seek cursor. |
-| GET | `/api/v1/remote-machines/{machine_id}/operations` | Lifecycle operations for the Machine. |
-| GET | `/api/v1/remote-machine-operations/{operation_id}` | One lifecycle operation. |
-| POST | `/api/v1/remote-machine-operations/{operation_id}/retry-delete` | Retry a failed deletion (`Idempotency-Key` required). |
-| GET | `/api/v1/remote-machines/{machine_id}/billing` | Runtime billing detail (optional `run_id`, `offset`). |
-| GET | `/api/v1/remote-machines/{machine_id}/billing/runs` | Funded runtime runs. |
-| GET | `/api/v1/remote-machines/{machine_id}/usage` | Storage usage observations. |
-| GET | `/api/v1/remote-machines/{machine_id}/jobs` | External execution jobs on this Machine. |
-| GET | `/api/v1/remote-machines/{machine_id}/jobs/{job_id}/output` | Job output. |
-| POST | `/api/v1/remote-machines/{machine_id}/jobs/{job_id}/cancel` | Cancel a job. |
-| GET | `/api/v1/remote-machines/{machine_id}/grants` | External execution grants for this Machine. |
-| POST | `/api/v1/remote-machines/{machine_id}/confirmations/{id}/decision` | Decide a pending execution confirmation bound to this Machine. |
-
-Admin routes require a first-party human admin or operator for reads and an
-admin for writes; runtime rate writes also require the flag for the acting admin.
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| GET | `/api/v1/admin/remote-machines/platform` | Platform configuration, controller health and investigations. |
-| GET | `/api/v1/admin/billing/runtime` | Runtime rates and their synchronization state. |
-| POST | `/api/v1/admin/billing/runtime/rates` | Stage a runtime rate. |
-| POST | `/api/v1/admin/billing/runtime/rates/{id}/resync` | Retry rate synchronization. |
-| POST | `/api/v1/admin/billing/runtime/rates/{id}/retire` | Retire a rate. |
-
-The managed workload calls `POST /api/v1/machines/managed/prepare` and
-`POST /api/v1/machines/managed/bootstrap` without a user credential; they accept
-only workload authentication (72 KiB body limit).
+| GET | `/api/v1/remote-machines` | First-party human session only. Always returns `200 {"machines":[],"next_cursor":null}` (query parameters are ignored). |
 
 ## NyxBot CMA Sandbox management scope
 
-`GET /api/v1/assistant/nyxagent/sandboxes` lists only Sandboxes with a
-server-written creation record in this NyxID database. It requires a first-party
-human owner and the CMA feature flag. The response includes `sandboxes`,
-`next_cursor`, `occupied`, `limit`, `conflict`, and `inventory_complete`.
-`occupied` counts the owner's allocation across all pages, chats, roles, keys,
-and connection aliases; `limit` is `1`. Creating or logging into a Sandbox
-directly in CMA does not make it a NyxID-created resource.
+`GET /api/v1/assistant/nyxagent/sandboxes` lists both Sandboxes with a
+server-written creation record in this NyxID database (`created_via: "nyxid"`)
+and active personal Sandboxes verified live on the active catalog CMA deployment
+(`created_via: "cma"`). It requires a first-party human owner and the CMA
+feature flag. The response includes `sandboxes`, `next_cursor`, `occupied`,
+`limit`, `conflict`, and `inventory_complete`. `occupied` counts only the
+owner's NyxID-created allocation across all pages, chats, roles, keys, and
+connection aliases; `limit` is `1`. Personal Sandboxes created directly at CMA
+are linked without consuming this NyxID creation slot (`occupies_account_slot:
+false`). Foreign, shared, and organization Sandboxes are excluded.
 
-All management paths below use the prefix `/api/v1/assistant/nyxagent`; `{id}`
-is NyxID's local reference ID. Handlers require a first-party human, an active
-personal owner and `assistant:cma-sandboxes`. Delegated `account:read` is denied
-for every read, stream and upgrade path. Accepted lifecycle commands return
-`202` while pending; acknowledgement alone is not completion.
+All management paths below use the prefix `/api/v1/assistant/nyxagent`. For
+NyxID-created Sandboxes `{id}` is NyxID's local reference UUID; for linked CMA
+Sandboxes read routes (`GET /sandboxes/{id}` and `GET /sandboxes/{id}/events`)
+accept the remote CMA Sandbox ID after a live owner-authenticated personal
+ownership check. Handlers require a first-party human, an active personal owner
+and `assistant:cma-sandboxes`. Delegated `account:read` is denied for every
+read, stream and upgrade path. Accepted lifecycle commands return `202` while
+pending; acknowledgement alone is not completion. Mutating management routes
+(`PATCH /sandboxes/{id}`, `POST /sandboxes/{id}/commands`, `DELETE
+/sandboxes/{id}`) apply only to NyxID-created Sandboxes; targeting a live
+personal linked CMA Sandbox returns HTTP 409 (`Conflict: This Sandbox was
+created at CMA; manage it there`), while unknown, foreign, shared, or
+organization IDs stay concealed as HTTP 404 (`Sandbox not found`).
 
 Owner Sandbox DTOs on list, detail, label and command responses include the
 non-secret boolean `cancel_creation_available`. It is true only for a held,
@@ -9768,12 +9731,12 @@ Commands revalidate current durable authority and generation before execution.
 
 | Method | Path | Behavior |
 | --- | --- | --- |
-| GET | `/sandboxes` | NyxID-created resources and account allocation status |
-| GET | `/sandboxes/{id}` | Live detail with durable unknown/pending facts |
-| PATCH | `/sandboxes/{id}` | Local label change bound to generation |
-| POST | `/sandboxes/{id}/commands` | `pause` or `revive`, bound to generation and one stable `Idempotency-Key`; `recover_creation` or eligible `cancel_creation`, bound to generation and the original creation identity |
-| DELETE | `/sandboxes/{id}` | Retirement intent bound to generation and one stable `Idempotency-Key`; release only after exact retirement observation |
-| GET | `/sandboxes/{id}/events` | Bounded Sandbox lifecycle events |
+| GET | `/sandboxes` | NyxID-created resources (`created_via: "nyxid"`), active linked personal CMA Sandboxes (`created_via: "cma"`), and NyxID account allocation status |
+| GET | `/sandboxes/{id}` | Live detail for a NyxID-created Sandbox (by local UUID, with durable unknown/pending facts) or a linked personal CMA Sandbox (by remote CMA Sandbox ID) |
+| PATCH | `/sandboxes/{id}` | Local label change bound to generation (NyxID-created Sandboxes only; linked CMA Sandboxes return HTTP 409) |
+| POST | `/sandboxes/{id}/commands` | `pause` or `revive`, bound to generation and one stable `Idempotency-Key`; `recover_creation` or eligible `cancel_creation`, bound to generation and the original creation identity (NyxID-created Sandboxes only; linked CMA Sandboxes return HTTP 409) |
+| DELETE | `/sandboxes/{id}` | Retirement intent bound to generation and one stable `Idempotency-Key`; release only after exact retirement observation (NyxID-created Sandboxes only; linked CMA Sandboxes return HTTP 409) |
+| GET | `/sandboxes/{id}/events` | Bounded Sandbox lifecycle events for a NyxID-created or linked personal CMA Sandbox |
 | GET | `/cma-agents/{id}` | Exact Agent detail and safe profile |
 | GET | `/cma-agents/{id}/transcript` | Authoritative conversation turns and compatible flat messages |
 | GET | `/cma-agents/{id}/events/snapshot` | Agent event snapshot; the `cursor` query maps to CMA's `page_cursor` |
@@ -9786,12 +9749,36 @@ Commands revalidate current durable authority and generation before execution.
 `GET /api/v1/assistant/nyxagent/cma-sessions` is the read-only session-card
 projection described in [CMA session status cards](chat/12-cma-sessions.md).
 
-The same scope applies to Sandbox detail, label, lifecycle and event routes,
-Agent parent bindings, `nyxid__list_cma_resources`, and cached assistant context.
-External `discovered`, `claimed`, or `conflict` references are hidden and cannot
-be used to manage an external Sandbox. There are no Sandbox `claim` or
+`nyxid__list_cma_resources` lists both NyxID-created and active linked personal
+CMA Sandboxes (each tagged with `created_via: "nyxid" | "cma"`) and their live
+Agents (each tagged with `created_via`), bounded to 64 KiB per page (linked
+Sandboxes use a compact summary in this tool response and trailing linked
+entries are trimmed with `inventory_complete: false` if needed to stay within
+the bound). Agent registration, execution views, Desktop access, and
+`nyxid__cma_save_attachment` accept Agents in both NyxID-created Sandboxes and
+live-verified personal linked CMA Sandboxes, rechecking personal ownership on
+every effect without caching ownership across requests. Legacy local
+`discovered`, `claimed`, or `conflict` references remain hidden and cannot be
+used to manage an external Sandbox. There are no Sandbox `claim` or
 `unregistered` management endpoints. Raw CMA catalog proxy reads retain CMA's
-own response and may list other resources in the upstream account.
+own response and may list other resources in the upstream account. Mutating and
+creation calls on `/api/v1/proxy/s/cma/...` targeting an existing parent (`POST
+/api/v1/agents` with `sandbox_id` or `workspace_id`,
+`POST /api/v1/workspaces/{id}/agents`, `POST /api/v2/responses`,
+`POST /api/v2/agents/{id}/responses`, and Sandbox or Agent lifecycle, file,
+input, and control commands) accept either a NyxID-created Sandbox or any
+Sandbox on the active catalog CMA deployment whose live owner-authenticated read
+proves personal ownership by the caller. Missing, unauthorized, foreign, shared,
+organization, or unverified resources remain concealed as HTTP 404 `not_found`
+(`error_code: 1003`, `Not found: Sandbox not found`). Eligible Responses v2
+calls forward the body, `Idempotency-Key`, and `text/event-stream` response
+untouched (including `stream: false`, which CMA answers with HTTP 422
+`stream_required`). Parentless `POST /api/v1/sandboxes` and `POST /api/v1/agents`
+calls refused for a held NyxID account slot return HTTP 409 `conflict`
+(`error_code: 1004`) with the byte-pinned message `Conflict:
+cma_sandbox_account_slot_occupied` and `details` (`reservation_id`, `holding`,
+`created_at`, `release_condition`, `reason`, and per-holding `hint`). See [CMA
+refusal reference](chat/12-cma-sessions.md#refusal-reference).
 
 The Agent summaries in `nyxid__list_cma_resources` include nullable
 `last_known_response_id`, taken from an existing observed
@@ -9990,6 +9977,15 @@ It includes that acknowledgement in the history response even when the card is
 outside the normal recent-card window. The caller must have access to the
 conversation, and the selected card must belong to that same authorized
 conversation. Omitting `card` preserves the existing history request behavior.
+
+History `activities[]` entries (on both `conversation.active_turn.activities`
+and `messages[].activities`) include an optional, additive metadata-only
+`service_outcome` object (`{stage, downstream_status?, error_code?, operation?, connection_id?}`)
+for service tool calls. `connection_id` is omitted on personal and organization
+channel guest turns and otherwise included only when the caller's
+`nyx__search_tools` would show that connection's ID. See
+[Service tool outcomes](chat/08-nyxagent-engine.md#service-tool-outcomes) and
+[Activity history compatibility](chat/activity-history-compat.md).
 
 Authored skill tool results and proposal listings include `review_url`, an
 absolute link to `/assistant?c={conversation_id}&card={acknowledgement_id}`.

@@ -14,33 +14,12 @@ import {
 import { useNodes } from "@/hooks/use-nodes";
 import { useSavedLogins } from "@/hooks/use-saved-logins";
 
-export function MachineGrantPicker({
-  kind,
-  value,
-  onChange,
-  disabled,
-  org,
-  footer,
-  allowedIds,
-  title,
-  idPrefix = kind,
-  emptyHint,
-  breadcrumb,
-}: {
-  readonly breadcrumb?: string;
-  readonly emptyHint?: string;
-  readonly allowedIds?: readonly string[];
-  readonly title?: string;
-  readonly idPrefix?: string;
-  readonly org?: string;
-  readonly footer?: React.ReactNode;
-  readonly kind: "machines" | "logins";
-  readonly value: readonly string[];
-  readonly onChange: (ids: string[]) => void;
-  readonly disabled?: boolean;
-}) {
-  useUiTranslation();
-  const [search, setSearch] = useState("");
+export function useMachineGrantRows(
+  kind: "machines" | "logins",
+  value: readonly string[],
+  org?: string,
+  allowedIds?: readonly string[],
+) {
   const nodes = useNodes({ enabled: kind === "machines" });
   const logins = useSavedLogins("all", kind === "logins");
   const rows =
@@ -70,6 +49,37 @@ export function MachineGrantPicker({
       ? { id, label: logins.data?.find(login => login.id === id)?.label ?? id, description: translateUi("No longer granted to this agent. Remove before saving.") }
       : { id, label: translateUi(loading ? "{{id}} (loading…)" : error ? "{{id}} (could not load)" : "{{id}} (unavailable)", { id }), description: undefined });
   const allRows = [...rows, ...unknown];
+  return { rows: allRows, availableRows: rows, inventory, error, pending: loading };
+}
+
+export function MachineGrantPicker({
+  kind,
+  value,
+  onChange,
+  disabled,
+  org,
+  footer,
+  allowedIds,
+  title,
+  idPrefix = kind,
+  emptyHint,
+  breadcrumb,
+}: {
+  readonly breadcrumb?: string;
+  readonly emptyHint?: string;
+  readonly allowedIds?: readonly string[];
+  readonly title?: string;
+  readonly idPrefix?: string;
+  readonly org?: string;
+  readonly footer?: React.ReactNode;
+  readonly kind: "machines" | "logins";
+  readonly value: readonly string[];
+  readonly onChange: (ids: string[]) => void;
+  readonly disabled?: boolean;
+}) {
+  useUiTranslation();
+  const [search, setSearch] = useState("");
+  const { rows: allRows, availableRows: rows, inventory, error, pending: loading } = useMachineGrantRows(kind, value, org, allowedIds);
   useDrawerSearchEntries(allRows.map((row) => ({
     id: `${idPrefix}-${row.id}`, title: row.label,
     breadcrumb: breadcrumb ?? `${translateUi("Access")} › ${translateUi(kind === "machines" ? "Machines" : "Saved logins")}`,

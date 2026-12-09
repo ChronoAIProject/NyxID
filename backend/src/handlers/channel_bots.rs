@@ -266,6 +266,8 @@ pub struct CreateChannelBotResponse {
     pub webhook_secret: Option<String>,
     pub webhook_secret_label: Option<&'static str>,
     pub setup_instructions: &'static [&'static str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup_warning: Option<String>,
     pub id: String,
     pub platform: String,
     pub label: String,
@@ -611,6 +613,10 @@ fn health_with_intake(
         facts.discord_intake = intake;
     }
     let recommendation = crate::services::channel_bot_health::recommend(&facts);
+    let mut diagnostics = diagnostics_response(&bot.diagnostics);
+    if crate::services::channel_bot_health::is_stale_native_discord_relay_failure(&facts) {
+        diagnostics.failure_reason = None;
+    }
     ChannelBotHealthResponse {
         answer_delivery: facts.answer_delivery,
         discord_intake: facts.discord_intake.clone(),
@@ -619,7 +625,7 @@ fn health_with_intake(
         label: bot.label.clone(),
         platform_bot_username: bot.platform_bot_username.clone(),
         user_id: bot.user_id.clone(),
-        diagnostics: diagnostics_response(&bot.diagnostics),
+        diagnostics,
         mode: facts.mode(),
         status: bot.status.clone(),
         webhook_registered: bot.webhook_registered,
@@ -665,7 +671,9 @@ fn health_with_nyxbot(
             bot.diagnostics.last_outbound_error.as_ref(),
         );
         response.answer_delivery = facts.answer_delivery;
-        if row.native_intake_refused && facts.failure_reason.is_none() {
+        if row.native_intake_refused
+            && crate::services::channel_bot_health::effective_failure_reason(&facts).is_none()
+        {
             facts.failure_reason =
                 Some(crate::services::channel_bot_health::codes::GATEWAY_INTAKE_REFUSED);
         }
@@ -909,6 +917,7 @@ impl CreateChannelBotResponse {
             } else {
                 descriptor.setup_instructions
             },
+            setup_warning: None,
             id: bot.id,
             platform: bot.platform,
             label: bot.label,
@@ -921,6 +930,11 @@ impl CreateChannelBotResponse {
             permission_setup_url,
             permission_setup_scopes,
         })
+    }
+
+    pub(crate) fn with_setup_warning(mut self, warning: Option<String>) -> Self {
+        self.setup_warning = warning;
+        self
     }
 }
 
@@ -1288,12 +1302,15 @@ pub(crate) async fn create_bot_with_link(
         } else {
             StatusCode::CREATED
         },
-        Json(CreateChannelBotResponse::from_bot(
-            create_result.bot,
-            descriptor,
-            webhook_url,
-            webhook_secret,
-        )?),
+        Json(
+            CreateChannelBotResponse::from_bot(
+                create_result.bot,
+                descriptor,
+                webhook_url,
+                webhook_secret,
+            )?
+            .with_setup_warning(create_result.setup_warning),
+        ),
     ))
 }
 
@@ -2887,5 +2904,107 @@ mod tests {
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("secret123"));
         assert!(!debug.contains("app_secret_val"));
+    }
+
+    #[tokio::test]
+    async fn discord_3176_regular_registration_warns_without_failing_when_message_content_is_off() {
+        use crate::services::channel_adapters::discord::DiscordAdapter;
+        use crate::services::telegram_new_api::TelegramApi;
+        use crate::test_utils::{connect_test_database, test_app_state, test_auth_user};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method, path},
+        };
+
+        let Some(db) = connect_test_database("discord_3176_register_warning").await else {
+            return;
+        };
+        let state = test_app_state(db);
+        let server = MockServer::start().await;
+        let adapter = DiscordAdapter::with_fixture_url(server.uri());
+        let telegram = TelegramApi {
+            http: &state.http_client,
+            base_url: "http://127.0.0.1:9",
+        };
+        let public_key = "a".repeat(64);
+
+        for (idx, flags, expect_warning) in [
+            (
+                "101",
+                Some(serde_json::json!({"id": "101", "flags": 1 << 15})),
+                true,
+            ),
+            (
+                "102",
+                Some(serde_json::json!({"id": "102", "flags": 1 << 18})),
+                false,
+            ),
+            (
+                "103",
+                Some(serde_json::json!({"id": "103", "flags": 1 << 19})),
+                false,
+            ),
+            ("104", None, false),
+        ] {
+            let token = format!("fixture-token-{idx}");
+            let _user_mock = Mock::given(method("GET"))
+                .and(path("/users/@me"))
+                .and(header("authorization", format!("Bot {token}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": idx,
+                    "username": format!("bot_{idx}"),
+                    "bot": true
+                })))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let _app_mock = Mock::given(method("GET"))
+                .and(path("/applications/@me"))
+                .and(header("authorization", format!("Bot {token}")))
+                .respond_with(match flags {
+                    Some(body) => ResponseTemplate::new(200).set_body_json(body),
+                    None => ResponseTemplate::new(500),
+                })
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let owner = uuid::Uuid::new_v4().to_string();
+            let (status, Json(created)) = create_bot_with_adapter(
+                &state,
+                test_auth_user(&owner),
+                TelemetryContext::default(),
+                serde_json::from_value(serde_json::json!({
+                    "platform": "discord",
+                    "bot_token": token,
+                    "public_key": &public_key,
+                    "label": format!("Bot {idx}"),
+                }))
+                .unwrap(),
+                &adapter,
+                &telegram,
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::CREATED);
+            let value = serde_json::to_value(&created).unwrap();
+            if expect_warning {
+                let warning = value["setup_warning"]
+                    .as_str()
+                    .expect("missing-intent registration must include setup_warning");
+                assert!(
+                    warning.contains("Message Content Intent")
+                        && warning.contains(
+                            "Discord Developer Portal > Bot > Privileged Gateway Intents"
+                        ),
+                    "{warning}"
+                );
+            } else {
+                assert!(
+                    value.get("setup_warning").is_none(),
+                    "case {idx} should not include setup_warning: {value}"
+                );
+            }
+        }
+        state.db.drop().await.unwrap();
     }
 }
