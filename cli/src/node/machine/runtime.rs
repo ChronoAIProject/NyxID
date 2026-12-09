@@ -2248,7 +2248,7 @@ impl Runtime {
                 self.redactor
                     .lock()
                     .await
-                    .register(&value)
+                    .register_credential(&value)
                     .map_err(anyhow::Error::msg)?;
                 browser
                     .as_ref()
@@ -4162,7 +4162,7 @@ mod authority_runtime_tests {
             .await
             .register("TOP_SECRET_VALUE")
             .unwrap();
-        runtime.redactor.lock().await.register("秘密").unwrap();
+        runtime.redactor.lock().await.register("秘密密码").unwrap();
         std::fs::write(
             root.path().join("workspace/secret_small.txt"),
             "🌿TOP_SECRET_VALUE".as_bytes(),
@@ -4211,7 +4211,7 @@ mod authority_runtime_tests {
         assert_eq!(p2["content"], "[redacted]");
         assert!(!p2.to_string().contains("TOP_SECRET"));
 
-        let boundary_secret = format!("{}秘密tail", "a".repeat(4095));
+        let boundary_secret = format!("{}秘密密码tail", "a".repeat(4095));
         std::fs::write(
             root.path().join("workspace/secret_boundary.txt"),
             boundary_secret.as_bytes(),
@@ -4228,6 +4228,205 @@ mod authority_runtime_tests {
         assert_eq!(
             redacted_content,
             format!("{}[redacted]tail", "a".repeat(4095))
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn env_redaction_is_job_scoped_while_credentials_and_long_owner_text_stay_process_wide() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("node");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&config_dir).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let runtime = Runtime::new(
+            &Config {
+                shell: true,
+                files: true,
+                computer: true,
+                allow_root: true,
+                roots: vec![workspace],
+                ..Default::default()
+            },
+            &uuid::Uuid::new_v4().to_string(),
+            &config_dir,
+        )
+        .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(100);
+        runtime.connect(sender, b"authority test").await.unwrap();
+        let id = || uuid::Uuid::new_v4().to_string();
+        let mut authority = nyxid_machine::authority::Authority {
+            require_v2: true,
+            context_id: id(),
+            generation: 1,
+            mode: "shared_legacy".into(),
+            agent_id: id(),
+            owner_id: id(),
+            actor_id: id(),
+            group_id: None,
+            runtime_id: runtime.runtime_id.clone(),
+            conversation_id: format!("nyxa-{}", uuid::Uuid::new_v4().simple()),
+            turn_id: id(),
+            lease_id: id(),
+            revision: 1,
+            expires_at_ms: chrono::Utc::now().timestamp_millis() + 9_000,
+            capabilities: nyxid_machine::authority::Capabilities {
+                shell: true,
+                files: true,
+                ..Default::default()
+            },
+        };
+        let probe = "2026-12-11 total 1100 item 31";
+        let env_secret = "synthetic-runtime-env-secret-12345";
+        let totp_code = "287082";
+        let owner_secret = "owner-desktop-secret-98765";
+        std::fs::write(
+            root.path().join("workspace/notes.txt"),
+            format!("{probe}|{env_secret}|{totp_code}|{owner_secret}"),
+        )
+        .unwrap();
+
+        // 1. Short env value ("1") never poisons job_id, stdout, or later operations;
+        //    long env value is redacted inside this job's own output only.
+        let job_id = "11111111-1111-4111-8111-111111111111";
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let exec = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Exec,
+                    json!({
+                        "job_id": job_id,
+                        "runtime_id": authority.runtime_id,
+                        "command": format!("printf '%s|%s' \"$API_TOKEN\" '{probe}'"),
+                        "env": {"ANY_FLAG": "1", "API_TOKEN": env_secret},
+                        "timeout_secs": 10,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(exec["exit_code"], 0, "{exec}");
+        assert_eq!(exec["job_id"], job_id);
+        assert_eq!(exec["stdout"], format!("[redacted]|{probe}"));
+
+        // 2. ReadFile after that job still sees both the probe and the job-only env value.
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let file = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::ReadFile,
+                    json!({
+                        "path": "notes.txt",
+                        "encoding": "text",
+                        "limit": 4096,
+                        "offset": 0,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(
+            file["content"],
+            format!("{probe}|{env_secret}|{totp_code}|{owner_secret}")
+        );
+
+        // 3. Node-injected saved-login credential (6-digit TOTP) and >= 8-byte
+        //    owner desktop input redact process-wide, while short owner input ("1")
+        //    never registers.
+        runtime
+            .redactor
+            .lock()
+            .await
+            .register_credential(totp_code)
+            .unwrap();
+        let mut session = super::desktop::custody_test_session();
+        let session_id = session.id;
+        session.controller = Some("owner".into());
+        session.control_revision = 1;
+        session.owner_text = zeroize::Zeroizing::new("1".into());
+        *runtime
+            .desktop_for(nyxid_machine::desktop::Display::Secure)
+            .session
+            .lock()
+            .await = Some(session);
+        runtime
+            .execute(
+                Operation::DesktopControl,
+                json!({"session_id": session_id, "viewer_id": "owner", "owner": false, "revision": 2}),
+            )
+            .await
+            .unwrap();
+        {
+            let desktop = runtime.desktop_for(nyxid_machine::desktop::Display::Secure);
+            let mut guard = desktop.session.lock().await;
+            let active = guard.as_mut().unwrap();
+            active.controller = Some("owner".into());
+            active.owner_text = zeroize::Zeroizing::new(owner_secret.into());
+        }
+        runtime
+            .execute(
+                Operation::DesktopControl,
+                json!({"session_id": session_id, "viewer_id": "owner", "owner": false, "revision": 3}),
+            )
+            .await
+            .unwrap();
+
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let file_after = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::ReadFile,
+                    json!({
+                        "path": "notes.txt",
+                        "encoding": "text",
+                        "limit": 4096,
+                        "offset": 0,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(
+            file_after["content"],
+            format!("{probe}|{env_secret}|[redacted]|[redacted]")
+        );
+
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let exec_after = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Exec,
+                    json!({
+                        "job_id": uuid::Uuid::new_v4().to_string(),
+                        "runtime_id": authority.runtime_id,
+                        "command": "cat notes.txt",
+                        "timeout_secs": 10,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(exec_after["exit_code"], 0, "{exec_after}");
+        assert_eq!(
+            exec_after["stdout"],
+            format!("{probe}|{env_secret}|[redacted]|[redacted]")
         );
 
         runtime.shutdown().await;
