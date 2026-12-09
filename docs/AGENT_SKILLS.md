@@ -441,6 +441,10 @@ such as "allow" never approves publication. Full access publishes and pins
 immediately through the same core and fences, with a linked receipt instead of
 a review card. That receipt permits inspecting and discarding the proposal.
 
+These access-mode rules apply to publication-capable operations. The native
+editor's `/draft` routes stage a draft for owner review in every access mode;
+see [Editable pin controls and routes](#editable-pin-controls-and-routes).
+
 Identical pending, never-dispatched drafts reuse their original proposal/card
 across turns and concurrent threads while the original owner's conversation and
 its bound authoring key remain valid. An expired card
@@ -601,10 +605,12 @@ draft bodies by exact proposal ID from the learning list and edits `SKILL.md`
 and existing `.md` and `.txt` files one at a time. Each save validates the complete
 draft, sends `{revision, draft}` to
 `PUT learning/proposals/{proposal_id}/draft`, and reads back the saved revision
-and file. This personal-owner save refreshes the explicit review card without
-publishing or attaching in any access mode. A stale revision or ambiguous save
-response requires a reload and retains local text. If the same file changed,
-the editor displays both versions before the owner chooses which text to keep.
+and file. Its [raw JSON validation](AGENT_LEARNING.md#current-http-editor-contract)
+precedes draft conversion and saving. This personal-owner save refreshes the
+explicit review card without publishing or attaching in any access mode. A stale
+revision or ambiguous save response requires a reload and retains local text.
+If the same file changed, the editor displays both versions before the owner
+chooses which text to keep.
 Publication review opens the selected proposal in Web Skills and follows the
 existing owner approval rules. Both editor routes require first-party human
 authentication and the existing engine/authoring gates; deploy backend support
