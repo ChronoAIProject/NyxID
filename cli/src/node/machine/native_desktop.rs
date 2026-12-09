@@ -148,10 +148,10 @@ fn rgb_from_bgra(
 pub(super) mod drag {
     use anyhow::{Context, Result, bail};
     use serde_json::Value;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    const DEFAULT_DURATION_MS: u64 = 300;
-    const MIN_DURATION_MS: u64 = 240;
+    const DEFAULT_DURATION_MS: u64 = 400;
+    const MIN_DURATION_MS: u64 = 380;
     const MAX_DURATION_MS: u64 = 500;
     const DEFAULT_TRAVEL_STEPS: usize = 14;
     const MIN_TRAVEL_STEPS: usize = 8;
@@ -160,10 +160,49 @@ pub(super) mod drag {
     // renderer IPC asynchronously: arrival triggers dragenter, the first extra
     // motion triggers dragover (which calls preventDefault), and the second
     // extra motion reports the updated accepted operation via XdndStatus before
-    // ButtonRelease dispatches XdndDrop.
+    // ButtonRelease dispatches XdndDrop. Under CPU pressure, ~13 ms steps let
+    // XDragDropClient coalesce settle motions while waiting for XdndStatus, so
+    // destination settle motions and the pre-release dwell keep dedicated floors.
     const TARGET_SETTLE_MOTIONS: usize = 2;
     const MIN_STEP_DELAY_MS: u64 = 12;
-    const MIN_PRE_RELEASE_MS: u64 = 25;
+    const MIN_SETTLE_DELAY_MS: u64 = 60;
+    const MIN_PRE_RELEASE_MS: u64 = 80;
+    // Chromium Aura/X11 classifies a second ButtonPress within 500 ms and a few
+    // pixels of the prior press (even across drags or page navigations) as a
+    // double-click (detail=2), which enters text selection and suppresses HTML5
+    // dragstart. Guard nearby same-button presses past that window in short
+    // authority-checked slices before pressing.
+    pub const DOUBLE_CLICK_GUARD_MS: u64 = 550;
+    pub const DOUBLE_CLICK_GUARD_DISTANCE_PX: i32 = 16;
+    const AUTHORITY_POLL_SLICE_MS: u64 = 25;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LastButtonPress {
+        pub at: Instant,
+        pub button: u8,
+        pub pos: (i16, i16),
+    }
+
+    pub fn double_click_guard_delay(
+        last_press: Option<LastButtonPress>,
+        button: u8,
+        pos: (i16, i16),
+        now: Instant,
+    ) -> Duration {
+        let Some(prev) = last_press else {
+            return Duration::ZERO;
+        };
+        if prev.button != button {
+            return Duration::ZERO;
+        }
+        let dx = (i32::from(pos.0) - i32::from(prev.pos.0)).abs();
+        let dy = (i32::from(pos.1) - i32::from(prev.pos.1)).abs();
+        if dx > DOUBLE_CLICK_GUARD_DISTANCE_PX || dy > DOUBLE_CLICK_GUARD_DISTANCE_PX {
+            return Duration::ZERO;
+        }
+        Duration::from_millis(DOUBLE_CLICK_GUARD_MS)
+            .saturating_sub(now.saturating_duration_since(prev.at))
+    }
 
     pub fn parse_button(args: &Value) -> Result<u8> {
         match args["button"].as_str().unwrap_or("left") {
@@ -203,7 +242,9 @@ pub(super) mod drag {
         pub to: (i16, i16),
         pub travel_steps: usize,
         pub target_settle_motions: usize,
+        pub pre_press_delay: Duration,
         pub step_delay: Duration,
+        pub settle_delay: Duration,
         pub pre_release_delay: Duration,
     }
 
@@ -226,19 +267,33 @@ pub(super) mod drag {
             let total_ms = parse_u64(&args["duration_ms"])
                 .unwrap_or(DEFAULT_DURATION_MS)
                 .clamp(MIN_DURATION_MS, MAX_DURATION_MS);
-            let held_motions = travel_steps + TARGET_SETTLE_MOTIONS;
-            let motion_budget_ms = total_ms.saturating_sub(MIN_PRE_RELEASE_MS);
-            let step_ms = (motion_budget_ms / held_motions as u64).max(MIN_STEP_DELAY_MS);
-            let pre_release_ms = step_ms.max(MIN_PRE_RELEASE_MS);
+            let min_target_ms =
+                TARGET_SETTLE_MOTIONS as u64 * MIN_SETTLE_DELAY_MS + MIN_PRE_RELEASE_MS;
+            let travel_budget_ms = total_ms.saturating_sub(min_target_ms);
+            let step_ms = (travel_budget_ms / travel_steps as u64).max(MIN_STEP_DELAY_MS);
+            let settle_ms = step_ms.max(MIN_SETTLE_DELAY_MS);
+            let pre_release_ms = settle_ms.max(MIN_PRE_RELEASE_MS);
             Ok(Self {
                 button,
                 from,
                 to,
                 travel_steps,
                 target_settle_motions: TARGET_SETTLE_MOTIONS,
+                pre_press_delay: Duration::ZERO,
                 step_delay: Duration::from_millis(step_ms),
+                settle_delay: Duration::from_millis(settle_ms),
                 pre_release_delay: Duration::from_millis(pre_release_ms),
             })
+        }
+
+        pub fn with_double_click_guard(
+            mut self,
+            last_press: Option<LastButtonPress>,
+            now: Instant,
+        ) -> Self {
+            self.pre_press_delay =
+                double_click_guard_delay(last_press, self.button, self.from, now);
+            self
         }
 
         pub fn held_motion_points(&self) -> Vec<(i16, i16)> {
@@ -273,11 +328,23 @@ pub(super) mod drag {
     ) -> Result<()> {
         check_authority()?;
         perform(DragAction::Move(plan.from.0, plan.from.1))?;
+        let mut remaining = plan.pre_press_delay;
+        while !remaining.is_zero() {
+            check_authority()?;
+            let slice = remaining.min(Duration::from_millis(AUTHORITY_POLL_SLICE_MS));
+            perform(DragAction::Sleep(slice))?;
+            remaining -= slice;
+        }
         check_authority()?;
         perform(DragAction::Press(plan.button))?;
         let result = (|| -> Result<()> {
-            for (x, y) in plan.held_motion_points() {
-                perform(DragAction::Sleep(plan.step_delay))?;
+            for (index, (x, y)) in plan.held_motion_points().into_iter().enumerate() {
+                let delay = if index < plan.travel_steps {
+                    plan.step_delay
+                } else {
+                    plan.settle_delay
+                };
+                perform(DragAction::Sleep(delay))?;
                 check_authority()?;
                 perform(DragAction::Move(x, y))?;
             }
@@ -295,10 +362,13 @@ pub(super) mod drag {
 
 #[cfg(test)]
 mod tests {
-    use super::drag::{DragAction, DragPlan, execute_drag};
+    use super::drag::{
+        DOUBLE_CLICK_GUARD_DISTANCE_PX, DOUBLE_CLICK_GUARD_MS, DragAction, DragPlan,
+        LastButtonPress, double_click_guard_delay, execute_drag,
+    };
     use super::*;
     use serde_json::json;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn record_drag(args: &serde_json::Value) -> Result<Vec<DragAction>> {
         let plan = DragPlan::from_args(args)?;
@@ -420,12 +490,27 @@ mod tests {
             })
             .sum();
         assert!(
-            total_sleep >= Duration::from_millis(220) && total_sleep <= Duration::from_millis(520),
+            total_sleep >= Duration::from_millis(360) && total_sleep <= Duration::from_millis(520),
             "drag pacing {total_sleep:?} must be within Chromium/responsiveness bounds"
         );
+        // The two target settle motions and pre-release dwell each get
+        // dedicated floors so Chromium completes dragenter -> dragover ->
+        // XdndStatus even under CPU contention.
+        let sleeps: Vec<Duration> = held
+            .iter()
+            .filter_map(|e| match *e {
+                DragAction::Sleep(d) => Some(d),
+                _ => None,
+            })
+            .collect();
         assert!(
-            matches!(held.last(), Some(DragAction::Sleep(d)) if *d >= Duration::from_millis(25)),
-            "expected pre-release settle pause before ButtonRelease, got {:?}",
+            sleeps[sleeps.len() - 3] >= Duration::from_millis(60)
+                && sleeps[sleeps.len() - 2] >= Duration::from_millis(60),
+            "expected >=60ms settle sleeps before target settle motions, got {sleeps:?}"
+        );
+        assert!(
+            matches!(held.last(), Some(DragAction::Sleep(d)) if *d >= Duration::from_millis(80)),
+            "expected >=80ms pre-release settle pause before ButtonRelease, got {:?}",
             held.last()
         );
     }
@@ -438,7 +523,8 @@ mod tests {
         ] {
             let plan = DragPlan::from_args(&fast).unwrap();
             assert!(plan.step_delay >= Duration::from_millis(12));
-            assert!(plan.pre_release_delay >= Duration::from_millis(25));
+            assert!(plan.settle_delay >= Duration::from_millis(60));
+            assert!(plan.pre_release_delay >= Duration::from_millis(80));
             let events = record_drag(&fast).unwrap();
             let total_sleep: Duration = events
                 .iter()
@@ -447,7 +533,11 @@ mod tests {
                     _ => None,
                 })
                 .sum();
-            assert!(total_sleep >= Duration::from_millis(220), "{total_sleep:?}");
+            assert!(
+                total_sleep >= Duration::from_millis(360)
+                    && total_sleep <= Duration::from_millis(520),
+                "{total_sleep:?}"
+            );
         }
 
         let slow = json!({
@@ -589,5 +679,145 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("desktop controller changed"));
         assert_eq!(pre_release.last().copied(), Some(DragAction::Release(1)));
+    }
+
+    #[test]
+    fn double_click_guard_waits_only_for_recent_nearby_same_button_press() {
+        let t0 = Instant::now();
+        let prev = LastButtonPress {
+            at: t0,
+            button: 1,
+            pos: (193, 280),
+        };
+        assert_eq!(
+            double_click_guard_delay(None, 1, (193, 280), t0),
+            Duration::ZERO
+        );
+        // Back-to-back press at the same point after 470 ms waits the remaining 80 ms.
+        assert_eq!(
+            double_click_guard_delay(Some(prev), 1, (193, 280), t0 + Duration::from_millis(470)),
+            Duration::from_millis(DOUBLE_CLICK_GUARD_MS - 470)
+        );
+        // Within spatial guard radius on both axes still guards.
+        assert_eq!(
+            double_click_guard_delay(
+                Some(prev),
+                1,
+                (
+                    193 + DOUBLE_CLICK_GUARD_DISTANCE_PX as i16,
+                    280 - DOUBLE_CLICK_GUARD_DISTANCE_PX as i16,
+                ),
+                t0 + Duration::from_millis(100),
+            ),
+            Duration::from_millis(DOUBLE_CLICK_GUARD_MS - 100)
+        );
+        // Outside spatial guard radius, different button, or past window pays zero delay.
+        assert_eq!(
+            double_click_guard_delay(
+                Some(prev),
+                1,
+                (193 + DOUBLE_CLICK_GUARD_DISTANCE_PX as i16 + 1, 280),
+                t0 + Duration::from_millis(100),
+            ),
+            Duration::ZERO
+        );
+        assert_eq!(
+            double_click_guard_delay(Some(prev), 3, (193, 280), t0 + Duration::from_millis(100)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            double_click_guard_delay(
+                Some(prev),
+                1,
+                (193, 280),
+                t0 + Duration::from_millis(DOUBLE_CLICK_GUARD_MS),
+            ),
+            Duration::ZERO
+        );
+        // Extreme i16 coordinates must not overflow distance arithmetic.
+        let far = LastButtonPress {
+            at: t0,
+            button: 1,
+            pos: (i16::MIN, i16::MIN),
+        };
+        assert_eq!(
+            double_click_guard_delay(
+                Some(far),
+                1,
+                (i16::MAX, i16::MAX),
+                t0 + Duration::from_millis(10),
+            ),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn drag_pre_press_guard_sleeps_in_authority_checked_slices_before_press() {
+        let t0 = Instant::now();
+        let prev = LastButtonPress {
+            at: t0,
+            button: 1,
+            pos: (193, 280),
+        };
+        let plan = DragPlan::from_args(&json!({
+            "from_x": 193,
+            "from_y": 280,
+            "to_x": 403,
+            "to_y": 298,
+            "button": "left",
+            "duration_ms": 0
+        }))
+        .unwrap()
+        .with_double_click_guard(Some(prev), t0 + Duration::from_millis(485));
+        assert_eq!(plan.pre_press_delay, Duration::from_millis(65));
+
+        let mut events = Vec::new();
+        execute_drag(
+            &plan,
+            || Ok(()),
+            |action| {
+                events.push(action);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(events[0], DragAction::Move(193, 280));
+        assert_eq!(
+            &events[1..5],
+            &[
+                DragAction::Sleep(Duration::from_millis(25)),
+                DragAction::Sleep(Duration::from_millis(25)),
+                DragAction::Sleep(Duration::from_millis(15)),
+                DragAction::Press(1),
+            ]
+        );
+        assert_eq!(events.last().copied(), Some(DragAction::Release(1)));
+
+        // Losing authority during pre-press guard aborts before pressing with no stray release.
+        let mut aborted = Vec::new();
+        let mut checks = 0usize;
+        let err = execute_drag(
+            &plan,
+            || {
+                checks += 1;
+                if checks > 2 {
+                    anyhow::bail!("desktop controller changed");
+                }
+                Ok(())
+            },
+            |action| {
+                aborted.push(action);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("desktop controller changed"));
+        assert_eq!(
+            aborted,
+            vec![
+                DragAction::Move(193, 280),
+                DragAction::Sleep(Duration::from_millis(25)),
+            ]
+        );
     }
 }

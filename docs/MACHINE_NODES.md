@@ -392,6 +392,16 @@ model knows when to use them. Names:
 - **Environment hygiene.**
   - Child processes get a clean environment: an allowlist (PATH, HOME, USER,
     LANG/LC_*, TERM=dumb, SHELL, TMPDIR) plus request-provided `env`, bounded.
+  - Request-provided `env` values of at least 8 UTF-8 bytes (and their common
+    encodings: base64, base64url, hex, percent-encoding) are scrubbed only from
+    the output of the job that declared them (live streaming, foreground
+    summaries and retained/paginated reads) within a bounded aggregate per-job
+    scrub registry; values under 8 bytes are not registered, and request `env`
+    values never enter the process-wide session redactor.
+  - Process-wide session redaction covers node-injected credentials across all
+    machine outputs — saved-login values of any non-empty length (including
+    6-digit TOTP codes) and job-bound service gateway tokens — plus owner
+    desktop input of at least 8 UTF-8 bytes.
   - They never inherit NyxID or node secrets: tokens, signing secret, keychain
     or credential-store paths, `NYXID_*` variables.
   - File tools refuse the node's own config/credential directories even inside
@@ -708,12 +718,16 @@ logging to a website and then hand back the control to nyxbot".
     in-process X11 capture on Linux and ScreenCaptureKit on macOS (the same
     Screen Recording permission). Linux owner input uses a separate XTest
     connection; macOS uses a separate human cua session. Linux owner `drag`
-    input presses at the start point, sends paced interpolated pointer motions
-    across the path with destination settle motions and a pre-release dwell
-    (total duration bounded to 240–500 ms so Chromium's X11 drag-and-drop loop
-    completes `dragenter`/`dragover`/`drop` without stalling input), and
-    releases the held button even if controller authority changes or a stop
-    cancels the drag mid-flight.
+    input moves to the start point, guards against Chromium's 500 ms X11
+    double-click window (waiting only the remainder of 550 ms in bounded
+    authority-checked slices if the immediately preceding press on the same
+    button was within 16 px so `dragstart` is not suppressed as `detail=2`),
+    presses, sends paced interpolated pointer motions across the path with two
+    target settle motions (≥60 ms each) and a pre-release dwell (≥80 ms; active
+    drag pacing bounded to 380–500 ms so Chromium's X11 drag-and-drop loop
+    completes `dragenter`/`dragover`/`drop` even under CPU pressure without
+    stalling input), and releases the held button even if controller authority
+    changes or a stop cancels the drag mid-flight.
   - Capture runs at 30 Hz with changed 64-pixel tile detection, merging dirty
     tiles into a JPEG rectangle. Idle screens send no frames. Each rectangle
     identifies its base sequence; missed frames request a fresh complete frame.
