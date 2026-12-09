@@ -1031,7 +1031,6 @@ disclosure in the same settings hierarchy.
 | --- | --- |
 | `permissions` | Access mode and specialist access requests in two checkmark groups; Full access warning |
 | `tasks` | Five limits in continuations and specialist/group hand-off groups; feature-gated Built-in skills for specialists |
-
 | `tasks/organizations` | [Organization specialist limits](../ORG_AGENTS.md#specialist-limits) |
 | `automations` | Capped automation list, Manage automations, timezone and budgets |
 | `notifications` | Push-kind switches and explanations |

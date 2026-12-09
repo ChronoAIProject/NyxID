@@ -336,7 +336,7 @@ On iOS and Android, open the agent's Skills list and select an attached
 version to manage activation and preload. The activation control requires
 `assistant:skill-pin-disable`. Saving or clearing preload uses the current
 agent skill revision. Skill package previews remain read-only in the app.
-File editing opens the selected agent's Web Skills page.
+Personal draft editing follows the [native editor contract](#editable-pin-controls-and-routes).
 
 For each owner turn, the host retrieves each selected package once through
 the same live, scoped Ornn reader as `skill_read`, verifies its exact version
