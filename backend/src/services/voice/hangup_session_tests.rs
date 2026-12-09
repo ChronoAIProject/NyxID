@@ -1,6 +1,6 @@
 use super::session;
 use crate::models::assistant_voice::{REQUESTS, RequestState, VoiceRequest};
-use crate::models::assistant_voice_session::SessionState;
+use crate::models::assistant_voice_session::{COLLECTION_NAME, SessionState};
 use mongodb::bson::doc;
 
 #[tokio::test]
@@ -19,9 +19,9 @@ async fn spoken_end_is_generation_fenced_idempotent_and_preserves_accepted_work(
     )
     .await
     .unwrap();
-    let mut stale = call.clone();
-    stale.generation += 1;
-    assert!(session::end_from_speech(&state.db, &stale).await.is_err());
+    let mut future = call.clone();
+    future.generation += 1;
+    assert!(session::end_from_speech(&state.db, &future).await.is_err());
     let current = session::get(&state.db, &call.user_id, &thread.id, &call.id)
         .await
         .unwrap();
@@ -44,4 +44,36 @@ async fn spoken_end_is_generation_fenced_idempotent_and_preserves_accepted_work(
         .unwrap();
     assert_eq!(accepted.state, RequestState::Queued);
     state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn older_generation_spoken_end_leaves_recovered_row_unchanged() {
+    let (state, _, call) = super::tests::setup("spoken_end_older_generation").await;
+    let rows = state
+        .db
+        .collection::<mongodb::bson::Document>(COLLECTION_NAME);
+    // Keep the owner and lease valid so only generation can reject the old worker.
+    rows.update_one(
+        doc! {"_id": &call.id},
+        doc! {"$set": {"state": "active"}, "$inc": {"generation": 1}},
+    )
+    .await
+    .unwrap();
+    let before = rows
+        .find_one(doc! {"_id": &call.id})
+        .await
+        .unwrap()
+        .unwrap();
+    let result = session::end_from_speech(&state.db, &call).await;
+    let after = rows
+        .find_one(doc! {"_id": &call.id})
+        .await
+        .unwrap()
+        .unwrap();
+    state.db.drop().await.unwrap();
+    assert_eq!(
+        after, before,
+        "an old worker must not mutate any recovered field"
+    );
+    assert!(result.is_err());
 }
