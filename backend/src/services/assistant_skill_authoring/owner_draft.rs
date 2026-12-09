@@ -1,5 +1,13 @@
 use super::*;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftSelection {
+    pub expected_revision: i64,
+    pub version: String,
+    pub sha256: String,
+}
+
 pub async fn create_improve_draft(
     state: &AppState,
     chat: &ChatAuthority,
@@ -7,6 +15,39 @@ pub async fn create_improve_draft(
     skill_id: &str,
     reader: &impl crate::services::agent_skill_service::OrnnReader,
     validator: &impl crate::services::agent_skill_service::OrnnReader,
+) -> AppResult<Value> {
+    improve_draft(state, chat, agent_id, skill_id, (reader, validator), None).await
+}
+
+pub async fn open_improve_draft(
+    state: &AppState,
+    chat: &ChatAuthority,
+    agent_id: &str,
+    skill_id: &str,
+    selection: &DraftSelection,
+    reader: &impl crate::services::agent_skill_service::OrnnReader,
+) -> AppResult<Value> {
+    improve_draft(
+        state,
+        chat,
+        agent_id,
+        skill_id,
+        (reader, reader),
+        Some(selection),
+    )
+    .await
+}
+
+async fn improve_draft(
+    state: &AppState,
+    chat: &ChatAuthority,
+    agent_id: &str,
+    skill_id: &str,
+    (reader, validator): (
+        &impl crate::services::agent_skill_service::OrnnReader,
+        &impl crate::services::agent_skill_service::OrnnReader,
+    ),
+    selection: Option<&DraftSelection>,
 ) -> AppResult<Value> {
     require_author(&state.db, chat).await?;
     let agent = team::maintained_agent(&state.db, &chat.user_id, agent_id).await?;
@@ -22,6 +63,16 @@ pub async fn create_improve_draft(
         .find(|pin| pin.skill_id == skill_id && pin.source == "ornn")
         .cloned()
         .ok_or_else(|| AppError::NotFound("Attached skill not found".into()))?;
+    if let Some(selection) = selection
+        && (pin.disabled
+            || agent.skills_revision != selection.expected_revision
+            || pin.version != selection.version
+            || pin.sha256 != selection.sha256)
+    {
+        return Err(AppError::Conflict(
+            "The attached skill changed; reload before editing".into(),
+        ));
+    }
     if !pin.dependencies.is_empty() {
         return Err(AppError::Conflict(
             "skill_dependencies_unsupported: skills with pinned dependencies cannot be improved here; draft the improvement from the agent's chat".into(),
@@ -81,9 +132,13 @@ pub async fn create_improve_draft(
         chat,
         &agent,
         body,
-        reader,
-        validator,
+        (reader, validator),
         |fingerprint| Ok(format!("{seed}:{fingerprint}")),
+        if selection.is_some() {
+            PublicationMode::ReviewOnly
+        } else {
+            PublicationMode::FollowAccessMode
+        },
     )
     .await
 }
@@ -104,9 +159,12 @@ async fn submit_owner_draft(
     chat: &ChatAuthority,
     agent: &crate::models::assistant_agent::AssistantAgent,
     body: GeneratedProposal,
-    reader: &impl crate::services::agent_skill_service::OrnnReader,
-    validator: &impl crate::services::agent_skill_service::OrnnReader,
+    (reader, validator): (
+        &impl crate::services::agent_skill_service::OrnnReader,
+        &impl crate::services::agent_skill_service::OrnnReader,
+    ),
     seed: impl FnOnce(&str) -> AppResult<String>,
+    mode: PublicationMode,
 ) -> AppResult<Value> {
     let agent = agent.clone();
     let encoded = validate_body(&body)?;
@@ -123,6 +181,47 @@ async fn submit_owner_draft(
     let collection = state
         .db
         .collection::<AssistantAgentLearningProposal>(PROPOSALS_COLLECTION_NAME);
+    if mode == PublicationMode::ReviewOnly
+        && let Some(existing) = collection.find_one(doc! {"_id": &id}).await?
+    {
+        if existing.owner_id != chat.user_id
+            || existing.agent_id != agent.id
+            || existing.source != ProposalSource::Authored
+            || !matches!(existing.status.as_str(), "pending" | "publication_failed")
+            || existing
+                .publication
+                .as_ref()
+                .is_some_and(|p| !review::non_effective(p, Utc::now()))
+        {
+            return Err(AppError::Conflict(
+                "The skill draft can no longer be edited; review its current status".into(),
+            ));
+        }
+        let bytes =
+            crate::services::assistant_learning_record::body(&state.encryption_keys, &existing)
+                .await?;
+        let saved = review::decode_draft(&existing, &bytes)?;
+        if saved.base_skill != body.base_skill {
+            return Err(AppError::Conflict("The skill draft base changed".into()));
+        }
+        let card = state
+            .db
+            .collection::<AssistantAcknowledgement>(ACKNOWLEDGEMENTS_COLLECTION_NAME)
+            .find_one(doc! {
+                "user_id": &chat.user_id,
+                "tool_name": review::TOOL,
+                "authored_skill.proposal_id": &existing.id,
+                "authored_skill.revision": existing.revision,
+            })
+            .await?;
+        if card.is_none() {
+            // A prior save or open can commit the draft before review preparation fails.
+            return raise_review_card(state, chat, &agent.id, &existing.id, reader, mode).await;
+        }
+        // Reopening retains the saved revision and its original review card.
+        tracing::debug!(agent_id = %agent.id, proposal_id = %existing.id, revision = existing.revision, "Resumed owner skill draft");
+        return Ok(serde_json::json!({"proposal_id": existing.id}));
+    }
     let mut inserted = false;
     if collection.find_one(doc! {"_id":&id}).await?.is_none() {
         if collection
@@ -227,7 +326,8 @@ async fn submit_owner_draft(
         trigger_run_id: None,
         routing: Some(crate::models::assistant_acknowledgement::CardRouting::NotInvolved),
     };
-    if !chat.guest
+    if mode == PublicationMode::FollowAccessMode
+        && !chat.guest
         && acks::effective_access_mode(&state.db, chat).await?
             == crate::models::assistant_settings::AccessMode::Autopilot
     {

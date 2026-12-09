@@ -166,7 +166,7 @@ pub async fn reject(
 
 #[path = "assistant_agent_learning/edit.rs"]
 mod proposal_edit;
-pub use proposal_edit::edit;
+pub use proposal_edit::{edit, edit_draft};
 
 #[derive(Debug, Serialize)]
 pub struct ValidateResponse {

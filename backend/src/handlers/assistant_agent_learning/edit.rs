@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::assistant_skill_authoring::{self as authoring, PublicationMode};
 
 pub async fn edit(
     State(state): State<AppState>,
@@ -6,9 +7,57 @@ pub async fn edit(
     Path((agent_id, proposal_id)): Path<(String, String)>,
     Json(body): Json<EditBody>,
 ) -> AppResult<Json<serde_json::Value>> {
+    save(
+        state,
+        auth,
+        agent_id,
+        proposal_id,
+        body,
+        PublicationMode::FollowAccessMode,
+    )
+    .await
+}
+
+pub async fn edit_draft(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((agent_id, proposal_id)): Path<(String, String)>,
+    Json(body): Json<EditBody>,
+) -> AppResult<Json<serde_json::Value>> {
+    crate::handlers::login_client_context::require_first_party_human(&auth)?;
+    if body.revision.is_none() {
+        return Err(AppError::BadRequest("A draft revision is required".into()));
+    }
+    save(
+        state,
+        auth,
+        agent_id,
+        proposal_id,
+        body,
+        PublicationMode::ReviewOnly,
+    )
+    .await
+}
+
+async fn save(
+    state: AppState,
+    auth: AuthUser,
+    agent_id: String,
+    proposal_id: String,
+    body: EditBody,
+    mode: PublicationMode,
+) -> AppResult<Json<Value>> {
     crate::handlers::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
+    if mode == PublicationMode::ReviewOnly {
+        let agent = team::maintained_agent(&state.db, &owner, &agent_id).await?;
+        if agent.user_id != owner {
+            return Err(AppError::Forbidden(
+                "The skill editor requires personal ownership".into(),
+            ));
+        }
+    }
     let revision = body
         .revision
         .or_else(|| body.draft.get("revision").and_then(Value::as_i64))
@@ -18,7 +67,6 @@ pub async fn edit(
     // An edited authored draft gets a fresh review card in the conversation
     // of its last one (else NyxBot's home thread): the old card is bound to
     // the previous revision.
-    use crate::services::assistant_skill_authoring as authoring;
     if !authoring::is_authored(&state.db, &agent_id, &proposal_id).await? {
         return Ok(Json(json!({"status": "updated"})));
     }
@@ -34,7 +82,7 @@ pub async fn edit(
         chat: Some(std::sync::Arc::new(chat.clone())),
     };
     let card =
-        authoring::raise_review_card(&state, &chat, &agent_id, &proposal_id, &reader).await?;
+        authoring::raise_review_card(&state, &chat, &agent_id, &proposal_id, &reader, mode).await?;
     Ok(Json(json!({
         "status": "updated",
         "acknowledgement_id": card["acknowledgement_id"],

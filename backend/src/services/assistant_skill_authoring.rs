@@ -586,7 +586,13 @@ fn draft_result(
 /// `chat` (NyxBot's home thread) like any authored draft. Repeating the same
 /// edit reuses the pending draft.
 mod owner_draft;
-pub use owner_draft::create_improve_draft;
+pub use owner_draft::{DraftSelection, create_improve_draft, open_improve_draft};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublicationMode {
+    FollowAccessMode,
+    ReviewOnly,
+}
 
 /// The automatic path shares the reviewed publication saga, then writes one
 /// non-consumable receipt with a link to the persisted proposal.
@@ -787,12 +793,13 @@ pub async fn latest_card_chat(
 /// An owner edit changes the draft its card was bound to, so that card can no
 /// longer publish (a renewal only repeats the same binding). Raise a fresh
 /// card for the saved revision in `chat`.
-pub async fn raise_review_card(
+pub(crate) async fn raise_review_card(
     state: &AppState,
     chat: &ChatAuthority,
     agent_id: &str,
     proposal_id: &str,
     reader: &impl super::agent_skill_service::OrnnReader,
+    mode: PublicationMode,
 ) -> AppResult<Value> {
     require_author(&state.db, chat).await?;
     let agent = team::maintained_agent(&state.db, &chat.user_id, agent_id).await?;
@@ -813,7 +820,8 @@ pub async fn raise_review_card(
     )
     .await
     .map_err(|failure| failure.error)?;
-    if !chat.guest
+    if mode == PublicationMode::FollowAccessMode
+        && !chat.guest
         && acks::effective_access_mode(&state.db, chat).await?
             == crate::models::assistant_settings::AccessMode::Autopilot
     {

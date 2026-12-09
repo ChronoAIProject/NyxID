@@ -55,9 +55,14 @@ export const pluginSkillsApi = {
         "The attached skill version changed. Reload before editing.",
       );
     const result = await requestJson(
-      `${skillsPath(agentId)}/${encodeURIComponent(pin.skill_id)}/improve`,
+      `${skillsPath(agentId)}/${encodeURIComponent(pin.skill_id)}/draft`,
       {
         method: "POST",
+        body: {
+          expected_revision: current.revision,
+          version: pin.version,
+          sha256: pin.sha256,
+        },
         authorityGuard,
         retryOnAuthFailure: false,
       },
@@ -110,7 +115,7 @@ export const pluginSkillsApi = {
     draft: SkillDraftBody,
     authorityGuard: () => void,
   ) {
-    const result = await requestJson(proposalPath(agentId, proposalId), {
+    const result = await requestJson(`${proposalPath(agentId, proposalId)}/draft`, {
       method: "PUT",
       body: { revision, draft },
       authorityGuard,
