@@ -1653,7 +1653,13 @@ before sending keystrokes and re-verifies focus on the referenced element; if
 focus does not land on the target, it refuses with `input_not_focused` instead
 of typing outside the page. For `press` on non-text targets (such as buttons or
 links), the supervisor never clicks the target to focus it and requires verified
-focus before sending the key.
+focus before sending the key. For `select`, the extension resolves the target
+option's index among enabled, visible options (skipping disabled options,
+disabled `<optgroup>` descendants and hidden options), refuses disabled targets
+with `invalid_option` without changing selection, and confirms after input that
+the element's current value matches the requested enabled option and that both
+`input` and `change` fired when the selection changed; otherwise it refuses
+with `select_not_applied`.
 Covered targets are refused. Actions still return a compact observation
 in the same call, including after a popup or native file chooser. An explicit
 `input_mode: "dom_fallback"` is available for compatibility and is labelled in

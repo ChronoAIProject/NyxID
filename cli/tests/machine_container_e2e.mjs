@@ -272,10 +272,12 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
 
  // A small realistic task: filter a catalog, choose a result, complete a form,
  // choose priority and submit. Each extension action also observes the page.
- const savedTasks=[],ticketPosts=[];
+ const savedTasks=[],ticketPosts=[],priorityPosts=[];
  browserSite=http.createServer((req,res)=>{
   if(req.method==='POST'&&req.url==='/ticket-form'){let body='';req.on('data',chunk=>{body+=chunk;});req.on('end',()=>{ticketPosts.push(body);res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket recorded</title><h1>Ticket recorded</h1>');});return;}
   if(req.url==='/ticket-form'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket form</title><form method="post" action="/ticket-form"><input name="note" aria-label="Ticket note" value="draft"><button type="submit">Record ticket</button></form>');return;}
+  if(req.method==='POST'&&(req.url==='/priority-form'||req.url==='/priority-form-enabled')){let body='';req.on('data',chunk=>{body+=chunk;});req.on('end',()=>{priorityPosts.push({url:req.url,body});res.setHeader('content-type','text/html');res.end('<!doctype html><title>Priority recorded</title><h1>Priority recorded</h1>');});return;}
+  if(req.url==='/priority-form'||req.url==='/priority-form-enabled'){const retired=req.url==='/priority-form'?'<option disabled>Retired</option>':'<option>Retired</option>';res.setHeader('content-type','text/html');res.end(`<!doctype html><title>Priority form</title><form method="post" action="${req.url}"><label>Priority<select id="priority" name="priority"><option>Normal</option>${retired}<option>High</option><option>Urgent</option></select></label><button type="submit">Save priority</button></form><script>const s=document.querySelector('#priority');for(const k of ['input','change'])s.addEventListener(k,e=>fetch('/event?select_kind='+k+'&select_value='+encodeURIComponent(s.value)+'&select_trusted='+e.isTrusted));</script>`);return;}
   if(req.url==='/queue'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Shift queue</title><h1>Shift queue</h1><a href="/ticket">Open ticket 100</a><script>document.title="Shift queue ("+history.length+")";</script>');return;}
   if(req.url==='/ticket'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket 100</title><h1>Ticket 100</h1><script>document.title="Ticket 100 ("+history.length+")";</script>');return;}
   if(req.url.startsWith('/event?')) {siteEvents.push(Object.fromEntries(new URL(req.url,'http://fixture').searchParams));res.end('ok');return;}
@@ -398,6 +400,32 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
  assert.equal(ticketPosts.length,1,'single click submits exactly one POST');
  assert.equal(new URLSearchParams(ticketPosts[0]).get('note'),'approved 42');
  assert.equal(submittedTicket.snapshot.url,browserUrl+'ticket-form');
+ // Native select with a disabled option before target (#3387): refuse disabled target,
+ // select High skipping Retired, fire trusted input/change, and submit High once.
+ for(const [path,checkDisabled] of [['priority-form',true],['priority-form-enabled',false]]){
+  const priorPosts=priorityPosts.length,priorEvents=siteEvents.length;
+  const prioPage=await browser('navigate',{url:browserUrl+path});
+  assert.equal(prioPage.status,'ok',JSON.stringify(prioPage));
+  const prioSelect=prioPage.snapshot.elements.find(e=>e.label==='Priority');
+  assert(prioSelect,'priority select visible');
+  if(checkDisabled){
+   const disabledChoice=await browser('select',{ref:prioSelect.ref,value:'Retired'});
+   assert.equal(disabledChoice.status,'refused',JSON.stringify(disabledChoice));
+   assert.match(disabledChoice.reason,/^invalid_option/);
+   assert(!siteEvents.slice(priorEvents).some(e=>e.select_kind),'refused disabled option must not fire input/change');
+  }
+  const chosen=await browser('select',{ref:prioSelect.ref,value:'High'});
+  assert.equal(chosen.status,'ok',JSON.stringify(chosen));
+  assert.equal(chosen.input_mode,'trusted');
+  await waitFor(()=>siteEvents.slice(priorEvents).some(e=>e.select_kind==='input'&&e.select_value==='High'&&e.select_trusted==='true')&&siteEvents.slice(priorEvents).some(e=>e.select_kind==='change'&&e.select_value==='High'&&e.select_trusted==='true'),`${path} trusted input and change`,10000);
+  const saveBtn=chosen.snapshot.elements.find(e=>e.label==='Save priority');
+  assert(saveBtn,'save priority button visible');
+  const submittedPrio=await browser('click',{ref:saveBtn.ref});
+  assert.equal(submittedPrio.status,'ok',JSON.stringify(submittedPrio));
+  await waitFor(()=>priorityPosts.length===priorPosts+1,`${path} POST received`,10000);
+  assert.equal(priorityPosts.length,priorPosts+1,'single click submits exactly one POST');
+  assert.equal(new URLSearchParams(priorityPosts[priorPosts].body).get('priority'),'High');
+ }
  // Direct navigate history (#3381): two navigates in one tab restore via back/forward.
  const queueNav=await browser('navigate',{url:browserUrl+'queue'});
  assert.equal(queueNav.status,'ok',JSON.stringify(queueNav));
