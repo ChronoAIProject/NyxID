@@ -922,7 +922,7 @@ reads the server release from public config and provides the complete, pinned
 use the setup page command to pin the deployed server release. See
 [container upgrades](MACHINE_NODES.md#rollout-and-container-upgrades) before updating. Persist both `/workspace` and `/var/lib/nyxid-machine`; without
 `NYXID_NODE_TOKEN` the first boot prints a pairing code in its logs. It contains
-Chromium, Xvfb, Openbox, git, curl, Python, Node.js, ripgrep and build tools.
+Chromium, Pan-CJK and color emoji fonts (`fonts-noto-cjk`, `fonts-noto-color-emoji`), Xvfb, Openbox, git, curl, Python, Node.js, ripgrep and build tools.
 The supervisor drops privileges: shell/file tools use `agent`, while Chromium
 and cua use `browser`. The browser profile is private; X authentication is
 unavailable to `agent`. Chromium retains its renderer sandbox through user and
@@ -1054,14 +1054,22 @@ password fields against reveal toggles until submit/navigation. The native
 socket is inaccessible to the agent OS user on separated machines. Values and
 common encodings are scrubbed from machine text, file and job outputs.
 
-Setup requests administrator access once for the policies. Declining (or using
-`--skip-browser-policy`) leaves filling unavailable and preserves other machine
-features. On single-user hosts, filling is additionally off until the owner
-acknowledges the warning and enables it in Assistant → Machines settings: agent commands run
-as the same user as the browser and could read typed values. Prefer the
-container or a separated VM. Only the human owner can change this setting or
-`machine_confirm` (`none`, `changes`, `all`). A login can also require a card
-for every sign-in.
+Setup requests administrator access for the policies. On separated Linux VMs
+(`--separate-users`), the privileged native updater automatically clears stale
+extension registrations and reinstalls managed browser policies when a release
+changes the extension ID or package hash. On unprivileged single-user Linux and
+macOS installs, an update that changes the extension ID reports
+`browser_policy_extension_mismatch` in tool refusals, `nyxid node machine
+status`, and node logs with the exact setup rerun command (preserving the
+existing node registration, update port, browser path, and profile settings);
+see [MACHINE_NODES.md](MACHINE_NODES.md#rollout-and-container-upgrades).
+Declining admin policy installation (or using `--skip-browser-policy`) leaves
+filling unavailable and preserves other machine features. On single-user hosts,
+filling is additionally off until the owner acknowledges the warning and enables
+it in Assistant → Machines settings: agent commands run as the same user as the
+browser and could read typed values. Prefer the container or a separated VM.
+Only the human owner can change this setting or `machine_confirm` (`none`,
+`changes`, `all`). A login can also require a card for every sign-in.
 
 The approved website and managed browser profile are trusted recipients; a
 website that deliberately re-displays a password as text could make it visible
@@ -1120,9 +1128,7 @@ after provisioning. Existing containers and stored assignments keep their
 recorded choice; change an existing container's intent through `node setup`
 inside it rather than passing a new choice to Docker start/restart.
 
-The Docker CLI uses self-hosted registration and sets
-`NYXID_MACHINE_MANAGED=0`, including when its image reference is locally tagged
-with the node-only image. It forwards `NYXID_NODE_URL`, `NYXID_NODE_TOKEN` and
+The Docker CLI uses self-hosted registration. It forwards `NYXID_NODE_URL`, `NYXID_NODE_TOKEN` and
 configured CA certificates only to the selected node container. The probe gets
 none of these variables or certificate mounts. Image-declared anonymous volumes
 may be created for the probe; Docker removes them with its `--rm` container.
@@ -1140,15 +1146,7 @@ you explicitly remove them. If you remove the container but keep its volumes,
 the next start performs fresh preflight and requires an explicit legacy choice
 on an unsupported host before it can reopen a legacy identity.
 
-For a self-hosted browserless node-only image, explicitly set
-`NYXID_MACHINE_MANAGED=0` and `NYXID_MACHINE_SEPARATION=shared-legacy` after
-reviewing the warning above. Missing selection defaults to automatic and
-refuses before registration because this image has no managed Chromium;
-`require-separated` also refuses. Unknown or empty selections are rejected.
-Existing node-only config volumes retain their stored intent. **A separate
-container per agent is the recommended isolation model for node-only
-containers**; containers share the host kernel and do not provide a VM boundary.
-Full machine images also read `NYXID_MACHINE_SEPARATION` during first setup.
+Machine images read `NYXID_MACHINE_SEPARATION` during first setup.
 
 The profile adds clone/unshare/setns to the Moby default; no additional
 capabilities are needed. Agent commands, file workers, cua and Chromium inherit

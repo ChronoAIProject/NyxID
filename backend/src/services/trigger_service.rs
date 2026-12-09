@@ -1529,7 +1529,7 @@ fn validate_verification(verification: &TriggerVerification) -> AppResult<()> {
     Ok(())
 }
 
-fn validate_label(label: &str) -> AppResult<String> {
+pub(crate) fn validate_label(label: &str) -> AppResult<String> {
     let label = label.trim();
     if label.is_empty() || label.len() > MAX_LABEL_LEN {
         return Err(AppError::ValidationError(

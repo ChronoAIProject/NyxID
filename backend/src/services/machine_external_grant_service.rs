@@ -3,7 +3,7 @@
 //! insertion; returning a checked snapshot and committing later is not a fence.
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, Utc};
 use futures::TryStreamExt;
 use mongodb::{
     ClientSession, Database, IndexModel,
@@ -110,8 +110,6 @@ pub struct GrantSelection {
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
 }
-
-const MAX_GRANT_PAGE: i64 = 100;
 
 /// Stable, intentionally coarse reasons safe for owner-facing projections.
 /// These values never contain source identifiers, secrets, database errors, or
@@ -250,12 +248,6 @@ impl std::fmt::Debug for SourceReference {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("SourceReference { [REDACTED] }")
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MachineGrantPage {
-    pub grants: Vec<MachineExternalGrant>,
-    pub next_cursor: Option<String>,
 }
 
 fn invalid(message: &str) -> AppError {
@@ -493,7 +485,14 @@ async fn validate_existing_selection_in_session(
     for (id, choice) in &selection.assignments {
         let node = db
             .collection::<Node>(NODES)
-            .find_one(doc! {"_id":id,"user_id":user,"is_active":true})
+            .find_one(doc! {
+                "_id": id,
+                "user_id": user,
+                "is_active": true,
+                "metadata.provisioning_source": {
+                    "$nin": super::node_service::HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice()
+                },
+            })
             .session(&mut *session)
             .await?
             .ok_or(AppError::MachineNotAllowed)?;
@@ -1761,95 +1760,6 @@ pub async fn get_latest_for_key(
         .find_one(doc! {"user_id":user,"binding.kind":"api_key","binding.api_key_id":key})
         .sort(doc! {"status":1,"created_at":-1,"_id":-1})
         .await?)
-}
-fn decode_machine_grant_cursor(cursor: &str) -> AppResult<(DateTime<Utc>, String)> {
-    if cursor.len() > 80 {
-        return Err(AppError::BadRequest("machine_grant_cursor_invalid".into()));
-    }
-    let (timestamp, id) = cursor
-        .split_once('|')
-        .ok_or_else(|| AppError::BadRequest("machine_grant_cursor_invalid".into()))?;
-    if timestamp.is_empty() || Uuid::parse_str(id).is_err() {
-        return Err(AppError::BadRequest("machine_grant_cursor_invalid".into()));
-    }
-    let timestamp = DateTime::parse_from_rfc3339(timestamp)
-        .map_err(|_| AppError::BadRequest("machine_grant_cursor_invalid".into()))?
-        .with_timezone(&Utc);
-    Ok((timestamp, id.to_owned()))
-}
-
-/// Owner- and Machine-scoped retained grant history with a stable descending
-/// `(created_at, _id)` cursor. Every request repeats the Machine owner ACL;
-/// every row filter is applied before the bounded page limit.
-pub async fn list_for_machine_page(
-    db: &Database,
-    owner: &str,
-    machine_id: &str,
-    cursor: Option<&str>,
-    limit: i64,
-) -> AppResult<MachineGrantPage> {
-    Uuid::parse_str(machine_id).map_err(|_| invalid("Machine IDs must be UUIDs"))?;
-    let decoded = cursor.map(decode_machine_grant_cursor).transpose()?;
-    let node = super::node_service::get_node_by_id(db, machine_id).await?;
-    let managed = db
-        .collection::<crate::models::remote_machine::ManagedMachine>(
-            crate::models::remote_machine::COLLECTION_NAME,
-        )
-        .find_one(doc! {"_id":machine_id})
-        .await?;
-    if node.as_ref().is_some_and(|node| node.user_id != owner)
-        || managed
-            .as_ref()
-            .is_some_and(|machine| machine.owner_id != owner)
-    {
-        return Err(AppError::MachineNotAllowed);
-    }
-    if node.is_none() && managed.is_none() {
-        return Err(AppError::MachineJobNotFound);
-    }
-    let limit = limit.clamp(1, MAX_GRANT_PAGE);
-    let assignment = format!("policy.assignments.{machine_id}");
-    let mut filter = doc! {
-        "user_id": owner,
-        assignment: {"$exists": true},
-    };
-    if let Some((created_at, id)) = decoded {
-        filter.insert(
-            "$or",
-            vec![
-                doc! {"created_at": {"$lt": bson::DateTime::from_chrono(created_at)}},
-                doc! {
-                    "created_at": bson::DateTime::from_chrono(created_at),
-                    "_id": {"$lt": id},
-                },
-            ],
-        );
-    }
-    let mut rows: Vec<MachineExternalGrant> = db
-        .collection(COLLECTION_NAME)
-        .find(filter)
-        .sort(doc! {"created_at": -1, "_id": -1})
-        .limit(limit + 1)
-        .max_time(std::time::Duration::from_secs(3))
-        .await?
-        .try_collect()
-        .await?;
-    let next_cursor = if rows.len() > limit as usize {
-        rows.truncate(limit as usize);
-        rows.last().map(|row| {
-            format!(
-                "{}|{}",
-                row.created_at.to_rfc3339_opts(SecondsFormat::Millis, true),
-                row.id
-            )
-        })
-    } else {
-        None
-    };
-    Ok(MachineGrantPage {
-        grants: rows,
-        next_cursor,
-    })
 }
 
 pub async fn source_and_grant_valid(

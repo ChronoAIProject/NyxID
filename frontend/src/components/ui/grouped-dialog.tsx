@@ -98,7 +98,7 @@ export function GroupedSheetContent({
 }: ComponentProps<typeof SheetContent>) {
   const bounds = useVisualViewportBounds();
   return (
-    <CompactTitleProvider><SheetContent {...props} style={{ ...bounds, ...props.style }} className={cn("bg-background", className)}>
+    <CompactTitleProvider><SheetContent {...props} style={{ ...bounds, ...props.style }} className={cn(props.side !== "panel" && "bg-background", className)}>
       {children}
       <GroupedDraftDialog />
     </SheetContent></CompactTitleProvider>

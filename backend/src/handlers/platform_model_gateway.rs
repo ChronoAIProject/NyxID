@@ -781,8 +781,8 @@ pub(super) mod tests {
         use crate::models::api_key::ApiKey;
         let (state, plan, request, owner) = enabled().await;
         // This fixture tests the key's live service ceiling. Give its owner an
-        // explicit approval preference; the ordinary writes-only default must
-        // otherwise wait for a human decision for this non-session caller.
+        // explicit Off preference so this non-session caller never waits for
+        // a human decision.
         let mut channel = crate::services::notification_service::get_or_create_channel(
             &state.db,
             &owner.user_id.to_string(),

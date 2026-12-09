@@ -965,3 +965,370 @@ async fn rest_residual_percent_keeps_external_idempotency_conflict_detection() {
     assert!(f.server.received_requests().await.unwrap().is_empty());
     f.cleanup().await;
 }
+
+#[tokio::test]
+async fn cma_sandbox_api_key_sheets_paths_forward_over_slug_and_uuid_routes() {
+    for by_slug in [true, false] {
+        let mut f = Fixture::new("cma_sandbox_sheets_paths").await;
+        f.enroll(true).await;
+        configure(&mut f, "api-google-drive", GoogleProduct::Drive).await;
+        // Remove the fixture's all-requests config and choose Writes only, so
+        // reads pass and writes reach approval (the #3197 CMA sandbox account).
+        f.state
+            .db
+            .collection::<Document>("service_approval_configs")
+            .delete_many(doc! {})
+            .await
+            .unwrap();
+        let channel =
+            crate::services::notification_service::get_or_create_channel(&f.state.db, &f.owner)
+                .await
+                .unwrap();
+        f.state
+            .db
+            .collection::<Document>("notification_channels")
+            .update_one(
+                doc! {"_id": channel.id},
+                doc! {"$set": {"approval_timeout_secs": 1_i32, "approval_writes_only": true}},
+            )
+            .await
+            .unwrap();
+
+        let route = |suffix: &str| {
+            if by_slug {
+                format!("/proxy/s/api-google-drive/{suffix}")
+            } else {
+                let sep = if suffix.contains('?') { '&' } else { '?' };
+                format!(
+                    "/proxy/{}/{suffix}{sep}_nyxid_via={}",
+                    f.catalog, f.connection
+                )
+            }
+        };
+
+        let echo = Echo::start().await;
+        proxy_service::TARGET_HTTP_CLIENT_BUILDER
+            .scope(echo.client_builder.clone(), async {
+                for (wire_suffix, expected_upstream) in [
+                    (
+                        "v4/spreadsheets/book?fields=properties.title,sheets.properties.title",
+                        "GET /v4/spreadsheets/book?fields=properties.title,sheets.properties.title HTTP/1.1",
+                    ),
+                    (
+                        "v4/spreadsheets/book/values/A1",
+                        "GET /v4/spreadsheets/book/values/A1 HTTP/1.1",
+                    ),
+                    (
+                        "v4/spreadsheets/book/values/A1:E2",
+                        "GET /v4/spreadsheets/book/values/A1%3AE2 HTTP/1.1",
+                    ),
+                    (
+                        "v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8!A1:Q3",
+                        "GET /v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8%21A1%3AQ3 HTTP/1.1",
+                    ),
+                    (
+                        "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B",
+                        "GET /v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B HTTP/1.1",
+                    ),
+                    (
+                        "v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+                        "GET /v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2 HTTP/1.1",
+                    ),
+                ] {
+                    let resp = f.call(&route(wire_suffix)).await;
+                    assert_eq!(resp.0, StatusCode::OK, "by_slug={by_slug} {wire_suffix}: {}", resp.1);
+                    let calls = echo.calls.lock().unwrap();
+                    assert_eq!(
+                        calls.last().unwrap()["request"],
+                        expected_upstream,
+                        "by_slug={by_slug} {wire_suffix}"
+                    );
+                }
+                assert_eq!(echo.calls.lock().unwrap().len(), 6);
+
+                // POST :append writes reach approval (403), never 400 Invalid proxy path.
+                let ascii_append = f
+                    .router()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(route(
+                                "v4/spreadsheets/book/values/Sheet1!A1:append?valueInputOption=RAW",
+                            ))
+                            .header("x-api-key", &f.raw)
+                            .header("X-NyxID-Approval-Mode", "async")
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"values":[["row"]]}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let ascii_status = ascii_append.status();
+                let ascii_body = axum::body::to_bytes(ascii_append.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let ascii_text = String::from_utf8_lossy(&ascii_body);
+                assert_eq!(ascii_status, StatusCode::FORBIDDEN, "{ascii_text}");
+                assert!(ascii_text.contains("approval_required"), "{ascii_text}");
+
+                let utf8_append = f
+                    .router()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(route(
+                                "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append?valueInputOption=RAW",
+                            ))
+                            .header("x-api-key", &f.raw)
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"values":[["row"]]}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let utf8_status = utf8_append.status();
+                let utf8_body = axum::body::to_bytes(utf8_append.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let utf8_text = String::from_utf8_lossy(&utf8_body);
+                assert_eq!(utf8_status, StatusCode::FORBIDDEN, "{utf8_text}");
+                assert!(utf8_text.contains("approval_failed"), "{utf8_text}");
+                assert_eq!(echo.calls.lock().unwrap().len(), 6);
+
+                // With approvals disabled, both :append writes forward directly to Google Sheets.
+                test_utils::set_test_approval_preference(&f.state.db, &f.owner, false).await;
+                for (wire_suffix, expected_upstream) in [
+                    (
+                        "v4/spreadsheets/book/values/Sheet1!A1:append?valueInputOption=RAW",
+                        "POST /v4/spreadsheets/book/values/Sheet1%21A1:append?valueInputOption=RAW HTTP/1.1",
+                    ),
+                    (
+                        "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append?valueInputOption=RAW",
+                        "POST /v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append?valueInputOption=RAW HTTP/1.1",
+                    ),
+                ] {
+                    let resp = rest_json(&f, "POST", &route(wire_suffix)).await;
+                    assert_eq!(resp.0, StatusCode::OK, "by_slug={by_slug} {wire_suffix}: {}", resp.1);
+                    let calls = echo.calls.lock().unwrap();
+                    assert_eq!(
+                        calls.last().unwrap()["request"],
+                        expected_upstream,
+                        "by_slug={by_slug} {wire_suffix}"
+                    );
+                }
+                assert_eq!(echo.calls.lock().unwrap().len(), 8);
+
+                // Malicious paths are still refused with 400 and never reach upstream.
+                for bad in [
+                    "v4/spreadsheets/book/values/%252e%252e",
+                    "v4/spreadsheets/book/values/A1%2fE2",
+                    "v4/spreadsheets/book/values/a%0ab",
+                    "v4/spreadsheets/book/values/%FF/%252e%252e",
+                    "https://evil.com/x",
+                ] {
+                    let resp = f.call(&route(bad)).await;
+                    assert_eq!(resp.0, StatusCode::BAD_REQUEST, "by_slug={by_slug} {bad}: {}", resp.1);
+                }
+                assert_eq!(echo.calls.lock().unwrap().len(), 8);
+            })
+            .await;
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn rest_non_policy_proxy_forwards_colons_and_utf8_and_rejects_control_and_invalid_utf8_over_slug_and_uuid()
+ {
+    for (enrolled, by_slug) in [(true, true), (true, false), (false, true)] {
+        let f = Fixture::new("rest_non_policy_paths").await;
+        f.enroll(enrolled).await;
+        f.state
+            .db
+            .collection::<Document>("service_approval_configs")
+            .delete_many(doc! {})
+            .await
+            .unwrap();
+        test_utils::set_test_approval_preference(&f.state.db, &f.owner, false).await;
+
+        let route = |suffix: &str| {
+            if by_slug {
+                format!("/proxy/s/execution-fixture/{suffix}")
+            } else {
+                format!("/proxy/{}/{suffix}", f.catalog)
+            }
+        };
+
+        for (wire_suffix, expected_upstream_path) in [
+            (
+                "v4/spreadsheets/book/values/A1:E2",
+                "/v4/spreadsheets/book/values/A1:E2",
+            ),
+            (
+                "v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8!A1:Q3",
+                "/v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8!A1:Q3",
+            ),
+            (
+                "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B",
+                "/v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B",
+            ),
+            (
+                "v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+                "/v4/spreadsheets/book/values/'Sheet'!A1:E2",
+            ),
+            (
+                "v4/spreadsheets/book/values/Sheet1!A1:append",
+                "/v4/spreadsheets/book/values/Sheet1!A1:append",
+            ),
+        ] {
+            let resp = f.call(&route(wire_suffix)).await;
+            assert_eq!(
+                resp.0,
+                StatusCode::OK,
+                "enrolled={enrolled} by_slug={by_slug} {wire_suffix}: {}",
+                resp.1
+            );
+            let reqs = f.server.received_requests().await.unwrap();
+            assert_eq!(
+                reqs.last().unwrap().url.path(),
+                expected_upstream_path,
+                "enrolled={enrolled} by_slug={by_slug} {wire_suffix}"
+            );
+        }
+        let baseline = f.server.received_requests().await.unwrap().len();
+        assert_eq!(baseline, 5);
+
+        for bad in [
+            "v1/a%0ab",
+            "v1/a%0db",
+            "v1/a%7fb",
+            "v1/a%250ab",
+            "v1/%FF",
+            "v1/%C0%AF",
+            "v1/%FF/%252e%252e",
+            "v1/%25252525252525252f",
+            "v1/a/../b",
+            "v1/a/%2e%2e/b",
+            "v1/a/%2f/b",
+            "v1/a/%5c/b",
+            "https://evil.com/x",
+            "//evil.com/x",
+        ] {
+            let resp = f.call(&route(bad)).await;
+            assert_eq!(
+                resp.0,
+                StatusCode::BAD_REQUEST,
+                "enrolled={enrolled} by_slug={by_slug} {bad}: {}",
+                resp.1
+            );
+        }
+        assert_eq!(f.server.received_requests().await.unwrap().len(), baseline);
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn rest_scoped_sheets_input_limits_match_encoded_utf8_and_refuse_double_encoded() {
+    use crate::models::agent_operation_scope::{AgentOperationScope, ScopedOperation};
+    use nyxid_permissions::{ValueRule, values::InputRules};
+    use std::collections::BTreeMap;
+
+    let (mut f, row) = assistant("rest_scoped_sheets_utf8").await;
+    configure(&mut f, "api-google-drive", GoogleProduct::Drive).await;
+    f.state
+        .db
+        .collection::<Document>("service_approval_configs")
+        .delete_many(doc! {})
+        .await
+        .unwrap();
+    test_utils::set_test_approval_preference(&f.state.db, &f.owner, false).await;
+
+    let rule = crate::services::proxy_authorization::rule_from_endpoint(
+        "GET",
+        "/v4/spreadsheets/{spreadsheetId}/values/{range}",
+        Some(&json!([
+            {"name": "spreadsheetId", "in": "path", "required": true},
+            {"name": "range", "in": "path", "required": true, "x-nyxid-path-constraint": "sheets_a1_range"}
+        ])),
+    )
+    .unwrap();
+    let scopes = BTreeMap::from([(
+        f.connection.clone(),
+        AgentOperationScope {
+            revision: 1,
+            catalog_service_id: Some(f.catalog.clone()),
+            operations: vec![
+                ScopedOperation {
+                    rule: rule.clone(),
+                    inputs: Some(InputRules {
+                        path: BTreeMap::from([(
+                            "range".into(),
+                            ValueRule::Exact {
+                                value: json!("费用!A1:Q3"),
+                            },
+                        )]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ScopedOperation {
+                    rule,
+                    inputs: Some(InputRules {
+                        path: BTreeMap::from([(
+                            "range".into(),
+                            ValueRule::Exact {
+                                value: json!("'Sheet'!A1:E2"),
+                            },
+                        )]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+        },
+    )]);
+    let row = scoped_specialist(&mut f, &row, &scopes).await;
+
+    let echo = Echo::start().await;
+    proxy_service::TARGET_HTTP_CLIENT_BUILDER
+        .scope(echo.client_builder.clone(), async {
+            for suffix in [
+                "v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8!A1:Q3",
+                "v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8%21A1%3AQ3",
+                "v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+            ] {
+                let resp = f.call(&format!("/proxy/s/api-google-drive/{suffix}")).await;
+                assert_eq!(resp.0, StatusCode::OK, "{suffix}: {}", resp.1);
+            }
+            assert_eq!(echo.calls.lock().unwrap().len(), 3);
+
+            // Different ranges must not slip past the input limit.
+            for denied in [
+                "v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8!A1:Q4",
+                "v4/spreadsheets/book/values/A1:E2",
+                "v4/spreadsheets/book/values/%27Other%27%21A1%3AE2",
+            ] {
+                let resp = f.call(&format!("/proxy/s/api-google-drive/{denied}")).await;
+                assert_eq!(resp.0, StatusCode::FORBIDDEN, "{denied}: {}", resp.1);
+            }
+
+            // Double-encoded forms must be refused with 400.
+            for double_encoded in [
+                "v4/spreadsheets/book/values/%25E8%25B4%25B9%25E7%2594%25A8!A1:Q3",
+                "v4/spreadsheets/book/values/%2527Sheet%2527%2521A1%253AE2",
+            ] {
+                let resp = f
+                    .call(&format!("/proxy/s/api-google-drive/{double_encoded}"))
+                    .await;
+                assert_eq!(
+                    resp.0,
+                    StatusCode::BAD_REQUEST,
+                    "{double_encoded}: {}",
+                    resp.1
+                );
+            }
+            assert_eq!(echo.calls.lock().unwrap().len(), 3);
+        })
+        .await;
+    finish(&f, &row, "Scoped Sheets input limits checked").await;
+    f.cleanup().await;
+}

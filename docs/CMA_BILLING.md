@@ -53,6 +53,9 @@ these routes must never be exposed as an arbitrary-owner public billing proxy.
 Personal owners need both `experimental:billing` and
 `experimental:cma-sandbox-billing` rollout flags, an active account,
 provisioned wallet, good collection state and ordinary service entitlement.
+Allocation billing applies per personal owner regardless of whether the Sandbox
+was created through NyxID or directly at CMA; billing reads never depend on
+`assistant_cma_sandboxes`.
 The APIs do not provision any provider objects. Keep ordinary CMA control-plane
 proxy services (such as `cma`/`cmaeg`) on their ordinary pricing. The CMA rate card
 is the authority for allocation prices; editing a service credential lane does

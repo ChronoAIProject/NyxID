@@ -118,7 +118,6 @@ axum-extra = { version = "0.12.6", features = ["form", "query"] }
 [dev-dependencies]
 futures-timer = "3"
 serde_urlencoded = "0.7.1"
-nyxid-machine-updater = { path = "../machine-updater", features = ["test-support"] }
 # TLS echo proxy for multi-origin routing and redirect acceptance tests.
 rcgen = "0.14"
 tokio-rustls = "0.26"

@@ -85,7 +85,7 @@ struct MigrationRun {
     started_at: bson::DateTime,
 }
 
-/// remote_machine_events::record_investigation writes untyped resource investigation metadata.
+/// Retained historical resource investigation metadata from hosted Remote Machines.
 #[derive(serde::Deserialize, Serialize)]
 struct MachineOrphan {
     owner_id: String,
@@ -328,6 +328,9 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "auth_device_codes_v2" => roundtrip::<crate::models::auth_device_code::AuthDeviceCode>(row),
         "authorization_codes" => {
             roundtrip::<crate::models::authorization_code::AuthorizationCode>(row)
+        }
+        "billing_country_tax_states" => {
+            roundtrip::<crate::models::billing_country_tax_state::BillingCountryTaxState>(row)
         }
         "billing_invoice_fx_snapshots" => {
             roundtrip::<crate::models::billing_fx::BillingInvoiceFxSnapshot>(row)

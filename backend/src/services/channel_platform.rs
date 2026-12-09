@@ -534,6 +534,10 @@ pub fn insert_reply_context(metadata: &mut Option<serde_json::Value>, key: &str,
 /// Trait that each chat platform (Telegram, Discord, Lark, Feishu) implements
 /// to normalize webhook verification, message parsing, and reply sending.
 #[async_trait::async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait PlatformAdapter: Send + Sync {
     /// Ephemeral indicator only. Never stores a message or consumes a reply claim.
     async fn send_typing(
@@ -882,6 +886,11 @@ pub trait PlatformAdapter: Send + Sync {
         _bot_id: &str,
     ) -> AppResult<()> {
         Err(super::channel_managed::unavailable())
+    }
+
+    #[cfg(test)]
+    fn test_api_base(&self) -> Option<&str> {
+        None
     }
 
     /// Read-only check of the platform's live webhook subscription for this
@@ -1330,3 +1339,16 @@ mod tests {
         assert!(restored.metadata.is_some());
     }
 }
+
+#[cfg(test)]
+#[test]
+fn verification_secrets_debug_redacts_plaintext() {
+    let dummy = "nyx1955-dummy-platform-verify";
+    let mut value = PlatformVerifySecrets::default();
+    value.insert("app_secret", dummy.to_owned());
+    assert!(!format!("{value:?} {value:#?}").contains(dummy));
+    assert_eq!(value.get("app_secret"), Some(dummy));
+}
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(PlatformVerifySecrets, std::fmt::Display);

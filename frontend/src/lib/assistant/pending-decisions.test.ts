@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { NyxAgentAcknowledgement, NyxAgentApproval } from "@/schemas/assistant-nyxagent";
 import { authoredSkillPreviewSchema } from "@/schemas/agent-skills";
-import { nextActiveDecision, pendingChatDecisions } from "./pending-decisions";
+import { chatApprovalDecision, nextActiveDecision, pendingChatApproval, pendingChatDecisions } from "./pending-decisions";
 
 const now = Date.parse("2026-11-26T00:00:00Z");
 const ack: NyxAgentAcknowledgement = {
@@ -43,6 +43,20 @@ describe("human decisions", () => {
     }
     expect(select({ accessMode: "autopilot", acknowledgements: [{ ...card, tool_name: "nyx__archive_zoho_attachment_other", confirmation: { risk: "sensitive", reason: "policy" } }] })).toEqual([]);
   });
+  it("keeps a pending machine workspace owner card decidable in Full access", () => {
+    const card: NyxAgentAcknowledgement = {
+      ...ack,
+      tool_name: "nyxid__machine_capabilities",
+      summary: "Separate workspace and browser for NyxBot on docker-box.",
+      machine_context: { agent_id: "agent-1", node_id: "node-1", mode: "separated", expected_revision: 1 },
+    };
+    expect(select({ accessMode: "autopilot", acknowledgements: [card] })).toHaveLength(1);
+    expect(select({ accessMode: "autopilot", acknowledgements: [card], now: Date.parse(card.expires_at) })).toEqual([]);
+    for (const status of ["allowed", "used", "denied", "expired"] as const) {
+      expect(select({ accessMode: "autopilot", acknowledgements: [{ ...card, status }] })).toEqual([]);
+    }
+    expect(select({ accessMode: "autopilot", acknowledgements: [{ ...ack, tool_name: "nyxid__machine_capabilities" }] })).toEqual([]);
+  });
   it("keeps legacy proxy requests with missing status or unknown expiry reviewable", () => {
     expect(select({ acknowledgements: [], approvals: [{ ...approval, status: undefined, expires_at: "" }] })).toHaveLength(1);
     expect(select({ acknowledgements: [], approvals: [{ ...approval, expires_at: "2026-11-25T23:59:00Z" }] })).toEqual([]);
@@ -83,4 +97,16 @@ it("keeps the active identity on arrivals and advances to a surviving successor 
   expect(nextActiveDecision("b", ["a", "b", "c"], ["new", "a", "c"])).toBe("c");
   expect(nextActiveDecision("c", ["a", "b", "c"], ["new", "a", "b"])).toBe("b");
   expect(nextActiveDecision("a", ["a"], [])).toBeUndefined();
+});
+
+
+it("settles elapsed DB-pending and cancelled cards and excludes completed proposals from the pending tail", () => {
+  const elapsed = { ...approval, expires_at: new Date(now).toISOString() };
+  expect(chatApprovalDecision(elapsed, now)).toBe("expired");
+  expect(pendingChatApproval(elapsed, now)).toBe(false);
+  expect(chatApprovalDecision({ ...approval, status: "cancelled" }, now)).toBe("cancelled");
+  expect(chatApprovalDecision({ ...elapsed, status: "approved" }, now)).toBe("approved");
+  const execution = { version: 3, supported: true, revision: 1, state: "completed", can_decide: false, review_path: "/assistant?c=chat&card=proxy", review: null, choices: [], grant_id: null, failure_code: null };
+  expect(pendingChatApproval({ ...approval, execution_proposal: execution }, now)).toBe(false);
+  expect(select({ acknowledgements: [], approvals: [elapsed, { ...approval, execution_proposal: execution }] })).toEqual([]);
 });

@@ -385,7 +385,7 @@ async fn traces_record_hashed_ip_identifiers_and_outcomes_without_secrets() {
     for secret in [
         &user_code,
         &device_code,
-        &delivery.credential,
+        delivery.credential.as_str(),
         "203.0.113.9",
         "private-client-label",
         "private-invalid-device-code",

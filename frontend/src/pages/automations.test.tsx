@@ -351,32 +351,16 @@ it.each(["active", "disabled"] as const)(
       data: { triggers: [{ ...trigger, status }] },
     });
     render(<AutomationsPage />);
-    await user.click(
-      screen.getAllByRole("button", {
-        name: "Actions for Morning summary",
-      })[0]!,
-    );
-    if (status === "disabled")
-      expect(screen.getByRole("menuitem", { name: "Run now" })).toHaveAttribute(
-        "aria-disabled",
-        "true",
-      );
-    await user.click(
-      screen.getByRole("menuitem", {
-        name: status === "active" ? "Pause" : "Resume",
-      }),
-    );
+    await user.click(screen.getAllByRole("button", { name: "Morning summary" })[0]!);
+    const panel = screen.getByRole("dialog");
+    if (status === "disabled") expect(within(panel).getByRole("button", { name: "Run now" })).toBeDisabled();
+    await user.click(within(panel).getByRole("switch", { name: "Morning summary" }));
     expect(mocks.update).toHaveBeenCalledWith({
       id: trigger.id,
       data: { status: status === "active" ? "disabled" : "active" },
     });
     if (status === "active") {
-      await user.click(
-        screen.getAllByRole("button", {
-          name: "Actions for Morning summary",
-        })[0]!,
-      );
-      await user.click(screen.getByRole("menuitem", { name: "Run now" }));
+      await user.click(within(panel).getByRole("button", { name: "Run now" }));
       expect(mocks.run).toHaveBeenCalledWith(trigger.id);
     }
   },
@@ -463,9 +447,9 @@ it("shows history thread links, pages older runs and confirms deletion", async (
   expect(mocks.older).toHaveBeenCalled();
   await user.keyboard("{Escape}");
   await user.click(
-    screen.getAllByRole("button", { name: "Actions for Morning summary" })[0]!,
+    screen.getAllByRole("button", { name: "Morning summary" })[0]!,
   );
-  await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+  await user.click(screen.getByRole("button", { name: "Delete" }));
   expect(mocks.remove).not.toHaveBeenCalled();
   await user.click(
     within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }),
@@ -538,7 +522,7 @@ it("shows preference validation errors and keeps invalid timezones unsaved", asy
   const user = userEvent.setup();
   render(<AutomationPreferences />);
   await user.click(
-    screen.getByRole("button", { name: "Timezone and automation budgets" }),
+    screen.getByRole("button", { name: "Time zone and automation budgets" }),
   );
 
   await user.clear(screen.getByRole("spinbutton", { name: "Runs per hour" }));

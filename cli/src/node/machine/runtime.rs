@@ -31,7 +31,6 @@ pub(crate) mod process;
 mod separation;
 pub mod transfer;
 pub mod update;
-mod usage;
 
 use std::{
     collections::VecDeque,
@@ -39,7 +38,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nyxid_machine::{
     MachineProfile, Operation, Request, config::Config, signing::ReplayGuard, text::Redactor,
@@ -530,6 +529,8 @@ enum MachineError {
     Driver(#[from] cua::DriverError),
     #[error("managed browser unavailable")]
     Browser,
+    #[error("browser_policy_extension_mismatch")]
+    BrowserPolicyMismatch { setup_command: String },
     #[error(transparent)]
     DevBrowser(#[from] dev_browser::Failure),
     #[error(transparent)]
@@ -550,6 +551,11 @@ impl From<anyhow::Error> for MachineError {
         if let Some(driver) = error.downcast_ref::<cua::DriverError>() {
             return Self::Driver(driver.clone());
         }
+        if let Some(mismatch) = error.downcast_ref::<browser::PolicyMismatchError>() {
+            return Self::BrowserPolicyMismatch {
+                setup_command: mismatch.setup_command.clone(),
+            };
+        }
         if let Some(browser) = error.downcast_ref::<browser::Failure>() {
             return Self::SecureBrowser(*browser);
         }
@@ -561,67 +567,101 @@ impl From<anyhow::Error> for MachineError {
 }
 
 impl MachineError {
-    fn public(&self) -> (u32, &'static str) {
+    fn public(&self) -> (u32, std::borrow::Cow<'static, str>) {
+        use std::borrow::Cow;
         match self {
             Self::Custody => (
                 12419,
-                "node_custody_unverified: protect node tokens, signing secrets and stored credentials under a separate supervisor identity; install the node executable where every worker identity can execute it (e.g. /usr/local/bin), then restart to repeat custody probes",
+                Cow::Borrowed(
+                    "node_custody_unverified: protect node tokens, signing secrets and stored credentials under a separate supervisor identity; install the node executable where every worker identity can execute it (e.g. /usr/local/bin), then restart to repeat custody probes",
+                ),
             ),
-            Self::AuthorityStale => (12421, "machine_authority_stale: acquire fresh authority"),
+            Self::AuthorityStale => (
+                12421,
+                Cow::Borrowed("machine_authority_stale: acquire fresh authority"),
+            ),
             Self::TurnStopped => (
                 12418,
-                "machine_turn_stopped: the owner stopped this turn; wait for a new turn",
+                Cow::Borrowed(
+                    "machine_turn_stopped: the owner stopped this turn; wait for a new turn",
+                ),
             ),
             Self::OwnerInControl => (
                 12408,
-                "owner_in_control: wait for the owner to hand back control",
+                Cow::Borrowed("owner_in_control: wait for the owner to hand back control"),
             ),
-            Self::PathOutsideRoots => (12402, "path_outside_roots: choose a configured workspace"),
+            Self::PathOutsideRoots => (
+                12402,
+                Cow::Borrowed("path_outside_roots: choose a configured workspace"),
+            ),
             Self::JobNotFound => (
                 12403,
-                "job_not_found: jobs expire after one hour or a daemon restart",
+                Cow::Borrowed("job_not_found: jobs expire after one hour or a daemon restart"),
             ),
             Self::Computer | Self::Driver(cua::DriverError::Refused) => (
                 12406,
-                "computer unavailable or action refused; check cua permissions and mode",
+                Cow::Borrowed(
+                    "computer unavailable or action refused; check cua permissions and mode",
+                ),
             ),
             Self::Driver(cua::DriverError::Restarting { .. }) => (
                 12414,
-                "driver_restarting: retry after retry_after_ms; observe before repeating a changing action",
+                Cow::Borrowed(
+                    "driver_restarting: retry after retry_after_ms; observe before repeating a changing action",
+                ),
             ),
             Self::Driver(cua::DriverError::PermissionMissing) => (
                 12415,
-                "computer_permission_missing: enable Accessibility and Screen Recording for the node",
+                Cow::Borrowed(
+                    "computer_permission_missing: enable Accessibility and Screen Recording for the node",
+                ),
             ),
             Self::Driver(cua::DriverError::ToolUnsupported) => (
                 12416,
-                "computer_tool_not_supported: choose an advertised tool or the browser tools",
+                Cow::Borrowed(
+                    "computer_tool_not_supported: choose an advertised tool or the browser tools",
+                ),
             ),
             Self::Driver(cua::DriverError::DisplayUnavailable) => (
                 12417,
-                "display_unavailable: start the machine desktop session",
+                Cow::Borrowed("display_unavailable: start the machine desktop session"),
             ),
             Self::Browser => (
                 12413,
-                "managed browser unavailable; complete browser policy setup and restart the node",
+                Cow::Borrowed(
+                    "managed browser unavailable; complete browser policy setup and restart the node",
+                ),
             ),
-            Self::DevBrowser(error) => (12413, error.message()),
-            Self::SecureBrowser(error) => (12413, error.message()),
+            Self::BrowserPolicyMismatch { setup_command } => (
+                12413,
+                Cow::Owned(format!(
+                    "{}: installed managed browser policy or native-messaging manifest names a different extension ID than this node requires; rerun setup to update managed browser policies: {setup_command}",
+                    browser::POLICY_MISMATCH_REASON
+                )),
+            ),
+            Self::DevBrowser(error) => (12413, Cow::Borrowed(error.message())),
+            Self::SecureBrowser(error) => (12413, Cow::Borrowed(error.message())),
             Self::SecureBrowserRequired => (
                 12413,
-                "saved logins require the secure browser; use browser=secure",
+                Cow::Borrowed("saved logins require the secure browser; use browser=secure"),
             ),
             Self::File(failure) if failure.reason == "disk_full" => (
                 12407,
-                "disk_full: remove unneeded workspace or temporary files, then retry; reads, cancellation and pause remain available",
+                Cow::Borrowed(
+                    "disk_full: remove unneeded workspace or temporary files, then retry; reads, cancellation and pause remain available",
+                ),
             ),
             Self::File(_) => (
                 12407,
-                "machine operation refused; check capability, path, input, limits and expected SHA-256",
+                Cow::Borrowed(
+                    "machine operation refused; check capability, path, input, limits and expected SHA-256",
+                ),
             ),
             Self::Operation => (
                 12407,
-                "machine operation refused; check capability, path, input, limits and expected SHA-256",
+                Cow::Borrowed(
+                    "machine operation refused; check capability, path, input, limits and expected SHA-256",
+                ),
             ),
         }
     }
@@ -648,6 +688,7 @@ fn cache_status(
 pub struct Runtime {
     update_directory: PathBuf,
     status_directory: PathBuf,
+    policy_root: PathBuf,
     upgrading: Arc<std::sync::atomic::AtomicBool>,
     operation_admission: Arc<tokio::sync::RwLock<()>>,
     config: Config,
@@ -673,6 +714,8 @@ pub struct Runtime {
     dev_desktop: desktop::Desktop,
     desktop_secret: Mutex<Option<zeroize::Zeroizing<Vec<u8>>>>,
     browser: Mutex<Option<browser::Browser>>,
+    stale_extension_ids: std::sync::Mutex<Vec<String>>,
+    browser_policy_reconcile_failed: std::sync::atomic::AtomicBool,
     dev_browser: Mutex<Option<dev_browser::DevBrowser>>,
     clipboard_files: Mutex<Vec<tempfile::NamedTempFile>>,
     operation_receipts: Arc<OperationReceipts>,
@@ -689,20 +732,7 @@ pub struct Runtime {
     turns: Arc<cancellation::Turns>,
     authority: authority::Fences,
     external_authority: external_authority::Fences,
-    managed_binding: std::sync::OnceLock<nyxid_machine::managed::Binding>,
-    managed_window: std::sync::Mutex<Option<ManagedWindowState>>,
-    managed_deadline_closed: std::sync::atomic::AtomicBool,
-    managed_deadline_watch: std::sync::atomic::AtomicBool,
     authority_watch: std::sync::atomic::AtomicBool,
-}
-
-#[derive(Clone)]
-struct ManagedWindowState {
-    marker: crate::node::managed_deadline::DeadlineMarker,
-    revision: u64,
-    cutoff_ms: i64,
-    installed_utc_ms: i64,
-    deadline: std::time::Instant,
 }
 
 impl Runtime {
@@ -739,6 +769,7 @@ impl Runtime {
         let runtime = Arc::new(Self {
             update_directory: update::directory(config, config_dir),
             status_directory: config_dir.to_owned(),
+            policy_root: PathBuf::from("/"),
             upgrading: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             operation_admission: Arc::new(tokio::sync::RwLock::new(())),
             config: config.clone(),
@@ -764,6 +795,8 @@ impl Runtime {
             dev_desktop: desktop::Desktop::default(),
             desktop_secret: Mutex::new(None),
             browser: Mutex::new(None),
+            stale_extension_ids: std::sync::Mutex::new(Vec::new()),
+            browser_policy_reconcile_failed: std::sync::atomic::AtomicBool::new(false),
             dev_browser: Mutex::new(None),
             clipboard_files: Mutex::new(Vec::new()),
             operation_receipts: Arc::new(OperationReceipts::default()),
@@ -775,10 +808,6 @@ impl Runtime {
             authority: authority::Fences::open(config_dir)?,
             external_authority: external_authority::Fences::open(config_dir)?,
             owner_job_deadlines: std::sync::Mutex::new(Default::default()),
-            managed_binding: std::sync::OnceLock::new(),
-            managed_window: std::sync::Mutex::new(None),
-            managed_deadline_closed: std::sync::atomic::AtomicBool::new(false),
-            managed_deadline_watch: std::sync::atomic::AtomicBool::new(false),
             authority_watch: std::sync::atomic::AtomicBool::new(false),
         });
         Ok(runtime)
@@ -889,16 +918,18 @@ impl Runtime {
                 && self.identity.gid != browser.gid
                 && unsafe { libc::geteuid() } == 0
         });
-        let saved_login_ready =
-            if self.config.browser_enabled() && self.config.managed_browser.is_some() {
-                self.ensure_browser().await.is_ok()
-                    && match self.browser.lock().await.as_ref() {
-                        Some(browser) => browser.ready().await,
-                        None => false,
-                    }
-            } else {
-                false
-            };
+        let browser_policy_mismatch = self.reconcile_or_check_browser_policy().await;
+        let saved_login_ready = if browser_policy_mismatch.is_some() {
+            false
+        } else if self.config.browser_enabled() && self.config.managed_browser.is_some() {
+            self.ensure_browser().await.is_ok()
+                && match self.browser.lock().await.as_ref() {
+                    Some(browser) => browser.ready().await,
+                    None => false,
+                }
+        } else {
+            false
+        };
         let separation_evidence = self.separation_evidence().await;
         let profile = MachineProfile {
             authority_timing_v1: true,
@@ -935,6 +966,7 @@ impl Runtime {
             commands_isolated: Some(custody.command == crate::node::custody::Observation::Denied),
             saved_login_ready,
             browser_tools: self.config.browser_enabled(),
+            browser_policy_mismatch,
         };
         if cache_status(&self.status_directory, &profile, custody).is_err() {
             tracing::warn!("machine_status_snapshot_unavailable");
@@ -1128,15 +1160,6 @@ impl Runtime {
         #[cfg(not(target_os = "linux"))]
         let runtime = self;
         let external = parameters["_signed_external_authority"].is_object();
-        if self.managed_binding.get().is_some()
-            && !self.managed_window_live()
-            && !matches!(
-                operation,
-                Operation::JobCancel | Operation::AuthorityRevoke | Operation::CancelExact
-            )
-        {
-            result = json!({"error":{"code":12421,"message":"managed_runtime_deadline_expired"}});
-        }
         let owner_job = parameters["owner_job_access"].is_object();
         if owner_job && result.get("error").is_none() {
             let access = serde_json::from_value::<nyxid_machine::authority::OwnerJobAccess>(
@@ -1311,15 +1334,6 @@ impl Runtime {
         }
     }
     pub async fn handle(self: &Arc<Self>, request: Request, signing_secret: &[u8]) -> Value {
-        if self.managed_binding.get().is_some()
-            && !self.managed_window_live()
-            && !matches!(
-                request.operation,
-                Operation::JobCancel | Operation::AuthorityRevoke | Operation::CancelExact
-            )
-        {
-            return json!({"error":{"code":12421,"message":"managed_runtime_deadline_expired"}});
-        }
         if request.parameters.get("owner_job_access").is_some()
             && self.owner_job_access(&request).is_none()
         {
@@ -1421,8 +1435,7 @@ impl Runtime {
             let receipt_guard =
                 ReceiptExecutionGuard::new(self.operation_receipts.clone(), request_id.clone());
             let metadata_receipt = request.operation == Operation::Exec
-                && (request.version == nyxid_machine::authority::EXTERNAL_VERSION
-                    || self.managed_binding.get().is_some());
+                && request.version == nyxid_machine::authority::EXTERNAL_VERSION;
             let result = self.handle_uncached(request, signing_secret, true).await;
             let mut receipt = result.clone();
             if metadata_receipt && let Some(fields) = receipt.as_object_mut() {
@@ -1644,6 +1657,10 @@ impl Runtime {
             Err(error) => {
                 let (code, message) = error.public();
                 let mut result = json!({"error":{"code":code,"message":message}});
+                if let MachineError::BrowserPolicyMismatch { setup_command } = &error {
+                    result["error"]["reason"] = json!(browser::POLICY_MISMATCH_REASON);
+                    result["error"]["setup_command"] = json!(setup_command);
+                }
                 if let MachineError::File(failure) = &error {
                     result["error"]["reason"] = json!(failure.reason);
                     if let Some(exit_code) = failure.exit_code {
@@ -2005,14 +2022,80 @@ impl Runtime {
                                 if prepared["status"] == "refused" {
                                     return Ok::<_, anyhow::Error>(prepared);
                                 }
-                                self.browser_native_input(
-                                    &parameters,
-                                    &prepared["snapshot"],
-                                    nyxid_machine::desktop::Display::Dev,
-                                )
-                                .await?;
+                                if parameters["action"] == "select" {
+                                    let Some(select_token) = prepared["snapshot"]["select_token"]
+                                        .as_str()
+                                        .map(str::to_owned)
+                                    else {
+                                        return Ok::<_, anyhow::Error>(json!({
+                                            "status": "refused",
+                                            "reason": "select_not_applied: browser actions script is out of date and could not verify selection; restart the node to refresh the developer browser",
+                                        }));
+                                    };
+                                    let already_selected =
+                                        prepared["snapshot"]["already_selected"] == true;
+                                    if !already_selected {
+                                        self.browser_native_input(
+                                            &parameters,
+                                            &prepared["snapshot"],
+                                            nyxid_machine::desktop::Display::Dev,
+                                        )
+                                        .await?;
+                                    }
+                                    let mut verify = parameters.clone();
+                                    if let Some(object) = verify.as_object_mut() {
+                                        object.remove("text");
+                                        object.remove("key");
+                                        object.remove("value");
+                                    }
+                                    verify["action"] = json!("_verify_select");
+                                    verify["tab_id"] = prepared["snapshot"]["tab_id"].clone();
+                                    verify["select_token"] = json!(select_token);
+                                    let max_attempts = if already_selected {
+                                        1
+                                    } else {
+                                        browser_input::SELECT_VERIFY_ATTEMPTS
+                                    };
+                                    for attempt in 0..max_attempts {
+                                        if !already_selected {
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                35,
+                                            ))
+                                            .await;
+                                        }
+                                        let last = attempt + 1 == max_attempts;
+                                        verify["finish"] = json!(last);
+                                        let verified = browser.action(&verify).await?;
+                                        if verified["status"] != "ok" {
+                                            return Ok::<_, anyhow::Error>(verified);
+                                        }
+                                        if verified["snapshot"]["matched"] == true {
+                                            break;
+                                        }
+                                        if last {
+                                            return Ok::<_, anyhow::Error>(json!({
+                                                "status": "refused",
+                                                "reason": browser_input::select_refusal_reason(
+                                                    &verified["snapshot"],
+                                                ),
+                                            }));
+                                        }
+                                    }
+                                } else {
+                                    self.browser_native_input(
+                                        &parameters,
+                                        &prepared["snapshot"],
+                                        nyxid_machine::desktop::Display::Dev,
+                                    )
+                                    .await?;
+                                }
                                 tokio::time::sleep(std::time::Duration::from_millis(35)).await;
                                 let mut observe = parameters.clone();
+                                if let Some(object) = observe.as_object_mut() {
+                                    object.remove("text");
+                                    object.remove("key");
+                                    object.remove("value");
+                                }
                                 observe["action"] = json!("snapshot");
                                 let mut result = browser.action(&observe).await?;
                                 result["input_mode"] = json!("trusted");
@@ -2219,7 +2302,7 @@ impl Runtime {
                 self.redactor
                     .lock()
                     .await
-                    .register(&value)
+                    .register_credential(&value)
                     .map_err(anyhow::Error::msg)?;
                 browser
                     .as_ref()
@@ -2258,11 +2341,129 @@ impl Runtime {
         Ok(())
     }
 
+    fn can_reconcile_browser_policy(
+        &self,
+        managed: &nyxid_machine::config::ManagedBrowserConfig,
+    ) -> bool {
+        #[cfg(any(target_os = "linux", test))]
+        let is_parent = self.context_binding.is_none();
+        #[cfg(not(any(target_os = "linux", test)))]
+        let is_parent = true;
+        is_parent
+            && !managed.container
+            && self.policy_root == Path::new("/")
+            && unsafe { libc::geteuid() } == 0
+            && self.config.browser_user.is_some()
+    }
+
+    async fn reconcile_or_check_browser_policy(
+        &self,
+    ) -> Option<nyxid_machine::BrowserPolicyMismatch> {
+        if !self.config.browser_enabled() {
+            return None;
+        }
+        let managed = self.config.managed_browser.as_ref()?;
+        if managed.container {
+            return None;
+        }
+        let pin = browser::extension_pin();
+        let mut status = browser::inspect_policy_in(&self.policy_root, managed, &pin)?;
+        if matches!(
+            status,
+            browser::PolicyStatus::ExtensionIdMismatch { .. }
+                | browser::PolicyStatus::PackageHashMismatch { .. }
+        ) && self.can_reconcile_browser_policy(managed)
+            && !self
+                .browser_policy_reconcile_failed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let old_ids = match &status {
+                browser::PolicyStatus::ExtensionIdMismatch {
+                    policy, manifest, ..
+                } => [policy.clone(), manifest.clone()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|id| browser::is_extension_id(id) && id != &pin.extension_id)
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            let mut browser_guard = self.browser.lock().await;
+            if let Some(active) = browser_guard.take() {
+                active.stop().await;
+            }
+            match browser::install_system_browser_for(&managed.binary, managed.update_port) {
+                Ok(()) => {
+                    if !old_ids.is_empty()
+                        && let Ok(mut pending) = self.stale_extension_ids.lock()
+                    {
+                        for id in old_ids {
+                            if !pending.contains(&id) {
+                                pending.push(id);
+                            }
+                        }
+                    }
+                    tracing::info!(
+                        reason = "privileged_browser_policy_reconciled",
+                        expected_extension_id = %pin.extension_id,
+                        "reconciled managed browser policies for updated extension"
+                    );
+                    if let Some(refreshed) =
+                        browser::inspect_policy_in(&self.policy_root, managed, &pin)
+                    {
+                        status = refreshed;
+                    }
+                }
+                Err(_) => {
+                    // A failed root repair stays failed until the supervisor restarts,
+                    // so later calls do not stop a running browser to retry it.
+                    self.browser_policy_reconcile_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(
+                        reason = "privileged_browser_policy_reconcile_failed",
+                        expected_extension_id = %pin.extension_id,
+                        "failed to reconcile managed browser policies for updated extension"
+                    );
+                }
+            }
+        }
+        if let browser::PolicyStatus::ExtensionIdMismatch {
+            expected,
+            policy,
+            manifest,
+        } = status
+        {
+            let setup_command =
+                browser::recovery_setup_command(&self.config, &self.status_directory);
+            tracing::warn!(
+                reason = browser::POLICY_MISMATCH_REASON,
+                expected_extension_id = %expected,
+                policy_extension_id = policy.as_deref().unwrap_or("missing"),
+                manifest_extension_id = manifest.as_deref().unwrap_or("missing"),
+                setup_command = %setup_command,
+                "managed browser policy extension ID mismatch; rerun setup to update managed browser policies"
+            );
+            return Some(nyxid_machine::BrowserPolicyMismatch {
+                reason: browser::POLICY_MISMATCH_REASON.into(),
+                setup_command,
+            });
+        }
+        None
+    }
+
     async fn ensure_browser(&self) -> Result<()> {
         self.require_custody()?;
         let Some(config) = self.config.managed_browser.as_ref() else {
             return Ok(());
         };
+        if let Some(mismatch) = self.reconcile_or_check_browser_policy().await {
+            if let Some(active) = self.browser.lock().await.take() {
+                active.stop().await;
+            }
+            return Err(browser::PolicyMismatchError {
+                setup_command: mismatch.setup_command,
+            }
+            .into());
+        }
         let mut browser = self.browser.lock().await;
         for attempt in 0..2 {
             if let Some(active) = browser.as_ref()
@@ -2272,17 +2473,28 @@ impl Runtime {
                 *browser = None;
             }
             if browser.is_none() {
-                *browser = Some(
-                    browser::Browser::launch(
-                        &config.data_dir,
-                        &self.browser_identity,
-                        &config.binary,
-                        config.update_port,
-                        config.container,
-                        attempt > 0,
-                    )
-                    .await?,
-                );
+                let clear_ids = self
+                    .stale_extension_ids
+                    .lock()
+                    .map(|mut pending| std::mem::take(&mut *pending))
+                    .unwrap_or_default();
+                let launched = browser::Browser::launch(
+                    &config.data_dir,
+                    &self.browser_identity,
+                    &config.binary,
+                    config.update_port,
+                    config.container,
+                    attempt > 0,
+                    &clear_ids,
+                )
+                .await;
+                if launched.is_err()
+                    && !clear_ids.is_empty()
+                    && let Ok(mut pending) = self.stale_extension_ids.lock()
+                {
+                    pending.extend(clear_ids);
+                }
+                *browser = Some(launched?);
             }
             let active = browser.as_ref().expect("launched");
             // Each separated browser process owns its cold-start deadline
@@ -2333,10 +2545,11 @@ impl Runtime {
         parameters: Value,
         roots: Vec<PathBuf>,
     ) -> Result<Value> {
-        if self.managed_binding.get().is_some() && operation == Operation::WriteFile {
-            enforce_managed_write_limit(&parameters)?;
-        }
         if operation == Operation::ReadFile {
+            let encoding = parameters["encoding"].as_str().unwrap_or("text").to_owned();
+            if !matches!(encoding.as_str(), "text" | "base64") {
+                bail!("invalid encoding");
+            }
             let mut parameters = parameters;
             parameters["scrub_context"] =
                 serde_json::json!(self.redactor.lock().await.max_pattern_bytes());
@@ -2361,8 +2574,7 @@ impl Runtime {
                 .lock()
                 .await
                 .redact_window(&bytes, skip, skip + count);
-            let encoding = parameters["encoding"].as_str().unwrap_or("text");
-            let content = match encoding {
+            let content = match encoding.as_str() {
                 "base64" => STANDARD.encode(&clean),
                 "text" => String::from_utf8_lossy(&clean).into_owned(),
                 _ => bail!("invalid encoding"),
@@ -2448,8 +2660,8 @@ impl Runtime {
             .ok_or_else(|| failure(FileFailure::new("worker_output_invalid")))?;
         let (output, status) = collect_file_worker(&mut child, stdout)
             .await
-            .map_err(&failure)?;
-        if let Some(result) = worker_exit_outcome(&output, &status).map_err(&failure)? {
+            .map_err(failure)?;
+        if let Some(result) = worker_exit_outcome(&output, &status).map_err(failure)? {
             // A successful response proves that execute_file reached its
             // commit and serialized the result. Preserve that result even
             // if teardown returned a non-zero status (for example, a
@@ -2493,117 +2705,6 @@ impl Runtime {
             child.stop_local().await;
         }
         self.stop_local().await;
-    }
-
-    /// Supplemental local cutoff survives WSS loss. It cancels existing jobs
-    /// and rejects every content/execution request; it is not a Pod/CSI fence.
-    pub fn apply_managed_window(
-        self: &Arc<Self>,
-        signed: &nyxid_machine::managed::SignedRuntimeWindow,
-        key: &[u8],
-    ) -> Result<()> {
-        use std::sync::atomic::Ordering;
-        let binding = self
-            .managed_binding
-            .get()
-            .context("managed runtime not bound")?;
-        let now = chrono::Utc::now().timestamp_millis();
-        signed
-            .verify(binding, key, now)
-            .map_err(anyhow::Error::msg)?;
-        ensure!(
-            !self.managed_deadline_closed.load(Ordering::Acquire),
-            "managed deadline is terminal"
-        );
-        let mut state = self
-            .managed_window
-            .lock()
-            .map_err(|_| anyhow::anyhow!("managed deadline unavailable"))?;
-        if let Some(prior) = state.as_ref() {
-            if now < prior.installed_utc_ms
-                || now >= prior.cutoff_ms
-                || std::time::Instant::now() >= prior.deadline
-            {
-                self.managed_deadline_closed.store(true, Ordering::Release);
-                let _ = crate::node::managed_deadline::close_deadline_marker(
-                    &self.status_directory,
-                    &prior.marker,
-                );
-                bail!("managed deadline expired");
-            }
-            ensure!(
-                signed.window.control_revision >= prior.revision,
-                "stale managed deadline revision"
-            );
-            if signed.window.control_revision == prior.revision {
-                ensure!(
-                    signed.window.run_not_after_ms == prior.cutoff_ms,
-                    "managed deadline revision mismatch"
-                );
-                return Ok(()); // Replaying a signed window never resets elapsed time.
-            }
-        }
-        let remaining = u64::try_from(signed.window.run_not_after_ms - now)
-            .context("managed deadline expired")?;
-        let marker = crate::node::managed_deadline::install_deadline_marker(
-            &self.status_directory,
-            &signed.window,
-        )?;
-        *state = Some(ManagedWindowState {
-            marker,
-            revision: signed.window.control_revision,
-            cutoff_ms: signed.window.run_not_after_ms,
-            installed_utc_ms: now,
-            deadline: std::time::Instant::now() + std::time::Duration::from_millis(remaining),
-        });
-        drop(state);
-        if !self.managed_deadline_watch.swap(true, Ordering::AcqRel) {
-            let weak = Arc::downgrade(self);
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    interval.tick().await;
-                    let Some(runtime) = weak.upgrade() else {
-                        break;
-                    };
-                    if !runtime.managed_window_live() {
-                        runtime
-                            .managed_deadline_closed
-                            .store(true, Ordering::Release);
-                        runtime.shutdown().await;
-                        break;
-                    }
-                }
-            });
-        }
-        Ok(())
-    }
-    fn managed_window_live(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        if self.managed_deadline_closed.load(Ordering::Acquire) {
-            return false;
-        }
-        let now = chrono::Utc::now().timestamp_millis();
-        let live = self.managed_window.lock().is_ok_and(|mut state| {
-            state.as_mut().is_some_and(|s| {
-                let live = s.marker.live()
-                    && now >= s.installed_utc_ms
-                    && now < s.cutoff_ms
-                    && std::time::Instant::now() < s.deadline;
-                if !live {
-                    let _ = crate::node::managed_deadline::close_deadline_marker(
-                        &self.status_directory,
-                        &s.marker,
-                    );
-                }
-                live
-            })
-        });
-        if !live {
-            self.managed_deadline_closed.store(true, Ordering::Release);
-        }
-        live
     }
 
     async fn contexts_busy(&self) -> bool {
@@ -2661,22 +2762,24 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value[key].as_str().context("missing string argument")
 }
 
-fn enforce_managed_write_limit(parameters: &Value) -> Result<()> {
+const EXTERNAL_FILE_WRITE_BYTES: usize = 1024 * 1024;
+
+fn enforce_external_write_limit(parameters: &Value) -> Result<()> {
     let content = string(parameters, "content")?;
-    let limit = nyxid_machine::managed::MANAGED_FILE_WRITE_BYTES;
+    let limit = EXTERNAL_FILE_WRITE_BYTES;
     if parameters["encoding"] == "base64" {
         anyhow::ensure!(
             content.len() <= limit.div_ceil(3) * 4 + 4,
-            "managed file write exceeds 1 MiB; write bounded chunks"
+            "external file write exceeds 1 MiB; write bounded chunks"
         );
         anyhow::ensure!(
             STANDARD.decode(content)?.len() <= limit,
-            "managed file write exceeds 1 MiB; write bounded chunks"
+            "external file write exceeds 1 MiB; write bounded chunks"
         );
     } else {
         anyhow::ensure!(
             content.len() <= limit,
-            "managed file write exceeds 1 MiB; write bounded chunks"
+            "external file write exceeds 1 MiB; write bounded chunks"
         );
     }
     Ok(())
@@ -2826,6 +2929,7 @@ fn execute_file(request: FileRequest) -> Result<Value> {
             p["offset"].as_u64().unwrap_or(0),
             p["limit"].as_u64().unwrap_or(4096) as usize,
             p["scrub_context"].as_u64().unwrap_or(0) as usize,
+            p["encoding"].as_str().unwrap_or("text"),
         ),
         Operation::WriteFile => {
             let content = string(p, "content")?;
@@ -3776,154 +3880,10 @@ mod authority_runtime_tests {
         assert!(runtime.desktop.session.lock().await.is_none());
         runtime.shutdown().await;
     }
-    fn managed_window(runtime: &Arc<Runtime>, duration_ms: i64) {
-        let id = || uuid::Uuid::new_v4().to_string();
-        let binding = nyxid_machine::managed::Binding {
-            node_id: runtime.node_id.clone(),
-            sandbox_uid: id(),
-            pod_uid: id(),
-            runtime_generation: 1,
-            credential_epoch: 1,
-            writer_fence: id(),
-            operation_id: id(),
-            delivery_id: id(),
-        };
-        runtime.bind_managed_runtime(&binding).unwrap();
-        let now = chrono::Utc::now().timestamp_millis();
-        let window = nyxid_machine::managed::SignedRuntimeWindow::sign(
-            nyxid_machine::managed::RuntimeWindow {
-                binding,
-                control_revision: 1,
-                run_not_after_ms: now + duration_ms,
-                issued_at_ms: now,
-            },
-            &[7; 32],
-        )
-        .unwrap();
-        runtime.apply_managed_window(&window, &[7; 32]).unwrap();
-    }
-
-    async fn wait_for_managed_cutoff(runtime: &Runtime) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while runtime.managed_window_live() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
 
     #[tokio::test]
-    async fn managed_exact_cancel_after_cutoff_still_checks_signature_and_replay() {
+    async fn exact_cancel_keeps_job_and_turn_targets_bounded() {
         let (_directory, runtime, a, _receiver) = fixture().await;
-        managed_window(&runtime, 1_000);
-        let job = uuid::Uuid::new_v4().to_string();
-        let started = runtime
-            .handle(
-                signed(
-                    &runtime,
-                    Operation::Exec,
-                    exec(&a, &job, true),
-                    Some(a.clone()),
-                ),
-                b"authority test",
-            )
-            .await;
-        assert!(started.get("error").is_none(), "{started}");
-        wait_for_managed_cutoff(&runtime).await;
-        let denied = runtime
-            .handle(
-                signed(
-                    &runtime,
-                    Operation::Exec,
-                    exec(&a, &uuid::Uuid::new_v4().to_string(), true),
-                    Some(a.clone()),
-                ),
-                b"authority test",
-            )
-            .await;
-        assert_eq!(denied["error"]["code"], 12421, "{denied}");
-        let request = signed(
-            &runtime,
-            Operation::CancelExact,
-            json!({"conversation_id":a.conversation_id,"turn_id":a.turn_id,"job_ids":[job]}),
-            None,
-        );
-        let cancelled = runtime.handle(request.clone(), b"authority test").await;
-        assert_eq!(cancelled, json!({"stopped":true}));
-        let replayed = runtime.handle(request.clone(), b"authority test").await;
-        assert_eq!(replayed["error"]["code"], 12401, "{replayed}");
-        let mut tampered = signed(
-            &runtime,
-            Operation::CancelExact,
-            request.parameters.clone(),
-            None,
-        );
-        tampered.parameters["job_ids"] = json!([uuid::Uuid::new_v4().to_string()]);
-        let denied = runtime.handle(tampered, b"authority test").await;
-        assert_eq!(denied["error"]["code"], 12401, "{denied}");
-        let mut stale = signed(&runtime, Operation::CancelExact, request.parameters, None);
-        stale.timestamp -= 120;
-        stale.signature = nyxid_machine::signing::sign(&stale, b"authority test");
-        let denied = runtime.handle(stale, b"authority test").await;
-        assert_eq!(denied["error"]["code"], 12401, "{denied}");
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn managed_exact_cancel_ack_survives_cutoff_while_socket_blocked() {
-        let (_directory, runtime, a, _receiver) = fixture().await;
-        managed_window(&runtime, 1_000);
-        let request = signed(
-            &runtime,
-            Operation::CancelExact,
-            json!({"conversation_id":a.conversation_id,"turn_id":a.turn_id,"job_ids":[]}),
-            None,
-        );
-        let revision = runtime
-            .control_revision(request.operation, &request.parameters)
-            .await;
-        let cancelled = runtime.handle(request.clone(), b"authority test").await;
-        assert_eq!(cancelled, json!({"stopped":true}));
-        assert!(runtime.managed_window_live());
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        sender
-            .send(crate::node::ws_client::NodeWsMessage::Text(
-                "occupied".into(),
-            ))
-            .await
-            .unwrap();
-        let active = runtime.clone();
-        let sending = tokio::spawn(async move {
-            active
-                .send_result(
-                    &sender,
-                    &request.request_id,
-                    request.operation,
-                    revision,
-                    &request.parameters,
-                    cancelled,
-                )
-                .await;
-        });
-        tokio::task::yield_now().await;
-        assert!(!sending.is_finished());
-        wait_for_managed_cutoff(&runtime).await;
-        receiver.recv().await.unwrap();
-        sending.await.unwrap();
-        let crate::node::ws_client::NodeWsMessage::Text(message) = receiver.recv().await.unwrap()
-        else {
-            panic!("expected cancellation result");
-        };
-        let result: Value = serde_json::from_str(&message).unwrap();
-        assert_eq!(result["result"], json!({"stopped":true}));
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn managed_exact_cancel_keeps_job_and_turn_targets_bounded() {
-        let (_directory, runtime, a, _receiver) = fixture().await;
-        managed_window(&runtime, 30_000);
         let scopes = [
             cancellation::Scope {
                 conversation_id: a.conversation_id.clone(),
@@ -3997,82 +3957,6 @@ mod authority_runtime_tests {
         runtime.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn managed_signed_cutoff_cancels_real_job_without_wss_and_cannot_be_revived() {
-        let (_directory, runtime, a, _receiver) = fixture().await;
-        let id = || uuid::Uuid::new_v4().to_string();
-        let binding = nyxid_machine::managed::Binding {
-            node_id: runtime.node_id.clone(),
-            sandbox_uid: id(),
-            pod_uid: id(),
-            runtime_generation: 1,
-            credential_epoch: 1,
-            writer_fence: id(),
-            operation_id: id(),
-            delivery_id: id(),
-        };
-        runtime.bind_managed_runtime(&binding).unwrap();
-        let now = chrono::Utc::now().timestamp_millis();
-        let window = nyxid_machine::managed::SignedRuntimeWindow::sign(
-            nyxid_machine::managed::RuntimeWindow {
-                binding: binding.clone(),
-                control_revision: 1,
-                run_not_after_ms: now + 1_500,
-                issued_at_ms: now,
-            },
-            &[7; 32],
-        )
-        .unwrap();
-        runtime.apply_managed_window(&window, &[7; 32]).unwrap();
-        let job = id();
-        let response = runtime
-            .handle(
-                signed(
-                    &runtime,
-                    Operation::Exec,
-                    exec(&a, &job, true),
-                    Some(a.clone()),
-                ),
-                b"authority test",
-            )
-            .await;
-        assert!(response.get("error").is_none(), "{response}");
-        assert!(runtime.jobs.running(&job).await);
-        runtime.disconnect().await;
-        tokio::time::timeout(std::time::Duration::from_secs(6), async {
-            while runtime.jobs.running(&job).await {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(!runtime.managed_window_live());
-        let now = chrono::Utc::now().timestamp_millis();
-        let renewed = nyxid_machine::managed::SignedRuntimeWindow::sign(
-            nyxid_machine::managed::RuntimeWindow {
-                binding,
-                control_revision: 2,
-                run_not_after_ms: now + 60_000,
-                issued_at_ms: now,
-            },
-            &[7; 32],
-        )
-        .unwrap();
-        assert!(runtime.apply_managed_window(&renewed, &[7; 32]).is_err());
-        let restarted =
-            Runtime::new(&runtime.config, &runtime.node_id, &runtime.status_directory).unwrap();
-        restarted
-            .bind_managed_runtime(&renewed.window.binding)
-            .unwrap();
-        assert!(restarted.apply_managed_window(&renewed, &[7; 32]).is_err());
-        let denied = runtime
-            .handle(
-                signed(&runtime, Operation::Exec, exec(&a, &id(), true), Some(a)),
-                b"authority test",
-            )
-            .await;
-        assert_eq!(denied["error"]["code"], 12421);
-    }
     #[tokio::test]
     async fn renewal_result_does_not_finish_foreground_lease_and_denials_keep_their_code() {
         let (_directory, runtime, a, _receiver) = fixture().await;
@@ -4285,5 +4169,624 @@ mod authority_runtime_tests {
                 .await["error"]["code"],
             12421
         );
+    }
+
+    #[tokio::test]
+    async fn read_file_text_paging_preserves_multibyte_utf8_across_page_boundary_and_base64_stays_exact()
+     {
+        let (root, runtime, mut authority, _receiver) = fixture().await;
+        let expected = format!("{}中tail", "a".repeat(4095));
+        assert_eq!(expected.len(), 4102);
+        std::fs::write(root.path().join("workspace/shift.txt"), expected.as_bytes()).unwrap();
+
+        let mut offset = 0u64;
+        let mut pages = Vec::new();
+        let mut offsets = Vec::new();
+        loop {
+            authority.lease_id = uuid::Uuid::new_v4().to_string();
+            let page = runtime
+                .handle(
+                    signed(
+                        &runtime,
+                        Operation::ReadFile,
+                        json!({
+                            "path": "shift.txt",
+                            "encoding": "text",
+                            "limit": 4096,
+                            "offset": offset,
+                            "conversation_id": authority.conversation_id,
+                            "turn_id": authority.turn_id,
+                        }),
+                        Some(authority.clone()),
+                    ),
+                    b"authority test",
+                )
+                .await;
+            assert!(page.get("error").is_none(), "{page}");
+            assert_eq!(page["encoding"], "text");
+            assert_eq!(page["size"], expected.len() as u64);
+            let next = page["offset"].as_u64().unwrap();
+            assert!(next > offset, "paging must advance: {page}");
+            offsets.push(next);
+            pages.push(page["content"].as_str().unwrap().to_owned());
+            offset = next;
+            if page["has_more"] != true {
+                break;
+            }
+            assert!(pages.len() < 10);
+        }
+        assert_eq!(offsets, vec![4095, 4102]);
+        assert_eq!(pages.concat(), expected);
+        assert_eq!(offset, expected.len() as u64);
+
+        let mut b64_offset = 0u64;
+        let mut b64_offsets = Vec::new();
+        let mut raw = Vec::new();
+        loop {
+            authority.lease_id = uuid::Uuid::new_v4().to_string();
+            let page = runtime
+                .handle(
+                    signed(
+                        &runtime,
+                        Operation::ReadFile,
+                        json!({
+                            "path": "shift.txt",
+                            "encoding": "base64",
+                            "limit": 4096,
+                            "offset": b64_offset,
+                            "conversation_id": authority.conversation_id,
+                            "turn_id": authority.turn_id,
+                        }),
+                        Some(authority.clone()),
+                    ),
+                    b"authority test",
+                )
+                .await;
+            assert!(page.get("error").is_none(), "{page}");
+            assert_eq!(page["encoding"], "base64");
+            let chunk = STANDARD.decode(page["content"].as_str().unwrap()).unwrap();
+            raw.extend_from_slice(&chunk);
+            let next = page["offset"].as_u64().unwrap();
+            b64_offsets.push(next);
+            b64_offset = next;
+            if page["has_more"] != true {
+                break;
+            }
+            assert!(b64_offsets.len() < 10);
+        }
+        assert_eq!(b64_offsets, vec![4096, 4102]);
+        assert_eq!(raw, expected.as_bytes());
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_file_text_paging_handles_small_limits_invalid_utf8_and_redaction() {
+        let (root, runtime, mut authority, _receiver) = fixture().await;
+        let read_all = |runtime: Arc<Runtime>,
+                        mut auth: nyxid_machine::authority::Authority,
+                        path: &'static str,
+                        limit: usize| async move {
+            let mut offset = 0u64;
+            let mut content = String::new();
+            let mut offsets = Vec::new();
+            loop {
+                auth.lease_id = uuid::Uuid::new_v4().to_string();
+                let page = runtime
+                    .handle(
+                        signed(
+                            &runtime,
+                            Operation::ReadFile,
+                            json!({
+                                "path": path,
+                                "encoding": "text",
+                                "limit": limit,
+                                "offset": offset,
+                                "conversation_id": auth.conversation_id,
+                                "turn_id": auth.turn_id,
+                            }),
+                            Some(auth.clone()),
+                        ),
+                        b"authority test",
+                    )
+                    .await;
+                assert!(page.get("error").is_none(), "{page}");
+                let next = page["offset"].as_u64().unwrap();
+                assert!(next > offset, "stalled on {path} limit={limit}: {page}");
+                offsets.push(next);
+                content.push_str(page["content"].as_str().unwrap());
+                offset = next;
+                if page["has_more"] != true {
+                    break;
+                }
+                assert!(offsets.len() < 64, "too many pages on {path}");
+            }
+            (content, offsets)
+        };
+
+        // 1. Small limits (1, 2, 3) smaller than multi-byte chars advance one complete char.
+        let small = "é中🌿a";
+        std::fs::write(root.path().join("workspace/small.txt"), small.as_bytes()).unwrap();
+        for limit in [1usize, 2, 3] {
+            let (content, offsets) =
+                read_all(runtime.clone(), authority.clone(), "small.txt", limit).await;
+            assert_eq!(content, small, "limit={limit}");
+            assert_eq!(
+                *offsets.last().unwrap(),
+                small.len() as u64,
+                "limit={limit}"
+            );
+        }
+
+        // 2. Multi-page CJK log reproduces source identically.
+        let big_log = "交接日志条目-中🌿\n".repeat(450);
+        assert!(big_log.len() > 10_000);
+        std::fs::write(root.path().join("workspace/log.txt"), big_log.as_bytes()).unwrap();
+        let (content, offsets) =
+            read_all(runtime.clone(), authority.clone(), "log.txt", 4096).await;
+        assert_eq!(content, big_log);
+        assert_eq!(*offsets.last().unwrap(), big_log.len() as u64);
+
+        // 3. Genuinely invalid UTF-8 bytes keep lossy decoding without corrupting valid splits.
+        let mut invalid = vec![0xFF];
+        invalid.extend(std::iter::repeat_n(b'a', 4094));
+        invalid.extend_from_slice("中".as_bytes());
+        invalid.extend_from_slice(&[0xC3, b'x', 0xE4, 0xB8, b'y', 0xED, 0xA0, 0x80]);
+        std::fs::write(root.path().join("workspace/invalid.bin"), &invalid).unwrap();
+        let (content, offsets) =
+            read_all(runtime.clone(), authority.clone(), "invalid.bin", 4096).await;
+        assert_eq!(offsets, vec![4095, invalid.len() as u64]);
+        assert_eq!(content, String::from_utf8_lossy(&invalid));
+
+        // 4. Redaction still scrubs secrets immediately after a limit=1 expanded emoji
+        //    and multibyte secrets straddling a page boundary.
+        runtime
+            .redactor
+            .lock()
+            .await
+            .register("TOP_SECRET_VALUE")
+            .unwrap();
+        runtime.redactor.lock().await.register("秘密密码").unwrap();
+        std::fs::write(
+            root.path().join("workspace/secret_small.txt"),
+            "🌿TOP_SECRET_VALUE".as_bytes(),
+        )
+        .unwrap();
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let p1 = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::ReadFile,
+                    json!({
+                        "path": "secret_small.txt",
+                        "encoding": "text",
+                        "limit": 1,
+                        "offset": 0,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(p1["content"], "🌿");
+        assert_eq!(p1["offset"], 4);
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let p2 = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::ReadFile,
+                    json!({
+                        "path": "secret_small.txt",
+                        "encoding": "text",
+                        "limit": 1,
+                        "offset": 4,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(p2["content"], "[redacted]");
+        assert!(!p2.to_string().contains("TOP_SECRET"));
+
+        let boundary_secret = format!("{}秘密密码tail", "a".repeat(4095));
+        std::fs::write(
+            root.path().join("workspace/secret_boundary.txt"),
+            boundary_secret.as_bytes(),
+        )
+        .unwrap();
+        let (redacted_content, redacted_offsets) = read_all(
+            runtime.clone(),
+            authority.clone(),
+            "secret_boundary.txt",
+            4096,
+        )
+        .await;
+        assert_eq!(redacted_offsets, vec![4095, boundary_secret.len() as u64]);
+        assert_eq!(
+            redacted_content,
+            format!("{}[redacted]tail", "a".repeat(4095))
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mismatched_browser_policy_refuses_secure_browser_fast_with_reason_and_command() {
+        use nyxid_machine::config::ManagedBrowserConfig;
+        let root = tempfile::tempdir().unwrap();
+        let policy_root = tempfile::tempdir().unwrap();
+        let node_dir = root.path().join(".nyxid-node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::create_dir_all(root.path().join("workspace")).unwrap();
+
+        // Install a stale policy naming a different extension ID than this binary's pin.
+        let old_id = "a".repeat(32);
+        let browser_bin = if cfg!(target_os = "macos") {
+            let p_dir = policy_root.path().join("Library/Managed Preferences");
+            let m_dir = policy_root
+                .path()
+                .join("Library/Google/Chrome/NativeMessagingHosts");
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::create_dir_all(&m_dir).unwrap();
+            let plist_val: plist::Value = serde_json::from_value(json!({
+                "ExtensionInstallForcelist": [format!("{old_id};http://127.0.0.1:32248/update.xml")],
+                "ExtensionSettings": {
+                    "*": {"installation_mode": "blocked"},
+                    &old_id: {"installation_mode": "force_installed", "update_url": "http://127.0.0.1:32248/update.xml"}
+                }
+            }))
+            .unwrap();
+            let mut bytes = Vec::new();
+            plist_val.to_writer_xml(&mut bytes).unwrap();
+            std::fs::write(p_dir.join("com.google.Chrome.plist"), bytes).unwrap();
+            std::fs::write(
+                m_dir.join("dev.nyxid.machine_filler.json"),
+                serde_json::to_vec(&json!({
+                    "name": browser::NATIVE_HOST,
+                    "path": "/opt/nyxid/machine-browser/native-host",
+                    "type": "stdio",
+                    "allowed_origins": [format!("chrome-extension://{old_id}/")]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        } else {
+            let p_dir = policy_root.path().join("etc/chromium/policies/managed");
+            let m_dir = policy_root
+                .path()
+                .join("etc/chromium/native-messaging-hosts");
+            let dpkg = policy_root.path().join("var/lib/dpkg/info");
+            let bin_dir = policy_root.path().join("usr/lib/chromium");
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::create_dir_all(&m_dir).unwrap();
+            std::fs::create_dir_all(&dpkg).unwrap();
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let fake_browser = bin_dir.join("chromium");
+            std::fs::write(&fake_browser, b"fake").unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&fake_browser, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let list = dpkg.join("chromium.list");
+                std::fs::write(&list, "/usr/lib/chromium/chromium\n").unwrap();
+                std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            std::fs::write(
+                p_dir.join("nyxid.json"),
+                serde_json::to_vec(&json!({
+                    "ExtensionInstallForcelist": [format!("{old_id};http://127.0.0.1:32248/update.xml")],
+                    "ExtensionSettings": {
+                        "*": {"installation_mode": "blocked"},
+                        &old_id: {"installation_mode": "force_installed", "update_url": "http://127.0.0.1:32248/update.xml"}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                m_dir.join("dev.nyxid.machine_filler.json"),
+                serde_json::to_vec(&json!({
+                    "name": browser::NATIVE_HOST,
+                    "path": "/opt/nyxid/machine-browser/native-host",
+                    "type": "stdio",
+                    "allowed_origins": [format!("chrome-extension://{old_id}/")]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            PathBuf::from("/usr/lib/chromium/chromium")
+        };
+
+        let config = Config {
+            shell: true,
+            files: true,
+            browser: Some(true),
+            allow_root: true,
+            roots: vec![root.path().join("workspace")],
+            managed_browser: Some(ManagedBrowserConfig {
+                binary: browser_bin,
+                data_dir: node_dir.join("managed-desktop"),
+                update_port: 32248,
+                container: false,
+            }),
+            ..Default::default()
+        };
+        let mut runtime = Runtime::new(&config, "node", &node_dir).unwrap();
+        Arc::get_mut(&mut runtime).unwrap().policy_root = policy_root.path().to_path_buf();
+
+        let profile = runtime.profile().await;
+        assert!(!profile.saved_login_ready);
+        let mismatch = profile
+            .browser_policy_mismatch
+            .as_ref()
+            .expect("profile must report browser_policy_mismatch");
+        assert_eq!(mismatch.reason, browser::POLICY_MISMATCH_REASON);
+        assert!(
+            mismatch
+                .setup_command
+                .contains("node setup --machine --browser"),
+            "{}",
+            mismatch.setup_command
+        );
+
+        let started = std::time::Instant::now();
+        let result = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Browser,
+                    json!({
+                        "browser": "secure",
+                        "action": "snapshot",
+                        "conversation_id": "conv",
+                        "turn_id": "turn",
+                    }),
+                    None,
+                ),
+                b"authority test",
+            )
+            .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "mismatch refusal must fail fast without waiting for Chromium"
+        );
+        assert_eq!(result["error"]["code"], 12413);
+        assert_eq!(result["error"]["reason"], browser::POLICY_MISMATCH_REASON);
+        assert_eq!(result["error"]["setup_command"], mismatch.setup_command);
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&mismatch.setup_command)
+        );
+        let fill = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::FillLogin,
+                    json!({
+                        "browser": "secure",
+                        "field": "password",
+                        "allowed_origins": ["https://example.com"],
+                        "value": "never-echoed-secret",
+                        "conversation_id": "conv",
+                        "turn_id": "turn",
+                    }),
+                    None,
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(fill["error"]["code"], 12413);
+        assert_eq!(fill["error"]["reason"], browser::POLICY_MISMATCH_REASON);
+        assert_eq!(fill["error"]["setup_command"], mismatch.setup_command);
+        assert!(!fill.to_string().contains("never-echoed-secret"));
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn env_redaction_is_job_scoped_while_credentials_and_long_owner_text_stay_process_wide() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("node");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&config_dir).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let runtime = Runtime::new(
+            &Config {
+                shell: true,
+                files: true,
+                computer: true,
+                allow_root: true,
+                roots: vec![workspace],
+                ..Default::default()
+            },
+            &uuid::Uuid::new_v4().to_string(),
+            &config_dir,
+        )
+        .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(100);
+        runtime.connect(sender, b"authority test").await.unwrap();
+        let id = || uuid::Uuid::new_v4().to_string();
+        let mut authority = nyxid_machine::authority::Authority {
+            require_v2: true,
+            context_id: id(),
+            generation: 1,
+            mode: "shared_legacy".into(),
+            agent_id: id(),
+            owner_id: id(),
+            actor_id: id(),
+            group_id: None,
+            runtime_id: runtime.runtime_id.clone(),
+            conversation_id: format!("nyxa-{}", uuid::Uuid::new_v4().simple()),
+            turn_id: id(),
+            lease_id: id(),
+            revision: 1,
+            expires_at_ms: chrono::Utc::now().timestamp_millis() + 9_000,
+            capabilities: nyxid_machine::authority::Capabilities {
+                shell: true,
+                files: true,
+                ..Default::default()
+            },
+        };
+        let probe = "2026-12-11 total 1100 item 31";
+        let env_secret = "synthetic-runtime-env-secret-12345";
+        let totp_code = "287082";
+        let owner_secret = "owner-desktop-secret-98765";
+        std::fs::write(
+            root.path().join("workspace/notes.txt"),
+            format!("{probe}|{env_secret}|{totp_code}|{owner_secret}"),
+        )
+        .unwrap();
+
+        // 1. Short env value ("1") never poisons job_id, stdout, or later operations;
+        //    long env value is redacted inside this job's own output only.
+        let job_id = "11111111-1111-4111-8111-111111111111";
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let exec = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Exec,
+                    json!({
+                        "job_id": job_id,
+                        "runtime_id": authority.runtime_id,
+                        "command": format!("printf '%s|%s' \"$API_TOKEN\" '{probe}'"),
+                        "env": {"ANY_FLAG": "1", "API_TOKEN": env_secret},
+                        "timeout_secs": 10,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(exec["exit_code"], 0, "{exec}");
+        assert_eq!(exec["job_id"], job_id);
+        assert_eq!(exec["stdout"], format!("[redacted]|{probe}"));
+
+        // 2. ReadFile after that job still sees both the probe and the job-only env value.
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let file = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::ReadFile,
+                    json!({
+                        "path": "notes.txt",
+                        "encoding": "text",
+                        "limit": 4096,
+                        "offset": 0,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(
+            file["content"],
+            format!("{probe}|{env_secret}|{totp_code}|{owner_secret}")
+        );
+
+        // 3. Node-injected saved-login credential (6-digit TOTP) and >= 8-byte
+        //    owner desktop input redact process-wide, while short owner input ("1")
+        //    never registers.
+        runtime
+            .redactor
+            .lock()
+            .await
+            .register_credential(totp_code)
+            .unwrap();
+        let mut session = super::desktop::custody_test_session();
+        let session_id = session.id;
+        session.controller = Some("owner".into());
+        session.control_revision = 1;
+        session.owner_text = zeroize::Zeroizing::new("1".into());
+        *runtime
+            .desktop_for(nyxid_machine::desktop::Display::Secure)
+            .session
+            .lock()
+            .await = Some(session);
+        runtime
+            .execute(
+                Operation::DesktopControl,
+                json!({"session_id": session_id, "viewer_id": "owner", "owner": false, "revision": 2}),
+            )
+            .await
+            .unwrap();
+        {
+            let desktop = runtime.desktop_for(nyxid_machine::desktop::Display::Secure);
+            let mut guard = desktop.session.lock().await;
+            let active = guard.as_mut().unwrap();
+            active.controller = Some("owner".into());
+            active.owner_text = zeroize::Zeroizing::new(owner_secret.into());
+        }
+        runtime
+            .execute(
+                Operation::DesktopControl,
+                json!({"session_id": session_id, "viewer_id": "owner", "owner": false, "revision": 3}),
+            )
+            .await
+            .unwrap();
+
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let file_after = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::ReadFile,
+                    json!({
+                        "path": "notes.txt",
+                        "encoding": "text",
+                        "limit": 4096,
+                        "offset": 0,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(
+            file_after["content"],
+            format!("{probe}|{env_secret}|[redacted]|[redacted]")
+        );
+
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let exec_after = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Exec,
+                    json!({
+                        "job_id": uuid::Uuid::new_v4().to_string(),
+                        "runtime_id": authority.runtime_id,
+                        "command": "cat notes.txt",
+                        "timeout_secs": 10,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(exec_after["exit_code"], 0, "{exec_after}");
+        assert_eq!(
+            exec_after["stdout"],
+            format!("{probe}|{env_secret}|[redacted]|[redacted]")
+        );
+
+        runtime.shutdown().await;
     }
 }

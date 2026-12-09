@@ -239,7 +239,6 @@ async fn send_saved_inner(
                 &attachment.id,
             )
             .await?;
-            let bytes = Zeroizing::new(bytes);
             if mime != attachment.content_type || bytes.len() as i64 != attachment.size {
                 return Err(refused());
             }

@@ -511,6 +511,7 @@ impl DevBrowser {
                 "invalid_text",
                 "input_refused",
                 "invalid_option",
+                "select_not_applied",
                 "key_not_supported",
                 "action_not_supported",
                 "overlay_mismatch",
@@ -656,6 +657,9 @@ impl DevBrowser {
                 value["point"] = self
                     .frame_point(session, &frames, frame, value["point"].clone(), true)
                     .await?;
+                return Ok(value);
+            }
+            if request["action"] == "_verify_select" {
                 return Ok(value);
             }
             // Effects are not repeated when collecting the updated snapshot.

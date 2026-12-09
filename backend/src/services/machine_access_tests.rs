@@ -3944,3 +3944,603 @@ async fn machine_access_retained_denials_bound_new_assignment_history() {
     );
     f.state.db.drop().await.unwrap();
 }
+
+async fn mounted_owner_request(
+    state: &crate::AppState,
+    owner: &str,
+    method: axum::http::Method,
+    path: &str,
+    body: serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let token = crate::crypto::jwt::generate_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &uuid::Uuid::parse_str(owner).unwrap(),
+        "openid profile proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let (public, private) = crate::routes::build_router_with_state(state.clone());
+    let router = public.merge(private).with_state(state.clone());
+    let response = Box::pin(
+        router.oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(if body.is_null() {
+                    Body::empty()
+                } else {
+                    Body::from(body.to_string())
+                })
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn separated_ready_node(f: &Fixture) -> crate::models::node::Node {
+    let mut machine = v2(f).await;
+    let profile = machine.machine.as_mut().unwrap();
+    profile.separation_choice = None;
+    profile.separation_evidence = Some(supported_evidence());
+    profile.separated = Some(nyxid_machine::context::Support {
+        available: true,
+        landlock_abi: Some(6),
+        reason: None,
+    });
+    profile.browser = Some(true);
+    f.state
+        .db
+        .collection::<Document>(crate::models::node::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &machine.id},
+            doc! {"$set": {"machine": bson::to_bson(&machine.machine).unwrap()}},
+        )
+        .await
+        .unwrap();
+    machine
+}
+
+#[tokio::test]
+async fn machine_context_card_survives_full_access_approves_atomically_and_allows_execution() {
+    use super::assistant_acknowledgement_service as acks;
+    use axum::http::{Method, StatusCode};
+
+    let f = orchestrator_fixture("machine_ctx_full_access_approve").await;
+    super::security_readiness_service::ready_test_replica(&f.state.db).await;
+    access::ensure_indexes(&f.state.db).await.unwrap();
+    super::feature_flag_service::set_platform_override(
+        &f.state.db,
+        access::CONTEXT_FLAG,
+        &super::feature_flag_service::FlagTarget::Global,
+        true,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+    let machine = separated_ready_node(&f).await;
+
+    // Put the owner's NyxBot in Full access (autopilot), matching #3375.
+    let (status, body) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::PUT,
+        "/api/v1/assistant/nyxagent/settings",
+        json!({"access_mode": "autopilot"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let machines_path = format!(
+        "/api/v1/assistant/nyxagent/agents/{}/machines",
+        f.chat.agent_id
+    );
+    let (status, before) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::GET,
+        &machines_path,
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    let row = before
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["node_id"] == machine.id)
+        .unwrap();
+    assert_eq!(row["mode"], "selection_required");
+    assert_eq!(row["selection_required"], true);
+    assert_eq!(row["revision"], 1);
+    assert_eq!(row["separated"]["available"], true);
+
+    // Before approval, NyxBot cannot execute on the machine.
+    let err = Box::pin(access::authorize(
+        &f.state.db,
+        &f.chat,
+        &machine,
+        Operation::Exec,
+        &json!({}),
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, AppError::ValidationError(ref msg) if msg.contains("machine_selection_required")),
+        "expected machine_selection_required before approval, got {err:?}"
+    );
+
+    // Owner requests "Separate workspace and browser for this agent".
+    let request_path = format!("{machines_path}/{}/context-request", machine.id);
+    let (status, created) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::POST,
+        &request_path,
+        json!({
+            "selection": {
+                "mode": "separated",
+                "expected_revision": 1,
+                "capabilities": Capabilities::default(),
+                "saved_login_ids": [],
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["status"], "pending");
+    let card_id = created["acknowledgement_id"].as_str().unwrap().to_owned();
+    let conversation_id = created["conversation_id"].as_str().unwrap().to_owned();
+
+    // Insert an ordinary pending action card in the same thread to verify Full
+    // access retirement still retires ordinary cards without touching machine_context.
+    let ordinary = acks::request(
+        &f.state.db,
+        &f.chat,
+        acks::Request {
+            kind: "action",
+            service: None,
+            tool: Some("nyxid__delete_node"),
+            arguments: Some(&json!({"node_id": "synthetic"})),
+            summary: "Delete synthetic node",
+            platform: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Both startup Full-access retirement and a settings save must preserve the
+    // pending machine_context card while retiring the ordinary card.
+    acks::retire_full_access_confirmations(&f.state.db, None, None)
+        .await
+        .unwrap();
+    let (status, body) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::PUT,
+        "/api/v1/assistant/nyxagent/settings",
+        json!({"access_mode": "autopilot"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let ordinary_after = f
+        .state
+        .db
+        .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+        )
+        .find_one(doc! {"_id": &ordinary.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ordinary_after.status, "expired");
+
+    // Reading the card through the owner conversation route must expose it as
+    // pending, decidable, server-applied, and typed as a machine_context card.
+    let history_path = format!(
+        "/api/v1/assistant/nyxagent/conversations/{conversation_id}?limit=1&card={card_id}"
+    );
+    let (status, history) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::GET,
+        &history_path,
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let shown = history["acknowledgements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == card_id)
+        .unwrap();
+    assert_eq!(shown["status"], "pending");
+    assert_eq!(shown["decider"], "user");
+    assert_eq!(shown["continuation_owner"], "server");
+    assert_eq!(shown["machine_context"]["agent_id"], f.chat.agent_id);
+    assert_eq!(shown["machine_context"]["node_id"], machine.id);
+    assert_eq!(shown["machine_context"]["mode"], "separated");
+    // access::authorize persisted the explicit selection_required denial at rev 2.
+    assert_eq!(shown["machine_context"]["expected_revision"], 2);
+
+    // Authority rules: plain-text chat replies and NyxBot itself can never approve it.
+    assert!(
+        acks::decide_reply(
+            &f.state.db,
+            &f.owner,
+            std::slice::from_ref(&conversation_id),
+            "yes",
+            None,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        acks::decide_as(
+            &f.state.db,
+            &f.owner,
+            Some(&conversation_id),
+            &card_id,
+            true,
+            acks::Decider::Nyxbot,
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+    // Non-first-party-human callers (e.g. OAuth client tokens) cannot decide the card.
+    let mut non_first_party = crate::test_utils::test_auth_user(&f.owner);
+    non_first_party.oauth_client_id = Some("third-party-client".into());
+    let err = match crate::handlers::assistant_nyxagent::decide_acknowledgement(
+        axum::extract::State(f.state.clone()),
+        non_first_party,
+        axum::extract::Path((conversation_id.clone(), card_id.clone())),
+        axum::Json(serde_json::from_value(json!({"decision": "allow"})).unwrap()),
+    )
+    .await
+    {
+        Err(err) => err,
+        Ok(_) => panic!("expected first-party human rejection for OAuth client caller"),
+    };
+    assert!(
+        matches!(err, AppError::ForbiddenWithGuidance { .. }),
+        "expected first-party human rejection, got {err:?}"
+    );
+
+    // Owner approves the card via the mounted HTTP route.
+    let decide_path = format!(
+        "/api/v1/assistant/nyxagent/conversations/{conversation_id}/acknowledgements/{card_id}"
+    );
+    let (status, decided) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::POST,
+        &decide_path,
+        json!({"decision": "allow"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["status"], "used");
+    assert_eq!(decided["decided_by"], "user");
+    assert_eq!(decided["continuation_owner"], "server");
+
+    // Re-reading the card after approval must keep it "used", never overwritten to "expired",
+    // and replaying Allow on the used card must be rejected (single-use).
+    let (status, replay) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::POST,
+        &decide_path,
+        json!({"decision": "allow"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{replay}");
+    let (status, history_after) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::GET,
+        &history_path,
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history_after}");
+    let shown_after = history_after["acknowledgements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == card_id)
+        .unwrap();
+    assert_eq!(shown_after["status"], "used");
+
+    // Access readback now shows separated mode with granted ceiling capabilities.
+    let (status, after) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::GET,
+        &machines_path,
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    let updated = after
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["node_id"] == machine.id)
+        .unwrap();
+    assert_eq!(updated["mode"], "separated");
+    assert_eq!(updated["selection_required"], false);
+    assert_eq!(updated["revision"], 3);
+    assert_eq!(updated["capabilities"]["shell"], true);
+    assert_eq!(updated["capabilities"]["files"], true);
+    assert_eq!(updated["capabilities"]["browser"], true);
+
+    // NyxBot can now execute shell, file, and browser operations in separated mode.
+    for op in [Operation::Exec, Operation::ReadFile, Operation::Browser] {
+        let authz = Box::pin(access::authorize(
+            &f.state.db,
+            &f.chat,
+            &machine,
+            op,
+            &json!({}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(authz.mode, "separated");
+    }
+
+    super::security_readiness_service::stop_test_replica(&f.state.db).await;
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn machine_context_closed_request_can_be_retried_and_capabilities_unlocked_after_approval() {
+    use axum::http::{Method, StatusCode};
+
+    let f = orchestrator_fixture("machine_ctx_retry_and_caps").await;
+    enable(&f).await;
+    super::feature_flag_service::set_platform_override(
+        &f.state.db,
+        access::CONTEXT_FLAG,
+        &super::feature_flag_service::FlagTarget::Global,
+        true,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+    let machine = separated_ready_node(&f).await;
+
+    // Put NyxBot in Full access. orchestrator_fixture already seeds an initial
+    // user message in its home thread, so requested_turn_id stays stable.
+    let (status, body) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::PUT,
+        "/api/v1/assistant/nyxagent/settings",
+        json!({"access_mode": "autopilot"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let machines_path = format!(
+        "/api/v1/assistant/nyxagent/agents/{}/machines",
+        f.chat.agent_id
+    );
+    let request_path = format!("{machines_path}/{}/context-request", machine.id);
+    let payload = json!({
+        "selection": {
+            "mode": "separated",
+            "expected_revision": 1,
+            "capabilities": Capabilities::default(),
+            "saved_login_ids": [],
+        }
+    });
+
+    // 1. Create first card and deny it.
+    let (status, first) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::POST,
+        &request_path,
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first_id = first["acknowledgement_id"].as_str().unwrap().to_owned();
+    let conv_id = first["conversation_id"].as_str().unwrap().to_owned();
+    let (status, denied) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::POST,
+        &format!("/api/v1/assistant/nyxagent/conversations/{conv_id}/acknowledgements/{first_id}"),
+        json!({"decision": "deny"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{denied}");
+    assert_eq!(denied["status"], "denied");
+
+    // 2. Retrying after denial while selection is still required MUST issue a fresh pending card.
+    let (status, second) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::POST,
+        &request_path,
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let second_id = second["acknowledgement_id"].as_str().unwrap().to_owned();
+    assert_ne!(
+        second_id, first_id,
+        "retrying after denial must create a new pending card rather than returning the denied card"
+    );
+
+    // 3. Expire the second card and verify retrying after expiry issues a third fresh pending card.
+    f.state
+        .db
+        .collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &second_id},
+            doc! {"$set": {"expires_at": bson::DateTime::from_chrono(chrono::Utc::now() - chrono::Duration::seconds(5))}},
+        )
+        .await
+        .unwrap();
+    let (status, third) =
+        mounted_owner_request(&f.state, &f.owner, Method::POST, &request_path, payload).await;
+    assert_eq!(status, StatusCode::OK, "{third}");
+    let third_id = third["acknowledgement_id"].as_str().unwrap().to_owned();
+    assert_ne!(third_id, second_id);
+
+    // 4. Approve the third card -> Access shows separated at revision 2.
+    let (status, allowed) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::POST,
+        &format!("/api/v1/assistant/nyxagent/conversations/{conv_id}/acknowledgements/{third_id}"),
+        json!({"decision": "allow"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{allowed}");
+    assert_eq!(allowed["status"], "used");
+
+    // 5. With capability editing on, owner enables shell/files/browser via PUT and NyxBot can run them.
+    let (status, saved) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::PUT,
+        &format!("{machines_path}/{}", machine.id),
+        json!({
+            "expected_revision": 2,
+            "capabilities": {
+                "shell": true,
+                "files": true,
+                "browser": true,
+                "computer": false,
+                "developer_browser": false,
+            },
+            "saved_login_ids": [],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let updated = saved
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["node_id"] == machine.id)
+        .unwrap();
+    assert_eq!(updated["mode"], "separated");
+    assert_eq!(updated["selection_required"], false);
+    assert_eq!(updated["revision"], 3);
+    assert_eq!(updated["capabilities"]["shell"], true);
+    assert_eq!(updated["capabilities"]["files"], true);
+    assert_eq!(updated["capabilities"]["browser"], true);
+    for op in [Operation::Exec, Operation::WriteFile, Operation::Browser] {
+        let authz = Box::pin(access::authorize(
+            &f.state.db,
+            &f.chat,
+            &machine,
+            op,
+            &json!({}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(authz.mode, "separated");
+    }
+
+    // 6. Stale-revision approval conflict must roll back cleanly without marking the card allowed/used.
+    let (status, switch_req) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::POST,
+        &request_path,
+        json!({
+            "selection": {
+                "mode": "shared_legacy",
+                "expected_revision": 3,
+                "capabilities": Capabilities::default(),
+                "saved_login_ids": [],
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{switch_req}");
+    let stale_id = switch_req["acknowledgement_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::PUT,
+        &format!("{machines_path}/{}", machine.id),
+        json!({
+            "expected_revision": 3,
+            "capabilities": {
+                "shell": true,
+                "files": true,
+                "browser": false,
+                "computer": false,
+                "developer_browser": false,
+            },
+            "saved_login_ids": [],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Simulate a card that wasn't expired by configure (e.g. specialist card) by keeping it pending at rev 3.
+    f.state
+        .db
+        .collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &stale_id},
+            doc! {"$set": {"status": "pending"}},
+        )
+        .await
+        .unwrap();
+    let (status, conflict) = mounted_owner_request(
+        &f.state,
+        &f.owner,
+        Method::POST,
+        &format!("/api/v1/assistant/nyxagent/conversations/{conv_id}/acknowledgements/{stale_id}"),
+        json!({"decision": "allow"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    let stale_row = f
+        .state
+        .db
+        .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+        )
+        .find_one(doc! {"_id": &stale_id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stale_row.status, "pending",
+        "failed revision-fenced apply must not leave the card marked allowed or used"
+    );
+
+    super::security_readiness_service::stop_test_replica(&f.state.db).await;
+    f.state.db.drop().await.unwrap();
+}

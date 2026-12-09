@@ -710,9 +710,6 @@ fn delegated_read_denied_path(path: &str) -> bool {
                 | "saved-logins"
                 | "machines"
                 | "remote-machines"
-                | "remote-machine-quotes"
-                | "remote-machine-entitlement"
-                | "remote-machine-operations"
                 | "machine-confirmations"
                 | "onboarding"
                 | "platform-personal-bindings"
@@ -2683,9 +2680,6 @@ mod tests {
             "/api/v1/assistant/nyxagent/machines/node-id/desktop",
             "/api/v1/machines/setups/setup-id",
             "/api/v1/remote-machines/machine-id",
-            "/api/v1/remote-machine-quotes",
-            "/api/v1/remote-machine-entitlement",
-            "/api/v1/remote-machine-operations/operation-id",
             "/api/v1/machine-confirmations/confirmation-id/decision",
             "/api/v1/api-keys/key-id/machine-grant",
             "/api/v1/users/me/consents/consent-id/machine-grant",
@@ -3404,10 +3398,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
         for path in [
-            "/api/v1/remote-machine-entitlement",
             "/api/v1/remote-machines",
-            "/api/v1/remote-machines/machine-id",
-            "/api/v1/remote-machine-operations/operation-id",
             "/api/v1/machine-confirmations",
             "/api/v1/api-keys/key-id/machine-grant",
             "/api/v1/users/me/consents/consent-id/machine-grant",
@@ -3434,12 +3425,8 @@ mod tests {
             "/api/v1/users/me/oauth-consent-requests/id"
         ));
         for path in [
-            "/api/v1/remote-machine-entitlement",
-            "/api/v1/machines/managed/bootstrap",
-            "/api/v1/remote-machine-quotes",
             "/api/v1/remote-machines",
             "/api/v1/remote-machines/machine-id",
-            "/api/v1/remote-machine-operations/operation-id",
         ] {
             assert!(delegated_read_denied_path(path));
         }
@@ -5133,6 +5120,8 @@ mod tests {
             "/api/v1/platform-personal-bindings/id",
             "/api/v1/platform-personal-links",
             "/api/v1/platform-personal-links/id/status",
+            "/api/v1/admin/usage/analytics",
+            "/api/v1/admin/usage/analytics/batch",
         ] {
             assert!(delegated_read_denied_path(path), "{path}");
             assert!(!delegated_request_allowed(

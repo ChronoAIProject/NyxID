@@ -154,17 +154,15 @@ impl LagoApi for Provider {
 enum Step {
     Taxes,
     Prices,
-    Machine,
     Push,
     Compare,
     Wallet,
     Rates,
 }
 impl Step {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 5] = [
         Self::Taxes,
         Self::Prices,
-        Self::Machine,
         Self::Push,
         Self::Wallet,
         Self::Rates,
@@ -173,7 +171,6 @@ impl Step {
         match self {
             Self::Taxes => "taxes_before_recovery",
             Self::Prices => "service_prices",
-            Self::Machine => "machine_prices",
             Self::Push => "usage_push",
             Self::Compare => "usage_comparison",
             Self::Wallet => "wallet_balances",
@@ -191,7 +188,6 @@ impl Step {
             )
             .await
             .map(|_| ()),
-            Self::Machine => f.billing.retry_machine_runtime_rates(4).await.map(|_| ()),
             Self::Push => {
                 f.reconciler
                     .push_unacked(f.provider.as_ref(), &mut stats)
@@ -226,7 +222,6 @@ impl Step {
 struct Fixture {
     db: mongodb::Database,
     provider: Arc<Provider>,
-    billing: billing::BillingService,
     reconciler: BillingReconciler,
     commands: Arc<Mutex<Vec<String>>>,
 }
@@ -270,13 +265,10 @@ impl Fixture {
         config.lago_plan_code = "standard".into();
         let config = Arc::new(config);
         let provider = Arc::new(Provider::default());
-        let mut billing = billing::BillingService::new(db.clone(), config.clone());
-        billing.lago = Some(provider.clone());
         let reconciler = BillingReconciler::new(db.clone(), Some(provider.clone()), config);
         Self {
             db,
             provider,
-            billing,
             reconciler,
             commands,
         }
@@ -311,13 +303,6 @@ impl Fixture {
                     .unwrap();
                 "z-good".into()
             }
-            Step::Machine => {
-                self.billing
-                    .stage_initial_machine_runtime_rate()
-                    .await
-                    .unwrap()
-                    .id
-            }
             Step::Push | Step::Compare => {
                 let mut r = tests::finalized_row("z-good");
                 r.id = "z-good".into();
@@ -349,10 +334,6 @@ impl Fixture {
             Step::Prices => (
                 "downstream_services",
                 doc! {"_id":"a-bad","billing":{"platform_pricing":{"sync_status":"pending","credits_per_unit":"1"}}},
-            ),
-            Step::Machine => (
-                "machine_runtime_rates",
-                doc! {"_id":1_i64,"retired":false,"sync_status":"pending"},
             ),
             Step::Push => (
                 USAGE_METER,
@@ -391,10 +372,6 @@ impl Fixture {
             Step::Prices => (
                 "downstream_services",
                 doc! {"_id":id,"billing.platform_pricing.sync_status":"synced"},
-            ),
-            Step::Machine => (
-                "machine_runtime_rates",
-                doc! {"_id":id,"sync_status":"synced"},
             ),
             Step::Push => (USAGE_METER, doc! {"_id":id,"lago_acked":true}),
             Step::Compare => return self.provider.calls.lock().unwrap().is_empty(),
@@ -455,15 +432,6 @@ async fn prove(step: Step) {
         "{step:?}: {result:?}"
     );
     f.status(step, result, true).await;
-    if step == Step::Machine {
-        f.db.collection::<Document>("machine_runtime_rates")
-            .update_one(
-                doc! {"_id":1_i64},
-                doc! {"$set":{"sync_claim_until":bson::DateTime::from_millis(0)}},
-            )
-            .await
-            .unwrap();
-    }
     let again = step.run(&f).await;
     assert!(
         matches!(again,Err(AppError::BillingRecoveryFailed{failed_units,..}) if failed_units >= 1),
@@ -481,7 +449,6 @@ macro_rules! regression {
 }
 regression!(provider_step_tax_isolates_bad_wallet, Taxes);
 regression!(provider_step_price_isolates_bad_service, Prices);
-regression!(provider_step_machine_isolates_bad_claim, Machine);
 regression!(provider_step_push_isolates_bad_row, Push);
 #[tokio::test]
 async fn provider_step_comparison_warms_without_reading_usage() {
@@ -523,7 +490,6 @@ async fn provider_step_clean_command_counts() {
         let expected = match step {
             Step::Taxes => (1, 8),
             Step::Prices => (2, 20),
-            Step::Machine => (1, 19),
             Step::Push => (2, 9),
             Step::Compare => (8, 8), // Six coverage/discovery commands plus the test lease.
             Step::Wallet => (1, 11),
@@ -533,7 +499,7 @@ async fn provider_step_clean_command_counts() {
             .windows(3)
             .filter(|commands| commands[1] == "update:billing_wallet:stripe_plan")
             .collect();
-        if matches!(step, Step::Prices | Step::Machine) {
+        if matches!(step, Step::Prices) {
             assert_eq!(plan_invalidations.len(), 2, "{step:?}: {healthy:?}");
             for commands in plan_invalidations {
                 assert_eq!(
@@ -587,7 +553,7 @@ async fn provider_step_outages_fail_visibly() {
 
 #[tokio::test]
 async fn provider_step_plan_contention_is_waiting() {
-    for step in [Step::Prices, Step::Machine] {
+    for step in [Step::Prices] {
         let f = Fixture::new().await;
         f.healthy(step).await;
         let runtime = ClusterLeaseRuntime::new(
@@ -620,7 +586,7 @@ async fn provider_step_plan_contention_is_waiting() {
 }
 #[tokio::test]
 async fn provider_step_provider_not_yet_and_rate_limit_are_waits() {
-    for step in [Step::Prices, Step::Machine, Step::Push] {
+    for step in [Step::Prices, Step::Push] {
         let f = Fixture::new().await;
         let id = f.healthy(step).await;
         *f.provider.failure.lock().unwrap() = Some("not_yet");
@@ -628,12 +594,6 @@ async fn provider_step_provider_not_yet_and_rate_limit_are_waits() {
         assert!(result.is_ok(), "{step:?}: {result:?}");
         assert!(!f.healthy_done(step, &id).await);
         f.status(step, result, false).await;
-        if matches!(step, Step::Machine) {
-            // The original retry deadline excludes the next pass, without a new marker.
-            f.provider.calls.lock().unwrap().clear();
-            step.run(&f).await.unwrap();
-            assert!(f.provider.calls.lock().unwrap().is_empty());
-        }
         f.db.drop().await.unwrap();
     }
 }
@@ -737,20 +697,14 @@ async fn provider_step_both_tax_pass_entries_report_their_count() {
 }
 #[tokio::test]
 async fn provider_step_selection_caps_are_unchanged() {
-    for step in [
-        Step::Taxes,
-        Step::Prices,
-        Step::Push,
-        Step::Wallet,
-        Step::Machine,
-    ] {
+    for step in [Step::Taxes, Step::Prices, Step::Push, Step::Wallet] {
         let f = Fixture::new().await;
         f.poison(step).await;
         let (collection, cap) = match step {
             Step::Taxes | Step::Wallet => (BILLING_WALLET, 100),
             Step::Prices => ("downstream_services", 100),
             Step::Push => (USAGE_METER, 100),
-            _ => ("machine_runtime_rates", 4),
+            _ => unreachable!(),
         };
         let raw =
             f.db.collection::<Document>(collection)
@@ -768,74 +722,18 @@ async fn provider_step_selection_caps_are_unchanged() {
             .insert_many(copies)
             .await
             .unwrap();
-        // The unsorted machine claim may use the _id index after an exclusion.
-        // Keep this cap fixture all-bad; the separate claim-rejection test proves
-        // that it can reach healthy work within the same four attempts.
-        let id = if step == Step::Machine {
-            None
-        } else {
-            Some(f.healthy(step).await)
-        };
+        let id = f.healthy(step).await;
         let result = step.run(&f).await;
         assert!(
             matches!(result,Err(AppError::BillingRecoveryFailed{failed_units,..}) if failed_units==cap as u64),
             "{step:?}: {result:?}"
         );
-        if let Some(id) = id {
-            assert!(
-                !f.healthy_done(step, &id).await,
-                "{step:?}: exceeded selection cap"
-            );
-        }
+        assert!(
+            !f.healthy_done(step, &id).await,
+            "{step:?}: exceeded selection cap"
+        );
         f.db.drop().await.unwrap();
     }
-}
-#[tokio::test]
-async fn provider_step_machine_rejected_claim_is_excluded_only_in_pass() {
-    let f = Fixture::new().await;
-    f.db.create_collection("machine_runtime_rates")
-        .validator(doc! {"$or":[{"_id":{"$ne":"a-bad"}},{"sync_claim":{"$exists":false}}]})
-        .await
-        .unwrap();
-    f.db.collection::<Document>("machine_runtime_rates")
-        .insert_one(doc! {"_id":"a-bad","retired":false,"sync_status":"pending"})
-        .await
-        .unwrap();
-    let good = f.healthy(Step::Machine).await;
-    let result = Step::Machine.run(&f).await;
-    assert!(
-        matches!(
-            result,
-            Err(AppError::BillingRecoveryFailed {
-                failed_units: 1,
-                ..
-            })
-        ),
-        "{result:?}"
-    );
-    assert!(f.healthy_done(Step::Machine, &good).await);
-    let bad =
-        f.db.collection::<Document>("machine_runtime_rates")
-            .find_one(doc! {"_id":"a-bad"})
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(
-        bad,
-        doc! {"_id":"a-bad","retired":false,"sync_status":"pending"}
-    );
-    f.db.drop().await.unwrap();
-}
-#[tokio::test]
-async fn provider_step_machine_readback_pending_is_waiting() {
-    let f = Fixture::new().await;
-    let id = f.healthy(Step::Machine).await;
-    *f.provider.failure.lock().unwrap() = Some("lag");
-    let result = Step::Machine.run(&f).await;
-    assert!(result.is_ok(), "{result:?}");
-    assert!(!f.healthy_done(Step::Machine, &id).await);
-    f.status(Step::Machine, result, false).await;
-    f.db.drop().await.unwrap();
 }
 #[tokio::test]
 async fn provider_step_rate_row_retry_keeps_original_epoch() {

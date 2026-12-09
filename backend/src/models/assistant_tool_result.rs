@@ -23,6 +23,8 @@ pub struct AssistantToolResult {
     pub encryption_version: Option<u8>,
     #[serde(with = "super::bson_bytes::required")]
     pub data_encrypted: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_outcome: Option<crate::models::assistant_conversation::ServiceToolOutcome>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub expires_at: DateTime<Utc>,
 }

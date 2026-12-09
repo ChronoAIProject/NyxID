@@ -46,6 +46,26 @@ it("hides a stale owner ask in Full access while keeping specialist requests rou
   expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();
 });
 
+it("keeps a pending machine workspace selection card decidable in Full access", async () => {
+  const decide = vi.fn().mockResolvedValue(undefined);
+  const card: NyxAgentAcknowledgement = {
+    ...acknowledgement,
+    kind: "action",
+    tool_name: "nyxid__machine_capabilities",
+    summary: "Separate workspace and browser for NyxBot on docker-box.",
+    machine_context: { agent_id: "agent-1", node_id: "node-1", mode: "separated", expected_revision: 1 },
+  };
+  const view = render(<NyxAgentAcknowledgementCard acknowledgement={card} accessMode="autopilot" deciding={false} onDecision={decide} />);
+  expect(screen.queryByText(/No longer needed/)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Deny" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledExactlyOnceWith("allow"));
+  view.rerender(<NyxAgentAcknowledgementCard acknowledgement={{ ...card, status: "used", decided_by: "user" }} accessMode="autopilot" deciding={false} onDecision={decide} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Used · Separate workspace and browser for NyxBot on docker-box.");
+  expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
+});
+
 it("shows the selected company, caption and private image before a Full access publish decision", async () => {
   const decide = vi.fn().mockResolvedValue(undefined);
   const preview = {
@@ -339,4 +359,244 @@ it.each(["user", "orchestrator"] as const)("translates the missing service fallb
   expect(screen.getByRole("region")).toHaveAccessibleName(/this service/);
   await act(async () => { await appI18n.changeLanguage("zh-CN"); });
   expect(screen.getByRole("region")).toHaveAccessibleName(/使用 此服务？/);
+});
+
+const baseAutomationState = {
+  label: "Morning Brief",
+  status: "active" as const,
+  schedule: {
+    kind: "cron",
+    description: "At 09:00 every day, Asia/Singapore",
+    expression: "0 9 * * *",
+    timezone: "Asia/Singapore",
+  },
+  overlap: "skip" as const,
+  agent_id: "agent-nyxbot",
+  agent_name: "NyxBot",
+  thread_policy: "home" as const,
+  instruction: "Summarize open pull requests.",
+  deliver_to: { type: "thread" as const },
+  confirmation_policy: "changes" as const,
+};
+
+function automationUpdateCard(
+  overrides: Partial<NyxAgentAcknowledgement> = {},
+  reviewOverrides: Partial<NonNullable<NyxAgentAcknowledgement["automation_update"]>> = {},
+): NyxAgentAcknowledgement {
+  return {
+    ...acknowledgement,
+    kind: "action",
+    summary: "Change a scheduled automation: id trig-123",
+    tool_name: "nyxid__update_schedule",
+    confirmation: { risk: "change", access_mode: "ask_every_time", reason: "access_mode" },
+    automation_update: {
+      trigger_id: "trig-123",
+      source: "schedule",
+      changed_fields: ["instruction"],
+      unchanged_fields: ["label", "paused", "schedule", "agent", "thread_policy", "deliver_to", "overlap"],
+      current: baseAutomationState,
+      proposed: {
+        ...baseAutomationState,
+        instruction: "Summarize open pull requests and highlight CI failures.",
+      },
+      stale: false,
+      ...reviewOverrides,
+    },
+    ...overrides,
+  };
+}
+
+it("renders an instruction-only automation update with expandable full instruction and explicit unchanged fields", async () => {
+  const longProposed = [
+    "Step 1: Check all repositories for failing checks.",
+    "Step 2: Group failures by team and link each failing run.",
+    "Step 3: Highlight regressions introduced in the last 24 hours.",
+    "Step 4: Include owner handles for blocking pull requests.",
+    "Step 5: Note any flaky tests observed twice.",
+    "Step 6: Keep the brief under ten bullets.",
+    "Step 7: END_MARKER_VERBATIM_LINE_SEVEN.",
+  ].join("\n");
+  const decide = vi.fn().mockResolvedValue(undefined);
+  render(
+    <NyxAgentAcknowledgementCard
+      acknowledgement={automationUpdateCard(
+        { expires_at: new Date(Date.now() + 8 * 60_000).toISOString() },
+        { proposed: { ...baseAutomationState, instruction: longProposed } },
+      )}
+      deciding={false}
+      onDecision={decide}
+    />,
+  );
+
+  const card = screen.getByRole("region", { name: "Update automation: Morning Brief" });
+  expect(card).toHaveTextContent("Pending");
+  expect(card).toHaveTextContent("Scheduled automation");
+  expect(card).toHaveTextContent("trig-123");
+  expect(card).toHaveTextContent(/\d+ min left/);
+  expect(card).toHaveTextContent("Summarize open pull requests.");
+  expect(card).not.toHaveTextContent("END_MARKER_VERBATIM_LINE_SEVEN");
+
+  const expand = screen.getByRole("button", { name: "Show full instruction" });
+  expect(expand).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(expand);
+  expect(card).toHaveTextContent("END_MARKER_VERBATIM_LINE_SEVEN");
+  expect(screen.getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
+
+  // Unchanged section explicitly shows untouched schedule, agent, thread, delivery, and overlap.
+  expect(card).toHaveTextContent("Unchanged");
+  expect(card).toHaveTextContent("At 09:00 every day, Asia/Singapore (0 9 * * *)");
+  expect(card).toHaveTextContent("NyxBot");
+  expect(card).toHaveTextContent("Home thread");
+  expect(card).toHaveTextContent("Web thread");
+  expect(card).toHaveTextContent("Skip");
+
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledExactlyOnceWith("allow"));
+});
+
+it("renders before-and-after diffs for timing, destination, agent, thread, pause, overlap and webhook policy changes", async () => {
+  render(
+    <NyxAgentAcknowledgementCard
+      acknowledgement={automationUpdateCard(
+        {},
+        {
+          source: "webhook",
+          changed_fields: [
+            "label",
+            "paused",
+            "schedule",
+            "agent",
+            "thread_policy",
+            "deliver_to",
+            "overlap",
+            "confirmation_policy",
+          ],
+          unchanged_fields: ["instruction"],
+          current: baseAutomationState,
+          proposed: {
+            ...baseAutomationState,
+            label: "Evening Ops Brief",
+            status: "disabled",
+            schedule: {
+              kind: "cron",
+              description: "At 18:00 Monday–Friday, America/New_York",
+              expression: "0 18 * * 1-5",
+              timezone: "America/New_York",
+              max_runs: 20,
+            },
+            agent_id: "agent-ops",
+            agent_name: "Ops Specialist",
+            thread_policy: "dedicated",
+            deliver_to: { type: "chat", chat_id: "chat-42", platform: "telegram", label: "Ops Room" },
+            overlap: "queue",
+            confirmation_policy: "destructive",
+          },
+        },
+      )}
+      deciding={false}
+      onDecision={vi.fn()}
+    />,
+  );
+
+  const card = screen.getByRole("region", { name: "Update automation: Morning Brief" });
+  expect(card).toHaveTextContent("Webhook automation");
+  expect(card).toHaveTextContent("Morning Brief → Evening Ops Brief");
+  expect(card).toHaveTextContent("Active → Paused");
+  expect(card).toHaveTextContent("At 09:00 every day, Asia/Singapore (0 9 * * *) → At 18:00 Monday–Friday, America/New_York (0 18 * * 1-5) · max 20 runs");
+  expect(card).toHaveTextContent("NyxBot → Ops Specialist");
+  expect(card).toHaveTextContent("Home thread → One thread for this automation");
+  expect(card).toHaveTextContent("Web thread → telegram · Ops Room (chat-42)");
+  expect(card).toHaveTextContent("Skip → Queue one");
+  expect(card).toHaveTextContent("Every changing action (recommended) → Only destructive actions");
+  expect(card).toHaveTextContent("Unchanged");
+  expect(card).toHaveTextContent("Summarize open pull requests.");
+
+  for (const [language, heading] of [
+    ["zh-CN", "更新自动化：Morning Brief"],
+    ["zh-TW", "更新自動化：Morning Brief"],
+    ["en", "Update automation: Morning Brief"],
+  ]) {
+    await act(async () => { await appI18n.changeLanguage(language); });
+    expect(card).toHaveAccessibleName(heading!);
+  }
+});
+
+it("requires Review full request in pinned DecisionStack before offering Allow and supports stale refusal", async () => {
+  const decide = vi.fn().mockResolvedValue(undefined);
+  const stack = (row: NyxAgentAcknowledgement) => (
+    <DecisionStack
+      items={[{
+        id: row.id,
+        content: <NyxAgentAcknowledgementCard acknowledgement={row} deciding={false} onDecision={decide} />,
+      }]}
+      onEmptyFocus={vi.fn()}
+    />
+  );
+
+  const view = render(stack(automationUpdateCard()));
+  expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Deny" })).toBeEnabled();
+  expect(screen.getByText("Changes: Instruction")).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "Review full request" }));
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent("Summarize open pull requests and highlight CI failures.");
+  expect(screen.getByRole("button", { name: "Allow" })).toBeEnabled();
+
+  // When the automation becomes stale, Allow is disabled while Deny remains enabled.
+  view.rerender(stack(automationUpdateCard({}, { stale: true })));
+  expect(screen.getByRole("button", { name: "Allow" })).toBeDisabled();
+  expect(screen.getAllByRole("alert").some((el) => el.textContent?.includes("This automation changed after this confirmation was requested"))).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Deny" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledExactlyOnceWith("deny"));
+});
+
+it("shows terminal states and live expiry for automation update cards", () => {
+  vi.useFakeTimers();
+  try {
+    const decide = vi.fn();
+    const requestAgain = vi.fn();
+    const view = render(
+      <NyxAgentAcknowledgementCard
+        acknowledgement={automationUpdateCard({ expires_at: new Date(Date.now() + 1000).toISOString() })}
+        deciding={false}
+        onDecision={decide}
+        onRequestAgain={requestAgain}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Allow" })).toBeEnabled();
+    act(() => { vi.advanceTimersByTime(1001); });
+    expect(screen.getByRole("status")).toHaveTextContent("Expired · Update automation: Morning Brief");
+    expect(screen.queryByRole("button", { name: "Allow" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Ask for a new confirmation" }));
+    expect(requestAgain).toHaveBeenCalledTimes(1);
+
+    for (const [status, expected] of [
+      ["allowed", "You allowed · Update automation: Morning Brief"],
+      ["denied", "You denied · Update automation: Morning Brief"],
+      ["used", "Used · Update automation: Morning Brief"],
+    ] as const) {
+      view.rerender(
+        <NyxAgentAcknowledgementCard
+          acknowledgement={automationUpdateCard({ status, decided_by: "user" })}
+          deciding={false}
+          onDecision={decide}
+        />,
+      );
+      expect(screen.getByRole("status")).toHaveTextContent(expected);
+      expect(screen.queryByRole("button", { name: "Allow" })).toBeNull();
+    }
+
+    // Stale allowed card surfaces a clear alert.
+    view.rerender(
+      <NyxAgentAcknowledgementCard
+        acknowledgement={automationUpdateCard({ status: "allowed", decided_by: "user" }, { stale: true })}
+        deciding={false}
+        onDecision={decide}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("This approval can no longer be used.");
+  } finally {
+    vi.useRealTimers();
+  }
 });

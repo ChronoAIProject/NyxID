@@ -21,6 +21,8 @@ use tokio::sync::Mutex;
 mod fence_tests;
 #[path = "nyxbot_private_handoff_tests.rs"]
 mod private_handoff_tests;
+#[path = "nyxbot_supervisor_write_tests.rs"]
+mod supervisor_write_tests;
 
 #[path = "nyxbot_provider_refusal_tests.rs"]
 mod provider_refusal_tests;
@@ -70,6 +72,10 @@ const LEGACY_PROVENANCE: crate::services::nyxbot_watch_service::ReportProvenance
     crate::services::nyxbot_watch_service::ReportProvenance::LEGACY;
 const OWNER: &str = "12345678-1234-4123-8123-1234567890ab";
 const PARTITION: &str = "conv_0123456789abcdef0123456789abcdef";
+
+// Only ignored live-browser fixtures install these TCP endpoints.
+static LIVE_HTTP: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 type Calls = Arc<Mutex<Vec<Value>>>;
 
@@ -688,6 +694,26 @@ async fn respond(state: &AppState, agent_key: &str, body: &Value, idempotency: &
                 "direction":"inbound","sender_platform_id":activity["actor"]["id"].as_str().unwrap(),
                 "original_message":original
             }}).upsert(true).await.unwrap();
+    }
+    let live = LIVE_HTTP.lock().unwrap().get(state.db.name()).cloned();
+    if let Some(base) = live {
+        let response = reqwest::Client::new()
+            .post(format!("{base}/api/v1/nyxbot/responses"))
+            .bearer_auth(agent_key)
+            .header("idempotency-key", idempotency)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "live gateway route: {}",
+            response.status()
+        );
+        return Response::builder()
+            .status(response.status())
+            .body(Body::from_stream(response.bytes_stream()))
+            .unwrap();
     }
     let mut headers = bearer(agent_key);
     headers.insert("idempotency-key", idempotency.parse().unwrap());
@@ -3132,6 +3158,7 @@ async fn group_chats_share_one_thread_and_members_talk_as_guests() {
             automation_work: None,
             automation_parent: None,
             execution_enrollment: false,
+            supervisor_parent: None,
             execution_parent: None,
             channel_context: None,
             capacity: None,
@@ -4255,6 +4282,7 @@ async fn the_owners_private_chats_share_the_agents_own_thread() {
             automation_work: None,
             automation_parent: None,
             execution_enrollment: false,
+            supervisor_parent: None,
             execution_parent: None,
             channel_context: None,
             capacity: None,
@@ -4848,6 +4876,9 @@ async fn mock_gateway_with_creator_auth(
                 "endpoints":{"nyxid_callback_url":format!("{callback_base}/callbacks/{channel_id}")},"provider":{"slug":"nyxbot","binding_id":binding},
                 "definition":{"owner":{"kind":"human","subject":claims.sub},"sources":body["sources"],
                     "reply":body["reply"],"partition":body["partition"],"profile":body["profile"]}});
+                if create_behavior.mutation_custody.load(Ordering::SeqCst) {
+                    response["version"] = json!(2);
+                }
                 if body["sources"][0]["type"] == "discord" {
                     response["native_discord_activation"] = json!({"state":"pending_discovery"});
                     // Creation seeds its own default-only policy, not NyxID's policy.
@@ -4866,6 +4897,7 @@ async fn mock_gateway_with_creator_auth(
     };
     let attach = {
         let (calls, remote) = (calls.clone(), remote.clone());
+        let behavior = routing_behavior.clone();
         move |Path(id): Path<String>, Json(body): Json<Value>| async move {
             if !routing_tests::request_matches_schema("ChannelUpdateRequest", &body) {
                 return (
@@ -4896,11 +4928,25 @@ async fn mock_gateway_with_creator_auth(
             if current["version"] != expected {
                 return (StatusCode::CONFLICT, Json(json!({"code":"conflict"})));
             }
-            current["version"] = json!(expected + 1);
+            current["version"] = json!(
+                expected
+                    + if behavior.mutation_custody.load(Ordering::SeqCst) {
+                        4
+                    } else {
+                        1
+                    }
+            );
             for field in ["sources", "reply", "profile", "partition"] {
                 current["definition"][field] = body[field].clone();
             }
-            (StatusCode::OK, Json(current.clone()))
+            if behavior.channel_unacknowledged.load(Ordering::SeqCst) {
+                current["definition"]["reply"]["ack_after_ms"] = json!(100);
+            }
+            let mut response = current.clone();
+            if let Some(version) = behavior.channel_response_version.lock().unwrap().as_ref() {
+                response["version"] = version.clone();
+            }
+            (StatusCode::OK, Json(response))
         }
     };
     let routing = {

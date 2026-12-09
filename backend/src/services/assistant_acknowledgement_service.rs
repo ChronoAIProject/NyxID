@@ -358,6 +358,7 @@ pub async fn retire_full_access_confirmations(
     let sweep_time = bson::DateTime::now();
     let ordinary = doc! {
         "kind": "action", "decider": "user", "status": "pending",
+        "machine_context": bson::Bson::Null,
         "confirmation.reason": {"$nin":["org_connection","delegation"]},
         "tool_name": {"$ne": super::zoho_lark_transfer::chat::TOOL},
         "confirmation.mandatory": {"$ne": bson::to_bson(&crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive).expect("closed confirmation kind")},
@@ -863,6 +864,7 @@ async fn record_auto_allowed_from_origin(
         decided_at: Some(now),
         expires_at: now,
         authored_skill: None,
+        automation_update: None,
         service_id: None,
         service_slug: None,
         service_name: None,
@@ -917,7 +919,39 @@ pub async fn confirm_action(
     need: &ConfirmationNeed,
     summary: &str,
 ) -> AppResult<Option<Value>> {
-    confirm_action_with(db, chat, tool, args, need, summary, InvalidCard::Refuse).await
+    confirm_action_inner(
+        db,
+        chat,
+        tool,
+        args,
+        need,
+        summary,
+        InvalidCard::Refuse,
+        None,
+    )
+    .await
+}
+
+pub async fn confirm_action_for_automation_update(
+    db: &Database,
+    chat: &ChatAuthority,
+    tool: &str,
+    args: &Value,
+    need: &ConfirmationNeed,
+    summary: &str,
+    review: crate::models::assistant_acknowledgement::AutomationUpdateReview,
+) -> AppResult<Option<Value>> {
+    confirm_action_inner(
+        db,
+        chat,
+        tool,
+        args,
+        need,
+        summary,
+        InvalidCard::Refuse,
+        Some(review),
+    )
+    .await
 }
 
 /// What a call presenting an unusable card id gets.
@@ -939,7 +973,64 @@ pub async fn confirm_action_with(
     summary: &str,
     on_invalid: InvalidCard,
 ) -> AppResult<Option<Value>> {
+    confirm_action_inner(db, chat, tool, args, need, summary, on_invalid, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn confirm_action_inner(
+    db: &Database,
+    chat: &ChatAuthority,
+    tool: &str,
+    args: &Value,
+    need: &ConfirmationNeed,
+    summary: &str,
+    on_invalid: InvalidCard,
+    automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
+) -> AppResult<Option<Value>> {
     if let Some(id) = args["acknowledgement_id"].as_str() {
+        if let Some(expected) = automation_update.as_ref()
+            && let Some(card) = db
+                .collection::<AssistantAcknowledgement>(ACKS)
+                .find_one(doc! {
+                    "_id": id,
+                    "user_id": &chat.user_id,
+                    "conversation_id": &chat.conversation_id,
+                    "api_key_id": &chat.api_key_id,
+                    "kind": "action",
+                    "tool_name": tool,
+                    "arguments_digest": arguments_digest(args),
+                    "invocation_id": &chat.invocation_id,
+                    "status": "allowed",
+                    "decided_by": {"$ne": "access_mode"},
+                    "expires_at": {"$gt": bson::DateTime::now()},
+                })
+                .await?
+            && let Some(bound) = card.automation_update.as_ref()
+            && (bound.trigger_id != expected.trigger_id
+                || bound.base_state_digest != expected.base_state_digest
+                || bound.proposed_agent_id != expected.proposed_agent_id)
+        {
+            db.collection::<bson::Document>(ACKS)
+                .update_one(
+                    doc! {
+                        "_id": &card.id,
+                        "user_id": &chat.user_id,
+                        "status": "allowed",
+                    },
+                    doc! {"$set": {"status": "expired", "expiry_reason": "stale"}},
+                )
+                .await?;
+            super::assistant_activity_decision::bind(
+                db,
+                chat,
+                "acknowledgement",
+                &card.id,
+                false,
+                None,
+            )
+            .await?;
+            return Ok(Some(stale_automation_refusal(&card)));
+        }
         if consume_action(db, chat, id, tool, args).await? {
             return Ok(None);
         }
@@ -995,7 +1086,7 @@ pub async fn confirm_action_with(
     } else {
         summary.to_owned()
     };
-    let (card, _) = request_tracked_with_machine_context(
+    let (card, _) = request_tracked_with_options(
         db,
         chat,
         Request {
@@ -1040,9 +1131,78 @@ pub async fn confirm_action_with(
                 .into(),
             },
         ),
+        automation_update,
     )
     .await?;
     Ok(Some(refusal(&card)))
+}
+
+pub async fn expire_stale_automation_update_card(
+    db: &Database,
+    chat: &ChatAuthority,
+    id: &str,
+    tool: &str,
+    args: &Value,
+) -> AppResult<Option<Value>> {
+    let Some(card) = db
+        .collection::<AssistantAcknowledgement>(ACKS)
+        .find_one(doc! {
+            "_id": id,
+            "user_id": &chat.user_id,
+            "conversation_id": &chat.conversation_id,
+            "api_key_id": &chat.api_key_id,
+            "kind": "action",
+            "tool_name": tool,
+            "arguments_digest": arguments_digest(args),
+            "invocation_id": &chat.invocation_id,
+            "status": "allowed",
+            "decided_by": {"$ne": "access_mode"},
+            "expires_at": {"$gt": bson::DateTime::now()},
+        })
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(review) = card.automation_update.as_ref() else {
+        return Ok(None);
+    };
+    if automation_update_live_matches(db, None, &chat.user_id, review).await? {
+        return Ok(None);
+    }
+    db.collection::<bson::Document>(ACKS)
+        .update_one(
+            doc! {
+                "_id": &card.id,
+                "user_id": &chat.user_id,
+                "status": "allowed",
+            },
+            doc! {"$set": {"status": "expired", "expiry_reason": "stale"}},
+        )
+        .await?;
+    super::assistant_activity_decision::bind(db, chat, "acknowledgement", &card.id, false, None)
+        .await?;
+    Ok(Some(stale_automation_refusal(&card)))
+}
+
+fn stale_automation_refusal(row: &AssistantAcknowledgement) -> Value {
+    let review_path = super::assistant_links::AssistantPage::ReviewCard {
+        conversation: &row.conversation_id,
+        card: &row.id,
+    }
+    .path();
+    json!({
+        "error": "acknowledgement_stale",
+        "code": "acknowledgement_stale",
+        "status": "stale",
+        "kind": row.kind,
+        "acknowledgement_id": row.id,
+        "conversation_id": row.conversation_id,
+        "review_path": review_path,
+        "summary": row.summary,
+        "decider": row.decider,
+        "message": "This automation changed after the confirmation was requested; this approval no longer applies.",
+        "instructions": "The automation changed after the owner reviewed this confirmation, so the previous approval was not used and no update was applied. Read the current automation with nyxid__list_schedules and request a new confirmation if the change is still needed."
+    })
 }
 
 #[cfg(test)]
@@ -2050,24 +2210,181 @@ fn not_found() -> AppError {
 }
 
 pub fn arguments_digest(arguments: &Value) -> String {
-    fn canonical(value: &Value) -> Value {
-        match value {
-            Value::Object(map) => {
-                let sorted: std::collections::BTreeMap<_, _> = map
-                    .iter()
-                    .map(|(key, value)| (key.clone(), canonical(value)))
-                    .collect();
-                Value::Object(sorted.into_iter().collect())
-            }
-            Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
-            _ => value.clone(),
-        }
-    }
     let mut value = arguments.clone();
     if let Some(map) = value.as_object_mut() {
         map.remove("acknowledgement_id");
     }
-    hex::encode(Sha256::digest(canonical(&value).to_string().as_bytes()))
+    hex::encode(Sha256::digest(
+        canonical_json(&value).to_string().as_bytes(),
+    ))
+}
+
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let sorted: std::collections::BTreeMap<_, _> = map
+                .iter()
+                .map(|(key, value)| (key.clone(), canonical_json(value)))
+                .collect();
+            Value::Object(sorted.into_iter().collect())
+        }
+        Value::Array(values) => Value::Array(values.iter().map(canonical_json).collect()),
+        _ => value.clone(),
+    }
+}
+
+/// Deterministic SHA-256 digest of an automation's authored configuration,
+/// status, and `updated_at` millisecond timestamp. Ordinary scheduled runs
+/// updating `schedule_state` runtime counters leave this digest unchanged,
+/// while any authored edit, auto-pause, secret rotation, or deletion changes
+/// or invalidates it.
+pub fn automation_base_state_digest(trigger: &crate::models::trigger::Trigger) -> String {
+    let payload = json!({
+        "id": trigger.id,
+        "user_id": trigger.user_id,
+        "source": trigger.source,
+        "label": trigger.label,
+        "status": trigger.status,
+        "schedule": trigger.schedule,
+        "overlap": trigger.overlap,
+        "delivery": trigger.delivery,
+        "updated_at_ms": trigger.updated_at.timestamp_millis(),
+    });
+    hex::encode(Sha256::digest(
+        canonical_json(&payload).to_string().as_bytes(),
+    ))
+}
+
+/// Verify whether the live automation (and any newly selected target agent)
+/// still matches the exact state bound to an `update_schedule` review card.
+pub(crate) async fn automation_update_live_matches(
+    db: &Database,
+    session: Option<&mut ClientSession>,
+    owner: &str,
+    review: &crate::models::assistant_acknowledgement::AutomationUpdateReview,
+) -> AppResult<bool> {
+    let trigger_filter = doc! {"_id": &review.trigger_id, "user_id": owner};
+    let triggers =
+        db.collection::<crate::models::trigger::Trigger>(crate::models::trigger::COLLECTION_NAME);
+    let agents = db.collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME);
+    match session {
+        Some(tx) => {
+            let Some(live) = triggers.find_one(trigger_filter).session(&mut *tx).await? else {
+                return Ok(false);
+            };
+            if automation_base_state_digest(&live) != review.base_state_digest {
+                return Ok(false);
+            }
+            if let Some(agent_id) = review.proposed_agent_id.as_deref() {
+                let exists = agents
+                    .find_one(doc! {
+                        "_id": agent_id,
+                        "destroyed_at": bson::Bson::Null,
+                    })
+                    .projection(doc! {"_id": 1})
+                    .session(&mut *tx)
+                    .await?
+                    .is_some();
+                if !exists {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        None => {
+            let Some(live) = triggers.find_one(trigger_filter).await? else {
+                return Ok(false);
+            };
+            if automation_base_state_digest(&live) != review.base_state_digest {
+                return Ok(false);
+            }
+            if let Some(agent_id) = review.proposed_agent_id.as_deref() {
+                let exists = agents
+                    .find_one(doc! {
+                        "_id": agent_id,
+                        "destroyed_at": bson::Bson::Null,
+                    })
+                    .projection(doc! {"_id": 1})
+                    .await?
+                    .is_some();
+                if !exists {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Batch-check live staleness for active (`pending` or unexpired `allowed`)
+/// `update_schedule` review cards shown on the owner's conversation history.
+/// Performs no database queries when no active automation-update card exists.
+pub async fn automation_updates_stale_map(
+    db: &Database,
+    owner: &str,
+    rows: &[AssistantAcknowledgement],
+) -> AppResult<std::collections::HashMap<String, bool>> {
+    let mut active = Vec::new();
+    let mut trigger_ids = std::collections::HashSet::new();
+    let mut agent_ids = std::collections::HashSet::new();
+    for row in rows {
+        if let Some(review) = row.automation_update.as_ref()
+            && matches!(presentation_status(row), "pending" | "allowed")
+        {
+            trigger_ids.insert(review.trigger_id.as_str());
+            if let Some(agent_id) = review.proposed_agent_id.as_deref() {
+                agent_ids.insert(agent_id);
+            }
+            active.push((row.id.as_str(), review));
+        }
+    }
+    if active.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let trigger_list: Vec<&str> = trigger_ids.into_iter().collect();
+    let live_triggers: Vec<crate::models::trigger::Trigger> = db
+        .collection(crate::models::trigger::COLLECTION_NAME)
+        .find(doc! { "_id": {"$in": &trigger_list}, "user_id": owner })
+        .await?
+        .try_collect()
+        .await?;
+    let live_digests: std::collections::HashMap<String, String> = live_triggers
+        .into_iter()
+        .map(|trigger| {
+            let digest = automation_base_state_digest(&trigger);
+            (trigger.id, digest)
+        })
+        .collect();
+    let mut live_agents = std::collections::HashSet::new();
+    if !agent_ids.is_empty() {
+        let agent_list: Vec<&str> = agent_ids.into_iter().collect();
+        let docs: Vec<bson::Document> = db
+            .collection(crate::models::assistant_agent::COLLECTION_NAME)
+            .find(doc! {
+                "_id": {"$in": &agent_list},
+                "destroyed_at": bson::Bson::Null,
+            })
+            .projection(doc! {"_id": 1})
+            .await?
+            .try_collect()
+            .await?;
+        for doc in docs {
+            if let Ok(id) = doc.get_str("_id") {
+                live_agents.insert(id.to_owned());
+            }
+        }
+    }
+    let mut result = std::collections::HashMap::with_capacity(active.len());
+    for (card_id, review) in active {
+        let trigger_matches = live_digests.get(&review.trigger_id).map(String::as_str)
+            == Some(review.base_state_digest.as_str());
+        let agent_matches = review
+            .proposed_agent_id
+            .as_deref()
+            .is_none_or(|id| live_agents.contains(id));
+        result.insert(card_id.to_owned(), !(trigger_matches && agent_matches));
+    }
+    Ok(result)
 }
 
 pub(crate) async fn fence(
@@ -2571,7 +2888,20 @@ pub async fn request_machine_context(
         "source": "human_machine_settings"
     });
     let encoded = bson::to_bson(&action).map_err(|_| not_found())?;
-    let (row, _) = request_tracked_with_machine_context(
+    // Graphical machine-context requests are independently initiated from
+    // Machines Settings; do not adopt the home thread's latest inbox turn or
+    // bind to an unrelated active voice/automation turn.
+    let app_origin = RequestOrigin {
+        initiating_input_id: None,
+        meta_contexts: Vec::new(),
+        invocation_id: None,
+        creation_turn_id: None,
+        requested_turn_id: None,
+        voice_request_id: None,
+        trigger_run_id: None,
+        routing: Some(crate::models::assistant_acknowledgement::CardRouting::NotInvolved),
+    };
+    let (row, _) = request_tracked_with_origin(
         db,
         chat,
         Request {
@@ -2584,6 +2914,9 @@ pub async fn request_machine_context(
         },
         Some(action),
         None,
+        None,
+        Some(&app_origin),
+        super::approval_service::ApprovalOptions::default(),
     )
     .await?;
     Ok(db
@@ -2640,7 +2973,7 @@ pub(crate) async fn request_in_session(
     AssistantAcknowledgement,
     Option<super::assistant_activity_decision::ActivityBinding>,
 )> {
-    let candidate = prepare_request_candidate(db, chat, request, None, None).await?;
+    let candidate = prepare_request_candidate(db, chat, request, None, None, None).await?;
     let (row, _, binding) =
         request_candidate_in_session(db, chat, &candidate, origin, approval, session).await?;
     Ok((row, binding))
@@ -2653,12 +2986,55 @@ async fn request_tracked_with_machine_context(
     machine_context: Option<crate::models::machine_access::HumanContextAction>,
     confirmation: Option<crate::models::assistant_acknowledgement::ActionConfirmation>,
 ) -> AppResult<(AssistantAcknowledgement, bool)> {
+    request_tracked_with_options(db, chat, request, machine_context, confirmation, None).await
+}
+
+async fn request_tracked_with_options(
+    db: &Database,
+    chat: &ChatAuthority,
+    request: Request<'_>,
+    machine_context: Option<crate::models::machine_access::HumanContextAction>,
+    confirmation: Option<crate::models::assistant_acknowledgement::ActionConfirmation>,
+    automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
+) -> AppResult<(AssistantAcknowledgement, bool)> {
+    request_tracked_with_origin(
+        db,
+        chat,
+        request,
+        machine_context,
+        confirmation,
+        automation_update,
+        None,
+        chat.approval_options(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_tracked_with_origin(
+    db: &Database,
+    chat: &ChatAuthority,
+    request: Request<'_>,
+    machine_context: Option<crate::models::machine_access::HumanContextAction>,
+    confirmation: Option<crate::models::assistant_acknowledgement::ActionConfirmation>,
+    automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
+    origin: Option<&RequestOrigin>,
+    approval: super::approval_service::ApprovalOptions,
+) -> AppResult<(AssistantAcknowledgement, bool)> {
     expire(db, &chat.user_id, &chat.conversation_id).await?;
-    let candidate =
-        prepare_request_candidate(db, chat, request, machine_context, confirmation).await?;
+    let candidate = prepare_request_candidate(
+        db,
+        chat,
+        request,
+        machine_context,
+        confirmation,
+        automation_update,
+    )
+    .await?;
     let (audit_db, audit_chat) = (db.clone(), chat.clone());
     let db = db.clone();
     let chat = chat.clone();
+    let origin = origin.cloned();
     let mut session = db.client().start_session().await?;
     let (row, created, binding) = session
         .start_transaction()
@@ -2667,8 +3043,8 @@ async fn request_tracked_with_machine_context(
                 &db,
                 &chat,
                 &candidate,
-                None,
-                chat.approval_options(),
+                origin.as_ref(),
+                approval,
                 session,
             ))
             .await;
@@ -2823,6 +3199,7 @@ async fn prepare_request_candidate(
     request: Request<'_>,
     machine_context: Option<crate::models::machine_access::HumanContextAction>,
     confirmation: Option<crate::models::assistant_acknowledgement::ActionConfirmation>,
+    automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
 ) -> AppResult<AssistantAcknowledgement> {
     if request.kind != "action" && !chat.is_orchestrator() && !chat.guest && !chat.involved() {
         use super::assistant_access_policy as policy;
@@ -2877,10 +3254,22 @@ async fn prepare_request_candidate(
         },
         org_maintain_revision: 0,
         activity_execution: None,
-        automation_work: chat.automation_work.clone(),
-        execution_task: super::execution_permission_dispatch::tasks::child(chat),
+        automation_work: if machine_context.is_some() {
+            None
+        } else {
+            chat.automation_work.clone()
+        },
+        execution_task: if machine_context.is_some() {
+            None
+        } else {
+            super::execution_permission_dispatch::tasks::child(chat)
+        },
         connect_own: None,
-        activity_id: super::machine_activity_service::activity_id(),
+        activity_id: if machine_context.is_some() {
+            None
+        } else {
+            super::machine_activity_service::activity_id()
+        },
         invocation_id: None,
         authored_skill: if request.tool == Some(super::assistant_agent_learning_review::TOOL) {
             request
@@ -2891,6 +3280,7 @@ async fn prepare_request_candidate(
         } else {
             None
         },
+        automation_update: automation_update.filter(|_| request.kind == "action"),
         skill_selection: if request.kind == "skills"
             && request
                 .arguments
@@ -3130,14 +3520,44 @@ async fn request_candidate_inner(
     // A pending or denied duplicate is reused only when the same decider
     // would see it with the same NyxBot routing: work assigned from two
     // NyxBot threads, or direct work after an assignment, gets its own card.
+    let mut pending_clause = doc! {
+        "status": "pending",
+        "expires_at": {"$gt": bson::DateTime::from_chrono(now)},
+    };
+    if let Some(review) = row.automation_update.as_ref() {
+        pending_clause.insert(
+            "automation_update.base_state_digest",
+            &review.base_state_digest,
+        );
+        pending_clause.insert(
+            "automation_update.proposed_agent_id",
+            review
+                .proposed_agent_id
+                .as_deref()
+                .map(bson::Bson::from)
+                .unwrap_or(bson::Bson::Null),
+        );
+    }
     let mut filter = doc! {"conversation_id": &chat.conversation_id,
     "user_id": &chat.user_id, "api_key_id": &chat.api_key_id, "kind": &row.kind,
     "service_id": &row.service_id, "tool_name": &row.tool_name,
     "arguments_digest": &row.arguments_digest,
     "invocation_id": &row.invocation_id,
-    "decider": &row.decider, "routing": routing_bson(row.routing.as_ref()),
-    "$or": [{"status": "pending", "expires_at": {"$gt": bson::DateTime::from_chrono(now)}},
-        {"status": "denied", "requested_turn_id": &row.requested_turn_id}]};
+    "decider": &row.decider, "routing": routing_bson(row.routing.as_ref())};
+    if row.machine_context.is_some() {
+        // Explicit human machine-context requests reuse only a still-pending
+        // card; a denied or expired request can always be retried while
+        // selection is still required.
+        filter.extend(pending_clause);
+    } else {
+        filter.insert(
+            "$or",
+            bson::bson!([
+                pending_clause,
+                {"status": "denied", "requested_turn_id": &row.requested_turn_id}
+            ]),
+        );
+    }
     if row.meta_contexts.is_empty() {
         filter.insert("meta_contexts.0", doc! {"$exists":false});
     } else {
@@ -3507,6 +3927,7 @@ fn choose_reply(
 ) -> Option<AssistantAcknowledgement> {
     let mut matches = pending.into_iter().filter(|ack| {
         mandatory_confirmation(ack).is_none()
+            && ack.machine_context.is_none()
             && match code {
                 Some(code) => confirm_code(&ack.id) == code,
                 None => since.is_none_or(|since| ack.created_at > since),
@@ -3820,6 +4241,11 @@ pub(crate) async fn decide_in_session(
             "Review the complete archive request on its owner card".into(),
         ));
     }
+    if row.machine_context.is_some() && (voice.is_some() || by_nyxbot) {
+        return Err(AppError::Forbidden(
+            "Review the machine workspace request on its owner card".into(),
+        ));
+    }
     if row.authored_skill.is_some() && (voice.is_some() || by_nyxbot) {
         return Err(AppError::Forbidden(
             "Review the complete skill draft on its owner card".into(),
@@ -3847,6 +4273,14 @@ pub(crate) async fn decide_in_session(
     if row.status != "pending" || row.expires_at <= Utc::now() {
         return Err(AppError::Conflict(
             "Acknowledgement is no longer pending".into(),
+        ));
+    }
+    if allow
+        && let Some(review) = row.automation_update.as_ref()
+        && !automation_update_live_matches(db, Some(session), user, review).await?
+    {
+        return Err(AppError::Conflict(
+            "This automation changed after the confirmation was requested. Ask NyxBot to review the current automation and request a new confirmation.".into(),
         ));
     }
     // The card retains the causing turn's routing across later thread activity.
@@ -4228,6 +4662,66 @@ pub(crate) async fn decide_with_voice(
         .await
         .map_err(mutations::map_transaction_error)?;
     Ok(row)
+}
+
+/// Atomically approve a graphical machine-context owner card, mark it `used`,
+/// and apply its revision-fenced machine policy in one transaction so a failed
+/// apply never leaves the card marked allowed and `configure`'s card expiry
+/// never overwrites the approved card to `expired`.
+pub(crate) async fn decide_and_apply_machine_context(
+    db: &Database,
+    user: &str,
+    conversation: &str,
+    id: &str,
+    prepared: super::machine_access_service::PreparedConfigure,
+) -> AppResult<(
+    AssistantAcknowledgement,
+    crate::models::machine_access::Policy,
+)> {
+    let db = db.clone();
+    let user = user.to_owned();
+    let conversation = conversation.to_owned();
+    let id = id.to_owned();
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .and_run2(async move |session| {
+            let operation = Box::pin(async {
+                let mut row = decide_in_session(
+                    &db,
+                    session,
+                    &user,
+                    Some(&conversation),
+                    &id,
+                    true,
+                    Decider::User,
+                    None,
+                    None,
+                )
+                .await?;
+                let action = row.machine_context.clone().ok_or_else(not_found)?;
+                row.status = "used".into();
+                db.collection::<bson::Document>(ACKS)
+                    .update_one(
+                        doc! {"_id": &row.id, "user_id": &user, "conversation_id": &conversation},
+                        doc! {"$set": {"status": "used"}},
+                    )
+                    .session(&mut *session)
+                    .await?;
+                let policy = super::machine_access_service::configure_in_session(
+                    &db,
+                    session,
+                    &prepared,
+                    &action.selection,
+                )
+                .await?;
+                Ok((row, policy))
+            })
+            .await;
+            mutations::transaction_result(operation)
+        })
+        .await
+        .map_err(mutations::map_transaction_error)
 }
 
 #[path = "assistant_skill_notifications.rs"]

@@ -536,6 +536,7 @@ async fn voice_2083_progress_coalesces_latest_evidence_and_never_tool_errors_as_
                 },
                 provider_detail: None,
             }),
+            service_outcome: None,
             started_at: Utc::now(),
             ended_at: Some(Utc::now()),
         }];

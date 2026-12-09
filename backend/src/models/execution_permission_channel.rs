@@ -72,4 +72,6 @@ pub struct ResultPreparation {
     pub next: u32,
     #[serde(default)]
     pub receipts: Vec<super::channel_turn_preparation::Receipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::channel_text_delivery::TextDeliveryNotice>,
 }
