@@ -129,7 +129,9 @@ export function MachineDesktopPanel({
   const socket = useRef<WebSocket | null>(null);
   const session = useRef("");
   const sequence = useRef(0n);
-  const hasControls = useRef(false);
+  const granted = useRef(false);
+  const controlIntent = useRef(false);
+  const returningControl = useRef(false);
   const lastMove = useRef(-Infinity);
   const pendingMove = useRef<{ x: number; y: number } | null>(null);
   const moveTimer = useRef<number | null>(null);
@@ -156,8 +158,13 @@ export function MachineDesktopPanel({
   const [connected, setConnected] = useState(false);
   const [controls, setControls] = useState(false);
   const updateControls = useCallback((allowed: boolean) => {
-    hasControls.current = allowed;
-    if (!allowed) cancelPendingMove();
+    if (!allowed || !granted.current) cancelPendingMove();
+    granted.current = allowed;
+    if (!allowed) {
+      controlIntent.current = false;
+      returningControl.current = false;
+      pointer.current = null;
+    }
     setControls(allowed);
   }, [cancelPendingMove]);
   const [controller, setController] = useState("agent");
@@ -206,10 +213,18 @@ export function MachineDesktopPanel({
   const contexts = useMachineContexts(nodeId);
   const control = useCallback((type: string, note?: string) => {
     if (socket.current?.readyState === WebSocket.OPEN) {
-      if (type === "hand_back") cancelPendingMove();
+      if (type === "take_control") {
+        if (!session.current || controlIntent.current || returningControl.current) return;
+        controlIntent.current = true;
+      }
+      if (type === "hand_back") {
+        updateControls(false);
+        returningControl.current = true;
+        setController("returning");
+      }
       socket.current.send(JSON.stringify({ type, note }));
     }
-  }, [cancelPendingMove]);
+  }, [updateControls]);
   useEffect(() => {
     const target = canvas.current;
     setConnected(false);
@@ -358,19 +373,31 @@ export function MachineDesktopPanel({
               setAction("");
               schedulePaint();
             }
-            updateControls(message.controls === true);
+            if (message.type === "state") {
+              const allowed = controlIntent.current && !returningControl.current &&
+                message.controls === true && message.controller === "owner";
+              if (allowed) updateControls(true);
+              else if (granted.current || (returningControl.current && message.controls === false)) {
+                updateControls(false);
+              }
+            }
             setController(
-              typeof message.controller === "string"
+              // Owner heartbeats and control replies have the same wire shape.
+              returningControl.current ? "returning" : typeof message.controller === "string"
                 ? message.controller
                 : "agent",
             );
           }
-          if (message.type === "error")
+          if (message.type === "error") {
+            const awaitingHandBack = returningControl.current;
+            updateControls(false);
+            returningControl.current = awaitingHandBack;
             setError(
               typeof message.message === "string"
                 ? message.message
                 : "Desktop unavailable",
             );
+          }
         } catch {
           setError("The desktop connection returned an invalid message.");
         }
@@ -408,7 +435,7 @@ export function MachineDesktopPanel({
     (tool: string, args: Record<string, unknown>) => {
       const ws = socket.current;
       if (
-        !hasControls.current ||
+        !granted.current ||
         ws?.readyState !== WebSocket.OPEN ||
         ws.bufferedAmount > 65536 ||
         !session.current
@@ -616,7 +643,7 @@ export function MachineDesktopPanel({
           aria-label={translateUi("Machine screen. Take control to use mouse and keyboard.")}
           className={`block ${pane ? "" : "max-h-[65vh] "}w-full rounded-xl bg-background object-contain focus:outline-none focus:ring-1 focus:ring-primary ${controls ? "cursor-crosshair" : "cursor-default"}`}
           onPointerMove={(event) => {
-            if (!hasControls.current || pointer.current) return;
+            if (!granted.current || pointer.current) return;
             const position = point(event);
             if (!position) return;
             pendingMove.current = position;
@@ -624,7 +651,7 @@ export function MachineDesktopPanel({
           }}
           onPointerDown={(event) => {
             const position = point(event);
-            if (!controls || !position) return;
+            if (!granted.current || !position) return;
             cancelPendingMove();
             event.preventDefault();
             event.currentTarget.focus();
@@ -777,7 +804,7 @@ function DesktopControls({
           size="sm"
           className="shrink-0"
           variant="primary"
-          disabled={!connected || controller === "taking"}
+          disabled={!connected || controller === "taking" || controller === "returning"}
           onClick={() => control("take_control")}
         >{translateUi("Take control")}</Button>
       ) : (

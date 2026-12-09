@@ -670,14 +670,20 @@ logging to a website and then hand back the control to nyxbot".
 - **Controls:**
   - **Take control** switches the controller to the owner. The owner's mouse,
     keyboard (including typing and shortcuts), scroll and clipboard paste in the
-    panel drive the machine.
+    panel drive the machine after an acknowledged takeover. The viewer sends
+    only one takeover request while it is pending and clears queued movement
+    when accepting a new grant. Status updates for the current grant preserve
+    its queued movement.
   - The web viewer sends the first eligible cursor move immediately and sends
     at most one move every 40 ms. It keeps the latest valid position during each
     interval and sends it when the interval ends, subject to the current control
     and socket checks. A pointer press, hand-back, loss of control, connection
     change or closure, or viewer unmount cancels the pending move.
   - **Hand back** returns control to the agent, with an optional note (e.g.
-    "logged in").
+    "logged in"). Submitting it immediately withdraws local input permission;
+    delayed owner-status updates cannot restore it. Another takeover waits for
+    the hand-back acknowledgement and requires a fresh explicit request and
+    grant before input resumes.
   - **Stop** stops the agent's turn (existing Stop).
 
 **Agent asks for the owner (handoff)**
