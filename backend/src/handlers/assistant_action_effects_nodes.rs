@@ -504,10 +504,8 @@ async fn guard_rotation_receipt(
     action_request_id: &str,
     fingerprint: &str,
 ) -> AppResult<()> {
-    if let Err(error) = crate::services::remote_machine_service::guard_legacy_node_mutation(
-        &state.db, node_id, "rotate",
-    )
-    .await
+    if let Err(error) =
+        node_service::guard_retired_hosted_node_mutation(&state.db, node_id, "rotate").await
     {
         if managed_rotation_denied(&error) {
             // Clean up only this caller's matching historical pending action.
@@ -1468,19 +1466,13 @@ mod tests {
             .insert_one(&node)
             .await
             .unwrap();
-        db.collection::<mongodb::bson::Document>(NODES).update_one(doc! {"_id":node_id}, doc! {"$set":{"metadata.provisioning_source":"remote_machine","access_revision":1_i64}}).await.unwrap();
-        let managed = crate::services::remote_machine_service::CreateMachineInput::fixed(
-            &owner,
-            true,
-            "test-image",
-        )
-        .preview(node_id, Utc::now());
-        db.collection::<crate::models::remote_machine::ManagedMachine>(
-            crate::models::remote_machine::COLLECTION_NAME,
-        )
-        .insert_one(managed)
-        .await
-        .unwrap();
+        db.collection::<mongodb::bson::Document>(NODES)
+            .update_one(
+                doc! {"_id":node_id},
+                doc! {"$set":{"metadata.provisioning_source":"remote_machine","access_revision":1_i64}},
+            )
+            .await
+            .unwrap();
         let state = test_app_state(db.clone());
         let token = access_token(&state, &owner);
         let body = json!({"actionRequestId":"managed-rotate", "nodeId":node_id});
@@ -1521,26 +1513,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let material =
-            node_service::prepare_managed_credentials(&state.encryption_keys, node_id, &owner)
-                .await
-                .unwrap();
-        let mut session = db.client().start_session().await.unwrap();
-        session.start_transaction().await.unwrap();
-        node_service::activate_managed_credentials(
-            &db,
-            &mut session,
-            node_id,
-            &owner,
-            &crate::crypto::token::hash_token(&material.auth_token),
-            &crate::crypto::token::hash_token(&material.signing_secret),
-            &material.signing_secret_encrypted,
-            material.signing_secret_context_version,
-            Utc::now(),
-        )
-        .await
-        .unwrap();
-        session.commit_transaction().await.unwrap();
+        db.collection::<mongodb::bson::Document>(NODES)
+            .update_one(
+                doc! {"_id":node_id},
+                doc! {"$inc":{"access_revision":1_i64}},
+            )
+            .await
+            .unwrap();
         let connection = Uuid::new_v4().to_string();
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
         let (_, close) =

@@ -807,43 +807,6 @@ async fn staged_node_writes_preserve_legacy_registration_rotation_transfer_and_m
     .await
     .unwrap();
     assert_eq!(staged_signing_secret(&keys, &device).await.len(), 64);
-    db.collection::<Node>(NODES)
-        .update_one(
-            doc! {"_id":&device.id},
-            doc! {"$set":{"metadata.provisioning_source":"remote_machine"}},
-        )
-        .await
-        .unwrap();
-    let material = prepare_managed_credentials(&keys, &device.id, &actor)
-        .await
-        .unwrap();
-    assert_eq!(material.signing_secret_context_version, None);
-    let mut tx = db.client().start_session().await.unwrap();
-    tx.start_transaction().await.unwrap();
-    activate_managed_credentials(
-        &db,
-        &mut tx,
-        &device.id,
-        &actor,
-        &hash_token(&material.auth_token),
-        &hash_token(&material.signing_secret),
-        &material.signing_secret_encrypted,
-        material.signing_secret_context_version,
-        Utc::now(),
-    )
-    .await
-    .unwrap();
-    tx.commit_transaction().await.unwrap();
-    let managed = db
-        .collection::<Node>(NODES)
-        .find_one(doc! {"_id":&device.id})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        staged_signing_secret(&keys, &managed).await.as_slice(),
-        material.signing_secret.as_bytes()
-    );
     db.drop().await.unwrap();
 }
 

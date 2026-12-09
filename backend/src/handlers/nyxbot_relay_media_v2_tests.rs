@@ -624,7 +624,8 @@ async fn channel_media_v2_all_adapters_owner_history_model_originals_and_duplica
                 )
                 .await
                 .unwrap()
-                .1,
+                .1
+                .as_slice(),
                 native_png()
             );
             assert_eq!(
@@ -637,7 +638,8 @@ async fn channel_media_v2_all_adapters_owner_history_model_originals_and_duplica
                 )
                 .await
                 .unwrap()
-                .1,
+                .1
+                .as_slice(),
                 vec![0xff, 0, 0xfe, 1]
             );
             assert!(
@@ -1049,7 +1051,8 @@ async fn channel_guest_media_relay_adapters_and_gateway_relay_retain_only_curren
                 )
                 .await
                 .unwrap()
-                .1,
+                .1
+                .as_slice(),
                 native_png()
             );
             let captured = calls.lock().await.last().unwrap().to_string();

@@ -157,8 +157,6 @@ pub struct AppState {
     pub shutdown: services::shutdown::Runtime,
     pub(crate) jobs: Arc<services::job_health::Jobs>,
     pub crash_reports: Arc<services::crash_report_export::CrashConfig>,
-    #[cfg(test)]
-    pub(crate) local_machine_platform: Option<Arc<crate::test_utils::LocalMachinePlatform>>,
     pub db: DbHandle,
     pub config: AppConfig,
     pub jwt_keys: JwtKeys,
@@ -182,10 +180,6 @@ pub struct AppState {
         Arc<services::developer_webhook_service::DeveloperWebhookDispatcher>,
     /// Versioned encryption keys for AES-256-GCM (current + optional previous for rotation)
     pub encryption_keys: Arc<EncryptionKeys>,
-    /// Trusted workload-ticket verification for managed Node bootstrap. The
-    /// default remains closed until a real provider is integrated and accepted.
-    pub managed_bootstrap_verifier:
-        Arc<dyn services::remote_machine_bootstrap::BootstrapTicketVerifier>,
     /// WebSocket connection manager for credential nodes
     pub node_ws_manager: Arc<NodeWsManager>,
     /// Process and address identity used to fence node ownership.
@@ -660,6 +654,7 @@ async fn server_run(cli: Cli) {
         .expect("Invalid proxy destination configuration");
     config.validate_ssh_runtime_config();
     config.validate_cluster_runtime_config();
+    config.validate_metrics_config();
     if config.trusted_proxy_ips.is_empty() {
         tracing::warn!(
             "TRUSTED_PROXY_IPS is empty; forwarded client IPs and Cloudflare country headers cannot be verified. Requester attribution will be unavailable when the observed peer is an internal proxy, and strict public per-IP limits may collapse to that proxy address."
@@ -1300,8 +1295,6 @@ async fn server_run(cli: Cli) {
         refusal_throttle: Arc::new(mw::refusal_throttle::RefusalThrottle::default()),
         shutdown: services::shutdown::process(),
         crash_reports: crash_reports.clone(),
-        #[cfg(test)]
-        local_machine_platform: None,
         db: db.clone(),
         config: config.clone(),
         jwt_keys,
@@ -1314,8 +1307,6 @@ async fn server_run(cli: Cli) {
         connection_expiry_notifier,
         developer_webhook_dispatcher,
         encryption_keys: encryption_keys.clone(),
-        managed_bootstrap_verifier:
-            services::remote_machine_bootstrap_verifier::configured_verifier(),
         node_ws_manager,
         replica_identity,
         node_dispatch,
@@ -1594,7 +1585,6 @@ async fn server_run(cli: Cli) {
     handlers::nyxbot::spawn_live_dispatch(state.clone());
     handlers::machine_update::spawn(state.clone());
     services::machine_access_service::spawn(state.clone());
-    services::remote_machine_manager::spawn(state.clone());
     {
         let live = state.assistant_live.clone();
         let db = state.db.clone();
@@ -2174,7 +2164,7 @@ async fn server_run(cli: Cli) {
         ))
         .layer(axum_mw::map_request(handlers::proxy::ingress::stamp));
 
-    // Bind both listeners before serving. Internal routes never enter the
+    // Bind all listeners before serving. Internal routes never enter the
     // public router and therefore cannot be exposed by an ingress path rule.
     #[cfg(all(test, unix))]
     startup_signal_tests::at_step("before_listeners").await;
@@ -2225,6 +2215,9 @@ async fn server_run(cli: Cli) {
     let internal_listener = TcpListener::bind(&config.internal_bind_addr)
         .await
         .expect("Failed to bind internal dispatch address");
+    let metrics_listener = services::job_health::metrics::bind(config.metrics_bind_addr.as_deref())
+        .await
+        .expect("Failed to bind private metrics address (METRICS_BIND_ADDR)");
     #[cfg(all(test, unix))]
     startup_signal_tests::listeners_bound();
     let listeners_bound_at = chrono::Utc::now();
@@ -2251,12 +2244,18 @@ async fn server_run(cli: Cli) {
         "Internal replica listener started"
     );
 
-    let _metrics = handlers::job_metrics::start(
-        std::env::var_os("METRICS_BIND_ADDR"),
-        shutdown_state.jobs.clone(),
-        shutdown_state.shutdown.clone(),
-    )
-    .await;
+    let _metrics_server = metrics_listener.map(|listener| {
+        let address = listener
+            .local_addr()
+            .expect("Read bound private metrics address");
+        tracing::info!(bind = %address, "Private metrics listener started");
+        services::job_health::metrics::Listener::serve(
+            listener,
+            shutdown_state.jobs.clone(),
+            shutdown_state.shutdown.clone(),
+        )
+    });
+
     let mut servers = shutdown_servers::Servers::new(
         shutdown_state.shutdown.clone(),
         listener,

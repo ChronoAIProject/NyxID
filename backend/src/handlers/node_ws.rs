@@ -74,8 +74,6 @@ impl RetirementAuth {
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 enum NodeMessage {
-    #[serde(rename = "managed_machine_usage")]
-    ManagedMachineUsage(nyxid_machine::managed::Usage),
     #[serde(rename = "machine_service_call")]
     MachineServiceCall(nyxid_machine::Request),
     #[serde(rename = "machine_result")]
@@ -91,7 +89,7 @@ enum NodeMessage {
         node_id: String,
         token: zeroize::Zeroizing<String>,
         #[serde(default)]
-        managed_runtime: Option<nyxid_machine::managed::Binding>,
+        managed_runtime: Option<serde_json::Value>,
         #[serde(default)]
         retirement_v1: Option<RetirementAuth>,
         #[serde(default)]
@@ -925,25 +923,6 @@ pub async fn ws_handler(
         .into_response()
 }
 
-async fn validate_managed_runtime_binding(
-    db: &mongodb::Database,
-    node_id: &str,
-    binding: &nyxid_machine::managed::Binding,
-) -> AppResult<()> {
-    binding.validate().map_err(|reason| {
-        AppError::Conflict(format!("managed runtime binding rejected: {reason}"))
-    })?;
-    let machine = crate::services::remote_machine_service::managed_machine_for_node(db, node_id)
-        .await?
-        .ok_or_else(|| AppError::Conflict("managed runtime is not registered".into()))?;
-    if node_id != binding.node_id
-        || !crate::services::remote_machine_manager::accepts_binding(&machine, binding)
-    {
-        return Err(AppError::Conflict("managed runtime fence is stale".into()));
-    }
-    Ok(())
-}
-
 async fn handle_node_connection(
     state: AppState,
     socket: WebSocket,
@@ -1037,7 +1016,7 @@ async fn handle_node_connection(
                             )
                             .await;
 
-                            return Some((node.id, node.user_id, false, None, None, false));
+                            return Some((node.id, node.user_id, false, None, false));
                         }
                         Err(e) => {
                             tracing::warn!(error = %e, "Node registration failed");
@@ -1072,44 +1051,18 @@ async fn handle_node_connection(
                 } => {
                     match node_service::validate_auth_token(&state.db, &token).await {
                         Ok(node) if node.id == node_id => {
-                            let is_managed = node
-                                .metadata
-                                .as_ref()
-                                .and_then(|m| m.provisioning_source.as_deref())
-                                .is_some_and(|source| {
-                                    matches!(
-                                        source,
-                                        "remote_machine" | "managed_machine" | "agent_sandbox"
-                                    )
-                                });
-                            if is_managed && managed_runtime.is_none() {
-                                let _ = ws_sink
-                                    .send(Message::Text(
-                                        serde_json::json!({
-                                            "type": "auth_error",
-                                            "message": "Managed runtime binding is required"
-                                        })
-                                        .to_string()
-                                        .into(),
-                                    ))
-                                    .await;
-                                return None;
-                            }
-                            if let Some(binding) = managed_runtime.as_ref()
-                                && let Err(error) =
-                                    validate_managed_runtime_binding(&state.db, &node.id, binding)
-                                        .await
+                            if node_service::is_retired_hosted_node(&node)
+                                || managed_runtime.is_some()
                             {
                                 tracing::warn!(
                                     node_id = %node.id,
-                                    error = %error,
-                                    "Managed runtime WSS fence rejected"
+                                    "Retired hosted machine WebSocket connection rejected"
                                 );
                                 let _ = ws_sink
                                     .send(Message::Text(
                                         serde_json::json!({
                                             "type": "auth_error",
-                                            "message": "Managed runtime fence rejected"
+                                            "message": "Hosted remote machines are retired"
                                         })
                                         .to_string()
                                         .into(),
@@ -1134,7 +1087,6 @@ async fn handle_node_connection(
                                 node.id,
                                 node.user_id,
                                 true,
-                                managed_runtime,
                                 negotiation,
                                 destination_binding_v1,
                             ));
@@ -1229,28 +1181,22 @@ async fn handle_node_connection(
         return;
     };
 
-    let (
-        node_id,
-        owner_user_id,
-        needs_auth_ok,
-        managed_runtime,
-        negotiation,
-        destination_binding_v1,
-    ) = match auth_result {
-        Ok(Some(pair)) => pair,
-        _ => {
-            // Timeout or auth failure -- close connection
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                ws_sink.send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                    code: 4001,
-                    reason: "Authentication timeout or failure".into(),
-                }))),
-            )
-            .await;
-            return;
-        }
-    };
+    let (node_id, owner_user_id, needs_auth_ok, negotiation, destination_binding_v1) =
+        match auth_result {
+            Ok(Some(pair)) => pair,
+            _ => {
+                // Timeout or auth failure -- close connection
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    ws_sink.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: 4001,
+                        reason: "Authentication timeout or failure".into(),
+                    }))),
+                )
+                .await;
+                return;
+            }
+        };
 
     let Some(_connection) = state.node_ws_manager.try_reserve_connection() else {
         let _ = tokio::time::timeout(
@@ -1395,15 +1341,6 @@ async fn handle_node_connection(
         let _ = crate::services::node_owner_service::release(&state.db, &owner_fence).await;
         return;
     }
-    if let Some(binding) = managed_runtime.as_ref()
-        && validate_managed_runtime_binding(&state.db, &node_id, binding)
-            .await
-            .is_err()
-    {
-        let _ = crate::services::node_owner_service::release(&state.db, &owner_fence).await;
-        return;
-    }
-    let managed_window_tx = tx.clone();
     let (_, mut close_rx) = state.node_ws_manager.register_negotiated_connection(
         &node_id,
         connection_id.clone(),
@@ -1411,36 +1348,12 @@ async fn handle_node_connection(
         destination_binding_v1,
     );
 
-    let managed_runtime_window = if let Some(binding) = managed_runtime.as_ref() {
-        match crate::services::remote_machine_runtime::signed_node_window(
-            &state.db,
-            &state.encryption_keys,
-            &node_id,
-            binding,
-        )
-        .await
-        {
-            Ok(window) => Some(window),
-            Err(_) => {
-                state
-                    .node_ws_manager
-                    .unregister_connection_if(&node_id, &connection_id);
-                let _ = crate::services::node_owner_service::release(&state.db, &owner_fence).await;
-                return;
-            }
-        }
-    } else {
-        None
-    };
-
     if needs_auth_ok {
         let mut ok_msg = serde_json::json!({
             "type": "auth_ok",
             "node_id": &node_id,
             "heartbeat_interval_secs": state.config.node_heartbeat_interval_secs,
-            "capabilities": { "proxy_binary_chunks": true, "machine_execution_approval_v1": true, "destination_binding_v1": destination_binding_v1 },
-            "managed_runtime": managed_runtime,
-            "managed_runtime_window": managed_runtime_window
+            "capabilities": { "proxy_binary_chunks": true, "machine_execution_approval_v1": true, "destination_binding_v1": destination_binding_v1 }
         });
         if owner.retirement_hash_v1.is_some() {
             ok_msg["capabilities"]["retirement_v1"] = true.into();
@@ -1529,29 +1442,9 @@ async fn handle_node_connection(
     // Track teardown reason for telemetry. Default assumes a clean client
     // close; any read error flips it to "error" before the loop breaks.
     let mut reason: &'static str = "client_close";
-    let mut managed_fence_tick = tokio::time::interval(std::time::Duration::from_secs(5));
-    managed_fence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         let msg = tokio::select! {
-            _ = managed_fence_tick.tick(), if managed_runtime.is_some() => {
-                let binding = managed_runtime.as_ref().expect("guarded managed binding");
-                if validate_managed_runtime_binding(&db, &node_id_reader, binding).await.is_err() {
-                    ws_manager.disconnect_connection_if(&node_id_reader, &connection_id, 4007, "managed runtime fence changed").await;
-                    reason = "managed_runtime_fenced";
-                    break;
-                }
-                let window = crate::services::remote_machine_runtime::signed_node_window(&db, &state.encryption_keys, &node_id_reader, binding).await;
-                let sent = if let Ok(window) = window {
-                    managed_window_tx.try_send(NodeOutboundMessage::Text((serde_json::json!({"type":"managed_runtime_window","window":window}).to_string()).into())).is_ok()
-                } else { false };
-                if !sent {
-                    ws_manager.disconnect_connection_if(&node_id_reader, &connection_id, 4007, "managed runtime window unavailable").await;
-                    reason = "managed_runtime_fenced";
-                    break;
-                }
-                continue;
-            }
             msg = ws_stream.next() => {
                 let Some(msg) = msg else { break; };
                 msg
@@ -1735,25 +1628,6 @@ async fn handle_node_connection(
                 // flag's value (present vs. absent) is what they
                 // want to observe, and it's now final for this
                 // connection (twenty-ninth-round Codex P2).
-                if managed_runtime.is_some() {
-                    let accepted =
-                        match capabilities.as_ref().and_then(|caps| caps.machine.as_ref()) {
-                            Some(profile) => {
-                                crate::services::remote_machine_manager::accepts_node_profile(
-                                    &state.db,
-                                    &node_id_reader,
-                                    profile,
-                                )
-                                .await
-                                .unwrap_or(false)
-                            }
-                            None => false,
-                        };
-                    if !accepted {
-                        reason = "managed_profile_rejected";
-                        break;
-                    }
-                }
                 apply_status_update_capabilities(
                     &state,
                     &node_id_reader,
@@ -1762,34 +1636,7 @@ async fn handle_node_connection(
                     Some(&owner_fence),
                 )
                 .await;
-                if let Some(binding) = managed_runtime.as_ref()
-                    && crate::services::remote_machine_manager::mark_runtime_online_with_billing(
-                        &state.db,
-                        &node_id_reader,
-                        binding,
-                        &connection_id,
-                        state.billing.clone(),
-                    )
-                    .await
-                    .is_err()
-                {
-                    reason = "managed_readiness_fenced";
-                    break;
-                }
                 tracing::debug!(node_id = %node_id_reader, "Received status_update");
-            }
-            NodeMessage::ManagedMachineUsage(usage) => {
-                if managed_runtime.as_ref() != Some(&usage.managed_runtime)
-                    || crate::services::remote_machine_usage::record(
-                        &state.db,
-                        &owner_fence,
-                        &usage,
-                    )
-                    .await
-                    .is_err()
-                {
-                    tracing::debug!("Rejected stale or invalid managed usage observation");
-                }
             }
             NodeMessage::SshTunnelOpened(opened) => {
                 if !ws_manager.deliver_ssh_tunnel_opened(&node_id_reader, &opened.session_id) {
@@ -2107,6 +1954,14 @@ async fn handle_node_connection(
     }
 }
 
+/// Keep the zeroizing frame allocation alive through the WebSocket owner.
+fn guarded_node_text(text: zeroize::Zeroizing<String>) -> Message {
+    let text = bytes::Bytes::from_owner(text)
+        .try_into()
+        .expect("node text frame is valid UTF-8");
+    Message::Text(text)
+}
+
 /// Established writes are bounded by the configured heartbeat/operation
 /// policies, not the short handshake deadline. The out-of-band close signal
 /// interrupts even a blocked write; delivery of the terminal Close is bounded.
@@ -2136,7 +1991,7 @@ async fn run_node_writer<S>(
             }
         };
         match msg {
-            NodeOutboundMessage::Text(mut text) => {
+            NodeOutboundMessage::Text(text) => {
                 // Large proxy requests may legitimately take longer than
                 // the handshake timeout. Heartbeat/operation policies own
                 // their deadlines; lifecycle cancellation interrupts even
@@ -2147,7 +2002,7 @@ async fn run_node_writer<S>(
                         if result.is_err() { break; }
                         continue;
                     },
-                    result = ws_sink.send(Message::Text(std::mem::take(&mut *text).into())) => {
+                    result = ws_sink.send(guarded_node_text(text)) => {
                         if result.is_err() {
                             tracing::debug!(node_id = %node_id, "WebSocket send failed, closing writer");
                             break;
@@ -2360,6 +2215,18 @@ mod tests {
         connect_test_database(prefix)
             .await
             .expect("local MongoDB required for node WS behavior tests")
+    }
+
+    #[test]
+    fn guarded_node_frame_preserves_wire_bytes_and_allocation() {
+        let expected = r#"{"type":"credential_update","credential":"nyx1955-dummy-node-frame-雪"}"#;
+        let text = zeroize::Zeroizing::new(expected.to_owned());
+        let address = text.as_ptr();
+        let axum::extract::ws::Message::Text(frame) = super::guarded_node_text(text) else {
+            panic!("expected text frame");
+        };
+        assert_eq!(frame.as_bytes(), expected.as_bytes());
+        assert_eq!(frame.as_ptr(), address);
     }
 
     struct BlockedNodeSink;

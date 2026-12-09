@@ -30,6 +30,20 @@ use crate::services::operation_descriptor::OperationDescriptor;
 use crate::services::push_service::{ApnsAuth, FcmAuth};
 use crate::telemetry::{TelemetryClient, TelemetryContext, TelemetryEvent, emit_event};
 
+/// Public decision boundary only; never includes source identity or review material.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionDestination {
+    OriginatingOwnerChat,
+}
+
+pub(crate) fn decision_destination(request: &ApprovalRequest) -> Option<DecisionDestination> {
+    request
+        .supervisor_write
+        .as_ref()
+        .map(|_| DecisionDestination::OriginatingOwnerChat)
+}
+
 /// Caller interaction capability, independent of authorization and transport.
 /// Disabling requests never bypasses policy or invalidates an existing grant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,13 +97,11 @@ pub async fn user_approval_mode(
     db: &Database,
     user_id: &str,
 ) -> AppResult<approval_policy::GlobalApprovalMode> {
-    Ok(approval_policy::GlobalApprovalMode::from_stored(
-        user_global_approval_setting(db, user_id).await?,
-    ))
+    user_global_approval_setting(db, user_id).await
 }
 
 /// Notification delivery never authorizes an otherwise gated effect. The
-/// unset preference allows reads and requires approval for writes/destruction.
+/// unset preference is Off; Writes only gates writes and destruction.
 #[cfg(test)]
 pub async fn user_requires_approval(
     db: &Database,
@@ -119,12 +131,10 @@ pub async fn user_requires_approval(
 ///    The request `primary_owner_user_id` is the actor.
 /// 3. For an auto-connected `UserService`, the global setting is not an
 ///    implicit fallback. An explicit actor/org config still wins as above.
-/// 4. An ordinary organization-owned General API key calling its own org's
-///    connection defaults to Off when the global preference is absent.
-///    Assistant and durable credentials retain their existing defaults.
 ///
-/// The resource owner's policy is authoritative when set; otherwise the
-/// caller's explicit preference and credential-specific default apply.
+/// This is the cleanest semantic: the resource owner's policy is
+/// authoritative when set, and falls back to the actor's preference when
+/// the owner has not configured one.
 #[derive(Debug, Clone)]
 pub struct ApprovalResolution {
     /// The selected global mode when no service rule applied.
@@ -278,13 +288,7 @@ async fn resolve_policy(
         let required = if suppress_global_fallback {
             false
         } else {
-            let mode = key_global_approval_mode(
-                db,
-                actor_user_id,
-                api_key_id,
-                service_owner_is_org && actor_user_id == service_owner_user_id,
-            )
-            .await?;
+            let mode = user_approval_mode(db, actor_user_id).await?;
             global_mode = Some(mode);
             mode.requires(&descriptor.verb)
         };
@@ -726,40 +730,19 @@ pub async fn approval_notification_recipients(
     Ok(admins)
 }
 
-async fn user_global_approval_setting(db: &Database, user_id: &str) -> AppResult<Option<bool>> {
+async fn user_global_approval_setting(
+    db: &Database,
+    user_id: &str,
+) -> AppResult<approval_policy::GlobalApprovalMode> {
     let channel = db
         .collection::<NotificationChannel>(CHANNELS)
         .find_one(doc! { "user_id": user_id })
         .await?;
-    Ok(channel.and_then(|c| c.approval_required))
-}
-
-/// The org-key default is scoped to a live ordinary credential, never inferred
-/// from the service's ownership alone or extended to guest/assistant keys.
-pub(super) async fn key_global_approval_mode(
-    db: &Database,
-    actor: &str,
-    api_key_id: Option<&str>,
-    actor_is_org_owner: bool,
-) -> AppResult<approval_policy::GlobalApprovalMode> {
-    let stored = user_global_approval_setting(db, actor).await?;
-    if stored.is_none()
-        && actor_is_org_owner
-        && let Some(key_id) = api_key_id
-        && let Some(key) = db
-            .collection::<crate::models::api_key::ApiKey>(crate::models::api_key::COLLECTION_NAME)
-            .find_one(doc! {"_id": key_id, "user_id": actor, "is_active": true})
-            .await?
-        && key.purpose == crate::models::api_key::ApiKeyPurpose::General
-        && key.assistant_agent_owner_id.is_none()
-        && key.assistant_group_id.is_none()
-        && key.platform.as_deref()
-            != Some(super::assistant_agent_credential_service::ASSISTANT_PLATFORM)
-        && key.expires_at.is_none_or(|expiry| expiry > Utc::now())
-    {
-        return Ok(approval_policy::GlobalApprovalMode::Off);
-    }
-    Ok(approval_policy::GlobalApprovalMode::from_stored(stored))
+    Ok(
+        channel.map_or(approval_policy::GlobalApprovalMode::Off, |c| {
+            approval_policy::GlobalApprovalMode::of_channel(&c)
+        }),
+    )
 }
 
 /// Pure resolution helper kept for unit-testable semantics. Used to be the
@@ -768,7 +751,7 @@ pub(super) async fn key_global_approval_mode(
 #[cfg(test)]
 fn resolve_approval_requirement(per_service: Option<bool>, global: Option<bool>) -> bool {
     per_service.unwrap_or_else(|| {
-        approval_policy::GlobalApprovalMode::from_stored(global)
+        approval_policy::GlobalApprovalMode::from_stored(global, None)
             .requires(&crate::models::service_approval_config::ApprovalVerb::Write)
     })
 }
@@ -927,6 +910,7 @@ async fn check_grant(
 /// mint an org-scoped grant on approval (see ChronoAIProject/NyxID#364).
 #[derive(Clone, Debug)]
 pub struct ApprovalRequestOperation {
+    pub(crate) supervisor_write: Option<Box<crate::models::approval_request::SupervisorWrite>>,
     pub fresh_decision: bool,
     pub caller_api_key_id: Option<String>,
     pub protocol: Option<String>,
@@ -947,6 +931,7 @@ pub struct ApprovalRequestOperation {
 impl ApprovalRequestOperation {
     pub fn from_descriptor(descriptor: &OperationDescriptor, grant_scope: Option<String>) -> Self {
         Self {
+            supervisor_write: None,
             fresh_decision: false,
             caller_api_key_id: None,
             protocol: Some(descriptor.protocol.summary_prefix().into()),
@@ -972,6 +957,29 @@ impl ApprovalRequestOperation {
                     .map_or(deadline, |existing| existing.min(deadline)),
             );
         }
+    }
+
+    /// Both transports bind the same connected occurrence without extending
+    /// the caller's budget, configured timeout or original channel source.
+    pub(crate) fn bind_supervisor_review(
+        &mut self,
+        binding: Box<crate::models::approval_request::SupervisorWrite>,
+        timeout_secs: u32,
+    ) {
+        let received = CALLBACK_INGRESS
+            .try_with(|at| *at)
+            .unwrap_or_else(|_| approval_now());
+        let mut deadline = (received
+            + Duration::seconds(i64::from(timeout_secs.min(NYXBOT_CONNECTED_WRITE_SECS))))
+        .min(binding.source.channel.expires_at);
+        if let Some(marked) = &binding.marked {
+            deadline = deadline.min(marked.task.hard_deadline);
+        }
+        self.connected_deadline = Some(
+            self.connected_deadline
+                .map_or(deadline, |current| current.min(deadline)),
+        );
+        self.supervisor_write = Some(binding);
     }
 
     pub fn with_exact_service(mut self, binding: ExactServiceApprovalBinding) -> Self {
@@ -1152,6 +1160,7 @@ pub async fn create_approval_request(
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
+            supervisor_write: operation.supervisor_write.clone(),
             assistant_group: operation.assistant_group.clone(),
             id: operation
                 .connected_request_id
@@ -1219,6 +1228,10 @@ pub async fn create_approval_request(
         }
     })?;
 
+    if request.supervisor_write.is_some() {
+        return Ok(request);
+    }
+
     let notify = || {
         notify_service_approval(
             db,
@@ -1243,6 +1256,42 @@ pub async fn create_approval_request(
         notify().await?
     };
     Ok(updated.unwrap_or(request))
+}
+
+/// Only a positively unsent review can return to the preexisting inbox path.
+/// Unknown or partially dispatched reviews keep their dedicated fences.
+pub(crate) async fn fallback_supervisor_review(
+    state: &crate::AppState,
+    request: &ApprovalRequest,
+) -> AppResult<ApprovalRequest> {
+    if request
+        .supervisor_write
+        .as_ref()
+        .is_some_and(|b| b.version != 1 || b.marked.is_some())
+    {
+        return Err(AppError::Forbidden(
+            "The required original-chat review was not delivered; no write is authorized".into(),
+        ));
+    }
+    let updated=state.db.collection::<ApprovalRequest>(REQUESTS).find_one_and_update(doc! {
+        "_id":&request.id,"user_id":&request.user_id,"status":"pending",
+        "expires_at":{"$gt":bson::DateTime::now()},"supervisor_write.review_confirmed":false,
+        "supervisor_write.dm_decision_receipt":null,"supervisor_write.dispatching":false,
+        "supervisor_write.version":1,"supervisor_write.marked":null
+    },doc! {"$unset":{"supervisor_write":""}})
+        .return_document(ReturnDocument::After).await?
+        .ok_or_else(|| AppError::Conflict("Review source changed".into()))?;
+    let notified = notify_service_approval(
+        &state.db,
+        &state.config,
+        &state.http_client,
+        state.fcm_auth.as_deref(),
+        state.apns_auth.as_deref(),
+        &updated.notify_user_ids,
+        &updated,
+    )
+    .await?;
+    Ok(notified.unwrap_or(updated))
 }
 
 async fn notify_service_approval(
@@ -1446,6 +1495,7 @@ pub async fn create_tool_approval_request(
         activity_outcome: None,
         activity_execution: None,
         execution_proposal: None,
+        supervisor_write: None,
         assistant_group: None,
         id: uuid::Uuid::new_v4().to_string(),
         user_id: user_id.to_string(),
@@ -1529,6 +1579,7 @@ pub async fn create_tool_approval_request(
 }
 
 pub(crate) enum DecisionSource {
+    SupervisorOwnerDm(AuditActor),
     Web(AuditActor),
     Telegram(i64),
 }
@@ -1540,12 +1591,13 @@ enum DecisionActor {
 impl DecisionSource {
     fn actor_identity(&self) -> DecisionActor {
         match self {
-            Self::Web(a) => DecisionActor::Web(a.user_id.clone()),
+            Self::Web(a) | Self::SupervisorOwnerDm(a) => DecisionActor::Web(a.user_id.clone()),
             Self::Telegram(id) => DecisionActor::Telegram(*id),
         }
     }
     fn channel(&self) -> &'static str {
         match self {
+            Self::SupervisorOwnerDm(_) => "supervisor_owner_dm",
             Self::Web(_) => "web",
             Self::Telegram(_) => "telegram",
         }
@@ -1560,7 +1612,7 @@ impl DecisionSource {
     ) -> AppResult<SecurityEffectIntent> {
         let owner;
         let actor = match self {
-            Self::Web(actor) => actor,
+            Self::Web(actor) | Self::SupervisorOwnerDm(actor) => actor,
             Self::Telegram(_) => {
                 owner = AuditActor {
                     user_id: owner_id.to_string(),
@@ -1645,6 +1697,11 @@ pub(crate) async fn process_decision_with_access(
         mut session,
     } = decision_request;
     super::execution_permission_dispatch::proposals::legacy_refusal(&current)?;
+    if current.supervisor_write.is_some() {
+        return Err(AppError::Forbidden(
+            "Review this exact write in its originating owner chat".into(),
+        ));
+    }
     if let Some(binding) = &current.assistant_group {
         super::org_group_service::authorize_approval(
             db,
@@ -1678,6 +1735,7 @@ pub(crate) async fn process_decision_with_access(
         "user_id": &current.user_id,
         "service_id": &current.service_id,
         "execution_proposal": bson::Bson::Null,
+        "supervisor_write": bson::Bson::Null,
     };
     if let Some(binding) = &current.assistant_group {
         filter.extend(doc! {
@@ -1753,6 +1811,49 @@ pub(crate) async fn process_decision_with_access(
     });
 
     Ok(updated)
+}
+
+/// The supervisor's source transaction supplies the verified owner and exact
+/// occurrence; the normal mutation retains atomic approval audit intents.
+pub(crate) async fn decide_supervisor_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    request: &ApprovalRequest,
+    approved: bool,
+    receipt: &str,
+) -> AppResult<()> {
+    let b = request
+        .supervisor_write
+        .as_deref()
+        .ok_or_else(|| AppError::Forbidden("Supervisor review required".into()))?;
+    let source = DecisionSource::SupervisorOwnerDm(AuditActor {
+        user_id: request.user_id.clone(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    });
+    let mutation = DecisionMutation {
+        authority: None,
+        collaboration: None,
+        approved,
+        duration_sec: None,
+        now: approval_now(),
+        grant_id: uuid::Uuid::new_v4().to_string(),
+        intent: source.intent(&request.id, &request.service_id, &request.user_id, approved)?,
+        filter: doc! {"_id":&request.id,"user_id":&request.user_id,"status":"pending",
+        "approval_mode":"per_request","execution_proposal":null,"exact_service":null,
+        "assistant_group":null,"from_org_policy":false,"supervisor_write.version":b.version as i32,
+        "supervisor_write.code_digest":&b.code_digest,"supervisor_write.review_confirmed":true,
+        "supervisor_write.dispatching":false,"supervisor_write.dm_decision_receipt":null},
+        update: doc! {"status":if approved {"approved"} else {"rejected"},
+        "decided_at":bson::DateTime::from_chrono(approval_now()),"decision_channel":source.channel(),
+        "supervisor_write.dm_decision_receipt":receipt},
+    };
+    match mutation.apply(db, session).await? {
+        DecisionOutcome::Applied(_) => Ok(()),
+        _ => Err(AppError::Conflict("already_decided".into())),
+    }
 }
 
 enum DecisionOutcome {
@@ -2542,7 +2643,10 @@ async fn poll_for_decision(db: &Database, request_id: &str, timeout_secs: u32) -
             return Err(AppError::Forbidden("Approval request expired".into()));
         }
         match request.status.as_str() {
-            "approved" => return Ok(()),
+            "approved" => {
+                super::supervisor_write::approved_receipt(&request)?;
+                return Ok(());
+            }
             "rejected" => {
                 return Err(AppError::Forbidden(
                     "Approval request was rejected".to_string(),
@@ -4748,9 +4852,10 @@ mod tests {
             ))
             .await
             .unwrap();
-        // No prior settings GET, channel insert, device or provider credentials.
+        // No prior settings GET, channel insert, device or provider
+        // credentials: nothing stored is Off until the owner chooses Writes only.
         assert!(
-            user_requires_approval(
+            !user_requires_approval(
                 &db,
                 &owner,
                 &crate::models::service_approval_config::ApprovalVerb::Write
@@ -4758,13 +4863,7 @@ mod tests {
             .await
             .unwrap()
         );
-        assert_eq!(
-            db.collection::<NotificationChannel>(CHANNELS)
-                .count_documents(doc! {"user_id": &owner})
-                .await
-                .unwrap(),
-            0
-        );
+        crate::test_utils::set_test_writes_only_approval(&db, &owner).await;
         let operation = crate::services::operation_descriptor::build_http_descriptor(
             "POST",
             "/v1/actions",
@@ -4910,8 +5009,7 @@ mod tests {
                 );
             }
         }
-        // Clearing the choice restores writes-only, without changing any
-        // previously stored true/false preference on read.
+        // Clearing the boolean falls back to the stored Writes only marker.
         db.collection::<NotificationChannel>(CHANNELS)
             .update_one(
                 doc! {"user_id": &owner},
@@ -4940,8 +5038,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writes_only_default_survives_lazy_tool_request_and_preserves_guest_org_and_deny_controls()
-     {
+    async fn unset_default_is_off_and_writes_only_preserves_guest_org_and_deny_controls() {
         use crate::models::service_approval_config::ApprovalVerb;
         use approval_policy::GlobalApprovalMode;
         let db = crate::test_utils::connect_test_database("writes_only_policy_controls")
@@ -4958,6 +5055,43 @@ mod tests {
             .await
             .unwrap();
         let state = crate::test_utils::test_app_state(db.clone());
+        // Nothing stored means Off: every verb runs without approval.
+        assert_eq!(
+            user_approval_mode(&db, &owner).await.unwrap(),
+            GlobalApprovalMode::Off
+        );
+        for verb in [ApprovalVerb::Write, ApprovalVerb::Destructive] {
+            let mut operation = test_operation();
+            operation.verb = verb;
+            assert!(matches!(
+                evaluate_and_check(
+                    &db,
+                    &owner,
+                    &owner,
+                    &service,
+                    &operation,
+                    Some("api_key"),
+                    "guest",
+                    false,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap(),
+                ApprovalOutcome::Allowed { required: false }
+            ));
+        }
+        // An explicit Writes only choice gates writes and destruction.
+        notification_service::get_or_create_channel(&db, &owner)
+            .await
+            .unwrap();
+        db.collection::<Document>(CHANNELS)
+            .update_one(
+                doc! {"user_id":&owner},
+                doc! {"$set":{"approval_writes_only":true}},
+            )
+            .await
+            .unwrap();
         for verb in [
             ApprovalVerb::Read,
             ApprovalVerb::Write,
@@ -5039,8 +5173,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!raw.contains_key("approval_required"));
-        // Existing stored booleans keep their exact meaning, even for rows
-        // lazily created by the unreleased W9.3 build (no provenance marker).
+        // Stored booleans keep their exact meaning and win over the Writes
+        // only marker, even for rows lazily created by the unreleased W9.3
+        // build (no provenance marker).
         for (stored, mode) in [
             (true, GlobalApprovalMode::All),
             (false, GlobalApprovalMode::Off),
@@ -5150,6 +5285,7 @@ mod tests {
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
+            supervisor_write: None,
             assistant_group: None,
             id: id.to_string(),
             user_id: "user-1".to_string(),
@@ -5297,8 +5433,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_approval_requirement_defaults_to_required_when_no_settings() {
-        assert!(resolve_approval_requirement(None, None));
+    fn resolve_approval_requirement_defaults_to_off_when_no_settings() {
+        assert!(!resolve_approval_requirement(None, None));
     }
 
     #[test]
@@ -6360,6 +6496,7 @@ mod tests {
             approval_timeout_secs: 30,
             grant_expiry_days: 30,
             approval_required: Some(approval_required),
+            approval_writes_only: None,
             group_mentions_enabled: true,
             push_enabled: false,
             push_devices: vec![],
@@ -6438,6 +6575,7 @@ mod tests {
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
+            supervisor_write: None,
             assistant_group: None,
             id: uuid::Uuid::new_v4().to_string(),
             user_id: user_id.to_string(),
@@ -6514,7 +6652,7 @@ mod tests {
     // --- user_requires_approval ---
 
     #[tokio::test]
-    async fn user_requires_approval_true_before_first_settings_read() {
+    async fn user_approval_is_off_before_first_settings_read() {
         let Some(db) = connect_test_database("appr_svc_user_req_no_ch").await else {
             eprintln!("skipping: no MongoDB");
             return;
@@ -6528,7 +6666,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(result);
+        assert!(!result);
         assert_eq!(
             notification_service::get_or_create_channel(&db, &user_id)
                 .await

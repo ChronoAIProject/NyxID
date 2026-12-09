@@ -52,6 +52,7 @@ control. Nothing in this release changes those gates.
 | --- | --- |
 | Access-mode risk prompts (Auto/Ask) | Yes, within the permission's complete scope. |
 | Personal service approval layer (Grant/PerRequest) | Yes, only for the acting person's own connection; an explicit key-matched per-request Ask requires a fresh decision and cannot be covered. |
+| Originating-owner DM decision for an eligible delegated personal Bitable write | **No.** This independent exact decision remains required for an eligible marked assigned write under required personal Grant or PerRequest policy, including implicit Writes only; unmarked work participates under PerRequest. |
 | Shared-agent connection consent | Yes, only that exact actor in the shared lane, their connection and bound agent behavior. |
 | Webhook/automation confirmation (untrusted input) | **No.** |
 | `machine_confirm` | **No.** |
@@ -477,9 +478,12 @@ scope, audience, source and recent dispatch, and uses existing revocation. It
 never displays the persistent TTL sentinel as a permission expiry. Mobile and
 Telegram remain link-only, with generic notifications through existing configured
 channels and no input preview or legacy Allow/Deny action.
-Dashboard Approval History opens execution proposals through their server-issued
-review destination on desktop and mobile. Its legacy Approve/Reject actions
-remain available only for legacy requests.
+Dashboard Approval History keeps each execution proposal's server-issued Review
+destination available for pending and terminal rows on desktop and mobile.
+Original-chat decision cues and expiry follow the
+[personal supervisor review contract](chat/09-nyxbot-orchestrator.md#personal-supervisor-ledger-write-review-2605).
+Ordinary legacy requests retain their Approve/Reject actions.
+
 
 ### Exact resume and recovery
 
@@ -490,6 +494,9 @@ A proposal's independent queued → preparing → dispatched CAS admits at most 
 provider attempt **for every validity choice**. Reusable permission is never
 consumed; Operation additionally uses the existing `execution_use` claim.
 
+Pre-send preparation claims, dispatched/unknown recovery, authority/task
+cancellation and continuation withholding serialize in the same transaction
+against the live worker, exact credential identity, Stop and unexpired turn.
 A stale pre-send preparation can be recovered after two minutes. A dispatched
 attempt with a lost response is unknown and cannot be sent again. Durable result
 receipt replay performs no provider call. Bounded sweeps recover lost queue
@@ -529,6 +536,7 @@ admitted under v2 fleet readiness is marked as having complete evidence; an olde
 root is never backfilled. Other lanes perform no optional evidence-readiness read.
 An optional readiness dependency failure leaves an eligible fresh root unmarked
 and preserves ordinary admission and coverage. An unmarked historical root cannot acquire a new
+
 continuation batch proof or release a model handoff. A released retained-owner turn consults this evidence
 even when the prior covered write created no approval row. A repeated digest
 returns a truthful conflict without an invented request/card handle. The final
@@ -547,7 +555,8 @@ resume does not decrypt another copy of it. Normal egress still requires the
 live conversation-key relationship; reusing the verified bytes does not bypass
 revocation of that relationship or the key.
 
-For a continuation handoff to release, every request has a successful, available
+Already completed receipts that are released or delivered remain receipt-only
+and do not join a fresh continuation cohort. For a continuation handoff to release, every request has a successful, available
 receipt and a version-3 `owner_continuation` marker. Each marker retains its own
 original decision group (`batch` and `batch_turn_id`). Fresh decisions co-admitted
 with recovery events form their own group; they never rewrite an older group's
@@ -686,6 +695,7 @@ worker identity without an execution attempt. Supplying a later snapshot cannot
 rebind the prepared capability. Changed worker/events leave its release unused;
 an independently admitted legitimate recovery can prepare and release once.
 Release uses MongoDB time for turn/key expiry. An explicit turn lease must
+
 be strictly in the future; null or missing leases use `started_at` plus the
 engine's active-turn TTL, with the same strict expiry. An explicit expired lease
 never falls back to a fresh start date. Stop and exact worker/epoch/claim fences
@@ -712,7 +722,10 @@ outcomes do not establish continuation eligibility. HTTP 202 records
 receipt, immediate reply and recovered reply use the literal notice: “The provider
 accepted the operation (HTTP 202); completion is pending and unverified. It will
 not be sent again.” It cannot launch completion-dependent model work or readback,
-and recovery preserves the classification without resending the effect. Other
+and recovery preserves the classification without resending the effect. The
+separately bound assigned-specialist observational read follows the
+[personal supervisor contract](chat/09-nyxbot-orchestrator.md#personal-supervisor-ledger-write-review-2605)
+and cannot establish completion or attribute observed state to that attempt. Other
 readable successful synchronous HTTP responses retain their normal success path.
 A mixed terminal wake durably blocks its still-pending success markers before
 publishing its receipt; the original batch proof also protects the earlier crash
@@ -728,6 +741,7 @@ Private denied, expired, historical and released receipts remain readable after
 their task deadline. Their display precedes full execution-task equality, live
 root/credential and optional-readiness checks; execution and release retain those
 exact authority fences. Owner-message source lookup applies only to a possible new
+
 dispatch or an undelivered eligible continuation marker, never to those terminal
 status paths. An expired task cannot dispatch or release a continuation.
 Encrypted-result retention removes the ciphertext and its context marker together;
@@ -965,6 +979,7 @@ authority. Version-1 pending markers remain receipt-only on upgraded workers.
 Version-3 handoff markers
 cannot release through v1/v2 readers. It adds no cohort prerequisite, feature flag,
 collection or backfill. The versioned release indexes are installed at startup. Before binary rollback, disable effective execution
+
 cohorts and drain/cancel pending owner continuations and marked original tasks on
 upgraded workers. Older binaries must not rejoin an activated fleet or continue
 those tasks: they cannot preserve batch proofs, complete dispatch evidence or the
@@ -973,7 +988,7 @@ unfinished work through authenticated web history.
 
 Production startup installs the partial compound indexes
 `execution_owner_release_v1`, `execution_owner_release_v3` and
-`execution_owner_release_v4` on each assistant envelope's conversation and released
+`execution_owner_release_v4` and `execution_owner_release_v5` on each assistant envelope's conversation and released
 turn. Each index selects that proposal version and a string released-turn ID. The
 production lookup explicitly combines `$eq` with `$type: "string"` for the turn,
 so the planner can use the partial indexes even with competing version/maintenance
@@ -981,6 +996,7 @@ indexes. Both ordinary no-match lookups and historical/exact positive lookups ar
 bounded to their conversation and turn, including a foreign release that must be
 refused. Startup installs these indexes before the new readiness capability is
 advertised. Historical rows remain readable without a data backfill.
+
 
 Group receipt publication includes only HTTP outcome, never raw provider account
 data. The original requester can read the bounded encrypted result on their
@@ -1452,6 +1468,103 @@ proposals. Reviews explicitly disclose the original channel audience; choices
 remain exact-conversation operation/task/window/persistent permissions. No
 across-private-conversations choice is offered. Review lasts at most ten minutes
 and is capped by the original task and reply-source deadline.
+
+The separate [personal supervisor ledger-write review](chat/09-nyxbot-orchestrator.md#personal-supervisor-ledger-write-review-2605)
+uses `yes write-<code>` for one eligible delegated personal Bitable write under
+the underlying personal policy: PerRequest for unmarked work, and required Grant
+or PerRequest for marked assigned work, including implicit Writes only. A
+key-specific Ask uses the specialist key and remains a fresh DM decision in Full
+access, including when no satisfiable execution floor is missing. It applies
+to enrolled work with exact execution coverage and preserves the underlying
+policy's authority snapshot before any approval or legacy-return decision. Coverage can
+satisfy its declared personal-service layer; it never supplies this independent
+DM decision. A gap retains its required web decision and all other floors. Its
+typed retained resume must obtain a fresh exact decision in the original DM
+before sending. A DM decision never decides a proposal or creates reusable
+execution permission. Marked work retains enrollment/readiness, task, claim,
+expiry and final authority checks throughout; no failed delivery downgrades it
+to an ordinary approval or unmarked execution.
+For an assigned single-record Bitable update, the operation family selects this
+floor independently of review serialization. An unrenderable effect or ambiguous
+header/provenance binding refuses admission before coverage or proposal creation;
+it does not remove the DM requirement.
+The marked connected wait reads an existing timeout or its implicit default
+without creating notification settings after the permission's authority snapshot.
+Retained readback requires a typed `permission_decided` event with its matching
+durable assignment and task. The exact request's provider rejection remains
+explicit in readback, coalesced and terminal notices; observing a matching row
+does not convert a rejected attempt into a successful write.
+For this bound retained path, `completed` records a finished HTTP exchange.
+Success also requires a completed response with a unique JSON `code: 0` and the
+exact selected record receipt. HTTP 202 is provisional. A documented definite
+Feishu/Lark rejection records `activity_outcome: failed` with
+`provider_http_rejected` or `provider_application_rejected`, including HTTP 200
+with a nonzero application code. The classifier uses the same documented
+non-application code distinction as `lark_base_writes::classify`. Transient or
+unrecognized codes, 5xx, malformed or mismatched receipts and transport ambiguity
+remain unconfirmed; none proves rejection or successful application. Provider
+prose never supplies the result notice. Recovery preserves the exact receipt's
+failed activity and rejection attribution, including receipts predating the
+explicit rejection code. Independent reads prove observed state only.
+
+A private assigned-specialist v3 decision uses the same runner's specialist
+readback outcome only after one bound decision event freshly dispatches a
+confirmed operation. Its active assignment and live owner NyxBot destination
+must still agree with the proposal. The follow-up model uses the specialist's
+current grants to independently read the affected cells and report observed
+values; it receives no owner-continuation release marker. Terminal receipts,
+coalesced decisions and superseded assignments remain receipt-only.
+
+Retained effects with this independent requirement use envelope version 5 and
+the existing `v4` storage arm, record binding and historical AAD. Their encrypted
+payload also retains the admitted original assignment, specialist/key/task and
+effect occurrence; no code, raw review or second copy of row values is stored.
+Selection, deduplication, decision, resume, cancellation, purge and uncertainty
+use the same occurrence/state machine as v4. The shared credential-bearing resume
+API returns one typed outcome: terminal notices, a durable original-owner
+continuation, or a v5 assigned-specialist readback. The last variant requires one
+bound `permission_decided` event, the exact retained assignment/source and
+`report_to`, a fresh claimed dispatch and the specialist's live original task.
+The task-root proof stays bound to its stored task, and the assignment proof to
+its retained original assignment and restored specialist turn. Delegation from a
+later admitted Event can refer to a different authenticated message in the same
+owner chat. Cross-proof checks bind owner, NyxBot agent/conversation/key, channel,
+thread/settings, audience and policy revisions; event IDs, original/assigning
+turns, event-specific policy digests and source expiries remain independent.
+Both proofs and their deadlines are checked again after the provider receipt is
+durable, including the original task and assignment context reset. Display-only
+audience labels never supply authority. It creates no owner-continuation release
+marker and grants no owner or supervisor credentials;
+model/tool execution retains the specialist's own current grants. Owner-only
+continuation release and withholding run only when an admitted request satisfies
+the owner/version eligibility predicate, captured before source and readiness
+checks narrow it. An assigned v5 specialist readback skips this reconciliation;
+a mixed wake with an eligible owner request retains it. Both specialist source
+proofs remain required after the durable provider receipt. A newly uncertain
+attempt permits only a qualified observation; terminal or replayed receipts cannot
+start another readback. A terminal failed-HTTP receipt retains that failure
+attribution and the unconfirmed final-state qualification. Coalesced outcomes
+retain every request's status and never select a readback target. Readers that
+do not understand version 5 refuse it. A current reader refuses an older retained delegated write
+when the required original assignment proof is absent; missing metadata never
+implies consent. The original task/source deadlines cap the DM review. A
+positively unsent or uncertain marked review keeps its bound requirement visible
+and cannot be approved through the ordinary web fallback.
+
+Deployment requires recorded activation and observed support for
+`permissions:execution-supervisor-write-v5` from every live API dispatcher and
+resume worker serving this path. Required marked-write admission, v5 proposal
+authoring/decisions/resume, original-DM decisions and send claims, and fresh
+specialist readback after a durable receipt recheck this capability. Readiness
+loss refuses these boundaries without an ordinary approval or unmarked fallback.
+The existing `permissions:execution-dispatch-v1`,
+`permissions:execution-authoring-v1`, `permissions:execution-authoring-channel-v1`
+and execution-enrollment readiness checks remain required; those older
+capabilities alone do not attest this behavior. A versioned retained row protects
+its own resume, while the dedicated capability also gates direct covered calls.
+Drain eligible calls and retained work, and cancel or finish their original task
+roots, before rollback to a replica without this capability; enrollment is never
+disabled to bypass this floor.
 
 Post-review results have a separate `execution_permission_deliveries` occurrence,
 committed with the ordinary stored assistant message. The outbox retains only

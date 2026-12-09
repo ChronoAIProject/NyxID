@@ -52,14 +52,6 @@ impl Fixture {
         .await
         .unwrap()
     }
-
-    async fn update_key(&self, update: Document) {
-        self.db
-            .collection::<Document>(crate::models::api_key::COLLECTION_NAME)
-            .update_one(doc! {"_id": &self.key}, update)
-            .await
-            .unwrap();
-    }
 }
 
 #[tokio::test]
@@ -127,45 +119,37 @@ async fn ordinary_org_key_has_no_implicit_approval_but_explicit_settings_win() {
 }
 
 #[tokio::test]
-async fn org_default_does_not_extend_to_assistant_or_durable_credentials() {
+async fn org_key_explicit_writes_only_is_not_replaced_by_unset_default() {
     let f = Fixture::new().await;
-    for fields in [
-        doc! {"assistant_agent_owner_id": &f.org},
-        doc! {"assistant_group_id": "group"},
-        doc! {"platform": crate::services::assistant_agent_credential_service::ASSISTANT_PLATFORM},
-        doc! {"purpose": "scheduled_invocation"},
-        doc! {"purpose": "permission_bound"},
-        doc! {"is_active": false},
-        doc! {"expires_at": bson::DateTime::from_chrono(Utc::now() - Duration::seconds(1))},
-        doc! {"user_id": "another-owner"},
-    ] {
-        f.update_key(doc! {"$set": fields.clone()}).await;
-        assert!(f.resolve("PUT").await.required, "{fields:?}");
-        let unset: Document = fields
-            .keys()
-            .filter(|key| !matches!(key.as_str(), "user_id" | "is_active"))
-            .map(|key| (key.clone(), bson::Bson::String(String::new())))
-            .collect();
-        f.update_key(doc! {"$unset": unset, "$set": {"user_id": &f.org, "is_active": true}})
-            .await;
+    let mut channel = super::notification_service::default_channel(&f.org);
+    channel.approval_writes_only = Some(true);
+    f.db.collection(CHANNELS).insert_one(channel).await.unwrap();
+    assert!(!f.resolve("GET").await.required);
+    for method in ["PUT", "DELETE"] {
+        let resolution = f.resolve(method).await;
+        assert!(resolution.required, "{method}");
+        assert_eq!(
+            resolution.global_mode,
+            Some(approval_policy::GlobalApprovalMode::WritesOnly)
+        );
     }
-    assert!(!f.resolve("PUT").await.required);
-    f.db.collection::<Document>(crate::models::api_key::COLLECTION_NAME)
-        .delete_one(doc! {"_id": &f.key})
-        .await
-        .unwrap();
-    assert!(f.resolve("PUT").await.required);
 }
 
 #[tokio::test]
-async fn personal_key_on_org_connection_retains_writes_only_default() {
+async fn personal_key_on_org_connection_uses_its_explicit_mode() {
     let f = Fixture::new().await;
     let actor = uuid::Uuid::new_v4().to_string();
     f.db.collection(USERS)
         .insert_one(test_user(&actor, UserType::Person))
         .await
         .unwrap();
-    f.update_key(doc! {"$set": {"user_id": &actor}}).await;
+    f.db.collection::<Document>(crate::models::api_key::COLLECTION_NAME)
+        .update_one(doc! {"_id": &f.key}, doc! {"$set": {"user_id": &actor}})
+        .await
+        .unwrap();
+    let mut channel = super::notification_service::default_channel(&actor);
+    channel.approval_writes_only = Some(true);
+    f.db.collection(CHANNELS).insert_one(channel).await.unwrap();
     let resolution = resolve_org_aware_approval(
         &f.db,
         &actor,

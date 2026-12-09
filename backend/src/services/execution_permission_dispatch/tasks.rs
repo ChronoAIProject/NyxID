@@ -557,6 +557,7 @@ pub(crate) fn settle<'a>(
                 {"execution_proposal.v1.state":"completed",
                     "execution_proposal.v1.delivered_turn_id":null,
                     "execution_proposal.v1.owner_continuation.version":{"$in":[1,2,3]},
+
                     "execution_proposal.v1.owner_continuation.blocked":{"$ne":true},
                     "execution_proposal.v1.owner_continuation.released_turn_id":null}
             ],

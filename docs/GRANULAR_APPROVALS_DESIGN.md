@@ -83,25 +83,24 @@ model calls do not acquire that exemption.
 
 ## Current global default contract
 
-The unset global preference is **Writes only (default)**. **All requests** is
-stored `approval_required=true`; **Off** is stored false. An absent preference
-is represented separately, never converted to true by lazy notification-channel
-or tool-approval creation. API clients use `global_approval_mode` (`writes_only`,
-`all`, `off`); the legacy boolean response indicates whether any verbs are gated.
-Existing stored booleans, including unmarked unreleased W9.3 lazy true rows,
-keep their exact semantics. Owners explicitly reset to writes-only; no automatic
-migration guesses which true rows were intentional.
+The unset global preference is **Off (default)**. **All requests** is stored
+`approval_required=true`; **Off** is stored false; **Writes only** is stored
+`approval_writes_only=true` with `approval_required` absent. Lazy
+notification-channel or tool-approval creation stores neither field. API clients
+use `global_approval_mode` (`off`, `writes_only`, `all`); the legacy boolean
+response indicates whether any verbs are gated. Existing stored booleans,
+including unmarked unreleased W9.3 lazy true rows, keep their exact semantics.
+See [security rollout readiness](SECURITY_ROLLOUT_READINESS.md#required-approval-and-delivery)
+for migration of earlier Writes only choices.
 
-Ordinary organization-owned General API keys use **Off** for an unset global
-preference when calling the organization's own connection. Explicit organization
-service policies and stored global booleans retain their precedence. Administrators
-opt in by adding a service approval policy in the organization's approval settings.
-This default requires a live, active, unexpired key owned by the organization;
-assistant conversation, specialist/group, scheduled and permission-bound keys
-retain their existing defaults. A person's key accessing a shared organization
-connection continues to use that person's global preference. The default changes
-only whether to request approval after authorization; service, operation, input,
-destination, billing and explicit Deny checks still run.
+Ordinary organization-owned General API keys follow the same **Off** default
+when the global preference is unset. Explicit organization service policies and
+stored global modes, including **Writes only**, retain their precedence.
+Administrators opt in by adding a service approval policy in the organization's
+approval settings. A person's key accessing a shared organization connection
+continues to use that person's global preference. Approval resolution runs after
+authorization; service, operation, input, destination, billing, explicit Deny and
+assistant/durable execution fences still apply.
 
 | Execution path | Approval verb source |
 | --- | --- |

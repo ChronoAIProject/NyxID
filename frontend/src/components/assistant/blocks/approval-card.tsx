@@ -388,6 +388,7 @@ function LegacyApprovalCard({
       Date.parse(block.expires_at) <= clickedAt ||
       block.decision !== null ||
       block.decision_submission != null ||
+      block.decision_destination === "originating_owner_chat" ||
       disabled ||
       pendingAction !== null ||
       clickedAt - lastClick.current < CLICK_THROTTLE_MS
@@ -412,7 +413,7 @@ function LegacyApprovalCard({
     return (
       <DecidedCard
         block={block}
-        onRequestAgain={onRequestAgain}
+        onRequestAgain={block.decision_destination === "originating_owner_chat" ? undefined : onRequestAgain}
         disabled={disabled}
         reviewPath={reviewPath}
       />
@@ -436,6 +437,24 @@ function LegacyApprovalCard({
   const busy = pendingAction !== null;
   const page = variant === "page";
   const who = requester?.trim() || null;
+
+  if (block.decision_destination === "originating_owner_chat") {
+    if (deadline <= now) {
+      return <DecidedCard block={{ ...block, decision: "expired" }} disabled={disabled} reviewPath={reviewPath} />;
+    }
+    return <section lang={language} className={pinned ? "p-4" : cardFrame(variant)}>
+      <h3 className={cn("break-words text-foreground", page ? "type-assistant-request-title" : "type-assistant-request-title-compact")}>
+        {translateUi("Decide in the original owner chat")}
+      </h3>
+      <p className="mt-2 break-words type-body text-muted-foreground">{headline}</p>
+      {agentNote ? <AgentNoteLine note={agentNote} /> : null}
+      {rawRequest ? <RawRequestDetails rawRequest={rawRequest} /> : null}
+      <Facts block={block} serviceName={serviceName ?? block.service_name} requester={page ? who : null} kind={kind} variant={variant} />
+      <p className="mt-3 type-secondary text-muted-foreground">
+        {translateUi(Number.isFinite(deadline) ? "Review this request in your original private chat with NyxBot." : "Waiting for the server")}
+      </p>
+    </section>;
+  }
 
   const content = <>
       <div className={cn("flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1", page ? "type-body text-muted-foreground" : "type-secondary-emphasis text-muted-foreground")}>
@@ -503,7 +522,7 @@ function LegacyApprovalCard({
 }
 
 export function ApprovalCard(props: Parameters<typeof LegacyApprovalCard>[0] & { readonly onExecutionChange?: () => void }) {
-  return props.block.execution_proposal
+  return props.block.execution_proposal && props.block.decision_destination !== "originating_owner_chat"
     ? <ExecutionPermissionCard requestId={props.block.approval_request_id} proposal={props.block.execution_proposal} disabled={props.disabled} onStateChange={props.onExecutionChange} variant={props.variant} />
     : <LegacyApprovalCard {...props} />;
 }

@@ -4,6 +4,7 @@
 Requires a disposable database, NYXID_ADMIN_SETUP_SECRET matching the server,
 and a generated NYXID_LIVE_PASSWORD for the local fixture's admin account.
 Start the development server with NYXID_PROXY_ALLOW_DEV_LOOPBACK=true.
+Requires python3-pymongo for the disposable global-mode fixture.
 Run inside the server's container/network namespace so its custom connection can
 reach the loopback HTTP fixture. No provider credentials or paid services are used.
 """
@@ -18,6 +19,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from datetime import datetime
+from pymongo import MongoClient
 
 
 BASE = os.environ.get("NYXID_LIVE_BASE_URL", "http://127.0.0.1:3001").rstrip("/")
@@ -103,6 +107,29 @@ def run():
         checks.append("default " + method + " reaches downstream")
     assert call("GET", history, token=human)["total"] == 0
     checks.append("default dispatch creates zero approvals")
+
+    # The upstream Off default must not override the explicit Writes only marker.
+    database = os.environ["NYXID_LIVE_DATABASE"]
+    assert database.startswith("nyxid_issue")
+    db = MongoClient(os.environ.get("NYXID_LIVE_MONGO_URL", "mongodb://mongo:27019/?replicaSet=rs0&directConnection=true"))[database]
+    now = datetime.utcnow()
+    db.notification_channels.update_one({"user_id": org}, {
+        "$set": {"approval_writes_only": True, "updated_at": now},
+        "$unset": {"approval_required": ""},
+        "$setOnInsert": {"_id": str(uuid.uuid4()), "created_at": now},
+    }, upsert=True)
+    before = len(observed)
+    assert call("GET", proxy + "/explicit-writes-only", token=key)["method"] == "GET"
+    assert len(observed) == before + 1
+    checks.append("explicit global Writes only allows reads")
+    before = len(observed)
+    call("PUT", proxy + "/explicit-writes-only", {}, key, expected=(403,),
+         headers={"X-NyxID-Approval-Wait-Seconds": "1"})
+    assert len(observed) == before
+    checks.append("explicit global Writes only still holds organization writes")
+    db.notification_channels.update_one({"user_id": org}, {
+        "$unset": {"approval_required": "", "approval_writes_only": ""},
+    })
 
     call("PUT", policy, {"approval_required": True, "approval_mode": "per_request"}, human)
     before = len(observed)

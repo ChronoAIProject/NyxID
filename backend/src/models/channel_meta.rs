@@ -109,3 +109,9 @@ pub(crate) struct GrantScope {
 }
 
 pub const PROVIDER_TARGETS: &str = "channel_meta_provider_targets";
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(AssetCredential, std::fmt::Debug);
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(AssetCredential, std::fmt::Display);

@@ -759,15 +759,6 @@ const ALLOWLIST: &[Verifier] = &[
         "provider JWKS key by kid, issuer and audience pinned; NyxID authority is only \
          issued after the social exchange resolves an active user",
     ),
-    v(
-        "services/remote_machine_bootstrap_verifier.rs",
-        "verify",
-        "jsonwebtoken::decode",
-        1,
-        "remote machine provider bootstrap ticket (configured provider key)",
-        "issuer, audience, required claims, zero leeway; purpose, exact binding, \
-         lifetime <= 900s and recipient key digest",
-    ),
 ];
 
 #[test]

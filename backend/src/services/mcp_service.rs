@@ -4209,8 +4209,16 @@ impl AutomaticReceipt {
     }
 }
 
-type ServiceApprovalWait =
-    Box<dyn FnOnce() -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync>;
+type ServiceApprovalWait = Box<
+    dyn FnOnce(
+            Option<super::supervisor_write::Effect>,
+            String,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<Option<super::supervisor_write::Permit>, String>,
+        > + Send
+        + Sync,
+>;
 
 pub struct PreparedProxyCall {
     /// Create the connected approval only after this exact action passes assistant admission.
@@ -4246,8 +4254,13 @@ pub struct PreparedProxyCall {
 impl PreparedProxyCall {
     pub(crate) fn defer_service_approval(
         &mut self,
-        wait: impl FnOnce() -> futures::future::BoxFuture<'static, Result<(), String>>
-        + Send
+        wait: impl FnOnce(
+            Option<super::supervisor_write::Effect>,
+            String,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<Option<super::supervisor_write::Permit>, String>,
+        > + Send
         + Sync
         + 'static,
     ) {
@@ -6249,6 +6262,7 @@ pub struct ToolResponse {
 enum ToolResponseBodyError {
     TooLarge,
     MalformedUtf8,
+    SupervisorWriteUnconfirmed,
 }
 
 #[derive(Debug)]
@@ -6317,6 +6331,10 @@ impl ToolResponse {
         matches!(self.origin, ToolResponseOrigin::AssistantPolicy)
     }
 
+    pub(crate) fn is_supervisor_write_unconfirmed(&self) -> bool {
+        self.body_error == Some(ToolResponseBodyError::SupervisorWriteUnconfirmed)
+    }
+
     /// Exact HTTP wire status received from the downstream service, kept
     /// independent of synthetic receipt overrides and always `None` for
     /// server-authored policy refusals.
@@ -6350,6 +6368,9 @@ impl ToolResponse {
         match self.body_error {
             Some(ToolResponseBodyError::TooLarge) => Some("response_body_too_large"),
             Some(ToolResponseBodyError::MalformedUtf8) => Some("response_body_malformed"),
+            Some(ToolResponseBodyError::SupervisorWriteUnconfirmed) => {
+                Some("response_validation_failed")
+            }
             None => None,
         }
     }
@@ -7334,14 +7355,53 @@ async fn execute_tool_resolved_inner(
                 ToolResponse::policy_refusal(refusal),
             ));
         }
-        if let Some(wait) = deferred
-            && let Err(message) = wait().await
+        let supervisor_permit = if let Some(wait) = deferred {
+            let effect = if node_route.is_none()
+                && prepared.managed_base.is_none()
+                && prepared.attachment_binding.is_none()
+                && prepared.async_submission.is_none()
+                && prepared.async_continuation.is_none()
+                && prepared.server_owned_headers.is_empty()
+            {
+                super::supervisor_write::effect(
+                    catalog_service_slug.unwrap_or_default(),
+                    prepared.method.as_str(),
+                    &prepared.path,
+                    prepared.query(),
+                    prepared.body.as_deref().unwrap_or_default(),
+                    !prepared.parameter_headers.is_empty(),
+                )
+            } else {
+                None
+            };
+            match wait(effect, target.base_url.clone()).await {
+                Ok(permit) => permit,
+                Err(message) => {
+                    return Ok(McpToolExecutionOutcome::Response(
+                        ToolResponse::policy_refusal(message),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        if target
+            .execution_request
+            .as_ref()
+            .is_some_and(|c| c.supervisor().is_some())
+            && supervisor_permit.is_none()
         {
-            return Ok(McpToolExecutionOutcome::Response(
-                ToolResponse::policy_refusal(message),
+            return Err(AppError::Forbidden(
+                "The independent original-chat write decision is required".into(),
+            ));
+        }
+        if supervisor_permit.is_some() && decision.admission.is_none() {
+            return Err(AppError::Forbidden(
+                "Exact write admission is unavailable".into(),
             ));
         }
         if let Some(mut admission) = decision.admission {
+            admission.bind_supervisor(supervisor_permit);
             if let Some(watch) = prepared.async_submission.as_deref() {
                 admission.bind_async_submission(db, watch, &target).await?;
             }
@@ -7462,7 +7522,7 @@ async fn execute_tool_resolved_inner(
         )?;
 
         // Build identity headers if configured on the service (CR-8)
-        let mut identity_headers = Vec::new();
+        let mut identity_headers = crate::models::default_request_header::SecretHeaders::default();
         if target.service.identity_propagation_mode != "none" {
             // Resolve the propagation principal — a human user OR a service account.
             // MCP tool calls are reachable by SA tokens (authenticate_mcp accepts
@@ -7505,7 +7565,7 @@ async fn execute_tool_resolved_inner(
                     .await
                     {
                         Ok(assertion) => {
-                            identity_headers.push(("X-NyxID-Identity-Token".to_string(), assertion));
+                            identity_headers.push_secret(("X-NyxID-Identity-Token".to_string(), assertion));
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -7570,7 +7630,7 @@ async fn execute_tool_resolved_inner(
                 catalog_service_slug,
                 Some(&exec_ctx.delegation_restrictions),
             ) {
-                Ok(token) => identity_headers.push(("X-NyxID-Delegation-Token".into(), token)),
+                Ok(token) => identity_headers.push_secret(("X-NyxID-Delegation-Token".into(), token)),
                 Err(_) => tracing::warn!(service_id = %service.service_id,
                     "Failed to generate delegation token for MCP tool"),
             }
@@ -7959,7 +8019,7 @@ async fn execute_tool_resolved_inner(
         if let Some(ref nr) = node_route {
             let method_str = method.to_string();
 
-            let base_headers = req_headers
+            let base_headers: crate::models::default_request_header::SecretHeaders = req_headers
                 .iter()
                 .filter_map(|(name, value)| {
                     value
@@ -7967,7 +8027,8 @@ async fn execute_tool_resolved_inner(
                         .ok()
                         .map(|value| (name.to_string(), value.to_string()))
                 })
-                .collect();
+                .collect::<Vec<_>>()
+                .into();
             super::destination_routing::validate_node_outbound_destination(
                 &target,
                 method.as_str(),
@@ -8329,7 +8390,7 @@ async fn execute_tool_resolved_inner(
             caller_bearer,
             token_exchange_cache,
             cloud_response_cache,
-            server_owned_headers,
+            server_owned_headers.into(),
             billing_egress_permit,
             egress_guard.as_ref(),
             resource_proof.as_ref(),
@@ -8641,6 +8702,21 @@ async fn execute_tool_resolved_inner(
                 None,
             ))
             .await?;
+
+        if egress_guard.as_ref().is_some_and(|guard| guard.has_supervisor()) {
+            use super::supervisor_write::{ProviderResult, provider_result};
+            match provider_result(&path, status, response.text.as_bytes()) {
+                ProviderResult::Succeeded => {}
+                ProviderResult::Rejected => {
+                    response.body_error = Some(ToolResponseBodyError::SupervisorWriteUnconfirmed);
+                    response.text = format!("The provider rejected this write (HTTP {status}); this attempt is not confirmed as successful. An independent read reports observed state only. Do not repeat the write.");
+                }
+                ProviderResult::Unconfirmed => {
+                    response.body_error = Some(ToolResponseBodyError::SupervisorWriteUnconfirmed);
+                    response.text = format!("The provider response (HTTP {status}) did not confirm this exact record update. The write outcome and final row state are unconfirmed. Do not repeat the write.");
+                }
+            }
+        }
 
         destination_audit.complete(status);
         if lark_fields
@@ -9600,6 +9676,20 @@ pub async fn unpublished_tool(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn supervisor_unconfirmed_outcome_preserves_wire_status_and_response_validation_failure() {
+        let mut response = super::tool_response(200, Some("application/json"), br#"{"code":999}"#);
+        response.body_error = Some(super::ToolResponseBodyError::SupervisorWriteUnconfirmed);
+        assert!(response.is_supervisor_write_unconfirmed());
+        assert!(!response.is_policy_refusal());
+        assert_eq!(response.wire_downstream_status(), Some(200));
+        assert_eq!(
+            response.response_body_error_code(),
+            Some("response_validation_failed")
+        );
+        assert_eq!(response.product_error_code(), None);
+    }
+
     #[test]
     fn structured_policy_origin_cannot_be_inferred_from_downstream_json() {
         let refusal = serde_json::json!({"error":"acknowledgement_required","acknowledgement_id":"server-card"});

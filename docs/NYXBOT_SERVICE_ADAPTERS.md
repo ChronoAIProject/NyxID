@@ -93,6 +93,50 @@ configuration. An already-running turn retains its instruction snapshot. A new
 Notion tool read can observe an FAQ edit during the same call. This is ordinary
 authorized tool execution, with no copied FAQ index or automatic Notion push.
 
+Call-channel turns (`telnyx.conversation_relay`, `twilio.conversation_relay` and
+`elevenlabs.custom_llm`) also append the specialist's configured
+`voice_instructions` (bounded to the voice instruction character limit) and
+receive a dedicated phone-call channel note instead of chat-app message and
+length notes. The phone-call note directs the specialist to give short spoken
+replies (no URLs, tables, code blocks or chat confirmation codes), stay on the
+line when asked to wait rather than ending the call, resolve relative dates
+against the supplied date and timezone with an explicit calendar date and time
+read-back, preserve the active topic across caller language switches, report
+found/created/changed/cancelled outcomes only after a confirming tool result in
+that turn (distinguishing recorded awaiting confirmation, confirmed, failed or
+refused, and unknown/unverified outcomes), and never commit the business to
+refunds, compensation, discounts, fee waivers or skipping confirmation without
+tool or owner-instruction authorization (treating a declined callback as a
+contact preference only).
+
+Each call-channel turn receives a per-turn context line (in turn input, never in
+stable instructions) carrying the current local date, weekday, time and IANA
+timezone from the owner's `AssistantSettings.timezone`; when unset or invalid,
+NyxID supplies the current UTC date, weekday and time with an explicit notice to
+confirm the calendar date with the caller. When a Conversation Relay `prompt`
+frame supplies a valid `lang` code (up to 32 ASCII letters, digits, `-` or `_`),
+NyxID passes it as quoted per-turn context data; missing or invalid values are
+ignored.
+
+Phone-call streaming forwards live text only for message items the upstream
+stream marks as `final_answer`, never speaks `commentary`-phase text, and
+buffers unphased message items until turn settlement so failed turns never speak
+unsettled drafts.
+
+Conversation Relay WebSockets do not initiate silence hangups (calls remain
+bounded by the 30-minute session expiry) and send 5-second WebSocket `Ping`
+keepalives with a bounded send timeout (a failed ping closes the socket). Empty
+or whitespace final prompts, unrecognized carrier frame types and carrier
+`error` frames are logged as metadata only (never caller text) and ignored. The
+per-call utterance queue holds at most 4 waiting utterances and drops the oldest
+queued utterance when full rather than closing the call. An `interrupt` frame
+clears queued utterances, advances the session generation fence and requests a
+turn stop without blocking or closing the call if the stopped turn unwinds
+slowly; the next utterance is admitted only after the stopped turn settles, so
+two turns never run concurrently in one call. Recoverable turn failures keep the
+socket open while the session fence passes; only a fence failure (disabled,
+revoked or expired) or a closed socket terminates the call.
+
 The descriptor reports `nyxbot_refresh: between_turns` and
 `provider_prompt_replacement: unsupported`. NyxBot owns the reasoning prompt;
 these transport profiles do not replace a provider-hosted agent's prompt live.
@@ -101,9 +145,12 @@ execution, including at tool callback and final dispatch boundaries.
 
 Interrupted speech records only the provider-reported prefix that can be
 correlated with a sent reply. A generated reply is not proof that the caller
-heard it. Subsequent turns rebuild guest context with this delivery evidence.
-Cancellation does not undo a tool operation that already completed, and the
-coordinator does not replay such an operation because speech was interrupted.
+heard it. Subsequent turns rebuild guest context with this delivery evidence; on
+call-channel turns, a `generated_not_confirmed` recap keeps that delivery truth
+and no-replay rule while instructing the model to answer the caller's latest
+utterance rather than repeat the earlier reply unprompted. Cancellation does not
+undo a tool operation that already completed, and the coordinator does not
+replay such an operation because speech was interrupted.
 
 ## ElevenLabs Custom LLM setup
 

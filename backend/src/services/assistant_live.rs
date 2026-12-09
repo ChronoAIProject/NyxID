@@ -494,6 +494,8 @@ fn pipeline() -> Vec<Document> {
                     {"fullDocument.assistant_group.group_id": {"$type":"string"}},
                     {"operationType": {"$in": ["insert", "replace"]}},
                     {"updateDescription.updatedFields.status": {"$exists": true}},
+                    {"updateDescription.removedFields": "supervisor_write"},
+                    {"updateDescription.updatedFields.supervisor_write": {"$exists": true}},
                 ]},
                 {"ns.coll": crate::models::machine_update::COLLECTION_NAME, "fullDocument.attempt_id": {"$type":"string"}},
                 // Replacing an already-online socket can leave status unchanged.
@@ -962,6 +964,58 @@ mod tests {
         assert!(!project.contains_key("fullDocument.operation_summary"));
         assert!(!project.contains_key("fullDocument.resource"));
         assert!(!project.contains_key("fullDocument.tool_arguments"));
+    }
+
+    #[tokio::test]
+    async fn pending_supervisor_fallback_change_stream_is_metadata_only() {
+        let db = crate::test_utils::connect_transaction_test_database(
+            "assistant_live_supervisor_fallback",
+        )
+        .await;
+        let approvals = db.collection::<Document>(crate::models::approval_request::COLLECTION_NAME);
+        approvals.insert_one(doc! {
+            "_id": "fallback", "user_id": "owner", "status": "pending",
+            "from_org_policy": false, "requester_type": "user", "requester_id": "owner",
+            "notify_user_ids": ["owner"], "action_description": "SECRET_PAYLOAD",
+            "supervisor_write": {"version": 1, "code_digest": "SECRET_DIGEST", "source": "SECRET_SOURCE"},
+        }).await.unwrap();
+        let mut stream = db
+            .watch()
+            .pipeline(pipeline())
+            .full_document(FullDocumentType::UpdateLookup)
+            .await
+            .unwrap();
+        approvals
+            .update_one(
+                doc! {"_id": "fallback", "status": "pending"},
+                doc! {"$unset": {"supervisor_write": ""}},
+            )
+            .await
+            .unwrap();
+        let change = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("pending fallback must wake the change stream")
+            .expect("change stream remains open")
+            .unwrap();
+        let full = change.full_document.as_ref().unwrap();
+        assert_eq!(full.get_str("status").unwrap(), "pending");
+        assert!(!full.contains_key("supervisor_write"));
+        assert!(!format!("{change:?}").contains("SECRET_"));
+        let events = decode_events(&change);
+        assert_eq!(
+            events,
+            vec![LiveEvent::Approvals {
+                user_id: "owner".into()
+            }]
+        );
+        let project = pipeline().pop().unwrap();
+        assert!(
+            !project
+                .get_document("$project")
+                .unwrap()
+                .keys()
+                .any(|key| key.contains("supervisor_write"))
+        );
     }
 
     #[tokio::test]
