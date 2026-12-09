@@ -1117,7 +1117,15 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  for(const chunk of pasteChunks)sendOwnerBinary(11,'type_text',{text:chunk});
  sendOwnerBinary(11,'click',{x:Number(pasteReady.submit_x),y:Number(pasteReady.submit_y),button:'left',count:1});
  await waitFor(()=>pastePosts.length>pastePostsBefore,'owner-paste submission received',45000);
- assert.equal(pastePosts.at(-1),pastePayload,'remote textarea must receive full multi-chunk paste verbatim');
+ {
+  const got=String(pastePosts.at(-1));
+  if(got!==pastePayload){
+   let i=0;
+   while(i<Math.min(got.length,pastePayload.length)&&got[i]===pastePayload[i])i++;
+   const around=text=>JSON.stringify(text.slice(Math.max(0,i-40),i+40));
+   assert.fail(`remote textarea must receive full multi-chunk paste verbatim: got ${got.length} chars, expected ${pastePayload.length}; first difference at ${i}: got ${around(got)} expected ${around(pastePayload)}`);
+  }
+ }
  const errorsBefore=frames.length;
  sendOwnerBinary(11,'type_text',{text:'z'.repeat(8193)});
  await waitFor(()=>frames.slice(errorsBefore).some(f=>{
