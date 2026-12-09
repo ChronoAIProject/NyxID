@@ -137,6 +137,8 @@ retains its equivalent Close/backdrop/drag/Back/Escape guards. Sign-out clears
 account state and unmounts editors. `navigationHierarchy.test.ts`,
 `workspaceChatNavigation.test.ts` and the surface/guard tests cover route,
 restoration, transition and dismissal behavior.
+Settings leaf routes confirm native Back even when they have no in-screen
+history; only an active local detail view routes Back through its local callback.
 
 At window widths of at least 768pt without a corner status column, Settings and
 quick-action sheets use a centered card up to 720×860pt with 24pt plus safe-area
