@@ -131,6 +131,7 @@ pub struct Input {
     authority: Option<(tokio::sync::watch::Receiver<u64>, u64)>,
     stopped: Option<tokio::sync::watch::Receiver<bool>>,
     last_button_press: Option<super::drag::LastButtonPress>,
+    last_hotkey_at: Option<std::time::Instant>,
 }
 impl Input {
     pub fn for_display(
@@ -146,6 +147,7 @@ impl Input {
             authority: None,
             stopped: None,
             last_button_press: None,
+            last_hotkey_at: None,
         })
     }
     pub fn stop_when(&mut self, stopped: Option<tokio::sync::watch::Receiver<bool>>) {
@@ -234,6 +236,22 @@ impl Input {
         revision: u64,
     ) -> Result<()> {
         self.authority = Some((control, revision));
+        let settle = super::input::post_hotkey_settle_delay(
+            self.last_hotkey_at,
+            tool,
+            std::time::Instant::now(),
+        );
+        if super::input::clears_post_hotkey_settle(tool) {
+            self.last_hotkey_at = None;
+        }
+        super::input::wait_post_hotkey_settle(
+            settle,
+            || self.check_authority(),
+            |delay| {
+                std::thread::sleep(delay);
+                Ok(())
+            },
+        )?;
         match tool {
             "move_cursor" => {
                 self.point(args, "x", "y")?;
@@ -241,7 +259,7 @@ impl Input {
             "click" => {
                 let button = super::drag::parse_button(args)?;
                 let pos = self.point(args, "x", "y")?;
-                for _ in 0..args["count"].as_u64().unwrap_or(1).clamp(1, 3) {
+                for _ in 0..super::input::parse_click_count(args) {
                     self.event(BUTTON_PRESS_EVENT, button, 0, 0)?;
                     self.last_button_press = Some(super::drag::LastButtonPress {
                         at: std::time::Instant::now(),
@@ -402,6 +420,9 @@ impl Input {
             _ => bail!("unsupported owner input"),
         }
         self.connection.flush()?;
+        if tool == "hotkey" {
+            self.last_hotkey_at = Some(std::time::Instant::now());
+        }
         Ok(())
     }
 }
