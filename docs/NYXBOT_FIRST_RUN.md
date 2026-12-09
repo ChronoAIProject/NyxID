@@ -90,8 +90,11 @@ a replay on the native app starts at the questions. It then has three parts:
 Existing NyxBot users are therefore never interrupted, and no backfill is
 needed. The web intro appears on first-run Home. A recognized account panel in
 the URL takes precedence, including a link to Chats & channels. Closing the
-panel lets the intro appear on eligible Home. Returning web users can explicitly
-reopen the workspace tour from [Learn](SKILL_TEMPLATES.md#signed-in-learn).
+panel lets the intro appear on eligible Home. A temporary panel visit hides the
+intro and preserves its step and unsaved choices while the account remains
+eligible. If the server confirms completion, leaving for a panel ends the intro,
+including when confirmation arrives during that visit. Returning web users can
+explicitly reopen the workspace tour from [Learn](SKILL_TEMPLATES.md#signed-in-learn).
 It opens the existing tour without resetting onboarding answers or the Home
 draft, and dismissing it does not reopen it after a reload.
 The native app also offers replay

@@ -993,6 +993,12 @@ function NyxAgentThreadPage() {
   const introShown = useRef(false);
   const pendingStep = useRef<{ readonly step: NextStep; readonly at: number } | undefined>(undefined);
   useEffect(() => {
+    // Keep the final recommendations visible in the current visit. Once a
+    // panel interrupts a completed intro, it has no eligible step to resume.
+    if (search.panel && onboarding.data?.show_intro === false) {
+      setIntroOpen(false);
+      return;
+    }
     if (onboarding.data?.show_intro && home && !search.panel && !touring && !search.tour && !introShown.current) {
       introShown.current = true;
       setIntroOpen(true);
@@ -1404,9 +1410,10 @@ function NyxAgentThreadPage() {
             }}
           />
         ) : null}
-        {introOpen && !search.panel && onboarding.data ? (
+        {introOpen && onboarding.data ? (
           <FirstRunIntro
             open
+            suspended={Boolean(search.panel)}
             state={onboarding.data}
             onOpenChange={setIntroOpen}
             onStart={startNextStep}

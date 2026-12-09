@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { NyxAgentAssistantChatPage } from "./assistant-chat-page";
 import type {
@@ -18,7 +19,8 @@ import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
  */
 const state = vi.hoisted(() => ({
   search: {} as Record<string, unknown>,
-  showIntro: false,
+  onboarding: undefined as AssistantOnboarding | undefined,
+  saveOnboarding: vi.fn(),
   navigations: [] as { search: unknown; replace?: boolean }[],
   sheet: [] as { agentId?: string; tab?: string; open: boolean }[],
   threads: [] as { id: string }[],
@@ -50,10 +52,11 @@ const firstRun: AssistantOnboarding = {
   suggestions_hidden: false,
   intro_version: 1,
   profile: null,
-  topics: [],
-  work_styles: [],
+  topics: [{ id: "research", label: "Research & news", icon: "search", work_styles: ["solo", "team"] }],
+  work_styles: [{ id: "team", label: "My team", icon: "users" }],
   recommendations: [],
 };
+const channels = { panel: "nyxbot", panelTab: "channels" };
 vi.mock("@tanstack/react-router", async (original) => ({
   ...await original<typeof import("@tanstack/react-router")>(),
   useNavigate: () => (options: { search: unknown; replace?: boolean }) => {
@@ -139,9 +142,10 @@ vi.mock("./nyxbot-agent-details", () => ({
   },
 }));
 vi.mock("./nyxbot-home", () => ({ NyxBotHome: () => <div>Home</div> }));
+vi.mock("./onboarding/live-replay", () => ({ LiveReplay: () => null }));
 vi.mock("@/hooks/use-assistant-onboarding", () => ({
-  useAssistantOnboarding: () => ({ data: state.showIntro ? firstRun : undefined }),
-  useSaveOnboarding: () => ({ mutateAsync: vi.fn() }),
+  useAssistantOnboarding: () => ({ data: state.onboarding }),
+  useSaveOnboarding: () => ({ mutateAsync: state.saveOnboarding }),
   useHideSuggestions: () => ({ mutate: () => undefined }),
   useShowSuggestions: () => ({ mutate: () => undefined }),
 }));
@@ -159,7 +163,8 @@ beforeEach(() => {
   state.snapshot = undefined;
   state.conversation = undefined;
   state.search = {};
-  state.showIntro = false;
+  state.onboarding = undefined;
+  state.saveOnboarding.mockReset();
   state.navigations = [];
   state.sheet = [];
   state.threads = [];
@@ -179,8 +184,7 @@ function lastSheet() {
 }
 
 it("defers first-run Welcome until the requested account panel is closed", () => {
-  state.showIntro = true;
-  const channels = { panel: "nyxbot", panelTab: "channels" };
+  state.onboarding = firstRun;
   state.search = channels;
   const rerender = mount();
   expect(screen.queryByRole("button", { name: "Skip for now" })).not.toBeInTheDocument();
@@ -194,15 +198,71 @@ it("defers first-run Welcome until the requested account panel is closed", () =>
   expect(screen.queryByRole("button", { name: "Skip for now" })).not.toBeInTheDocument();
 });
 
+it("restores the interests step and unsaved picks after a temporary panel visit", async () => {
+  const user = userEvent.setup();
+  state.onboarding = firstRun;
+  state.search = channels;
+  const rerender = mount();
+
+  state.search = {};
+  rerender();
+  await user.click(screen.getByRole("button", { name: "Let's get started" }));
+  await user.click(screen.getByRole("radio", { name: "My team" }));
+  await user.click(screen.getByRole("checkbox", { name: "Research & news" }));
+
+  state.search = channels;
+  rerender();
+  expect(screen.queryByRole("heading", { name: "Let's set NyxBot up for you" })).not.toBeInTheDocument();
+
+  state.search = {};
+  rerender();
+  expect(screen.getByRole("heading", { name: "Let's set NyxBot up for you" })).toBeVisible();
+  expect(screen.getByRole("radio", { name: "My team", checked: true })).toBeVisible();
+  expect(screen.getByRole("checkbox", { name: "Research & news", checked: true })).toBeVisible();
+  expect(state.saveOnboarding).not.toHaveBeenCalled();
+});
+
+it("does not reopen an intro whose completion save settles during a panel visit", async () => {
+  const user = userEvent.setup();
+  const completed: AssistantOnboarding = {
+    ...firstRun,
+    show_intro: false,
+    profile: { outcome: "completed", topics: [], work_style: null, intro_version: 1, updated_at: "2026-12-09T00:00:00Z" },
+  };
+  let finishSave!: (value: AssistantOnboarding) => void;
+  state.saveOnboarding.mockReturnValue(new Promise<AssistantOnboarding>((resolve) => { finishSave = resolve; }));
+  state.onboarding = firstRun;
+  state.search = channels;
+  const rerender = mount();
+
+  state.search = {};
+  rerender();
+  await user.click(screen.getByRole("button", { name: "Let's get started" }));
+  await user.click(screen.getByRole("button", { name: /Step 5 of 5: First steps/ }));
+  expect(screen.getByRole("heading", { name: "Pick your first step" })).toBeVisible();
+
+  state.search = channels;
+  rerender();
+  expect(screen.queryByRole("heading", { name: "Pick your first step" })).not.toBeInTheDocument();
+  finishSave(completed);
+  state.onboarding = completed;
+  rerender();
+
+  state.search = {};
+  rerender();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(state.saveOnboarding).toHaveBeenCalledExactlyOnceWith({ outcome: "completed", topics: [], work_style: null });
+});
+
 it.each([{}, { panel: "unknown", panelTab: "channels" }])("shows first-run Welcome on Home for %j", (search) => {
-  state.showIntro = true;
+  state.onboarding = firstRun;
   state.search = search;
   mount();
   expect(screen.getByRole("button", { name: "Skip for now" })).toBeVisible();
 });
 
 it("opens an agent's Channels tab without first-run Welcome", () => {
-  state.showIntro = true;
+  state.onboarding = firstRun;
   state.search = { agent: specialist.id, details: "channels" };
   mount();
   expect(lastSheet()).toEqual({ agentId: specialist.id, tab: "channels", open: true });
