@@ -10,6 +10,8 @@ import { OwnershipTransferCard } from "@/components/shared/ownership-transfer-ca
 import { useOwnershipTransferAuthorization } from "@/hooks/use-ownership-transfers";
 import { ServiceHistory, ServiceAuthorshipFooter } from "@/components/dashboard/service-history";
 import { CredentialBindingCard } from "@/components/dashboard/credential-binding-card";
+import { SshTerminalAction } from "@/components/dashboard/ssh-terminal-action";
+import { getSshTerminalAvailability } from "@/lib/ssh-terminal-availability";
 import { useEffect, useMemo, useState } from "react";
 import {
   Link,
@@ -27,6 +29,7 @@ import {
   useCatalogEntry,
 } from "@/hooks/use-keys";
 import { useNodes } from "@/hooks/use-nodes";
+import { useService } from "@/hooks/use-services";
 import { useAuthStore } from "@/stores/auth-store";
 import { DefaultHeadersEditor } from "@/components/shared/default-headers-editor";
 import { GrantCascadeDialog } from "@/components/shared/grant-cascade-dialog";
@@ -2331,6 +2334,9 @@ function KeyDetailView({ keyId }: { readonly keyId: string }) {
     readonly message?: string;
   };
   const { data: keyInfo, isLoading, isFetching, error, refetch } = useKey(keyId);
+  const isSsh = keyInfo?.service_type === "ssh";
+  const sshServiceId = isSsh ? keyInfo.catalog_service_id : null;
+  const sshServiceQuery = useService(sshServiceId ?? "");
   const { data: transferAuthorization } = useOwnershipTransferAuthorization(
     "service",
     keyInfo?.catalog_service_id ?? "",
@@ -2421,9 +2427,7 @@ function KeyDetailView({ keyId }: { readonly keyId: string }) {
     );
   }
 
-  const isSsh = keyInfo.service_type === "ssh";
   const hasCertAuth = isSsh && keyInfo.ssh_ca_public_key !== null;
-  const sshServiceId = keyInfo.catalog_service_id;
 
   // Mutation gating: personal credentials and org-admin access allow edits.
   // Members, viewers, and scope-blocked rows are read-only. The backend
@@ -2541,11 +2545,10 @@ function KeyDetailView({ keyId }: { readonly keyId: string }) {
             </div>
           </div>
           <div className="flex items-center gap-2">
-            {hasCertAuth && sshServiceId && (
-              <Button
-                variant="outline"
-                className="text-text-tertiary hover:text-muted-foreground"
-                onClick={() =>
+            {sshServiceId && (
+              <SshTerminalAction
+                availability={getSshTerminalAvailability(sshServiceQuery)}
+                onLaunch={() =>
                   void navigate({
                     to: "/ssh/$serviceId/terminal",
                     params: { serviceId: sshServiceId },
@@ -2555,10 +2558,7 @@ function KeyDetailView({ keyId }: { readonly keyId: string }) {
                     },
                   })
                 }
-              >
-                <ButtonIcon>
-                  <Terminal className="h-4 w-4" />
-                </ButtonIcon>{translateUi("Terminal")}</Button>
+              />
             )}
             {canReconnect && (
               <Button variant="primary" onClick={() => setReconnectOpen(true)}>

@@ -366,6 +366,14 @@ Deploy a node agent on a machine that can reach the SSH target. The node agent c
 5. Raw SSH bytes flow through `ssh_tunnel_data` messages between client and node
 
 **Web terminal:**
+
+The web connection and service detail pages and the direct terminal route check
+the service configuration for SSH with certificate authentication enabled. On
+an SSH service or a connection with a linked SSH service, the Terminal action
+explains why it is unavailable while the configuration is loading, when the
+lookup fails, or when certificate authentication is disabled. The reason can
+be read by hovering, focusing, or tapping the action.
+
 1. Browser opens WebSocket to `GET /api/v1/ssh/{service_id}/terminal`
 2. NyxID generates ephemeral credentials and sends `web_terminal_open` to the node
 3. The node agent spawns `ssh` inside a PTY and bridges PTY I/O through WebSocket

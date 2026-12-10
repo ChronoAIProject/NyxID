@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DownstreamService } from "@/types/api";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { ServiceDetailPage } from "./service-detail";
 
 const {
@@ -11,11 +12,13 @@ const {
   mockUpdateRule,
   mockToastError,
   mockToastSuccess,
+  mockNavigate,
 } = vi.hoisted(() => ({
   hooks: {
     service: {
       data: undefined as DownstreamService | undefined,
       isLoading: false,
+      isPending: false,
       error: null as unknown,
       refetch: vi.fn(),
     },
@@ -36,6 +39,7 @@ const {
   mockUpdateRule: vi.fn(),
   mockToastError: vi.fn(),
   mockToastSuccess: vi.fn(),
+  mockNavigate: vi.fn(),
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -51,7 +55,7 @@ vi.mock("@tanstack/react-router", () => ({
       {children}
     </a>
   ),
-  useNavigate: () => vi.fn(),
+  useNavigate: () => mockNavigate,
   useParams: () => ({ serviceId: "svc-1" }),
 }));
 
@@ -173,6 +177,7 @@ beforeEach(() => {
   hooks.service = {
     data: makeService(),
     isLoading: false,
+    isPending: false,
     error: null,
     refetch: vi.fn(),
   };
@@ -194,6 +199,38 @@ beforeEach(() => {
     method: "POST",
     path_pattern: "/submit",
     daily_quota: 10,
+  });
+});
+
+it("launches the Terminal only when the SSH service enables certificates", async () => {
+  const sshConfig = {
+    host: "fixture.test",
+    port: 22,
+    certificate_auth_enabled: false,
+    certificate_ttl_minutes: 15,
+    allowed_principals: ["deploy"],
+    ca_public_key: null,
+  };
+  hooks.service.data = makeService({ service_type: "ssh", ssh_config: sshConfig });
+  const user = userEvent.setup();
+  const { rerender } = render(<TooltipProvider><ServiceDetailPage /></TooltipProvider>);
+  const terminal = screen.getByRole("button", { name: "Terminal" });
+  expect(terminal).toHaveAttribute("aria-disabled", "true");
+  await user.click(terminal);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(/certificate authentication is not enabled/i);
+  await user.keyboard("{Enter}");
+  expect(mockNavigate).not.toHaveBeenCalled();
+
+  hooks.service.data = makeService({
+    service_type: "ssh",
+    ssh_config: { ...sshConfig, certificate_auth_enabled: true },
+  });
+  rerender(<TooltipProvider><ServiceDetailPage /></TooltipProvider>);
+  await user.click(screen.getByRole("button", { name: "Terminal" }));
+  expect(mockNavigate).toHaveBeenCalledWith({
+    to: "/ssh/$serviceId/terminal",
+    params: { serviceId: "svc-1" },
+    search: { principal: "deploy" },
   });
 });
 
