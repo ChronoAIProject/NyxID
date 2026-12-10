@@ -15,7 +15,7 @@ import {
   MAX_TOP_UP_CREDITS,
   MIN_TOP_UP_CREDITS,
   TOP_UP_PRESETS_USD,
-  topUpAmountSchema,
+  topUpAmountInputSchema,
   type BillingWalletResponse,
 } from "@/schemas/billing";
 
@@ -41,10 +41,22 @@ export function AddCreditsForm({
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string>();
   const busy = pending || editor.busy;
+  const minimum = Math.max(MIN_TOP_UP_CREDITS, offer?.minimum_credits ?? MIN_TOP_UP_CREDITS);
+  const maximum = Math.min(MAX_TOP_UP_CREDITS, offer?.maximum_credits ?? MAX_TOP_UP_CREDITS);
+  const unitMinor = offer?.unit_amount_minor ?? 100;
+  const quantityForBudget = (usd: number) => Math.floor((usd * 100) / unitMinor);
+  const initial = Math.min(maximum, Math.max(minimum, quantityForBudget(DEFAULT_TOP_UP_CREDITS)));
+  const [credits, setCredits] = useState(String(initial));
+  const parsed = topUpAmountInputSchema.safeParse(credits);
+  const amount = parsed.success && parsed.data >= minimum && parsed.data <= maximum ? parsed.data : null;
+  const checkoutBlocked = !purchaseAvailable || busy || editor.query.isLoading;
+
   async function submit() {
+    if (amount === null || checkoutBlocked) return;
+    const quantity = amount;
     setCheckoutError(undefined);
     if (await editor.prepare()) {
-      try { await onTopUp(amount); }
+      try { await onTopUp(quantity); }
       catch (error) {
         if (error instanceof ApiError && error.errorResponse.error === "billing_profile_sync_pending") {
           setCheckoutError(PROFILE_SYNC_PENDING);
@@ -53,14 +65,7 @@ export function AddCreditsForm({
       }
     }
   }
-  const minimum = Math.max(MIN_TOP_UP_CREDITS, offer?.minimum_credits ?? MIN_TOP_UP_CREDITS);
-  const maximum = Math.min(MAX_TOP_UP_CREDITS, offer?.maximum_credits ?? MAX_TOP_UP_CREDITS);
-  const unitMinor = offer?.unit_amount_minor ?? 100;
-  const quantityForBudget = (usd: number) => Math.floor((usd * 100) / unitMinor);
-  const initial = Math.min(maximum, Math.max(minimum, quantityForBudget(DEFAULT_TOP_UP_CREDITS)));
-  const [credits, setCredits] = useState(String(initial));
-  const amount = Number(credits);
-  const amountValid = topUpAmountSchema.safeParse(amount).success && amount >= minimum && amount <= maximum;
+
   return (
     <>
       <DialogHeader>
@@ -104,7 +109,7 @@ export function AddCreditsForm({
             id="topup-total"
             className="min-w-0 break-all type-body tabular-nums text-muted-foreground"
           >
-            {amountValid ? translateUi("{{quantity}} credits · Subtotal: {{amount}}", {
+            {amount !== null ? translateUi("{{quantity}} credits · Subtotal: {{amount}}", {
               quantity: formatNumber(amount),
               amount: formatUsd((amount * unitMinor) / 100),
             }) : "—"}
@@ -124,7 +129,7 @@ export function AddCreditsForm({
         <Button variant="outline" onClick={onCancel}>{translateUi("Cancel")}</Button>
         <Button
           variant="primary"
-          disabled={!purchaseAvailable || !amountValid || busy || editor.query.isLoading}
+          disabled={amount === null || checkoutBlocked}
           isLoading={busy}
           onClick={() => void submit()}
         >
