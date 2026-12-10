@@ -456,7 +456,7 @@ class CacheWarmTests(unittest.TestCase):
         reader = self.raw_aes["jobs"]["inventory"]
         writer = self.warm["jobs"]["raw-aes-kms"]
         self.assertTrue(writer["continue-on-error"])
-        self.assertEqual(writer["timeout-minutes"], 65)
+        self.assertEqual(writer["timeout-minutes"], 75)
         for workflow, job, command, jobs in (
             (self.warm, writer, "python3 .github/scripts/ci_resources.py raw-aes-kms python3 scripts/raw-aes/check.py kms", 2),
             (self.raw_aes, reader, "python3 scripts/raw-aes/check.py all", 1),
