@@ -138,14 +138,17 @@ for (const recovery of ["retry note", "take over returning"] as const) {
     await expect.poll(() => commands).toEqual([{ type: "take_control" }]);
     await expect(canvas).toHaveAttribute("tabindex", "-1");
     await canvas.click();
-    await page.keyboard.press("x");
+    await page.keyboard.press("Control+l");
     expect(inputs).toEqual([]);
     replacement.send(ownerState);
     await expect(canvas).toHaveAttribute("tabindex", "0");
     await expect(page.getByRole("alert")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Reconnect" })).toHaveCount(0);
+    await page.keyboard.type("https://example.test/ticket");
+    await page.keyboard.press("Enter");
     await canvas.click();
     await expect.poll(() => inputs.filter(({ tool }) => tool === "click").length).toBe(1);
+    expect(inputs.filter(({ tool }) => tool !== "move_cursor").map(({ tool }) => tool)).toEqual(["click"]);
     expect(sockets).toHaveLength(connectionCount + 1);
 
     await replacement.close({ code: 1008, reason: "Desktop disconnected. Reconnect to continue." });

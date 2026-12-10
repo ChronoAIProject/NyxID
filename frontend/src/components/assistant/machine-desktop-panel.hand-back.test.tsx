@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MachineDesktopPanel } from "./machine-desktop-panel";
 
@@ -218,4 +218,39 @@ it.each(["close", "error"] as const)("keeps the Reconnect overlay after a socket
     expect(screen.getByRole("alert")).toHaveTextContent(message);
     expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
   }
+});
+
+it("drops the address and Enter following a shortcut pressed before takeover confirmation after refresh", async () => {
+  const first = await setup();
+  await handBack();
+  first.message({ type: "state", controller: "agent", controls: false });
+  cleanup();
+
+  render(<MachineDesktopPanel nodeId="node" initialContextId="context" />);
+  const socket = Socket.instances[1]!;
+  await connect(socket);
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  const canvas = screen.getByLabelText(/Machine screen/);
+  canvas.focus();
+  const press = (key: string, ctrlKey = false) => fireEvent.keyDown(document.activeElement!, { key, ctrlKey });
+  press("l", true);
+  expect(inputs(socket)).toHaveLength(0);
+  socket.message({ type: "state", controller: "owner", controls: true });
+  act(() => vi.advanceTimersByTime(500));
+  const address = "https://example.test/ticket";
+  for (const key of address) press(key);
+  press("Enter");
+  expect(inputs(socket)).toHaveLength(0);
+
+  canvas.focus();
+  press("l", true);
+  socket.message({ type: "state", controller: "owner", controls: true });
+  for (const key of address) press(key);
+  press("Enter");
+  const payloads = inputs(socket).map(([frame]) => JSON.parse(new TextDecoder().decode(frame.slice(30))));
+  expect(payloads).toEqual([
+    { tool: "hotkey", arguments: { keys: ["CTRL", "L"] } },
+    ...Array.from(address, text => ({ tool: "type_text", arguments: { text } })),
+    { tool: "press_key", arguments: { key: "ENTER" } },
+  ]);
 });
