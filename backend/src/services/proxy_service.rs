@@ -557,7 +557,9 @@ pub(crate) fn build_effective_outbound_headers(
     extra_outbound_headers: &[(String, String)],
 ) -> SecretHeaders {
     let mut outbound_headers = outbound_headers.into();
-    if let Some(ref user_agent) = target.service.custom_user_agent {
+    if let Some(ref user_agent) = target.service.custom_user_agent
+        && reqwest::header::HeaderValue::from_str(user_agent).is_ok()
+    {
         outbound_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("user-agent"));
         outbound_headers.push(("user-agent".to_string(), user_agent.clone()));
     } else if !outbound_headers
@@ -9323,6 +9325,51 @@ mod tests {
             captured.user_agent.as_deref(),
             Some("NyxID-Proxy/1.0"),
             "custom_user_agent should replace the client's User-Agent"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn forward_request_falls_back_when_legacy_custom_user_agent_is_non_ascii() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let app = Router::new()
+            .route("/api/v1/test", post(capture_request))
+            .with_state(sender);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve test app");
+        });
+
+        let mut target = make_proxy_target(format!("http://{addr}"));
+        target.service.custom_user_agent = Some("LegacyApp/1.0 (café)".to_string());
+
+        let response = forward_request(
+            &Client::new(),
+            &target,
+            reqwest::Method::POST,
+            "api/v1/test",
+            None,
+            reqwest::header::HeaderMap::new(),
+            ProxyBody::Buffered(Some(Bytes::from_static(b"{}"))),
+            vec![],
+            vec![],
+            None,
+            &empty_token_cache(),
+            &empty_response_cache(),
+        )
+        .await
+        .expect("legacy non-ASCII custom_user_agent must not fail with 500");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let captured = receiver.recv().await.expect("captured request");
+        assert_eq!(
+            captured.user_agent.as_deref(),
+            Some(DEFAULT_PROXY_USER_AGENT)
         );
 
         server.abort();

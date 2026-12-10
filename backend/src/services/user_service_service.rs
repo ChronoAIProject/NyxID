@@ -1327,6 +1327,28 @@ pub async fn set_source_app_id(
     Ok(())
 }
 
+/// Validate a `custom_user_agent` update value. Empty/whitespace-only clears
+/// the override (`Ok(None)`); non-empty values must fit in 256 bytes and be
+/// valid HTTP header values (visible ASCII + space/HTAB, no controls or
+/// non-ASCII) so outbound requests succeed under `http` 1.6+.
+pub(crate) fn validate_custom_user_agent_update(ua: &str) -> AppResult<Option<&str>> {
+    let trimmed = ua.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 256 {
+        return Err(AppError::ValidationError(
+            "custom_user_agent must not exceed 256 characters".to_string(),
+        ));
+    }
+    if reqwest::header::HeaderValue::from_str(trimmed).is_err() {
+        return Err(AppError::ValidationError(
+            "custom_user_agent must contain only visible ASCII characters (no control or non-ASCII characters)".to_string(),
+        ));
+    }
+    Ok(Some(trimmed))
+}
+
 /// Update service config (auth method, node routing, identity propagation, etc.).
 ///
 /// `user_id` is the *effective owner* of the service (caller for personal,
@@ -1749,21 +1771,13 @@ async fn prepare_service_update(
         set_doc.insert("delegation_token_scope", &id_config.delegation_token_scope);
     }
     if let Some(ua) = custom_user_agent {
-        let trimmed = ua.trim();
-        if trimmed.is_empty() {
-            set_doc.insert("custom_user_agent", bson::Bson::Null);
-        } else {
-            if trimmed.len() > 256 {
-                return Err(AppError::ValidationError(
-                    "custom_user_agent must not exceed 256 characters".to_string(),
-                ));
+        match validate_custom_user_agent_update(ua)? {
+            None => {
+                set_doc.insert("custom_user_agent", bson::Bson::Null);
             }
-            if trimmed.bytes().any(|b| b < 0x20 && b != b'\t') {
-                return Err(AppError::ValidationError(
-                    "custom_user_agent must not contain control characters".to_string(),
-                ));
+            Some(trimmed) => {
+                set_doc.insert("custom_user_agent", trimmed);
             }
-            set_doc.insert("custom_user_agent", trimmed);
         }
     }
 
@@ -2075,23 +2089,11 @@ pub async fn validate_update_inputs(
         normalize_identity_config(cfg)?;
     }
 
-    // Custom User-Agent: mirror the trim/length/control-char rules applied
+    // Custom User-Agent: mirror the trim/length/header-value rules applied
     // inside `update_user_service`. Empty (post-trim) is a "clear" and
     // always valid; non-empty has caps.
     if let Some(ua) = custom_user_agent {
-        let trimmed = ua.trim();
-        if !trimmed.is_empty() {
-            if trimmed.len() > 256 {
-                return Err(AppError::ValidationError(
-                    "custom_user_agent must not exceed 256 characters".to_string(),
-                ));
-            }
-            if trimmed.bytes().any(|b| b < 0x20 && b != b'\t') {
-                return Err(AppError::ValidationError(
-                    "custom_user_agent must not contain control characters".to_string(),
-                ));
-            }
-        }
+        validate_custom_user_agent_update(ua)?;
     }
 
     // default_request_headers: run the same reconcile + validate pipeline
@@ -4906,6 +4908,29 @@ mod tests {
                     .await
                     .unwrap()
                     .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn custom_user_agent_validation_rejects_non_ascii_and_del() {
+        assert_eq!(
+            validate_custom_user_agent_update("  NyxID-Client/1.0  ").unwrap(),
+            Some("NyxID-Client/1.0")
+        );
+        assert_eq!(validate_custom_user_agent_update("   ").unwrap(), None);
+        for invalid in [
+            "MyApp/1.0 (café)",
+            "MyApp/1.0\r\nX-Injected: 1",
+            "MyApp/1.0\x7f",
+            "MyApp/1.0\0",
+        ] {
+            assert!(
+                matches!(
+                    validate_custom_user_agent_update(invalid),
+                    Err(AppError::ValidationError(_))
+                ),
+                "expected ValidationError for {invalid:?}"
             );
         }
     }

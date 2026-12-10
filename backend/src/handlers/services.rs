@@ -1764,11 +1764,11 @@ async fn create_service_inner(
     if let Some(url) = asyncapi_spec_url.as_deref() {
         validate_optional_spec_url(url)?;
     }
-    if body
-        .custom_user_agent
-        .as_ref()
-        .is_some_and(|v| v.len() > 512 || v.chars().any(char::is_control))
-    {
+    if body.custom_user_agent.as_ref().is_some_and(|v| {
+        v.len() > 512
+            || v.chars().any(char::is_control)
+            || reqwest::header::HeaderValue::from_str(v).is_err()
+    }) {
         return Err(AppError::ValidationError(
             "Invalid custom_user_agent".into(),
         ));
@@ -3255,21 +3255,13 @@ pub(crate) async fn update_service_at_revision(
         set_doc.insert("introspection_client_ids", values);
     }
     if let Some(ref ua) = body.custom_user_agent {
-        let trimmed = ua.trim();
-        if trimmed.is_empty() {
-            set_doc.insert("custom_user_agent", bson::Bson::Null);
-        } else {
-            if trimmed.len() > 256 {
-                return Err(AppError::ValidationError(
-                    "custom_user_agent must not exceed 256 characters".to_string(),
-                ));
+        match crate::services::user_service_service::validate_custom_user_agent_update(ua)? {
+            None => {
+                set_doc.insert("custom_user_agent", bson::Bson::Null);
             }
-            if trimmed.bytes().any(|b| b < 0x20 && b != b'\t') {
-                return Err(AppError::ValidationError(
-                    "custom_user_agent must not contain control characters".to_string(),
-                ));
+            Some(trimmed) => {
+                set_doc.insert("custom_user_agent", trimmed);
             }
-            set_doc.insert("custom_user_agent", trimmed);
         }
     }
 

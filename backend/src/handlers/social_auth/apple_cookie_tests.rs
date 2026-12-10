@@ -69,7 +69,7 @@ async fn trusted_local_apple_post_creates_only_the_initiating_hosts_session() {
         state.config.apple_client_id = Some("synthetic.apple.client".into());
         state.config.apple_team_id = Some("SYNTHETIC_TEAM".into());
         state.config.apple_key_id = Some("SYNTHETIC_KEY".into());
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let key_file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(key_file.path(), key.serialize_pem()).unwrap();
         state.config.apple_private_key_path = Some(key_file.path().to_str().unwrap().into());
