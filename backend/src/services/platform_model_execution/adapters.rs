@@ -645,10 +645,26 @@ pub(super) fn evidence(native: Native, usage: &Value) -> AppResult<Evidence> {
             total: Some(n(usage, "total_tokens")?),
             ..Default::default()
         }
-    } else {
-        model_usage::parse_usage(native.family(), usage)?
-    };
-    if native == Native::Gemini {
+    } else if native == Native::Gemini {
+        let mut e =
+            model_usage::parse_usage(native.family(), usage).map_err(|_| invalid_response())?;
+        // ProtoJSON omits zero scalars. Prompt and total anchor the final
+        // snapshot, and cached tokens are a subset of prompt tokens.
+        let prompt = e.input.ok_or_else(invalid_response)?;
+        let total = e.total.ok_or_else(invalid_response)?;
+        let candidates = *e.output.get_or_insert(0);
+        let thoughts = *e.reasoning.get_or_insert(0);
+        let tool = *e.tool_input.get_or_insert(0);
+        let cached = *e.cache_read.get_or_insert(0);
+        if cached > prompt
+            || prompt
+                .checked_add(candidates)
+                .and_then(|n| n.checked_add(thoughts))
+                .and_then(|n| n.checked_add(tool))
+                != Some(total)
+        {
+            return Err(invalid_response());
+        }
         // parse_usage already proved each supplied modality array sums exactly
         // to its aggregate. A complete all-text partition proves image zero;
         // an absent array still supplies no such evidence.
@@ -658,15 +674,13 @@ pub(super) fn evidence(native: Native, usage: &Value) -> AppResult<Evidence> {
         if usage.get("cacheTokensDetails").is_some() && e.cached_image.is_none() {
             e.cached_image = Some(0);
         }
-    }
-    // Missing priced counters stay unknown. Only costs impossible for this
-    // stateless request subset may be established as zero without a counter.
-    // No adapter accepts cache-creation directives or server-hosted tools.
+        e
+    } else {
+        model_usage::parse_usage(native.family(), usage)?
+    };
+    // No adapter accepts cache-creation directives.
     if e.cache_write.is_none() {
         e.cache_write = Some(0);
-    }
-    if native == Native::Gemini && e.tool_input.is_none() {
-        e.tool_input = Some(0);
     }
     e.requests = Some(1);
     Ok(e)

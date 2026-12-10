@@ -760,13 +760,14 @@ pub(crate) async fn consume(
         decoder.finish(clean, &ctx.request_id)
     } else if result.is_ok() {
         (|| {
-            let body: Value = if certification::family_contract(&plan.tariff.tariff().contract) {
+            let family_contract = certification::family_contract(&plan.tariff.tariff().contract);
+            let body: Value = if family_contract {
                 contract_usage::parse(&buffer)?
             } else {
                 serde_json::from_slice(&buffer).map_err(|_| adapters::invalid_response())?
             };
-            if certification::family_contract(&plan.tariff.tariff().contract) {
-                contract_usage::final_response(native, &body)?;
+            if native == adapters::Native::Gemini || family_contract {
+                contract_usage::final_response(native, &body, family_contract)?;
             }
             let usage = if native == adapters::Native::Gemini {
                 &body["usageMetadata"]
