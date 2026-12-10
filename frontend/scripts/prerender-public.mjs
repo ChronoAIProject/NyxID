@@ -73,6 +73,21 @@ for (const page of publicationInventory) {
   )
     throw new Error(`Invalid locales: ${page.route}`);
 }
+function replaceAppRoot(template, replacement) {
+  const startMarker = "<!--nyxid-app-root:start-->";
+  const endMarker = "<!--nyxid-app-root:end-->";
+  const start = template.indexOf(startMarker);
+  const end = template.indexOf(endMarker);
+  if (
+    start < 0 || end < start + startMarker.length ||
+    start !== template.lastIndexOf(startMarker) ||
+    end !== template.lastIndexOf(endMarker)
+  ) {
+    throw new Error("Expected one ordered pair of application root markers in the built HTML");
+  }
+  return template.slice(0, start) + replacement + template.slice(end + endMarker.length);
+}
+
 let template = await fs.readFile(path.join(dist, "index.html"), "utf8");
 // The private SPA shell is a separate, deliberately non-indexable artifact.
 await fs.writeFile(
@@ -104,16 +119,16 @@ for (const route of paths) {
   const { html, meta } = await renderPage(route, readDoc);
   const revision = hash(semanticMarkdown(html, meta, "", PUBLIC_ORIGIN));
   const file = `__public/${hash(route).slice(0, 20)}.html`;
-  const pageHtml = template
+  const pageTemplate = template
     .replace(
       '<html lang="en"',
       `<html lang="${meta.locale === "zh" ? "zh-CN" : "en"}"`,
     )
-    .replace("</head>", stylesheetHead(meta) + metadataHead(meta, origin) + "</head>")
-    .replace(
-      '<div id="root"></div>',
-      `<div id="root" data-public-render="v1" data-website-config="${encodeURIComponent(websiteConfiguration)}">${html}</div>`,
-    );
+    .replace("</head>", stylesheetHead(meta) + metadataHead(meta, origin) + "</head>");
+  const pageHtml = replaceAppRoot(
+    pageTemplate,
+    `<div id="root" data-public-render="v1" data-website-config="${encodeURIComponent(websiteConfiguration)}">${html}</div>`,
+  );
   await fs.mkdir(path.dirname(path.join(dist, file)), { recursive: true });
   await fs.writeFile(path.join(dist, file), pageHtml);
   const mdPath = markdownPath(route, meta.locale);

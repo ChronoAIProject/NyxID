@@ -22,6 +22,10 @@ At startup the frontend uses, in order:
 3. The first supported browser language preference.
 4. English.
 
+The emergency startup shell shows English, Simplified Chinese, and Traditional
+Chinese together because language preference resolution may never run. Each
+variant declares its language in the HTML. [Frontend startup shell](DEPLOYMENT.md#building-images)
+
 Chinese locale tags resolve by script. Explicit `Hans` selects Simplified Chinese
 and `Hant` selects Traditional Chinese. Regional defaults include CN/SG as
 Simplified and TW/HK/MO as Traditional. English variants resolve to `en`.

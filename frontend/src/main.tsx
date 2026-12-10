@@ -11,6 +11,7 @@ function bootFailed(error: unknown) {
     "[public-boot] Entry unavailable",
     error instanceof Error ? error.name : "error",
   );
+  if (document.getElementById("nyxid-boot-shell")) return;
   // Preserve any readable static body. A capped recovery failure remains actionable.
   const notice = document.createElement("div");
   notice.setAttribute("role", "alert");

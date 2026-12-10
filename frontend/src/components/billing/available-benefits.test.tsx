@@ -359,3 +359,19 @@ it.each([
     await act(() => appI18n.changeLanguage("en"));
   }
 });
+
+it.each([
+  ["en", "Expired, awaiting cleanup", "Prepaid"],
+  ["zh-CN", "已过期，待清理", "预付费"],
+  ["zh-TW", "已過期，待清理", "預付費"],
+])("shows the grant cleanup label and wallet plan in %s", async (language, cleanup, plan) => {
+  try {
+    await appI18n.changeLanguage(language);
+    mount();
+    await visit("details");
+    expect(await screen.findByText(cleanup, { selector: "dt" })).toBeVisible();
+    expect(screen.getByText(plan)).toBeVisible();
+  } finally {
+    await act(() => appI18n.changeLanguage("en"));
+  }
+});

@@ -260,6 +260,7 @@ async fn security_update(
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             transaction_result(
                 security_update_in_session(&db, filter.clone(), update.clone(), many, session)
@@ -344,6 +345,7 @@ pub async fn delete_one(
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             transaction_result(delete_in_session(&db, &user_id, &key_id, session).await)
         })

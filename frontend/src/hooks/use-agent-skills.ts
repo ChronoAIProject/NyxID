@@ -182,7 +182,7 @@ export function useAttachLatestSkill(agentId: string) {
     },
   });
 }
-/** Explicit per-pin test: reads the pinned version the way the agent does. */
+/** Reads a pinned package as the signed-in owner without verifying agent runtime access. */
 export function useAttachedSkillPreview(agentId: string, skillId: string) {
   const owner = useAuthStore((s) => s.user?.id);
   return useQuery({

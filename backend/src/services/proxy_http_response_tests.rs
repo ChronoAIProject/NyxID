@@ -134,7 +134,7 @@ async fn direct_stream_retains_oversized_usage_with_and_without_model_observatio
                 HttpResponseContext {
                     service_id: service_id.clone(),
                     path: "v1/responses".into(),
-                    nyxagent_admission: false,
+                    admission_origin: None,
                     model_request: request,
                     response_builder: Response::builder()
                         .status(status)
@@ -452,7 +452,7 @@ async fn setup_response_lifetime(end: SetupResponseEnd) {
                         HttpResponseContext {
                             service_id: service_id.clone(),
                             path: "v1/responses".into(),
-                            nyxagent_admission: false,
+                            admission_origin: None,
                             model_request: Some(request),
                             response_builder: Response::builder().status(200),
                             status: StatusCode::OK,

@@ -1054,9 +1054,28 @@ pub(crate) async fn configure_in_session(
         &agent,
     ))
     .await?;
-    if !super::org_service::resolve_owner_access(db, &prepared.actor, &prepared.node.user_id)
-        .await?
-        .can_write()
+    let node_fenced = db
+        .collection::<Document>(NODES)
+        .update_one(
+            doc! {
+                "_id": &prepared.node_id,
+                "user_id": &prepared.node.user_id,
+                "is_active": true,
+            },
+            doc! {"$inc": {"machine_authority_fence": 1_i64}},
+        )
+        .session(&mut *session)
+        .await?;
+    if node_fenced.matched_count != 1 {
+        return Err(refused());
+    }
+    if !super::org_membership_authority::fence_owner_write_in_session(
+        db,
+        session,
+        &prepared.actor,
+        &prepared.node.user_id,
+    )
+    .await?
     {
         return Err(refused());
     }
@@ -1268,6 +1287,7 @@ pub async fn configure(
     let db = db.clone();
     session
         .start_transaction()
+        .read_concern(mongodb::options::ReadConcern::snapshot())
         .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             let result = Box::pin(async {
@@ -1308,6 +1328,7 @@ pub(crate) async fn configure_human_context(
     let action = action.clone();
     session
         .start_transaction()
+        .read_concern(mongodb::options::ReadConcern::snapshot())
         .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             let result = Box::pin(async {

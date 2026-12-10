@@ -211,39 +211,65 @@ pub async fn put_for_actor(
         preparation::prepare_login(keys, record_id, owner, existing.as_ref(), input).await?;
     let intent = preparation::write_intent(actor, &login, id.is_some())?;
     let mut session = db.client().start_session().await?;
+    let db = db.clone();
+    let actor_id = actor_id.to_owned();
+    let owner = owner.to_owned();
+    let is_replace = id.is_some();
+    let replace_filter = if is_replace {
+        Some(secret_predicate(
+            existing_source.as_ref().ok_or_else(invalid)?,
+        ))
+    } else {
+        None
+    };
+    let stored = login.clone();
     session
         .start_transaction()
         .read_concern(mongodb::options::ReadConcern::snapshot())
         .write_concern(mongodb::options::WriteConcern::majority())
-        .await?;
-    let result: AppResult<()> = async {
-        super::erasure_admission::fence_in_session(db, actor_id, &mut session).await?;
-        if owner != actor_id {
-            super::erasure_admission::fence_in_session(db, owner, &mut session).await?;
-        }
-        if id.is_some() {
-            let result = db
-                .collection::<SavedLogin>(COLLECTION_NAME)
-                .replace_one(
-                    secret_predicate(existing_source.as_ref().ok_or_else(invalid)?),
-                    &login,
+        .and_run2(async move |session| {
+            let result: AppResult<()> = async {
+                super::erasure_admission::fence_in_session(&db, &actor_id, session).await?;
+                if owner != actor_id {
+                    super::erasure_admission::fence_in_session(&db, &owner, session).await?;
+                }
+                if !super::org_membership_authority::fence_owner_write_in_session(
+                    &db, session, &actor_id, &owner,
                 )
-                .session(&mut session)
+                .await?
+                {
+                    return Err(AppError::Forbidden(
+                        "Saved logins require owner or organization admin access".into(),
+                    ));
+                }
+                if let Some(filter) = replace_filter.as_ref() {
+                    let result = db
+                        .collection::<SavedLogin>(COLLECTION_NAME)
+                        .replace_one(filter.clone(), &stored)
+                        .session(&mut *session)
+                        .await?;
+                    if result.matched_count != 1 {
+                        return Err(AppError::NotFound("Saved login not found".into()));
+                    }
+                } else {
+                    db.collection::<SavedLogin>(COLLECTION_NAME)
+                        .insert_one(&stored)
+                        .session(&mut *session)
+                        .await?;
+                }
+                security_effect_service::enqueue_in_session(
+                    &db,
+                    session,
+                    std::slice::from_ref(&intent),
+                )
                 .await?;
-            if result.matched_count != 1 {
-                return Err(AppError::NotFound("Saved login not found".into()));
+                Ok(())
             }
-        } else {
-            db.collection::<SavedLogin>(COLLECTION_NAME)
-                .insert_one(&login)
-                .session(&mut session)
-                .await?;
-        }
-        security_effect_service::enqueue_in_session(db, &mut session, &[intent]).await?;
-        Ok(())
-    }
-    .await;
-    super::org_membership_authority::finish(session, result).await?;
+            .await;
+            super::api_key_mutation_service::transaction_result(result)
+        })
+        .await
+        .map_err(super::api_key_mutation_service::map_transaction_error)?;
     Ok(login)
 }
 
@@ -273,10 +299,12 @@ pub async fn delete_for_actor(db: &Database, actor: &AuditActor, id: &str) -> Ap
         })),
     )?;
     let db = db.clone();
+    let actor_id = actor.user_id.clone();
     let id = id.to_owned();
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
+        .read_concern(mongodb::options::ReadConcern::snapshot())
         .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             let result = Box::pin(async {
@@ -287,6 +315,18 @@ pub async fn delete_for_actor(db: &Database, actor: &AuditActor, id: &str) -> Ap
                     .await?;
                 if deleted.deleted_count != 1 {
                     return Err(AppError::NotFound("Saved login not found".into()));
+                }
+                if !super::org_membership_authority::fence_owner_write_in_session(
+                    &db,
+                    session,
+                    &actor_id,
+                    &login.user_id,
+                )
+                .await?
+                {
+                    return Err(AppError::Forbidden(
+                        "Saved logins require owner or organization admin access".into(),
+                    ));
                 }
                 Box::pin(super::machine_access_service::quarantine_login_in_session(
                     &db, &id, session,

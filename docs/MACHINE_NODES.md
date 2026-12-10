@@ -20,7 +20,9 @@ The Machines tab lists connected computers, VMs and containers. Each card shows 
 
 **Add a machine** opens on **This computer**. All three install methods start with all tools off. Personal and organization connections require at least one tool before you can generate a setup command. Enable **Commands**, **Files** or **Computer** when the task requires those permissions. The specialist assignment is optional. Reopening an issued setup shows the saved install method, name, capabilities and update preference as read-only fields.
 
-For a self-hosted machine, select **Browser** if the agent will visit websites. Choose **Automatic** or **Require separated workspaces and browsers** to require confirmed host support. **Explicit shared legacy access** requires acknowledging the shared OS user and workspace. Select **Create my setup command** and run the single-use command on the intended host within 15 minutes. When the node connects, use **Open machine settings** or **Review machine separation** in setup progress to open that machine.
+For a self-hosted machine, select **Browser** if the agent will visit websites. Choose **Automatic** or **Require separated workspaces and browsers** to require confirmed host support. **Explicit shared legacy access** requires acknowledging the shared OS user and workspace. Select **Create my setup command** and run the single-use command on the intended host before the setup window expires. When the node connects, use **Open machine settings** or **Review machine separation** in setup progress to open that machine.
+
+When NyxID has issued the command and the page cannot display it, the setup stays read-only and shows **Setup command unavailable**. If you did not save or run the command, select **Start a new setup** and review the owner and tools again. If you already ran it, watch setup progress for the connection. [Setup link recovery](#d13-nyxbot-sets-machines-up-it-must-be-a-breeze) describes the command lifetime and what a fresh review retains.
 
 ### What you can change after setup
 
@@ -561,7 +563,17 @@ owner opens, or on the machine itself, never in tool results or the transcript.
 **Mechanics:**
 - **Setup tokens.** Setup-link tokens reuse the node registration token
   machinery. They are single-use and short-lived, and carry the capabilities
-  and grant intent. Only hashes are stored.
+  and grant intent. Only hashes are stored. The issuance response is the only
+  source of the command. Setup metadata contains progress and reviewed choices.
+  The command's lifetime uses the time remaining in the setup's fifteen-minute
+  window, measured from setup creation. Registration enforces expiry. MongoDB
+  removes expired registration records and purges setup records asynchronously.
+- **Fresh setup recovery.** When a command was issued and is unavailable on the
+  page, **Start a new setup** opens a separate review with only the install
+  method carried forward. The rest of the form uses the new-setup defaults.
+  The next explicit submission creates a separate setup. An earlier unused
+  command remains valid until it expires, and any NyxBot watch stays attached
+  to its original setup.
 - **Pairing codes.** Pairing codes follow the device-code patterns already in
   the codebase: HMAC-stored codes, rate limits, expiry, and approve/deny racing
   atomically.
@@ -1162,7 +1174,18 @@ Measurements and reproduction commands are under
 - **Audit.** Every machine operation writes a metadata-only audit event
   (`machine_operation`) through the audit service: node ID, operation, tool,
   conversation, agent role, outcome, exit code, duration, byte counts and
-  whether a card was used.
+  whether a card was used. Authority and lifecycle mutations commit
+  metadata-only `security_effect_intents` in the same majority transaction as
+  the change: external Machine grant creation (API-key and OAuth consent) and
+  edits emit `machine_external_grant_changed` (`grant_id`, `revision`), owner
+  revocation emits `machine_external_grant_revoked`, and automatic invalidations
+  (API-key/OAuth/client/user invalidation, expired-grant replacement, and
+  source sweeps) emit `machine_external_grant_invalidated` with a system actor
+  (`user_id: None`) and `{grant_id, owner_user_id, revision, reason}`. Machine
+  update requests emit `machine_update_requested`, and owner update-policy
+  changes emit `machine_update_policy_changed` (`node_id`, `automatic`) only
+  when the current owner's stored `automatic` flag changes (pairing defaults,
+  no-op toggles, and previous-owner row archival emit no entry).
 - **Never logged or audited:** command text, arguments, environment values,
   file paths or contents, stdout/stderr, git URLs with credentials,
   credentials, screenshots or clipboard. The same applies to the node daemon's

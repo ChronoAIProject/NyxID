@@ -480,6 +480,13 @@ The frontend nginx config (`frontend/nginx.conf.template`) handles:
 - Gzip compression and cache headers for hashed assets
 - Response-specific enforcing CSP and complete security headers on every location
 
+The private SPA document shows a static loading status and **Retry** link inside
+the React root before JavaScript executes. The shell stays available until the
+first React commit, including when the entry module cannot load. **Retry** makes
+a normal document request for the current path and query and drops the fragment.
+The link leaves the existing automatic asset-recovery guard in place. Public
+prerendering replaces the whole root with its hydration content. [Startup languages](MULTILINGUAL.md#choosing-a-language)
+
 See [Production browser policy](BROWSER_SECURITY_POLICY.md) for the resource
 inventory, validated `NYXID_PUBLIC_ORIGIN`/`NYXID_BROWSER_CONNECT_ORIGINS`, HSTS
 boundary, credential routing, access-log redaction and production browser tests.
@@ -1336,7 +1343,7 @@ readinessProbe:
 
 ### Private worker metrics
 
-The backend serves the five worker observations on a dedicated listener when
+The backend serves the five worker observations and NyxAgent capacity counters on a dedicated listener when
 `METRICS_BIND_ADDR` is set. Unset starts no listener and reserves no metrics port;
 explicit empty/malformed values and bind failures abort startup. Use
 `127.0.0.1:9091` for local inspection, with a distinct port for each backend on

@@ -460,9 +460,10 @@ admin account, role, group, and invite changes, service-account management and
 credential grants, Agent Key credential bindings, organization membership
 and invitation changes, OAuth broker binding/consent revocations, machine
 capability/context-mode configuration, saved-login creation/replacement/deletion,
-external Machine grant creation/edit/revocation, machine settings, pairing
-decisions and update requests, Telegram platform-binding
-review/denial/revocation, node lifecycle changes (registration-token creation,
+external Machine grant creation (API-key and OAuth consent), edit, manual
+revocation and automatic invalidation, machine settings, pairing decisions,
+update-policy changes and update requests, Telegram/personal-manager
+platform-binding review/denial/confirmation/revocation/unlinking, node lifecycle changes (registration-token creation,
 auth-token rotation, owner/admin/NyxBot node deletion, admin disconnect clearing
 a live owner record, ownership transfer, pending-credential
 creation/cancellation, service-binding creation/priority update/deletion, and

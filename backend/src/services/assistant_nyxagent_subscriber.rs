@@ -1412,20 +1412,32 @@ async fn recover_window(
             tokio::time::sleep(Duration::from_millis(350)).await;
         }
         retry = true;
+        let mut capacity_retry = false;
         if tokio::time::Instant::now() >= deadline {
             return Err(unknown());
         }
+        let retrying_refusal = refusal
+            .as_ref()
+            .is_some_and(|saved| saved.retry_at.is_some());
         if let Some(saved) = refusal.take() {
             *image_unsupported = saved.code == "image_input_unsupported";
-            let error = post_refusal(saved.status, &saved.code, None);
+            let mut error = post_refusal(saved.status, &saved.code, None);
             if let Some(at) = saved.retry_at {
-                tokio::time::sleep(
-                    (at.min(capacity_deadline) - Utc::now())
-                        .to_std()
-                        .unwrap_or_default(),
-                )
-                .await;
+                state
+                    .jobs
+                    .capacity
+                    .for_turn(active.origin)
+                    .backoff(
+                        saved.status == 503 && saved.code == "capacity_exceeded",
+                        tokio::time::sleep(
+                            (at.min(capacity_deadline) - Utc::now())
+                                .to_std()
+                                .unwrap_or_default(),
+                        ),
+                    )
+                    .await;
                 if Utc::now() >= capacity_deadline {
+                    error.capacity_exhausted = true;
                     return Err(error);
                 }
                 let mut filter = engine::WorkerFence::matching(row, doc! {"active_turn.stop_requested":false,
@@ -1457,6 +1469,7 @@ async fn recover_window(
                     return Err(unknown());
                 }
                 fresh_post = true;
+                capacity_retry = saved.status == 503 && saved.code == "capacity_exceeded";
             } else if matches!(error.code, "turn_timeout" | "tool_budget_exhausted") {
                 let session_id = input.body["conversation"].as_str().map(str::to_owned);
                 if session_id.is_some()
@@ -1503,7 +1516,9 @@ async fn recover_window(
             if Utc::now()
                 >= source_expiry.map_or(capacity_deadline, |expiry| capacity_deadline.min(expiry))
             {
-                return Err(TurnError::internal("capacity_exceeded", "capacity"));
+                let mut error = TurnError::internal("capacity_exceeded", "capacity");
+                error.capacity_exhausted = retrying_refusal;
+                return Err(error);
             }
             let bounds = stream_bounds();
             if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
@@ -1515,23 +1530,20 @@ async fn recover_window(
                 bounds.first_byte,
                 bounds.no_progress,
             );
+            let post = request(
+                state,
+                egress,
+                authority,
+                credential,
+                "POST",
+                "v1/responses",
+                Some(input.body.clone()),
+                Some(&key),
+                destination(),
+                policy,
+            );
             let response = first_byte
-                .wait(
-                    &state.db,
-                    row,
-                    request(
-                        state,
-                        egress,
-                        authority,
-                        credential,
-                        "POST",
-                        "v1/responses",
-                        Some(input.body.clone()),
-                        Some(&key),
-                        destination(),
-                        policy,
-                    ),
-                )
+                .wait(&state.db, row, CAPACITY_RETRY.scope(capacity_retry, post))
                 .await?
                 .ok();
             if let Some(rejected) = response.as_ref().filter(|response| {

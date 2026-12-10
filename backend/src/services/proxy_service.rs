@@ -5156,7 +5156,10 @@ async fn forward_request_with_egress_guard_inner(
         ForwardRequestError::PreDispatchRejected(failure.into())
     })?;
     let clients = target.http_clients(&url, method.as_str(), path, false).map_err(ForwardRequestError::PreDispatchRejected)?;
-    let client = if fixed_upload || dispatch_guard.is_some_and(|guard| guard.requires_single_attempt()) {
+    let capacity_retry = target.service.slug == super::assistant_nyxagent::SERVICE_SLUG
+        && method == reqwest::Method::POST && path == "v1/responses"
+        && super::assistant_nyxagent_runtime::CAPACITY_RETRY.try_with(|retry| *retry).unwrap_or(false);
+    let client = if capacity_retry || fixed_upload || dispatch_guard.is_some_and(|guard| guard.requires_single_attempt()) {
         clients.single_attempt()?
     } else if super::credential_verification::checking() {
         clients.verification()?
