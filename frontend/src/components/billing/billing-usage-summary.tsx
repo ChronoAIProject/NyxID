@@ -14,6 +14,8 @@ export function BillingUsageSummary({ rows, compact = false }: { rows: BillingUs
     "allowance_credits_micros",
   ]);
   const tokenTotal = metrics.get("tokens");
+  const images = metrics.get("images");
+  const bytes = metrics.get("bytes");
   if (compact) return <Card data-usage-summary="compact" className="flex flex-wrap gap-6 p-4">
     <div><h3 className="type-secondary text-muted-foreground">{t(BILLING_FIELD_LABELS.spend)}</h3><p className="type-card-title tabular-nums">{estimated.text} {t("credits")}</p><p className="type-secondary text-text-tertiary">{t(BILLING_FIELD_LABELS.estimatedUsageCost)}{estimated.partial && t(" · lower bound, {{unknown}} {{value}} unpriced", { unknown: estimated.unknown, value: estimated.unknown === 1 ? t("record") : t("records") })}</p></div>
     <div><h3 className="type-secondary text-muted-foreground">{t(BILLING_FIELD_LABELS.coveredByBenefits)}</h3><p className="type-card-title tabular-nums">{covered.text}</p></div>
@@ -58,8 +60,9 @@ export function BillingUsageSummary({ rows, compact = false }: { rows: BillingUs
           <div>
             <dt>{t("Images · Data")}</dt>
             <dd>
-              {number(metrics.get("images") ?? 0)} ·{" "}
-              {number(metrics.get("bytes") ?? 0)}{t(" bytes")}</dd>
+              {images === undefined ? t("Not metered") : number(images)} ·{" "}
+              {bytes === undefined ? t("Not metered") : `${number(bytes)}${t(" bytes")}`}
+            </dd>
           </div>
         </dl>
       </div>
