@@ -47,16 +47,26 @@ export function BillingFundingChart({ rows }: { rows: BillingUsageRow[] }) {
     estimated.unknown,
     ...values.map((lane) => lane.display.unknown),
   );
-  const hasKnownFunding = totalKnown > 0n;
-  const barLabel = hasKnownFunding
-    ? values
-        .filter((lane) => lane.known.sum > 0n)
+  const hasFundingShares = totalKnown > 0n;
+  const describedLanes = values.filter((lane) =>
+    hasFundingShares
+      ? lane.known.sum > 0n
+      : totalKnown === 0n && lane.known.unknown < rows.length,
+  );
+  const barLabel = describedLanes.length > 0
+    ? describedLanes
         .map((lane) =>
-          t("{{label}}: {{amount}} credits ({{percent}}%)", {
-            label: lane.label,
-            amount: lane.display.text,
-            percent: percentage(lane.known.sum, totalKnown),
-          }),
+          hasFundingShares
+            ? t("{{label}}: {{amount}} credits ({{percent}}%)", {
+                label: lane.label,
+                amount: lane.display.text,
+                percent: percentage(lane.known.sum, totalKnown),
+              })
+            : t("{{label}}: {{value}} {{unit}}", {
+                label: lane.label,
+                value: lane.display.text,
+                unit: t("credits"),
+              }),
         )
         .join(", ")
     : t("No known funding values for this period");
@@ -73,7 +83,7 @@ export function BillingFundingChart({ rows }: { rows: BillingUsageRow[] }) {
         </strong>
       </header>
       <div
-        className={`funding-track${hasKnownFunding ? "" : " funding-track-empty"}`}
+        className={`funding-track${hasFundingShares ? "" : " funding-track-empty"}`}
         role="img"
         aria-label={t("{{value}}: {{barLabel}}", { value: incomplete > 0 ? t("Known funding") : t(BILLING_FIELD_LABELS.funding), barLabel: barLabel })}
       >
