@@ -147,7 +147,8 @@ an explicit empty machine-login selection when the prior selection was inherited
 the UI states this before the request and points to the machine login editor after
 approval. Healthy separated access places the fully warned legacy switch behind
 an advanced disclosure; missing selection and unavailable support keep recovery
-visible. Mode changes still require the owner card.
+visible. Mode changes still require the owner card, including in Full access; a
+closed request can be retried while selection is still required.
 
 Capability saves parse and cache the server's returned machine options and reset
 the form to the accepted revision and values. A blocked draft names its machine
@@ -391,6 +392,16 @@ model knows when to use them. Names:
 - **Environment hygiene.**
   - Child processes get a clean environment: an allowlist (PATH, HOME, USER,
     LANG/LC_*, TERM=dumb, SHELL, TMPDIR) plus request-provided `env`, bounded.
+  - Request-provided `env` values of at least 8 UTF-8 bytes (and their common
+    encodings: base64, base64url, hex, percent-encoding) are scrubbed only from
+    the output of the job that declared them (live streaming, foreground
+    summaries and retained/paginated reads) within a bounded aggregate per-job
+    scrub registry; values under 8 bytes are not registered, and request `env`
+    values never enter the process-wide session redactor.
+  - Process-wide session redaction covers node-injected credentials across all
+    machine outputs — saved-login values of any non-empty length (including
+    6-digit TOTP codes) and job-bound service gateway tokens — plus owner
+    desktop input of at least 8 UTF-8 bytes.
   - They never inherit NyxID or node secrets: tokens, signing secret, keychain
     or credential-store paths, `NYXID_*` variables.
   - File tools refuse the node's own config/credential directories even inside
@@ -584,8 +595,22 @@ calls, and revoking a connection works immediately.
 - **Forwarding.** Requests to `$NYXID_GATEWAY_URL/s/{slug}/{path}` are forwarded
   over the node's WebSocket as a node-signed "machine service call" and
   streamed back. Streaming responses and large downloads are streamed, not
-  buffered. `Content-Encoding` and `Content-Length` are forwarded together on
-  both relay hops; compressed SDK and git responses keep their original bytes.
+  buffered. Both relay hops share `nyxid-machine`'s end-to-end response-header
+  allowlist (`content-type`, `content-encoding`, `content-length`,
+  `content-language`, `content-disposition`, `cache-control`, `etag`,
+  `last-modified`, `expires`, `vary`, `accept-ranges`, `content-range`,
+  `retry-after`, `location`, `operation-location`, `content-location`), keeping
+  `Content-Encoding` and `Content-Length` together on compressed SDK and git
+  responses while dropping hop-by-hop, credential-bearing (`set-cookie`,
+  `www-authenticate`, `proxy-authenticate`), CORS and `link` headers. Bodyless
+  responses (`304`, `204`, `1xx`, `HEAD`) complete with an empty body
+  (`204`/`1xx` omit `Content-Length`). On the server hop, `Location`,
+  `Operation-Location` and `Content-Location` resolve against the service base
+  URL and rewrite same-service targets into gateway coordinates
+  (`/s/{slug}/...` or `/git/{host}/...`), dropping values outside the base path
+  or carrying userinfo or injected credentials; cross-origin `Location` is
+  forwarded verbatim only on 3xx redirects to explicit-scheme, non-loopback,
+  non-metadata targets without userinfo or credentials.
 - **Server-side execution.** NyxID runs the call through the existing proxy
   pipeline (`execute_proxy`) with the identity and authority of the chat key
   whose machine operation started that job: NyxBot's services, or the
@@ -706,7 +731,25 @@ logging to a website and then hand back the control to nyxbot".
   - Agent actions and observations use cua MCP. The human live view uses
     in-process X11 capture on Linux and ScreenCaptureKit on macOS (the same
     Screen Recording permission). Linux owner input uses a separate XTest
-    connection; macOS uses a separate human cua session.
+    connection; macOS uses a separate human cua session. Linux owner `drag`
+    input moves to the start point, guards against Chromium's 500 ms X11
+    double-click window (waiting only the remainder of 550 ms in bounded
+    authority-checked slices if the immediately preceding press on the same
+    button was within 16 px so `dragstart` is not suppressed as `detail=2`),
+    presses, sends paced interpolated pointer motions across the path with two
+    target settle motions (≥60 ms each) and a pre-release dwell (≥80 ms; active
+    drag pacing bounded to 380–500 ms so Chromium's X11 drag-and-drop loop
+    completes `dragenter`/`dragover`/`drop` even under CPU pressure without
+    stalling input), and releases the held button even if controller authority
+    changes or a stop cancels the drag mid-flight. Owner `click` frames treat
+    `count` (clamped `1..=3`) as the number of clicks to emit (matching cua);
+    interactive web and mobile viewers send one `count: 1` frame per physical
+    press or tap so single, double and triple clicks emit exact press counts.
+    Owner keyboard input (`type_text`, `press_key`, `hotkey`) following a
+    `hotkey` waits only the remaining fraction of an 80 ms authority-checked
+    settle window (incidental `move_cursor` and `scroll` do not cancel it) so
+    focus-changing shortcuts such as `Ctrl+L` complete Chromium's renderer IPC
+    and omnibox focus transition before the first typed character arrives.
   - Capture runs at 30 Hz with changed 64-pixel tile detection, merging dirty
     tiles into a JPEG rectangle. Idle screens send no frames. Each rectangle
     identifies its base sequence; missed frames request a fresh complete frame.
@@ -729,7 +772,11 @@ logging to a website and then hand back the control to nyxbot".
     At most once per browser animation frame, it copies the latest composite
     to the visible canvas and draws the current agent cursor. It resizes the
     visible canvas only when the frame dimensions change and cancels pending
-    presentation when the viewer closes or switches sessions.
+    presentation when the viewer closes or switches sessions. While the owner
+    is in control, the canvas sets `touch-action: none` (and `user-select: none`)
+    with guarded pointer capture so touch drags become one `drag` frame without
+    the browser cancelling the pointer for scrolling; view-only mode and
+    surrounding page elements retain normal touch scrolling.
   - Cross-replica: follow the existing browser SSH terminal (`/ssh/{id}/terminal`)
     and node dispatch patterns, so the browser and the node can be on different
     replicas.
@@ -1102,8 +1149,10 @@ Measurements and reproduction commands are under
   Containers hiding required facts explicitly report sandbox=false and
   `separated_browser_sandbox_unobservable_in_container`: use supported native
   Linux or a separate machine container/VM per agent, without adding capabilities.
-  `node_custody_unverified` directs the owner to repair protected storage and
-  rerun the probe. Explicit shared legacy requires the complete warning and
+  `node_custody_unverified` identifies the failing check and role without
+  exposing secret paths or values and directs the owner to inspect
+  `nyxid node machine status`, repair protected storage and rerun the probe.
+  Explicit shared legacy requires the complete warning and
   owner consent. Missing intent or evidence surfaces
   `selection_required` in the API, settings and NyxBot result/watch; it grants
   nothing and directs the owner to Assistant → Machines. Changing a feature flag
@@ -1198,7 +1247,7 @@ This document describes what shipped. Also update:
   - frontend (Add a machine flow, node details, grants picker);
   - container image build (CI).
 - **Existing tests.** The backend, CLI and frontend suites stay green. Run
-  `cargo fmt`, `clippy -D warnings` (CI uses Rust 1.98.1), the frontend lint,
+  `cargo fmt`, `clippy -D warnings` (CI uses Rust 1.100.1), the frontend lint,
   tests and build, and `npm run build:wizard` if wizard sources change.
 
 - **Performance (D17).** The measurements are reported and meet the stated
@@ -1293,9 +1342,9 @@ Shared checks and performance thresholds are unchanged.
 | Owner commands, jobs, files, git, services and attachments | Production CLI through real loopback WS; command cancellation/output tests, anchored file operations, job-token reconnect/expiry tests, real smart-HTTP clone/fetch/pull/push plus service proxy fixture; screenshot attachment ownership/magic/turn limits and container file transfers. |
 | Specialist grant and guest exclusion | `machine_specialist_permission_is_explicit_durable_and_revocable`, `machine_authority_owner_guest_org_membership_offline_and_capabilities`, MCP discovery/call authority matrix and live specialist gateway scope. |
 | Computer use and recovery | Production-image test verifies page text and indexed clicks through AT-SPI, warm cua actions, four driver crash/restart cycles without capability loss, and namespace-sandboxed renderers without the unsupported-flag infobar. |
-| Secure and developer browser paths | Extension tests cover stable refs, frame identity, bounded/paginated 500-row snapshots, protected-field refusal and deterministic CRX freshness. Container tests verify trusted popup/tab/file-chooser activation, overlay refusal, secure and dev cross-origin forms, dev CDP/console/network/attachments, local-file and secure-profile denial, and saved-login refusal in the dev browser. |
+| Secure and developer browser paths | Extension tests cover stable refs, frame identity, bounded/paginated 500-row snapshots, protected-field refusal and deterministic CRX freshness. Container tests verify Pan-CJK and color emoji font coverage and headless Chromium rendering, trusted popup/tab/file-chooser activation, overlay refusal, secure and dev cross-origin forms, dev CDP/console/network/attachments, local-file and secure-profile denial, and saved-login refusal in the dev browser. |
 | Automatic continuation and Stop | Backend tests exercise both upstream limits on the same bound session, 40-call windows with changed arguments/results, identical-sequence termination, text-only progress, atomic digest updates without raw data, retained context and diagnostic codes; quiet-stream Stop interrupts without waiting for a chunk. Container tests cancel a 30-second cua call, foreground command and gateway stream, fence late calls and prove the next turn works. |
-| Owner takeover and hand-back | Durable controller race/recovery tests, exact revision fencing, owner takeover shell/file/computer lockout and wake note, browser WS authorization, cross-replica relay; frontend display-switcher tests, independent controller state and legacy row migration, mutual X11 authentication denial, both display streams and real container input/hand-back tests. |
+| Owner takeover and hand-back | Durable controller race/recovery tests, exact revision fencing, owner takeover shell/file/computer lockout and wake note, browser WS authorization, cross-replica relay; frontend display-switcher tests, independent controller state and legacy row migration, mutual X11 authentication denial, both display streams and real container input, HTML5 drag-and-drop and hand-back tests. |
 | Saved login sign-in and privacy | Actual HTTPS username/password/TOTP sign-in in container Chromium; force-installed extension, policy denial, origin/field mismatch, password pinning, copy refusal, OS/socket isolation, encoded-output scrubbing and secret sweeps; backend storage/grant/org/card/opt-in tests and Saved logins form tests. |
 | Confirmation | `machine_confirmation_is_bound_to_parameters_and_consumed_once`, observation-versus-change classification and saved-login per-use confirmation. |
 | Compatibility and all decisions | CLI/backend/frontend regression suites cover additive models, legacy capabilities and D1–D17 authority boundaries. |
@@ -1375,19 +1424,19 @@ macOS policy-generation and RAM-only capture-volume tests pass.
 
 ### Repeatable checks
 
-Use Rust 1.98.1 and a replica-set MongoDB. Run backend chunks sequentially:
+Use Rust 1.100.1 and a replica-set MongoDB. Run backend chunks sequentially:
 
 ```sh
 export CARGO_INCREMENTAL=0
 export NYXID_TEST_DATABASE_URL='mongodb://127.0.0.1:27024/?directConnection=true'
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- handlers:: --test-threads 2 --skip curation_concurrent_writers_and_shared_budget
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- services:: --test-threads 2 --skip curation_concurrent_writers_and_shared_budget
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- --skip handlers:: --skip services:: --skip curation_concurrent_writers_and_shared_budget --test-threads 2
-cargo +1.98.1 test -j 1 -p nyxid-cli -p nyxid-machine -p nyxid-machine-updater
-cargo +1.98.1 fmt --all -- --check
-rustup run 1.98.1 rustfmt --edition 2024 --check cli/src/node/machine/runtime.rs
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- handlers:: --test-threads 2 --skip curation_concurrent_writers_and_shared_budget
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- services:: --test-threads 2 --skip curation_concurrent_writers_and_shared_budget
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- --skip handlers:: --skip services:: --skip curation_concurrent_writers_and_shared_budget --test-threads 2
+cargo +1.100.1 test -j 1 -p nyxid-cli -p nyxid-machine -p nyxid-machine-updater
+cargo +1.100.1 fmt --all -- --check
+rustup run 1.100.1 rustfmt --edition 2024 --check cli/src/node/machine/runtime.rs
 git diff --check
-cargo +1.98.1 clippy -j 1 --workspace --all-targets -- -D warnings
+cargo +1.100.1 clippy -j 1 --workspace --all-targets -- -D warnings
 ```
 
 In `frontend/`, run `npm run lint`, `npm test`, `npx tsc -b`, and `npm run build`.
@@ -1408,10 +1457,10 @@ D17's **≥15 fps / ≤100 ms p95**, **≤150 ms takeover**, **≤1 s Stop**, an
 
 ```sh
 export NYXID_MACHINE_STRICT_BENCHMARK=1
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- machine_loopback_exec_performance --ignored --nocapture --test-threads 1
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- machine_gateway_streaming_and_git_performance --ignored --nocapture --test-threads 1
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- machine_setup_change_stream_wakes_thread_without_sweep --nocapture --test-threads 1
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- machine_exec_dispatch_performance --ignored --nocapture --test-threads 1
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- machine_loopback_exec_performance --ignored --nocapture --test-threads 1
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- machine_gateway_streaming_and_git_performance --ignored --nocapture --test-threads 1
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- machine_setup_change_stream_wakes_thread_without_sweep --nocapture --test-threads 1
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- machine_exec_dispatch_performance --ignored --nocapture --test-threads 1
 docker build -f cli/Dockerfile.machine -t nyxid-node-machine:local .
 docker build --build-arg MACHINE_IMAGE=nyxid-node-machine:local -f cli/tests/Dockerfile.machine -t nyxid-machine-e2e:local .
 docker run --rm -e NYXID_MACHINE_STRICT_BENCHMARK=1 --shm-size=256m --security-opt seccomp=cli/resources/machine-container/seccomp.json nyxid-machine-e2e:local
@@ -1471,7 +1520,7 @@ Recording/Accessibility permission for the app launching the test:
 
 ```sh
 NYXID_MACHINE_BENCH_CUA="$HOME/.nyxid-node/cua/cua-driver-rs-0.31.0-darwin-universal/cua-driver" \
-  CARGO_INCREMENTAL=0 cargo +1.98.1 test -j 1 -p nyxid-cli --bin nyxid -- \
+  CARGO_INCREMENTAL=0 cargo +1.100.1 test -j 1 -p nyxid-cli --bin nyxid -- \
   macos_desktop_performance --ignored --nocapture --test-threads 1
 ```
 
@@ -1620,11 +1669,33 @@ binary, restarts the node service and rolls back if it fails to reconnect within
 180 seconds. Existing native nodes can install it with
 `nyxid node machine-updater install` (use `--profile`, `--config` or `--system`
 for a named profile, custom config directory or separated VM). Run as the node
-supervisor user. Managed browser policy installation still requires administrator
-access; its native host remains a framing-only bridge compatible across these
-updates. A supervisor-owned package hash refreshes only the force-installed
-extension cache on browser startup, preserving the profile and cookies even when
-a signed package is refreshed without changing its extension version.
+supervisor user. On a separated Linux VM (`--separate-users`), when an activated
+update pins a different extension ID or signed package hash than the installed
+managed policy, the privileged updater stops the node service, clears previous
+managed extension registrations from Chromium's Preferences and Secure
+Preferences as the browser user, re-runs managed browser installation for the
+new binary (preserving the existing update port, browser path, ACLs and profile
+settings), and restarts the node service; rollback restores the previous
+binary's browser installation the same way. If a root supervisor starts with
+out-of-date managed policies (for example on a transition from an earlier
+controller), it reconciles them before launching Chromium. If that repair
+fails, the supervisor does not retry it until it restarts, and an extension ID
+mismatch is reported as on unprivileged installs.
+
+On unprivileged native installs (single-user Linux and macOS), the updater
+cannot write root-owned managed policies. If an update changes the pinned
+extension ID, the node refuses secure browser and saved-login requests fast with
+`12413` (`reason: "browser_policy_extension_mismatch"`), publishes
+`browser_policy_mismatch` in `MachineProfile`, logs a warning, and reports the
+mismatch in `nyxid node machine status`; each includes the exact setup rerun
+command for that install (including `--profile` and `--separate-users` when they
+apply, and the updater-managed active binary when present). Rerunning setup
+reuses the saved node identity, preserves the existing update port, browser path
+and computer mode, reinstalls the managed policies for the active binary and
+restarts the daemon. A supervisor-owned package hash and extension ID marker
+refresh only the managed NyxID extension registrations on browser startup,
+clearing previous NyxID filler extension IDs while preserving unrelated
+extensions, profiles and cookies.
 
 Existing official-container identity volumes automatically adopt the separate
 `devbrowser` identity. On a separated Linux VM, rerun `nyxid node setup --machine
@@ -1681,7 +1752,13 @@ before sending keystrokes and re-verifies focus on the referenced element; if
 focus does not land on the target, it refuses with `input_not_focused` instead
 of typing outside the page. For `press` on non-text targets (such as buttons or
 links), the supervisor never clicks the target to focus it and requires verified
-focus before sending the key.
+focus before sending the key. For `select`, the extension resolves the target
+option's index among enabled, visible options (skipping disabled options,
+disabled `<optgroup>` descendants and hidden options), refuses disabled targets
+with `invalid_option` without changing selection, and confirms after input that
+the element's current value matches the requested enabled option and that both
+`input` and `change` fired when the selection changed; otherwise it refuses
+with `select_not_applied`.
 Covered targets are refused. Actions still return a compact observation
 in the same call, including after a popup or native file chooser. An explicit
 `input_mode: "dom_fallback"` is available for compatibility and is labelled in
@@ -1751,10 +1828,19 @@ These checks retain all browser, frame, display, attachment and update-migration
 assertions, including both renderer sandboxes and actual filesystem/socket
 access attempts as `devbrowser`. PR and Publish Images runs use the same profiles.
 
-The Linux image installs `at-spi2-core`, starts a D-Bus/AT-SPI session as the
-secure `browser` user, and enables Chromium renderer accessibility. Its bus
-address is provided only to Chromium and cua, never to agent commands. Separated
-VM setup creates the same display/session services; install `xvfb`, `xauth`,
+The Linux image installs `at-spi2-core`, cleans container-local X11, `xauth`,
+D-Bus/AT-SPI and Chromium temp leftovers at container start (when no process
+from a previous container PID namespace can be alive), launches each Xvfb and
+desktop helper in its own session, verifies both Xvfb displays with `xdpyinfo`
+before starting the browser user's D-Bus/AT-SPI session, and enables Chromium
+renderer accessibility. Its bus
+address is provided only to Chromium and cua, never to agent commands. Running
+the display and desktop helpers in independent sessions keeps Xvfb alive when
+`tini -g` forwards `SIGTERM` on `docker stop`, allowing `nyxid` to close Secure
+and Developer browsers cleanly and flush site storage within Docker's default
+10-second stop timeout (see [Graceful Shutdown](NYXID_NODE.md#graceful-shutdown)).
+Separated VM setup creates the same display/session services and orders the
+supervisor unit after them with `KillMode=mixed`; install `xvfb`, `xauth`,
 `openbox`, `dbus-x11`, `at-spi2-core`, `bubblewrap` and Chromium first. On single-user
 Linux, install `at-spi2-core`, `dbus-x11`, `bubblewrap`, `xvfb`, `xauth` and `openbox`, and start the node from the logged-in
 graphical D-Bus session (or `dbus-run-session -- nyxid node start` with DISPLAY
@@ -1833,29 +1919,39 @@ asynchronous work. Its native messaging port keeps the worker alive; disconnects
 reconnect with 500 ms–4 s backoff without replaying a lost action. Only an inbound
 native-host message resets the backoff: sending hello can precede an asynchronous
 connection failure. Extension update
-metadata uses the signed manifest's version. When the package hash changes, an
-installed file differs from the embedded extension package, or an installed
-package is missing, a helper running as the browser user repairs only
-that managed extension's registration in Preferences and Secure Preferences and
-removes its installed files before Chromium starts. Deleting files alone is
-insufficient: Chromium retains the policy-installed registration and does not
-reinstall the same version. Cookie stores, website storage and unrelated settings
-are preserved. This also repairs profiles damaged by 0.41.0 on their first launch.
+metadata uses the signed manifest's version. When the package hash or pinned
+extension ID changes, an installed file differs from the embedded extension
+package, or an installed package is missing, a helper running as the browser
+user clears managed NyxID extension registrations (including any previous NyxID
+filler extension ID) in Preferences and Secure Preferences and removes their
+installed files before Chromium starts. Deleting files alone is insufficient:
+Chromium retains the policy-installed registration and does not reinstall the
+same version. Cookie stores, website storage, unrelated extensions and unrelated
+settings are preserved.
 
 The supervisor waits 12 seconds for the extension handshake per attempt and gives
 a still-running browser another five seconds to reconnect before one automatic
 repair/relaunch. Ordinary native-host reconnections preserve Chromium and its tabs.
-Persistent failure returns 12413 with
-specific extension recovery guidance; diagnostics contain fixed metadata only.
-A process lock prevents a second supervisor from replacing the live socket.
+When installed managed browser policies or the native-messaging host manifest
+name a different extension ID than the running binary's pin, the supervisor
+fails secure browser operations immediately with 12413 (`reason:
+"browser_policy_extension_mismatch"`) and the exact setup command rather than
+waiting on a failing handshake; persistent generic handshake failure returns
+12413 with extension recovery guidance. Diagnostics contain fixed metadata only.
+A process lock prevents a second supervisor from replacing the live socket, and
+each browser launch clears foreign-host or malformed Chromium `Singleton*` locks
+from its profile while holding that lock (preserving same-host locks for
+Chromium to reclaim when dead or honor if still live).
 `nyxid node machine status` reads the daemon's cached capabilities (with observation
-time) and checks OS file access; it never starts Chromium/cua or binds sockets.
+time), checks installed managed browser policy pins read-only and checks OS file
+access; it never starts Chromium/cua or binds sockets.
 
 Machine-tool search shares service-tool word matching and ranks complete matches
 first. Unsupported computer calls (12416) include a bounded `computer_tools` list
 and direct the agent to `nyx__machine_browser` snapshot for page content or the dev
 browser screenshot action for owner attachments. Persisted-profile container and
-migration tests cover relaunch, container restart, hash changes, missing packages,
+migration tests cover relaunch, clean-stop `localStorage` persistence, unclean
+kill/start recovery, container restart, hash changes, missing packages,
 saved-login filling and harmless status reads under both seccomp profiles.
 
 ### Per-agent capabilities (M1.2)

@@ -2635,7 +2635,7 @@ Polling remains a legacy DM-only fallback while `BILLING_ENABLED=false`. Paid de
 | GET | `/api/v1/admin/channel-bots/{id}/health` | Admin |
 | GET | `/api/v1/admin/channel-bots/webhook-rejections` | Admin; per-platform counters of unauthenticated rejections |
 
-CLI: `nyxid channel-bot health <id>` prints the diagnostics and the recommended action, and `nyxid channel-bot show <id>` appends the same block.
+CLI: `nyxid channel-bot health <id>` prints the diagnostics and the recommended action for managers; Member and Viewer responses print only mode and status. `nyxid channel-bot show <id>` appends the same role-specific block and displays `-` for an omitted credential source.
 
 **Diagnostics.** Only authenticated deliveries write the bot row:
 - `last_inbound_at`/`last_inbound_source` and `last_webhook_at` are stamped after billing admission.
@@ -2646,6 +2646,22 @@ CLI: `nyxid channel-bot health <id>` prints the diagnostics and the recommended 
 Forged or mis-targeted deliveries (`signature`, `target`, `platform_mismatch`) never touch a bot. They are counted per platform in `channel_webhook_rejections`, with at most one write per platform and reason every 30 seconds on each replica.
 
 Verify and Resubscribe finish with a live read-only check: NyxID's callback must be a valid webhook in `GET /2/webhooks`, and every selected event must be subscribed with the bot's tag in `GET /2/activity/subscriptions`. A missing subscription persists `registered: false` with `subscription_missing` or `webhook_missing`. Missing platform webhook credentials on Resubscribe persist `webhook_unconfigured`.
+
+<a id="read-projections"></a>
+
+**Read projections.** Owner, organization Admin and both platform-admin Health
+routes (`GET /api/v1/admin/channel-bots` and
+`GET /api/v1/admin/channel-bots/{id}/health`) include the full management
+diagnostics and recovery advice. Diagnostic visibility is independent of
+`can_write`: platform admins retain the evidence with `can_write: false` because
+they cannot perform owner recovery actions. Member and Viewer user Health responses
+contain only `id`, `platform`, `label`, `platform_bot_username`, `user_id`, `mode`,
+`status`, `webhook_registered` and `can_write: false`. Stored errors, polling
+counters/timestamps, diagnostics, NyxBot setup/restore evidence and recovery advice
+are omitted. The web read-only detail shows the shared bot status; diagnostic and
+recovery cards require management rights. See [bot detail and list projections](chat/09-nyxbot-orchestrator.md#guest-settings-and-binding-recovery).
+The explicit `?org_id=` bot list reuses its resolved owner access to choose the
+projection; only a mixed-owner `?scope=all` page needs batch owner resolution.
 
 **Failure codes and actions.** One recommendation function (`services/channel_bot_health.rs`) serves Health, the `channel_bot_failed` audit and the owner notice:
 

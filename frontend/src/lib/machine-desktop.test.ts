@@ -4,6 +4,7 @@ import {
   desktopInput,
   desktopKey,
   desktopPoint,
+  desktopPointerRelease,
   desktopUrl,
 } from "./machine-desktop";
 const id = "12345678-1234-4234-8234-123456789abc";
@@ -70,4 +71,96 @@ it("validates JPEG dirty rectangles and preserves their required base sequence",
   view.setBigUint64(46, 8n);
   view.setUint16(42, 1920);
   expect(desktopFrame(packet.buffer, session)).toBeUndefined();
+});
+
+describe("desktopPointerRelease", () => {
+  it("turns a 48 CSS px touch move on a narrow viewport into one drag and keeps taps as one click", () => {
+    const rect = { left: 0, top: 0, width: 390, height: 244 };
+    const startPoint = desktopPoint(rect, 1280, 800, 170, 137)!;
+    const start = {
+      ...startPoint,
+      clientX: 170,
+      clientY: 137,
+      at: 1000,
+      pointerType: "touch",
+      button: "left" as const,
+    };
+
+    const dragEnd = desktopPoint(rect, 1280, 800, 218, 137)!;
+    expect(desktopPointerRelease(start, dragEnd, 218, 137, 1340)).toEqual({
+      tool: "drag",
+      args: {
+        from_x: startPoint.x,
+        from_y: startPoint.y,
+        to_x: dragEnd.x,
+        to_y: dragEnd.y,
+        button: "left",
+        duration_ms: 340,
+      },
+    });
+
+    // 3 CSS px of finger roll on a 390 px screen is ~10 capture px (> 4),
+    // but stays inside touch slop so a tap remains one click.
+    const tapJitterEnd = desktopPoint(rect, 1280, 800, 173, 138)!;
+    expect(Math.hypot(tapJitterEnd.x - startPoint.x, tapJitterEnd.y - startPoint.y)).toBeGreaterThan(4);
+    expect(desktopPointerRelease(start, tapJitterEnd, 173, 138, 1080)).toEqual({
+      tool: "click",
+      args: { ...tapJitterEnd, button: "left", count: 1 },
+    });
+
+    // Stationary touch long press stays one click; long-press then move drags.
+    expect(desktopPointerRelease(start, startPoint, 170, 137, 1750)).toEqual({
+      tool: "click",
+      args: { ...startPoint, button: "left", count: 1 },
+    });
+    expect(desktopPointerRelease(start, dragEnd, 218, 137, 1750)).toEqual({
+      tool: "drag",
+      args: {
+        from_x: startPoint.x,
+        from_y: startPoint.y,
+        to_x: dragEnd.x,
+        to_y: dragEnd.y,
+        button: "left",
+        duration_ms: 750,
+      },
+    });
+  });
+
+  it("keeps mouse drag threshold in capture pixels and clamps drag duration", () => {
+    const start = {
+      x: 100,
+      y: 200,
+      clientX: 100,
+      clientY: 200,
+      at: 500,
+      pointerType: "mouse",
+      button: "right" as const,
+    };
+    expect(desktopPointerRelease(start, { x: 103, y: 202 }, 103, 202, 540)).toEqual({
+      tool: "click",
+      args: { x: 103, y: 202, button: "right", count: 1 },
+    });
+    expect(desktopPointerRelease(start, { x: 110, y: 200 }, 110, 200, 25000)).toEqual({
+      tool: "drag",
+      args: {
+        from_x: 100,
+        from_y: 200,
+        to_x: 110,
+        to_y: 200,
+        button: "right",
+        duration_ms: 10000,
+      },
+    });
+    expect(desktopPointerRelease(start, { x: 110, y: 200 }, 110, 200, 400)).toEqual({
+      tool: "drag",
+      args: {
+        from_x: 100,
+        from_y: 200,
+        to_x: 110,
+        to_y: 200,
+        button: "right",
+        duration_ms: 0,
+      },
+    });
+  });
 });
