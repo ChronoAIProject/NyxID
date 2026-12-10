@@ -158,6 +158,7 @@ jobs:
               - 'cli/**'
               - '.github/**'
               - 'frontend/scripts/machine-seccomp.ts'
+              - 'frontend/src/lib/machine-desktop.ts'
               - 'frontend/src/schemas/machines.ts'
               - 'cli/src/commands/update_attestation*'
               - 'cli/src/commands/update_attestation/**'
