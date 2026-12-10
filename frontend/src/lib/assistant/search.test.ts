@@ -212,3 +212,10 @@ it("keeps machine and server group targets ahead of gallery launches", () => {
   expect(parseAssistantSearch({ ...setup, details: "grants", machine: "node-1" }))
     .toEqual({ details: "grants", machine: "node-1" });
 });
+
+it("retains the run selection only for conversation links with a valid run ID", () => {
+  const run = "b8abb8bb-30a0-4711-9000-010101010101";
+  expect(parseAssistantSearch({ c: "thread", run })).toEqual({ c: "thread", run });
+  expect(parseAssistantSearch({ run })).toEqual({});
+  expect(parseAssistantSearch({ c: "thread", run: "junk" })).toEqual({ c: "thread" });
+});

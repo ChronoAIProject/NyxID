@@ -263,7 +263,11 @@ enabling the flag; old servers reject the additive notification settings.
     `turn_lost` recovery applies.
 - **Run history.** Every run is recorded with scheduled time, started, outcome
   (started, completed, failed, skipped with reason), thread ID and duration. It
-  is metadata only, bounded per trigger and TTL-expired (e.g. 90 days).
+  is metadata only, bounded per trigger and TTL-expired (e.g. 90 days). In the
+  web workspace, Open thread carries the run ID and loads earlier messages until
+  it finds that run or reaches the beginning of the retained history. A streaming
+  failure with only a generic upstream reason explains that the reply was
+  interrupted and directs the owner to the thread for diagnostic details.
 
 ### Export a week of completed work
 

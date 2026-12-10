@@ -173,6 +173,7 @@ function AssistantShellLayout({
                 className="flex shrink-0 items-center justify-center rounded-lg border border-hairline text-text-tertiary"
                 aria-label={translateUi("Open chats")}
                 data-icon-button=""
+                data-tour="workspace-menu"
                 data-assistant-account-fallback="drawer"
               >
                 <Menu className="h-4 w-4" />
