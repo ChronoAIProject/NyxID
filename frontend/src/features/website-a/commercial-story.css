@@ -104,6 +104,8 @@
 .website-a.nyx-public .stc-orbit-node img { width: 22px; height: 22px; object-fit: contain; }
 .website-a.nyx-public .stc-orbit-node.is-channel { width: 44px; height: 44px; border-radius: 50%; background: var(--site-surface); }
 .website-a.nyx-public .stc-orbit-node.is-channel img { width: 20px; height: 20px; }
+/* the availability label sits just under its logo, on a pill so the dashed ring behind it does not cut through the words */
+.website-a.nyx-public .stc-orbit-node small { position: absolute; top: calc(100% + 5px); left: 50%; translate: -50% 0; padding: 1px 7px; border-radius: 999px; background: var(--site-bg); font-size: 10.5px; font-weight: 500; line-height: 1.5; white-space: nowrap; color: var(--site-faint); }
 .website-a.nyx-public[data-theme="dark"] .stc-orbit-node.is-channel img[src$="/x.svg"] { filter: invert(1); }
 @media (prefers-color-scheme: dark) { .website-a.nyx-public:not([data-theme]) .stc-orbit-node.is-channel img[src$="/x.svg"] { filter: invert(1); } }
 .website-a.nyx-public .stc-orbit-core { width: 68px; height: 68px; border-radius: 18px; background: #17171A; outline: 1px solid var(--site-soft); outline-offset: 6px; }

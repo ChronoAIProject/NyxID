@@ -3,7 +3,7 @@ import { useWebsite } from "./website-context";
 import { catalogEntries } from "./nyx-home/catalog-data";
 
 /* The Tools hero: NyxID at the centre, the chat apps you ask from on an inner ring and the tools it works in on an
-   outer ring. The logos rise in once; afterwards only the dashed rings turn, slowly. They pause on hover, off screen
+   outer ring. A chat app that is not open yet carries a "Coming soon" label. The logos rise in once; afterwards only the dashed rings turn, slowly. They pause on hover, off screen
    and in background tabs. Reduced motion shows the rings still. */
 
 const SIZE = 480;
@@ -11,6 +11,8 @@ const C = SIZE / 2;
 const INNER = 112;
 const OUTER = 206;
 const CHANNELS = [["telegram", "Telegram"], ["slack", "Slack"], ["discord", "Discord"], ["whatsapp", "WhatsApp"], ["x", "X"]] as const;
+// Not open to users yet: shown with a visible "Coming soon" label.
+const COMING_SOON = new Set<string>(["whatsapp"]);
 const TOOLS = [
   ["gmail", "Gmail"], ["google-sheets", "Google Sheets"], ["stripe", "Stripe"], ["github", "GitHub"],
   ["hubspot", "HubSpot"], ["twilio", "Twilio"], ["google-calendar", "Google Calendar"], ["figma", "Figma"],
@@ -61,6 +63,7 @@ export function ToolOrbit() {
       {CHANNELS.map(([id, name], index) => (
         <span key={id} className="stc-orbit-node is-channel" style={place(channelAt[index]!, index)} title={name}>
           <img src={logo(id)} width="20" height="20" alt={name} />
+          {COMING_SOON.has(id) && <small>{zh ? "即将上线" : "Coming soon"}</small>}
         </span>
       ))}
       {TOOLS.map(([id, name], index) => (

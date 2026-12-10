@@ -70,7 +70,8 @@ screen a violet dot rides it once, easing into each stop and pausing while the s
 soft ring. Where the job asks for your OK only sometimes, the stretches either side of that stop are
 dashed and a violet arc, the usual path, draws over it. Phones run the route down the left without
 the arc. The HTML is the finished route, so it reads complete without scripts or with reduced motion. Tools uses the orbit (`ToolOrbit`): NyxID at the centre, the chat apps
-you ask from on an inner ring and tools on an outer ring, with slowly turning dashed orbits. The logos rise in
+you ask from on an inner ring and tools on an outer ring, with slowly turning dashed orbits. A chat app that is not open yet (WhatsApp) carries
+a visible "Coming soon" label under its logo. The logos rise in
 once; afterwards only the rings move, pausing on hover, off screen and in background tabs. Reduced motion
 shows the rings still. Its directory draws each tool as a logo tile. The Docs landing
 page (`/docs`) is a quiet index with no object: the glow, the mono label and a big headline, then one
