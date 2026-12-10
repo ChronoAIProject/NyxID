@@ -285,6 +285,7 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
    <script>
     const area=document.querySelector('#log'),submit=document.querySelector('#submit');
     area.addEventListener('focus',()=>fetch('/event?paste=focused'));
+    area.addEventListener('mouseup',()=>fetch('/event?paste=clicked'));
     submit.addEventListener('click',()=>fetch('/owner-paste',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({value:area.value})}));
     function emitReady(){
      if(outerWidth<innerWidth||outerHeight<innerHeight||outerWidth<=0||outerHeight<=0){
@@ -1148,8 +1149,11 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  // into the same textarea: verify exact UTF-8 bytes arrive verbatim.
  const shortNonAscii='已签收 TKT-344301-final-approved';
  assert.equal(Buffer.byteLength(shortNonAscii,'utf8'),35);
- const shortPostsBefore=pastePosts.length,shortErrorsStart=frames.length;
+ const shortPostsBefore=pastePosts.length,shortErrorsStart=frames.length,shortClickBefore=siteEvents.length;
  sendOwnerBinary(11,'click',{x:Number(pasteReady.x),y:Number(pasteReady.y),button:'left',count:1});
+ // Select-all only after the page has handled the click; otherwise Chromium can
+ // apply Ctrl+A before the click moves focus back from the submit button.
+ await waitFor(()=>siteEvents.slice(shortClickBefore).some(e=>e.paste==='clicked'),'owner-paste textarea click handled before select-all',15000);
  sendOwnerBinary(11,'hotkey',{keys:['CTRL','A']});
  sendOwnerBinary(11,'press_key',{key:'BACKSPACE'});
  sendOwnerBinary(11,'type_text',{text:shortNonAscii});
