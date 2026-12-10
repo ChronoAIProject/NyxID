@@ -1,5 +1,11 @@
 //! Write-only website credentials. All access uses the polymorphic owner ACL.
 mod preparation;
+mod receipt_authority;
+pub(crate) mod receipt_create;
+mod receipt_identity;
+pub(crate) mod receipt_indexes;
+#[cfg(test)]
+pub(crate) use receipt_authority::TEST_CLOCK as receipt_test_clock;
 
 use crate::crypto::record_field;
 use chrono::Utc;

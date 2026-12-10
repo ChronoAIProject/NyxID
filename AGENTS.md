@@ -145,6 +145,7 @@ Strict separation: `handlers/` -> `services/` -> `models/`
 - 13400-13401 crash reporting: 13400 `CrashReportingUnavailable` (HTTP 404, `crash_reporting_unavailable`); 13401 `CrashReportConsentRequired` (HTTP 403, `crash_report_consent_required`).
 - 13500 `LarkTransferUnavailable` (HTTP 503, `lark_transfer_unavailable`): a proven connection refusal for the fixed direct Lark Upload All request sent no upload bytes; review the transfer again before retrying. Excluded from proxy-fault telemetry.
 - 13600 `CreditTransferUnsupported` (HTTP 501, `credit_transfer_unsupported`): the compatible atomic purchased transfer and targeted lot expiry capability is unavailable.
+- 13700–13702 saved-login creation: 13700 `SavedLoginCreateConflict` (409), 13701 `SavedLoginCreateUnavailable` (410), 13702 `SavedLoginCreateRetry` (503). See D16 in `docs/MACHINE_NODES.md`.
 - 12500-12502 assistant voice: 12500 `VoiceQueueFull` (HTTP 429), 12501 `VoiceProviderUnavailable` (HTTP 503), 12502 `VoiceApprovalUnsupported` (HTTP 403).
 
 ### 4. Frontend Patterns

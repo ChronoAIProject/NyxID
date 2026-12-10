@@ -218,6 +218,24 @@ revision, validation, funding, entitlement and protocol fences remain unchanged.
 
 ## Feature configuration and execution
 
+### Saved-login create receipts
+
+`machine:saved-login-create-receipts-v1` covers keyed saved-login creation
+and receipt-aware erasure and organization deletion. Compatible API and
+worker replicas advertise it after startup creates the receipt indexes.
+New claims require recorded activation, live fleet readiness and the
+default-off `assistant:saved-login-creations` authoring flag. Personal and
+organization-owned creates use the acting person’s resolved flag. An
+organization create also requires current organization-admin access. Authorized
+recovery of existing receipts remains available while new authoring is disabled
+or fleet readiness is lost.
+
+For rollback, disable new claims and drain admitted transactions. Keep
+receipt-aware deletion and erasure available until physical receipt removal is
+verified, including the database-clock purge grace of two minutes and TTL lag.
+Keep the receipt indexes available during recovery. D16 defines the
+[saved-login retry window](MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password).
+
 Admin activation (`enabled=true`, global/user/org override) of the following
 feature flags requires deployment readiness:
 

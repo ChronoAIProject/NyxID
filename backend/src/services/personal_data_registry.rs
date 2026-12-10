@@ -3099,6 +3099,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "sandbox_rate_cards is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
     },
     Entry {
+        collection: "saved_login_create_receipts",
+        owner: OwnerSelector::Fields(&["user_id", "actor_user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "saved_login_create_receipts links a short-lived create attempt to its owner and acting person. Bounded erasure removes it after the corresponding admission fence closes.",
+    },
+    Entry {
         collection: "saved_logins",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,

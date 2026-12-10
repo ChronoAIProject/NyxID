@@ -9692,6 +9692,30 @@ hosted Remote Machine and runtime-billing route is absent.
 | --- | --- | --- |
 | GET | `/api/v1/remote-machines` | First-party human session only. Always returns `200 {"machines":[],"next_cursor":null}` (query parameters are ignored). |
 
+### Saved logins
+
+`POST /api/v1/saved-logins/creations[?owner_id=…]` requires a first-party
+human acting for their active account or as a live admin of the selected
+active organization. The body is `{ "request_id": "...", "login": { ... } }`.
+The login object is the same write-only input used by
+`POST /api/v1/saved-logins`. The request ID has the form
+`v1.<issued-unix-ms>.<canonical UUIDv4>`. Issue times can be at most five
+minutes ahead of database time. See [D16](MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password)
+for retry lifetime and form behavior.
+
+| Status | Meaning |
+| --- | --- |
+| 201 | Created. Returns saved-login metadata. |
+| 200 | Exact replay. Returns current metadata for the original login. |
+| 400 or 403 | Invalid request or current authority refused. |
+| 409 `saved_login_create_conflict` | The request ID is already bound to a different input. |
+| 410 `saved_login_create_unavailable` | The ID is expired or its login has been deleted. |
+| 503 `saved_login_create_retry` | New authoring is unavailable or the outcome is unresolved. Retry with the same request ID. |
+
+During rollout an older replica can return 404 or 405. Retry the keyed route
+with the original request ID. The legacy POST creates an independent login per
+call. The ID-specific PUT atomically replaces a login.
+
 ## NyxBot CMA Sandbox management scope
 
 `GET /api/v1/assistant/nyxagent/sandboxes` lists both Sandboxes with a
