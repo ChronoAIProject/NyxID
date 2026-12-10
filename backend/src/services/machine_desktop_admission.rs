@@ -2,7 +2,7 @@ use std::{future::Future, time::Duration};
 
 use chrono::Utc;
 use mongodb::Database;
-use nyxid_machine::{MachineProfile, desktop::Display};
+use nyxid_machine::{MachineProfile, Operation, desktop::Display};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::{
@@ -78,7 +78,8 @@ pub(crate) fn classify(
         return DesktopAdmission::Starting(fence);
     }
     if !node.machine.as_ref().is_some_and(|profile| {
-        profile.computer && (selection.display != Display::Dev || profile.browser_tools)
+        Operation::DesktopOpen.allowed(profile)
+            && (selection.display != Display::Dev || profile.browser_tools)
     }) || (selection.separated && !machine_desktop_service::supports_context_desktop(node))
     {
         return DesktopAdmission::Refused;

@@ -6,12 +6,8 @@ use nyxid_machine::{MachineProfile, Operation, Request, desktop::Display};
 
 async fn resolve(
     fixture: &ReplicaFixture,
+    profile: MachineProfile,
 ) -> (ReadyDesktop, crate::models::node::NodeConnectionOwner) {
-    let profile = MachineProfile {
-        version: nyxid_machine::PROTOCOL_VERSION,
-        computer: true,
-        ..Default::default()
-    };
     let capabilities = serde_json::from_value(serde_json::json!({"machine":profile})).unwrap();
     fixture
         .owner_manager
@@ -53,13 +49,74 @@ async fn resolve(
     (ready, node.connection_owner.unwrap())
 }
 
+fn computer_profile() -> MachineProfile {
+    MachineProfile {
+        version: nyxid_machine::PROTOCOL_VERSION,
+        computer: true,
+        ..Default::default()
+    }
+}
+
+fn browser_profile() -> MachineProfile {
+    MachineProfile {
+        version: nyxid_machine::PROTOCOL_VERSION,
+        files: true,
+        browser: Some(true),
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn machine_desktop_cross_replica_binary_relay_is_session_scoped() {
+    assert_cross_replica_binary_relay(computer_profile()).await;
+}
+
+#[tokio::test]
+async fn machine_desktop_cross_replica_browser_only_binary_relay_is_session_scoped() {
+    assert_cross_replica_binary_relay(browser_profile()).await;
+}
+
+#[tokio::test]
+async fn machine_desktop_local_browser_only_stream_uses_admitted_connection() {
+    use nyxid_machine::binary::{Frame, Kind};
+
+    let fixture = two_replica_fixture("machine_desktop_local_browser")
+        .await
+        .unwrap();
+    let (ready, _) = resolve(&fixture, browser_profile()).await;
+    let frame = Frame {
+        kind: Kind::Desktop,
+        end: false,
+        id: uuid::Uuid::new_v4(),
+        sequence: 1,
+        bytes: &[1, 2, 3],
+    };
+    let mut stream = fixture
+        .owner_manager
+        .desktop_stream(
+            &fixture.node_id,
+            &frame.id.to_string(),
+            Some(&ready.fence().connection_id),
+        )
+        .expect("the current browser-only connection must admit a stream");
+    let encoded = frame.encode().unwrap();
+    fixture
+        .owner_manager
+        .deliver_desktop_frame(&fixture.node_id, &frame, &encoded);
+    let received = tokio::time::timeout(Duration::from_secs(3), stream.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.as_ref(), &encoded);
+    fixture.db.drop().await.unwrap();
+}
+
+async fn assert_cross_replica_binary_relay(profile: MachineProfile) {
     use nyxid_machine::binary::{Frame, Kind};
     let mut fixture = two_replica_fixture("machine_desktop_replicas")
         .await
         .unwrap();
-    let (ready, _) = resolve(&fixture).await;
+    let (ready, _) = resolve(&fixture, profile).await;
     let session = uuid::Uuid::new_v4();
     let mut stream = fixture
         .caller_dispatch
@@ -123,7 +180,7 @@ async fn machine_desktop_cross_replica_open_and_input_stay_on_the_admitted_conne
     let fixture = two_replica_fixture("machine_desktop_replica_replace")
         .await
         .unwrap();
-    let (ready, old_owner) = resolve(&fixture).await;
+    let (ready, old_owner) = resolve(&fixture, computer_profile()).await;
     let session = uuid::Uuid::new_v4().to_string();
     let mut stream = fixture
         .caller_dispatch

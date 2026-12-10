@@ -853,7 +853,8 @@ logging to a website and then hand back the control to nyxbot".
   successful check before subscribing or dispatching its first DesktopOpen.
   Each check covers the live session, active person/current MFA policy, node
   write ACL and DesktopOpen capability, selected context ACL and desktop identity.
-  The relay admits the resolved Computer profile of the current live owner.
+  The relay admits the resolved desktop capability (Computer or Browser) of
+  the current live owner.
   If that owner is still reporting its capabilities, the upgraded socket sends
   `{"type":"starting","code":"node_starting","retry_after_ms":1000}` once
   and waits up to two seconds, polling every 100 ms for that same owner. After
