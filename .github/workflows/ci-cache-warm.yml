@@ -310,7 +310,7 @@ jobs:
     name: Warm raw AES KMS inventory
     continue-on-error: true
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 75
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 1
