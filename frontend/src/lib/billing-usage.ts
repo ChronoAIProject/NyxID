@@ -55,7 +55,7 @@ export function groupRows(
         : dimension === "operation"
           ? row.detail_retained === false
             ? `${serviceName(catalog, row.service_slug)}${olderLabel}`
-            : `${serviceName(catalog, row.service_slug)} · ${row.operation ?? "Base price"}`
+            : `${serviceName(catalog, row.service_slug)} · ${row.operation ?? translateUi("Base price")}`
           : dimension === "agent"
             ? row.org_channel_guest
               ? `Channel guests · ${row.org_channel_guest.channel_id.slice(0, 8)}${olderLabel}`

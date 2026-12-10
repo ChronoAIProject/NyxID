@@ -18,22 +18,16 @@ it("groups usage by service operation and labels base-priced requests", () => {
         estimated_credits_micros: estimated,
       }),
     );
-  const groups = groupRows(
-    catalog,
-    [row("get_me", 10), row("get_me", 10), row(null, 5)],
-    "operation",
-  );
-  expect(groups.map((group) => [group.name, group.rows.length])).toEqual([
-    ["X · get_me", 2],
-    ["X · Base price", 1],
-  ]);
-  // Rows from servers without the field still parse and group as base price.
-  const { operation: _omitted, ...older } = row(null, 1);
+  const base = row(null, 5);
+  const { operation: _omitted, ...withoutOperation } = row(null, 1);
   void _omitted;
-  expect(
-    groupRows(catalog, [billingUsageRowSchema.parse(older)], "operation")[0]!
-      .name,
-  ).toBe("X · Base price");
+  const omitted = billingUsageRowSchema.parse(withoutOperation);
+  const named = row("get_me", 10);
+  const groups = groupRows(catalog, [named, named, base, omitted], "operation");
+  expect(groups.map((group) => [group.key, group.name, group.rows])).toEqual([
+    ["x:get_me", "X · get_me", [named, named]],
+    ["x:", "X · Base price", [base, omitted]],
+  ]);
 });
 
 it("identifies org-funded channel guest usage without exposing the sender", () => {
