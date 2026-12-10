@@ -247,8 +247,8 @@ async fn org_deletion_request_command_counts() {
     );
     assert_eq!(
         commands.len(),
-        82,
-        "includes inherited #3205 billing_profiles and #3168 assistant_settings cleanup, pending-transfer discovery, transactional funding-link revocation and scoped role cleanup; #3236 adds only the billing_country_tax_states and billing_lago_customer_claims deletes"
+        83,
+        "includes the saved-login receipt delete from #3427, billing and assistant settings cleanup, pending-transfer discovery, transactional funding-link revocation, and scoped role cleanup"
     );
     f.state.db.drop().await.unwrap();
 }
@@ -343,8 +343,8 @@ async fn org_deletion_retry_reuses_relayed_marker_without_second_requested_event
     );
     assert_eq!(
         commands.len(),
-        81,
-        "retry retains inherited #3205 billing_profiles and #3168 assistant_settings cleanup, scoped role cleanup and financial departure checks; #3236 adds only the billing_country_tax_states and billing_lago_customer_claims deletes, omitting the requested intent insert"
+        82,
+        "retry repeats cleanup, including the saved-login receipt delete from #3427, and reuses the existing requested intent marker"
     );
     relay_twice(&f).await;
     assert_eq!(count(&f, "audit_log", REQUESTED).await, 1);
