@@ -56,6 +56,12 @@ export type AuthoredSkillPageParams = {
   acknowledgementId: string;
 };
 
+export type SkillDraftPageParams = {
+  agentId: string;
+  proposalId: string;
+  basePin?: { skill_id: string; version: string; sha256: string };
+};
+
 type SharedEntryParamList = {
   TermsOfService: undefined;
   PrivacyPolicy: undefined;
@@ -98,6 +104,7 @@ export type WorkspaceContentParamList = Omit<
   SkillDetail: SkillPageParams;
   SkillVersions: SkillPageParams;
   SkillHistory: SkillPageParams;
+  SkillDraft: SkillDraftPageParams;
   AuthoredSkillReview: AuthoredSkillPageParams;
   AgentMachines: { agentId: string };
   AgentMachineEditor: { agentId: string; machineId: string };
@@ -139,6 +146,7 @@ export type WorkspaceSheetParamList = SharedEntryParamList & {
   UsageCredits: UsageCreditsRouteParams | undefined;
   NotificationSettings: undefined;
   AutomationPreferences: undefined;
+  NyxbotLimits: undefined;
   DisplaySettings: undefined;
   LanguageSettings: undefined;
   /** The Duo rail's quick-access list (saved to the account). */
@@ -213,6 +221,7 @@ export const workspaceContentRouteNames: (keyof WorkspaceContentParamList)[] = [
   "SkillDetail",
   "SkillVersions",
   "SkillHistory",
+  "SkillDraft",
   "AuthoredSkillReview",
   "AgentMachines",
   "AgentMachineEditor",
@@ -238,6 +247,7 @@ export const workspaceSettingsRouteNames: (keyof WorkspaceSheetParamList)[] = [
   "UsageCredits",
   "NotificationSettings",
   "AutomationPreferences",
+  "NyxbotLimits",
   "DisplaySettings",
   "LanguageSettings",
   "QuickAccessSettings",

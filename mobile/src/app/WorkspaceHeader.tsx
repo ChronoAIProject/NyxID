@@ -550,12 +550,13 @@ export function useWorkspaceBack({
       ((focused && (active || disabled)) || Boolean(discardOnClose)) &&
       (!allowedRemoval || disabled),
     ({ data }) => {
-      const outerDismiss = sheet
-        ? data.action.target === sheet.rootKey ||
-          data.action.source === sheet.sheetKey
-        : !active ||
-          ["RESET", "NAVIGATE", "REPLACE", "POP_TO"].includes(data.action.type);
-      if (active && !outerDismiss) {
+      const outerDismiss =
+        !active ||
+        (sheet
+          ? data.action.target === sheet.rootKey ||
+            data.action.source === sheet.sheetKey
+          : ["RESET", "NAVIGATE", "REPLACE", "POP_TO"].includes(data.action.type));
+      if (!outerDismiss) {
         localBack();
         return;
       }
