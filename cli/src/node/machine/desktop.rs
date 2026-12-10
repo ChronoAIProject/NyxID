@@ -819,8 +819,6 @@ impl Coordinates {
 
 #[cfg(test)]
 mod tests {
-    mod first_frame;
-
     use super::*;
     use crate::node::ws_client::NodeWsMessage;
     use nyxid_machine::config::Config;

@@ -161,49 +161,8 @@ async fn save_node(f: &Fixture, node: &Node) {
         .unwrap();
 }
 
-pub(crate) async fn peer(
-    f: &Fixture,
-    node: &Node,
-    response: Value,
-) -> (
-    tokio::task::JoinHandle<()>,
-    tokio::sync::mpsc::Receiver<nyxid_machine::Request>,
-) {
-    use super::node_ws_manager::{NodeCapabilitiesMsg, NodeOutboundMessage};
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
-    let manager = f.state.node_ws_manager.clone();
-    crate::test_utils::register_test_node_connection(&f.state, &node.id, sender).await;
-    let caps: NodeCapabilitiesMsg =
-        serde_json::from_value(json!({"machine":node.machine})).unwrap();
-    manager.record_capabilities(&node.id, &caps);
-    let key =
-        node_service::get_node_signing_secret(&f.state.db, &f.state.encryption_keys, &node.id)
-            .await
-            .unwrap();
-    let id = node.id.clone();
-    let (seen, requests) = tokio::sync::mpsc::channel(32);
-    let task = tokio::spawn(async move {
-        let mut replay = nyxid_machine::signing::ReplayGuard::default();
-        while let Some(message) = receiver.recv().await {
-            let NodeOutboundMessage::Text(text) = message else {
-                continue;
-            };
-            let request: nyxid_machine::Request = serde_json::from_str(&text).unwrap();
-            replay
-                .verify(&request, &id, &key, chrono::Utc::now().timestamp())
-                .unwrap();
-            manager.deliver_machine_result(
-                &id,
-                nyxid_machine::Response {
-                    request_id: request.request_id.clone(),
-                    result: response.clone(),
-                },
-            );
-            let _ = seen.try_send(request);
-        }
-    });
-    (task, requests)
-}
+mod peer_fixture;
+pub(crate) use peer_fixture::{peer, peer_before_status, publish_profile, register_ready_peer};
 
 #[tokio::test]
 async fn machine_authority_owner_guest_org_membership_offline_and_capabilities() {

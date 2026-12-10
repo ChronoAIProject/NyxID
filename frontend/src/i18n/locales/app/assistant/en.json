@@ -1034,6 +1034,7 @@
   "The draft could not be loaded. ": "The draft could not be loaded. ",
   "The draft passes validation (": "The draft passes validation (",
   "The focused remote window did not accept pasted text. Click into the text field, check for partial text, and try again.": "The focused remote window did not accept pasted text. Click into the text field, check for partial text, and try again.",
+  "The machine is preparing its desktop…": "The machine is preparing its desktop…",
   "The machine refused an input event. Check the remote screen before continuing.": "The machine refused an input event. Check the remote screen before continuing.",
   "The machine refused input because its session privacy scrub buffer is full. Hand back or reopen the desktop session before continuing.": "The machine refused input because its session privacy scrub buffer is full. Hand back or reopen the desktop session before continuing.",
   "The machine refused text input because it exceeded the {{limit}}-byte frame limit. Check what was entered and paste the rest in smaller parts.": "The machine refused text input because it exceeded the {{limit}}-byte frame limit. Check what was entered and paste the rest in smaller parts.",

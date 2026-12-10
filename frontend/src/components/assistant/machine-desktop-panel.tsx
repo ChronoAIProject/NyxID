@@ -15,6 +15,11 @@ import { useAppForm } from "@/components/ui/form";
 import { useMachineContexts } from "@/hooks/use-machine-access";
 import { conversationDesktopKey, type MachineDesktopMetadata } from "@/hooks/use-machines";
 import { useNodes } from "@/hooks/use-nodes";
+import { useAuthStore } from "@/stores/auth-store";
+import {
+  DESKTOP_PREPARING, INTERRUPTED_COPY, MAX_DESKTOP_RETRIES as MAX_RETRIES, NODE_OFFLINE_COPY,
+  desktopCloseOutcome, desktopRetryAllowed, desktopStartupSignal,
+} from "@/lib/machine-desktop-startup";
 import { cn } from "@/lib/utils";
 import {
   Select,
@@ -156,15 +161,12 @@ const STATUS_DOT: Record<DesktopStatus, string> = {
   offline: "bg-destructive",
 };
 
-const MAX_RETRIES = 4;
 const LIVENESS_MS = 30_000;
 const FIRST_FRAME_MS = 12_000;
 const CURSOR_MOVE_INTERVAL_MS = 40;
 const CONTROLLERS = ["agent", "owner", "requested", "taking", "returning"];
 const DESKTOP_REFUSALS = [8000, 12400, 12401, 12408, 12409, 12413, 12415, 12416, 12419, 12420, 12421];
 const UNAVAILABLE_COPY = "Desktop unavailable. Check that the machine is online and computer permissions are enabled.";
-const INTERRUPTED_COPY = "Desktop connection interrupted.";
-const NODE_OFFLINE_COPY = "Remote machine is offline.";
 
 function StatusDot({ status, label, pulse = false }: { readonly status: DesktopStatus; readonly label: string; readonly pulse?: boolean }) {
   useUiTranslation();
@@ -274,6 +276,8 @@ export function MachineDesktopPanel({
   const [recovery, setRecovery] = useState(0);
   const [interruption, setInterruption] = useState<string>();
   const [waitingNetwork, setWaitingNetwork] = useState(false);
+  const [preparing, setPreparing] = useState(false);
+  const accountId = useAuthStore((state) => state.user?.id);
   const [controlState, setControlState] = useState<"watching" | "requesting" | "granted">("watching");
   const controls = controlState === "granted";
   const [handBack, setHandBack] = useState<"idle" | "pending" | "failed">("idle");
@@ -370,6 +374,7 @@ export function MachineDesktopPanel({
     setRecovery(0);
     setInterruption(undefined);
     setWaitingNetwork(false);
+    setPreparing(false);
     setConnectionError(undefined);
     setControlError(undefined);
     setInputNotice(undefined);
@@ -378,11 +383,13 @@ export function MachineDesktopPanel({
     let cleanupSocket: (() => void) | undefined;
     let established = false;
     let retry = 0;
+    let retryingStartup = false;
     let offline = navigator.onLine === false;
     let finished = false;
-    let lostConnection: ((label: string) => void) | undefined;
-    const retryConnection = (label: string, terminal = false) => {
-      if (terminal || (!established && !offline) || retry >= MAX_RETRIES) {
+    let lostConnection: ((label: string, terminal?: boolean, retryEarly?: boolean) => void) | undefined;
+    const retryConnection = (label: string, terminal = false, retryEarly = false) => {
+      retryingStartup = retryEarly;
+      if (!desktopRetryAllowed({ established, offline, retryEarly, terminal, retry })) {
         finished = true;
         setRecovery(0);
         setWaitingNetwork(false);
@@ -419,7 +426,8 @@ export function MachineDesktopPanel({
       let firstFrameTimer: number | undefined;
       let errorTimer: number | undefined;
       let drawnAt: number | undefined;
-      const disconnect = (label: string, terminal = false) => {
+      let startupError = false;
+      const disconnect = (label: string, terminal = false, retryEarly = false) => {
         if (disposed) return;
         cleanupSocket?.();
         setConnected(false);
@@ -427,7 +435,7 @@ export function MachineDesktopPanel({
         setStalled(false);
         setAction("");
         setController("agent");
-        retryConnection(label, terminal);
+        retryConnection(label, terminal, retryEarly);
       };
       lostConnection = disconnect;
       const watchStatus = () => {
@@ -571,6 +579,15 @@ export function MachineDesktopPanel({
         } else if (typeof event.data === "string") {
           try {
             const message = JSON.parse(event.data) as Record<string, unknown>;
+            const startup = desktopStartupSignal(message, Boolean(session.current));
+            if (startup === "starting") {
+              setPreparing(true);
+              return;
+            }
+            if (startup === "retry") {
+              startupError = true;
+              return;
+            }
             if (
               message.type === "connected" &&
               typeof message.session_id === "string" &&
@@ -584,6 +601,7 @@ export function MachineDesktopPanel({
               window.clearTimeout(errorTimer);
               watchStatus();
               setConnected(true);
+              setPreparing(false);
               updateControls(false);
               setStalled(false);
               setConnectionError(undefined);
@@ -653,11 +671,10 @@ export function MachineDesktopPanel({
         }
       };
       ws.onclose = (event) => {
-        const policy = [1002, 1003, 1008, 1010].includes(event.code);
-        const label = policy
-          ? event.reason?.trim().slice(0, 500) || "Desktop permission or runtime unavailable."
-          : event.code === 1013 && event.reason === "node_offline" ? NODE_OFFLINE_COPY : INTERRUPTED_COPY;
-        disconnect(label, policy);
+        const { label, terminal, retryEarly } = desktopCloseOutcome(
+          event, Boolean(session.current), startupError,
+        );
+        disconnect(label, terminal, retryEarly);
       };
       ws.onerror = () => {
         if (disposed) return;
@@ -674,6 +691,7 @@ export function MachineDesktopPanel({
         window.clearTimeout(firstFrameTimer);
         window.clearTimeout(errorTimer);
         updateControls(false);
+        setPreparing(false);
         session.current = "";
         send.current = () => false;
         if (paintRequest !== null) cancelAnimationFrame(paintRequest);
@@ -692,14 +710,14 @@ export function MachineDesktopPanel({
       if (finished || offline) return;
       offline = true;
       window.clearTimeout(retryTimer);
-      if (lostConnection) lostConnection(INTERRUPTED_COPY);
+      if (lostConnection) lostConnection(INTERRUPTED_COPY, false, retryingStartup);
       else setWaitingNetwork(true);
     };
     const resume = () => {
       if (finished || !offline) return;
       offline = false;
       setWaitingNetwork(false);
-      if (established) retryConnection(INTERRUPTED_COPY);
+      if (established || retryingStartup) retryConnection(INTERRUPTED_COPY, false, retryingStartup);
       else open();
     };
     window.addEventListener("offline", pause);
@@ -713,7 +731,7 @@ export function MachineDesktopPanel({
       cleanupSocket?.();
       cancelPendingMove();
     };
-  }, [nodeId, conversationId, attempt, display, contextId, cancelPendingMove, updateControls]);
+  }, [accountId, nodeId, conversationId, attempt, display, contextId, cancelPendingMove, updateControls]);
   const input = useCallback(
     (tool: string, args: Record<string, unknown>) => {
       const ws = socket.current;
@@ -1122,6 +1140,7 @@ export function MachineDesktopPanel({
               <p aria-live="polite" className="flex items-center gap-2 text-muted-foreground">
                 <span className="h-1.5 w-1.5 rounded-full bg-warning motion-safe:animate-pulse" aria-hidden="true" />
                 {waitingNetwork ? translateUi("Waiting for network…")
+                  : preparing ? translateUi(DESKTOP_PREPARING)
                   : connected ? translateUi("Waiting for the desktop image…")
                     : recovery
                       ? <span>{interruption && <span className="block">{translateUi(interruption)}</span>}
