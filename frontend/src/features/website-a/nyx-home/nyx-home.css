@@ -69,20 +69,20 @@ html.lenis,html.lenis body{height:auto}
 .nyx-home .on-ink{color:var(--slab-fg)}
 .nyx-home .on-ink .lede{color:#C9C6CF}
 
-/* buttons and links */
+/* buttons and links. Hover lifts are for a mouse only: on a touch screen a tap counts as a hover and the lift would stay stuck. */
 .nyx-home .btn{display:inline-flex;align-items:center;gap:10px;height:50px;padding:0 24px;border-radius:999px;background:var(--ink);color:var(--paper);font-weight:600;font-size:16px;white-space:nowrap;transition:transform .18s var(--ease),background .18s var(--ease),box-shadow .18s var(--ease)}
 .nyx-home .btn .arr{display:inline-block;transition:transform .2s var(--ease)}
-.nyx-home .btn:hover{transform:translateY(-2px);box-shadow:0 10px 22px -10px rgba(23,23,26,.55)}
-.nyx-home .btn:hover .arr{transform:translateX(4px)}
+@media (hover:hover) and (pointer:fine){.nyx-home .btn:hover{transform:translateY(-2px);box-shadow:0 10px 22px -10px rgba(23,23,26,.55)}}
+@media (hover:hover) and (pointer:fine){.nyx-home .btn:hover .arr{transform:translateX(4px)}}
 .nyx-home .btn:active{transform:translateY(0) scale(.98);box-shadow:none}
 .nyx-home .btn-sm{height:40px;padding:0 16px;border-radius:12px;font-size:15px}
 .nyx-home .btn-lilac{background:var(--lilac);color:#17171A} /* fixed dark text: --ink turns light at night */
-.nyx-home .btn-lilac:hover{background:#D6CBFF;box-shadow:0 10px 26px -10px rgba(151,117,250,.8)}
+@media (hover:hover) and (pointer:fine){.nyx-home .btn-lilac:hover{background:#D6CBFF;box-shadow:0 10px 26px -10px rgba(151,117,250,.8)}}
 .nyx-home .link{position:relative;display:inline-flex;align-items:center;gap:8px;font-weight:600;font-size:16px;padding:12px 0}
 .nyx-home .link::after{content:"";position:absolute;left:0;right:0;bottom:9px;height:1.5px;background:currentColor;transform:scaleX(0);transform-origin:left;transition:transform .3s var(--ease)}
-.nyx-home .link:hover::after{transform:scaleX(1)}
+@media (hover:hover) and (pointer:fine){.nyx-home .link:hover::after{transform:scaleX(1)}}
 .nyx-home .link .arr{transition:transform .2s var(--ease)}
-.nyx-home .link:hover .arr{transform:translateX(4px)}
+@media (hover:hover) and (pointer:fine){.nyx-home .link:hover .arr{transform:translateX(4px)}}
 
 /* nav: one floating bar that reads on every ground */
 .nyx-home .nav{position:fixed;top:0;left:0;right:0;z-index:60;pointer-events:none}
@@ -150,7 +150,8 @@ html.lenis,html.lenis body{height:auto}
 .nyx-home .obj{position:absolute;left:var(--x);top:var(--y);z-index:var(--z,1);font-size:var(--obj);padding:0;cursor:grab;touch-action:none;-webkit-user-select:none;user-select:none;text-align:left;border-radius:.6em}
 .nyx-home .obj:active{cursor:grabbing}
 .nyx-home .obj-in{position:relative;display:block;transform:rotate(var(--r,0deg));transition:transform .45s var(--ease);filter:drop-shadow(0 .45em .55em rgba(10,16,40,.22));font-stretch:84%;line-height:1.14;color:#17171A}
-.nyx-home .obj:hover .obj-in,.nyx-home .obj:focus-visible .obj-in{transform:rotate(calc(var(--r,0deg)*.3)) translateY(-.35em)}
+.nyx-home .obj:focus-visible .obj-in{transform:rotate(calc(var(--r,0deg)*.3)) translateY(-.35em)}
+@media (hover:hover) and (pointer:fine){.nyx-home .obj:hover .obj-in{transform:rotate(calc(var(--r,0deg)*.3)) translateY(-.35em)}}
 .nyx-home .shape{position:relative;display:block}
 .nyx-home .o-l{display:block;font-size:.76em;font-weight:600;opacity:.72;margin-bottom:.4em}
 .nyx-home .o-m{display:block;font-size:1.14em;font-weight:700;letter-spacing:-.01em}
@@ -205,7 +206,7 @@ html.lenis,html.lenis body{height:auto}
 .nyx-home .slot--wait{grid-template-columns:86px 1fr;row-gap:8px;padding-bottom:10px}
 .nyx-home .slot-act{grid-column:2;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .nyx-home .slot-act button{height:38px;padding:0 16px;border-radius:10px;font-weight:600;font-size:14.5px;transition:transform .15s var(--ease),filter .15s}
-.nyx-home .slot-act button:hover{transform:translateY(-1px);filter:brightness(.95)}
+@media (hover:hover) and (pointer:fine){.nyx-home .slot-act button:hover{transform:translateY(-1px);filter:brightness(.95)}}
 .nyx-home .slot-act button:active{transform:scale(.97)}
 .nyx-home .slot-act button[hidden]{display:none}
 .nyx-home .b-ok{background:var(--done);color:#fff}
@@ -251,7 +252,7 @@ html.lenis,html.lenis body{height:auto}
 .nyx-home .hub-out .hub-col-l{grid-column:1/-1}
 .nyx-home .tile{display:flex;align-items:center;gap:12px;height:54px;padding:0 16px;border-radius:14px;background:var(--card);border:1px solid var(--line);font-size:15.5px;font-weight:600;letter-spacing:-.01em;transition:transform .2s var(--ease),border-color .2s,box-shadow .2s}
 .nyx-home .tile img{width:22px;height:22px;object-fit:contain;flex:none}
-.nyx-home .tile:hover{transform:translateY(-2px);border-color:var(--ink);box-shadow:0 12px 22px -16px rgba(23,23,26,.5)}
+@media (hover:hover) and (pointer:fine){.nyx-home .tile:hover{transform:translateY(-2px);border-color:var(--ink);box-shadow:0 12px 22px -16px rgba(23,23,26,.5)}}
 .nyx-home .hub-core{position:relative;z-index:1;width:clamp(96px,10vw,132px);aspect-ratio:1;border-radius:30px;background:var(--slab);display:grid;place-items:center;box-shadow:0 26px 50px -24px rgba(23,23,26,.7)}
 .nyx-home .hub-core img{width:52%}
 .nyx-home .hub-core::after{content:"";position:absolute;inset:-10px;border-radius:38px;border:1.5px solid var(--violet);opacity:0;animation:nyx-ring 3.2s var(--ease) infinite}
@@ -319,9 +320,10 @@ html.lenis,html.lenis body{height:auto}
 .nyx-home .fc-done svg{width:11px;height:11px}
 .nyx-home .flow.s4 .fc-done{opacity:1}
 .nyx-home .flow-wire{position:relative;width:2px;height:16px;margin-left:30px;background:repeating-linear-gradient(var(--home-rule-strong) 0 4px,transparent 4px 8px)}
-.nyx-home .flow-wire i{position:absolute;left:-4px;top:0;width:10px;height:10px;border-radius:50%;background:var(--violet);opacity:0}
+.nyx-home .flow-wire i{position:absolute;left:-4px;top:-5px;width:10px;height:10px;border-radius:50%;background:var(--violet);opacity:0}
 .nyx-home .flow[data-step="1"] .flow-wire[data-w="1"] i,.nyx-home .flow[data-step="3"] .flow-wire[data-w="3"] i{animation:nyx-fdrop .45s var(--ease) forwards}
-@keyframes nyx-fdrop{0%{top:-5px;opacity:0}20%{opacity:1}100%{top:calc(100% - 5px);opacity:1}}
+/* the wire is 16px long, so the dot travels 16px: transform, not top, so no layout work per frame */
+@keyframes nyx-fdrop{0%{transform:translateY(0);opacity:0}20%{opacity:1}100%{transform:translateY(16px);opacity:1}}
 .nyx-home .swap-facts{display:grid;grid-template-columns:1fr 1fr;gap:0;border-top:1px solid var(--line)}
 .nyx-home .swap-facts div{padding:12px 16px 0 0;font-size:14px;color:var(--body);line-height:1.4}
 .nyx-home .swap-facts div+div{padding-left:18px;border-left:1px solid var(--line)}
@@ -344,7 +346,7 @@ html.lenis,html.lenis body{height:auto}
 .nyx-home .jobs.is-rail .wrap{overflow:visible}
 /* every ticket is as tall as the tallest one: the description takes the spare room, so the dashed rule, the steps and "Use this job" line up across the row */
 .nyx-home .job{display:flex;transition:transform .25s var(--ease)}
-.nyx-home .job:hover{transform:translateY(-4px)}
+@media (hover:hover) and (pointer:fine){.nyx-home .job:hover{transform:translateY(-4px)}}
 .nyx-home .job .ticket-wrap{display:flex;flex:1;min-width:0}
 .nyx-home .job .ticket{display:flex;flex-direction:column;flex:1;min-width:0;padding-top:20px}
 .nyx-home .job .job-desc{flex:1 0 auto}
@@ -357,7 +359,7 @@ html.lenis,html.lenis body{height:auto}
 .nyx-home .job .t-what{font-size:14.5px;font-weight:500}
 .nyx-home .job-go{display:flex;justify-content:space-between;align-items:center;padding-top:14px;font-weight:600;font-size:15px}
 .nyx-home .job-go .arr{transition:transform .2s var(--ease)}
-.nyx-home .job:hover .job-go .arr{transform:translateX(5px)}
+@media (hover:hover) and (pointer:fine){.nyx-home .job:hover .job-go .arr{transform:translateX(5px)}}
 
 /* ---------- 8. close and footer ---------- */
 /* the close has its own, deeper near-black; an eased fade: it starts almost invisibly and gathers into the dark, so there is no edge where it begins */
@@ -441,7 +443,7 @@ html.lenis,html.lenis body{height:auto}
 .nyx-home[data-theme="light"] .close{--close-bg:#E4E2DB}
 .nyx-home[data-theme="light"] .close .big em{color:var(--violet-deep)}
 .nyx-home[data-theme="light"] .close .btn-lilac{background:var(--ink);color:var(--paper)}
-.nyx-home[data-theme="light"] .close .btn-lilac:hover{background:#000;box-shadow:0 10px 22px -10px rgba(23,23,26,.55)}
+@media (hover:hover) and (pointer:fine){.nyx-home[data-theme="light"] .close .btn-lilac:hover{background:#000;box-shadow:0 10px 22px -10px rgba(23,23,26,.55)}}
 .nyx-home[data-theme="light"] .foot-grid{color:var(--body)}
 .nyx-home[data-theme="light"] .foot-links a:hover{color:var(--ink)}
 
@@ -535,7 +537,8 @@ html.lenis,html.lenis body{height:auto}
 
 /* ---------- reduced motion: everything rests in its finished state ---------- */
 @media (prefers-reduced-motion:reduce){
-  .nyx-home *,.nyx-home *::before,.nyx-home *::after{animation:none!important;transition-duration:.01ms!important}
+  /* reduced motion means no movement, not no feedback: colours and opacity still fade, everything else changes at once */
+  .nyx-home *,.nyx-home *::before,.nyx-home *::after{animation:none!important;transition-property:color,background-color,border-color,opacity,box-shadow,fill,stroke!important}
   .nyx-home .hub-lines path.pulse{display:none}
 }
 .nyx-home .plan-what{grid-row:1}
@@ -669,7 +672,10 @@ html.lenis,html.lenis body{height:auto}
 @media (max-width:959px){
   .nyx-home .hero{padding-top:104px}
   .nyx-home .hero-grid{grid-template-columns:minmax(0,1fr)}
-  .nyx-home .nstage{justify-self:center;width:min(100%,460px);margin:12px 0 0}
+  /* stacked under the text, the counter line sits above the circle with clear air on both sides:
+     16px to the ring below it, and more than that to the line of text above, so it reads as the circle's label */
+  .nyx-home .nstage{justify-self:center;width:min(100%,460px);margin:52px 0 0}
+  .nyx-home .n-count{top:auto;bottom:calc(100% + 10px)}
 }
 @media (max-width:560px){
   .nyx-home .hero h1{font-size:44px}
@@ -748,7 +754,7 @@ html.lenis,html.lenis body{height:auto}
 .nyx-home[data-theme="dark"] :is(.outcome,.hub-core){box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
 .nyx-home[data-theme="dark"] .phone{border:1px solid rgba(255,255,255,.1)}
 .nyx-home[data-theme="dark"] .run-inner{box-shadow:0 -30px 60px -30px rgba(0,0,0,.8)}
-.nyx-home[data-theme="dark"] .tile:hover{box-shadow:0 12px 22px -16px rgba(0,0,0,.9)}
+@media (hover:hover) and (pointer:fine){.nyx-home[data-theme="dark"] .tile:hover{box-shadow:0 12px 22px -16px rgba(0,0,0,.9)}}
 /* the rule switch keeps white text readable: solid thumbs, not the brighter night text greens and reds */
 /* black glyph logos turn white at night */
 .nyx-home[data-theme="dark"] img:is([src$="icons/x.svg"],[src$="icons/github.svg"],[src$="icons/notion.svg"],[src$="icons/openai.svg"],[src$="icons/elevenlabs.svg"]):not(.ic-ink){filter:invert(1) hue-rotate(180deg)}
@@ -857,7 +863,7 @@ html.lenis,html.lenis body{height:auto}
 .nyx-home .explore-page p{font-size:14px;color:var(--body);margin-top:8px;max-width:32ch}
 .nyx-home .explore-go{display:flex;align-items:center;gap:7px;font-size:12px;white-space:nowrap}
 .nyx-home .explore-go svg{transition:transform .2s var(--ease)}
-.nyx-home .explore-page:hover .explore-go svg{transform:translate(3px,-3px)}
+@media (hover:hover) and (pointer:fine){.nyx-home .explore-page:hover .explore-go svg{transform:translate(3px,-3px)}}
 
 @media(max-width:959px){
   .nyx-home .overview-heading{grid-template-columns:1fr;gap:22px}
@@ -882,8 +888,10 @@ html.lenis,html.lenis body{height:auto}
   .nyx-home .nav .btn{font-size:13px;padding-inline:11px;margin-left:0}
   .nyx-home .nav .theme-btn{width:32px;margin:0}
   .nyx-home .site-more-menu{position:absolute;top:calc(100% + 12px);left:auto;right:0;width:calc(100vw - 40px);max-width:none}
-  .nyx-home .hub-in .tile:has(.tile-status){font-size:12px}
-  .nyx-home .tile-status{font-size:8px}
+  /* a phone chip is too narrow for the name and its status side by side: the status sits under the name, in line with it */
+  .nyx-home .hub-in .tile:has(.tile-status){display:grid;grid-template-columns:22px minmax(0,1fr);column-gap:9px;row-gap:1px;align-content:center;height:50px;min-height:0;padding-block:0;line-height:1.15}
+  .nyx-home .hub-in .tile:has(.tile-status) img{grid-column:1;grid-row:1/3;align-self:center}
+  .nyx-home .tile-status{grid-column:2;margin-left:0;font-size:9px;line-height:1.2}
 }
 @media(prefers-reduced-motion:reduce){
   .nyx-home :is(.site-more>summary svg,.catalog-toggle>svg,.explore-go svg){transition:none}

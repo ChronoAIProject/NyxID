@@ -1,91 +1,77 @@
 {
   "en": {
-    "title": "Pay as you go. 15% markup.",
+    "title": "Pay as you go. No subscription.",
     "label": "Pricing",
     "heading": "Pay as you go.",
-    "highlight": "15% markup.",
-    "description": "Services we pay for on your behalf include a 15% markup. Bring your own provider account and pay no platform fee.",
+    "highlight": "No subscription.",
+    "description": "One prepaid balance covers the models, SMS and calls we supply. Apps you connect with your own account stay on that account.",
+    "answers": [
+      {
+        "question": "A monthly fee?",
+        "answer": "None.",
+        "text": "No subscription and no monthly minimum. You top up prepaid credits, and there is nothing to cancel."
+      },
+      {
+        "question": "What does it cover?",
+        "answer": "More than {count} tools to connect.",
+        "text": "Models, SMS and calls we supply come out of one balance; apps you connect with your own account stay on that account.",
+        "note": true
+      },
+      {
+        "question": "Can I use my own accounts?",
+        "answer": "Yes.",
+        "text": "Connect your own provider account and we add nothing for that service.",
+        "note": true
+      },
+      {
+        "question": "What will it cost?",
+        "answer": "It follows the work.",
+        "text": "You pay for what your assistants actually do. A quiet month costs less; a busy month costs more."
+      }
+    ],
+    "markupText": "The 15% pays for the work listed above: running the provider accounts, payments, tax, support and your itemised bill. It applies only to services we pay for on your behalf.",
     "commitmentLabel": "Our pricing policy",
     "commitmentHeading": "One clear markup:",
     "commitmentHighlight": "15%.",
-    "commitmentDescription": "Models are priced at the provider’s published API rate plus 15%. Tools, SMS and calls are priced at supplier cost plus 15% when we pay for them on your behalf.",
-    "checks": [
-      {
-        "title": "Clear price basis",
-        "text": "Published API prices for models; supplier cost for other services. Each is multiplied by 1.15."
-      },
-      {
-        "title": "Itemised usage",
-        "text": "See how much you use and what you pay for each service."
-      },
-      {
-        "title": "Bring your own account",
-        "text": "Pay the provider directly, with no markup or platform fee from us for that service."
-      }
-    ],
+    "commitmentDescription": "Models are priced at the provider’s published pay-as-you-go API rate in US dollars at the time of use, plus 15%. Tools, SMS and calls are priced at supplier cost plus 15% when we pay for them on your behalf. Nothing else is added: no top-up fee, no subscription and no monthly minimum.",
+    "calcHeading": "Try your own usage",
+    "calcLabel": "Model usage this month",
+    "calcGst": "I’m in Singapore (add 9% GST)",
     "exampleLabel": "How the markup works",
     "exampleRows": [
       {
         "label": "Model usage at published API rates",
-        "amount": "US$100.00",
         "total": false
       },
-      { "label": "NyxID markup (15%)", "amount": "US$15.00", "total": false },
+      {
+        "label": "NyxID markup (15%)",
+        "total": false
+      },
       {
         "label": "Usage price before GST",
-        "amount": "US$115.00",
         "total": true
       },
-      { "label": "Singapore GST (9%)", "amount": "US$10.35", "total": false },
+      {
+        "label": "Singapore GST (9%)",
+        "total": false
+      },
       {
         "label": "Singapore price including GST",
-        "amount": "US$125.35",
         "total": true
       }
     ],
     "exampleNote": "Illustrative model usage, not a minimum spend or a fixed package. All amounts are in US dollars. Singapore customers pay 9% GST on usage, separately from the 15% markup.",
     "pricingLabel": "How pricing works",
-    "pricingHeading": "Choose how you pay providers",
-    "cards": [
-      {
-        "badge": "We pay providers",
-        "title": "Usage plus 15%",
-        "text": "Use the provider accounts we supply. Your prepaid balance pays for models, tools, SMS and calls at the rates described above."
-      },
-      {
-        "badge": "Your own accounts",
-        "title": "No platform fee",
-        "text": "Connect your own model or service account. The provider bills you directly for that service, and we add no markup or platform fee."
-      },
-      {
-        "badge": "Prepaid credits",
-        "title": "Top up, then use",
-        "text": "1 credit = US$1. Paid usage draws down your balance. No monthly subscription; you pay for what you use."
-      }
-    ],
-    "freeNote": "Self-hosting the open-source edition is free. Any provider or infrastructure costs you incur remain yours to pay.",
     "faqLabel": "FAQ",
     "faqHeading": "Pricing questions",
     "faqs": [
       {
-        "question": "Why is there a 15% markup?",
-        "answer": "The markup helps cover payment processing, hosting and currency costs when we pay providers on your behalf. We use one percentage across these services so the pricing is straightforward."
-      },
-      {
         "question": "How is the markup calculated?",
-        "answer": "Multiply the model provider’s published API price, or the supplier cost of tools, SMS and calls, by 1.15. Applicable GST is added separately. The example above shows both the price before GST and the Singapore price including GST."
+        "answer": "Take the provider’s published pay-as-you-go API price for the model, or the supplier cost for tools, SMS and calls, and multiply by 1.15. Where a provider publishes separate rates, for example for cached input, the matching rate is used. GST, where it applies, is added on usage. The example above shows both the price before GST and the Singapore price including GST."
       },
       {
         "question": "What are credits?",
-        "answer": "Credits are your prepaid balance: 1 credit = US$1. Usage and any applicable GST are deducted from that balance."
-      },
-      {
-        "question": "Can I use my own API keys?",
-        "answer": "Yes. Connect your own provider account and pay that provider directly. We charge no markup or platform fee for services billed to your own account."
-      },
-      {
-        "question": "Is there a subscription?",
-        "answer": "No monthly subscription. Pay as you go for the services we pay for on your behalf, or use your own provider accounts."
+        "answer": "Credits are your prepaid balance: 1 credit = US$1. Usage, and any applicable GST, is deducted from that balance. Top-ups themselves carry no GST. Purchased credits expire one year after payment."
       },
       {
         "question": "Can I self-host for free?",
@@ -93,87 +79,129 @@
       }
     ],
     "ctaHeading": "Know what you pay for.",
-    "ctaDescription": "Use our provider accounts with a clear 15% markup, or connect your own at no platform fee.",
     "start": "Get started",
     "talk": "Talk to us",
-    "browse": "Browse solutions"
+    "browse": "Browse solutions",
+    "offerLabel": "What’s included",
+    "offerHeading": "Everything your assistants need, on one bill.",
+    "offerItems": [
+      {
+        "icon": "models",
+        "title": "Models and services we supply",
+        "text": "Anthropic, OpenAI, Google and other model providers, plus SMS and calls, all on one prepaid balance. Apps in the Tools directory connect with your own accounts."
+      },
+      {
+        "icon": "accounts",
+        "title": "No provider sign-ups",
+        "text": "For the services we supply, we run the provider accounts, so you don’t open and fund one with each provider."
+      },
+      {
+        "icon": "bill",
+        "title": "One itemised bill",
+        "text": "Every service we supply on one bill, line by line, in US dollars."
+      },
+      {
+        "icon": "payments",
+        "title": "Payments and tax handled",
+        "text": "For the services we supply, payment processing, currency conversion and tax are done for you."
+      },
+      {
+        "icon": "keys",
+        "title": "Keys stay with NyxID",
+        "text": "Your agents act with a NyxID identity. The real credentials stay in NyxID or on your credential node."
+      },
+      {
+        "icon": "approvals",
+        "title": "You approve what matters",
+        "text": "Service access, operation limits and approval rules decide what each agent can do."
+      },
+      {
+        "icon": "channels",
+        "title": "Ask from where you chat",
+        "text": "Send requests on Telegram, X or the NyxID app."
+      },
+      {
+        "icon": "support",
+        "title": "Support included",
+        "text": "Help from our team when something needs a person."
+      }
+    ],
+    "basisLabel": "How the price is worked out",
+    "footnote": "Except X. Requests to X go through NyxID’s X app, so they are charged to your balance even when you connect your own X account."
   },
   "zh": {
-    "title": "按用量付费，统一加成 15%。",
+    "title": "按用量付费，无需订阅。",
     "label": "价格",
     "heading": "按用量付费，",
-    "highlight": "统一加成 15%。",
-    "description": "由我们代付的服务统一加成 15%。接入你自己的服务商账号，我们不收平台费。",
+    "highlight": "无需订阅。",
+    "description": "一个预付余额即可支付我们代付的模型、短信和通话。用你自己账号连接的应用，费用仍由该账号承担。",
+    "answers": [
+      {
+        "question": "要付月费吗？",
+        "answer": "不用。",
+        "text": "没有订阅，也没有每月最低消费。你预充积分，按用量扣除，没有需要取消的订阅。"
+      },
+      {
+        "question": "包含哪些服务？",
+        "answer": "超过 {count} 个可连接的工具。",
+        "text": "我们代付的模型、短信和通话从同一个余额扣除；用你自己账号连接的应用，费用仍由该账号承担。",
+        "note": true
+      },
+      {
+        "question": "可以用自己的账号吗？",
+        "answer": "可以。",
+        "text": "接入你自己的服务商账号，该项服务我们不加收任何费用。",
+        "note": true
+      },
+      {
+        "question": "要花多少？",
+        "answer": "费用随工作量变化。",
+        "text": "你为助手实际完成的工作付费。清闲的月份花得少，忙碌的月份花得多。"
+      }
+    ],
+    "markupText": "这 15% 用于上方列出的工作：管理服务商账号、支付、税务、客户支持和明细账单。只对我们代付的服务收取。",
     "commitmentLabel": "定价政策",
     "commitmentHeading": "统一、透明的加成：",
     "commitmentHighlight": "15%。",
-    "commitmentDescription": "模型按服务商公布的 API 价格加成 15%。工具、短信和通话，在由我们代付时，按供应商成本加成 15%。",
-    "checks": [
-      {
-        "title": "明确的计价基准",
-        "text": "模型以公布的 API 价格为基准，其他服务以供应商成本为基准，统一乘以 1.15。"
-      },
-      { "title": "用量明细", "text": "查看各项服务的用量和费用。" },
-      {
-        "title": "自带服务商账号",
-        "text": "直接向服务商付款，该项服务我们不加价，也不收平台费。"
-      }
-    ],
+    "commitmentDescription": "模型按服务商公布的按用量计费 API 价格（以使用时的美元价格为准）加成 15%。工具、短信和通话，在由我们代付时，按供应商成本加成 15%。除此之外不加任何费用：没有充值手续费、没有订阅，也没有每月最低消费。",
+    "calcHeading": "试算你的用量",
+    "calcLabel": "本月模型用量",
+    "calcGst": "我在新加坡（另加 9% GST）",
     "exampleLabel": "加成如何计算",
     "exampleRows": [
       {
         "label": "按公布的 API 价格计算的模型用量",
-        "amount": "US$100.00",
         "total": false
       },
-      { "label": "NyxID 加成（15%）", "amount": "US$15.00", "total": false },
-      { "label": "不含 GST 的用量价格", "amount": "US$115.00", "total": true },
-      { "label": "新加坡 GST（9%）", "amount": "US$10.35", "total": false },
-      { "label": "新加坡含 GST 价格", "amount": "US$125.35", "total": true }
+      {
+        "label": "NyxID 加成（15%）",
+        "total": false
+      },
+      {
+        "label": "不含 GST 的用量价格",
+        "total": true
+      },
+      {
+        "label": "新加坡 GST（9%）",
+        "total": false
+      },
+      {
+        "label": "新加坡含 GST 价格",
+        "total": true
+      }
     ],
     "exampleNote": "仅为模型用量的计算示例，不代表最低消费或固定套餐。所有金额均为美元。新加坡商户的用量另加 9% GST，与 15% 加成分开计算。",
     "pricingLabel": "计费方式",
-    "pricingHeading": "选择如何向服务商付款",
-    "cards": [
-      {
-        "badge": "我们代付",
-        "title": "用量加成 15%",
-        "text": "使用我们提供的服务商账号。模型、工具、短信和通话按上述规则计费，从预付余额中扣除。"
-      },
-      {
-        "badge": "自带账号",
-        "title": "不收平台费",
-        "text": "接入你自己的模型或服务账号。该项服务由服务商直接向你收费，我们不加价，也不收平台费。"
-      },
-      {
-        "badge": "预付积分",
-        "title": "先充值，后使用",
-        "text": "1 credit = 1 美元。付费用量从余额中扣除，没有月度订阅费，按实际用量付费。"
-      }
-    ],
-    "freeNote": "开源版可免费自托管。你使用的服务商和基础设施费用仍由你承担。",
     "faqLabel": "常见问题",
     "faqHeading": "价格问题",
     "faqs": [
       {
-        "question": "为什么加成 15%？",
-        "answer": "由我们代付服务商费用时，加成用于分担支付手续费、托管成本和汇率波动。各项代付服务采用同一比例，方便理解和计算。"
-      },
-      {
         "question": "加成如何计算？",
-        "answer": "模型按服务商公布的 API 价格，工具、短信和通话按供应商成本，统一乘以 1.15。适用的 GST 另计。上方示例同时列出不含 GST 的价格和新加坡含 GST 的价格。"
+        "answer": "以服务商公布的模型按用量计费 API 价格，或工具、短信和通话的供应商成本，乘以 1.15。如果服务商公布了不同档位的价格，例如缓存输入价格，则使用对应的价格。适用的 GST 按用量另行计算。上方示例同时列出不含 GST 的价格和新加坡含 GST 的价格。"
       },
       {
         "question": "积分是什么？",
-        "answer": "积分是你的预付余额：1 credit = 1 美元。用量及适用的 GST 从余额中扣除。"
-      },
-      {
-        "question": "能用我自己的 API 密钥吗？",
-        "answer": "可以。接入自己的服务商账号，直接向服务商付款。由你自己的账号结算的服务，我们不加价，也不收平台费。"
-      },
-      {
-        "question": "有订阅费吗？",
-        "answer": "没有月度订阅费。由我们代付的服务按用量收费，你也可以使用自己的服务商账号。"
+        "answer": "积分是你的预付余额：1 积分 = 1 美元。用量及适用的 GST 从余额中扣除。充值本身不收 GST。购买的积分在付款一年后过期。"
       },
       {
         "question": "可以免费自托管吗？",
@@ -181,9 +209,54 @@
       }
     ],
     "ctaHeading": "每一笔费用，清清楚楚。",
-    "ctaDescription": "使用我们的服务商账号，统一加成 15%；接入自己的账号，不收平台费。",
     "start": "开始使用",
     "talk": "联系我们",
-    "browse": "浏览方案"
+    "browse": "浏览方案",
+    "offerLabel": "包含的服务",
+    "offerHeading": "助手需要的一切，合并在一份账单里。",
+    "offerItems": [
+      {
+        "icon": "models",
+        "title": "我们代付的模型和服务",
+        "text": "Anthropic、OpenAI、Google 等模型服务商，以及短信和通话，共用一个预付余额。工具目录中的应用使用你自己的账号连接。"
+      },
+      {
+        "icon": "accounts",
+        "title": "无需逐个注册服务商",
+        "text": "对于我们代付的服务，服务商账号由我们管理，你不必在每个服务商开户充值。"
+      },
+      {
+        "icon": "bill",
+        "title": "一份明细账单",
+        "text": "我们代付的所有服务合并为一份账单，逐项列出，以美元计价。"
+      },
+      {
+        "icon": "payments",
+        "title": "支付与税务已处理",
+        "text": "对于我们代付的服务，支付处理、货币兑换和税务都由我们完成。"
+      },
+      {
+        "icon": "keys",
+        "title": "凭据留在 NyxID",
+        "text": "智能体使用 NyxID 身份行事。真实凭据保留在 NyxID 或你的凭据节点中。"
+      },
+      {
+        "icon": "approvals",
+        "title": "重要操作由你批准",
+        "text": "服务、操作和审批规则决定每个智能体能做什么。"
+      },
+      {
+        "icon": "channels",
+        "title": "在聊天应用里提出请求",
+        "text": "在 Telegram、X 或 NyxID 应用里发出请求。"
+      },
+      {
+        "icon": "support",
+        "title": "包含客户支持",
+        "text": "需要人工帮助时，由我们的团队协助。"
+      }
+    ],
+    "basisLabel": "价格如何计算",
+    "footnote": "X 除外。发往 X 的请求经由 NyxID 的 X 应用，即使连接的是你自己的 X 账号，也会从余额扣费。"
   }
 }

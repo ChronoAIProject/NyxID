@@ -40,7 +40,7 @@ export interface ChannelBotItem extends Readonly<ChannelBotGateway> {
   readonly id: string;
   readonly platform: ChannelPlatform;
   readonly label: string;
-  readonly platform_bot_id: string;
+  readonly platform_bot_id?: string;
   readonly platform_bot_username: string;
   readonly webhook_registered: boolean;
   readonly status: ChannelBotStatus;
@@ -59,6 +59,8 @@ export interface ChannelBotListResponse {
 }
 
 export interface ChannelBotDetail extends ChannelBotItem {
+  /** Server-authorized management projection; false for org Members/Viewers. */
+  readonly can_manage?: boolean;
   readonly x_events?: readonly XChannelEvent[];
   readonly last_verification?: BotVerification | null;
   readonly webhook_ingestion?: boolean;
@@ -75,10 +77,10 @@ export interface ChannelBotDetail extends ChannelBotItem {
   readonly webhook_url?: string;
   readonly webhook_secret_label?: string | null;
   readonly setup_instructions?: readonly string[];
-  readonly conversations_count: number;
-  readonly app_secret_configured: boolean;
-  readonly lark_verification_token_configured: boolean;
-  readonly lark_encrypt_key_configured: boolean;
+  readonly conversations_count?: number;
+  readonly app_secret_configured?: boolean;
+  readonly lark_verification_token_configured?: boolean;
+  readonly lark_encrypt_key_configured?: boolean;
   /** Lark/Feishu only: deep link to the developer console permissions
    *  page with the scopes NyxID's adapter needs already pre-selected.
    *  `null` for non-Lark platforms or when the bot has no `app_id`. */

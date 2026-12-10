@@ -40,7 +40,7 @@ wss.on('connection',connection=>connection.on('message',(raw,binary)=>{
       if(target){screenshotTargets.delete(id);screenshotWrites.push(fs.writeFile(target,raw.subarray(54)));}
     }
     if(raw.subarray(0,4).toString()==='NYXM'&&raw[4]===10)gatewayCancels.push(raw.subarray(6,22).toString('hex'));
-    if(raw.subarray(0,4).toString()==='NYXM')frames.push({at:performance.now(),bytes:raw.length,kind:raw[4],session:raw.subarray(6,22).toString('hex')});
+    if(raw.subarray(0,4).toString()==='NYXM')frames.push({at:performance.now(),bytes:raw.length,kind:raw[4],session:raw.subarray(6,22).toString('hex'),...(raw[4]===11?{payload:raw.subarray(30).toString('utf8')}:{})});
     else {const stream=transfers.get(raw.subarray(0,36).toString());if(stream){stream.chunks.push(raw.subarray(36));stream.size+=raw.length-36;assert(stream.size<=5*1024*1024);}}
     return;
   }
@@ -122,6 +122,32 @@ async function measureFrames(label,duration,action){
  while(performance.now()-start<duration){if(action){const result=await action();assert(!result.error,JSON.stringify(result));actions++;await delay(20);}else await delay(100);}
  const end=performance.now(),sample=frames.filter(f=>f.kind===1&&f.at>=start&&f.at<=end);
  return {scenario:label,seconds:(end-start)/1000,actions,frames:sample.length,fps:sample.length*1000/(end-start),bytes_per_second:sample.reduce((sum,f)=>sum+f.bytes,0)*1000/(end-start)};
+}
+
+async function listContainerWorkers(){
+ const pids=[];
+ for(const entry of await fs.readdir('/proc')){
+  if(!/^\d+$/.test(entry))continue;
+  const pid=Number(entry);
+  if(pid<=1||pid===process.pid)continue;
+  const status=await fs.readFile(`/proc/${pid}/status`,'utf8').catch(()=>'');
+  // Node is PID 1 in the e2e container and does not reap reparented orphans.
+  if(!status||/^State:\s+Z\b/m.test(status))continue;
+  const cmd=await fs.readFile(`/proc/${pid}/cmdline`).then(b=>b.toString(),()=>'');
+  const uidLine=status.match(/^Uid:\s+(\d+)/m)?.[1];
+  const uid=uidLine===undefined?-1:Number(uidLine);
+  if([1000,1001,1002].includes(uid)||uid>=60000||/nyxid|Xvfb|openbox|dbus|at-spi|dconf|chromium|cua-driver|runuser/.test(cmd))pids.push(pid);
+ }
+ return pids;
+}
+async function killContainerWorkers(){
+ for(let attempt=0;attempt<20;attempt++){
+  const pids=await listContainerWorkers();
+  if(pids.length===0)return;
+  for(const pid of pids){try{process.kill(pid,'SIGKILL');}catch{}}
+  await delay(50);
+ }
+ assert.deepEqual(await listContainerWorkers(),[],'all previous container workers must exit before restart');
 }
 
 try{
@@ -274,8 +300,40 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
 
  // A small realistic task: filter a catalog, choose a result, complete a form,
  // choose priority and submit. Each extension action also observes the page.
- const savedTasks=[],ticketPosts=[],priorityPosts=[];
+ const savedTasks=[],ticketPosts=[],priorityPosts=[],pastePosts=[];
  browserSite=http.createServer((req,res)=>{
+  if(req.method==='POST'&&req.url==='/owner-paste'){const chunks=[];req.on('data',chunk=>{chunks.push(chunk);});req.on('end',()=>{const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));pastePosts.push(body.value);res.setHeader('content-type','text/plain');res.end('ok');});return;}
+  if(req.url==='/owner-paste'){
+   res.setHeader('content-type','text/html');
+   res.end(`<!doctype html><title>Owner paste fixture</title>
+   <style>body{margin:0;padding:30px;font:20px sans-serif}#log{display:block;width:720px;height:240px;margin-bottom:24px;font:16px monospace}#submit{width:200px;height:56px;font:20px sans-serif}</style>
+   <textarea id="log"></textarea><button id="submit" type="button">Submit handover</button>
+   <script>
+    const area=document.querySelector('#log'),submit=document.querySelector('#submit');
+    area.addEventListener('focus',()=>fetch('/event?paste=focused'));
+    area.addEventListener('mouseup',()=>fetch('/event?paste=clicked'));
+    submit.addEventListener('click',()=>fetch('/owner-paste',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({value:area.value})}));
+    function emitReady(){
+     if(outerWidth<innerWidth||outerHeight<innerHeight||outerWidth<=0||outerHeight<=0){
+      setTimeout(emitReady,10);
+      return;
+     }
+     const uiX=(outerWidth-innerWidth)/2,uiY=outerHeight-innerHeight-uiX;
+     const box=area.getBoundingClientRect(),btn=submit.getBoundingClientRect();
+     fetch('/event?'+new URLSearchParams({
+      paste:'ready',
+      x:Math.round(screenX+uiX+box.left+box.width/2),
+      y:Math.round(screenY+uiY+box.top+box.height/2),
+      submit_x:Math.round(screenX+uiX+btn.left+btn.width/2),
+      submit_y:Math.round(screenY+uiY+btn.top+btn.height/2),
+      blur_x:Math.round(screenX+uiX+box.right+80),
+      blur_y:Math.round(screenY+uiY+box.top+40)
+     }));
+    }
+    window.addEventListener('load',emitReady);
+   </script>`);
+   return;
+  }
   if(req.method==='POST'&&req.url==='/ticket-form'){let body='';req.on('data',chunk=>{body+=chunk;});req.on('end',()=>{ticketPosts.push(body);res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket recorded</title><h1>Ticket recorded</h1>');});return;}
   if(req.url==='/ticket-form'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket form</title><form method="post" action="/ticket-form"><input name="note" aria-label="Ticket note" value="draft"><button type="submit">Record ticket</button></form>');return;}
   if(req.method==='POST'&&(req.url==='/priority-form'||req.url==='/priority-form-enabled')){let body='';req.on('data',chunk=>{body+=chunk;});req.on('end',()=>{priorityPosts.push({url:req.url,body});res.setHeader('content-type','text/html');res.end('<!doctype html><title>Priority recorded</title><h1>Priority recorded</h1>');});return;}
@@ -306,7 +364,11 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
      document.title='Ticket 44 assigned';
      send({kanban:'drop',x:Math.round(e.clientX),y:Math.round(e.clientY),parent:card.parentElement.id});
     });
-    window.addEventListener('load',()=>{
+    function emitReady(){
+     if(outerWidth<innerWidth||outerHeight<innerHeight||outerWidth<=0||outerHeight<=0){
+      setTimeout(emitReady,10);
+      return;
+     }
      const uiX=(outerWidth-innerWidth)/2,uiY=outerHeight-innerHeight-uiX;
      const cardRect=card.getBoundingClientRect(),assignedRect=assigned.getBoundingClientRect();
      send({
@@ -317,8 +379,41 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
       edge_x:Math.round(screenX+uiX+assignedRect.left+8),
       to_y:Math.round(screenY+uiY+assignedRect.top+assignedRect.height/2)
      });
-    });
+    }
+    window.addEventListener('load',emitReady);
    </script>`);
+   return;
+  }
+  if(req.url.startsWith('/owner-input')){
+   res.setHeader('content-type','text/html');
+   res.end(`<!doctype html><title>Owner input fixture</title>
+   <style>body{margin:0;padding:40px;font:20px sans-serif}button{font:24px sans-serif;padding:24px 48px}</style>
+   <button id="counter">Count clicks</button>
+   <script>
+    const send=data=>fetch('/event?'+new URLSearchParams(data));
+    const btn=document.querySelector('#counter');
+    btn.addEventListener('click',e=>send({owner_input:'click',detail:e.detail}));
+    btn.addEventListener('dblclick',e=>send({owner_input:'dblclick',detail:e.detail}));
+    window.addEventListener('keydown',e=>send({owner_input:'keydown',key:e.key}));
+    function emitReady(){
+     if(outerWidth<innerWidth||outerHeight<innerHeight||outerWidth<=0||outerHeight<=0){setTimeout(emitReady,10);return;}
+     const uiX=(outerWidth-innerWidth)/2,uiY=outerHeight-innerHeight-uiX;
+     const r=btn.getBoundingClientRect();
+     send({owner_input:'ready',btn_x:Math.round(screenX+uiX+r.left+r.width/2),btn_y:Math.round(screenY+uiY+r.top+r.height/2),body_x:Math.round(screenX+uiX+400),body_y:Math.round(screenY+uiY+260)});
+    }
+    window.addEventListener('load',emitReady);
+   </script>`);
+   return;
+  }
+  if(req.url.startsWith('/owner-ticket')){
+   const requested=new URL(req.url,'http://fixture').searchParams.get('trial')??'';
+   const trial=/^[0-9]{1,3}$/.test(requested)?requested:'0';
+   res.setHeader('content-type','text/html');
+   res.end(`<!doctype html><title>Owner ticket ${trial}</title>
+   <script>
+    window.addEventListener('keydown',e=>fetch('/event?'+new URLSearchParams({owner_input:'ticket_keydown',trial:${JSON.stringify(trial)},key:e.key})));
+    window.addEventListener('load',()=>fetch('/event?'+new URLSearchParams({owner_input:'ticket_load',trial:${JSON.stringify(trial)}})));
+   </script><h1>Ticket ${trial}</h1>`);
    return;
   }
   if(req.url.startsWith('/event?')) {siteEvents.push(Object.fromEntries(new URL(req.url,'http://fixture').searchParams));res.end('ok');return;}
@@ -331,6 +426,7 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
   if(req.url==='/large') {res.setHeader('content-type','text/html');res.end('<!doctype html><title>Large fixture</title>'+Array.from({length:500},(_,i)=>`<section><button aria-label="Row ${String(i).padStart(3,'0')}" role="group"><input aria-label="Child ${i}"></button></section>`).join(''));return;}
   if(['/popup','/blank'].includes(req.url)) {res.setHeader('content-type','text/html');res.end('<!doctype html><title>Opened trusted</title><h1>Opened</h1>');return;}
   if(req.url.startsWith('/saved?')){savedTasks.push(Object.fromEntries(new URL(req.url,'http://fixture').searchParams));res.end('saved');return;}
+  if(req.url==='/storage'){res.setHeader('content-type','text/html');res.end(`<!doctype html><title>Storage test</title><p id="q"></p><button onclick="localStorage.setItem('shift','night');render()">Switch to night</button><script>function render(){document.querySelector('#q').textContent='Queue '+(localStorage.getItem('shift')||'day');}render();</script>`);return;}
   res.setHeader('content-type','text/html');res.end(`<!doctype html><title>Machine browser fixture</title>
   <style>body{font:20px sans-serif;padding:30px}input,button,select{display:block;margin:16px}</style>
   <h1>Project catalog</h1><label>Search projects<input id="search" type="search" oninput="document.querySelector('#choose').hidden=!('atlas'.includes(this.value.toLowerCase()))"></label>
@@ -879,6 +975,17 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  assert(performanceSamples[0].bytes_per_second<1024,'idle bandwidth should be near zero');
  assert(latencies[9]<=limits.inputMs,`input-to-frame p95 ${latencies[9]} ms exceeds ${limits.inputMs} ms`);
  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:4});
+ let ownerInputSeq=1n;
+ const sendOwnerBinary=(revision,tool,arguments_)=>{
+  const signedInput=request('desktop_input',{display:'secure',session_id:session,context_id:null,viewer_id:'test-owner',revision,tool,arguments:arguments_});
+  const payload=Buffer.from(JSON.stringify(signedInput));
+  const packet=Buffer.alloc(30+payload.length);
+  packet.write('NYXM');packet[4]=2;packet[5]=0;
+  Buffer.from(session.replaceAll('-',''),'hex').copy(packet,6);
+  packet.writeBigUInt64BE(ownerInputSeq++,22);
+  payload.copy(packet,30);
+  socket.send(packet);
+ };
  // Issue #3385: owner takeover HTML5 drag-and-drop on Linux XTest must deliver
  // paced held motion events and settle on the target so Chromium fires
  // dragenter/dragover/drop and moves the card, both on initial takeover (via
@@ -902,19 +1009,18 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
   };
   await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:true,revision:takeRev});
   if(useBinary){
-   const signedInput=request('desktop_input',{display:'secure',session_id:session,context_id:null,viewer_id:'test-owner',revision:takeRev,tool:'drag',arguments:dragArgs});
-   const payload=Buffer.from(JSON.stringify(signedInput));
-   const packet=Buffer.alloc(30+payload.length);
-   packet.write('NYXM');packet[4]=2;packet[5]=0;
-   Buffer.from(session.replaceAll('-',''),'hex').copy(packet,6);
-   packet.writeBigUInt64BE(BigInt(takeRev),22);
-   payload.copy(packet,30);
-   socket.send(packet);
+   sendOwnerBinary(takeRev,'drag',dragArgs);
   }else{
    const dragged=await call('desktop_input',{session_id:session,viewer_id:'test-owner',revision:takeRev,tool:'drag',arguments:dragArgs});
    assert.equal(dragged.accepted,true,`kanban round ${round} desktop_input: ${JSON.stringify(dragged)}`);
   }
-  await waitFor(()=>siteEvents.slice(before).some(e=>e.kanban==='dragend'&&e.round===round),`kanban round ${round} dragend`,15000);
+  try{
+   await waitFor(()=>siteEvents.slice(before).some(e=>e.kanban==='dragend'&&e.round===round),`kanban round ${round} dragend`,15000);
+  }catch(error){
+   const recorded=siteEvents.slice(before).filter(e=>e.round===round&&e.kanban!=='ready');
+   console.error(`Kanban round ${round} timeout:`,JSON.stringify({drag_args:dragArgs,ready,events:recorded}));
+   throw new Error(`${error.message}; drag_args=${JSON.stringify(dragArgs)}; events=${JSON.stringify(recorded)}`);
+  }
   const roundEvents=siteEvents.slice(before).filter(e=>e.round===round&&e.kanban!=='ready');
   const names=roundEvents.map(e=>e.kanban);
   const end=roundEvents.find(e=>e.kanban==='dragend');
@@ -928,6 +1034,199 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
   await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:releaseRev});
  }
  console.log('Owner takeover HTML5 drag-and-drop (binary Kind::Input + re-takeover edge drop): passed');
+ // Issues #3411 and #3413: verify exact click counts (double/triple click via
+ // one count=1 frame per press, plus standalone count=2) and immediate typing
+ // after Ctrl+L (0 ms burst) over the production binary Kind::Input path.
+ {
+  const ownerInputStart=performance.now();
+  const beforeReady=siteEvents.length;
+  const nav=await browser('navigate',{url:`${browserUrl}owner-input`});
+  assert.equal(nav.status,'ok',`owner-input navigate: ${JSON.stringify(nav)}`);
+  await waitFor(()=>siteEvents.slice(beforeReady).some(e=>e.owner_input==='ready'),'owner-input ready',15000);
+  const ready=siteEvents.slice(beforeReady).find(e=>e.owner_input==='ready');
+  const bx=Number(ready.btn_x),by=Number(ready.btn_y),bodyX=Number(ready.body_x),bodyY=Number(ready.body_y);
+  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:true,revision:9});
+
+  // Double-click via two count=1 frames -> exactly 2 click events (detail 1, 2) and 1 dblclick.
+  const beforeDbl=siteEvents.length;
+  sendOwnerBinary(9,'click',{x:bx,y:by,button:'left',count:1});
+  await delay(100);
+  sendOwnerBinary(9,'click',{x:bx,y:by,button:'left',count:1});
+  await waitFor(()=>siteEvents.slice(beforeDbl).some(e=>e.owner_input==='dblclick'),'owner double-click',5000);
+  await delay(300);
+  const dblClicks=siteEvents.slice(beforeDbl).filter(e=>e.owner_input==='click');
+  const dblEvents=siteEvents.slice(beforeDbl).filter(e=>e.owner_input==='dblclick');
+  assert.deepEqual(dblClicks.map(e=>e.detail),['1','2'],`double-click count mismatch: ${JSON.stringify(dblClicks)}`);
+  assert.equal(dblEvents.length,1,`expected 1 dblclick: ${JSON.stringify(dblEvents)}`);
+
+  // Triple-click via three count=1 frames after the 500 ms window -> exactly 3 clicks (detail 1, 2, 3).
+  await delay(350);
+  const beforeTriple=siteEvents.length;
+  for(let n=0;n<3;n++){
+   sendOwnerBinary(9,'click',{x:bx,y:by,button:'left',count:1});
+   if(n<2)await delay(80);
+  }
+  await waitFor(()=>siteEvents.slice(beforeTriple).filter(e=>e.owner_input==='click').length>=3,'owner triple-click',5000);
+  await delay(250);
+  const tripleClicks=siteEvents.slice(beforeTriple).filter(e=>e.owner_input==='click');
+  assert.deepEqual(tripleClicks.map(e=>e.detail),['1','2','3'],`triple-click count mismatch: ${JSON.stringify(tripleClicks)}`);
+
+  // Standalone count=2 frame keeps its two-click meaning for direct/cua callers.
+  await delay(350);
+  const beforeCount2=siteEvents.length;
+  sendOwnerBinary(9,'click',{x:bx,y:by,button:'left',count:2});
+  await waitFor(()=>siteEvents.slice(beforeCount2).filter(e=>e.owner_input==='click').length>=2,'owner standalone count=2',5000);
+  await delay(200);
+  const count2Clicks=siteEvents.slice(beforeCount2).filter(e=>e.owner_input==='click');
+  assert.equal(count2Clicks.length,2,`standalone count=2 mismatch: ${JSON.stringify(count2Clicks)}`);
+
+  // Ctrl+L immediately followed (0 ms gap) by character-by-character URL typing + Enter.
+  // Before the post-hotkey settle guard, Chromium dispatched 'h' to the page before
+  // focusing the omnibox and searched 'ttp://...'.
+  for(const trial of ['1','2','3','4']){
+   const targetUrl=`${browserUrl}owner-ticket?trial=${trial}`;
+   const beforeTrial=siteEvents.length;
+   sendOwnerBinary(9,'click',{x:bodyX,y:bodyY,button:'left',count:1});
+   await delay(100);
+   sendOwnerBinary(9,'hotkey',{keys:['CTRL','L']});
+   for(const ch of targetUrl){
+    sendOwnerBinary(9,'type_text',{text:ch});
+    await delay(8);
+   }
+   sendOwnerBinary(9,'press_key',{key:'ENTER'});
+   await waitFor(()=>siteEvents.slice(beforeTrial).some(e=>e.owner_input==='ticket_load'&&e.trial===trial),`Ctrl+L immediate typing trial ${trial}`,10000);
+   const leakedH=siteEvents.slice(beforeTrial).filter(e=>(e.owner_input==='keydown'||e.owner_input==='ticket_keydown')&&e.key==='h');
+   assert.deepEqual(leakedH,[],`trial ${trial} leaked 'h' to page before omnibox focused: ${JSON.stringify(leakedH)}`);
+  }
+  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:10});
+  console.log(`Owner click counts + Ctrl+L immediate typing (4 trials): passed in ${(performance.now()-ownerInputStart).toFixed(0)} ms`);
+ }
+ // Issue #3426: owner pastes over 8,192 characters (including multi-byte UTF-8,
+ // quotes, backslashes, and newlines) split into ordered binary Kind::Input
+ // frames must arrive complete without truncation, and over-limit frames must
+ // emit a metadata-only input_error on the desktop activity stream.
+ const pasteBefore=siteEvents.length,pastePostsBefore=pastePosts.length;
+ const pasteNav=await browser('navigate',{url:`${browserUrl}owner-paste`});
+ assert.equal(pasteNav.status,'ok',`owner-paste navigate: ${JSON.stringify(pasteNav)}`);
+ await waitFor(()=>siteEvents.slice(pasteBefore).some(e=>e.paste==='ready'),'owner-paste ready',15000);
+ const pasteReady=siteEvents.slice(pasteBefore).find(e=>e.paste==='ready');
+ const pasteMarker='HANDOVER-END-SIGN-OFF-3426';
+ const pasteUnit='shift "alpha\\beta" ok\n';
+ let pastePrefix='HANDOVER-START-3426\n';
+ while(Buffer.byteLength(pastePrefix,'utf8')+Buffer.byteLength(pasteUnit,'utf8')<=8190)pastePrefix+=pasteUnit;
+ while(Buffer.byteLength(pastePrefix,'utf8')<8190)pastePrefix+='x';
+ const pastePayload=`${pastePrefix}交接日志é\n${'tail-line "ok\\done"\n'.repeat(68)}${pasteMarker}`;
+ assert(pastePayload.length>9383,`expected >9383 chars, got ${pastePayload.length}`);
+ assert(Buffer.byteLength(pastePayload,'utf8')<=16384,'expected <=16384 UTF-8 bytes');
+ const pasteChunks=[];
+ {
+  const wrapperBytes=Buffer.byteLength(JSON.stringify({tool:'type_text',arguments:{text:''}}),'utf8');
+  let start=0,idx=0,utf8=0,jsonBytes=0;
+  for(const ch of pastePayload){
+   const chUtf8=Buffer.byteLength(ch,'utf8');
+   const chJson=Buffer.byteLength(JSON.stringify(ch),'utf8')-2;
+   if(idx>start&&(utf8+chUtf8>8192||jsonBytes+chJson>16384-wrapperBytes)){
+    pasteChunks.push(pastePayload.slice(start,idx));
+    start=idx;utf8=0;jsonBytes=0;
+   }
+   utf8+=chUtf8;jsonBytes+=chJson;idx+=ch.length;
+  }
+  if(idx>start)pasteChunks.push(pastePayload.slice(start,idx));
+ }
+ assert(pasteChunks.length>=2,`expected multiple chunks, got ${pasteChunks.length}`);
+ assert.equal(pasteChunks.join(''),pastePayload);
+ assert.equal(Buffer.byteLength(pasteChunks[0],'utf8'),8190,'multi-byte char straddling 8192 must stay intact');
+ assert(pasteChunks[1].startsWith('交接日志é'));
+ const framesBeforePaste=frames.length;
+ assert.equal((await call('desktop_open',{session_id:session,refresh_frame:true})).streaming,true);
+ await waitFor(()=>frames.slice(framesBeforePaste).some(f=>f.kind===1&&f.session===session.replaceAll('-','')),'owner-paste desktop frame',15000);
+ assert.equal((await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:true,revision:11})).controller,'owner');
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.x),y:Number(pasteReady.y),button:'left',count:1});
+ await waitFor(()=>siteEvents.slice(pasteBefore).some(e=>e.paste==='focused'),'owner-paste textarea focused',15000);
+ const pasteInputErrors=since=>frames.slice(since).flatMap(f=>{
+  if(f.kind!==11||f.session!==session.replaceAll('-','')||!f.payload)return [];
+  try{
+   const msg=JSON.parse(f.payload);
+   return msg.event==='input_error'?[msg]:[];
+  }catch{return [];}
+ });
+ const pasteErrorsStart=frames.length;
+ // Send all chunks back-to-back without sleeping to verify strict ordered FIFO execution.
+ for(const chunk of pasteChunks)sendOwnerBinary(11,'type_text',{text:chunk});
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.submit_x),y:Number(pasteReady.submit_y),button:'left',count:1});
+ try{
+  await waitFor(()=>pastePosts.length>pastePostsBefore,'owner-paste submission received',45000);
+ }catch(error){
+  const inputErrors=pasteInputErrors(pasteErrorsStart);
+  console.error('Owner-paste submission timeout input_error frames:',JSON.stringify(inputErrors));
+  throw new Error(`${error.message}; input_errors=${JSON.stringify(inputErrors)}`);
+ }
+ {
+  const got=String(pastePosts.at(-1));
+  if(got!==pastePayload){
+   const inputErrors=pasteInputErrors(pasteErrorsStart);
+   console.error('Owner-paste mismatch input_error frames:',JSON.stringify(inputErrors));
+   let i=0;
+   while(i<Math.min(got.length,pastePayload.length)&&got[i]===pastePayload[i])i++;
+   const around=text=>JSON.stringify(text.slice(Math.max(0,i-40),i+40));
+   assert.fail(`remote textarea must receive full multi-chunk paste verbatim: got ${got.length} chars, expected ${pastePayload.length}; first difference at ${i}: got ${around(got)} expected ${around(pastePayload)}; input_errors=${JSON.stringify(inputErrors)}`);
+  }
+ }
+ // Short single non-ASCII owner `type_text` (QA #3443 mixed CJK+ASCII note, 35 UTF-8 bytes)
+ // into the same textarea: verify exact UTF-8 bytes arrive verbatim.
+ const shortNonAscii='已签收 TKT-344301-final-approved';
+ assert.equal(Buffer.byteLength(shortNonAscii,'utf8'),35);
+ const shortPostsBefore=pastePosts.length,shortErrorsStart=frames.length,shortClickBefore=siteEvents.length;
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.x),y:Number(pasteReady.y),button:'left',count:1});
+ // Select-all only after the page has handled the click; otherwise Chromium can
+ // apply Ctrl+A before the click moves focus back from the submit button.
+ await waitFor(()=>siteEvents.slice(shortClickBefore).some(e=>e.paste==='clicked'),'owner-paste textarea click handled before select-all',15000);
+ sendOwnerBinary(11,'hotkey',{keys:['CTRL','A']});
+ sendOwnerBinary(11,'press_key',{key:'BACKSPACE'});
+ sendOwnerBinary(11,'type_text',{text:shortNonAscii});
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.submit_x),y:Number(pasteReady.submit_y),button:'left',count:1});
+ try{
+  await waitFor(()=>pastePosts.length>shortPostsBefore,'owner short non-ASCII type_text submission received',15000);
+ }catch(error){
+  const inputErrors=pasteInputErrors(shortErrorsStart);
+  console.error('Owner short non-ASCII type_text timeout input_error frames:',JSON.stringify(inputErrors));
+  throw new Error(`${error.message}; input_errors=${JSON.stringify(inputErrors)}`);
+ }
+ {
+  const gotShort=String(pastePosts.at(-1));
+  if(gotShort!==shortNonAscii||Buffer.compare(Buffer.from(gotShort,'utf8'),Buffer.from(shortNonAscii,'utf8'))!==0){
+   const inputErrors=pasteInputErrors(shortErrorsStart);
+   console.error('Owner short non-ASCII type_text mismatch input_error frames:',JSON.stringify(inputErrors));
+   assert.fail(`remote textarea must receive short non-ASCII type_text verbatim: got ${JSON.stringify(gotShort)} (${Buffer.byteLength(gotShort,'utf8')} bytes) expected ${JSON.stringify(shortNonAscii)} (${Buffer.byteLength(shortNonAscii,'utf8')} bytes); input_errors=${JSON.stringify(inputErrors)}`);
+  }
+ }
+ // Unfocused non-ASCII paste must not silently succeed: Chromium never requests
+ // CLIPBOARD text when no editable field is focused, so the node must emit
+ // paste_not_accepted, log a metadata-only deadline_expired warning, and never
+ // fall back to typing.
+ const unfocusedText='未聚焦文本-UNFOCUSED-3443';
+ const notAcceptedBefore=frames.length,unfocusedPostsBefore=pastePosts.length;
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.blur_x),y:Number(pasteReady.blur_y),button:'left',count:1});
+ sendOwnerBinary(11,'type_text',{text:unfocusedText});
+ await waitFor(()=>pasteInputErrors(notAcceptedBefore).some(msg=>msg.tool===''&&msg.input_tool==='type_text'&&msg.reason==='paste_not_accepted'),'unfocused non-ASCII paste emits paste_not_accepted',20000);
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.submit_x),y:Number(pasteReady.submit_y),button:'left',count:1});
+ await waitFor(()=>pastePosts.length>unfocusedPostsBefore,'post-refusal textarea check submission received',15000);
+ assert.equal(pastePosts.at(-1),shortNonAscii,'refused clipboard paste must not fall back to typing into the textarea');
+ assert(output.join('').includes('deadline_expired'),'node must log metadata-only deadline_expired warning on unaccepted paste');
+ const errorsBefore=frames.length;
+ sendOwnerBinary(11,'type_text',{text:'z'.repeat(8193)});
+ await waitFor(()=>frames.slice(errorsBefore).some(f=>{
+  if(f.kind!==11||f.session!==session.replaceAll('-','')||!f.payload)return false;
+  try{
+   const msg=JSON.parse(f.payload);
+   return msg.tool===''&&msg.event==='input_error'&&msg.input_tool==='type_text'&&msg.reason==='text_limit_exceeded'&&msg.limit_bytes===8192;
+  }catch{return false;}
+ }),'over-limit type_text refusal emitted on desktop activity stream',15000);
+ assert.equal((await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:12})).controller,'agent');
+ for(const secretText of [pasteMarker,'已签收','TKT-344301','未聚焦文本','UNFOCUSED-3443']){
+  assert(!output.join('').includes(secretText),`node logs must not contain owner-pasted text (${secretText})`);
+ }
+ console.log(`Owner long paste (${pastePayload.length} chars / ${Buffer.byteLength(pastePayload,'utf8')} UTF-8 bytes across ${pasteChunks.length} binary chunks + short 35-byte CJK + unfocused paste_not_accepted + over-limit refusal): passed`);
  // Enroll only after the legacy regression matrix: v1 remains functional until
  // an explicit restricted assignment is installed, then cannot widen it.
  assert(profile.authority_versions.includes(2));
@@ -982,6 +1281,65 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  assert.equal((await call('exec',{job_id:randomUUID(),command:'true',services:[]},authority({revision:3}))).exit_code,0,'fresh revision recovers');
  console.log('Authority v2: capability denial, renewal, revocation, late renewal, expiry and v1 downgrade passed');
  await contexts({call,callWithReconnect,frames,profile,conversationId,turnId,origin,browserUrl,certificate:`${testDirectory}/tls.crt`});
+ // Clean stop (#3409) and unclean kill/start (#3408) recovery in the same container.
+ const restartStarted=performance.now();
+ const restartAuthority=(changes={})=>authority({
+  revision:4,
+  runtime_id:profile.runtime_id,
+  capabilities:{shell:true,files:true,browser:true,computer:true,developer_browser:true},
+  ...changes
+ });
+ async function restartEntrypoint(label){
+  const previousRuntime=profile?.runtime_id;
+  profile=undefined;
+  child=spawn('/usr/local/bin/nyxid-machine-entrypoint',['--machine','--browser','--computer'],{env:{...process.env,NYXID_MACHINE_SEPARATION:'require-separated',NYXID_NODE_URL:`ws://127.0.0.1:${server.address().port}/api/v1/nodes/ws`},detached:true,stdio:['ignore','pipe','pipe']});
+  for(const stream of [child.stdout,child.stderr])stream.on('data',bytes=>{output.push(bytes.toString());});
+  await waitFor(()=>profile&&profile.runtime_id!==previousRuntime&&profile.saved_login_ready===true&&profile.browser_isolated===true&&profile.commands_isolated===true,label,45000);
+ }
+ // 1. Immediate clean SIGTERM must flush localStorage in both Secure and Dev browsers.
+ for(const which of ['secure','dev']){
+  const page=await call('browser',{browser:which,action:'navigate',url:browserUrl+'storage'},restartAuthority());
+  assert.equal(page.status,'ok',`storage navigate ${which}: ${JSON.stringify(page)}`);
+  assert.match(page.snapshot.text,/Queue day/);
+  const btn=page.snapshot.elements.find(e=>e.label==='Switch to night');
+  assert(btn,`storage button missing in ${which}`);
+  const clicked=await call('browser',{browser:which,action:'click',ref:btn.ref},restartAuthority());
+  assert.equal(clicked.status,'ok',`storage click ${which}: ${JSON.stringify(clicked)}`);
+  assert.match(clicked.snapshot.text,/Queue night/);
+ }
+ const cleanStopAt=performance.now();
+ const cleanExit=new Promise(resolve=>child.once('exit',(code,signal)=>resolve({code,signal})));
+ process.kill(-child.pid,'SIGTERM');
+ const exited=await Promise.race([cleanExit,delay(10000).then(()=>({timeout:true}))]);
+ const cleanStopMs=performance.now()-cleanStopAt;
+ assert(!exited.timeout,`clean SIGTERM stop exceeded 10s Docker stop budget`);
+ assert.equal(exited.code,0,`clean SIGTERM must exit 0: ${JSON.stringify(exited)}`);
+ await killContainerWorkers();
+ await restartEntrypoint('clean stop restart');
+ for(const which of ['secure','dev']){
+  const persisted=await call('browser',{browser:which,action:'navigate',url:browserUrl+'storage'},restartAuthority());
+  assert.equal(persisted.status,'ok',`post-clean-stop ${which}: ${JSON.stringify(persisted)}`);
+  assert.match(persisted.snapshot.text,/Queue night/,`${which} browser must persist localStorage across immediate clean stop`);
+ }
+ // 2. Unclean SIGKILL leaves Xvfb locks, D-Bus/AT-SPI state and Singleton* symlinks;
+ //    entrypoint must clean them and recover deterministically even on PID collision.
+ try{process.kill(-child.pid,'SIGKILL');}catch{}
+ await killContainerWorkers();
+ assert(await fs.access('/tmp/.X99-lock').then(()=>true,()=>false),'unclean kill leaves /tmp/.X99-lock');
+ assert(await fs.access('/tmp/.X100-lock').then(()=>true,()=>false),'unclean kill leaves /tmp/.X100-lock');
+ // Simulate PID collision with an alive process (PID 1) in both Xvfb lock files.
+ for(const lock of ['/tmp/.X99-lock','/tmp/.X100-lock']){
+  await fs.chmod(lock,0o644);
+  await fs.writeFile(lock,`${String(process.pid).padStart(10,' ')}\n`);
+ }
+ await restartEntrypoint('unclean kill restart');
+ const afterKillExec=await call('exec',{job_id:randomUUID(),command:'true',services:[]},restartAuthority());
+ assert.equal(afterKillExec.exit_code,0,`exec after unclean kill: ${JSON.stringify(afterKillExec)}`);
+ const afterKillBrowser=await call('browser',{browser:'secure',action:'navigate',url:browserUrl+'storage'},restartAuthority());
+ assert.equal(afterKillBrowser.status,'ok',`browser after unclean kill: ${JSON.stringify(afterKillBrowser)}`);
+ assert.match(afterKillBrowser.snapshot.text,/Queue night/);
+ const restartMs=performance.now()-restartStarted;
+ console.log(`Clean stop (${cleanStopMs.toFixed(0)} ms) localStorage flush and unclean kill/start recovery passed in ${restartMs.toFixed(0)} ms`);
  for(const line of output.join('').split('\n').filter(line=>line.includes('secure_browser_startup')))console.log(line);
  for(const secret of [token,auth,signing.toString('hex')])assert(!output.join('').includes(secret),'node logs must not contain credentials');
  assert(!output.join('').includes('stderr-secret-fixture'),'developer diagnostics must never expose child stderr');
@@ -998,4 +1356,6 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  clearInterval(heartbeat);if(child?.pid){try{process.kill(-child.pid,'SIGTERM');}catch{}}
  for(const c of wss.clients)c.terminate();wss.close();server.close();website?.close();browserSite?.close();
  await delay(300);if(child?.pid){try{process.kill(-child.pid,'SIGKILL');}catch{}}
+ await killContainerWorkers().catch(()=>{});
+ child?.stdout?.destroy();child?.stderr?.destroy();
 }

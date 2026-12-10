@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-#[ignore = "contention probe; run through cargo-slot.sh: cargo +1.98.1 test -p nyxid --bin nyxid-server sa_bulk_revoke_scale -- --ignored --nocapture --test-threads 1"]
+#[ignore = "contention probe; run through cargo-slot.sh: cargo +1.100.1 test -p nyxid --bin nyxid-server sa_bulk_revoke_scale -- --ignored --nocapture --test-threads 1"]
 async fn sa_bulk_revoke_scale() {
     for repetition in 1..=3 {
         let f = fixture().await;

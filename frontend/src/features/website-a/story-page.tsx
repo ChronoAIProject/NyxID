@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from "react";
+import { useEffect, useId, useRef, type CSSProperties, type ReactNode } from "react";
 import { ArrowRight, Check, ChevronDown, KeyRound, LockKeyhole } from "lucide-react";
 import { SiteLink } from "./site-link";
 import { useWebsite } from "./website-context";
@@ -8,7 +8,24 @@ export function StoryPage({ children, className = "" }: { children: ReactNode; c
   return <div className={`st-page ${className}`}>{children}</div>;
 }
 
-export function StoryHero({ eyebrow, title, description, children, visual }: { eyebrow?: ReactNode; title: ReactNode; description: ReactNode; children?: ReactNode; visual?: ReactNode }) {
+export type TrailStation = { label: ReactNode; object: ReactNode };
+/** The pulse's stops are timed for exactly four stations. */
+export type TrailStations = [TrailStation, TrailStation, TrailStation, TrailStation];
+
+/** Who connects, through what, to which services: the schematic in the Your agent hero. */
+export type StoryWiring = { label: string; clients: { name: ReactNode; icon?: string }[]; hub: { name: ReactNode; ways: ReactNode; key: ReactNode; vault: ReactNode }; services: { name: ReactNode; icon: string }[] };
+
+/** A chat window that shows an assistant doing a job: the request, each app it used, then the reply. */
+export type StoryChat = { label: string; app: string; icon: string; name: ReactNode; status: ReactNode; request: ReactNode; steps: { icon: string; text: ReactNode }[]; reply: ReactNode };
+
+/** A sealed credential on an ink panel, and the path that shows where the key exists. */
+export type StoryVault = { label: string; service: ReactNode; kind: ReactNode; secret: string; held: ReactNode; route: { who: ReactNode; what: ReactNode; key: ReactNode; nyx?: boolean; none?: boolean }[] };
+
+export function StoryHero({ eyebrow, title, description, children, visual, trail, trailLabel, wiring, vault, chat }: { eyebrow?: ReactNode; title: ReactNode; description: ReactNode; children?: ReactNode; visual?: ReactNode; trail?: TrailStations; trailLabel?: string; wiring?: StoryWiring; vault?: StoryVault; chat?: StoryChat }) {
+  if (trail) return <StoryTrailHero eyebrow={eyebrow} title={title} description={description} stations={trail} label={trailLabel}>{children}</StoryTrailHero>;
+  if (chat) return <StoryChatHero eyebrow={eyebrow} title={title} description={description} chat={chat}>{children}</StoryChatHero>;
+  if (vault) return <StoryVaultHero eyebrow={eyebrow} title={title} description={description} vault={vault}>{children}</StoryVaultHero>;
+  if (wiring) return <StoryWiringHero eyebrow={eyebrow} title={title} description={description} wiring={wiring}>{children}</StoryWiringHero>;
   return <section className={`st-hero${visual ? " st-hero-split" : ""}`}>
     <div className="st-wrap st-hero-grid">
       <div className="st-hero-copy">
@@ -18,6 +35,154 @@ export function StoryHero({ eyebrow, title, description, children, visual }: { e
         {children && <div className="st-hero-actions">{children}</div>}
       </div>
       {visual && <div className="st-hero-visual">{visual}</div>}
+    </div>
+  </section>;
+}
+
+const order = (i: number) => ({ "--i": i }) as CSSProperties;
+
+/** A hero that previews the page: one fictional job travels across a row of paper objects on the violet glow. */
+function StoryTrailHero({ eyebrow, title, description, children, stations, label }: { eyebrow?: ReactNode; title: ReactNode; description: ReactNode; children?: ReactNode; stations: TrailStations; label?: string }) {
+  const trackRef = useRef<HTMLDivElement>(null);
+  // The stations light in order once the row is on screen; until then the sequence holds its first frame.
+  // Server HTML has no attribute, so the row also plays when scripts never load.
+  useEffect(() => {
+    const track = trackRef.current;
+    if (!track || typeof IntersectionObserver === "undefined") return;
+    track.dataset.trail = "wait";
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      track.dataset.trail = "play";
+      observer.disconnect();
+    }, { threshold: 0.5 });
+    observer.observe(track);
+    return () => observer.disconnect();
+  }, []);
+  return <section className="st-hero st-ground st-trail">
+    <div className="st-ground-glow" aria-hidden="true" />
+    <div className="st-wrap">
+      <div className="st-trail-head">
+        <div>
+          {eyebrow && <p className="st-ground-label st-rise" style={order(0)}>{eyebrow}</p>}
+          <h1 className="st-rise" style={order(1)}>{title}</h1>
+        </div>
+        <div>
+          <p className="st-lead st-rise" style={order(2)}>{description}</p>
+          {children && <div className="st-hero-actions st-rise" style={order(3)}>{children}</div>}
+        </div>
+      </div>
+      <div ref={trackRef} className="st-trail-track">
+        <div className="st-trail-rail" aria-hidden="true"><span className="st-trail-runner"><span className="st-trail-pulse" /></span></div>
+        <ol className="st-trail-stations" aria-label={label}>
+          {stations.map((station, index) => <li key={index} className="st-trail-station" style={order(index)}>
+            <span className="st-trail-step"><span>{String(index + 1).padStart(2, "0")}</span>{station.label}</span>
+            <div className="st-trail-object">{station.object}</div>
+          </li>)}
+        </ol>
+      </div>
+    </div>
+  </section>;
+}
+
+/** A schematic on paper: clients on the left, NyxID in the middle, services on the right; the wires draw in. */
+function StoryWiringHero({ eyebrow, title, description, children, wiring }: { eyebrow?: ReactNode; title: ReactNode; description: ReactNode; children?: ReactNode; wiring: StoryWiring }) {
+  return <section className="st-hero st-wiring">
+    <div className="st-wrap">
+      <div className="st-wiring-head">
+        <div>
+          {eyebrow && <p className="st-ground-label st-rise" style={order(0)}>{eyebrow}</p>}
+          <h1 className="st-rise" style={order(1)}>{title}</h1>
+        </div>
+        <div>
+          <p className="st-lead st-rise" style={order(2)}>{description}</p>
+          {children && <div className="st-hero-actions st-rise" style={order(3)}>{children}</div>}
+        </div>
+      </div>
+      <div className="st-wiring-map" role="img" aria-label={wiring.label}>
+        <ul className="st-wiring-col is-left">
+          {wiring.clients.map((client, index) => <li key={index} style={order(index)}>{client.icon ? <img src={`/landing/nyx/icons/${client.icon}.svg`} width="18" height="18" alt="" /> : <span className="st-wiring-code">{"{}"}</span>}{client.name}<i className="st-wiring-wire" /></li>)}
+        </ul>
+        <div className="st-wiring-hub">
+          <p className="st-wiring-name">{wiring.hub.name}</p>
+          <p className="st-wiring-ways">{wiring.hub.ways}</p>
+          <p className="st-wiring-key"><KeyRound size={14} aria-hidden="true" />{wiring.hub.key}</p>
+          <p className="st-wiring-vault">{wiring.hub.vault}</p>
+        </div>
+        <ul className="st-wiring-col is-right">
+          {wiring.services.map((service, index) => <li key={index} style={order(index + wiring.clients.length)}><i className="st-wiring-wire" /><span className="st-wiring-label"><img src={`/landing/nyx/icons/${service.icon}.svg`} width="18" height="18" alt="" />{service.name}</span></li>)}
+        </ul>
+      </div>
+    </div>
+  </section>;
+}
+
+/**
+ * The vault: an ink panel on the paper page. CSS alone seals the token (a row of dots wipes across it one character at a
+ * time), so the HTML is complete and already shows the sealed state's words before any script loads.
+ */
+function StoryVaultHero({ eyebrow, title, description, children, vault }: { eyebrow?: ReactNode; title: ReactNode; description: ReactNode; children?: ReactNode; vault: StoryVault }) {
+  return <section className="st-hero st-vault">
+    <div className="st-vault-panel">
+      <div className="st-vault-lines" aria-hidden="true" />
+      <div className="st-wrap st-vault-layout">
+        <div>
+          {eyebrow && <p className="st-ground-label st-rise" style={order(0)}>{eyebrow}</p>}
+          <h1 className="st-rise" style={order(1)}>{title}</h1>
+          <p className="st-lead st-rise" style={order(2)}>{description}</p>
+          {children && <div className="st-hero-actions st-rise" style={order(3)}>{children}</div>}
+        </div>
+        <div className="st-vault-safe st-rise" style={order(3)} role="img" aria-label={vault.label}>
+          <div className="st-vault-head"><span>{vault.service}</span><span>{vault.kind}</span></div>
+          <div className="st-vault-secret">
+            <code style={{ "--chars": vault.secret.length } as CSSProperties}><span>{vault.secret}</span><span className="st-vault-mask">{"•".repeat(vault.secret.length)}</span></code>
+            <span className="st-vault-lock"><LockKeyhole size={16} aria-hidden="true" /></span>
+          </div>
+          <p className="st-vault-held">{vault.held}</p>
+          <ol className="st-vault-route">
+            {vault.route.map((row, index) => <li key={index} className={row.nyx ? "is-nyx" : undefined}>
+              <span className="st-vault-who">{row.who}</span>
+              <span className="st-vault-what">{row.what}</span>
+              <span className={`st-vault-key${row.none ? " is-none" : ""}`}>{row.key}</span>
+            </li>)}
+          </ol>
+        </div>
+      </div>
+    </div>
+  </section>;
+}
+
+const at = (ms: number) => ({ "--at": `${ms}ms` }) as CSSProperties;
+
+/**
+ * The chat window. Every message is in the HTML from the start; CSS alone reveals them in order, so the page is complete
+ * before scripts load. The typing dots share the reply's place, so nothing moves when the reply arrives.
+ */
+function StoryChatHero({ eyebrow, title, description, children, chat }: { eyebrow?: ReactNode; title: ReactNode; description: ReactNode; children?: ReactNode; chat: StoryChat }) {
+  const stepsStart = 1100, stepGap = 600, typingAt = stepsStart + chat.steps.length * stepGap;
+  return <section className="st-hero st-chat">
+    <div className="st-wrap st-chat-layout">
+      <div>
+        {eyebrow && <p className="st-ground-label st-rise" style={order(0)}>{eyebrow}</p>}
+        <h1 className="st-rise" style={order(1)}>{title}</h1>
+        <p className="st-lead st-rise" style={order(2)}>{description}</p>
+        {children && <div className="st-hero-actions st-rise" style={order(3)}>{children}</div>}
+      </div>
+      <div className="st-chat-window st-rise" style={order(3)} role="img" aria-label={chat.label}>
+        <div className="st-chat-bar">
+          <img src={`/landing/nyx/icons/${chat.icon}.svg`} width="18" height="18" alt="" />
+          <span><b>{chat.name}</b><small>{chat.status}</small></span>
+        </div>
+        <div className="st-chat-body">
+          <p className="st-chat-msg is-you" style={at(400)}>{chat.request}</p>
+          <ul className="st-chat-steps">
+            {chat.steps.map((step, index) => <li key={index} style={at(stepsStart + index * stepGap)}><img src={`/landing/nyx/icons/${step.icon}.svg`} width="14" height="14" alt="" /><span>{step.text}</span><Check size={14} aria-hidden="true" /></li>)}
+          </ul>
+          <div className="st-chat-reply">
+            <p className="st-chat-typing" style={at(typingAt)}><span /><span /><span /></p>
+            <p className="st-chat-msg is-bot" style={at(typingAt + 800)}>{chat.reply}</p>
+          </div>
+        </div>
+      </div>
     </div>
   </section>;
 }
@@ -59,17 +224,4 @@ export function StoryDetails({ summary, children, open }: { summary: ReactNode; 
 export function AppPill({ name, icon, soon = false }: { name: string; icon?: string; soon?: boolean }) {
   const { language } = useWebsite();
   return <span className="st-app">{icon && <img src={`/landing/nyx/icons/${icon}.svg`} width="20" height="20" alt="" />}<span>{name}</span>{soon && <small>{language === "zh" ? "即将推出" : "Coming soon"}</small>}</span>;
-}
-
-export function PermissionReceipt({ compact = false }: { compact?: boolean }) {
-  const zh = useWebsite().language === "zh";
-  return <div className={`st-receipt st-permissions${compact ? " st-compact" : ""}`}>
-    <div className="st-receipt-top"><KeyRound size={20} aria-hidden="true" /><span>{zh ? "餐厅助手" : "Restaurant assistant"}</span><small>{zh ? "权限示例" : "Example permissions"}</small></div>
-    <h3>{zh ? "只开放这份工作所需的权限。" : "Just enough access for the job."}</h3>
-    <div className="st-permission-row"><span>{zh ? "查看空位" : "See free times"}</span><span className="st-status st-allowed"><Check size={12} aria-hidden="true" />{zh ? "允许" : "Allowed"}</span></div>
-    <div className="st-permission-row"><span>{zh ? "创建预订" : "Create a booking"}</span><span className="st-status st-allowed">{zh ? "允许" : "Allowed"}</span></div>
-    <div className="st-permission-row"><span>{zh ? "取消预订" : "Cancel a booking"}</span><span className="st-status st-ask">{zh ? "先询问" : "Ask first"}</span></div>
-    {!compact && <div className="st-permission-row"><span>{zh ? "收取订金" : "Charge a deposit"}</span><span className="st-status st-blocked">{zh ? "不允许" : "Not allowed"}</span></div>}
-    <p className="st-receipt-note"><LockKeyhole size={14} aria-hidden="true" />{zh ? "真正的登录凭据留在 NyxID。" : "The real login stays with NyxID."}</p>
-  </div>;
 }

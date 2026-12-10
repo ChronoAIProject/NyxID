@@ -20,8 +20,11 @@ pub use approve::approve;
 pub use initiate::initiate;
 pub use lockout::{claim_lockout_notification, is_locked};
 use lockout::{is_pubkey_locked, record_pubkey_signature_failure, reset_pubkey_lockout};
+#[cfg(test)]
+pub use onboard::onboard;
 pub use onboard::{
-    get_onboard_authorization_state, onboard, onboard_with_id, redeem_onboard, revoke_onboard,
+    DeviceOnboardAudit, get_onboard_authorization_state, onboard_with_audit,
+    onboard_with_id_and_audit, redeem_onboard, revoke_onboard_with_audit,
 };
 pub use poll::poll;
 

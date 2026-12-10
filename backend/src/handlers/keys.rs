@@ -1720,7 +1720,8 @@ pub async fn update_key(
             unified_key_service::OauthClientCredentialsInput::None
         };
 
-        unified_key_service::switch_credential_binding(
+        let audit_actor = crate::services::audit_service::AuditActor::from_auth_user(&auth_user);
+        unified_key_service::switch_credential_binding_for_actor(
             &state.db,
             &state.encryption_keys,
             &user_id_str,
@@ -1728,16 +1729,9 @@ pub async fn update_key(
             use_platform_key,
             body.credential.as_deref(),
             oauth_client_credentials,
+            Some(&audit_actor),
         )
         .await?;
-        crate::services::audit_service::log_for_user(
-            state.db.clone(),
-            &auth_user,
-            "service_credential_binding_changed",
-            Some(
-                serde_json::json!({ "service_id": &key_id, "credential_binding": if use_platform_key { "platform" } else { "user" } }),
-            ),
-        );
         let mut response = resolve_key_response(&state, &auth_user, &key_id).await?;
         crate::handlers::service_history::enrich_summaries(
             &state.db,
@@ -1796,7 +1790,8 @@ pub async fn update_key(
                 ),
             ],
         )?;
-        unified_key_service::update_platform_connection_cosmetics(
+        let audit_actor = crate::services::audit_service::AuditActor::from_auth_user(&auth_user);
+        unified_key_service::update_platform_connection_cosmetics_for_actor(
             &state.db,
             &state.encryption_keys,
             &user_id_str,
@@ -1808,18 +1803,9 @@ pub async fn update_key(
             body.admin_only,
             body.custom_user_agent.as_deref(),
             body.default_request_headers.as_ref(),
+            Some(&audit_actor),
         )
         .await?;
-        crate::services::audit_service::log_for_user(
-            state.db.clone(),
-            &auth_user,
-            match body.is_active {
-                Some(true) => "service_enabled",
-                Some(false) => "service_disabled",
-                None => "service_updated",
-            },
-            Some(serde_json::json!({ "service_id": &key_id })),
-        );
         let mut response = resolve_key_response(&state, &auth_user, &key_id).await?;
         crate::handlers::service_history::enrich_summaries(
             &state.db,

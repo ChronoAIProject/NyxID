@@ -11,9 +11,9 @@ class Socket {
   static instances: Socket[] = [];
   readyState = 1;
   bufferedAmount = 0;
-  onmessage: ((event: { data: string }) => void) | null = null;
+  onmessage: ((event: { data: string | ArrayBuffer }) => void) | null = null;
   onopen: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: { code: number; reason?: string }) => void) | null = null;
   onerror: (() => void) | null = null;
   send = vi.fn();
   close = vi.fn();
@@ -23,6 +23,39 @@ class Socket {
   message(value: unknown) {
     act(() => this.onmessage?.({ data: JSON.stringify(value) }));
   }
+}
+
+const desktopSession = "12345678-1234-4234-8234-123456789abc";
+
+function framePacket(sequence: bigint) {
+  const payload = new Uint8Array(24 + 3);
+  payload.set([78, 89, 88, 68]);
+  const payloadView = new DataView(payload.buffer);
+  [1280, 800, 0, 0, 1280, 800].forEach((value, n) => payloadView.setUint16(4 + n * 2, value));
+  payloadView.setBigUint64(16, 0n);
+  const bytes = new Uint8Array(30 + payload.length);
+  bytes.set([78, 89, 88, 77, 1, 0]);
+  const hex = desktopSession.replaceAll("-", "");
+  for (let n = 0; n < 16; n++) bytes[6 + n] = Number.parseInt(hex.slice(n * 2, n * 2 + 2), 16);
+  new DataView(bytes.buffer).setBigUint64(22, sequence);
+  bytes.set(payload, 30);
+  return bytes.buffer;
+}
+
+async function drawFullFrame(socket: Socket, target: HTMLElement) {
+  const visible = { drawImage: vi.fn(), clearRect: vi.fn() };
+  const surface = { drawImage: vi.fn() };
+  const pending: FrameRequestCallback[] = [];
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
+    return (this === target ? visible : surface) as unknown as CanvasRenderingContext2D;
+  });
+  vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue({ width: 1280, height: 800, close: vi.fn() }));
+  vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => pending.push(cb)));
+  vi.stubGlobal("cancelAnimationFrame", vi.fn());
+  await act(async () => socket.onmessage?.({ data: framePacket(1n) }));
+  act(() => {
+    for (const cb of pending.splice(0)) cb(0);
+  });
 }
 
 beforeEach(() => {
@@ -40,18 +73,19 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function connect(socket: Socket, controller = "agent") {
+async function connect(socket: Socket, controller = "agent") {
   socket.message({
     type: "connected",
-    session_id: "12345678-1234-4234-8234-123456789abc",
+    session_id: desktopSession,
     controller,
   });
+  await drawFullFrame(socket, screen.getByLabelText(/Machine screen/));
 }
 
-function setup() {
+async function setup() {
   render(<MachineDesktopPanel nodeId="node" initialContextId="context" />);
   const socket = Socket.instances[0]!;
-  connect(socket);
+  await connect(socket);
   fireEvent.click(screen.getByRole("button", { name: "Take control" }));
   socket.message({ type: "state", controller: "owner", controls: true });
   socket.send.mockClear();
@@ -75,7 +109,7 @@ function inputs(socket: Socket) {
 }
 
 it("a rejected Hand-back note remains correctable without replacing the socket", async () => {
-  const socket = setup();
+  const socket = await setup();
   const note = "字".repeat(1000);
   expect(new TextEncoder().encode(note)).toHaveLength(3000);
   fireEvent.change(screen.getByLabelText("Hand-back note"), { target: { value: note } });
@@ -118,18 +152,21 @@ it("a rejected Hand-back note remains correctable without replacing the socket",
 });
 
 it.each([false, true])("an incomplete server hand-back remains recoverable after lease expiry (reconnect: %s)", async (reconnect) => {
-  let socket = setup();
+  let socket = await setup();
   await handBack();
   socket.message({ type: "error", message: "The control change could not finish. Refresh the panel and try again; the agent remains paused during an incomplete takeover." });
   socket.message({ type: "state", controller: "returning", controls: false });
   expect(screen.getByRole("alert")).toHaveTextContent("The control change could not finish");
-  act(() => vi.advanceTimersByTime(50000));
+  for (let n = 0; n < 5; n++) {
+    act(() => vi.advanceTimersByTime(10000));
+    socket.message({ type: "state", controller: "returning", controls: false });
+  }
   if (reconnect) {
     const oldSocket = socket;
     fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
     expect(oldSocket.close).toHaveBeenCalledOnce();
     socket = Socket.instances[1]!;
-    connect(socket, "returning");
+    await connect(socket, "returning");
     socket.message({ type: "state", controller: "returning", controls: false });
   }
   const take = screen.getByRole("button", { name: "Take control" });
@@ -158,20 +195,20 @@ it.each([false, true])("an incomplete server hand-back remains recoverable after
 });
 
 it.each(["close", "error"] as const)("keeps the Reconnect overlay after a socket %s despite a control recovery", async (failure) => {
-  const socket = setup();
+  const socket = await setup();
   await handBack();
   socket.message({ type: "error", message: "Hand-back note is too long" });
   act(() => {
     if (failure === "close") {
       socket.readyState = 3;
-      socket.onclose?.();
+      socket.onclose?.({ code: 1008, reason: "Desktop disconnected. Reconnect to continue." });
     } else {
-      socket.onerror?.();
+      socket.onmessage?.({ data: "{" });
     }
   });
   const message = failure === "close"
     ? "Desktop disconnected. Reconnect to continue."
-    : "Desktop unavailable. Check that the machine is online and computer permissions are enabled.";
+    : "The desktop connection returned an invalid message.";
   socket.message({ type: "state", controller: "agent", controls: false });
   expect(screen.getByRole("alert")).toHaveTextContent(message);
   expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();

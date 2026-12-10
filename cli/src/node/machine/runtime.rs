@@ -512,7 +512,7 @@ fn receipt_operation(operation: Operation) -> bool {
 #[derive(Debug, thiserror::Error)]
 enum MachineError {
     #[error("node_custody_unverified")]
-    Custody,
+    Custody(crate::node::custody::Diagnostic),
     #[error("owner_in_control")]
     OwnerInControl,
     #[error("machine_turn_stopped")]
@@ -529,12 +529,16 @@ enum MachineError {
     Driver(#[from] cua::DriverError),
     #[error("managed browser unavailable")]
     Browser,
+    #[error("browser_policy_extension_mismatch")]
+    BrowserPolicyMismatch { setup_command: String },
     #[error(transparent)]
     DevBrowser(#[from] dev_browser::Failure),
     #[error(transparent)]
     SecureBrowser(#[from] browser::Failure),
     #[error("saved logins require the secure browser")]
     SecureBrowserRequired,
+    #[error(transparent)]
+    DesktopInput(#[from] desktop::DesktopInputFailure),
     #[error("machine operation refused")]
     File(FileFailure),
     #[error("machine operation refused")]
@@ -543,11 +547,16 @@ enum MachineError {
 
 impl From<anyhow::Error> for MachineError {
     fn from(error: anyhow::Error) -> Self {
-        if error.is::<crate::node::custody::Unverified>() {
-            return Self::Custody;
+        if let Some(unverified) = error.downcast_ref::<crate::node::custody::Unverified>() {
+            return Self::Custody(unverified.diagnostic);
         }
         if let Some(driver) = error.downcast_ref::<cua::DriverError>() {
             return Self::Driver(driver.clone());
+        }
+        if let Some(mismatch) = error.downcast_ref::<browser::PolicyMismatchError>() {
+            return Self::BrowserPolicyMismatch {
+                setup_command: mismatch.setup_command.clone(),
+            };
         }
         if let Some(browser) = error.downcast_ref::<browser::Failure>() {
             return Self::SecureBrowser(*browser);
@@ -555,81 +564,140 @@ impl From<anyhow::Error> for MachineError {
         if let Some(browser) = error.downcast_ref::<dev_browser::Failure>() {
             return Self::DevBrowser(*browser);
         }
+        if let Some(desktop) = error.downcast_ref::<desktop::DesktopInputFailure>() {
+            return Self::DesktopInput(*desktop);
+        }
         error.downcast::<Self>().unwrap_or(Self::Operation)
     }
 }
 
 impl MachineError {
-    fn public(&self) -> (u32, &'static str) {
+    fn public(&self) -> (u32, std::borrow::Cow<'static, str>) {
+        use std::borrow::Cow;
         match self {
-            Self::Custody => (
-                12419,
-                "node_custody_unverified: protect node tokens, signing secrets and stored credentials under a separate supervisor identity; install the node executable where every worker identity can execute it (e.g. /usr/local/bin), then restart to repeat custody probes",
+            Self::Custody(diagnostic) => (12419, Cow::Owned(diagnostic.public_message())),
+            Self::AuthorityStale => (
+                12421,
+                Cow::Borrowed("machine_authority_stale: acquire fresh authority"),
             ),
-            Self::AuthorityStale => (12421, "machine_authority_stale: acquire fresh authority"),
             Self::TurnStopped => (
                 12418,
-                "machine_turn_stopped: the owner stopped this turn; wait for a new turn",
+                Cow::Borrowed(
+                    "machine_turn_stopped: the owner stopped this turn; wait for a new turn",
+                ),
             ),
             Self::OwnerInControl => (
                 12408,
-                "owner_in_control: wait for the owner to hand back control",
+                Cow::Borrowed("owner_in_control: wait for the owner to hand back control"),
             ),
-            Self::PathOutsideRoots => (12402, "path_outside_roots: choose a configured workspace"),
+            Self::PathOutsideRoots => (
+                12402,
+                Cow::Borrowed("path_outside_roots: choose a configured workspace"),
+            ),
             Self::JobNotFound => (
                 12403,
-                "job_not_found: jobs expire after one hour or a daemon restart",
+                Cow::Borrowed("job_not_found: jobs expire after one hour or a daemon restart"),
             ),
             Self::Computer | Self::Driver(cua::DriverError::Refused) => (
                 12406,
-                "computer unavailable or action refused; check cua permissions and mode",
+                Cow::Borrowed(
+                    "computer unavailable or action refused; check cua permissions and mode",
+                ),
             ),
             Self::Driver(cua::DriverError::Restarting { .. }) => (
                 12414,
-                "driver_restarting: retry after retry_after_ms; observe before repeating a changing action",
+                Cow::Borrowed(
+                    "driver_restarting: retry after retry_after_ms; observe before repeating a changing action",
+                ),
             ),
             Self::Driver(cua::DriverError::PermissionMissing) => (
                 12415,
-                "computer_permission_missing: enable Accessibility and Screen Recording for the node",
+                Cow::Borrowed(
+                    "computer_permission_missing: enable Accessibility and Screen Recording for the node",
+                ),
             ),
             Self::Driver(cua::DriverError::ToolUnsupported) => (
                 12416,
-                "computer_tool_not_supported: choose an advertised tool or the browser tools",
+                Cow::Borrowed(
+                    "computer_tool_not_supported: choose an advertised tool or the browser tools",
+                ),
             ),
             Self::Driver(cua::DriverError::DisplayUnavailable) => (
                 12417,
-                "display_unavailable: start the machine desktop session",
+                Cow::Borrowed("display_unavailable: start the machine desktop session"),
             ),
             Self::Browser => (
                 12413,
-                "managed browser unavailable; complete browser policy setup and restart the node",
+                Cow::Borrowed(
+                    "managed browser unavailable; complete browser policy setup and restart the node",
+                ),
             ),
-            Self::DevBrowser(error) => (12413, error.message()),
-            Self::SecureBrowser(error) => (12413, error.message()),
+            Self::BrowserPolicyMismatch { setup_command } => (
+                12413,
+                Cow::Owned(format!(
+                    "{}: installed managed browser policy or native-messaging manifest names a different extension ID than this node requires; rerun setup to update managed browser policies: {setup_command}",
+                    browser::POLICY_MISMATCH_REASON
+                )),
+            ),
+            Self::DevBrowser(error) => (12413, Cow::Borrowed(error.message())),
+            Self::SecureBrowser(error) => (12413, Cow::Borrowed(error.message())),
             Self::SecureBrowserRequired => (
                 12413,
-                "saved logins require the secure browser; use browser=secure",
+                Cow::Borrowed("saved logins require the secure browser; use browser=secure"),
             ),
+            Self::DesktopInput(failure) => (12407, Cow::Borrowed(failure.public_message())),
             Self::File(failure) if failure.reason == "disk_full" => (
                 12407,
-                "disk_full: remove unneeded workspace or temporary files, then retry; reads, cancellation and pause remain available",
+                Cow::Borrowed(
+                    "disk_full: remove unneeded workspace or temporary files, then retry; reads, cancellation and pause remain available",
+                ),
             ),
             Self::File(_) => (
                 12407,
-                "machine operation refused; check capability, path, input, limits and expected SHA-256",
+                Cow::Borrowed(
+                    "machine operation refused; check capability, path, input, limits and expected SHA-256",
+                ),
             ),
             Self::Operation => (
                 12407,
-                "machine operation refused; check capability, path, input, limits and expected SHA-256",
+                Cow::Borrowed(
+                    "machine operation refused; check capability, path, input, limits and expected SHA-256",
+                ),
             ),
         }
     }
+
+    fn custody_error_json(diagnostic: crate::node::custody::Diagnostic) -> Value {
+        let (code, message) = Self::Custody(diagnostic).public();
+        let mut error = json!({
+            "code": code,
+            "reason": "node_custody_unverified",
+            "check": diagnostic.check,
+            "message": message,
+        });
+        if let Some(role) = diagnostic.role {
+            error["role"] = json!(role);
+        }
+        json!({"error": error})
+    }
+}
+
+fn custody_refusal(diagnostic: crate::node::custody::Diagnostic) -> Value {
+    tracing::warn!(
+        check = diagnostic.check.as_str(),
+        role = diagnostic.role.map(crate::node::custody::Role::as_str),
+        reason = "node_custody_unverified",
+        "separated context refused because custody is unverified"
+    );
+    MachineError::custody_error_json(diagnostic)
 }
 
 fn cache_status(
     directory: &std::path::Path,
     profile: &nyxid_machine::MachineProfile,
     custody: crate::node::custody::Status,
+    diagnostic: Option<crate::node::custody::Diagnostic>,
+    observed_at_ms: i64,
 ) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -638,15 +706,146 @@ fn cache_status(
         .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     let mut value = serde_json::to_value(profile)?;
     value["credential_custody"] = serde_json::to_value(custody)?;
-    value["observed_at_ms"] = serde_json::json!(chrono::Utc::now().timestamp_millis());
+    if let Some(diagnostic) = diagnostic {
+        value["credential_custody_diagnostic"] = serde_json::to_value(diagnostic)?;
+    }
+    value["observed_at_ms"] = serde_json::json!(observed_at_ms);
     file.write_all(&serde_json::to_vec(&value)?)?;
     file.persist(directory.join("machine-status.json"))?;
     Ok(())
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct PersistedCustodyKey {
+    generation: u64,
+    status: crate::node::custody::Status,
+    diagnostic: Option<crate::node::custody::Diagnostic>,
+    observed_at_ms: i64,
+    browser_policy_mismatch: Option<nyxid_machine::BrowserPolicyMismatch>,
+    saved_login_ready: bool,
+}
+
+impl PersistedCustodyKey {
+    fn new(
+        generation: u64,
+        snapshot: crate::node::custody::StatusSnapshot,
+        profile: Option<&MachineProfile>,
+    ) -> Self {
+        Self {
+            generation,
+            status: snapshot.status,
+            diagnostic: snapshot.diagnostic,
+            observed_at_ms: snapshot.observed_at_ms,
+            browser_policy_mismatch: profile
+                .and_then(|profile| profile.browser_policy_mismatch.clone()),
+            saved_login_ready: profile.is_some_and(|profile| profile.saved_login_ready),
+        }
+    }
+}
+
+#[derive(Default)]
+struct StatusSnapshotState {
+    generation: u64,
+    latest_profile: Option<MachineProfile>,
+    last_persisted: Option<PersistedCustodyKey>,
+    dirty: bool,
+    writer_active: bool,
+}
+
+struct StatusWriterGuard {
+    state: Arc<std::sync::Mutex<StatusSnapshotState>>,
+}
+
+impl Drop for StatusWriterGuard {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.writer_active = false;
+    }
+}
+
+fn apply_custody_to_profile(
+    profile: &mut MachineProfile,
+    browser_identities_isolated: bool,
+    custody: crate::node::custody::Status,
+) -> bool {
+    let commands_isolated = Some(custody.command == crate::node::custody::Observation::Denied);
+    let browser_isolated = browser_identities_isolated
+        && custody.browser == crate::node::custody::Observation::Denied
+        && custody.developer == crate::node::custody::Observation::Denied;
+    let mut changed = profile.commands_isolated != commands_isolated
+        || profile.browser_isolated != browser_isolated;
+    profile.commands_isolated = commands_isolated;
+    profile.browser_isolated = browser_isolated;
+    if let Some(evidence) = profile.separation_evidence.as_mut() {
+        let verified = Some(custody.all_denied());
+        if evidence.credential_custody != verified {
+            evidence.credential_custody = verified;
+            changed = true;
+        }
+        let support = Some(evidence.support());
+        if profile.separated != support {
+            profile.separated = support;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn write_latest_status_once(
+    directory: &std::path::Path,
+    custody: &crate::node::custody::Custody,
+    browser_identities_isolated: bool,
+    status_state: &std::sync::Mutex<StatusSnapshotState>,
+    status_disk_lock: &std::sync::Mutex<()>,
+) -> Result<bool> {
+    let _disk = status_disk_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (profile, snapshot, key, generation) = {
+        let mut state = status_state.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = custody.status_snapshot();
+        let key =
+            PersistedCustodyKey::new(state.generation, snapshot, state.latest_profile.as_ref());
+        if !state.dirty && state.last_persisted.as_ref() == Some(&key) {
+            return Ok(false);
+        }
+        let Some(mut profile) = state.latest_profile.clone() else {
+            state.dirty = false;
+            return Ok(false);
+        };
+        state.dirty = false;
+        apply_custody_to_profile(&mut profile, browser_identities_isolated, snapshot.status);
+        (profile, snapshot, key, state.generation)
+    };
+    cache_status(
+        directory,
+        &profile,
+        snapshot.status,
+        snapshot.diagnostic,
+        snapshot.observed_at_ms,
+    )?;
+    let mut state = status_state.lock().unwrap_or_else(|e| e.into_inner());
+    let current_mismatch = state
+        .latest_profile
+        .as_ref()
+        .and_then(|profile| profile.browser_policy_mismatch.as_ref());
+    let current_saved_login_ready = state
+        .latest_profile
+        .as_ref()
+        .is_some_and(|profile| profile.saved_login_ready);
+    if state.generation == generation
+        && current_mismatch == key.browser_policy_mismatch.as_ref()
+        && current_saved_login_ready == key.saved_login_ready
+    {
+        state.last_persisted = Some(key);
+    }
+    Ok(true)
+}
+
 pub struct Runtime {
     update_directory: PathBuf,
     status_directory: PathBuf,
+    status_state: Arc<std::sync::Mutex<StatusSnapshotState>>,
+    status_disk_lock: Arc<std::sync::Mutex<()>>,
+    policy_root: PathBuf,
     upgrading: Arc<std::sync::atomic::AtomicBool>,
     operation_admission: Arc<tokio::sync::RwLock<()>>,
     config: Config,
@@ -672,6 +871,8 @@ pub struct Runtime {
     dev_desktop: desktop::Desktop,
     desktop_secret: Mutex<Option<zeroize::Zeroizing<Vec<u8>>>>,
     browser: Mutex<Option<browser::Browser>>,
+    stale_extension_ids: std::sync::Mutex<Vec<String>>,
+    browser_policy_reconcile_failed: std::sync::atomic::AtomicBool,
     dev_browser: Mutex<Option<dev_browser::DevBrowser>>,
     clipboard_files: Mutex<Vec<tempfile::NamedTempFile>>,
     operation_receipts: Arc<OperationReceipts>,
@@ -725,6 +926,9 @@ impl Runtime {
         let runtime = Arc::new(Self {
             update_directory: update::directory(config, config_dir),
             status_directory: config_dir.to_owned(),
+            status_state: Arc::new(std::sync::Mutex::new(StatusSnapshotState::default())),
+            status_disk_lock: Arc::new(std::sync::Mutex::new(())),
+            policy_root: PathBuf::from("/"),
             upgrading: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             operation_admission: Arc::new(tokio::sync::RwLock::new(())),
             config: config.clone(),
@@ -750,6 +954,8 @@ impl Runtime {
             dev_desktop: desktop::Desktop::default(),
             desktop_secret: Mutex::new(None),
             browser: Mutex::new(None),
+            stale_extension_ids: std::sync::Mutex::new(Vec::new()),
+            browser_policy_reconcile_failed: std::sync::atomic::AtomicBool::new(false),
             dev_browser: Mutex::new(None),
             clipboard_files: Mutex::new(Vec::new()),
             operation_receipts: Arc::new(OperationReceipts::default()),
@@ -839,9 +1045,15 @@ impl Runtime {
         }
     }
 
+    fn browser_identities_isolated(&self) -> bool {
+        self.identity.uid != 0
+            && self.browser_identity.uid != 0
+            && self.identity.uid != self.browser_identity.uid
+            && self.identity.gid != self.browser_identity.gid
+            && unsafe { libc::geteuid() } == 0
+    }
+
     pub async fn profile(&self) -> MachineProfile {
-        self.refresh_custody().await;
-        let custody = self.custody.status();
         let tools = if let Some(driver) = &self.driver {
             tokio::time::timeout(std::time::Duration::from_secs(20), driver.tools())
                 .await
@@ -863,25 +1075,27 @@ impl Runtime {
         #[cfg(not(target_os = "macos"))]
         let computer_permissions: Option<nyxid_machine::ComputerPermissions> = None;
         let computer_ready = computer_ready(&tools, computer_permissions.as_ref());
-        let browser_identity = process::Identity::resolve(self.config.browser_user.as_deref());
-        let isolated = browser_identity.is_ok_and(|browser| {
-            self.identity.uid != 0
-                && browser.uid != 0
-                && self.identity.uid != browser.uid
-                && self.identity.gid != browser.gid
-                && unsafe { libc::geteuid() } == 0
-        });
-        let saved_login_ready =
-            if self.config.browser_enabled() && self.config.managed_browser.is_some() {
-                self.ensure_browser().await.is_ok()
-                    && match self.browser.lock().await.as_ref() {
-                        Some(browser) => browser.ready().await,
-                        None => false,
-                    }
-            } else {
-                false
-            };
-        let separation_evidence = self.separation_evidence().await;
+        let isolated = self.browser_identities_isolated();
+        let browser_policy_mismatch = self.reconcile_or_check_browser_policy().await;
+        let saved_login_ready = if browser_policy_mismatch.is_some() {
+            false
+        } else if self.config.browser_enabled() && self.config.managed_browser.is_some() {
+            self.ensure_browser().await.is_ok()
+                && match self.browser.lock().await.as_ref() {
+                    Some(browser) => browser.ready().await,
+                    None => false,
+                }
+        } else {
+            false
+        };
+        let mut separation_evidence = self.separation_evidence().await;
+        // Refresh parent custody here (outside `self.contexts.lock()`) after
+        // slower driver/browser/separation probes so cold-start reports carry
+        // a fresh observation without blocking context dispatch.
+        self.refresh_custody().await;
+        let snapshot = self.custody.status_snapshot();
+        let custody = snapshot.status;
+        separation_evidence.credential_custody = Some(custody.all_denied());
         let profile = MachineProfile {
             authority_timing_v1: true,
             installation: Some(update::installation(&self.config)),
@@ -917,11 +1131,185 @@ impl Runtime {
             commands_isolated: Some(custody.command == crate::node::custody::Observation::Denied),
             saved_login_ready,
             browser_tools: self.config.browser_enabled(),
+            browser_policy_mismatch,
         };
-        if cache_status(&self.status_directory, &profile, custody).is_err() {
-            tracing::warn!("machine_status_snapshot_unavailable");
+        {
+            let mut state = self.status_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+            state.latest_profile = Some(profile.clone());
+            state.dirty = true;
+        }
+        let directory = self.status_directory.clone();
+        let custody_ref = self.custody.clone();
+        let status_state = self.status_state.clone();
+        let status_disk_lock = self.status_disk_lock.clone();
+        match tokio::task::spawn_blocking(move || {
+            write_latest_status_once(
+                &directory,
+                &custody_ref,
+                isolated,
+                &status_state,
+                &status_disk_lock,
+            )
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => tracing::warn!("machine_status_snapshot_unavailable"),
         }
         profile
+    }
+
+    /// Reconcile live custody state into the advertised machine capability payload
+    /// without blocking the WebSocket reader. Never suppresses downgrades for
+    /// expired or non-verified observations, schedules `machine-status.json`
+    /// writes off-thread only when custody or its observation timestamp changed,
+    /// and never overwrites a newer `profile()` snapshot with an older payload.
+    pub fn reconcile_live_custody(&self, machine_json: &mut Value) -> bool {
+        let (changed, _handle) = self.reconcile_live_custody_inner(machine_json);
+        changed
+    }
+
+    fn reconcile_live_custody_inner(
+        &self,
+        machine_json: &mut Value,
+    ) -> (bool, Option<tokio::task::JoinHandle<()>>) {
+        let snapshot = self.custody.status_snapshot();
+        let Ok(mut profile) = serde_json::from_value::<MachineProfile>(machine_json.clone()) else {
+            return (false, None);
+        };
+        let isolated = self.browser_identities_isolated();
+        let mut changed = apply_custody_to_profile(&mut profile, isolated, snapshot.status);
+        if changed && let Some(object) = machine_json.as_object_mut() {
+            object.insert("commands_isolated".into(), json!(profile.commands_isolated));
+            object.insert("browser_isolated".into(), json!(profile.browser_isolated));
+            if let Some(evidence) = &profile.separation_evidence {
+                object.insert("separation_evidence".into(), json!(evidence));
+            }
+            if let Some(separated) = &profile.separated {
+                object.insert("separated".into(), json!(separated));
+            }
+        }
+        let (should_spawn, latest_mismatch) = {
+            let mut state = self.status_state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.latest_profile.is_none() {
+                state.latest_profile = Some(profile.clone());
+            }
+            let latest_mismatch = state
+                .latest_profile
+                .as_ref()
+                .and_then(|latest| latest.browser_policy_mismatch.clone());
+            let key =
+                PersistedCustodyKey::new(state.generation, snapshot, state.latest_profile.as_ref());
+            let should_spawn = if state.last_persisted.as_ref() == Some(&key) && !state.dirty {
+                false
+            } else {
+                state.dirty = true;
+                if state.writer_active {
+                    false
+                } else {
+                    state.writer_active = true;
+                    true
+                }
+            };
+            (should_spawn, latest_mismatch)
+        };
+        if profile.browser_policy_mismatch != latest_mismatch {
+            changed = true;
+            if let Some(object) = machine_json.as_object_mut() {
+                match &latest_mismatch {
+                    Some(mismatch) => {
+                        object.insert("browser_policy_mismatch".into(), json!(mismatch));
+                        object.insert("saved_login_ready".into(), json!(false));
+                    }
+                    None => {
+                        object.remove("browser_policy_mismatch");
+                    }
+                }
+            }
+        }
+        if !should_spawn {
+            return (changed, None);
+        }
+        (changed, self.spawn_status_writer(isolated))
+    }
+
+    fn update_status_browser_policy_mismatch(
+        &self,
+        mismatch: Option<nyxid_machine::BrowserPolicyMismatch>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let should_spawn = {
+            let mut state = self.status_state.lock().unwrap_or_else(|e| e.into_inner());
+            let latest = state.latest_profile.as_mut()?;
+            let saved_login_changed = mismatch.is_some() && latest.saved_login_ready;
+            if latest.browser_policy_mismatch == mismatch && !saved_login_changed {
+                return None;
+            }
+            latest.browser_policy_mismatch = mismatch;
+            if latest.browser_policy_mismatch.is_some() {
+                latest.saved_login_ready = false;
+            }
+            state.generation = state.generation.wrapping_add(1);
+            state.dirty = true;
+            if state.writer_active {
+                false
+            } else {
+                state.writer_active = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return None;
+        }
+        self.spawn_status_writer(self.browser_identities_isolated())
+    }
+
+    fn spawn_status_writer(&self, isolated: bool) -> Option<tokio::task::JoinHandle<()>> {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            let mut state = self.status_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.writer_active = false;
+            return None;
+        };
+        let directory = self.status_directory.clone();
+        let custody = self.custody.clone();
+        let status_state = self.status_state.clone();
+        let status_disk_lock = self.status_disk_lock.clone();
+        Some(runtime.spawn_blocking(move || {
+            let _guard = StatusWriterGuard {
+                state: status_state.clone(),
+            };
+            loop {
+                match write_latest_status_once(
+                    &directory,
+                    &custody,
+                    isolated,
+                    &status_state,
+                    &status_disk_lock,
+                ) {
+                    Ok(wrote) => {
+                        let mut state = status_state.lock().unwrap_or_else(|e| e.into_inner());
+                        let current_key = PersistedCustodyKey::new(
+                            state.generation,
+                            custody.status_snapshot(),
+                            state.latest_profile.as_ref(),
+                        );
+                        // Without a profile there is nothing to write; never spin.
+                        if (!state.dirty && state.last_persisted.as_ref() == Some(&current_key))
+                            || (!wrote && state.latest_profile.is_none())
+                        {
+                            state.writer_active = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        tracing::warn!("machine_status_snapshot_unavailable");
+                        let mut state = status_state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.writer_active = false;
+                        break;
+                    }
+                }
+            }
+        }))
     }
 
     fn custody_identities(&self) -> [Option<process::Identity>; 3] {
@@ -936,12 +1324,12 @@ impl Runtime {
         self.custody.observe(&self.custody_identities()).await;
     }
 
-    fn require_custody(&self) -> Result<()> {
+    async fn require_custody(&self) -> Result<()> {
         #[cfg(any(target_os = "linux", test))]
         let separated = self.context_binding.is_some();
         #[cfg(not(any(target_os = "linux", test)))]
         let separated = false;
-        self.custody.require(separated)
+        self.custody.require_ready(separated).await
     }
 
     fn developer_identity(&self) -> Result<std::borrow::Cow<'_, process::Identity>> {
@@ -1284,6 +1672,26 @@ impl Runtime {
         }
     }
     pub async fn handle(self: &Arc<Self>, request: Request, signing_secret: &[u8]) -> Value {
+        self.handle_with_input_sequence(request, signing_secret, None)
+            .await
+    }
+
+    pub(super) async fn handle_desktop_input_frame(
+        self: &Arc<Self>,
+        request: Request,
+        signing_secret: &[u8],
+        sequence: u64,
+    ) -> Value {
+        self.handle_with_input_sequence(request, signing_secret, Some(sequence))
+            .await
+    }
+
+    async fn handle_with_input_sequence(
+        self: &Arc<Self>,
+        request: Request,
+        signing_secret: &[u8],
+        input_sequence: Option<u64>,
+    ) -> Value {
         if request.parameters.get("owner_job_access").is_some()
             && self.owner_job_access(&request).is_none()
         {
@@ -1386,7 +1794,9 @@ impl Runtime {
                 ReceiptExecutionGuard::new(self.operation_receipts.clone(), request_id.clone());
             let metadata_receipt = request.operation == Operation::Exec
                 && request.version == nyxid_machine::authority::EXTERNAL_VERSION;
-            let result = self.handle_uncached(request, signing_secret, true).await;
+            let result = self
+                .handle_uncached(request, signing_secret, true, input_sequence)
+                .await;
             let mut receipt = result.clone();
             if metadata_receipt && let Some(fields) = receipt.as_object_mut() {
                 fields.remove("stdout");
@@ -1396,7 +1806,8 @@ impl Runtime {
             receipt_guard.finish(receipt).await;
             return result;
         }
-        self.handle_uncached(request, signing_secret, false).await
+        self.handle_uncached(request, signing_secret, false, input_sequence)
+            .await
     }
 
     async fn handle_uncached(
@@ -1404,6 +1815,7 @@ impl Runtime {
         mut request: Request,
         signing_secret: &[u8],
         already_verified: bool,
+        input_sequence: Option<u64>,
     ) -> Value {
         if request.version == 2 {
             self.ensure_authority_watch();
@@ -1520,6 +1932,11 @@ impl Runtime {
             match Box::pin(self.context_instance(authority)).await {
                 Ok(runtime) => Some(runtime),
                 Err(error) => {
+                    if let Some(unverified) =
+                        error.downcast_ref::<crate::node::custody::Unverified>()
+                    {
+                        return custody_refusal(unverified.diagnostic);
+                    }
                     let stage = context_dispatch::failure_stage(&error);
                     tracing::warn!(
                         stage,
@@ -1555,6 +1972,14 @@ impl Runtime {
                 .authority
                 .as_ref()
                 .is_some_and(|a| a.mode == "separated")
+                || (request.parameters["context_id"].as_str().is_some()
+                    && matches!(
+                        request.operation,
+                        Operation::DesktopOpen
+                            | Operation::DesktopClose
+                            | Operation::DesktopControl
+                            | Operation::DesktopInput
+                    ))
             {
                 return json!({"error":{"code":12419,"message":"separated_requires_linux: use a separate machine container or VM"}});
             }
@@ -1563,6 +1988,16 @@ impl Runtime {
         request.parameters["_machine_authority"] =
             serde_json::to_value(&request.authority).unwrap_or(Value::Null);
         request.parameters["_machine_request_id"] = json!(request.request_id);
+        if let Some(object) = request.parameters.as_object_mut() {
+            match input_sequence {
+                Some(sequence) => {
+                    object.insert("_desktop_input_sequence".into(), json!(sequence));
+                }
+                None => {
+                    object.remove("_desktop_input_sequence");
+                }
+            }
+        }
         let agent_operation = !matches!(
             request.operation,
             Operation::Cancel
@@ -1605,8 +2040,21 @@ impl Runtime {
                 value
             }
             Err(error) => {
+                if let MachineError::Custody(diagnostic) = &error {
+                    return custody_refusal(*diagnostic);
+                }
                 let (code, message) = error.public();
                 let mut result = json!({"error":{"code":code,"message":message}});
+                if let MachineError::BrowserPolicyMismatch { setup_command } = &error {
+                    result["error"]["reason"] = json!(browser::POLICY_MISMATCH_REASON);
+                    result["error"]["setup_command"] = json!(setup_command);
+                }
+                if let MachineError::DesktopInput(failure) = &error {
+                    result["error"]["reason"] = json!(failure.reason());
+                    if let Some(limit_bytes) = failure.limit_bytes() {
+                        result["error"]["limit_bytes"] = json!(limit_bytes);
+                    }
+                }
                 if let MachineError::File(failure) = &error {
                     result["error"]["reason"] = json!(failure.reason);
                     if let Some(exit_code) = failure.exit_code {
@@ -1710,7 +2158,7 @@ impl Runtime {
                 | Operation::CancelExact
                 | Operation::DesktopClose
         ) {
-            self.require_custody()?;
+            self.require_custody().await?;
         }
         let profile = MachineProfile {
             version: nyxid_machine::PROTOCOL_VERSION,
@@ -2179,6 +2627,7 @@ impl Runtime {
                 control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2 + 1);
                 session.controller = viewer;
                 session.control_revision = revision;
+                session.last_input_sequence = 0;
                 session.budget.reset();
                 session.frame_revision += 1;
                 let text = std::mem::take(&mut session.owner_text);
@@ -2248,7 +2697,7 @@ impl Runtime {
                 self.redactor
                     .lock()
                     .await
-                    .register(&value)
+                    .register_credential(&value)
                     .map_err(anyhow::Error::msg)?;
                 browser
                     .as_ref()
@@ -2265,7 +2714,7 @@ impl Runtime {
     }
 
     async fn ensure_dev_browser(&self) -> Result<()> {
-        self.require_custody()?;
+        self.require_custody().await?;
         let config = self
             .config
             .managed_browser
@@ -2287,11 +2736,131 @@ impl Runtime {
         Ok(())
     }
 
+    fn can_reconcile_browser_policy(
+        &self,
+        managed: &nyxid_machine::config::ManagedBrowserConfig,
+    ) -> bool {
+        #[cfg(any(target_os = "linux", test))]
+        let is_parent = self.context_binding.is_none();
+        #[cfg(not(any(target_os = "linux", test)))]
+        let is_parent = true;
+        is_parent
+            && !managed.container
+            && self.policy_root == Path::new("/")
+            && unsafe { libc::geteuid() } == 0
+            && self.config.browser_user.is_some()
+    }
+
+    async fn reconcile_or_check_browser_policy(
+        &self,
+    ) -> Option<nyxid_machine::BrowserPolicyMismatch> {
+        if !self.config.browser_enabled() {
+            return None;
+        }
+        let managed = self.config.managed_browser.as_ref()?;
+        if managed.container {
+            return None;
+        }
+        let pin = browser::extension_pin();
+        let mut status = browser::inspect_policy_in(&self.policy_root, managed, &pin)?;
+        if matches!(
+            status,
+            browser::PolicyStatus::ExtensionIdMismatch { .. }
+                | browser::PolicyStatus::PackageHashMismatch { .. }
+        ) && self.can_reconcile_browser_policy(managed)
+            && !self
+                .browser_policy_reconcile_failed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let old_ids = match &status {
+                browser::PolicyStatus::ExtensionIdMismatch {
+                    policy, manifest, ..
+                } => [policy.clone(), manifest.clone()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|id| browser::is_extension_id(id) && id != &pin.extension_id)
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            let mut browser_guard = self.browser.lock().await;
+            if let Some(active) = browser_guard.take() {
+                active.stop().await;
+            }
+            match browser::install_system_browser_for(&managed.binary, managed.update_port) {
+                Ok(()) => {
+                    if !old_ids.is_empty()
+                        && let Ok(mut pending) = self.stale_extension_ids.lock()
+                    {
+                        for id in old_ids {
+                            if !pending.contains(&id) {
+                                pending.push(id);
+                            }
+                        }
+                    }
+                    tracing::info!(
+                        reason = "privileged_browser_policy_reconciled",
+                        expected_extension_id = %pin.extension_id,
+                        "reconciled managed browser policies for updated extension"
+                    );
+                    if let Some(refreshed) =
+                        browser::inspect_policy_in(&self.policy_root, managed, &pin)
+                    {
+                        status = refreshed;
+                    }
+                }
+                Err(_) => {
+                    // A failed root repair stays failed until the supervisor restarts,
+                    // so later calls do not stop a running browser to retry it.
+                    self.browser_policy_reconcile_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(
+                        reason = "privileged_browser_policy_reconcile_failed",
+                        expected_extension_id = %pin.extension_id,
+                        "failed to reconcile managed browser policies for updated extension"
+                    );
+                }
+            }
+        }
+        if let browser::PolicyStatus::ExtensionIdMismatch {
+            expected,
+            policy,
+            manifest,
+        } = status
+        {
+            let setup_command =
+                browser::recovery_setup_command(&self.config, &self.status_directory);
+            tracing::warn!(
+                reason = browser::POLICY_MISMATCH_REASON,
+                expected_extension_id = %expected,
+                policy_extension_id = policy.as_deref().unwrap_or("missing"),
+                manifest_extension_id = manifest.as_deref().unwrap_or("missing"),
+                setup_command = %setup_command,
+                "managed browser policy extension ID mismatch; rerun setup to update managed browser policies"
+            );
+            return Some(nyxid_machine::BrowserPolicyMismatch {
+                reason: browser::POLICY_MISMATCH_REASON.into(),
+                setup_command,
+            });
+        }
+        None
+    }
+
     async fn ensure_browser(&self) -> Result<()> {
-        self.require_custody()?;
+        self.require_custody().await?;
         let Some(config) = self.config.managed_browser.as_ref() else {
             return Ok(());
         };
+        if let Some(mismatch) = self.reconcile_or_check_browser_policy().await {
+            let _ = self.update_status_browser_policy_mismatch(Some(mismatch.clone()));
+            if let Some(active) = self.browser.lock().await.take() {
+                active.stop().await;
+            }
+            return Err(browser::PolicyMismatchError {
+                setup_command: mismatch.setup_command,
+            }
+            .into());
+        }
+        let _ = self.update_status_browser_policy_mismatch(None);
         let mut browser = self.browser.lock().await;
         for attempt in 0..2 {
             if let Some(active) = browser.as_ref()
@@ -2301,17 +2870,28 @@ impl Runtime {
                 *browser = None;
             }
             if browser.is_none() {
-                *browser = Some(
-                    browser::Browser::launch(
-                        &config.data_dir,
-                        &self.browser_identity,
-                        &config.binary,
-                        config.update_port,
-                        config.container,
-                        attempt > 0,
-                    )
-                    .await?,
-                );
+                let clear_ids = self
+                    .stale_extension_ids
+                    .lock()
+                    .map(|mut pending| std::mem::take(&mut *pending))
+                    .unwrap_or_default();
+                let launched = browser::Browser::launch(
+                    &config.data_dir,
+                    &self.browser_identity,
+                    &config.binary,
+                    config.update_port,
+                    config.container,
+                    attempt > 0,
+                    &clear_ids,
+                )
+                .await;
+                if launched.is_err()
+                    && !clear_ids.is_empty()
+                    && let Ok(mut pending) = self.stale_extension_ids.lock()
+                {
+                    pending.extend(clear_ids);
+                }
+                *browser = Some(launched?);
             }
             let active = browser.as_ref().expect("launched");
             // Each separated browser process owns its cold-start deadline
@@ -2516,12 +3096,29 @@ impl Runtime {
     }
 
     pub async fn shutdown(&self) {
-        self.jobs.cancel_all().await;
+        self.shutdown_with_grace(BROWSER_SHUTDOWN_GRACE).await;
+    }
+
+    async fn shutdown_with_grace(&self, browser_grace: std::time::Duration) {
+        self.turns.stop(None);
         #[cfg(target_os = "linux")]
-        for child in self.context_children().await {
-            child.stop_local().await;
+        let children = self.context_children().await;
+        #[cfg(not(target_os = "linux"))]
+        let children: Vec<Arc<Runtime>> = Vec::new();
+        for child in &children {
+            child.release_local_control_and_drivers().await;
         }
-        self.stop_local().await;
+        self.release_local_control_and_drivers().await;
+        self.jobs.cancel_all().await;
+        // Close all managed browsers concurrently under one shared grace budget
+        // so profiles flush cleanly within Docker's default 10-second stop window.
+        let deadline = tokio::time::Instant::now() + browser_grace;
+        let mut closers = Vec::with_capacity(children.len() + 1);
+        for child in &children {
+            closers.push(child.close_local_browsers(deadline));
+        }
+        closers.push(self.close_local_browsers(deadline));
+        futures::future::join_all(closers).await;
     }
 
     async fn contexts_busy(&self) -> bool {
@@ -2537,15 +3134,36 @@ impl Runtime {
         false
     }
 
-    async fn stop_local(&self) {
+    async fn release_owner_control(&self) {
+        for (desktop, control) in [
+            (&self.desktop, &self.owner_control),
+            (&self.dev_desktop, &self.dev_owner_control),
+        ] {
+            let text = {
+                let mut session = desktop.session.lock().await;
+                session
+                    .take()
+                    .map(|mut active| std::mem::take(&mut active.owner_text))
+            };
+            // Advance to an even epoch so owner_in_control() becomes false and
+            // any active owner input or drag observing this watch cancels.
+            control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2);
+            drop(text);
+        }
+    }
+
+    async fn release_local_control_and_drivers(&self) {
+        self.release_owner_control().await;
         if let Some(task) = self.dev_desktop.capture.get() {
             task.abort();
         }
-        if let Some(browser) = self.browser.lock().await.take() {
-            browser.stop().await;
+        if let Some((_, task)) = self.dev_desktop.input_queue.get() {
+            task.abort();
         }
-        self.dev_browser.lock().await.take();
         if let Some(task) = self.desktop.capture.get() {
+            task.abort();
+        }
+        if let Some((_, task)) = self.desktop.input_queue.get() {
             task.abort();
         }
         if let Some(driver) = &self.driver {
@@ -2555,7 +3173,44 @@ impl Runtime {
             driver.stop().await;
         }
     }
+
+    async fn close_local_browsers(&self, deadline: tokio::time::Instant) {
+        let close_secure = async {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let browser = match tokio::time::timeout(remaining, self.browser.lock()).await {
+                Ok(mut guard) => guard.take(),
+                Err(_) => {
+                    tracing::warn!("secure browser lock contended during shutdown");
+                    None
+                }
+            };
+            if let Some(browser) = browser {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                browser.shutdown_gracefully(remaining).await;
+            }
+        };
+        let close_dev = async {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let dev_browser = match tokio::time::timeout(remaining, self.dev_browser.lock()).await {
+                Ok(mut guard) => guard.take(),
+                Err(_) => {
+                    tracing::warn!("developer browser lock contended during shutdown");
+                    None
+                }
+            };
+            if let Some(mut dev_browser) = dev_browser {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                dev_browser.shutdown_gracefully(remaining).await;
+            }
+        };
+        tokio::join!(close_secure, close_dev);
+    }
 }
+
+/// Shared graceful-exit budget across all managed browsers during node shutdown.
+/// Together with the 2-second job cancellation grace, worst-case machine
+/// shutdown fits comfortably inside Docker's default 10-second stop timeout.
+const BROWSER_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn computer_ready(
     tools: &[String],
@@ -3609,6 +4264,334 @@ mod authority_runtime_tests {
     }
 
     #[tokio::test]
+    async fn separated_context_waits_for_in_flight_custody_probe_on_write_and_job_status() {
+        let (root, runtime, authority) = unverified_separated_fixture();
+        // Start a real job and cancel it so we can query Operation::Job right after cancel,
+        // matching issue #3403's exact write + post-cancel job status flow.
+        let job_id = uuid::Uuid::new_v4().to_string();
+        runtime
+            .jobs
+            .start(
+                serde_json::from_value(exec(&authority, &job_id, true)).unwrap(),
+                &runtime.identity,
+                &runtime.roots,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let cancelled = runtime
+            .execute_inner(Operation::JobCancel, json!({"job_id": job_id}))
+            .await
+            .unwrap();
+        assert!(cancelled.get("error").is_none(), "{cancelled}");
+
+        // Hold an initial custody probe in flight (simulating restart / probe in flight).
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        runtime
+            .custody
+            .install_test_probe_gate(true, None, started.clone(), release.clone());
+        let probe_runtime = runtime.clone();
+        let probe = tokio::spawn(async move {
+            probe_runtime.refresh_custody().await;
+        });
+        started.notified().await;
+        assert!(runtime.custody.in_flight());
+
+        // Dispatch WriteFile and Job status concurrently while custody probe is in flight.
+        let write_rt = runtime.clone();
+        let write_task = tokio::spawn(async move {
+            write_rt
+                .execute_inner(
+                    Operation::WriteFile,
+                    json!({
+                        "path": "handoff.txt",
+                        "content": "delivered",
+                        "mode": "create",
+                    }),
+                )
+                .await
+        });
+        let status_rt = runtime.clone();
+        let job_for_status = job_id.clone();
+        let status_task = tokio::spawn(async move {
+            status_rt
+                .execute_inner(
+                    Operation::Job,
+                    json!({"job_id": job_for_status, "wait_secs": 5}),
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        release.notify_one();
+        probe.await.unwrap();
+
+        let written = write_task.await.unwrap().unwrap();
+        assert!(written.get("error").is_none(), "{written}");
+        assert_eq!(
+            std::fs::read(root.path().join("workspace/handoff.txt")).unwrap(),
+            b"delivered"
+        );
+        let status = status_task.await.unwrap().unwrap();
+        assert_eq!(status["status"], "finished", "{status}");
+
+        // Now verify a real custody failure returns 12419 with structured check & role diagnostics
+        // without leaking any secret path.
+        let diag = crate::node::custody::Diagnostic {
+            check: crate::node::custody::FailureKind::FileAccessible,
+            role: Some(crate::node::custody::Role::Command),
+        };
+        runtime.custody.seed_status_for_test(
+            crate::node::custody::Status {
+                command: crate::node::custody::Observation::Accessible,
+                browser: crate::node::custody::Observation::Denied,
+                developer: crate::node::custody::Observation::Denied,
+            },
+            Some(diag),
+        );
+        let error = runtime
+            .execute_inner(Operation::Job, json!({"job_id": job_id}))
+            .await
+            .unwrap_err();
+        let machine_error = MachineError::from(error);
+        let payload = match machine_error {
+            MachineError::Custody(found) => MachineError::custody_error_json(found),
+            other => panic!("expected custody error, got {other:?}"),
+        };
+        assert_eq!(payload["error"]["code"], 12419);
+        assert_eq!(payload["error"]["reason"], "node_custody_unverified");
+        assert_eq!(payload["error"]["check"], "file_accessible");
+        assert_eq!(payload["error"]["role"], "command");
+        let message = payload["error"]["message"].as_str().unwrap();
+        assert!(message.contains("check=file_accessible"));
+        assert!(message.contains("role=command"));
+        assert!(message.contains("nyxid node machine status"));
+        assert!(!message.contains(&root.path().display().to_string()));
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_live_custody_publishes_downgrades_skips_unchanged_writes_and_preserves_latest_profile()
+     {
+        let (root, runtime, _) = unverified_separated_fixture();
+        let evidence = nyxid_machine::context::Evidence {
+            version: nyxid_machine::context::EVIDENCE_VERSION,
+            os: "linux".into(),
+            landlock_abi: Some(nyxid_machine::context::MIN_LANDLOCK_ABI),
+            separate_users: Some(true),
+            credential_custody: Some(false),
+            managed_browser_configured: Some(true),
+            command_seccomp: Some(true),
+            landlock_enforced: Some(true),
+            managed_browser_sandbox: Some(true),
+            managed_browser_policy: Some(true),
+            apparmor_userns_restricted: None,
+            probe_timed_out: false,
+            browser_sandbox_unobservable_in_container: false,
+        };
+        let mut advertised = json!(MachineProfile {
+            version: nyxid_machine::PROTOCOL_VERSION,
+            shell: true,
+            files: true,
+            computer_ready: false,
+            authority_versions: vec![2, 3],
+            commands_isolated: Some(false),
+            browser_isolated: false,
+            separated: Some(evidence.support()),
+            separation_evidence: Some(evidence),
+            ..Default::default()
+        });
+
+        // Establish a newer published profile (computer_ready = true) before
+        // reconciling an older connect-time payload (computer_ready = false).
+        {
+            let mut newer = serde_json::from_value::<MachineProfile>(advertised.clone()).unwrap();
+            newer.computer_ready = true;
+            let mut state = runtime.status_state.lock().unwrap();
+            state.generation = 1;
+            state.latest_profile = Some(newer);
+        }
+
+        // Complete an initial verified probe and reconcile: heals advertised profile
+        // and writes machine-status.json off-thread without clobbering newer profile().
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        runtime
+            .custody
+            .install_test_probe_gate(true, None, started.clone(), release.clone());
+        let probe_rt = runtime.clone();
+        let probe = tokio::spawn(async move {
+            probe_rt.refresh_custody().await;
+        });
+        started.notified().await;
+        release.notify_one();
+        probe.await.unwrap();
+
+        let (changed, handle) = runtime.reconcile_live_custody_inner(&mut advertised);
+        assert!(changed);
+        handle
+            .expect("first persist must spawn off-thread")
+            .await
+            .unwrap();
+        assert_eq!(advertised["commands_isolated"], json!(true));
+        assert_eq!(
+            advertised["separation_evidence"]["credential_custody"],
+            json!(true)
+        );
+        assert_eq!(advertised["separated"]["available"], json!(true));
+        let status_path = root.path().join("node/machine-status.json");
+        let first_doc: Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        assert_eq!(
+            first_doc["computer_ready"],
+            json!(true),
+            "reconcile must never overwrite a newer profile() snapshot with an older connect payload"
+        );
+        let first_observed = first_doc["observed_at_ms"].as_i64().unwrap();
+
+        // Removing the file and reconciling again with unchanged custody must NOT
+        // spawn any disk write or advance observed_at_ms.
+        std::fs::remove_file(&status_path).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let (changed_again, handle_again) = runtime.reconcile_live_custody_inner(&mut advertised);
+        assert!(!changed_again);
+        assert!(
+            handle_again.is_none(),
+            "unchanged custody must not trigger disk writes on heartbeats"
+        );
+        assert!(!status_path.exists());
+        assert_eq!(
+            runtime.custody.status_snapshot().observed_at_ms,
+            first_observed
+        );
+
+        // An expired cache MUST immediately publish a downgrade even while a
+        // refresh probe is in flight (server must never retain stale verified).
+        let started_exp = Arc::new(tokio::sync::Notify::new());
+        let release_exp = Arc::new(tokio::sync::Notify::new());
+        runtime.custody.install_test_probe_gate(
+            true,
+            None,
+            started_exp.clone(),
+            release_exp.clone(),
+        );
+        runtime.custody.seed_expired_verified_for_test();
+        let exp_rt = runtime.clone();
+        let exp_probe = tokio::spawn(async move {
+            exp_rt.refresh_custody().await;
+        });
+        started_exp.notified().await;
+        assert!(runtime.custody.in_flight());
+        let (downgraded_exp, handle_exp) = runtime.reconcile_live_custody_inner(&mut advertised);
+        assert!(downgraded_exp);
+        handle_exp
+            .expect("expiry downgrade must persist")
+            .await
+            .unwrap();
+        assert_eq!(
+            advertised["separation_evidence"]["credential_custody"],
+            json!(false)
+        );
+        assert_eq!(advertised["separated"]["available"], json!(false));
+        assert_eq!(
+            advertised["separated"]["reason"],
+            json!("node_custody_unverified")
+        );
+        release_exp.notify_one();
+        exp_probe.await.unwrap();
+
+        // Reconcile heals once the in-flight probe verifies custody again.
+        let (healed, handle_healed) = runtime.reconcile_live_custody_inner(&mut advertised);
+        assert!(healed);
+        handle_healed.expect("recovery must persist").await.unwrap();
+        assert_eq!(advertised["separated"]["available"], json!(true));
+
+        // A fresh Accessible failure MUST immediately publish a downgrade even if
+        // another probe is already in flight.
+        let diag = crate::node::custody::Diagnostic {
+            check: crate::node::custody::FailureKind::FileAccessible,
+            role: Some(crate::node::custody::Role::Command),
+        };
+        runtime.custody.seed_status_for_test(
+            crate::node::custody::Status {
+                command: crate::node::custody::Observation::Accessible,
+                browser: crate::node::custody::Observation::Denied,
+                developer: crate::node::custody::Observation::Denied,
+            },
+            Some(diag),
+        );
+        let started_fail = Arc::new(tokio::sync::Notify::new());
+        let release_fail = Arc::new(tokio::sync::Notify::new());
+        runtime.custody.install_test_probe_gate(
+            false,
+            Some(diag),
+            started_fail.clone(),
+            release_fail.clone(),
+        );
+        let fail_rt = runtime.clone();
+        let fail_probe = tokio::spawn(async move {
+            fail_rt.refresh_custody().await;
+        });
+        started_fail.notified().await;
+        assert!(runtime.custody.in_flight());
+        let (downgraded_fail, handle_fail) = runtime.reconcile_live_custody_inner(&mut advertised);
+        assert!(downgraded_fail);
+        handle_fail
+            .expect("accessible downgrade must persist")
+            .await
+            .unwrap();
+        assert_eq!(
+            advertised["separation_evidence"]["credential_custody"],
+            json!(false)
+        );
+        assert_eq!(advertised["separated"]["available"], json!(false));
+        let cached_status: Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        assert_eq!(
+            cached_status["credential_custody_diagnostic"]["check"],
+            json!("file_accessible")
+        );
+        assert_eq!(
+            cached_status["credential_custody_diagnostic"]["role"],
+            json!("command")
+        );
+        assert_eq!(cached_status["computer_ready"], json!(true));
+        release_fail.notify_one();
+        fail_probe.await.unwrap();
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn separation_evidence_reads_cache_without_running_custody_probe() {
+        let (_root, runtime, _) = unverified_separated_fixture();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        runtime
+            .custody
+            .install_probe_counter_for_test(calls.clone());
+
+        let unverified = runtime.separation_evidence().await;
+        assert_eq!(unverified.credential_custody, Some(false));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "separation_evidence must not run a custody probe under contexts.lock()"
+        );
+
+        runtime.custody.seed_status_for_test(
+            crate::node::custody::Status {
+                command: crate::node::custody::Observation::Denied,
+                browser: crate::node::custody::Observation::Denied,
+                developer: crate::node::custody::Observation::Denied,
+            },
+            None,
+        );
+        let verified = runtime.separation_evidence().await;
+        assert_eq!(verified.credential_custody, Some(true));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn unverified_separated_custody_preserves_scoped_signed_stops() {
         for operation in [
             Operation::JobCancel,
@@ -4162,7 +5145,7 @@ mod authority_runtime_tests {
             .await
             .register("TOP_SECRET_VALUE")
             .unwrap();
-        runtime.redactor.lock().await.register("秘密").unwrap();
+        runtime.redactor.lock().await.register("秘密密码").unwrap();
         std::fs::write(
             root.path().join("workspace/secret_small.txt"),
             "🌿TOP_SECRET_VALUE".as_bytes(),
@@ -4211,7 +5194,7 @@ mod authority_runtime_tests {
         assert_eq!(p2["content"], "[redacted]");
         assert!(!p2.to_string().contains("TOP_SECRET"));
 
-        let boundary_secret = format!("{}秘密tail", "a".repeat(4095));
+        let boundary_secret = format!("{}秘密密码tail", "a".repeat(4095));
         std::fs::write(
             root.path().join("workspace/secret_boundary.txt"),
             boundary_secret.as_bytes(),
@@ -4231,5 +5214,662 @@ mod authority_runtime_tests {
         );
 
         runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mismatched_browser_policy_refuses_secure_browser_fast_with_reason_and_command() {
+        use nyxid_machine::config::ManagedBrowserConfig;
+        let root = tempfile::tempdir().unwrap();
+        let policy_root = tempfile::tempdir().unwrap();
+        let node_dir = root.path().join(".nyxid-node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::create_dir_all(root.path().join("workspace")).unwrap();
+
+        // Install a stale policy naming a different extension ID than this binary's pin.
+        let old_id = "a".repeat(32);
+        let browser_bin = if cfg!(target_os = "macos") {
+            let p_dir = policy_root.path().join("Library/Managed Preferences");
+            let m_dir = policy_root
+                .path()
+                .join("Library/Google/Chrome/NativeMessagingHosts");
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::create_dir_all(&m_dir).unwrap();
+            let plist_val: plist::Value = serde_json::from_value(json!({
+                "ExtensionInstallForcelist": [format!("{old_id};http://127.0.0.1:32248/update.xml")],
+                "ExtensionSettings": {
+                    "*": {"installation_mode": "blocked"},
+                    &old_id: {"installation_mode": "force_installed", "update_url": "http://127.0.0.1:32248/update.xml"}
+                }
+            }))
+            .unwrap();
+            let mut bytes = Vec::new();
+            plist_val.to_writer_xml(&mut bytes).unwrap();
+            std::fs::write(p_dir.join("com.google.Chrome.plist"), bytes).unwrap();
+            std::fs::write(
+                m_dir.join("dev.nyxid.machine_filler.json"),
+                serde_json::to_vec(&json!({
+                    "name": browser::NATIVE_HOST,
+                    "path": "/opt/nyxid/machine-browser/native-host",
+                    "type": "stdio",
+                    "allowed_origins": [format!("chrome-extension://{old_id}/")]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        } else {
+            let p_dir = policy_root.path().join("etc/chromium/policies/managed");
+            let m_dir = policy_root
+                .path()
+                .join("etc/chromium/native-messaging-hosts");
+            let dpkg = policy_root.path().join("var/lib/dpkg/info");
+            let bin_dir = policy_root.path().join("usr/lib/chromium");
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::create_dir_all(&m_dir).unwrap();
+            std::fs::create_dir_all(&dpkg).unwrap();
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let fake_browser = bin_dir.join("chromium");
+            std::fs::write(&fake_browser, b"fake").unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&fake_browser, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let list = dpkg.join("chromium.list");
+                std::fs::write(&list, "/usr/lib/chromium/chromium\n").unwrap();
+                std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            std::fs::write(
+                p_dir.join("nyxid.json"),
+                serde_json::to_vec(&json!({
+                    "ExtensionInstallForcelist": [format!("{old_id};http://127.0.0.1:32248/update.xml")],
+                    "ExtensionSettings": {
+                        "*": {"installation_mode": "blocked"},
+                        &old_id: {"installation_mode": "force_installed", "update_url": "http://127.0.0.1:32248/update.xml"}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                m_dir.join("dev.nyxid.machine_filler.json"),
+                serde_json::to_vec(&json!({
+                    "name": browser::NATIVE_HOST,
+                    "path": "/opt/nyxid/machine-browser/native-host",
+                    "type": "stdio",
+                    "allowed_origins": [format!("chrome-extension://{old_id}/")]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            PathBuf::from("/usr/lib/chromium/chromium")
+        };
+
+        let config = Config {
+            shell: true,
+            files: true,
+            browser: Some(true),
+            allow_root: true,
+            roots: vec![root.path().join("workspace")],
+            managed_browser: Some(ManagedBrowserConfig {
+                binary: browser_bin,
+                data_dir: node_dir.join("managed-desktop"),
+                update_port: 32248,
+                container: false,
+            }),
+            ..Default::default()
+        };
+        let mut runtime = Runtime::new(&config, "node", &node_dir).unwrap();
+        Arc::get_mut(&mut runtime).unwrap().policy_root = policy_root.path().to_path_buf();
+
+        let profile = runtime.profile().await;
+        assert!(!profile.saved_login_ready);
+        let mismatch = profile
+            .browser_policy_mismatch
+            .as_ref()
+            .expect("profile must report browser_policy_mismatch");
+        assert_eq!(mismatch.reason, browser::POLICY_MISMATCH_REASON);
+        assert!(
+            mismatch
+                .setup_command
+                .contains("node setup --machine --browser"),
+            "{}",
+            mismatch.setup_command
+        );
+
+        let started = std::time::Instant::now();
+        let result = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Browser,
+                    json!({
+                        "browser": "secure",
+                        "action": "snapshot",
+                        "conversation_id": "conv",
+                        "turn_id": "turn",
+                    }),
+                    None,
+                ),
+                b"authority test",
+            )
+            .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "mismatch refusal must fail fast without waiting for Chromium"
+        );
+        assert_eq!(result["error"]["code"], 12413);
+        assert_eq!(result["error"]["reason"], browser::POLICY_MISMATCH_REASON);
+        assert_eq!(result["error"]["setup_command"], mismatch.setup_command);
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&mismatch.setup_command)
+        );
+        let fill = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::FillLogin,
+                    json!({
+                        "browser": "secure",
+                        "field": "password",
+                        "allowed_origins": ["https://example.com"],
+                        "value": "never-echoed-secret",
+                        "conversation_id": "conv",
+                        "turn_id": "turn",
+                    }),
+                    None,
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(fill["error"]["code"], 12413);
+        assert_eq!(fill["error"]["reason"], browser::POLICY_MISMATCH_REASON);
+        assert_eq!(fill["error"]["setup_command"], mismatch.setup_command);
+        assert!(!fill.to_string().contains("never-echoed-secret"));
+
+        // Verify the single status writer persisted browser_policy_mismatch to machine-status.json
+        // and preserves/updates it when custody or policy mismatch changes.
+        let status_path = node_dir.join("machine-status.json");
+        let cached_doc: Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        assert_eq!(
+            cached_doc["browser_policy_mismatch"]["reason"],
+            json!(browser::POLICY_MISMATCH_REASON)
+        );
+        assert_eq!(
+            cached_doc["browser_policy_mismatch"]["setup_command"],
+            json!(mismatch.setup_command)
+        );
+        assert_eq!(cached_doc["saved_login_ready"], json!(false));
+
+        // Unchanged custody + unchanged browser_policy_mismatch must not rewrite machine-status.json.
+        let mut advertised = serde_json::to_value(&profile).unwrap();
+        std::fs::remove_file(&status_path).unwrap();
+        let (changed, handle) = runtime.reconcile_live_custody_inner(&mut advertised);
+        assert!(!changed);
+        assert!(handle.is_none());
+        assert!(!status_path.exists());
+
+        // Clearing browser_policy_mismatch must mark the persisted key dirty, write through the
+        // single writer, and reconcile into the advertised capabilities payload.
+        let clear_handle = runtime.update_status_browser_policy_mismatch(None);
+        clear_handle
+            .expect("clearing browser_policy_mismatch must persist via single writer")
+            .await
+            .unwrap();
+        let cleared_doc: Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        assert!(cleared_doc.get("browser_policy_mismatch").is_none());
+        let (reconciled, second_handle) = runtime.reconcile_live_custody_inner(&mut advertised);
+        assert!(reconciled);
+        assert!(second_handle.is_none());
+        assert!(advertised.get("browser_policy_mismatch").is_none());
+
+        // Setting a new mismatch after clearing must rewrite machine-status.json and reconcile.
+        let set_handle = runtime.update_status_browser_policy_mismatch(Some(mismatch.clone()));
+        set_handle
+            .expect("setting browser_policy_mismatch must persist via single writer")
+            .await
+            .unwrap();
+        let updated_doc: Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        assert_eq!(
+            updated_doc["browser_policy_mismatch"]["setup_command"],
+            json!(mismatch.setup_command)
+        );
+        let (reconciled_again, third_handle) =
+            runtime.reconcile_live_custody_inner(&mut advertised);
+        assert!(reconciled_again);
+        assert!(third_handle.is_none());
+        assert_eq!(
+            advertised["browser_policy_mismatch"]["setup_command"],
+            json!(mismatch.setup_command)
+        );
+        assert_eq!(advertised["saved_login_ready"], json!(false));
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn env_redaction_is_job_scoped_while_credentials_and_long_owner_text_stay_process_wide() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("node");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&config_dir).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let runtime = Runtime::new(
+            &Config {
+                shell: true,
+                files: true,
+                computer: true,
+                allow_root: true,
+                roots: vec![workspace],
+                ..Default::default()
+            },
+            &uuid::Uuid::new_v4().to_string(),
+            &config_dir,
+        )
+        .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(100);
+        runtime.connect(sender, b"authority test").await.unwrap();
+        let id = || uuid::Uuid::new_v4().to_string();
+        let mut authority = nyxid_machine::authority::Authority {
+            require_v2: true,
+            context_id: id(),
+            generation: 1,
+            mode: "shared_legacy".into(),
+            agent_id: id(),
+            owner_id: id(),
+            actor_id: id(),
+            group_id: None,
+            runtime_id: runtime.runtime_id.clone(),
+            conversation_id: format!("nyxa-{}", uuid::Uuid::new_v4().simple()),
+            turn_id: id(),
+            lease_id: id(),
+            revision: 1,
+            expires_at_ms: chrono::Utc::now().timestamp_millis() + 9_000,
+            capabilities: nyxid_machine::authority::Capabilities {
+                shell: true,
+                files: true,
+                ..Default::default()
+            },
+        };
+        let probe = "2026-12-11 total 1100 item 31";
+        let env_secret = "synthetic-runtime-env-secret-12345";
+        let totp_code = "287082";
+        let owner_secret = "owner-desktop-secret-98765";
+        std::fs::write(
+            root.path().join("workspace/notes.txt"),
+            format!("{probe}|{env_secret}|{totp_code}|{owner_secret}"),
+        )
+        .unwrap();
+
+        // 1. Short env value ("1") never poisons job_id, stdout, or later operations;
+        //    long env value is redacted inside this job's own output only.
+        let job_id = "11111111-1111-4111-8111-111111111111";
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let exec = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Exec,
+                    json!({
+                        "job_id": job_id,
+                        "runtime_id": authority.runtime_id,
+                        "command": format!("printf '%s|%s' \"$API_TOKEN\" '{probe}'"),
+                        "env": {"ANY_FLAG": "1", "API_TOKEN": env_secret},
+                        "timeout_secs": 10,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(exec["exit_code"], 0, "{exec}");
+        assert_eq!(exec["job_id"], job_id);
+        assert_eq!(exec["stdout"], format!("[redacted]|{probe}"));
+
+        // 2. ReadFile after that job still sees both the probe and the job-only env value.
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let file = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::ReadFile,
+                    json!({
+                        "path": "notes.txt",
+                        "encoding": "text",
+                        "limit": 4096,
+                        "offset": 0,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(
+            file["content"],
+            format!("{probe}|{env_secret}|{totp_code}|{owner_secret}")
+        );
+
+        // 3. Node-injected saved-login credential (6-digit TOTP) and >= 8-byte
+        //    owner desktop input redact process-wide, while short owner input ("1")
+        //    never registers.
+        runtime
+            .redactor
+            .lock()
+            .await
+            .register_credential(totp_code)
+            .unwrap();
+        let mut session = super::desktop::custody_test_session();
+        let session_id = session.id;
+        session.controller = Some("owner".into());
+        session.control_revision = 1;
+        session.owner_text = zeroize::Zeroizing::new("1".into());
+        *runtime
+            .desktop_for(nyxid_machine::desktop::Display::Secure)
+            .session
+            .lock()
+            .await = Some(session);
+        runtime
+            .execute(
+                Operation::DesktopControl,
+                json!({"session_id": session_id, "viewer_id": "owner", "owner": false, "revision": 2}),
+            )
+            .await
+            .unwrap();
+        {
+            let desktop = runtime.desktop_for(nyxid_machine::desktop::Display::Secure);
+            let mut guard = desktop.session.lock().await;
+            let active = guard.as_mut().unwrap();
+            active.controller = Some("owner".into());
+            active.owner_text = zeroize::Zeroizing::new(owner_secret.into());
+        }
+        runtime
+            .execute(
+                Operation::DesktopControl,
+                json!({"session_id": session_id, "viewer_id": "owner", "owner": false, "revision": 3}),
+            )
+            .await
+            .unwrap();
+
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let file_after = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::ReadFile,
+                    json!({
+                        "path": "notes.txt",
+                        "encoding": "text",
+                        "limit": 4096,
+                        "offset": 0,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(
+            file_after["content"],
+            format!("{probe}|{env_secret}|[redacted]|[redacted]")
+        );
+
+        authority.lease_id = uuid::Uuid::new_v4().to_string();
+        let exec_after = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Exec,
+                    json!({
+                        "job_id": uuid::Uuid::new_v4().to_string(),
+                        "runtime_id": authority.runtime_id,
+                        "command": "cat notes.txt",
+                        "timeout_secs": 10,
+                        "conversation_id": authority.conversation_id,
+                        "turn_id": authority.turn_id,
+                    }),
+                    Some(authority.clone()),
+                ),
+                b"authority test",
+            )
+            .await;
+        assert_eq!(exec_after["exit_code"], 0, "{exec_after}");
+        assert_eq!(
+            exec_after["stdout"],
+            format!("{probe}|{env_secret}|[redacted]|[redacted]")
+        );
+
+        runtime.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn shutdown_releases_owner_control_cancels_jobs_flushes_browsers_concurrently_and_preserves_update_journal()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let node_dir = root.path().join("node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let runtime = Runtime::new(
+            &Config {
+                shell: true,
+                allow_root: true,
+                roots: vec![root.path().to_owned()],
+                ..Default::default()
+            },
+            &uuid::Uuid::new_v4().to_string(),
+            &node_dir,
+        )
+        .unwrap();
+
+        // Populate a durable update journal that shutdown must never disturb.
+        std::fs::create_dir_all(&runtime.update_directory).unwrap();
+        let journal_path = runtime.update_directory.join("native-journal.json");
+        let journal_bytes = br#"{"previous":"/opt/nyxid/prev","progress":{"phase":"restarting"}}"#;
+        std::fs::write(&journal_path, journal_bytes).unwrap();
+
+        // Activate owner control on both displays.
+        runtime.owner_control.send_replace(1);
+        runtime.dev_owner_control.send_replace(3);
+        *runtime.desktop.session.lock().await = Some(desktop::custody_test_session());
+        *runtime.dev_desktop.session.lock().await = Some(desktop::custody_test_session());
+        let secure_control_rx = runtime.owner_control.subscribe();
+        let dev_control_rx = runtime.dev_owner_control.subscribe();
+        assert!(runtime.owner_in_control());
+
+        // Start a real background job that records when SIGTERM cancels it.
+        let events = root.path().join("events.log");
+        let job_ready = root.path().join("job.ready");
+        let job_script = root.path().join("job.py");
+        std::fs::write(
+            &job_script,
+            r#"import signal, sys, time
+def on_term(_s, _f):
+    with open(sys.argv[2], "a") as f:
+        f.write("job-cancelled\n")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+with open(sys.argv[1], "w") as f:
+    f.write("ready")
+while True:
+    time.sleep(0.05)
+"#,
+        )
+        .unwrap();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let started_job = runtime
+            .jobs
+            .start(
+                jobs::Exec {
+                    scope: cancellation::Scope::default(),
+                    job_id: job_id.clone(),
+                    // Keep /bin/sh alive as the group leader on every POSIX
+                    // shell (macOS bash exec-optimizes a single command, while
+                    // Linux dash always forks) so shutdown exercises process-
+                    // group SIGTERM grace rather than only a direct child PID.
+                    command: format!(
+                        "python3 '{}' '{}' '{}'; true",
+                        job_script.display(),
+                        job_ready.display(),
+                        events.display(),
+                    ),
+                    cwd: Some(root.path().to_string_lossy().into_owned()),
+                    env: Default::default(),
+                    stdin: None,
+                    timeout_secs: Some(30),
+                    background: true,
+                },
+                &runtime.identity,
+                &runtime.roots,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started_job["job_id"], job_id);
+        for _ in 0..100 {
+            if job_ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(job_ready.exists(), "background job did not start");
+
+        // Attach a fake Secure browser that flushes on SIGINT (takes 250ms).
+        let secure_ready = root.path().join("secure.ready");
+        let secure_script = root.path().join("secure.py");
+        std::fs::write(
+            &secure_script,
+            r#"import signal, sys, time
+def on_int(_s, _f):
+    time.sleep(0.25)
+    with open(sys.argv[2], "a") as f:
+        f.write("secure-flushed\n")
+    sys.exit(0)
+signal.signal(signal.SIGINT, on_int)
+with open(sys.argv[1], "w") as f:
+    f.write("ready")
+while True:
+    time.sleep(0.05)
+"#,
+        )
+        .unwrap();
+        let mut secure_cmd = tokio::process::Command::new("python3");
+        runtime.identity.prepare(&mut secure_cmd).unwrap();
+        secure_cmd
+            .arg(&secure_script)
+            .arg(&secure_ready)
+            .arg(&events);
+        let secure_browser =
+            browser::Browser::from_child_for_test(root.path(), secure_cmd.spawn().unwrap()).await;
+        for _ in 0..100 {
+            if secure_ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(secure_ready.exists(), "fake secure browser did not start");
+        *runtime.browser.lock().await = Some(secure_browser);
+
+        // Attach a fake Dev browser that flushes on CDP Browser.close (takes 250ms).
+        let dev_done = root.path().join("dev.done");
+        let (parent_pipe, mut peer_pipe) = tokio::net::UnixStream::pair().unwrap();
+        let mut dev_cmd = tokio::process::Command::new("/bin/sh");
+        runtime.identity.prepare(&mut dev_cmd).unwrap();
+        dev_cmd
+            .arg("-c")
+            .arg("while [ ! -f \"$1\" ]; do sleep 0.02; done; exit 0")
+            .arg("fake-dev")
+            .arg(&dev_done);
+        let dev_browser =
+            dev_browser::DevBrowser::from_child_for_test(dev_cmd.spawn().unwrap(), parent_pipe);
+        *runtime.dev_browser.lock().await = Some(dev_browser);
+
+        let events_dev = events.clone();
+        let dev_done_clone = dev_done.clone();
+        let peer_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(&mut peer_pipe);
+            loop {
+                let mut raw = Vec::new();
+                reader.read_until(0, &mut raw).await.unwrap();
+                assert_eq!(raw.pop(), Some(0));
+                let msg: Value = serde_json::from_slice(&raw).unwrap();
+                if msg["method"] == "Target.getTargets" {
+                    let mut reply = serde_json::to_vec(&json!({
+                        "id": msg["id"],
+                        "result": {"targetInfos": []}
+                    }))
+                    .unwrap();
+                    reply.push(0);
+                    reader.get_mut().write_all(&reply).await.unwrap();
+                    continue;
+                }
+                assert_eq!(msg["method"], "Browser.close");
+                let mut reply =
+                    serde_json::to_vec(&json!({"id": msg["id"], "result": {}})).unwrap();
+                reply.push(0);
+                reader.get_mut().write_all(&reply).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&events_dev)
+                    .unwrap();
+                writeln!(file, "dev-flushed").unwrap();
+                std::fs::write(&dev_done_clone, "done").unwrap();
+                break;
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        runtime.shutdown_with_grace(Duration::from_secs(3)).await;
+        let elapsed = started.elapsed();
+        peer_task.await.unwrap();
+
+        // Owner control released and desktop sessions cleared.
+        assert!(!runtime.owner_in_control());
+        assert!(secure_control_rx.has_changed().unwrap());
+        assert!(dev_control_rx.has_changed().unwrap());
+        assert!(runtime.desktop.session.lock().await.is_none());
+        assert!(runtime.dev_desktop.session.lock().await.is_none());
+
+        // Job cancelled before browsers flushed, and both browsers flushed concurrently.
+        let job_state = runtime.jobs.result(&job_id, 0, 0, 0).await.unwrap();
+        assert_eq!(job_state["status"], "finished");
+        let lines: Vec<String> = std::fs::read_to_string(&events)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 3, "unexpected shutdown events: {lines:?}");
+        assert_eq!(
+            lines[0], "job-cancelled",
+            "jobs must cancel before browsers flush: {lines:?}"
+        );
+        assert!(lines.contains(&"secure-flushed".to_owned()));
+        assert!(lines.contains(&"dev-flushed".to_owned()));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "concurrent shutdown should stay well under budget; took {elapsed:?}"
+        );
+
+        // Browsers taken and update journal preserved untouched.
+        assert!(runtime.browser.lock().await.is_none());
+        assert!(runtime.dev_browser.lock().await.is_none());
+        assert_eq!(std::fs::read(&journal_path).unwrap(), journal_bytes);
     }
 }

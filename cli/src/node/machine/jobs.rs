@@ -41,6 +41,7 @@ pub struct Exec {
 struct State {
     stdout: OutputRing,
     stderr: OutputRing,
+    env_redactor: Redactor,
     exit_code: Option<i32>,
     finished: Option<Instant>,
     started: Instant,
@@ -67,6 +68,7 @@ pub struct Jobs {
     permits: Arc<Semaphore>,
     limit_secs: u64,
     output_bytes: usize,
+    env_redactor_bytes: usize,
 }
 
 impl Jobs {
@@ -74,7 +76,7 @@ impl Jobs {
         self.redactor
             .lock()
             .await
-            .register(value)
+            .register_credential(value)
             .map_err(anyhow::Error::msg)
     }
     pub fn new(config: &nyxid_machine::config::Config, redactor: Arc<Mutex<Redactor>>) -> Self {
@@ -84,6 +86,7 @@ impl Jobs {
             permits: Arc::new(Semaphore::new(config.max_jobs)),
             limit_secs: config.max_timeout_secs,
             output_bytes: config.output_bytes,
+            env_redactor_bytes: MAX_ENV_REDACTOR_BYTES,
         }
     }
 
@@ -154,26 +157,51 @@ impl Jobs {
             } else {
                 std::process::Stdio::null()
             });
+        // Protect non-short request-supplied env values only for this job's
+        // own output, keeping the process-wide session registry reserved for
+        // node-injected credentials and owner desktop input.
+        let mut env_redactor = Redactor::default();
+        for value in request.env.values() {
+            env_redactor.register(value).map_err(anyhow::Error::msg)?;
+        }
+        if env_redactor.byte_len() > self.env_redactor_bytes {
+            bail!("scrub registry full");
+        }
         let mut jobs = self.jobs.lock().await;
         let mut finished = Vec::new();
         let mut retained_bytes = 0usize;
+        let mut retained_env_bytes = 0usize;
+        let mut running_env_bytes = 0usize;
         for (id, job) in jobs.iter() {
             let mut state = job.state.lock().await;
             expire_output(&mut state);
             if state.output_unavailable.is_none() {
                 retained_bytes = retained_bytes.saturating_add(self.output_bytes);
+                let env_bytes = state.env_redactor.byte_len();
+                retained_env_bytes = retained_env_bytes.saturating_add(env_bytes);
+                if state.finished.is_none() {
+                    running_env_bytes = running_env_bytes.saturating_add(env_bytes);
+                }
             }
             if let Some(at) = state.finished {
                 finished.push((at, id.clone(), job.clone()));
             }
         }
+        if running_env_bytes.saturating_add(env_redactor.byte_len()) > self.env_redactor_bytes {
+            bail!("scrub registry full");
+        }
         finished.sort_by_key(|(at, _, _)| *at);
         for (_, id, job) in &finished {
-            if retained_bytes.saturating_add(self.output_bytes) > MAX_OUTPUT_CACHE_BYTES {
+            if retained_bytes.saturating_add(self.output_bytes) > MAX_OUTPUT_CACHE_BYTES
+                || retained_env_bytes.saturating_add(env_redactor.byte_len())
+                    > self.env_redactor_bytes
+            {
                 let mut state = job.state.lock().await;
                 if state.output_unavailable.is_none() {
+                    let freed_env = state.env_redactor.byte_len();
                     discard_output(&mut state, "capacity_evicted");
                     retained_bytes = retained_bytes.saturating_sub(self.output_bytes);
+                    retained_env_bytes = retained_env_bytes.saturating_sub(freed_env);
                 }
             }
             if jobs.len() >= 1024 {
@@ -186,15 +214,8 @@ impl Jobs {
         {
             bail!("job retention limit reached or duplicate job id");
         }
-        // The request's bounded temporary environment is known before any
-        // process effect. Protect its non-empty values in the existing session
-        // registry before capture starts; exhaustion must refuse admission.
-        // The registry remains live for completed-job and paginated reads too.
-        {
-            let mut redactor = self.redactor.lock().await;
-            for value in request.env.values().filter(|value| !value.is_empty()) {
-                redactor.register(value).map_err(anyhow::Error::msg)?;
-            }
+        if retained_env_bytes.saturating_add(env_redactor.byte_len()) > self.env_redactor_bytes {
+            bail!("scrub registry full");
         }
         let mut child = command.spawn().context("command could not start")?;
         let pid = child.id().context("command process unavailable")? as i32;
@@ -210,6 +231,7 @@ impl Jobs {
             state: Mutex::new(State {
                 stdout: OutputRing::with_head(self.output_bytes / 2),
                 stderr: OutputRing::with_head(self.output_bytes / 2),
+                env_redactor,
                 exit_code: None,
                 finished: None,
                 started: Instant::now(),
@@ -239,13 +261,15 @@ impl Jobs {
             });
             let mut timed_out = false;
             let status = tokio::select! {
-                status = child.wait() => status,
+                status = child.wait() => {
+                    // A shell may exit leaving descendants holding output pipes. Every
+                    // job owns the whole group, including on normal shell completion.
+                    signal_group(pid, libc::SIGKILL);
+                    status
+                }
                 _ = cancelled.changed() => terminate(&mut child, pid).await,
                 _ = tokio::time::sleep(Duration::from_secs(timeout)) => { timed_out = true; terminate(&mut child, pid).await },
             };
-            // A shell may exit leaving descendants holding output pipes. Every
-            // job owns the whole group, including on normal shell completion.
-            signal_group(pid, libc::SIGKILL);
             active.running.store(false, Ordering::Release);
             input.abort();
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -511,13 +535,15 @@ impl Jobs {
                 json!({"job_id":id,"status":"finished","exit_code":state.exit_code,"stdout":"","stderr":"","stdout_bytes":state.stdout.total_bytes(),"stderr_bytes":state.stderr.total_bytes(),"output_offset":state.stdout.total_bytes(),"stderr_offset":state.stderr.total_bytes(),"truncated":true,"output_available":false,"output_unavailable_reason":reason,"timed_out":state.timed_out}),
             );
         }
+        let state = &*state;
+        let combined = redactor.combined(&state.env_redactor);
         let stream_open = state.finished.is_none();
         let read = |ring: &OutputRing, offset| {
             if summary {
-                let (bytes, truncated) = ring.summary_redacted(3000, &redactor);
+                let (bytes, truncated) = ring.summary_redacted(3000, &combined);
                 (ring.total_bytes(), bytes, truncated)
             } else {
-                ring.read_redacted_text(offset, 3000, stream_open, &redactor)
+                ring.read_redacted_text(offset, 3000, stream_open, &combined)
             }
         };
         let (next, stdout, out_truncated) = read(&state.stdout, offset);
@@ -529,9 +555,11 @@ impl Jobs {
 }
 
 const MAX_OUTPUT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ENV_REDACTOR_BYTES: usize = 1024 * 1024;
 fn discard_output(state: &mut State, reason: &'static str) {
     state.stdout.discard();
     state.stderr.discard();
+    state.env_redactor.clear();
     state.output_unavailable = Some(reason);
 }
 fn expire_output(state: &mut State) {
@@ -555,8 +583,12 @@ async fn read_output(
     loop {
         let count = reader.read(&mut buffer[..]).await.unwrap_or(0);
         pending.extend_from_slice(&buffer[..count]);
-        let output = redactor.lock().await.stream(&mut pending, count == 0);
+        let session = redactor.lock().await;
         let mut state = job.state.lock().await;
+        let output = session
+            .combined(&state.env_redactor)
+            .stream(&mut pending, count == 0);
+        drop(session);
         if stderr {
             state.stderr.push(&output);
         } else {
@@ -568,6 +600,9 @@ async fn read_output(
     }
 }
 
+const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 fn signal_group(pid: i32, signal: i32) {
     if pid > 1 {
         unsafe {
@@ -576,16 +611,46 @@ fn signal_group(pid: i32, signal: i32) {
     }
 }
 
+fn group_alive(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: kill(-pgid, 0) probes process-group existence without sending a signal.
+    if unsafe { libc::kill(-pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 async fn terminate(
     child: &mut tokio::process::Child,
     pid: i32,
 ) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = tokio::time::Instant::now() + TERMINATE_GRACE;
     signal_group(pid, libc::SIGTERM);
-    let status = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-    signal_group(pid, libc::SIGKILL);
+    let status = tokio::time::timeout_at(deadline, child.wait()).await;
+    if status.is_ok() {
+        // Non-interactive /bin/sh (Linux dash for every command, and bash for
+        // compound commands) terminates immediately on SIGTERM without waiting
+        // for its children. Keep the grace budget open until the whole process
+        // group has exited before escalating to SIGKILL.
+        while group_alive(pid) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(remaining.min(GROUP_POLL_INTERVAL)).await;
+        }
+    }
+    if status.is_err() || group_alive(pid) {
+        signal_group(pid, libc::SIGKILL);
+    }
     match status {
         Ok(status) => status,
-        Err(_) => child.wait().await,
+        Err(_) => {
+            let _ = child.start_kill();
+            child.wait().await
+        }
     }
 }
 
@@ -816,7 +881,13 @@ mod tests {
             "mkfifo release; head -c 17000 /dev/zero | tr '\\000' x; printf '%.18s' \"$API_TOKEN\"; head -c 17000 /dev/zero | tr '\\000' y >&2; printf '%.18s' \"$API_TOKEN\" >&2; IFS= read -r gate < release; printf '%s' \"$API_TOKEN\" | cut -c 19-; printf '%s' \"$API_TOKEN\" | cut -c 19- >&2",
             value, true), &Identity::resolve(None).unwrap(), &roots, &BTreeMap::new()).await.unwrap();
         let job = jobs.jobs.lock().await[&id].clone();
-        let captured_prefix = 17_018 - jobs.redactor.lock().await.max_pattern_bytes() as u64;
+        let captured_prefix = 17_018
+            - jobs
+                .redactor
+                .lock()
+                .await
+                .combined(&job.state.lock().await.env_redactor)
+                .max_pattern_bytes() as u64;
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let state = job.state.lock().await;
@@ -846,19 +917,36 @@ mod tests {
     async fn supplied_env_registry_exhaustion_refuses_before_executor_effects() {
         let root = tempfile::tempdir().unwrap();
         let roots = Roots::new(&[root.path().into()], &[]).unwrap();
-        let registry = Arc::new(Mutex::new(Redactor::default()));
-        let jobs = Jobs::new(&Default::default(), registry.clone());
-        // Fill the pre-existing bounded session registry, then exercise actual
-        // admission with the value which could not be protected.
+        let config = nyxid_machine::config::Config {
+            max_jobs: 16,
+            ..Default::default()
+        };
+        let jobs = Jobs::new(&config, Arc::new(Mutex::new(Redactor::default())));
+        let identity = Identity::resolve(None).unwrap();
+        // Fill the aggregate job-scoped env redactor budget with active jobs
+        // that cannot be evicted, then verify admission refuses before spawn.
+        let mut active = 0usize;
         let mut rejected = None;
-        for index in 0..100 {
-            let value = format!("synthetic-capacity-{index}-{}", "q".repeat(14000));
-            if registry.lock().await.register(&value).is_err() {
-                rejected = Some(value);
-                break;
+        for index in 0..16 {
+            let value = format!("synthetic-capacity-{index}-{}", "?a".repeat(7000));
+            let id = uuid::Uuid::new_v4().to_string();
+            match jobs
+                .start(
+                    env_request(&id, "sleep 30", &value, true),
+                    &identity,
+                    &roots,
+                    &BTreeMap::new(),
+                )
+                .await
+            {
+                Ok(_) => active += 1,
+                Err(_) => {
+                    rejected = Some(value);
+                    break;
+                }
             }
         }
-        let value = rejected.expect("registry must have a finite byte bound");
+        let value = rejected.expect("job env redactor budget must have a finite byte bound");
         let result = jobs
             .start(
                 env_request(
@@ -867,18 +955,16 @@ mod tests {
                     &value,
                     false,
                 ),
-                &Identity::resolve(None).unwrap(),
+                &identity,
                 &roots,
                 &BTreeMap::new(),
             )
             .await;
         assert!(result.is_err(), "unprotected input must not execute");
         assert!(!root.path().join("must-not-exist").exists());
-        assert!(jobs.jobs.lock().await.is_empty());
-        assert_eq!(
-            jobs.permits.available_permits(),
-            nyxid_machine::config::Config::default().max_jobs
-        );
+        assert_eq!(jobs.jobs.lock().await.len(), active);
+        assert_eq!(jobs.permits.available_permits(), config.max_jobs - active);
+        jobs.cancel_all().await;
     }
     #[tokio::test]
     async fn output_expires_on_read_without_waiting_for_sweep_or_new_job() {
@@ -1286,5 +1372,361 @@ mod tests {
         assert_eq!(bad["status"], "finished");
         assert_eq!(bad["stdout"], "ok\u{FFFD}");
         assert_eq!(bad["output_offset"], 3);
+    }
+
+    #[tokio::test]
+    async fn short_env_value_does_not_redact_same_or_later_job_output() {
+        let root = tempfile::tempdir().unwrap();
+        let roots = Roots::new(&[root.path().into()], &[]).unwrap();
+        let jobs = Jobs::new(
+            &Default::default(),
+            Arc::new(Mutex::new(Redactor::default())),
+        );
+        let identity = Identity::resolve(None).unwrap();
+        let probe = "2026-12-11 total 1100 item 31";
+        let first = jobs
+            .start(
+                Exec {
+                    scope: Default::default(),
+                    job_id: uuid::Uuid::new_v4().to_string(),
+                    command: format!("printf '%s' '{probe}'"),
+                    cwd: None,
+                    env: BTreeMap::from([("ANY_FLAG".into(), "1".into())]),
+                    stdin: None,
+                    timeout_secs: Some(10),
+                    background: false,
+                },
+                &identity,
+                &roots,
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["exit_code"], 0);
+        assert_eq!(first["stdout"], probe);
+
+        let second = jobs
+            .start(
+                Exec {
+                    scope: Default::default(),
+                    job_id: uuid::Uuid::new_v4().to_string(),
+                    command: format!("printf '%s' '{probe}'"),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    stdin: None,
+                    timeout_secs: Some(10),
+                    background: false,
+                },
+                &identity,
+                &roots,
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second["exit_code"], 0);
+        assert_eq!(second["stdout"], probe);
+    }
+
+    #[tokio::test]
+    async fn long_env_value_is_redacted_only_in_its_own_job_including_paged_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let roots = Roots::new(&[root.path().into()], &[]).unwrap();
+        let jobs = Jobs::new(
+            &Default::default(),
+            Arc::new(Mutex::new(Redactor::default())),
+        );
+        let identity = Identity::resolve(None).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let secret = "synthetic-job-only-secret-9f8e7d6c";
+        jobs.start(
+            env_request(
+                &id,
+                "head -c 2995 /dev/zero | tr '\\000' x; printf '%s' \"$API_TOKEN\"; head -c 3500 /dev/zero | tr '\\000' y; printf '%s' \"$API_TOKEN\" >&2",
+                secret,
+                true,
+            ),
+            &identity,
+            &roots,
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            jobs.result(&id, 10, 0, 0).await.unwrap()["status"],
+            "finished"
+        );
+
+        let mut offset = 0;
+        let mut stderr_offset = 0;
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let mut pages = 0;
+        loop {
+            let page = jobs.result(&id, 0, offset, stderr_offset).await.unwrap();
+            stdout.push_str(page["stdout"].as_str().unwrap());
+            stderr.push_str(page["stderr"].as_str().unwrap());
+            offset = page["output_offset"].as_u64().unwrap();
+            stderr_offset = page["stderr_offset"].as_u64().unwrap();
+            pages += 1;
+            if offset == page["stdout_bytes"].as_u64().unwrap()
+                && stderr_offset == page["stderr_bytes"].as_u64().unwrap()
+            {
+                break;
+            }
+            assert!(pages < 10);
+        }
+        assert!(pages >= 3);
+        assert_eq!(
+            stdout,
+            format!("{}[redacted]{}", "x".repeat(2995), "y".repeat(3500))
+        );
+        assert_eq!(stderr, "[redacted]");
+
+        // A later job without that env must not inherit the first job's env redaction.
+        let later = jobs
+            .start(
+                Exec {
+                    scope: Default::default(),
+                    job_id: uuid::Uuid::new_v4().to_string(),
+                    command: format!("printf '%s' '{secret}'"),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    stdin: None,
+                    timeout_secs: Some(10),
+                    background: false,
+                },
+                &identity,
+                &roots,
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(later["exit_code"], 0);
+        assert_eq!(later["stdout"], secret);
+    }
+
+    #[tokio::test]
+    async fn node_injected_credentials_stay_redacted_across_jobs() {
+        let root = tempfile::tempdir().unwrap();
+        let roots = Roots::new(&[root.path().into()], &[]).unwrap();
+        let redactor = Arc::new(Mutex::new(Redactor::default()));
+        let jobs = Jobs::new(&Default::default(), redactor.clone());
+        let identity = Identity::resolve(None).unwrap();
+        let gateway_token = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        jobs.register_secret(gateway_token).await.unwrap();
+        let totp_code = "287082";
+        redactor
+            .lock()
+            .await
+            .register_credential(totp_code)
+            .unwrap();
+        let probe = "2026-12-11 total 1100 item 31";
+
+        let first = jobs
+            .start(
+                Exec {
+                    scope: Default::default(),
+                    job_id: uuid::Uuid::new_v4().to_string(),
+                    command: format!(
+                        "printf '%s|%s|%s' \"$NYXID_GATEWAY_TOKEN\" '{totp_code}' '{probe}'"
+                    ),
+                    cwd: None,
+                    env: BTreeMap::from([("ANY_FLAG".into(), "1".into())]),
+                    stdin: None,
+                    timeout_secs: Some(10),
+                    background: false,
+                },
+                &identity,
+                &roots,
+                &BTreeMap::from([("NYXID_GATEWAY_TOKEN".into(), gateway_token.into())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["exit_code"], 0);
+        assert_eq!(first["stdout"], format!("[redacted]|[redacted]|{probe}"));
+
+        let second = jobs
+            .start(
+                Exec {
+                    scope: Default::default(),
+                    job_id: uuid::Uuid::new_v4().to_string(),
+                    command: format!("printf '%s|%s|%s' '{gateway_token}' '{totp_code}' '{probe}'"),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    stdin: None,
+                    timeout_secs: Some(10),
+                    background: false,
+                },
+                &identity,
+                &roots,
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second["exit_code"], 0);
+        assert_eq!(second["stdout"], format!("[redacted]|[redacted]|{probe}"));
+    }
+
+    #[tokio::test]
+    async fn cancel_all_gives_shell_descendants_sigterm_grace_before_sigkill() {
+        let root = tempfile::tempdir().unwrap();
+        let roots = Roots::new(&[root.path().into()], &[]).unwrap();
+        let jobs = Jobs::new(
+            &Default::default(),
+            Arc::new(Mutex::new(Redactor::default())),
+        );
+        let identity = Identity::resolve(None).unwrap();
+        let ready = root.path().join("ready");
+        let events = root.path().join("events.log");
+        let script = root.path().join("grace.py");
+        std::fs::write(
+            &script,
+            r#"import signal, sys, time
+def on_term(_s, _f):
+    time.sleep(0.15)
+    with open(sys.argv[2], "a") as f:
+        f.write("cancelled\n")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+with open(sys.argv[1], "w") as f:
+    f.write("ready")
+while True:
+    time.sleep(0.05)
+"#,
+        )
+        .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        jobs.start(
+            Exec {
+                scope: Default::default(),
+                job_id: id.clone(),
+                // Trailing `; true` prevents bash from exec-eliding /bin/sh,
+                // matching Linux dash where /bin/sh -lc always forks children.
+                command: format!(
+                    "python3 '{}' '{}' '{}'; true",
+                    script.display(),
+                    ready.display(),
+                    events.display(),
+                ),
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: Some(30),
+                background: true,
+            },
+            &identity,
+            &roots,
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists(), "background job did not start");
+
+        let started = tokio::time::Instant::now();
+        jobs.cancel_all().await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            std::fs::read_to_string(&events).unwrap_or_default(),
+            "cancelled\n",
+            "shell descendant must finish its SIGTERM handler before SIGKILL"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "clean SIGTERM exit should not wait for the full grace timeout; took {elapsed:?}"
+        );
+        let terminal = jobs.terminal_metadata(&id).await.unwrap();
+        assert_eq!(terminal["stop_reason"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn cancel_all_escalates_hung_shell_descendant_to_sigkill_after_grace() {
+        let root = tempfile::tempdir().unwrap();
+        let roots = Roots::new(&[root.path().into()], &[]).unwrap();
+        let jobs = Jobs::new(
+            &Default::default(),
+            Arc::new(Mutex::new(Redactor::default())),
+        );
+        let identity = Identity::resolve(None).unwrap();
+        let pid_file = root.path().join("child.pid");
+        let script = root.path().join("ignore_term.py");
+        std::fs::write(
+            &script,
+            r#"import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+tmp = sys.argv[1] + ".tmp"
+with open(tmp, "w") as f:
+    f.write(f"{os.getpid()}\n")
+os.replace(tmp, sys.argv[1])
+while True:
+    time.sleep(0.5)
+"#,
+        )
+        .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        jobs.start(
+            Exec {
+                scope: Default::default(),
+                job_id: id.clone(),
+                command: format!(
+                    "python3 '{}' '{}'; true",
+                    script.display(),
+                    pid_file.display()
+                ),
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: Some(30),
+                background: true,
+            },
+            &identity,
+            &roots,
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let mut child_pid = None;
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<i32>()
+            {
+                child_pid = Some(parsed);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let child_pid = child_pid.expect("hung child did not record its pid");
+
+        let started = tokio::time::Instant::now();
+        jobs.cancel_all().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(1800),
+            "hung descendant should receive the 2-second grace period before SIGKILL; took {elapsed:?}"
+        );
+        // Allow init to reap the killed orphan.
+        let mut dead = false;
+        for _ in 0..100 {
+            if unsafe { libc::kill(child_pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dead,
+            "hung descendant {child_pid} survived SIGKILL escalation"
+        );
+        let terminal = jobs.terminal_metadata(&id).await.unwrap();
+        assert_eq!(terminal["stop_reason"], "cancelled");
     }
 }
