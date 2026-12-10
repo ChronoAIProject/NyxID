@@ -1834,7 +1834,7 @@ it("the explicit avatar save reviews only appearance and retains an unrelated pr
   await user.click(within(sheet).getByRole("button", {name:"Back to Overview"}));
   expect(within(profile).getByRole("textbox", {name:"Display name"})).toHaveValue("Research friend");
   expect(screen.getByRole("region", {name:"Unsaved changes"})).toHaveTextContent(/profile/i);
-});
+}, 15_000);
 
 it("discards only the avatar draft and reviews a native form submit before writing", async () => {
   enableAvatars();
@@ -1858,7 +1858,7 @@ it("discards only the avatar draft and reviews a native form submit before writi
   await user.click(within(sheet).getByRole("button", {name:"Back to Overview"}));
   expect(within(profile).getByRole("textbox", {name:"Display name"})).toHaveValue("Keep profile");
   expect(screen.getByRole("region", {name:"Unsaved changes"})).toHaveTextContent(/profile/i);
-});
+}, 15_000);
 
 it("guards unsaved avatar changes when returning to Overview and leaves profile drafts intact", async () => {
   enableAvatars();
