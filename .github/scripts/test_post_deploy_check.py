@@ -1054,6 +1054,57 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(check.prior_images(target, PREVIOUS, read), DIGESTS)
 
 
+class AssetFetchTests(unittest.TestCase):
+    """Asset prefixes are fetched concurrently but reported in list order."""
+
+    def test_assets_fetch_concurrently_and_report_the_first_failure_in_list_order(self):
+        import threading
+        import time
+
+        assets = [f"assets/chunk-{i}.js" for i in range(16)]
+        lock = threading.Lock()
+        active = peak = 0
+        calls = []
+
+        def fetch(url, *, max_bytes, partial):
+            nonlocal active, peak
+            self.assertEqual((max_bytes, partial), (acceptance.ASSET_PREFIX_BYTES, True))
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                calls.append(url)
+            # The earlier failure is slower than the later one.
+            time.sleep(0.2 if url.endswith("chunk-3.js") else 0.05)
+            with lock:
+                active -= 1
+            status = 404 if url.endswith(("chunk-3.js", "chunk-9.js")) else 200
+            return status, {"content-type": "text/javascript"}, b"x", False
+
+        started = time.monotonic()
+        results = list(acceptance._fetch_assets("https://fe.example", assets, fetch))
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(len(results), len(assets))
+        statuses = [status for status, _, _ in results]
+        self.assertEqual(statuses.index(404), 3)
+        self.assertEqual(sorted(calls), sorted(f"https://fe.example/{a}" for a in assets))
+        self.assertGreater(peak, 1)
+        self.assertLessEqual(peak, acceptance.ASSET_CONCURRENCY)
+        # Sequential fetching would take at least 0.95 s.
+        self.assertLess(elapsed, 0.9)
+
+    def test_transport_error_surfaces_when_its_result_is_reached(self):
+        def fetch(url, *, max_bytes, partial):
+            if url.endswith("b.js"):
+                raise acceptance.Sm01TransportError("ConnectionResetError", retried=True)
+            return 200, {"content-type": "text/javascript"}, b"x", False
+
+        results = acceptance._fetch_assets("https://fe.example", ["assets/a.js", "assets/b.js"], fetch)
+        self.assertEqual(next(results)[0], 200)
+        with self.assertRaises(acceptance.Sm01TransportError):
+            next(results)
+
+
 class WorkflowContractTests(unittest.TestCase):
     def test_publish_workflows_wire_acceptance_permissions_checkout_and_artifacts(self):
         cases = (

@@ -1209,6 +1209,53 @@ pub(crate) async fn configure_in_session(
     Ok(*agent.machine_access.expect("policy"))
 }
 
+fn user_only_actor(actor: &str) -> super::audit_service::AuditActor {
+    super::audit_service::AuditActor {
+        user_id: actor.to_owned(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    }
+}
+
+fn capabilities_changed_intent(
+    actor: &str,
+    agent_id: &str,
+    node_id: &str,
+    revision: i64,
+) -> AppResult<crate::models::security_effect_intent::SecurityEffectIntent> {
+    use super::audit_service::required::{self, TextField};
+    required::intent_preserving_actor(
+        &user_only_actor(actor),
+        "machine_capabilities_changed",
+        Some(serde_json::json!({
+            "agent_id": required::text(TextField::Identifier, agent_id),
+            "node_id": required::text(TextField::Identifier, node_id),
+            "revision": revision,
+        })),
+    )
+}
+
+pub(crate) fn context_mode_changed_intent(
+    actor: &str,
+    action: &model::HumanContextAction,
+    revision: i64,
+) -> AppResult<crate::models::security_effect_intent::SecurityEffectIntent> {
+    use super::audit_service::required::{self, TextField};
+    required::intent_preserving_actor(
+        &user_only_actor(actor),
+        "machine_context_mode_changed",
+        Some(serde_json::json!({
+            "agent_id": required::text(TextField::Identifier, &action.agent_id),
+            "node_id": required::text(TextField::Identifier, &action.node_id),
+            "mode": action.selection.mode,
+            "revision": revision,
+            "source": "human_action_card",
+        })),
+    )
+}
+
 pub async fn configure(
     db: &Database,
     actor: &str,
@@ -1221,8 +1268,62 @@ pub async fn configure(
     let db = db.clone();
     session
         .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
-            let result = Box::pin(configure_in_session(&db, session, &prepared, &selection)).await;
+            let result = Box::pin(async {
+                let policy =
+                    Box::pin(configure_in_session(&db, session, &prepared, &selection)).await?;
+                let intent = capabilities_changed_intent(
+                    &prepared.actor,
+                    &prepared.agent_id,
+                    &prepared.node_id,
+                    policy.revision,
+                )?;
+                super::security_effect_service::enqueue_in_session(&db, session, &[intent]).await?;
+                Ok(policy)
+            })
+            .await;
+            transactions::transaction_result(result)
+        })
+        .await
+        .map_err(transactions::map_transaction_error)
+}
+
+#[cfg(test)]
+pub(crate) async fn configure_human_context(
+    db: &Database,
+    actor: &str,
+    action: &model::HumanContextAction,
+) -> AppResult<Policy> {
+    let prepared = prepare_configure(
+        db,
+        actor,
+        &action.agent_id,
+        &action.node_id,
+        &action.selection,
+    )
+    .await?;
+    let mut session = db.client().start_session().await?;
+    let db = db.clone();
+    let action = action.clone();
+    session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let result = Box::pin(async {
+                let policy = Box::pin(configure_in_session(
+                    &db,
+                    session,
+                    &prepared,
+                    &action.selection,
+                ))
+                .await?;
+                let intent =
+                    context_mode_changed_intent(&prepared.actor, &action, policy.revision)?;
+                super::security_effect_service::enqueue_in_session(&db, session, &[intent]).await?;
+                Ok(policy)
+            })
+            .await;
             transactions::transaction_result(result)
         })
         .await

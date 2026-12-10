@@ -124,6 +124,32 @@ async function measureFrames(label,duration,action){
  return {scenario:label,seconds:(end-start)/1000,actions,frames:sample.length,fps:sample.length*1000/(end-start),bytes_per_second:sample.reduce((sum,f)=>sum+f.bytes,0)*1000/(end-start)};
 }
 
+async function listContainerWorkers(){
+ const pids=[];
+ for(const entry of await fs.readdir('/proc')){
+  if(!/^\d+$/.test(entry))continue;
+  const pid=Number(entry);
+  if(pid<=1||pid===process.pid)continue;
+  const status=await fs.readFile(`/proc/${pid}/status`,'utf8').catch(()=>'');
+  // Node is PID 1 in the e2e container and does not reap reparented orphans.
+  if(!status||/^State:\s+Z\b/m.test(status))continue;
+  const cmd=await fs.readFile(`/proc/${pid}/cmdline`).then(b=>b.toString(),()=>'');
+  const uidLine=status.match(/^Uid:\s+(\d+)/m)?.[1];
+  const uid=uidLine===undefined?-1:Number(uidLine);
+  if([1000,1001,1002].includes(uid)||uid>=60000||/nyxid|Xvfb|openbox|dbus|at-spi|dconf|chromium|cua-driver|runuser/.test(cmd))pids.push(pid);
+ }
+ return pids;
+}
+async function killContainerWorkers(){
+ for(let attempt=0;attempt<20;attempt++){
+  const pids=await listContainerWorkers();
+  if(pids.length===0)return;
+  for(const pid of pids){try{process.kill(pid,'SIGKILL');}catch{}}
+  await delay(50);
+ }
+ assert.deepEqual(await listContainerWorkers(),[],'all previous container workers must exit before restart');
+}
+
 try{
  run('python3',['/test/machine_native_host_e2e.py']);
  console.log('Native host: 200 first exchanges and socket-EOF exits with stdin open passed');
@@ -400,6 +426,7 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
   if(req.url==='/large') {res.setHeader('content-type','text/html');res.end('<!doctype html><title>Large fixture</title>'+Array.from({length:500},(_,i)=>`<section><button aria-label="Row ${String(i).padStart(3,'0')}" role="group"><input aria-label="Child ${i}"></button></section>`).join(''));return;}
   if(['/popup','/blank'].includes(req.url)) {res.setHeader('content-type','text/html');res.end('<!doctype html><title>Opened trusted</title><h1>Opened</h1>');return;}
   if(req.url.startsWith('/saved?')){savedTasks.push(Object.fromEntries(new URL(req.url,'http://fixture').searchParams));res.end('saved');return;}
+  if(req.url==='/storage'){res.setHeader('content-type','text/html');res.end(`<!doctype html><title>Storage test</title><p id="q"></p><button onclick="localStorage.setItem('shift','night');render()">Switch to night</button><script>function render(){document.querySelector('#q').textContent='Queue '+(localStorage.getItem('shift')||'day');}render();</script>`);return;}
   res.setHeader('content-type','text/html');res.end(`<!doctype html><title>Machine browser fixture</title>
   <style>body{font:20px sans-serif;padding:30px}input,button,select{display:block;margin:16px}</style>
   <h1>Project catalog</h1><label>Search projects<input id="search" type="search" oninput="document.querySelector('#choose').hidden=!('atlas'.includes(this.value.toLowerCase()))"></label>
@@ -1254,6 +1281,65 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  assert.equal((await call('exec',{job_id:randomUUID(),command:'true',services:[]},authority({revision:3}))).exit_code,0,'fresh revision recovers');
  console.log('Authority v2: capability denial, renewal, revocation, late renewal, expiry and v1 downgrade passed');
  await contexts({call,callWithReconnect,frames,profile,conversationId,turnId,origin,browserUrl,certificate:`${testDirectory}/tls.crt`});
+ // Clean stop (#3409) and unclean kill/start (#3408) recovery in the same container.
+ const restartStarted=performance.now();
+ const restartAuthority=(changes={})=>authority({
+  revision:4,
+  runtime_id:profile.runtime_id,
+  capabilities:{shell:true,files:true,browser:true,computer:true,developer_browser:true},
+  ...changes
+ });
+ async function restartEntrypoint(label){
+  const previousRuntime=profile?.runtime_id;
+  profile=undefined;
+  child=spawn('/usr/local/bin/nyxid-machine-entrypoint',['--machine','--browser','--computer'],{env:{...process.env,NYXID_MACHINE_SEPARATION:'require-separated',NYXID_NODE_URL:`ws://127.0.0.1:${server.address().port}/api/v1/nodes/ws`},detached:true,stdio:['ignore','pipe','pipe']});
+  for(const stream of [child.stdout,child.stderr])stream.on('data',bytes=>{output.push(bytes.toString());});
+  await waitFor(()=>profile&&profile.runtime_id!==previousRuntime&&profile.saved_login_ready===true&&profile.browser_isolated===true&&profile.commands_isolated===true,label,45000);
+ }
+ // 1. Immediate clean SIGTERM must flush localStorage in both Secure and Dev browsers.
+ for(const which of ['secure','dev']){
+  const page=await call('browser',{browser:which,action:'navigate',url:browserUrl+'storage'},restartAuthority());
+  assert.equal(page.status,'ok',`storage navigate ${which}: ${JSON.stringify(page)}`);
+  assert.match(page.snapshot.text,/Queue day/);
+  const btn=page.snapshot.elements.find(e=>e.label==='Switch to night');
+  assert(btn,`storage button missing in ${which}`);
+  const clicked=await call('browser',{browser:which,action:'click',ref:btn.ref},restartAuthority());
+  assert.equal(clicked.status,'ok',`storage click ${which}: ${JSON.stringify(clicked)}`);
+  assert.match(clicked.snapshot.text,/Queue night/);
+ }
+ const cleanStopAt=performance.now();
+ const cleanExit=new Promise(resolve=>child.once('exit',(code,signal)=>resolve({code,signal})));
+ process.kill(-child.pid,'SIGTERM');
+ const exited=await Promise.race([cleanExit,delay(10000).then(()=>({timeout:true}))]);
+ const cleanStopMs=performance.now()-cleanStopAt;
+ assert(!exited.timeout,`clean SIGTERM stop exceeded 10s Docker stop budget`);
+ assert.equal(exited.code,0,`clean SIGTERM must exit 0: ${JSON.stringify(exited)}`);
+ await killContainerWorkers();
+ await restartEntrypoint('clean stop restart');
+ for(const which of ['secure','dev']){
+  const persisted=await call('browser',{browser:which,action:'navigate',url:browserUrl+'storage'},restartAuthority());
+  assert.equal(persisted.status,'ok',`post-clean-stop ${which}: ${JSON.stringify(persisted)}`);
+  assert.match(persisted.snapshot.text,/Queue night/,`${which} browser must persist localStorage across immediate clean stop`);
+ }
+ // 2. Unclean SIGKILL leaves Xvfb locks, D-Bus/AT-SPI state and Singleton* symlinks;
+ //    entrypoint must clean them and recover deterministically even on PID collision.
+ try{process.kill(-child.pid,'SIGKILL');}catch{}
+ await killContainerWorkers();
+ assert(await fs.access('/tmp/.X99-lock').then(()=>true,()=>false),'unclean kill leaves /tmp/.X99-lock');
+ assert(await fs.access('/tmp/.X100-lock').then(()=>true,()=>false),'unclean kill leaves /tmp/.X100-lock');
+ // Simulate PID collision with an alive process (PID 1) in both Xvfb lock files.
+ for(const lock of ['/tmp/.X99-lock','/tmp/.X100-lock']){
+  await fs.chmod(lock,0o644);
+  await fs.writeFile(lock,`${String(process.pid).padStart(10,' ')}\n`);
+ }
+ await restartEntrypoint('unclean kill restart');
+ const afterKillExec=await call('exec',{job_id:randomUUID(),command:'true',services:[]},restartAuthority());
+ assert.equal(afterKillExec.exit_code,0,`exec after unclean kill: ${JSON.stringify(afterKillExec)}`);
+ const afterKillBrowser=await call('browser',{browser:'secure',action:'navigate',url:browserUrl+'storage'},restartAuthority());
+ assert.equal(afterKillBrowser.status,'ok',`browser after unclean kill: ${JSON.stringify(afterKillBrowser)}`);
+ assert.match(afterKillBrowser.snapshot.text,/Queue night/);
+ const restartMs=performance.now()-restartStarted;
+ console.log(`Clean stop (${cleanStopMs.toFixed(0)} ms) localStorage flush and unclean kill/start recovery passed in ${restartMs.toFixed(0)} ms`);
  for(const line of output.join('').split('\n').filter(line=>line.includes('secure_browser_startup')))console.log(line);
  for(const secret of [token,auth,signing.toString('hex')])assert(!output.join('').includes(secret),'node logs must not contain credentials');
  assert(!output.join('').includes('stderr-secret-fixture'),'developer diagnostics must never expose child stderr');
@@ -1270,4 +1356,6 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  clearInterval(heartbeat);if(child?.pid){try{process.kill(-child.pid,'SIGTERM');}catch{}}
  for(const c of wss.clients)c.terminate();wss.close();server.close();website?.close();browserSite?.close();
  await delay(300);if(child?.pid){try{process.kill(-child.pid,'SIGKILL');}catch{}}
+ await killContainerWorkers().catch(()=>{});
+ child?.stdout?.destroy();child?.stderr?.destroy();
 }

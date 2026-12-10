@@ -1150,8 +1150,10 @@ Measurements and reproduction commands are under
   Containers hiding required facts explicitly report sandbox=false and
   `separated_browser_sandbox_unobservable_in_container`: use supported native
   Linux or a separate machine container/VM per agent, without adding capabilities.
-  `node_custody_unverified` directs the owner to repair protected storage and
-  rerun the probe. Explicit shared legacy requires the complete warning and
+  `node_custody_unverified` identifies the failing check and role without
+  exposing secret paths or values and directs the owner to inspect
+  `nyxid node machine status`, repair protected storage and rerun the probe.
+  Explicit shared legacy requires the complete warning and
   owner consent. Missing intent or evidence surfaces
   `selection_required` in the API, settings and NyxBot result/watch; it grants
   nothing and directs the owner to Assistant → Machines. Changing a feature flag
@@ -1827,10 +1829,19 @@ These checks retain all browser, frame, display, attachment and update-migration
 assertions, including both renderer sandboxes and actual filesystem/socket
 access attempts as `devbrowser`. PR and Publish Images runs use the same profiles.
 
-The Linux image installs `at-spi2-core`, starts a D-Bus/AT-SPI session as the
-secure `browser` user, and enables Chromium renderer accessibility. Its bus
-address is provided only to Chromium and cua, never to agent commands. Separated
-VM setup creates the same display/session services; install `xvfb`, `xauth`,
+The Linux image installs `at-spi2-core`, cleans container-local X11, `xauth`,
+D-Bus/AT-SPI and Chromium temp leftovers at container start (when no process
+from a previous container PID namespace can be alive), launches each Xvfb and
+desktop helper in its own session, verifies both Xvfb displays with `xdpyinfo`
+before starting the browser user's D-Bus/AT-SPI session, and enables Chromium
+renderer accessibility. Its bus
+address is provided only to Chromium and cua, never to agent commands. Running
+the display and desktop helpers in independent sessions keeps Xvfb alive when
+`tini -g` forwards `SIGTERM` on `docker stop`, allowing `nyxid` to close Secure
+and Developer browsers cleanly and flush site storage within Docker's default
+10-second stop timeout (see [Graceful Shutdown](NYXID_NODE.md#graceful-shutdown)).
+Separated VM setup creates the same display/session services and orders the
+supervisor unit after them with `KillMode=mixed`; install `xvfb`, `xauth`,
 `openbox`, `dbus-x11`, `at-spi2-core`, `bubblewrap` and Chromium first. On single-user
 Linux, install `at-spi2-core`, `dbus-x11`, `bubblewrap`, `xvfb`, `xauth` and `openbox`, and start the node from the logged-in
 graphical D-Bus session (or `dbus-run-session -- nyxid node start` with DISPLAY
@@ -1928,7 +1939,10 @@ fails secure browser operations immediately with 12413 (`reason:
 "browser_policy_extension_mismatch"`) and the exact setup command rather than
 waiting on a failing handshake; persistent generic handshake failure returns
 12413 with extension recovery guidance. Diagnostics contain fixed metadata only.
-A process lock prevents a second supervisor from replacing the live socket.
+A process lock prevents a second supervisor from replacing the live socket, and
+each browser launch clears foreign-host or malformed Chromium `Singleton*` locks
+from its profile while holding that lock (preserving same-host locks for
+Chromium to reclaim when dead or honor if still live).
 `nyxid node machine status` reads the daemon's cached capabilities (with observation
 time), checks installed managed browser policy pins read-only and checks OS file
 access; it never starts Chromium/cua or binds sockets.
@@ -1937,7 +1951,8 @@ Machine-tool search shares service-tool word matching and ranks complete matches
 first. Unsupported computer calls (12416) include a bounded `computer_tools` list
 and direct the agent to `nyx__machine_browser` snapshot for page content or the dev
 browser screenshot action for owner attachments. Persisted-profile container and
-migration tests cover relaunch, container restart, hash changes, missing packages,
+migration tests cover relaunch, clean-stop `localStorage` persistence, unclean
+kill/start recovery, container restart, hash changes, missing packages,
 saved-login filling and harmless status reads under both seccomp profiles.
 
 ### Per-agent capabilities (M1.2)

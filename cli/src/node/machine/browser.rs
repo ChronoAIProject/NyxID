@@ -802,6 +802,101 @@ pub(super) fn runtime_directory(path: &Path, uid: u32, gid: u32, mode: u32) -> R
     Ok(())
 }
 
+pub(super) fn current_hostname() -> Result<String> {
+    let mut buf = [0u8; 512];
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len() - 1);
+    String::from_utf8(buf[..len].to_vec()).context("current hostname is not valid UTF-8")
+}
+
+fn parse_singleton_lock(raw: &[u8]) -> Option<(&str, u32)> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let (host, pid) = text.rsplit_once('-')?;
+    if host.is_empty()
+        || host.contains('/')
+        || host.bytes().any(|b| b.is_ascii_control())
+        || pid.is_empty()
+        || pid.starts_with('0')
+        || !pid.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let pid: u32 = pid.parse().ok()?;
+    if pid > i32::MAX as u32 {
+        return None;
+    }
+    Some((host, pid))
+}
+
+/// Remove Chromium profile singleton symlinks/sockets only when `SingletonLock`
+/// belongs to another hostname (for example after container recreation) or its
+/// target is malformed. Same-host locks are kept so Chromium reclaims dead-PID
+/// locks itself and never races an orphaned live Chromium that outlived a
+/// crashed supervisor.
+pub(super) fn remove_stale_singleton_locks(profile: &Path) -> Result<()> {
+    let host = current_hostname()?;
+    remove_stale_singleton_locks_for_host(profile, &host)
+}
+
+fn remove_stale_singleton_locks_for_host(profile: &Path, current_host: &str) -> Result<()> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    };
+    let c_profile = std::ffi::CString::new(profile.as_os_str().as_bytes())?;
+    let dir_fd = unsafe {
+        libc::open(
+            c_profile.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(error.into());
+    }
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+    let mut target = [0u8; 4096];
+    let n = unsafe {
+        libc::readlinkat(
+            dir_fd.as_raw_fd(),
+            c"SingletonLock".as_ptr(),
+            target.as_mut_ptr().cast(),
+            target.len(),
+        )
+    };
+    if n < 0 {
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ENOENT) => return Ok(()),
+            // Non-symlink SingletonLock is not a valid Chromium lock; clear it below.
+            Some(libc::EINVAL) => {}
+            _ => return Err(error.into()),
+        }
+    } else {
+        let len = n as usize;
+        if len < target.len()
+            && let Some((lock_host, _pid)) = parse_singleton_lock(&target[..len])
+            && lock_host == current_host
+        {
+            return Ok(());
+        }
+    }
+    for name in [c"SingletonLock", c"SingletonCookie", c"SingletonSocket"] {
+        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOENT) {
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn protected_runtime_parent(directory: &Path) -> Result<()> {
     let supervisor = unsafe { libc::geteuid() };
     std::fs::create_dir_all(directory)?;
@@ -1174,6 +1269,84 @@ impl PackageServer {
     }
 }
 
+pub(super) const FLUSH_SENTINEL: &str = "nyxid-storage-flushed";
+
+pub(super) fn is_flushable_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// Reserve enough of the browser shutdown budget for Chromium's own exit so a
+/// stalled flush barrier never prevents clean signaling before SIGKILL.
+pub(super) fn flush_deadline(
+    started: tokio::time::Instant,
+    timeout: Duration,
+) -> Option<tokio::time::Instant> {
+    let exit_reserve = Duration::from_secs(2).min(timeout / 2);
+    let flush_budget = timeout
+        .saturating_sub(exit_reserve)
+        .min(Duration::from_secs(3));
+    (flush_budget >= Duration::from_millis(250)).then(|| started + flush_budget)
+}
+
+/// Ephemeral loopback HTTP server used during graceful browser shutdown to keep
+/// Chromium alive while open web tabs close (triggering Chromium's immediate
+/// `StorageAreaImpl::OnNoBindings` commit) and then force a read-only round-trip
+/// through Chromium's out-of-process `StorageService` LevelDB task runner.
+pub(super) struct FlushBarrier {
+    port: u16,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FlushBarrier {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl FlushBarrier {
+    pub(super) async fn start() -> Result<Self> {
+        let tcp = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = tcp.local_addr()?.port();
+        let router = axum::Router::new()
+            .route(
+                "/keepalive",
+                axum::routing::get(|| async {
+                    (
+                        [
+                            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                            (axum::http::header::CACHE_CONTROL, "no-store"),
+                        ],
+                        "<!doctype html><title>NyxID shutdown</title><body>keepalive</body>",
+                    )
+                }),
+            )
+            .route(
+                "/flush",
+                axum::routing::get(|| async {
+                    (
+                        [
+                            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                            (axum::http::header::CACHE_CONTROL, "no-store"),
+                        ],
+                        "<!doctype html><title>NyxID flush</title><body><script>try{localStorage.getItem('nyxid_flush');}catch{}document.body.textContent='nyxid-storage-flushed';</script></body>",
+                    )
+                }),
+            );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(tcp, router).await;
+        });
+        Ok(Self { port, handle })
+    }
+
+    pub(super) fn keepalive_url(&self) -> String {
+        format!("http://127.0.0.1:{}/keepalive", self.port)
+    }
+
+    pub(super) fn flush_url(&self) -> String {
+        format!("http://127.0.0.1:{}/flush", self.port)
+    }
+}
+
 const CONTEXT_STARTUP_BUDGET: Duration = Duration::from_secs(45);
 const CONTEXT_STARTUP_PROBE: Duration = Duration::from_millis(1500);
 
@@ -1288,6 +1461,7 @@ impl Browser {
         let updates = PackageServer::acquire(port).await?;
         let profile = directory.join("browser-profile");
         runtime_directory(&profile, identity.uid, identity.gid, 0o700)?;
+        remove_stale_singleton_locks(&profile)?;
         let package_hash = hex::encode(Sha256::digest(PACKAGE));
         let marker = run.join("extension-package-sha256");
         let id_marker = run.join("extension-id");
@@ -1529,10 +1703,323 @@ impl Browser {
         }
     }
 
+    #[cfg(test)]
+    pub(super) async fn from_child_for_test(temp: &Path, child: tokio::process::Child) -> Self {
+        Self::from_child_with_connection_for_test(temp, child, None).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn from_child_with_connection_for_test(
+        temp: &Path,
+        child: tokio::process::Child,
+        connection: Option<UnixStream>,
+    ) -> Self {
+        Self {
+            connection: Arc::new(Mutex::new(connection)),
+            ready: Arc::new(Notify::new()),
+            context_browser: false,
+            startup: Arc::new(Startup::new()),
+            startup_verified: Arc::new(AtomicBool::new(false)),
+            connection_generation: Arc::new(AtomicU64::new(0)),
+            child: Mutex::new(Some(child)),
+            accept: tokio::spawn(std::future::pending()),
+            _updates: PackageServer::acquire(0).await.unwrap(),
+            socket: temp.join("unused.sock"),
+            _lock: std::fs::File::create(temp.join("supervisor.lock")).unwrap(),
+        }
+    }
+
     pub async fn stop(&self) {
         if let Some(mut child) = self.child.lock().await.take() {
+            if let Some(pid) = child.id()
+                && pid > 1
+            {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
             let _ = child.start_kill();
             let _ = child.wait().await;
+        }
+    }
+
+    async fn shutdown_action(
+        &self,
+        mut parameters: Value,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value> {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("secure browser shutdown flush budget exhausted");
+        }
+        let nonce = uuid::Uuid::new_v4().to_string();
+        parameters["operation"] = json!("browser");
+        parameters["nonce"] = json!(nonce);
+        parameters["expires_at_ms"] = json!(chrono::Utc::now().timestamp_millis() + 20000);
+        let bytes = Zeroizing::new(serde_json::to_vec(&parameters)?);
+        self.exchange_with_timeout(&nonce, &bytes, remaining).await
+    }
+
+    /// Flush uncommitted `localStorage` from all open web tabs before signaling
+    /// Chromium to exit. Chromium runs `StorageService` out-of-process and
+    /// terminates it without awaiting pending LevelDB commits on shutdown; closing
+    /// web tabs while keeping one loopback tab alive forces immediate
+    /// `StorageAreaImpl::OnNoBindings` commits, and reading `localStorage` on a
+    /// fresh uncached loopback origin drains `StorageService`'s FIFO LevelDB
+    /// task runner before Chromium exits.
+    async fn flush_storage_before_exit(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> (&'static str, usize) {
+        if self.connection.lock().await.is_none() {
+            return ("no_connection", 0);
+        }
+        let extract_tabs = |response: &Value| -> Vec<(String, String)> {
+            response["snapshot"]["tabs"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| {
+                            Some((
+                                row["id"].as_str()?.to_owned(),
+                                row["url"].as_str().unwrap_or_default().to_owned(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let step_timeout_ms = |cap_ms: u64| -> u64 {
+            deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis()
+                .clamp(100, cap_ms as u128) as u64
+        };
+        let Ok(initial) = self
+            .shutdown_action(json!({"action": "tabs", "timeout_ms": 100}), deadline)
+            .await
+        else {
+            return ("tabs_failed", 0);
+        };
+        if initial["status"] != "ok" && !initial["snapshot"]["tabs"].is_array() {
+            return ("tabs_refused", 0);
+        }
+        let initial_tabs = extract_tabs(&initial);
+        // browser-background.js caps snapshot.tabs at 1500 UTF-8 bytes; <= 2 rows
+        // can never be truncated, so we only skip when all open tabs are visible
+        // and none are http(s).
+        if !initial_tabs.iter().any(|(_, url)| is_flushable_url(url)) && initial_tabs.len() <= 2 {
+            return ("no_web_tabs", 0);
+        }
+        let Ok(barrier) = FlushBarrier::start().await else {
+            return ("barrier_bind_failed", 0);
+        };
+        let Ok(created) = self
+            .shutdown_action(
+                json!({
+                    "action": "tabs_new",
+                    "url": barrier.keepalive_url(),
+                    "timeout_ms": step_timeout_ms(1500),
+                }),
+                deadline,
+            )
+            .await
+        else {
+            return ("keepalive_failed", 0);
+        };
+        let Some(keep_tab_id) = created["snapshot"]["tab_id"].as_str().map(str::to_owned) else {
+            return if created["status"] != "ok" {
+                ("keepalive_refused", 0)
+            } else {
+                ("keepalive_missing_tab", 0)
+            };
+        };
+        let mut tabs = extract_tabs(&created);
+        let mut closed_tabs = 0usize;
+        let mut attempted = std::collections::HashSet::new();
+        for _ in 0..64 {
+            if tokio::time::Instant::now() >= deadline {
+                return ("close_timeout", closed_tabs);
+            }
+            let Some((tab_id, _)) = tabs
+                .iter()
+                .find(|(id, _)| id != &keep_tab_id && !attempted.contains(id))
+            else {
+                break;
+            };
+            let tab_id = tab_id.clone();
+            attempted.insert(tab_id.clone());
+            let Ok(closed) = self
+                .shutdown_action(
+                    json!({
+                        "action": "tabs_close",
+                        "tab_id": tab_id,
+                        "timeout_ms": step_timeout_ms(200),
+                    }),
+                    deadline,
+                )
+                .await
+            else {
+                return ("close_failed", closed_tabs);
+            };
+            if closed["reason"] == "tab_not_found" {
+                continue;
+            }
+            if closed["status"] != "ok" && !closed["snapshot"]["tabs"].is_array() {
+                return ("close_refused", closed_tabs);
+            }
+            closed_tabs += 1;
+            tabs = extract_tabs(&closed);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return ("barrier_timeout", closed_tabs);
+        }
+        let Ok(navigated) = self
+            .shutdown_action(
+                json!({
+                    "action": "navigate",
+                    "tab_id": keep_tab_id,
+                    "url": barrier.flush_url(),
+                    "timeout_ms": step_timeout_ms(3000),
+                }),
+                deadline,
+            )
+            .await
+        else {
+            return ("barrier_navigate_failed", closed_tabs);
+        };
+        if navigated["snapshot"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(FLUSH_SENTINEL)
+        {
+            return ("flushed", closed_tabs);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return ("barrier_timeout", closed_tabs);
+        }
+        match self
+            .shutdown_action(
+                json!({
+                    "action": "wait",
+                    "tab_id": keep_tab_id,
+                    "text": FLUSH_SENTINEL,
+                    "timeout_ms": step_timeout_ms(3000),
+                }),
+                deadline,
+            )
+            .await
+        {
+            Ok(waited)
+                if waited["snapshot"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(FLUSH_SENTINEL) =>
+            {
+                ("flushed", closed_tabs)
+            }
+            Ok(_) => ("barrier_incomplete", closed_tabs),
+            Err(_) => ("barrier_wait_failed", closed_tabs),
+        }
+    }
+
+    /// Flush open web tabs through `StorageService` and ask Chromium for a clean
+    /// `Normal` exit on `SIGINT` before escalating to `SIGKILL` on the browser
+    /// process group. On Linux Chromium, `SIGTERM` runs the fast `SessionEnded`
+    /// path which drops uncommitted cookies and kills `StorageService` early;
+    /// `SIGINT` runs `CloseAllBrowsers` (`exit_type=Normal`).
+    pub async fn shutdown_gracefully(&self, timeout: Duration) {
+        use std::os::unix::process::ExitStatusExt;
+        let Some(mut child) = self.child.lock().await.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let pid = child.id();
+        let started = tokio::time::Instant::now();
+        let deadline = started + timeout;
+        let kind = if self.context_browser {
+            "context_secure"
+        } else {
+            "secure"
+        };
+        tracing::info!(
+            browser = kind,
+            pid = pid.unwrap_or(0),
+            timeout_ms = timeout.as_millis() as u64,
+            "browser_shutdown_start"
+        );
+        let (flush_outcome, closed_tabs) = match flush_deadline(started, timeout) {
+            Some(limit) => self.flush_storage_before_exit(limit).await,
+            None => ("skipped_budget", 0),
+        };
+        tracing::info!(
+            browser = kind,
+            pid = pid.unwrap_or(0),
+            outcome = flush_outcome,
+            closed_tabs,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "browser_shutdown_flush"
+        );
+        if let Ok(Some(status)) = child.try_wait() {
+            tracing::info!(
+                browser = kind,
+                pid = pid.unwrap_or(0),
+                outcome = "exited_during_flush",
+                exit_code = status.code(),
+                signal = status.signal(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "browser_shutdown_complete"
+            );
+            return;
+        }
+        // Signal only the browser main process with SIGINT so Chromium performs
+        // a normal profile/cookie shutdown rather than SIGTERM's SessionEnded fast exit.
+        if let Some(pid) = pid
+            && pid > 1
+        {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGINT);
+            }
+            tracing::info!(
+                browser = kind,
+                pid,
+                method = "sigint",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "browser_shutdown_signal"
+            );
+        }
+        match tokio::time::timeout_at(deadline, child.wait()).await {
+            Ok(Ok(status)) => {
+                tracing::info!(
+                    browser = kind,
+                    pid = pid.unwrap_or(0),
+                    outcome = "exited",
+                    exit_code = status.code(),
+                    signal = status.signal(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "browser_shutdown_complete"
+                );
+            }
+            Ok(Err(_)) | Err(_) => {
+                tracing::warn!(
+                    browser = kind,
+                    pid = pid.unwrap_or(0),
+                    outcome = "forced_sigkill",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "secure browser did not exit within graceful shutdown budget; forcing termination"
+                );
+                if let Some(pid) = pid
+                    && pid > 1
+                {
+                    unsafe {
+                        libc::kill(-(pid as i32), libc::SIGKILL);
+                    }
+                }
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
         }
     }
 
@@ -2317,6 +2804,601 @@ mod tests {
             assert_eq!(policy["RemoteDebuggingAllowed"], false);
             assert_eq!(policy["NativeMessagingUserLevelHosts"], false);
         }
+    }
+
+    fn seed_singleton_locks(profile: &Path, lock_target: &str) {
+        for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            let _ = std::fs::remove_file(profile.join(name));
+        }
+        std::os::unix::fs::symlink(lock_target, profile.join("SingletonLock")).unwrap();
+        std::os::unix::fs::symlink("5990300499344696187", profile.join("SingletonCookie")).unwrap();
+        std::os::unix::fs::symlink(
+            "/tmp/org.chromium.Chromium.stale/SingletonSocket",
+            profile.join("SingletonSocket"),
+        )
+        .unwrap();
+    }
+
+    fn spawn_and_reap_dead_pid() -> u32 {
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .or_else(|_| std::process::Command::new("/bin/true").spawn())
+            .unwrap();
+        let pid = child.id();
+        let _ = child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn singleton_lock_same_host_live_pid_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("browser-profile");
+        std::fs::create_dir(&profile).unwrap();
+        let host = current_hostname().unwrap();
+        let live_target = format!("{host}-{}", std::process::id());
+        seed_singleton_locks(&profile, &live_target);
+        std::fs::write(profile.join("Preferences"), br#"{"kept":true}"#).unwrap();
+
+        remove_stale_singleton_locks(&profile).unwrap();
+
+        for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            assert!(
+                std::fs::symlink_metadata(profile.join(name)).is_ok(),
+                "{name} must be kept for same-host live pid"
+            );
+        }
+        assert_eq!(
+            std::fs::read_link(profile.join("SingletonLock")).unwrap(),
+            PathBuf::from(&live_target)
+        );
+    }
+
+    #[test]
+    fn singleton_lock_same_host_dead_pid_is_kept_for_chromium() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("browser-profile");
+        std::fs::create_dir(&profile).unwrap();
+        let host = current_hostname().unwrap();
+        let dead_pid = spawn_and_reap_dead_pid();
+        let dead_target = format!("{host}-{dead_pid}");
+        seed_singleton_locks(&profile, &dead_target);
+
+        remove_stale_singleton_locks(&profile).unwrap();
+
+        for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            assert!(
+                std::fs::symlink_metadata(profile.join(name)).is_ok(),
+                "{name} must be kept for same-host dead pid so Chromium reclaims it"
+            );
+        }
+        assert_eq!(
+            std::fs::read_link(profile.join("SingletonLock")).unwrap(),
+            PathBuf::from(&dead_target)
+        );
+    }
+
+    #[test]
+    fn singleton_lock_other_host_and_malformed_targets_are_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("browser-profile");
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::write(profile.join("Preferences"), br#"{"kept":true}"#).unwrap();
+
+        // 1. Another host (including hyphenated hostname) is removed.
+        seed_singleton_locks(&profile, "other-container-host-148");
+        remove_stale_singleton_locks(&profile).unwrap();
+        for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            assert!(
+                std::fs::symlink_metadata(profile.join(name)).is_err(),
+                "{name} should be removed for foreign host"
+            );
+        }
+
+        // 2. Malformed symlink targets are removed.
+        for malformed in [
+            "no-pid-here",
+            "missingdash",
+            "-12345",
+            "host-0",
+            "host-0123",
+            "host-+123",
+            "host-99999999999",
+            "/tmp/path-123",
+        ] {
+            seed_singleton_locks(&profile, malformed);
+            remove_stale_singleton_locks(&profile).unwrap();
+            for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+                assert!(
+                    std::fs::symlink_metadata(profile.join(name)).is_err(),
+                    "{name} should be removed for malformed target {malformed:?}"
+                );
+            }
+        }
+
+        // 3. Non-symlink regular file at SingletonLock is treated as malformed and removed.
+        std::fs::write(profile.join("SingletonLock"), b"not-a-symlink").unwrap();
+        std::os::unix::fs::symlink("5990300499344696187", profile.join("SingletonCookie")).unwrap();
+        remove_stale_singleton_locks(&profile).unwrap();
+        assert!(std::fs::symlink_metadata(profile.join("SingletonLock")).is_err());
+        assert!(std::fs::symlink_metadata(profile.join("SingletonCookie")).is_err());
+
+        // 4. Hyphenated current hostname is matched accurately on the last hyphen.
+        seed_singleton_locks(&profile, "worker-node-01-4242");
+        remove_stale_singleton_locks_for_host(&profile, "worker-node-01").unwrap();
+        assert!(std::fs::symlink_metadata(profile.join("SingletonLock")).is_ok());
+        remove_stale_singleton_locks_for_host(&profile, "worker-node-02").unwrap();
+        assert!(std::fs::symlink_metadata(profile.join("SingletonLock")).is_err());
+
+        // 5. Profile data is preserved and symlinked profile directory is refused.
+        assert_eq!(
+            std::fs::read(profile.join("Preferences")).unwrap(),
+            br#"{"kept":true}"#
+        );
+        let symlinked = root.path().join("linked-profile");
+        std::os::unix::fs::symlink(&profile, &symlinked).unwrap();
+        assert!(remove_stale_singleton_locks(&symlinked).is_err());
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_signals_main_pid_only_and_waits_for_flush() {
+        let root = tempfile::tempdir().unwrap();
+        let ready = root.path().join("ready");
+        let flushed = root.path().join("flushed");
+        let helper_sig = root.path().join("helper-sig");
+        let script = root.path().join("fake-browser.py");
+        std::fs::write(
+            &script,
+            r#"import os, signal, subprocess, sys, time
+ready, flushed, helper_sig = sys.argv[1:4]
+helper = subprocess.Popen([
+    sys.executable, "-c",
+    "import pathlib, signal, sys, time\n"
+    "def on_sig(s, _f): pathlib.Path(sys.argv[1]).write_text(f'helper-sig-{s}'); sys.exit(0)\n"
+    "signal.signal(signal.SIGINT, on_sig)\n"
+    "signal.signal(signal.SIGTERM, on_sig)\n"
+    "time.sleep(30)\n",
+    helper_sig,
+])
+def on_int(_s, _f):
+    time.sleep(0.1)
+    with open(flushed, "w") as f:
+        f.write("flushed-sigint")
+    helper.kill()
+    helper.wait()
+    sys.exit(0)
+signal.signal(signal.SIGINT, on_int)
+with open(ready, "w") as f:
+    f.write("ready")
+while True:
+    time.sleep(0.1)
+"#,
+        )
+        .unwrap();
+        let mut command = Command::new("python3");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command)
+            .unwrap();
+        command
+            .arg(&script)
+            .arg(&ready)
+            .arg(&flushed)
+            .arg(&helper_sig);
+        let child = command.spawn().unwrap();
+        let browser = Browser::from_child_for_test(root.path(), child).await;
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists(), "fake browser did not start");
+
+        browser.shutdown_gracefully(Duration::from_secs(3)).await;
+
+        assert_eq!(std::fs::read_to_string(&flushed).unwrap(), "flushed-sigint");
+        assert!(
+            !helper_sig.exists(),
+            "helper child must not receive SIGINT/SIGTERM directly when signaling main browser PID"
+        );
+        assert!(!browser.alive().await);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_flushes_web_tabs_via_loopback_barrier_before_sigint() {
+        let root = tempfile::tempdir().unwrap();
+        let ready = root.path().join("ready");
+        let events = root.path().join("events");
+        let script = root.path().join("fake-browser-flush.py");
+        std::fs::write(
+            &script,
+            r#"import signal, sys, time
+ready, events = sys.argv[1:3]
+def on_int(_s, _f):
+    with open(events, "a") as f:
+        f.write("sigint\n")
+    sys.exit(0)
+signal.signal(signal.SIGINT, on_int)
+with open(ready, "w") as f:
+    f.write("ready")
+while True:
+    time.sleep(0.05)
+"#,
+        )
+        .unwrap();
+        let mut command = Command::new("python3");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command)
+            .unwrap();
+        command.arg(&script).arg(&ready).arg(&events);
+        let child = command.spawn().unwrap();
+        let (server_stream, mut ext_stream) = UnixStream::pair().unwrap();
+        let browser =
+            Browser::from_child_with_connection_for_test(root.path(), child, Some(server_stream))
+                .await;
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists());
+
+        let events_ext = events.clone();
+        let ext_task = tokio::spawn(async move {
+            let mut seen_actions = Vec::new();
+            let http = reqwest::Client::new();
+            let reply = |nonce: &str, body: Value| -> Vec<u8> {
+                let mut obj = body;
+                obj["nonce"] = json!(nonce);
+                serde_json::to_vec(&obj).unwrap()
+            };
+
+            // 1. tabs -> reports one open web tab.
+            let raw = read_native(&mut ext_stream).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["action"], "tabs");
+            seen_actions.push("tabs".to_owned());
+            let resp = reply(
+                req["nonce"].as_str().unwrap(),
+                json!({"status": "ok", "snapshot": {"tabs": [{"id": "10", "url": "http://127.0.0.1:9999/storage", "active": true}]}}),
+            );
+            write_native(&mut ext_stream, &resp).await.unwrap();
+
+            // 2. tabs_new -> loads /keepalive from FlushBarrier (no localStorage script).
+            let raw = read_native(&mut ext_stream).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["action"], "tabs_new");
+            let keep_url = req["url"].as_str().unwrap().to_owned();
+            assert!(keep_url.ends_with("/keepalive"), "keep_url={keep_url}");
+            let keep_body = http
+                .get(&keep_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(!keep_body.contains("localStorage"));
+            seen_actions.push("tabs_new".to_owned());
+            let resp = reply(
+                req["nonce"].as_str().unwrap(),
+                json!({"status": "ok", "snapshot": {"tab_id": "11", "text": "keepalive", "tabs": [
+                    {"id": "11", "url": keep_url, "active": true},
+                    {"id": "10", "url": "http://127.0.0.1:9999/storage", "active": false}
+                ]}}),
+            );
+            write_native(&mut ext_stream, &resp).await.unwrap();
+
+            // 3. tabs_close -> closes web tab 10 while keepalive tab 11 stays open.
+            let raw = read_native(&mut ext_stream).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["action"], "tabs_close");
+            assert_eq!(req["tab_id"], "10");
+            seen_actions.push("tabs_close".to_owned());
+            let resp = reply(
+                req["nonce"].as_str().unwrap(),
+                json!({"status": "ok", "snapshot": {"tab_id": "11", "text": "keepalive", "tabs": [
+                    {"id": "11", "url": keep_url, "active": true}
+                ]}}),
+            );
+            write_native(&mut ext_stream, &resp).await.unwrap();
+
+            // 4. navigate -> loads /flush from FlushBarrier (triggers localStorage.getItem + sentinel).
+            let raw = read_native(&mut ext_stream).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["action"], "navigate");
+            assert_eq!(req["tab_id"], "11");
+            let flush_url = req["url"].as_str().unwrap().to_owned();
+            assert!(flush_url.ends_with("/flush"), "flush_url={flush_url}");
+            let flush_body = http
+                .get(&flush_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(flush_body.contains("localStorage.getItem"));
+            assert!(flush_body.contains(FLUSH_SENTINEL));
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&events_ext)
+                .unwrap();
+            writeln!(file, "barrier-flushed").unwrap();
+            seen_actions.push("navigate".to_owned());
+            let resp = reply(
+                req["nonce"].as_str().unwrap(),
+                json!({"status": "ok", "snapshot": {"tab_id": "11", "text": FLUSH_SENTINEL, "tabs": [
+                    {"id": "11", "url": flush_url, "active": true}
+                ]}}),
+            );
+            write_native(&mut ext_stream, &resp).await.unwrap();
+            seen_actions
+        });
+
+        browser.shutdown_gracefully(Duration::from_secs(4)).await;
+        let seen = ext_task.await.unwrap();
+        assert_eq!(seen, vec!["tabs", "tabs_new", "tabs_close", "navigate"]);
+        let lines: Vec<String> = std::fs::read_to_string(&events)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            lines,
+            vec!["barrier-flushed", "sigint"],
+            "flush barrier must complete before SIGINT is sent to Chromium"
+        );
+        assert!(!browser.alive().await);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_skips_barrier_when_only_blank_tabs_and_still_signals_if_flush_stalls()
+     {
+        let root = tempfile::tempdir().unwrap();
+        // 1. Blank-only browser skips tabs_new/tabs_close/navigate and sends SIGINT immediately.
+        let ready = root.path().join("blank-ready");
+        let exited = root.path().join("blank-exited");
+        let mut command = Command::new("python3");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command)
+            .unwrap();
+        command
+            .args([
+                "-c",
+                "import signal, sys, time\n\
+def on_int(_s, _f): open(sys.argv[2], 'w').write('ok'); sys.exit(0)\n\
+signal.signal(signal.SIGINT, on_int)\n\
+open(sys.argv[1], 'w').write('ready')\n\
+while True: time.sleep(0.05)\n",
+            ])
+            .arg(&ready)
+            .arg(&exited);
+        let (server_stream, mut ext_stream) = UnixStream::pair().unwrap();
+        let browser = Browser::from_child_with_connection_for_test(
+            root.path(),
+            command.spawn().unwrap(),
+            Some(server_stream),
+        )
+        .await;
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ext_task = tokio::spawn(async move {
+            let raw = read_native(&mut ext_stream).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["action"], "tabs");
+            let resp = serde_json::to_vec(&json!({
+                "nonce": req["nonce"],
+                "status": "ok",
+                "snapshot": {"tabs": [{"id": "1", "url": "about:blank", "active": true}]}
+            }))
+            .unwrap();
+            write_native(&mut ext_stream, &resp).await.unwrap();
+        });
+        browser.shutdown_gracefully(Duration::from_secs(3)).await;
+        ext_task.await.unwrap();
+        assert_eq!(std::fs::read_to_string(&exited).unwrap(), "ok");
+
+        // 2. Stalled extension during flush still falls through to SIGINT within the reserved exit budget.
+        let ready2 = root.path().join("stall-ready");
+        let exited2 = root.path().join("stall-exited");
+        let mut command2 = Command::new("python3");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command2)
+            .unwrap();
+        command2
+            .args([
+                "-c",
+                "import signal, sys, time\n\
+def on_int(_s, _f): open(sys.argv[2], 'w').write('sigint-after-stall'); sys.exit(0)\n\
+signal.signal(signal.SIGINT, on_int)\n\
+open(sys.argv[1], 'w').write('ready')\n\
+while True: time.sleep(0.05)\n",
+            ])
+            .arg(&ready2)
+            .arg(&exited2);
+        let (server_stream2, _stalled_ext) = UnixStream::pair().unwrap();
+        let browser2 = Browser::from_child_with_connection_for_test(
+            root.path(),
+            command2.spawn().unwrap(),
+            Some(server_stream2),
+        )
+        .await;
+        for _ in 0..100 {
+            if ready2.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let started = tokio::time::Instant::now();
+        browser2
+            .shutdown_gracefully(Duration::from_millis(800))
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            std::fs::read_to_string(&exited2).unwrap(),
+            "sigint-after-stall"
+        );
+
+        // 3. Initial `tabs` returning `page_not_ready` with a populated `snapshot.tabs`
+        // (e.g. an active tab still loading) still runs the flush barrier before SIGINT.
+        let ready3 = root.path().join("loading-ready");
+        let exited3 = root.path().join("loading-exited");
+        let mut command3 = Command::new("python3");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command3)
+            .unwrap();
+        command3
+            .args([
+                "-c",
+                "import signal, sys, time\n\
+def on_int(_s, _f): open(sys.argv[2], 'w').write('sigint-after-loading'); sys.exit(0)\n\
+signal.signal(signal.SIGINT, on_int)\n\
+open(sys.argv[1], 'w').write('ready')\n\
+while True: time.sleep(0.05)\n",
+            ])
+            .arg(&ready3)
+            .arg(&exited3);
+        let (server_stream3, mut ext_stream3) = UnixStream::pair().unwrap();
+        let browser3 = Browser::from_child_with_connection_for_test(
+            root.path(),
+            command3.spawn().unwrap(),
+            Some(server_stream3),
+        )
+        .await;
+        for _ in 0..100 {
+            if ready3.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ext_task3 = tokio::spawn(async move {
+            let mut actions = Vec::new();
+            let reply = |nonce: &str, body: Value| -> Vec<u8> {
+                let mut obj = body;
+                obj["nonce"] = json!(nonce);
+                serde_json::to_vec(&obj).unwrap()
+            };
+            // tabs returns status=refused (page_not_ready) but includes snapshot.tabs.
+            let raw = read_native(&mut ext_stream3).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            actions.push(req["action"].as_str().unwrap().to_owned());
+            write_native(
+                &mut ext_stream3,
+                &reply(
+                    req["nonce"].as_str().unwrap(),
+                    json!({
+                        "status": "refused",
+                        "reason": "page_not_ready: retry snapshot after navigation",
+                        "snapshot": {"tabs": [
+                            {"id": "20", "url": "http://127.0.0.1:9999/loading", "active": true},
+                            {"id": "21", "url": "http://127.0.0.1:9999/storage", "active": false}
+                        ]}
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+            // tabs_new -> keepalive tab 22
+            let raw = read_native(&mut ext_stream3).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            actions.push(req["action"].as_str().unwrap().to_owned());
+            let keep_url = req["url"].as_str().unwrap().to_owned();
+            write_native(
+                &mut ext_stream3,
+                &reply(
+                    req["nonce"].as_str().unwrap(),
+                    json!({
+                        "status": "ok",
+                        "snapshot": {"tab_id": "22", "tabs": [
+                            {"id": "22", "url": keep_url, "active": true},
+                            {"id": "21", "url": "http://127.0.0.1:9999/storage", "active": false}
+                        ]}
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+            // tabs_close -> closes tab 21
+            let raw = read_native(&mut ext_stream3).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            actions.push(req["action"].as_str().unwrap().to_owned());
+            write_native(
+                &mut ext_stream3,
+                &reply(
+                    req["nonce"].as_str().unwrap(),
+                    json!({"status": "ok", "snapshot": {"tab_id": "22", "tabs": [{"id": "22", "url": keep_url, "active": true}]}}),
+                ),
+            )
+            .await
+            .unwrap();
+            // navigate -> /flush
+            let raw = read_native(&mut ext_stream3).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            actions.push(req["action"].as_str().unwrap().to_owned());
+            write_native(
+                &mut ext_stream3,
+                &reply(
+                    req["nonce"].as_str().unwrap(),
+                    json!({"status": "ok", "snapshot": {"tab_id": "22", "text": FLUSH_SENTINEL, "tabs": [{"id": "22", "url": req["url"], "active": true}]}}),
+                ),
+            )
+            .await
+            .unwrap();
+            actions
+        });
+        browser3.shutdown_gracefully(Duration::from_secs(4)).await;
+        assert_eq!(
+            ext_task3.await.unwrap(),
+            vec!["tabs", "tabs_new", "tabs_close", "navigate"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&exited3).unwrap(),
+            "sigint-after-loading"
+        );
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_escalates_to_sigkill_after_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let ready = root.path().join("ready");
+        let mut command = Command::new("/bin/sh");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command)
+            .unwrap();
+        command
+            .arg("-c")
+            .arg("trap '' INT TERM; printf ready > \"$1\"; sleep 30")
+            .arg("fake-hung-browser")
+            .arg(&ready);
+        let child = command.spawn().unwrap();
+        let browser = Browser::from_child_for_test(root.path(), child).await;
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists(), "fake hung browser did not start");
+
+        let started = tokio::time::Instant::now();
+        browser
+            .shutdown_gracefully(Duration::from_millis(200))
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!browser.alive().await);
     }
 
     #[test]

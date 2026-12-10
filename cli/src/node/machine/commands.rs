@@ -175,8 +175,14 @@ fn status_report(
         .filter(|_| fresh)
         .and_then(|row| row.credential_custody)
         .unwrap_or_default();
+    let custody_diagnostic = cached
+        .as_ref()
+        .filter(|_| fresh)
+        .and_then(|row| row.credential_custody_diagnostic)
+        .filter(|_| !custody.all_denied());
     if let Some(row) = cached.as_mut() {
         row.apply_custody(custody);
+        row.credential_custody_diagnostic = custody_diagnostic;
     }
     let commands_isolated = custody.command == crate::node::custody::Observation::Denied;
     let mut status = match cached.as_ref() {
@@ -189,7 +195,13 @@ fn status_report(
     };
     status["commands_isolated"] = serde_json::json!(commands_isolated);
     status["credential_custody"] = serde_json::to_value(custody)?;
+    if let Some(diagnostic) = custody_diagnostic {
+        status["credential_custody_diagnostic"] = serde_json::to_value(diagnostic)?;
+    }
     if !fresh {
+        if let Some(object) = status.as_object_mut() {
+            object.remove("credential_custody_diagnostic");
+        }
         status["browser_isolated"] = serde_json::json!(false);
         status["readiness"] = serde_json::json!("unknown; cached custody observation expired");
     }
@@ -198,6 +210,9 @@ fn status_report(
     let mut notices = vec![
         "Read-only status: cached daemon observation; no browsers or live probes started.".into(),
     ];
+    if let Some(diagnostic) = custody_diagnostic {
+        notices.push(diagnostic.public_message());
+    }
 
     // Read-only policy check: detects extension ID mismatch directly even if
     // the daemon has not refreshed machine-status.json, and also honors a fresh
@@ -328,8 +343,25 @@ struct CachedStatus {
     observed_at_ms: i64,
     #[serde(default)]
     credential_custody: Option<crate::node::custody::Status>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_diagnostic",
+        skip_serializing_if = "Option::is_none"
+    )]
+    credential_custody_diagnostic: Option<crate::node::custody::Diagnostic>,
     #[serde(flatten)]
     profile: nyxid_machine::MachineProfile,
+}
+
+fn deserialize_optional_diagnostic<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<crate::node::custody::Diagnostic>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
 }
 impl CachedStatus {
     fn apply_custody(&mut self, custody: crate::node::custody::Status) {
@@ -381,6 +413,7 @@ mod tests {
             let mut row = CachedStatus {
                 observed_at_ms: 0,
                 credential_custody: None,
+                credential_custody_diagnostic: None,
                 profile: nyxid_machine::MachineProfile {
                     commands_isolated: Some(true),
                     browser_isolated: true,
@@ -411,6 +444,7 @@ mod tests {
         let mut row = CachedStatus {
             observed_at_ms: 0,
             credential_custody: None,
+            credential_custody_diagnostic: None,
             profile: nyxid_machine::MachineProfile {
                 separated: Some(nyxid_machine::context::Support {
                     available: true,
@@ -427,6 +461,82 @@ mod tests {
             support.reason.as_deref(),
             Some("separated_capabilities_not_reported")
         );
+    }
+
+    #[test]
+    fn cached_status_diagnostic_is_additive_and_optional() {
+        let legacy_json = serde_json::json!({
+            "observed_at_ms": 12345,
+            "credential_custody": {
+                "command": "denied",
+                "browser": "denied",
+                "developer": "denied"
+            },
+            "version": nyxid_machine::PROTOCOL_VERSION,
+            "shell": true,
+            "files": true
+        });
+        let legacy: CachedStatus = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.credential_custody_diagnostic.is_none());
+        let serialized_legacy = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            serialized_legacy
+                .get("credential_custody_diagnostic")
+                .is_none()
+        );
+
+        let diag = crate::node::custody::Diagnostic {
+            check: crate::node::custody::FailureKind::ProbeTimeout,
+            role: Some(crate::node::custody::Role::Command),
+        };
+        let with_diag = CachedStatus {
+            observed_at_ms: 12345,
+            credential_custody: Some(Status::default()),
+            credential_custody_diagnostic: Some(diag),
+            profile: nyxid_machine::MachineProfile::default(),
+        };
+        let encoded = serde_json::to_value(&with_diag).unwrap();
+        assert_eq!(
+            encoded["credential_custody_diagnostic"]["check"],
+            "probe_timeout"
+        );
+        assert_eq!(encoded["credential_custody_diagnostic"]["role"], "command");
+        let decoded: CachedStatus = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.credential_custody_diagnostic, Some(diag));
+    }
+
+    #[test]
+    fn read_status_tolerates_unknown_diagnostic_enum_values_from_newer_daemons() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad_diag in [
+            serde_json::json!({"check": "future_custody_check_v2", "role": "command"}),
+            serde_json::json!({"check": "probe_timeout", "role": "future_worker_role"}),
+            serde_json::json!("unexpected_string_shape"),
+        ] {
+            let payload = serde_json::json!({
+                "observed_at_ms": 987654,
+                "credential_custody": {
+                    "command": "denied",
+                    "browser": "denied",
+                    "developer": "denied"
+                },
+                "credential_custody_diagnostic": bad_diag,
+                "version": nyxid_machine::PROTOCOL_VERSION,
+                "shell": true,
+                "files": true
+            });
+            std::fs::write(
+                dir.path().join("machine-status.json"),
+                serde_json::to_vec(&payload).unwrap(),
+            )
+            .unwrap();
+            let parsed = read_status(dir.path())
+                .expect("unknown diagnostic values must not break machine-status.json parsing");
+            assert_eq!(parsed.observed_at_ms, 987654);
+            assert!(parsed.credential_custody.unwrap().all_denied());
+            assert!(parsed.profile.shell);
+            assert!(parsed.credential_custody_diagnostic.is_none());
+        }
     }
 
     #[test]
@@ -554,6 +664,7 @@ mod tests {
         let cached = CachedStatus {
             observed_at_ms: chrono::Utc::now().timestamp_millis(),
             credential_custody: None,
+            credential_custody_diagnostic: None,
             profile: nyxid_machine::MachineProfile {
                 version: nyxid_machine::PROTOCOL_VERSION,
                 shell: true,
@@ -597,5 +708,130 @@ mod tests {
             serde_json::json!(expected_cmd)
         );
         assert!(notices.iter().any(|line| line.contains(expected_cmd)));
+    }
+
+    #[test]
+    fn status_report_surfaces_custody_diagnostic_and_browser_policy_mismatch_and_expires_cleanly() {
+        use nyxid_machine::config::{Config, ManagedBrowserConfig};
+        let root = tempfile::tempdir().unwrap();
+        let policy_root = tempfile::tempdir().unwrap();
+        let node_dir = root.path().join("node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let expected_cmd = "~/.nyxid-node/machine-update/active node setup --machine --browser";
+        let diag = crate::node::custody::Diagnostic {
+            check: crate::node::custody::FailureKind::FileAccessible,
+            role: Some(crate::node::custody::Role::Command),
+        };
+        let config = Config {
+            shell: true,
+            files: true,
+            browser: Some(true),
+            managed_browser: Some(ManagedBrowserConfig {
+                binary: PathBuf::from("/usr/bin/chromium"),
+                data_dir: node_dir.join("managed-desktop"),
+                update_port: 32248,
+                container: false,
+            }),
+            ..Default::default()
+        };
+
+        // 1. Fresh unverified custody + browser policy mismatch: both appear in JSON and notices.
+        let fresh_unverified = CachedStatus {
+            observed_at_ms: chrono::Utc::now().timestamp_millis(),
+            credential_custody: Some(Status {
+                command: Observation::Accessible,
+                browser: Observation::Denied,
+                developer: Observation::Denied,
+            }),
+            credential_custody_diagnostic: Some(diag),
+            profile: nyxid_machine::MachineProfile {
+                version: nyxid_machine::PROTOCOL_VERSION,
+                shell: true,
+                files: true,
+                browser: Some(true),
+                browser_isolated: true,
+                saved_login_ready: false,
+                browser_tools: true,
+                browser_policy_mismatch: Some(nyxid_machine::BrowserPolicyMismatch {
+                    reason: super::super::browser::POLICY_MISMATCH_REASON.into(),
+                    setup_command: expected_cmd.into(),
+                }),
+                ..Default::default()
+            },
+        };
+        std::fs::write(
+            node_dir.join("machine-status.json"),
+            serde_json::to_vec(&fresh_unverified).unwrap(),
+        )
+        .unwrap();
+        let (status, notices) =
+            status_report(&config, &node_dir, policy_root.path(), None).unwrap();
+        assert_eq!(
+            status["credential_custody_diagnostic"]["check"],
+            serde_json::json!("file_accessible")
+        );
+        assert_eq!(
+            status["credential_custody_diagnostic"]["role"],
+            serde_json::json!("command")
+        );
+        assert_eq!(
+            status["browser_policy_status"],
+            serde_json::json!("extension_id_mismatch")
+        );
+        assert_eq!(
+            status["browser_policy_mismatch"]["setup_command"],
+            serde_json::json!(expected_cmd)
+        );
+        assert!(notices.iter().any(|line| line == &diag.public_message()));
+        assert!(notices.iter().any(|line| line.contains(expected_cmd)));
+
+        // 2. Fresh all-Denied custody suppresses any stale diagnostic while keeping policy mismatch.
+        let fresh_verified = CachedStatus {
+            credential_custody: Some(Status {
+                command: Observation::Denied,
+                browser: Observation::Denied,
+                developer: Observation::Denied,
+            }),
+            ..fresh_unverified
+        };
+        std::fs::write(
+            node_dir.join("machine-status.json"),
+            serde_json::to_vec(&fresh_verified).unwrap(),
+        )
+        .unwrap();
+        let (status, notices) =
+            status_report(&config, &node_dir, policy_root.path(), None).unwrap();
+        assert!(status.get("credential_custody_diagnostic").is_none());
+        assert!(!notices.iter().any(|line| line == &diag.public_message()));
+        assert_eq!(
+            status["browser_policy_status"],
+            serde_json::json!("extension_id_mismatch")
+        );
+
+        // 3. Expired observation (>100_000 ms) clears diagnostic, sets browser_isolated=false and readiness.
+        let expired = CachedStatus {
+            observed_at_ms: chrono::Utc::now().timestamp_millis() - 150_000,
+            credential_custody: Some(Status {
+                command: Observation::Accessible,
+                browser: Observation::Denied,
+                developer: Observation::Denied,
+            }),
+            credential_custody_diagnostic: Some(diag),
+            ..fresh_verified
+        };
+        std::fs::write(
+            node_dir.join("machine-status.json"),
+            serde_json::to_vec(&expired).unwrap(),
+        )
+        .unwrap();
+        let (status, notices) =
+            status_report(&config, &node_dir, policy_root.path(), None).unwrap();
+        assert!(status.get("credential_custody_diagnostic").is_none());
+        assert_eq!(status["browser_isolated"], serde_json::json!(false));
+        assert_eq!(
+            status["readiness"],
+            serde_json::json!("unknown; cached custody observation expired")
+        );
+        assert!(!notices.iter().any(|line| line == &diag.public_message()));
     }
 }

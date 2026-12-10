@@ -5,7 +5,14 @@
     clippy::items_after_test_module
 )]
 
-use super::api_key_mutation_service::{map_transaction_error, transaction_result};
+use super::{
+    api_key_mutation_service::{map_transaction_error, transaction_result},
+    audit_service::{
+        AuditActor,
+        required::{self, TextField},
+    },
+    security_effect_service,
+};
 use crate::{
     errors::{AppError, AppResult},
     models::{platform_binding::*, platform_bot_config::PlatformBotConfig},
@@ -314,6 +321,7 @@ pub async fn preview(db: &Database, key: &[u8], code: &str) -> AppResult<Platfor
     Ok(row)
 }
 
+#[cfg(test)]
 pub async fn decide(
     db: &Database,
     key: &[u8],
@@ -323,7 +331,34 @@ pub async fn decide(
     approve: bool,
     replace: bool,
 ) -> AppResult<ReviewDecision> {
-    admit_decision(db, actor).await?;
+    decide_for_actor(
+        db,
+        key,
+        &AuditActor {
+            user_id: actor.to_owned(),
+            ip_address: None,
+            user_agent: None,
+            api_key_id: None,
+            api_key_name: None,
+        },
+        code,
+        matched_code,
+        approve,
+        replace,
+    )
+    .await
+}
+
+pub async fn decide_for_actor(
+    db: &Database,
+    key: &[u8],
+    actor: &AuditActor,
+    code: &str,
+    matched_code: &str,
+    approve: bool,
+    replace: bool,
+) -> AppResult<ReviewDecision> {
+    admit_decision(db, &actor.user_id).await?;
     let hash = code_hash(key, code)?;
     if hash != code_hash(key, matched_code)? {
         return Err(AppError::ValidationError(
@@ -339,24 +374,37 @@ pub async fn decide(
         None
     };
     let db = db.clone();
-    let actor = actor.to_owned();
+    let actor = actor.clone();
     let mut session = db.client().start_session().await?;
-    session.start_transaction().and_run2(async move |session| {
+    session.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run2(async move |session| {
         let result: AppResult<_> = async {
-            super::platform_setup_service::fence_owner(&db, &actor, session).await?;
+            super::platform_setup_service::fence_owner(&db, &actor.user_id, session).await?;
             let request = db.collection::<PlatformBindingRequest>(REQUESTS).find_one(doc! {"code_hmac": &hash, "state": "pending", "expires_at": {"$gt": bson::DateTime::now()}})
                 .session(&mut *session).await?.ok_or_else(unavailable)?;
             fence_profile(&db, &request.platform_config_id, request.profile_generation, session).await?;
             let previous = db.collection::<PlatformBinding>(COLLECTION_NAME).find_one(doc! {"platform_config_id": &request.platform_config_id,
                 "manager_bot_id": &request.manager_bot_id, "telegram_sender_id": &request.telegram_sender_id}).session(&mut *session).await?;
-            if approve && !replace && previous.as_ref().is_some_and(|b| b.is_active && b.user_id != actor) {
+            if approve && !replace && previous.as_ref().is_some_and(|b| b.is_active && b.user_id != actor.user_id) {
                 return Err(AppError::Conflict("This chat has another account binding; explicitly review account replacement".into()));
             }
             let request = db.collection::<PlatformBindingRequest>(REQUESTS).find_one_and_update(doc! {"_id": &request.id, "state": "pending"},
-                doc! {"$set": {"state": if approve {"awaiting_chat_confirmation"} else {"denied"}, "approved_user_id": if approve {bson::Bson::String(actor.clone())} else {bson::Bson::Null}, "replace_existing": replace,
+                doc! {"$set": {"state": if approve {"awaiting_chat_confirmation"} else {"denied"}, "approved_user_id": if approve {bson::Bson::String(actor.user_id.clone())} else {bson::Bson::Null}, "replace_existing": replace,
                     "confirmation_hmac": &confirmation_hmac,
                     "binding_generation_at_review": previous.map(|b| bson::Bson::Int64(b.generation)).unwrap_or(bson::Bson::Null)}})
                 .return_document(ReturnDocument::After).session(&mut *session).await?.ok_or_else(unavailable)?;
+            let intent = required::intent_preserving_actor(
+                &actor,
+                if approve {
+                    "platform_binding_reviewed"
+                } else {
+                    "platform_binding_denied"
+                },
+                Some(serde_json::json!({
+                    "binding_request_id": required::text(TextField::Identifier, &request.id),
+                    "platform_config_id": required::text(TextField::Identifier, &request.platform_config_id),
+                })),
+            )?;
+            security_effect_service::enqueue_in_session(&db, session, &[intent]).await?;
             Ok(ReviewDecision {request, confirmation_code: approve.then(|| confirmation.clone())})
         }.await;
         transaction_result(result)
@@ -555,19 +603,49 @@ async fn cancel_pending_requests(
     Ok(())
 }
 
+#[cfg(test)]
 pub async fn revoke_owned(db: &Database, actor: &str, id: &str, generation: i64) -> AppResult<()> {
+    revoke_owned_for_actor(
+        db,
+        &AuditActor {
+            user_id: actor.to_owned(),
+            ip_address: None,
+            user_agent: None,
+            api_key_id: None,
+            api_key_name: None,
+        },
+        id,
+        generation,
+    )
+    .await
+}
+
+pub async fn revoke_owned_for_actor(
+    db: &Database,
+    actor: &AuditActor,
+    id: &str,
+    generation: i64,
+) -> AppResult<()> {
+    let intent = required::intent_preserving_actor(
+        actor,
+        "platform_binding_revoked",
+        Some(serde_json::json!({
+            "binding_id": required::text(TextField::Identifier, id),
+        })),
+    )?;
     let db = db.clone();
-    let actor = actor.to_owned();
+    let actor = actor.user_id.clone();
     let id = id.to_owned();
     let mut session = db.client().start_session().await?;
-    session.start_transaction().and_run2(async move |session| {
+    session.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run2(async move |session| {
         let result: AppResult<()> = async {
             super::platform_setup_service::fence_owner(&db, &actor, session).await?;
             let binding = db.collection::<PlatformBinding>(COLLECTION_NAME).find_one(doc! {"_id": &id, "user_id": &actor, "generation": generation, "is_active": true}).session(&mut *session).await?.ok_or_else(unavailable)?;
             if db.collection::<PlatformBinding>(COLLECTION_NAME).update_one(doc! {"_id": &id, "user_id": &actor, "generation": generation, "is_active": true},
                 doc! {"$set": {"is_active": false, "updated_at": bson::DateTime::now()}, "$inc": {"generation": 1_i64, "revocation_generation": 1_i64}}).session(&mut *session).await?.matched_count != 1 { return Err(unavailable()); }
             cancel_pending_requests(&db, &binding.platform_config_id, &binding.telegram_sender_id, None, session).await?;
-            invalidate_setups(&db, &id, &binding.user_id, generation, true, session).await
+            invalidate_setups(&db, &id, &binding.user_id, generation, true, session).await?;
+            security_effect_service::enqueue_in_session(&db, session, std::slice::from_ref(&intent)).await
         }.await;
         transaction_result(result)
     }).await.map_err(map_transaction_error)
