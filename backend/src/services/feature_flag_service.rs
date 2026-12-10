@@ -3885,6 +3885,7 @@ mod tests {
                 "assistant:live-turn-gate",
                 "assistant:owner-invocations",
                 "assistant:machine-capabilities",
+                "assistant:saved-login-creations",
                 "assistant:machine-contexts",
                 "assistant:org-instruction-v1",
                 "permissions:execution-v1",
