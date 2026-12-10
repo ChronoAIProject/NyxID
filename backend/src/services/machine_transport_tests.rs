@@ -1137,12 +1137,12 @@ async fn machine_git_final_send_rejects_live_catalog_and_credential_drift() {
                     Some("service=git-upload-pack"),
                     Default::default(),
                     proxy::ProxyBody::Buffered(None),
-                    Vec::new(),
+                    Vec::new().into(),
                     Vec::new(),
                     None,
                     &f.state.token_exchange_cache,
                     &f.state.cloud_response_cache,
-                    Vec::new(),
+                    Vec::new().into(),
                     permit,
                     Some(&guard),
                 ),
@@ -1353,5 +1353,257 @@ async fn machine_gateway_and_direct_api_key_auth_have_identical_effective_author
             .await
             .unwrap();
     assert!(listed.iter().all(|row| row.id == ordinary));
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn machine_gateway_end_to_end_etag_304_range_206_and_location_201() {
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = orchestrator_fixture("machine_gateway_headers_e2e").await;
+    let secret = format!("provider-{}", Uuid::new_v4());
+    let expected_auth = format!("Bearer {secret}");
+    let attachment: Arc<Vec<u8>> = Arc::new(
+        (0..131_089usize)
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(7)) & 0xff) as u8)
+            .collect(),
+    );
+    let download_attempts = Arc::new(AtomicUsize::new(0));
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", upstream.local_addr().unwrap());
+    let server = tokio::spawn({
+        let attachment = attachment.clone();
+        let download_attempts = download_attempts.clone();
+        let origin = origin.clone();
+        axum::serve(
+            upstream,
+            Router::new().fallback(move |request: Request<Body>| {
+                let expected_auth = expected_auth.clone();
+                let attachment = attachment.clone();
+                let download_attempts = download_attempts.clone();
+                let origin = origin.clone();
+                async move {
+                    assert_eq!(
+                        request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok()),
+                        Some(expected_auth.as_str())
+                    );
+                    let method = request.method().clone();
+                    let path = request.uri().path().to_owned();
+                    match (method.as_str(), path.as_str()) {
+                        ("GET", "/api/v2/tickets/77") => {
+                            if request
+                                .headers()
+                                .get("if-none-match")
+                                .and_then(|v| v.to_str().ok())
+                                == Some("\"ticket77-v1\"")
+                            {
+                                Response::builder()
+                                    .status(StatusCode::NOT_MODIFIED)
+                                    .header("etag", "\"ticket77-v1\"")
+                                    .header("cache-control", "max-age=60")
+                                    .header("vary", "Accept-Encoding")
+                                    .header("expires", "Thu, 01 Dec 2030 16:00:00 GMT")
+                                    .body(Body::empty())
+                                    .unwrap()
+                            } else {
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/plain")
+                                    .header("etag", "\"ticket77-v1\"")
+                                    .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                                    .header("vary", "Accept-Encoding")
+                                    .header("expires", "Thu, 01 Dec 2030 16:00:00 GMT")
+                                    .header("content-language", "en-US")
+                                    .header("set-cookie", "sid=upstream-secret")
+                                    .header("www-authenticate", "Bearer realm=\"tickets\"")
+                                    .header("link", "<https://other.invalid/next>; rel=\"next\"")
+                                    .body(Body::from("QA-77-BODY"))
+                                    .unwrap()
+                            }
+                        }
+                        ("GET", "/api/v2/attachments/report.bin") => {
+                            let attempt = download_attempts.fetch_add(1, Ordering::SeqCst);
+                            if let Some(range) =
+                                request.headers().get("range").and_then(|v| v.to_str().ok())
+                            {
+                                let start: usize = range
+                                    .strip_prefix("bytes=")
+                                    .and_then(|r| r.strip_suffix('-'))
+                                    .and_then(|s| s.parse().ok())
+                                    .expect("valid byte range");
+                                let total = attachment.len();
+                                let tail = attachment[start..].to_vec();
+                                Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header("content-type", "application/octet-stream")
+                                    .header("accept-ranges", "bytes")
+                                    .header(
+                                        "content-range",
+                                        format!("bytes {start}-{}/{total}", total - 1),
+                                    )
+                                    .header("content-length", tail.len().to_string())
+                                    .body(Body::from(tail))
+                                    .unwrap()
+                            } else {
+                                assert_eq!(attempt, 0);
+                                let first = Bytes::copy_from_slice(&attachment[..65_536]);
+                                let stream = async_stream::stream! {
+                                    yield Ok::<_, std::io::Error>(first);
+                                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                                    yield Err(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        "simulated partial transfer",
+                                    ));
+                                };
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/octet-stream")
+                                    .header("accept-ranges", "bytes")
+                                    .header("content-length", attachment.len().to_string())
+                                    .body(Body::from_stream(stream))
+                                    .unwrap()
+                            }
+                        }
+                        ("POST", "/api/v2/tickets") => Response::builder()
+                            .status(StatusCode::CREATED)
+                            .header("location", "/api/v2/tickets/727")
+                            .body(Body::empty())
+                            .unwrap(),
+                        ("POST", "/api/v2/tickets-abs") => Response::builder()
+                            .status(StatusCode::CREATED)
+                            .header("location", format!("{origin}/api/v2/tickets/728"))
+                            .body(Body::empty())
+                            .unwrap(),
+                        ("GET", "/api/v2/tickets/727") => Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/plain")
+                            .body(Body::from("QA-727-OPEN"))
+                            .unwrap(),
+                        ("GET", "/api/v2/tickets/728") => Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/plain")
+                            .body(Body::from("QA-728-OPEN"))
+                            .unwrap(),
+                        _ => Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::empty())
+                            .unwrap(),
+                    }
+                }
+            }),
+        )
+        .into_future()
+    });
+
+    connect_service(&f, "fixture", &format!("{origin}/api/v2"), &secret).await;
+    let (peer, node) = Peer::start(&f).await;
+
+    // #3394: ETag saved on 200, then conditional request returns 304 cleanly;
+    // forbidden headers stripped while metadata headers survive.
+    let etag_cmd = r#"
+set -e
+code1=$(curl -sS -D h1.txt --etag-save etag.txt -o b1.txt -w '%{http_code}' -H "Authorization: Bearer $NYXID_GATEWAY_TOKEN" "$NYXID_GATEWAY_URL/s/fixture/tickets/77")
+code2=$(curl -sS -D h2.txt --etag-compare etag.txt -o b2.txt -w '%{http_code}' -H "Authorization: Bearer $NYXID_GATEWAY_TOKEN" "$NYXID_GATEWAY_URL/s/fixture/tickets/77")
+b2_size=0
+if [ -f b2.txt ]; then b2_size=$(wc -c < b2.txt | tr -d ' '); fi
+printf '%s|%s|%s|%s\n' "$code1" "$(cat etag.txt)" "$code2" "$b2_size"
+grep -i '^last-modified:' h1.txt
+grep -i '^vary:' h1.txt
+grep -i '^expires:' h1.txt
+grep -i '^content-language:' h1.txt
+grep -i '^etag:.*"ticket77-v1"' h2.txt
+if grep -qiE '^(set-cookie|www-authenticate|link):' h1.txt; then echo "FORBIDDEN_HEADER"; exit 1; fi
+"#;
+    let etag_res = call(
+        &f.state,
+        &f.chat,
+        "nyx__machine_exec",
+        json!({"machine": node.id, "services": ["fixture"], "command": etag_cmd}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        etag_res["exit_code"], 0,
+        "etag/304 flow failed: stdout={} stderr={}",
+        etag_res["stdout"], etag_res["stderr"]
+    );
+    let first_line = etag_res["stdout"].as_str().unwrap().lines().next().unwrap();
+    assert_eq!(first_line, "200|\"ticket77-v1\"|304|0");
+
+    // #3395: Partial download interrupted at 65,536 bytes resumes with `curl -C -`
+    // via 206 + Content-Range and reconstructs the exact 131,089-byte payload.
+    let resume_cmd = r#"
+set -e
+set +e
+curl --fail -sS -H "Authorization: Bearer $NYXID_GATEWAY_TOKEN" "$NYXID_GATEWAY_URL/s/fixture/attachments/report.bin" -o report.bin
+rc1=$?
+set -e
+size1=$(wc -c < report.bin | tr -d ' ')
+curl -sS -C - -D resume.hdr -H "Authorization: Bearer $NYXID_GATEWAY_TOKEN" "$NYXID_GATEWAY_URL/s/fixture/attachments/report.bin" -o report.bin
+size2=$(wc -c < report.bin | tr -d ' ')
+printf '%s|%s|%s\n' "$rc1" "$size1" "$size2"
+grep -i '^content-range:' resume.hdr
+"#;
+    let resume_res = call(
+        &f.state,
+        &f.chat,
+        "nyx__machine_exec",
+        json!({"machine": node.id, "services": ["fixture"], "command": resume_cmd}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resume_res["exit_code"], 0,
+        "range/206 resume failed: stdout={} stderr={}",
+        resume_res["stdout"], resume_res["stderr"]
+    );
+    let resume_lines: Vec<_> = resume_res["stdout"].as_str().unwrap().lines().collect();
+    assert_eq!(resume_lines[0], "18|65536|131089");
+    assert!(
+        resume_lines[1]
+            .to_ascii_lowercase()
+            .contains("bytes 65536-131088/131089"),
+        "expected Content-Range header, got: {:?}",
+        resume_lines
+    );
+    let downloaded = std::fs::read(peer._root.path().join("report.bin")).unwrap();
+    assert_eq!(downloaded.as_slice(), attachment.as_slice());
+
+    // #3406: 201 Created returns rewritten Location under /s/fixture/... for both
+    // path-absolute and same-service absolute Location headers, and follow-up GET reads it.
+    let loc_cmd = r#"
+set -e
+curl -sS -X POST -D loc1.hdr -o /dev/null -H "Authorization: Bearer $NYXID_GATEWAY_TOKEN" "$NYXID_GATEWAY_URL/s/fixture/tickets"
+loc1=$(awk 'tolower($1)=="location:"{gsub(/\r/,"",$2); print $2}' loc1.hdr)
+body1=$(curl -sS -H "Authorization: Bearer $NYXID_GATEWAY_TOKEN" "$NYXID_GATEWAY_URL$loc1")
+curl -sS -X POST -D loc2.hdr -o /dev/null -H "Authorization: Bearer $NYXID_GATEWAY_TOKEN" "$NYXID_GATEWAY_URL/s/fixture/tickets-abs"
+loc2=$(awk 'tolower($1)=="location:"{gsub(/\r/,"",$2); print $2}' loc2.hdr)
+body2=$(curl -sS -H "Authorization: Bearer $NYXID_GATEWAY_TOKEN" "$NYXID_GATEWAY_URL$loc2")
+printf '%s|%s|%s|%s\n' "$loc1" "$body1" "$loc2" "$body2"
+"#;
+    let loc_res = call(
+        &f.state,
+        &f.chat,
+        "nyx__machine_exec",
+        json!({"machine": node.id, "services": ["fixture"], "command": loc_cmd}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        loc_res["exit_code"], 0,
+        "location/201 flow failed: stdout={} stderr={}",
+        loc_res["stdout"], loc_res["stderr"]
+    );
+    assert_eq!(
+        loc_res["stdout"].as_str().unwrap().trim(),
+        "/s/fixture/tickets/727|QA-727-OPEN|/s/fixture/tickets/728|QA-728-OPEN"
+    );
+
+    server.abort();
+    peer.runtime.shutdown().await;
     f.state.db.drop().await.unwrap();
 }

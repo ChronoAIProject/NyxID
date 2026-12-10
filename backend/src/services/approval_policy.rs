@@ -31,15 +31,30 @@ impl GlobalApprovalMode {
                 "approval_required conflicts with global_approval_mode".to_string(),
             ));
         }
-        Ok(mode.or_else(|| legacy.map(|value| Self::from_stored(Some(value)))))
+        Ok(mode.or_else(|| legacy.map(Self::from_legacy)))
     }
 
-    pub fn from_stored(preference: Option<bool>) -> Self {
-        match preference {
-            Some(true) => Self::All,
-            Some(false) => Self::Off,
-            None => Self::WritesOnly,
+    pub fn from_legacy(approval_required: bool) -> Self {
+        if approval_required {
+            Self::All
+        } else {
+            Self::Off
         }
+    }
+
+    /// Resolve the stored preference. A stored `approval_required` boolean
+    /// always wins, so replicas that only read the boolean agree on All and
+    /// Off. Writes only needs its explicit marker; nothing stored means Off.
+    pub fn from_stored(approval_required: Option<bool>, writes_only: Option<bool>) -> Self {
+        match approval_required {
+            Some(value) => Self::from_legacy(value),
+            None if writes_only == Some(true) => Self::WritesOnly,
+            None => Self::Off,
+        }
+    }
+
+    pub fn of_channel(channel: &crate::models::notification_channel::NotificationChannel) -> Self {
+        Self::from_stored(channel.approval_required, channel.approval_writes_only)
     }
 
     pub fn stored(self) -> Option<bool> {
@@ -520,6 +535,29 @@ pub(crate) fn key_requires_fresh_decision(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn stored_global_mode_defaults_off_and_the_boolean_wins() {
+        use GlobalApprovalMode::*;
+        for (legacy, marker, expected) in [
+            (None, None, Off),
+            (None, Some(false), Off),
+            (None, Some(true), WritesOnly),
+            (Some(true), None, All),
+            (Some(true), Some(true), All),
+            (Some(false), None, Off),
+            (Some(false), Some(true), Off),
+        ] {
+            assert_eq!(
+                GlobalApprovalMode::from_stored(legacy, marker),
+                expected,
+                "{legacy:?} {marker:?}"
+            );
+        }
+        assert_eq!(WritesOnly.stored(), None);
+        assert_eq!(All.stored(), Some(true));
+        assert_eq!(Off.stored(), Some(false));
+    }
     use super::*;
     use chrono::Utc;
 

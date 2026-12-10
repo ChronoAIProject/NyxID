@@ -737,6 +737,8 @@ export function useAssistant(
     );
     if (decisionLock.current)
       throw localizedError("Please wait a moment before deciding again.");
+    if (row?.decision_destination === "originating_owner_chat")
+      throw localizedError("Review this request in your original private chat with NyxBot.");
     if (
       !id ||
       !mounted.current ||

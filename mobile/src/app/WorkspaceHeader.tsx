@@ -262,11 +262,7 @@ export function workspaceHeaderOptions({
     );
   const closeButton = () =>
     onClose ? (
-      <WorkspaceHeaderButton
-        close
-        onPress={onClose}
-        disabled={disabled}
-      />
+      <WorkspaceHeaderButton close onPress={onClose} disabled={disabled} />
     ) : null;
   return {
     headerShown: true,
@@ -559,7 +555,7 @@ export function useWorkspaceBack({
           data.action.source === sheet.sheetKey
         : !active ||
           ["RESET", "NAVIGATE", "REPLACE", "POP_TO"].includes(data.action.type);
-      if (!outerDismiss) {
+      if (active && !outerDismiss) {
         localBack();
         return;
       }

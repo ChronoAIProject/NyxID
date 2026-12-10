@@ -575,4 +575,96 @@ mod tests {
         .expect("file body should succeed");
         let _ = std::fs::remove_file(&tmp);
     }
+
+    #[tokio::test]
+    async fn request_preserves_colons_and_percent_encoded_utf8_paths() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&server)
+            .await;
+
+        let cases = [
+            (
+                false,
+                None,
+                "GET",
+                "/v4/spreadsheets/book/values/A1:E2",
+                "/api/v1/proxy/s/api-google-drive/v4/spreadsheets/book/values/A1:E2",
+                None,
+            ),
+            (
+                false,
+                None,
+                "GET",
+                "/v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8!A1:Q3",
+                "/api/v1/proxy/s/api-google-drive/v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8!A1:Q3",
+                None,
+            ),
+            (
+                false,
+                None,
+                "GET",
+                "/v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B",
+                "/api/v1/proxy/s/api-google-drive/v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B",
+                None,
+            ),
+            (
+                false,
+                None,
+                "GET",
+                "/v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+                "/api/v1/proxy/s/api-google-drive/v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+                None,
+            ),
+            (
+                false,
+                None,
+                "POST",
+                "/v4/spreadsheets/book/values/Sheet1!A1:append?valueInputOption=RAW",
+                "/api/v1/proxy/s/api-google-drive/v4/spreadsheets/book/values/Sheet1!A1:append",
+                Some("valueInputOption=RAW"),
+            ),
+            (
+                false,
+                None,
+                "GET",
+                "/v4/spreadsheets/book/values/费用!A1:E2",
+                "/api/v1/proxy/s/api-google-drive/v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8!A1:E2",
+                None,
+            ),
+            (
+                true,
+                Some("us-123"),
+                "POST",
+                "/v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append?valueInputOption=RAW",
+                "/api/v1/proxy/svc-drive/v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append",
+                Some("valueInputOption=RAW&_nyxid_via=us-123"),
+            ),
+        ];
+
+        for (by_id, via, http_method, input_path, expected_path, expected_query) in cases {
+            let service = if by_id {
+                "svc-drive"
+            } else {
+                "api-google-drive"
+            };
+            run(req(
+                server.uri(),
+                service,
+                input_path,
+                http_method,
+                (http_method == "POST").then_some(r#"{"values":[["row"]]}"#),
+                by_id,
+                via,
+            ))
+            .await
+            .unwrap_or_else(|err| panic!("CLI proxy request failed for {input_path}: {err}"));
+
+            let requests = server.received_requests().await.unwrap();
+            let last = requests.last().unwrap();
+            assert_eq!(last.url.path(), expected_path, "input={input_path}");
+            assert_eq!(last.url.query(), expected_query, "input={input_path}");
+        }
+    }
 }

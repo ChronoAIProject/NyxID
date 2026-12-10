@@ -98,12 +98,6 @@ vi.mock("@/hooks/use-admin-billing", () => ({
   }),
 }));
 
-vi.mock("@/hooks/use-machine-runtime-rates", () => ({
-  useMachineRuntimeRates: () => ({ data: { rates: [] }, isLoading: false, error: null }),
-  useStageMachineRuntimeRate: () => ({ mutate: vi.fn(), isPending: false }),
-  useMachineRuntimeRateAction: () => ({ mutate: vi.fn(), isPending: false }),
-}));
-
 const service: BillingService = {
   id: "svc-1",
   slug: "svc",

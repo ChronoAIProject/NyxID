@@ -27,7 +27,9 @@ use crate::services::assistant_action_receipts::{
     self, OneTimeMaterialAvailability, ReceiptOutcome, fingerprint_canonical, in_progress_conflict,
     normalize_action_request_id,
 };
-use crate::services::device_code_service::{DeviceOnboardInput, onboard_with_id};
+use crate::services::device_code_service::{
+    DeviceOnboardAudit, DeviceOnboardInput, onboard_with_id_and_audit,
+};
 use crate::services::{audit_service, node_pending_credential_service, node_service, org_service};
 
 const NODE_REGISTER_TOKEN_ACTION: &str = "node.register_token";
@@ -455,7 +457,7 @@ pub async fn register_node_token(
             replay_in_progress_registration(&state, &actor, receipt).await
         }
         ReceiptOutcome::Reserved(receipt) => {
-            let created = node_service::create_registration_token_with_id_for_actor(
+            let created = node_service::create_registration_token_with_id_for_actor_with_audit(
                 &state.db,
                 &actor,
                 &owner_user_id,
@@ -463,6 +465,9 @@ pub async fn register_node_token(
                 state.config.node_max_per_user,
                 state.config.node_registration_token_ttl_secs,
                 &receipt.resource_id,
+                Some(node_service::RegistrationTokenAudit::Assistant {
+                    actor: audit_service::AuditActor::from_auth_user(&auth_user),
+                }),
             )
             .await;
             let (_, raw_token, expires_at) = match created {
@@ -475,15 +480,6 @@ pub async fn register_node_token(
                 }
             };
             assistant_action_receipts::mark_completed(&state.db, &receipt).await?;
-            audit_service::log_for_user(
-                state.db.clone(),
-                &auth_user,
-                "assistant_node_registration_token_created",
-                Some(serde_json::json!({
-                    "node_id": &receipt.resource_id,
-                    "owner_user_id": &owner_user_id,
-                })),
-            );
             let mut response = node_response(&receipt, false);
             response.registration_token = Some(raw_token);
             response.expires_at = Some(expires_at.to_rfc3339());
@@ -504,10 +500,8 @@ async fn guard_rotation_receipt(
     action_request_id: &str,
     fingerprint: &str,
 ) -> AppResult<()> {
-    if let Err(error) = crate::services::remote_machine_service::guard_legacy_node_mutation(
-        &state.db, node_id, "rotate",
-    )
-    .await
+    if let Err(error) =
+        node_service::guard_retired_hosted_node_mutation(&state.db, node_id, "rotate").await
     {
         if managed_rotation_denied(&error) {
             // Clean up only this caller's matching historical pending action.
@@ -573,10 +567,13 @@ pub async fn rotate_node_token(
                 .resource_access_revision
                 .is_some_and(|revision| current.access_revision > revision);
             if committed {
-                state
+                if let Err(error) = state
                     .node_dispatch
                     .disconnect(&node_id, 4002, "node credentials rotated")
-                    .await?;
+                    .await
+                {
+                    tracing::warn!(node_id = %node_id, %error, "failed to close rotated node connection during replay");
+                }
                 assistant_action_receipts::mark_completed(&state.db, &receipt).await?;
                 return Ok(Json(node_material_replay_response(&receipt)));
             }
@@ -584,38 +581,47 @@ pub async fn rotate_node_token(
         }
         ReceiptOutcome::Reserved(receipt) => receipt,
     };
-    let (raw_token, signing_secret) =
-        match node_service::rotate_auth_token(&state.db, &state.encryption_keys, &actor, &node_id)
-            .await
-        {
-            Ok(material) => material,
-            Err(error) => {
-                if managed_rotation_denied(&error) {
-                    release_pending_receipt(&state, &receipt).await;
-                }
-                return Err(error);
+    let (raw_token, signing_secret) = match node_service::rotate_auth_token_with_audit(
+        &state.db,
+        &state.encryption_keys,
+        &actor,
+        &node_id,
+        Some(node_service::RotateNodeTokenAudit::Assistant {
+            actor: audit_service::AuditActor::from_auth_user(&auth_user),
+        }),
+    )
+    .await
+    {
+        Ok(material) => material,
+        Err(error) => {
+            if managed_rotation_denied(&error) {
+                release_pending_receipt(&state, &receipt).await;
             }
-        };
-    if state
+            return Err(error);
+        }
+    };
+    match state
         .node_dispatch
         .disconnect(&node_id, 4002, "node credentials rotated")
-        .await?
-        && let Err(error) = node_service::set_node_status(
-            &state.db,
-            &node_id,
-            crate::models::node::NodeStatus::Offline,
-        )
         .await
     {
-        tracing::warn!(node_id = %node_id, error = %error, "failed to persist rotated node disconnect status");
+        Ok(true) => {
+            if let Err(error) = node_service::set_node_status(
+                &state.db,
+                &node_id,
+                crate::models::node::NodeStatus::Offline,
+            )
+            .await
+            {
+                tracing::warn!(node_id = %node_id, error = %error, "failed to persist rotated node disconnect status");
+            }
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(node_id = %node_id, %error, "failed to close rotated node connection");
+        }
     }
     assistant_action_receipts::mark_completed(&state.db, &receipt).await?;
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "assistant_node_token_rotated",
-        Some(serde_json::json!({ "node_id": &node_id })),
-    );
     let mut response = node_response(&receipt, false);
     response.auth_token = Some(raw_token);
     response.signing_secret = Some(signing_secret);
@@ -682,11 +688,14 @@ pub async fn delete_node(
         release_pending_receipt(&state, &receipt).await;
         return Err(error);
     }
-    if let Err(error) = node_service::delete_node_with_expected_state_version(
+    if let Err(error) = node_service::delete_node_with_expected_state_version_and_audit(
         &state.db,
         &actor,
         &node_id,
         Some(expected_state_version),
+        Some(node_service::DeleteNodeAudit::Assistant {
+            actor: audit_service::AuditActor::from_auth_user(&auth_user),
+        }),
     )
     .await
     {
@@ -703,12 +712,6 @@ pub async fn delete_node(
         tracing::warn!(node_id = %node_id, %error, "Failed to close deleted node connection");
     }
     assistant_action_receipts::mark_completed(&state.db, &receipt).await?;
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "assistant_node_deleted",
-        Some(serde_json::json!({ "node_id": &node_id })),
-    );
     Ok(Json(node_response(&receipt, false)))
 }
 
@@ -782,7 +785,7 @@ pub async fn transfer_node(
         release_pending_receipt(&state, &receipt).await;
         return Err(error);
     }
-    let transfer = node_service::transfer_node_owner_with_expected_state_version(
+    let transfer = node_service::transfer_node_owner_with_expected_state_version_and_audit(
         &state.db,
         &state.encryption_keys,
         &actor,
@@ -790,6 +793,9 @@ pub async fn transfer_node(
         &new_owner_user_id,
         state.config.node_max_per_user,
         Some(expected_state_version),
+        Some(node_service::TransferNodeAudit::Assistant {
+            actor: audit_service::AuditActor::from_auth_user(&auth_user),
+        }),
     )
     .await;
     if let Err(error) = transfer {
@@ -799,15 +805,6 @@ pub async fn transfer_node(
         return Err(error);
     }
     assistant_action_receipts::mark_completed(&state.db, &receipt).await?;
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "assistant_node_transferred",
-        Some(serde_json::json!({
-            "node_id": &node_id,
-            "new_owner_user_id": &new_owner_user_id,
-        })),
-    );
     Ok(Json(node_response(&receipt, false)))
 }
 
@@ -859,31 +856,35 @@ async fn create_pending_credential_effect(
             replay_in_progress_pending(&state, &actor, &node_id, receipt).await
         }
         ReceiptOutcome::Reserved(receipt) => {
-            let created = node_pending_credential_service::create_pending_credential_with_id(
-                &state.db,
-                &actor,
-                &node_id,
-                &receipt.resource_id,
-                node_pending_credential_service::CreatePendingCredentialInput {
-                    service_slug,
-                    injection_method: body.injection_method,
-                    field_name,
-                    target_url,
-                    label,
-                    ttl_secs: state.config.node_pending_credential_ttl_secs,
-                    remote_crypto: true,
-                },
-            )
-            .await;
-            let pending = match created {
-                Ok(pending) => pending,
-                Err(error) => {
-                    if !matches!(error, AppError::DatabaseError(_)) {
-                        release_pending_receipt(&state, &receipt).await;
-                    }
-                    return Err(error);
+            let created =
+                node_pending_credential_service::create_pending_credential_with_id_and_audit(
+                    &state.db,
+                    &actor,
+                    &node_id,
+                    &receipt.resource_id,
+                    node_pending_credential_service::CreatePendingCredentialInput {
+                        service_slug,
+                        injection_method: body.injection_method,
+                        field_name,
+                        target_url,
+                        label,
+                        ttl_secs: state.config.node_pending_credential_ttl_secs,
+                        remote_crypto: true,
+                    },
+                    Some(
+                        node_pending_credential_service::CreatePendingCredentialAudit::Assistant {
+                            actor: audit_service::AuditActor::from_auth_user(&auth_user),
+                            action,
+                        },
+                    ),
+                )
+                .await;
+            if let Err(error) = created {
+                if !matches!(error, AppError::DatabaseError(_)) {
+                    release_pending_receipt(&state, &receipt).await;
                 }
-            };
+                return Err(error);
+            }
             assistant_action_receipts::mark_completed(&state.db, &receipt).await?;
             if let Err(error) = state
                 .node_dispatch
@@ -892,16 +893,6 @@ async fn create_pending_credential_effect(
             {
                 tracing::warn!(node_id = %node_id, error = %error, "failed to notify node about assistant credential push");
             }
-            audit_service::log_for_user(
-                state.db.clone(),
-                &auth_user,
-                "assistant_node_credential_push_created",
-                Some(serde_json::json!({
-                    "node_id": &pending.node_id,
-                    "pending_credential_id": &pending.id,
-                    "action": action,
-                })),
-            );
             Ok(Json(pending_response(&receipt, false)))
         }
     }
@@ -982,11 +973,16 @@ pub async fn cancel_pending_credential(
         }
         ReceiptOutcome::Reserved(receipt) => receipt,
     };
-    let cancelled = node_pending_credential_service::cancel_pending_credential(
+    let cancelled = node_pending_credential_service::cancel_pending_credential_with_audit(
         &state.db,
         &actor,
         &node_id,
         &pending_credential_id,
+        Some(
+            node_pending_credential_service::CancelPendingCredentialAudit::Assistant {
+                actor: audit_service::AuditActor::from_auth_user(&auth_user),
+            },
+        ),
     )
     .await;
     if let Err(error) = cancelled {
@@ -996,15 +992,6 @@ pub async fn cancel_pending_credential(
         return Err(error);
     }
     assistant_action_receipts::mark_completed(&state.db, &receipt).await?;
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "assistant_pending_credential_cancelled",
-        Some(serde_json::json!({
-            "node_id": &node_id,
-            "pending_credential_id": &pending_credential_id,
-        })),
-    );
     Ok(Json(pending_response(&receipt, false)))
 }
 
@@ -1062,7 +1049,7 @@ pub async fn onboard_device(
         }
         ReceiptOutcome::Reserved(receipt) => receipt,
     };
-    let created = onboard_with_id(
+    let created = onboard_with_id_and_audit(
         &state.db,
         &actor,
         &receipt.resource_id,
@@ -1073,6 +1060,9 @@ pub async fn onboard_device(
             allow_auto_connected_services,
             base_url: state.config.base_url.clone(),
         },
+        Some(DeviceOnboardAudit::Assistant {
+            actor: audit_service::AuditActor::from_auth_user(&auth_user),
+        }),
     )
     .await;
     let onboarded = match created {
@@ -1085,15 +1075,6 @@ pub async fn onboard_device(
         }
     };
     assistant_action_receipts::mark_completed(&state.db, &receipt).await?;
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "assistant_device_onboard_created",
-        Some(serde_json::json!({
-            "device_id": &receipt.resource_id,
-            "owner_user_id": &owner_user_id,
-        })),
-    );
     let mut response = device_response(&receipt, false);
     response.qr_payload = Some(onboarded.qr_payload);
     response.expires_at = Some(onboarded.expires_at.to_rfc3339());
@@ -1468,19 +1449,13 @@ mod tests {
             .insert_one(&node)
             .await
             .unwrap();
-        db.collection::<mongodb::bson::Document>(NODES).update_one(doc! {"_id":node_id}, doc! {"$set":{"metadata.provisioning_source":"remote_machine","access_revision":1_i64}}).await.unwrap();
-        let managed = crate::services::remote_machine_service::CreateMachineInput::fixed(
-            &owner,
-            true,
-            "test-image",
-        )
-        .preview(node_id, Utc::now());
-        db.collection::<crate::models::remote_machine::ManagedMachine>(
-            crate::models::remote_machine::COLLECTION_NAME,
-        )
-        .insert_one(managed)
-        .await
-        .unwrap();
+        db.collection::<mongodb::bson::Document>(NODES)
+            .update_one(
+                doc! {"_id":node_id},
+                doc! {"$set":{"metadata.provisioning_source":"remote_machine","access_revision":1_i64}},
+            )
+            .await
+            .unwrap();
         let state = test_app_state(db.clone());
         let token = access_token(&state, &owner);
         let body = json!({"actionRequestId":"managed-rotate", "nodeId":node_id});
@@ -1521,26 +1496,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let material =
-            node_service::prepare_managed_credentials(&state.encryption_keys, node_id, &owner)
-                .await
-                .unwrap();
-        let mut session = db.client().start_session().await.unwrap();
-        session.start_transaction().await.unwrap();
-        node_service::activate_managed_credentials(
-            &db,
-            &mut session,
-            node_id,
-            &owner,
-            &crate::crypto::token::hash_token(&material.auth_token),
-            &crate::crypto::token::hash_token(&material.signing_secret),
-            &material.signing_secret_encrypted,
-            material.signing_secret_context_version,
-            Utc::now(),
-        )
-        .await
-        .unwrap();
-        session.commit_transaction().await.unwrap();
+        db.collection::<mongodb::bson::Document>(NODES)
+            .update_one(
+                doc! {"_id":node_id},
+                doc! {"$inc":{"access_revision":1_i64}},
+            )
+            .await
+            .unwrap();
         let connection = Uuid::new_v4().to_string();
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
         let (_, close) =

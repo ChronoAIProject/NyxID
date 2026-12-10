@@ -295,7 +295,9 @@ async fn model_approval_pipeline_order(
         .await
         .unwrap();
     state.db.collection::<mongodb::bson::Document>("notification_channels").update_one(doc!{"_id":channel.id},
-        doc!{"$set":{"approval_timeout_secs":300,"approval_required":if policy=="all" {bson::Bson::Boolean(true)} else {bson::Bson::Null}}}).await.unwrap();
+        doc!{"$set":{"approval_timeout_secs":300,"approval_required":if policy=="all" {bson::Bson::Boolean(true)} else {bson::Bson::Null},
+            // The write and default policies cover an explicit Writes only choice.
+            "approval_writes_only":matches!(policy,"write"|"write_full"|"manual_default"|"default")}}).await.unwrap();
     if matches!(policy, "explicit" | "deny" | "org") {
         state.db.collection::<mongodb::bson::Document>("service_approval_configs").insert_one(doc!{
             "_id":Uuid::new_v4().to_string(),"user_id":if policy=="org" {org.as_str()} else {OWNER},"service_id":&model.id,"service_name":"Test model",

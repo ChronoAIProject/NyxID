@@ -96,10 +96,6 @@ impl OverrideTargetKey {
                 format!("service:{service_id}:pk:{slot}")
             }
             Self::CmaSandboxCard { .. } => "cma:sandbox_card".into(),
-            Self::RemoteMachineProfile { profile_version } if segment(profile_version) => {
-                format!("machine:{profile_version}")
-            }
-            _ => return Err(OverrideError::InvalidTarget),
         })
     }
     pub fn supports_target_all_components(&self) -> bool {
@@ -121,7 +117,6 @@ impl OverrideTargetKey {
                 LegacySlotKind::Component(m) => m.as_str().into(),
                 LegacySlotKind::Operation(op) => op.clone(),
             }),
-            Self::RemoteMachineProfile { .. } => Some("machine_running_seconds".into()),
         }
     }
     pub fn coverage_key(&self) -> Result<String, OverrideError> {
@@ -776,9 +771,6 @@ pub fn scoped_override_metric_code(
                 CmaSandboxMetric::DiskGibSeconds => BillingMetric::SandboxDiskGibSeconds,
             };
             format!("cma_{}_v{revision}_ov_{ov_tag}", metric.as_str())
-        }
-        OverrideTargetKey::RemoteMachineProfile { .. } => {
-            format!("remote_machine_running_seconds_ov_{ov_tag}")
         }
         _ => return Err(OverrideError::InvalidCode),
     };

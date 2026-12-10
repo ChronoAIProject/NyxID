@@ -1,4 +1,11 @@
 import Foundation
+import Darwin
+
+func peakProcessResidentBytes() -> Int? {
+  var usage = rusage()
+  guard getrusage(RUSAGE_SELF, &usage) == 0, usage.ru_maxrss > 0 else { return nil }
+  return Int(usage.ru_maxrss) // Darwin reports bytes.
+}
 
 /// Fixed-memory, 1ms histogram. No per-frame array growth or content collection.
 final class FrameHistogram {
@@ -32,7 +39,9 @@ final class FrameHistogram {
     guard count >= 2, (1...15000).contains(now - started) else { return nil }
     var result: [String: Any] = ["duration_ms": now - started, "sample_count": count,
       "interval_p50_ms": percentile(0.5), "interval_p95_ms": percentile(0.95),
-      "interval_max_ms": maximum, "over_budget_count": overBudget]
+      "interval_max_ms": maximum, "over_budget_count": overBudget,
+      // Milliseconds are rounded up, so bins 701... include every interval strictly over 700 ms.
+      "long_display_link_interval_count": bins[701...].reduce(0, +)]
     if callbackCount > 0 {
       result["observed_fps"] = Double(callbackCount) * 1000 / (now - started)
       result["frame_count"] = callbackCount

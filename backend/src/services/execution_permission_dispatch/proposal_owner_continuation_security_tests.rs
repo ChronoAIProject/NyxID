@@ -568,6 +568,10 @@ impl NyxAgentEgress for WaitForIndependentReview {
 // remain evidence only, including a queued sibling that could otherwise dispatch.
 #[tokio::test]
 async fn owner_permission_resume_partial_batch_crash_reconciles_success_without_expanding_wake() {
+    partial_batch_crash_with_durable_witness().await;
+}
+
+async fn partial_batch_crash_with_durable_witness() {
     for sibling in [
         "denied",
         "waiting",
@@ -679,10 +683,14 @@ async fn owner_permission_resume_partial_batch_crash_reconciles_success_without_
                 (e.id == format!("execution-decision:{}", success.id)) == (sibling == "waiting")
             });
         let mut credential = load_credential(&f, &resumed).await;
-        let interrupted = proposals::continuation::FAIL_AFTER_RECEIPT
+        let interruptions = Arc::new(Mutex::new(Vec::new()));
+        let interrupted = proposals::continuation::RECEIPT_INTERRUPTION
             .scope(
-                true,
-                execute_using_egress(&f, &resumed, &mut credential, &egress),
+                interruptions.clone(),
+                proposals::continuation::FAIL_AFTER_RECEIPT.scope(
+                    true,
+                    execute_using_egress(&f, &resumed, &mut credential, &egress),
+                ),
             )
             .await;
         if interrupted.is_ok() {
@@ -711,6 +719,33 @@ async fn owner_permission_resume_partial_batch_crash_reconciles_success_without_
         let receipt = proposals::proposal(&committed).unwrap();
         assert_eq!(receipt.state, "completed");
         assert_eq!(committed.activity_outcome.as_deref(), Some("completed"));
+        let witness = interruptions.lock().unwrap().clone();
+        assert_eq!(
+            witness.len(),
+            1,
+            "{sibling}: exactly one real durable success interrupts"
+        );
+        assert_eq!(witness[0].request_id, success.id);
+        assert_ne!(witness[0].request_id, other.id);
+        assert_eq!(
+            Some(witness[0].claim_id.as_str()),
+            receipt.claim_id.as_deref()
+        );
+        assert_eq!(
+            Some(witness[0].turn_id.as_str()),
+            receipt.resume_turn_id.as_deref()
+        );
+        assert!(
+            resumed
+                .active_turn
+                .as_ref()
+                .unwrap()
+                .events
+                .iter()
+                .any(|event| event.kind == "permission_decided"
+                    && event.id == format!("execution-decision:{}", witness[0].request_id))
+        );
+
         let attempts = f.server.received_requests().await.unwrap();
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].method.as_str(), "PUT");
@@ -799,7 +834,17 @@ async fn owner_permission_resume_partial_batch_crash_reconciles_success_without_
             .unwrap();
         let recovered = event_turn(&f, &row).await;
         assert_eq!(recovered.active_turn.as_ref().unwrap().events.len(), 1);
-        run(&f, &recovered).await;
+        proposals::continuation::RECEIPT_INTERRUPTION
+            .scope(
+                interruptions.clone(),
+                proposals::continuation::FAIL_AFTER_RECEIPT.scope(true, run(&f, &recovered)),
+            )
+            .await;
+        assert_eq!(
+            *interruptions.lock().unwrap(),
+            witness,
+            "{sibling}: receipt replay cannot cross a fresh-success interruption or resend"
+        );
         let messages = engine::messages(&f.state.db, &f.owner, &row.id, 20, None)
             .await
             .unwrap();
@@ -1628,3 +1673,10 @@ async fn owner_permission_resume_optional_evidence_readiness_failure_keeps_ordin
 
 #[path = "proposal_owner_continuation_recovery_tests.rs"]
 mod recovery_cases;
+
+#[tokio::test]
+async fn owner_permission_resume_partial_batch_crash_never_releases_or_expands_wake() {
+    partial_batch_crash_with_durable_witness().await;
+}
+
+// Astra 5: an HTTP 202 body is readable acceptance, never provider completion.

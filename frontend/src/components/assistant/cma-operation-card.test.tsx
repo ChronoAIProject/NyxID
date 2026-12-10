@@ -1,3 +1,4 @@
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { ReactNode } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
@@ -490,7 +491,7 @@ describe("CMA submission card", () => {
     render(<CmaOperationCard operation={operation} />);
     fireEvent.click(screen.getByRole("button", { name: "Submission details" }));
     const checked = screen.getByText(
-      new Date(operation.checked_at!).toLocaleString(),
+      new Date(operation.checked_at!).toLocaleString(getFormattingLocale()),
     );
     expect(checked).toBeVisible();
     expect(checked).toHaveAttribute("datetime", operation.checked_at);

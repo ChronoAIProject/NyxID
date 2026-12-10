@@ -21,7 +21,10 @@ function fixture() {
       now=next[1].at;timers.delete(next[0]);next[1].run();await Promise.resolve();}
     now=end;await Promise.resolve();
   };
-  const connected=()=>sockets.at(-1)?.onmessage?.({data:JSON.stringify({type:'connected',session_id:SESSION,controller:'agent'})});
+  const connected=(draw=true)=>{
+    sockets.at(-1)?.onmessage?.({data:JSON.stringify({type:'connected',session_id:SESSION,controller:'agent'})});
+    if (draw) viewer.frameDrawn();
+  };
   return {viewer,sockets,states,timers,advance,connected,clearCount:()=>clears,invalidations:()=>invalidations,revoke:()=>{current=false;}};
 }
 test('before explicit control only refresh_frame is sent, at most once per second', async()=>{
@@ -35,7 +38,7 @@ test('before explicit control only refresh_frame is sent, at most once per secon
 });
 test('idle pixels stay live with state heartbeats; missing state hits deadline', async()=>{
   const f=fixture();f.viewer.start();await f.advance(0);f.connected();
-  for(let i=0;i<6;i++){await f.advance(10_000);f.sockets.at(-1)?.onmessage?.({data:'{"type":"state","controller":"owner"}'});}
+  for(let i=0;i<6;i++){await f.advance(10_000);f.sockets.at(-1)?.onmessage?.({data:'{"type":"state","controller":"owner","controls":false}'});}
   assert.equal(f.sockets.length,1);assert.equal(f.states.at(-1)?.phase,'attention');
   await f.advance(30_000);assert.equal(f.sockets[0]?.closed,true);assert.equal(f.states.at(-1)?.phase,'reconnecting');
   f.viewer.stop();
@@ -159,5 +162,110 @@ test('input transport failure reconnects without replaying text or control', asy
   await f.advance(1000); f.connected(); ack(f);
   assert.deepEqual(f.sockets.at(-1)?.sent, []);
   assert.equal(f.viewer.input(text), false, 'a new connection requires a fresh human takeover');
+  f.viewer.stop();
+});
+
+test('offline pauses recovery without spending attempts and online starts one fresh viewer', async () => {
+  const f = fixture();
+  f.viewer.start(); await f.advance(0); f.connected();
+  f.viewer.takeControl(); ack(f); assert.equal(f.viewer.input(click), true);
+  const old = f.sockets[0]!;
+  const staleMessage = old.onmessage;
+  old.onclose?.({ code: 1006 });
+  f.viewer.setOnline(false);
+  await f.advance(60_000);
+  assert.equal(f.states.at(-1)?.phase, 'waiting-network');
+  assert.equal(f.sockets.length, 1);
+  f.viewer.setOnline(true);
+  f.viewer.setOnline(true);
+  await f.advance(0);
+  assert.equal(f.sockets.length, 2);
+  staleMessage?.({ data: JSON.stringify({type: 'connected', session_id: SESSION}) });
+  assert.equal(f.viewer.frameDrawn(), false);
+  f.connected(false);
+  f.viewer.takeControl();
+  assert.deepEqual(f.sockets[1]?.sent, []);
+  f.viewer.frameDrawn(); ack(f);
+  assert.equal(f.viewer.input(click), false);
+  f.viewer.takeControl();
+  assert.equal(f.viewer.input(click), false);
+  ack(f);
+  assert.equal(f.viewer.input(click), true);
+  assert.equal(f.sockets.flatMap(ws => ws.sent.filter(value => value instanceof ArrayBuffer)).length, 2);
+  f.viewer.stop();
+});
+
+test('an ambiguous recovery handshake spends budget, a stable draw restores it, and refusal ends it', async () => {
+  const f = fixture();
+  f.viewer.start(); await f.advance(0); f.connected();
+  f.sockets[0]?.onclose?.({ code: 1006 });
+  await f.advance(1000);
+  f.sockets[1]?.onerror?.();
+  f.sockets[1]?.onclose?.({ code: 1006 });
+  await f.advance(1999); assert.equal(f.sockets.length, 2);
+  await f.advance(1); assert.equal(f.sockets.length, 3);
+  f.connected();
+  for (let i = 0; i < 3; i++) { await f.advance(10_000); ack(f, false); }
+  f.sockets[2]?.onclose?.({ code: 1006 });
+  await f.advance(1000); assert.equal(f.sockets.length, 4);
+  f.sockets[3]?.onerror?.();
+  f.sockets[3]?.onclose?.({ code: 1006, reason: "Expected HTTP 101 response but was '403 Forbidden'" });
+  await f.advance(60_000);
+  assert.equal(f.sockets.length, 4);
+  assert.equal(f.states.at(-1)?.phase, 'unavailable');
+  assert.match(f.states.at(-1)?.label ?? '', /403 Forbidden/);
+  f.viewer.stop();
+});
+
+test('missing first draw requests a full frame on the live socket, then reconnects', async () => {
+  const f = fixture();
+  f.viewer.start(); await f.advance(0); f.connected(false);
+  await f.advance(10_000); ack(f, false);
+  await f.advance(2000);
+  assert.equal(f.sockets.length, 1);
+  assert.deepEqual(f.sockets[0]?.sent, ['{"type":"refresh_frame"}']);
+  await f.advance(8000); ack(f, false);
+  await f.advance(4000);
+  assert.equal(f.sockets[0]?.closed, true);
+  assert.equal(f.states.at(-1)?.phase, 'reconnecting');
+  await f.advance(1000); f.connected();
+  for (let i = 0; i < 6; i++) { await f.advance(10_000); ack(f, false); }
+  assert.equal(f.sockets.length, 2);
+  assert.equal(f.sockets[1]?.closed, false);
+  f.viewer.stop();
+});
+
+test('stopping during offline wait cannot start another connection on a late network event', async () => {
+  const f = fixture();
+  f.viewer.start(); await f.advance(0); f.connected();
+  f.viewer.setOnline(false);
+  f.viewer.stop();
+  f.viewer.setOnline(true);
+  await f.advance(60_000);
+  assert.equal(f.sockets.length, 1);
+  assert.equal(f.timers.size, 0);
+});
+
+test('socket opening, confirmed node loss, local offline, and an unknown close have distinct states', async () => {
+  const f = fixture();
+  f.viewer.start(); await f.advance(0);
+  f.sockets[0]?.onopen?.();
+  assert.equal(f.states.at(-1)?.label, 'Connecting to the desktop…');
+  f.connected(false);
+  assert.equal(f.states.at(-1)?.label, 'Waiting for the desktop image…');
+  assert.equal(f.viewer.input(click), false);
+  f.viewer.frameDrawn();
+  assert.equal(f.states.at(-1)?.phase, 'watching');
+  f.sockets[0]?.onmessage?.({ data: '{"type":"error","code":"node_offline"}' });
+  assert.equal(f.states.at(-1)?.label, 'Remote machine is offline.');
+  f.viewer.setOnline(false); await f.advance(60_000);
+  assert.equal(f.states.at(-1)?.label, 'Waiting for network…');
+  assert.equal(f.sockets.length, 1);
+  f.viewer.setOnline(true); await f.advance(0);
+  f.sockets[1]?.onclose?.({ code: 1006 });
+  assert.equal(f.states.at(-1)?.label, 'Desktop connection interrupted.');
+  await f.advance(2000);
+  f.sockets[2]?.onclose?.({ code: 1013, reason: 'node_offline' });
+  assert.equal(f.states.at(-1)?.label, 'Remote machine is offline.');
   f.viewer.stop();
 });

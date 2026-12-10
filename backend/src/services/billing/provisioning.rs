@@ -1815,13 +1815,9 @@ mod tests {
         }
     }
 
-    #[allow(
-        deprecated,
-        reason = "fetch_update supports the pinned Rust 1.98.1 CI toolchain"
-    )]
     fn take_failure(remaining: &AtomicUsize) -> bool {
         remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
                 value.checked_sub(1)
             })
             .is_ok()

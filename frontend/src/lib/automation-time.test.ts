@@ -1,3 +1,4 @@
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import { describe, expect, it } from "vitest";
 import {
   automationInstant,
@@ -15,7 +16,7 @@ describe("automation calendar input", () => {
       "2026-10-01T08:30",
     );
     expect(formatAutomationTime("2026-10-01T00:30:00Z", "Asia/Singapore")).toBe(
-      new Intl.DateTimeFormat(undefined, {
+      new Intl.DateTimeFormat(getFormattingLocale(), {
         timeZone: "Asia/Singapore",
         dateStyle: "medium",
         timeStyle: "short",

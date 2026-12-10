@@ -207,7 +207,7 @@ for producers, coalescing, card resolution, retention, push and rollout.
 
 ## 8. Permission requests (specialist → NyxBot)
 
-NyxBot is involved in a specialist turn only when the turn's admission snapshot says so: `ActiveTurn.report_to` names the exact NyxBot thread that assigned the work (`origin: orchestrator`, or an `event` turn whose drained events are all bound to that same target), or `ActiveTurn.with_nyxbot` is set because the turn runs in a personal group whose current members include the owner's NyxBot. Everything else (a direct chat in the app or on a channel, a voice turn, a trigger run, a retry, a card continuation, an org group, any ambiguous, unbound or legacy event) is not involved, and ambiguity always resolves to "not involved". Non-involved specialist work never creates an access request, NyxBot event, message, outbox entry or card: an ungranted call returns a neutral, human-addressed `missing_access` result naming the scope and target, stating that no request was created and linking the agent's details (`AssistantPage::AgentDetails { agent, tab }`: `/assistant?agent=<id>&details=grants`, or `&details=skills` for skills), records audit metadata, and the specialist continues without the access. The rest of this section applies to involved work only.
+NyxBot is involved in a specialist turn only when the turn's admission snapshot says so: `ActiveTurn.report_to` names the exact NyxBot thread that assigned the work (`origin: orchestrator`, an `event` turn whose drained events are all bound to that same target, or the assigned action-card continuation described below), or `ActiveTurn.with_nyxbot` is set because the turn runs in a personal group whose current members include the owner's NyxBot. Everything else (a direct chat in the app or on a channel, a voice turn, a trigger run, a retry, an unassigned or superseded card continuation, an org group, any ambiguous, unbound or legacy event) is not involved, and ambiguity always resolves to "not involved". Non-involved specialist work never creates an access request, NyxBot event, message, outbox entry or card: an ungranted call returns a neutral, human-addressed `missing_access` result naming the scope and target, stating that no request was created and linking the agent's details (`AssistantPage::AgentDetails { agent, tab }`: `/assistant?agent=<id>&details=grants`, or `&details=skills` for skills), records audit metadata, and the specialist continues without the access. The rest of this section applies to involved work only.
 
 By default (`specialist_access_requests: denied`), an involved specialist's ungranted service or account call returns `access_request_denied`, records requester/target/scope/decision audit metadata, creates no acknowledgement and notifies the exact `report_to` thread for assigned work, or NyxBot's home thread for a personal group NyxBot is still in (membership is rechecked). The owner may opt into `routed_to_nyxbot`; only then does this section's acknowledgement flow apply: the call creates an acknowledgement with `decider: orchestrator`, the turn's `routing` (`assigned { report_to }` or `group_with_nyxbot { group_id }`, stored on the card at creation) and a bounded excerpt of the message that started the work.
 NyxID queues a `permission_requested` event on the card's `assigned` thread (a
@@ -245,6 +245,174 @@ never tell the owner to click an invisible or terminal Allow/Deny card. Proxy
 approvals link to `/assistant/approvals`, not to a specialist's owner-action
 card. See the engine's Acknowledgements section for history and expiry behavior.
 
+### Personal supervisor ledger-write review (#2605)
+
+The verified originating owner's private chat with their personal NyxBot can
+review one connected `bitable_record_update` during work assigned to their own
+personal specialist. Delegation confirmation and ledger-write approval are two
+separate decisions. The specialist keeps its grants, operation limits and action
+confirmations. Organization, shared, guest, group, automation and unverified or
+forwarded sources cannot acquire this decision path. A private-chat label or
+`report_to` alone never supplies decision authority.
+
+Admission captures the exact authenticated source event, owner, NyxBot thread,
+key and assigning turn. The connected write binds its specialist agent, key,
+turn, request occurrence, exact connection and authority, method, destination
+and prepared body. Unmarked work uses PerRequest approval, including the implicit
+default used with Writes only. Marked assigned writes retain the independent DM
+decision under required personal PerRequest and Grant policies, including when
+execution permission covers the personal-service layer or the specialist uses
+Full access. A permission gap retains its web-only proposal and durable assigning
+source; after that web decision, the exact retained operation requires its own
+original-DM decision before dispatch. The DM request is always one PerRequest
+occurrence and creates no ordinary or reusable grant. Ordinary Grant policies
+outside this marked assigned family keep their review route.
+The [execution-permission contract](../EXECUTION_PERMISSIONS.md#verified-owner-channel-proposals-v4)
+specifies retained-source compatibility and dispatcher deployment requirements.
+
+Both unmarked v1 and marked v2 owner-chat bindings require durable activation
+and live fleet support for `permissions:execution-supervisor-write-v5`. An
+unready unmarked request retains the ordinary PerRequest inbox route; readiness
+lookup errors fail closed. Marked requests fail closed when readiness is absent.
+Every delivery, confirmation, DM decision and final dispatch rechecks readiness,
+including existing v1 rows during rollback. Ordinary decision writers atomically
+require `supervisor_write: null` as well as `execution_proposal: null`. Disable
+marked admission and drain pending owner-chat reviews with upgraded binaries
+before rolling back any decision writer. See
+[security rollout readiness](../SECURITY_ROLLOUT_READINESS.md).
+
+The closed adapter accepts the published Feishu/Lark Bitable single-record PUT
+with no query or caller-selected headers and a complete, bounded `fields` map of
+safe scalar values. The review identifies the connection, Base, table and record,
+shows every proposed field value as quoted data, states that current values have
+not been verified, and asks for a fresh read after writing. Nested, oversized,
+credential-shaped or otherwise unsafe inputs keep the existing review route;
+raw arguments and credentials never enter the chat review. The confirmation
+code appears only after the complete review. There is no truncated review.
+
+Owner-visible approval lists, details and linked thread history retain these
+requests with the optional public `decision_destination: originating_owner_chat`
+marker. The marker contains no code, chat identity or private binding data.
+For live pending requests, web, mobile and Watch surfaces show an instruction to
+review in the original private NyxBot chat in place of decision controls.
+A mounted Approval History page schedules a render at the earliest pending
+owner-chat deadline; both compact and table layouts show Expired at that deadline
+and remove the live DM instruction. This display transition does not mutate the
+server's pending-list filter or counts. Expired and terminal requests retain their
+factual status. Generic review paths remain
+history navigation for older readers; they do not authorize a web decision.
+The ordinary web/mobile decision endpoint refuses both Allow and Deny for a
+bound request. Standard approvals and execution-proposal review paths keep
+their existing decision semantics.
+
+HTTP eligibility uses the same catalog and connection default-header layers as
+egress. Admitted custom caller headers, duplicate media headers, and effective
+media types other than JSON keep the ordinary approval route. JSON content type
+accepts only an optional UTF-8 charset; an explicit Accept header must request
+JSON. A correlation ID generated by the HTTP entry handler is exempt only when
+internal provenance and the single effective egress value match exactly;
+caller-supplied correlation IDs keep the ordinary route. Numeric tokens whose
+decimal value would change during parsing also keep the ordinary route, so the
+review never displays a rounded ledger amount.
+
+For marked assigned writes, the operation family and verified assignment select
+the independent DM requirement before safe review preparation or execution
+coverage or a legacy transport return. The underlying policy decision uses the
+same authority snapshot as classification and final egress, so a policy change
+cannot establish a new baseline after source selection. Unsafe bodies, headers,
+identifiers or correlation provenance refuse that operation; they cannot drop the
+requirement or select a web fallback. Diagnostic and unsupported streaming calls
+refuse before authoring. An explicitly AutoAllow service keeps ordinary and
+covered execution; an independent gap on this assigned operation refuses before
+creating an unbound retained proposal. A classified optional policy also refuses
+an early legacy return that lacks the real final-send protection; its supported
+ordinary path retains that protection. The verified assignment is identified
+before transport eligibility. Missing, null and legacy empty-string node IDs
+select direct transport; malformed values refuse. A nonempty node pin for that
+assignment refuses before authoring or dispatch; unrelated node operations
+retain their ordinary approval and routing rules. Historical retained rows without an
+authenticated assigning source never infer consent.
+The ordinary fallback described above applies only outside this marked bound.
+
+The bot connectors' published paths include `/open-apis`; OAuth connectors'
+paths start at `/bitable`. The adapter preserves the exact prepared destination.
+It accepts up to eight scalar fields, field names up to 48 characters, string
+values up to 96 characters, at most 4 KiB of JSON and at most 1,200 characters
+of field review. The connected review lasts at most 80 seconds and never beyond
+the captured source or caller deadline. Persisted metadata contains keyed
+effect/code/authority digests and a versioned affirmative DM receipt, without a
+clear code, destination URL or copy of row values. Legacy `approved` status
+without that receipt never authorizes dispatch.
+
+The owner replies `yes write-<code>` or `no write-<code>` in the exact original
+bot/chat. Plain yes/no never decides a write. A confirmed complete review,
+unexpired original waiter and live source, specialist and connection authority
+are required. The decision creates no reusable grant. The final provider-send
+barrier atomically claims that request once; cancellation, expiry, revocation,
+changed authority and uncertain dispatch never authorize resubmission. Replayed
+decision events and parallel requests cannot spend another occurrence's code.
+The specialist receives the real response on its original call, reads the record
+independently, and reports through the existing assignment result path. A write
+receipt alone is not readback evidence. Ordinary notification Telegram settings
+never select this review's destination.
+
+An eligible marked retained resume carries its original assignment through the
+typed web-decision event and still requires the exact DM receipt. A newly settled
+attempt gives only that assigned specialist a bounded readback instruction with
+the validated Base/table/record identifiers. The specialist's normal model reads
+with its own current key, grants and task, then settles its observed result
+through the original assignment to NyxBot. Other retained receipts keep their
+normal result behavior. A failed read reports an unconfirmed final state.
+Only a single execution decision in its own event turn enters this readback
+model path. Its `permission_decided` kind, bound assignment, invocation and task
+must match the durable proposal and current stored turn.
+Coalesced decisions retain their individual request identifiers and
+safe status notices, and report attempted writes without verified readback;
+they do not select an arbitrary row for the specialist to read.
+Recovery after a terminal receipt or uncertain dispatch never resends the write:
+when independent readback is not verified, it reports that limitation explicitly.
+A stored definite provider refusal remains attributed as a failed attempt during
+terminal recovery. Task-root and assigning-Event source proofs are independently
+bound and validated under the [retained-source contract](../EXECUTION_PERMISSIONS.md#verified-owner-channel-proposals-v4).
+An observation after uncertainty does not prove that this write caused the state.
+A documented Feishu/Lark application refusal remains a rejected write attempt,
+including HTTP 200, even if an independent read observes the requested value.
+Transient or unrecognized application errors, HTTP 5xx, incomplete responses and
+transport uncertainty leave the attempt unconfirmed. A synchronous successful
+envelope must identify the exact selected record; HTTP 202 remains pending and
+unverified even with a success-shaped body. A fresh specialist read after such
+an uncertain attempt establishes observed state only and cannot attribute it to
+that attempt. A bounded
+rejection notice appears once in the specialist report, including early model
+or fallback errors, and survives coalesced receipts and terminal
+recovery; another occurrence's failed receipt cannot label a later write failed.
+The exact marked wait reads its configured timeout without materializing default
+notification settings after execution authority has been captured.
+
+For the merchant workflow, the supervisor first asks the specialist to read the
+test row using the published `bitable_records_search`, then tells the owner the
+identified Base/table/record, observed old values and proposed values. The owner
+confirms the exact assignment with its delegation code and approves the ensuing
+write review separately. After the provider response the specialist searches
+again and reports the actual returned row values, including any mismatch or
+unconfirmed outcome. The seeded catalog does not publish a single-record GET;
+agents do not invent one to verify the write. An uncertain write requires
+observation before any newly requested write. Same-turn retries of the same
+effect cannot acquire a second provider send, while different prepared writes
+retain distinct reviews and codes.
+Each occurrence binds the exact URL and body bytes. The same-turn send fence
+also binds a canonical catalog-relative row and scalar-field effect, independent
+of JSON whitespace, field order, and equivalent decimal spelling. This fence
+uses the prepared catalog path without reparsing connection base prefixes.
+
+The supervisor reads specialist results through its team tools or the normal
+settlement event delivered to its model. A delayed generic result returns to the
+original private chat while it remains the main thread's destination. An owner
+message in that same NyxBot main thread in the web app switches subsequent generic
+results to the app. Activity in another thread, another actor's activity, and
+untrusted messages cannot make that switch. The exact write review and decision
+code remain bound to their original verified DM across an owner switch to web.
+
 ### Specialist skill permission decisions
 
 Skill permission is advisory: allowing `request_agent_skills` does not attach
@@ -281,11 +449,29 @@ keep their ordinary queued behavior. The marker remains until a NyxBot turn
 admits the notification; this does not guarantee successful skill attachment,
 which still requires the separate owner card.
 
+An owner-decided action-card continuation retains `ActiveTurn.report_to` when
+its `acknowledgement_id` names an allowed or used action card with
+`routing: assigned { report_to }`, the specialist thread's active assignment
+still names that target, and the owner's NyxBot destination remains live. The
+thread is a non-guest subagent outside groups, collaboration and automation,
+and every drained event is bound to that same target. An empty event set agrees
+with the assignment. A plain direct owner message clears the active assignment;
+a later card continuation cannot restore a superseded assignment. Other card
+continuations remain direct. This routing restores no permission or card authority.
+A legacy proxy-approval waiter completes in that same user continuation and its
+settled reply wakes the assigning NyxBot. A private v3 execution proposal retains
+the assignment on its bound decision event. After a fresh confirmed dispatch,
+the specialist continues with its own live grants to independently read back the
+cells and report the observed values. Replayed receipts, mixed or unbound events,
+and superseded assignments do not launch that assigned readback. Pending reviews
+settle with a waiting reply; they do not claim a completed edit or verification.
+
 ## 9. Waking agents: event turns
 
 `start_server_turn` reuses the browser turn machinery with the owner's identity.
 A specialist's NyxBot-assigned (or event-resumed) turn reports back to its
-`report_to` thread as a `subagent_settled` event; a direct chat never reports.
+`report_to` thread as a `subagent_settled` event. An assigned action-card
+continuation retains that route under §8; a direct chat never reports.
 Events queue on the thread (at most 20). When idle, an Event turn selects at
 most one message question; ordinary system events retain their existing drain
 policy and async-operation priority. Other turns can carry ordinary events, but
@@ -840,10 +1026,14 @@ closed purpose, egress, outcome, reason and anchor class (`event_source`,
 turn/event/conversation IDs. They omit text, inbound references, tokens and
 binding digests.
 
-Tool images precede text on every channel reply path. The settled message is the
+Tool images precede text on every channel reply path, including channel-originated
+approval continuations delivered through `execution_permission_deliveries` (see
+`docs/EXECUTION_PERMISSIONS.md`). The settled message is the
 source of image metadata; stale conversation snapshots do not decide the list.
 Per-destination MongoDB image claims are taken inside the existing text claim for
-direct/late replies, gateway streams and automation results. Event-turn sends
+direct/late replies, gateway streams, automation results and channel continuation
+receipts (`nyxbot_image_deliveries_v2` with live receipt-authority checks and
+`chat_delivery: false` captures kept in the app). Event-turn sends
 retain their image claims and image-before-text preparation, then acquire the
 supplemental text claim described above. A crash after images and before text
 can leave images without text. Claimed text is not replayed. An attachment claimed by a new writer
@@ -1006,8 +1196,14 @@ misfiled group could have set. A bot's chats are threads of their own: each grou
 one thread its members share, and each other person's private chat is one
 thread. The owner's own private chats are the exception (§12b): they continue
 the agent's own thread. Messages in
-a shared thread start with their sender's name, and the agent is told that
-everyone in the chat sees its reply. Chats are recorded in `nyxbot_threads`
+a shared thread start with their sender's name (falling back to
+`{Platform} user …<last 4>` when no usable name remains after sanitization), and
+the agent is told that everyone in the chat sees its reply. Channel turns also
+carry the stable, keyed, bot-scoped opaque `sender.id` alongside editable display names
+so guests with identical names or matching last four ID digits remain
+distinguishable (see
+[Channel Bot Relay](../CHANNEL_BOT_RELAY.md#callback-acknowledgment)). Chats
+are recorded in `nyxbot_threads`
 (kind, title, platform chat and topic IDs, settings). Private chats keep their
 earlier partitions (the gateway conversation, or the direct chat-and-sender
 digest), so their history continues; a group's thread is `chat_` plus a digest
@@ -1258,7 +1454,12 @@ counts as failed. The result reports `text: sent|failed|unknown|cancelled` and
 per-image counts (`sent_now`, `previously_delivered`, `failed`, `skipped`,
 `unknown`, `in_progress_or_unknown`, `cancelled`); its failure line covers only
 this call's attempts. Tool-image notes mention `include_images` when the turn's
-images would not otherwise reach a chat the agent posts to. Guests cannot post.
+images would not otherwise reach a chat the agent posts to (channel-originated
+approval continuations resolve to their original chat destination and omit that
+hint). Only NyxBot and shared agents receive `nyxid__list_channel_chats`;
+specialists see a tailored `nyxid__post_to_chat` description that does not name
+`nyxid__list_channel_chats` and directs them to use a `chat_id` supplied by the
+user or in their task instructions. Guests cannot post.
 
 Chat destinations add a bounded turn-only length note using the delivery
 planner's platform budget (Telegram 4,096 UTF-16 code units; Discord 2,000).
@@ -1530,7 +1731,12 @@ work, a reminder, or an external webhook event; target NyxBot or a specialist.
 `nyxid__create_schedule`, `nyxid__list_schedules`, `nyxid__update_schedule`,
 `nyxid__delete_schedule`, and `nyxid__run_schedule_now` are NyxBot-only tools.
 Listing and updating also expose assistant webhook automations and their
-confirmation policies. Specialists cannot manage automations (the tools return
+confirmation policies. When `nyxid__update_schedule` requires an owner
+confirmation card, the card keeps its bounded `summary` free of instruction text
+while carrying an owner-only `automation_update` diff snapshot bound to the
+automation's live authored state so the web confirmation card shows the exact
+pending change and refuses stale approvals (see
+[NYXBOT_SCHEDULES.md](../NYXBOT_SCHEDULES.md)). Specialists cannot manage automations (the tools return
 `orchestrator_only`): a specialist you talk to directly points you to the
 Automations page filtered to its own automations
 (`AssistantPage::Automations { setup, agent }`: `/assistant/automations?agent=<id>`),
@@ -1673,6 +1879,26 @@ are described in [uploads](10-uploads.md#personal-channel-guest-media); org
 specialist guests remain attachment-free.
 
 ## Drafting agent skills
+
+An attached skill's **View instructions** action reads its exact pinned
+`SKILL.md` and package files through
+`GET /api/v1/assistant/nyxagent/agents/{id}/skills/{skill_id}/files`.
+This first-party human route checks live agent access, uses the existing
+owner-scoped Ornn reader, and verifies the pinned version, hash and dependency
+closure. It returns the unchanged reference, publisher identity, and a bounded
+file inventory (`path`, `size_bytes`, nullable UTF-8 `content`). Binary files
+are listed without a text preview. The viewer displays untrusted plain text;
+opening, switching files, closing or going back creates no proposal, owner
+card, publication or pin change. Reopening rechecks access; cached text stays
+hidden while verification is fetching or paused offline and after a refusal.
+The viewer overrides the app's freshness window and unmounts its read observer
+when hidden, cancelling unfinished requests so a later opening uses a fresh read.
+Cancelled reads and superseded sessions cannot apply login-state side effects.
+Disabled pins remain inspectable through ordinary authorized reads, without
+the enabled-binding download exception.
+**Create improvement draft** explicitly starts the separate authoring lifecycle.
+Review rows label reserved targets **Proposed version** and use **Published
+version** only for `pinned` or `published_unpinned` proposals.
 
 When creating or improving an agent, use description for role/scope, persona for
 tone/style, and Ornn skills for repeatable procedures, checklists, domain
@@ -1841,7 +2067,9 @@ with an existing thread). Owner decisions remain as compact receipts with who,
 summary, risk and time. Browser continuations submit `acknowledgement_id`,
 validated against an allowed/used user decision in that conversation, persisted
 as optional `AssistantMessage.continuation_of`, and shown as “Continuing after
-your decision”. Agents explain the resulting action or skipped work in plain
+your decision”. Assigned action-card continuations retain the matching live
+assignment under §8, so execution and independent readback return to the assigning
+NyxBot thread. Unassigned and superseded continuations do not report to NyxBot. Agents explain the resulting action or skipped work in plain
 words, including skill/version/agent after attachment. Channel modes that ask
 retain “yes NNNN”. Deploy the frontend accepting `decided_by: access_mode`,
 `continuation_of` and routed `machine`/`saved_login` requests first, or together
@@ -2221,10 +2449,19 @@ Every listed binding has a **Who can talk to this bot** section on web and mobil
 Allow guests; a localized explanation of guest identity and org payment; named
 service access with a Grants link. Admins also see Organization spend today (this
 bot's guest usage, including earlier connections, not all org spending). Members
-see disabled controls; existing amount fields remain in API responses for released-client compatibility; private/unclassified chats and
+see disabled controls; their responses omit billing amounts; private/unclassified chats and
 conversation/history identifiers are omitted from their group settings list.
-Existing Viewer bot detail and health reads are unchanged; newly readable
-settings require Admin/Member. The native mobile screen adds no connect operation. No budget
+Member and Viewer bot detail contains only bot identity, label, platform username,
+status, active and webhook registration state, owner, creation/update dates and `can_manage: false`.
+It omits verification diagnostics, provider configuration and business identifiers,
+managed setup, connection IDs, polling state/cursors/errors, setup URLs/scopes,
+secret-configured flags and conversation counts. Owner and organization Admin
+detail retains the full management contract. Bot lists omit credential source and
+gateway state for Members and Viewers. Detail and list apply the same Telegram
+manager readiness correction. Health uses the [role-specific projection](../CHANNEL_BOT_RELAY.md#x-channel-workflow-health-and-recovery).
+Newly readable settings require Admin/Member. Organization Admins retain amounts
+and guest-setting administration even outside the specialist's maintainer list;
+Members never receive the four amount fields, including through channel inventory. The native mobile screen adds no connect operation. No budget
 input or separate service checklist remains. Failed/pending bindings stay readable.
 Before fleet readiness the page explains legacy enforcement and does not offer
 new enablement; disabling stays available under the existing management ACL.
@@ -2347,10 +2584,11 @@ neither drops nor conflicts with them.
 Exact holds settle once against their original UTC admission day even across
 cutover, revocation or midnight. Removing the cap never removes funding holds.
 
-Admin and Member GET continue returning legacy `delegated_service_ids`,
-`daily_credits`, `default_daily_credits`, and spend/reserved amounts. Web and mobile
-now tolerate absent amounts and hide Member spend rows, preparing for a later
-server release after compatible clients ship. Existing bot detail is unchanged. Both roles receive `grants_ready`, `guest_policy_mode`,
+Admin GET returns legacy `delegated_service_ids`, `daily_credits`,
+`default_daily_credits`, and spend/reserved amounts. Non-admin GET omits
+`daily_credits`, `default_daily_credits`, `spent_today_credits` and
+`reserved_today_credits`. Web and mobile accept absent amounts and hide Member
+spend rows. Both roles receive `delegated_service_ids`, `grants_ready`, `guest_policy_mode`,
 `legacy_fields_ignored`, `agent_id` and `effective_guest_services`. PUT accepts
 legacy `service_ids` and `daily_credits`; omission preserves them. In ready mode
 they are ignored, never release a frozen restriction and never restore the cap.

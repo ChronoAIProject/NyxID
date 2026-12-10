@@ -1,4 +1,5 @@
 import type { MachineReceipt } from "@/schemas/machine-activity";
+import type { ServiceToolOutcome } from "@/schemas/assistant-nyxagent";
 import {
   AGUIEventType,
   CustomEventName,
@@ -93,6 +94,7 @@ export type RuntimeToolCallInfo = {
     readonly total: number;
     readonly committed: boolean;
   } | null;
+  serviceOutcome?: ServiceToolOutcome;
 };
 
 export type RuntimeToolApprovalRequestInfo = {

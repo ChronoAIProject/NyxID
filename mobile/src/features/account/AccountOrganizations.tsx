@@ -3,7 +3,6 @@ import { useAppLanguage } from "../../i18n/LanguageProvider";
 import { translateApp } from "../../i18n/appTranslation";
 import { useRef, useState } from "react";
 import { Alert } from "react-native";
-import * as WebBrowser from "expo-web-browser";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { SkeletonRows } from "../../components/Skeleton";
 import { Notice } from "../../components/workspace/WorkspaceUI";
@@ -28,6 +27,7 @@ import {
   ORGANIZATION_DEVELOPER_WEB_ACTIONS,
   ORGANIZATION_WEB_ACTIONS,
 } from "./accountWebHandoff";
+import { useAccountWebsite } from "./useAccountWebsite";
 
 export function AccountOrganizations({
   accountId,
@@ -38,6 +38,7 @@ export function AccountOrganizations({
 }) {
   useAppLanguage();
   const client = useQueryClient();
+  const { openWebsite, waitingForReturn, confirmReturn } = useAccountWebsite();
   const { isConnected } = useNetworkStatus();
   const key = ["account", "organizations", accountId];
   const orgs = useQuery({
@@ -49,7 +50,6 @@ export function AccountOrganizations({
   const [nonce, setNonce] = useState("");
   const [busy, setBusy] = useState(false);
   const locked = useRef(false);
-  const developerBrowserPending = useRef(false);
   const [message, setMessage] = useLocalizedState<{
     message: string;
     tone: "info" | "success" | "error";
@@ -69,11 +69,6 @@ export function AccountOrganizations({
   };
   const current = useAccountSecurityRefresh(
     () => {
-      if (developerBrowserPending.current) {
-        developerBrowserPending.current = false;
-        void refreshAfterBrowser();
-        return;
-      }
       // Viewing the screen changes no membership; keep workspace caches intact.
       void reloadOrganizations().catch(() => {});
     },
@@ -120,28 +115,6 @@ export function AccountOrganizations({
       setBusy(false);
     }
   }
-  async function openOrganization(tab: string) {
-    if (!selected || locked.current || !current()) return;
-    locked.current = true;
-    setBusy(true);
-    setMessage(null);
-    try {
-      await WebBrowser.openBrowserAsync(
-        accountWebUrl(
-          getFrontendUrl(),
-          `/orgs/${encodeURIComponent(selected.id)}?tab=${tab}`,
-        ),
-      );
-      // Closing the browser is only a return signal. Read live memberships again.
-      if (current()) await refreshAfterBrowser();
-    } catch (error) {
-      if (current())
-        setMessage(() => ({ message: resolveErrorMessage(error), tone: "error" }));
-    } finally {
-      locked.current = false;
-      setBusy(false);
-    }
-  }
   async function refreshAfterBrowser() {
     const ticket = current.capture();
     const listed = await refresh();
@@ -156,6 +129,28 @@ export function AccountOrganizations({
             ),
         tone: listed ? "info" : "error",
       }));
+  }
+  async function openOrganization(tab: string) {
+    if (!selected || locked.current || !current()) return;
+    locked.current = true;
+    setBusy(true);
+    setMessage(null);
+    try {
+      const returned = await openWebsite(
+        accountWebUrl(
+          getFrontendUrl(),
+          `/orgs/${encodeURIComponent(selected.id)}?tab=${tab}`,
+        ),
+      );
+      // Closing the browser is only a return signal. Read live memberships again.
+      if (returned && current()) await refreshAfterBrowser();
+    } catch (error) {
+      if (current())
+        setMessage(() => ({ message: resolveErrorMessage(error), tone: "error" }));
+    } finally {
+      locked.current = false;
+      setBusy(false);
+    }
   }
   async function openDeveloperTab(
     tab: (typeof ORGANIZATION_DEVELOPER_WEB_ACTIONS)[number]["tab"],
@@ -180,23 +175,15 @@ export function AccountOrganizations({
         }));
         return;
       }
-      const url = managementWebUrl(
-        getFrontendUrl(),
-        `/orgs/${encodeURIComponent(orgId)}?tab=${tab}`,
+      const returned = await openWebsite(
+        managementWebUrl(
+          getFrontendUrl(),
+          `/orgs/${encodeURIComponent(orgId)}?tab=${tab}`,
+        ),
       );
-      developerBrowserPending.current = true;
-      const result = await WebBrowser.openBrowserAsync(url);
-      // Android reports the tab launch immediately. Foregrounding triggers the refresh.
-      if (
-        result.type !== "opened" &&
-        current() &&
-        developerBrowserPending.current
-      ) {
-        developerBrowserPending.current = false;
-        await refreshAfterBrowser();
-      }
+      // Closing the browser is only a return signal. Read live memberships again.
+      if (returned && current()) await refreshAfterBrowser();
     } catch (error) {
-      developerBrowserPending.current = false;
       if (current())
         setMessage(() => ({ message: resolveErrorMessage(error), tone: "error" }));
     } finally {
@@ -222,6 +209,13 @@ export function AccountOrganizations({
   return (
     <>
       {message ? <Notice {...message} /> : null}
+      {waitingForReturn && (
+        <SettingsRow
+          tone="action"
+          label={translateApp("I'm back")}
+          onPress={confirmReturn}
+        />
+      )}
       {orgs.isPending ? (
         <SkeletonRows
           rows={2}

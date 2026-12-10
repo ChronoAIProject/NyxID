@@ -121,6 +121,17 @@ test("Sign Out and Delete Account are centred actions, not navigation, and delet
   env.harness.unmount();
 });
 
+test("Automation preferences open from Settings when NyxAgent is enabled", () => {
+  const disabled = setup();
+  assert.equal(disabled.all().some(({ props }) => props.accessibilityLabel === "Automation preferences"), false);
+  disabled.harness.unmount();
+
+  const enabled = setupSettingsScreen("./AccountSettingsScreen.tsx", "AccountSettingsScreen", { nyxagentEnabled: true });
+  enabled.row("Automation preferences").props.onPress();
+  assert.deepEqual(structuredClone(enabled.pushes), [["AutomationPreferences"]]);
+  enabled.harness.unmount();
+});
+
 test("deep links to a Settings area open its sub-page above the menu", () => {
   for (const [section, route] of [
     ["notifications", "NotificationSettings"],

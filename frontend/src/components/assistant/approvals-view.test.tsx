@@ -109,13 +109,13 @@ describe("ApprovalsView", () => {
   it("lists pending approvals from the real listing with their service", async () => {
     mockApi({ pending: [PENDING] });
     render(<ApprovalsView />, { wrapper: createWrapper() });
-    expect(await screen.findByRole("tab", { name: /Pending \(1\)/ })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: /Waiting \(1\)/ })).toBeInTheDocument();
     expect(screen.getByText("Lark Bot")).toBeInTheDocument();
     expect(
-      screen.getByText("Post the drafted summary to #payments-oncall"),
+      screen.getByRole("heading", { name: "Post the drafted summary to #payments-oncall" }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: /approve and send/i }),
+      screen.getByRole("button", { name: /^approve$/i }),
     ).toBeInTheDocument();
     expect(mockGet).toHaveBeenCalledWith(
       "/approvals/requests?page=1&per_page=50&status=pending",
@@ -132,11 +132,11 @@ describe("ApprovalsView", () => {
     expect(screen.getAllByText("Expired")).toHaveLength(1);
     expect(screen.getByText(/Nothing was sent\./)).toBeVisible();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
-    const rows = screen.getByRole("tabpanel").querySelectorAll('[data-grouped-row]');
+    const rows = screen.getByRole("tabpanel").querySelectorAll('li');
     expect(rows).toHaveLength(3);
-    for (const row of rows) expect(row.querySelector("svg")).not.toBeNull();
-    expect(screen.getByText("Approved")).toHaveClass("workspace-status-success");
-    expect(screen.getByText("Denied")).toHaveClass("workspace-status-destructive");
+    for (const row of rows) expect(within(row as HTMLElement).getByText(/^(Approved|Denied|Expired)$/)).toBeVisible();
+    expect(screen.getByText("Approved")).toHaveClass("text-done");
+    expect(screen.getByText("Denied")).toHaveClass("text-stop");
     // NyxID "push" decisions surface as the mobile channel.
     expect(screen.getByText(/Mobile/)).toBeInTheDocument();
     // The pending request stays in the Waiting section only.
@@ -150,7 +150,7 @@ describe("ApprovalsView", () => {
     const user = userEvent.setup();
     render(<ApprovalsView />, { wrapper: createWrapper() });
     await user.click(
-      await screen.findByRole("button", { name: /approve and send/i }),
+      await screen.findByRole("button", { name: /^approve$/i }),
     );
     await waitFor(() => {
       expect(mockPost).toHaveBeenCalledWith(
@@ -181,7 +181,7 @@ describe("ApprovalsView", () => {
     render(<ApprovalsView />, { wrapper: createWrapper() });
     expect(await screen.findByText("No protections yet")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Rules" })).toHaveAttribute("aria-selected", "true");
-    await userEvent.setup().click(screen.getByRole("tab", { name: /Pending/ }));
+    await userEvent.setup().click(screen.getByRole("tab", { name: /Waiting/ }));
     expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
   });
 
@@ -223,15 +223,15 @@ describe("ApprovalsView", () => {
 
     render(<ApprovalsView />, { wrapper: createWrapper() });
 
-    expect(await screen.findByRole("tab", { name: /Pending \(2\)/ })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: /Waiting \(2\)/ })).toBeInTheDocument();
     expect(screen.getByText("Post without an expiry")).toBeInTheDocument();
     expect(
-      screen.getByText("Post the drafted summary to #payments-oncall"),
+      screen.getByRole("heading", { name: "Post the drafted summary to #payments-oncall" }),
     ).toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole("tab", { name: "History" }));
     expect(await screen.findAllByText("Decided at an unknown time")).toHaveLength(1);
     const history = screen.getByRole("tabpanel");
-    const rows = history.querySelectorAll("[data-grouped-row]");
+    const rows = history.querySelectorAll("li");
     expect(rows[0]).toHaveTextContent("Rotate the deploy key");
     expect(rows[1]).toHaveTextContent("Decided at an unknown time");
     expect(within(history).getByText("Unknown date")).toBeInTheDocument();
@@ -278,7 +278,74 @@ describe("ApprovalsView", () => {
 
     mockApi({ pending: [PENDING] });
     await user.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("tab", { name: /Pending \(1\)/ })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: /Waiting \(1\)/ })).toBeInTheDocument();
     toastSpy.mockRestore();
   });
+
+  it("uses server-computed plain-language presentation on pending cards and history rows without stuttering service names", async () => {
+    const rawPath =
+      "PUT /v4/spreadsheets/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/values/%27%E8%B4%B9%E7%94%A8%27%21L5%3AP5";
+    const presentation = {
+      operation: "Write values to an A1 or named range, replacing existing cells",
+      target: "'费用'!L5:P5",
+      raw_request: rawPath,
+    };
+    const pendingSheet = request({
+      id: "req-sheet-pending",
+      service_name: "Google Drive",
+      service_slug: "google-drive",
+      action_description: rawPath,
+      presentation,
+    });
+    const decidedSheet = request({
+      id: "req-sheet-done",
+      status: "approved",
+      service_name: "Google Drive",
+      service_slug: "google-drive",
+      action_description: rawPath,
+      presentation,
+      decided_at: new Date().toISOString(),
+      decision_channel: "web",
+    });
+    mockGet.mockImplementation((url: string) => {
+      if (url.startsWith("/notifications/settings")) {
+        return Promise.resolve({ grant_expiry_days: 7 });
+      }
+      if (url.includes("status=pending")) {
+        return Promise.resolve(listResponse([pendingSheet]));
+      }
+      return Promise.resolve(listResponse([pendingSheet, decidedSheet]));
+    });
+
+    const user = userEvent.setup();
+    render(<ApprovalsView />, { wrapper: createWrapper() });
+    const pendingArticle = await screen.findByRole("article", { name: "Google Drive request" });
+    expect(
+      within(pendingArticle).getByRole("heading", {
+        name: "Write values to an A1 or named range, replacing existing cells · '费用'!L5:P5",
+      }),
+    ).toBeVisible();
+    const details = pendingArticle.querySelector("details");
+    expect(details).not.toBeNull();
+    expect(details).not.toHaveAttribute("open");
+    expect(details).toHaveTextContent(rawPath);
+
+    await user.click(screen.getByRole("tab", { name: "History" }));
+    expect(
+      await screen.findByText(
+        "Write values to an A1 or named range, replacing existing cells · '费用'!L5:P5",
+      ),
+    ).toBeVisible();
+  });
+});
+
+
+it("keeps an original-owner-chat request visible without web mutations", async () => {
+  mockApi({pending: [request({decision_destination: "originating_owner_chat"})]});
+  render(<ApprovalsView />, {wrapper: createWrapper()});
+  expect(await screen.findByText("Review this request in your original private chat with NyxBot.")).toBeInTheDocument();
+  expect(screen.getByText(PENDING.action_description!, { selector: "p" })).toBeVisible();
+  expect(screen.queryByRole("button", {name: /Approve/})).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", {name: "Deny"})).not.toBeInTheDocument();
+  expect(mockPost).not.toHaveBeenCalled();
 });

@@ -62,10 +62,7 @@ async fn surfaces(f: &Fixture, bot: &ChannelBot) -> (Value, Value) {
     .await
     .unwrap()
     .0;
-    assert_eq!(
-        serde_json::to_value(admin).unwrap()["recommended_action_text"],
-        owner["recommended_action_text"]
-    );
+    assert_platform_admin_json(&owner, serde_json::to_value(admin).unwrap());
     let page = channel_bots::admin_list(
         State(f.state.clone()),
         test_auth_user(&f.owner),
@@ -75,10 +72,7 @@ async fn surfaces(f: &Fixture, bot: &ChannelBot) -> (Value, Value) {
     .unwrap()
     .0;
     let listed = page.into_iter().find(|row| row.id == bot.id).unwrap();
-    assert_eq!(
-        serde_json::to_value(listed).unwrap()["recommended_action_text"],
-        owner["recommended_action_text"]
-    );
+    assert_platform_admin_json(&owner, serde_json::to_value(listed).unwrap());
     let result = f
         .tools()
         .execute(&f.auth, "nyxid__get_channel_bot", &json!({"bot_id":bot.id}))
@@ -94,6 +88,62 @@ async fn surfaces(f: &Fixture, bot: &ChannelBot) -> (Value, Value) {
     assert_eq!(tool["automatic_reply"], "not_verified");
     assert!(!tool.to_string().contains("PRIVATE-"));
     (owner, tool)
+}
+
+fn assert_platform_admin_json(owner: &Value, admin: Value) {
+    assert_eq!(admin["can_write"], false);
+    assert!(admin.get("include_diagnostics").is_none());
+    for field in [
+        "diagnostics",
+        "poll_error_count",
+        "last_polled_at",
+        "next_poll_at",
+        "error",
+        "recommended_action",
+        "recommended_action_text",
+    ] {
+        assert!(admin.get(field).is_some(), "admin JSON must retain {field}");
+        assert_eq!(admin[field], owner[field], "admin JSON field {field}");
+    }
+    for field in [
+        "answer_delivery",
+        "discord_intake",
+        "recommendation_cause",
+        "nyxbot_status",
+        "nyxbot_setup_diagnostic",
+        "nyxbot_last_error",
+        "nyxbot_restore_state",
+    ] {
+        assert_eq!(
+            admin.get(field),
+            owner.get(field),
+            "admin JSON field {field}"
+        );
+    }
+}
+
+#[test]
+fn platform_admin_health_routes_serialize_restore_evidence() {
+    crate::test_utils::run_native_journey_test(
+        "platform_admin_health_routes_serialize_restore_evidence",
+        || async {
+            let f = fixture().await;
+            let bot = bot(&f, "telegram-new").await;
+            let id = binding(&f, &bot, "failed", "gateway_unavailable", 1).await;
+            f.state
+                .db
+                .collection::<Document>(CHANNELS)
+                .update_one(
+                    doc! {"_id":id},
+                    doc! {"$set":{"org_restore_claim_id":"test-claim"}},
+                )
+                .await
+                .unwrap();
+            let (owner, _) = surfaces(&f, &bot).await;
+            assert_eq!(owner["nyxbot_restore_state"], "in_flight");
+            f.state.db.drop().await.unwrap();
+        },
+    );
 }
 
 async fn fixture() -> Fixture {

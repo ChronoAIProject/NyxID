@@ -347,8 +347,9 @@ jobs:
       CARGO_INCREMENTAL: 1
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: rustfmt, clippy
       - uses: ./.github/actions/ci-rust-cache
         with:
@@ -478,8 +479,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: rustfmt
       - run: cargo fmt --all -- --check
 
@@ -501,8 +503,9 @@ jobs:
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: clippy
       - uses: ./.github/actions/ci-rust-cache
         with:
@@ -539,8 +542,9 @@ jobs:
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: clippy
       - uses: ./.github/actions/ci-rust-cache
         with:
@@ -597,7 +601,9 @@ jobs:
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.1'
       - uses: ./.github/actions/ci-rust-cache
         with:
           backend-reserve: 'true'
@@ -776,7 +782,9 @@ jobs:
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.1'
       - uses: ./.github/actions/ci-rust-cache
         with:
           save-if: 'false'
@@ -845,7 +853,9 @@ jobs:
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.1'
       - uses: ./.github/actions/ci-rust-cache
         with:
           backend-reserve: 'true'
@@ -966,6 +976,58 @@ jobs:
         working-directory: .
         run: docker build --target builder --file frontend/Dockerfile .
 
+  # Core browser regression on a fresh MongoDB replica set and real backend.
+  # Run for dev PRs as well as the full gate, including backend contract edits.
+  frontend-core-e2e:
+    name: Frontend Core Backend E2E
+    needs: changes
+    if: >-
+      !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'frontend-core-e2e')) &&
+      (inputs.force-all || needs.changes.outputs.ci == 'true' ||
+      needs.changes.outputs.frontend == 'true' || needs.changes.outputs.backend == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install system dependencies
+        timeout-minutes: 5
+        run: bash .github/scripts/install-linux-build-deps.sh
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: ./.github/actions/ci-rust-cache
+        with:
+          backend-reserve: 'true'
+          save-if: 'false'
+          shared-key: backend-build
+          incremental: 'false'
+      - name: Prepare backend memory reserve
+        run: bash .github/scripts/prepare-backend-runner.sh
+      - name: Build backend from this checkout
+        run: cargo build --locked -p nyxid --bin nyxid-server
+      - name: Release backend memory reserve
+        run: bash .github/scripts/prepare-backend-runner.sh --release
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npx --no-install playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Run isolated browser journey
+        run: python3 frontend/scripts/run-core-backend-e2e.py
+      - name: Upload core E2E failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: frontend-core-e2e
+          path: frontend/test-results/core-backend/
+          if-no-files-found: ignore
+          retention-days: 7
+
   # ---------------------------------------------------------------------------
   # Mobile: committed native state, unit tests, and type-check
   # ---------------------------------------------------------------------------
@@ -1037,6 +1099,8 @@ jobs:
         with:
           node-version-file: .node-version
       - run: pnpm --dir mobile install --frozen-lockfile
+      - name: Verify Expo notification registry under Thread Sanitizer
+        run: node --test mobile/scripts/notification-manager.test.js
       - name: Validate committed native dependency resolution
         run: pod install --deployment
         working-directory: mobile/ios
@@ -1075,7 +1139,9 @@ jobs:
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.1'
       - uses: ./.github/actions/ci-rust-cache
         with:
           shared-key: cli-cli-test
@@ -1130,13 +1196,13 @@ jobs:
   # Enforced thresholds (fail the PR if line % drops below):
   #   Backend (nyxid)      >= 73%   (currently ~74.8%)
   #   CLI (nyxid-cli)      >= 64%   (currently ~65.5%)
-  #   Frontend (vitest)    >= 15%   (currently ~41%)
+  #   Frontend (vitest)    >= 75%   (latest dev baseline: 79.98%)
   #
   # RATCHET PLAN: Future ratchets must only move thresholds UP. Raise each Rust
   # `--fail-under-lines` gate and matching `coverage_summary.py` summary
   # threshold together when coverage rises; never lower a threshold to make a
-  # failing run pass. Keep the frontend summary threshold in sync with
-  # `coverage.thresholds.lines` in frontend/vite.config.ts.
+  # failing run pass. Frontend uses frontend/coverage-thresholds.json for
+  # Vitest, the CI summary and the head gate.
   # ===========================================================================
 
   # ---------------------------------------------------------------------------
@@ -1284,8 +1350,9 @@ jobs:
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: llvm-tools-preview
       - uses: ./.github/actions/ci-rust-cache
         with:
@@ -1294,7 +1361,7 @@ jobs:
           incremental: 'true'
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-llvm-cov@0.9.1
+          tool: cargo-llvm-cov@0.9.4
 
       # Measure WITHOUT the gate (enforced as the final step below). `report` is
       # package-scoped so the % isn't diluted by the rest of the workspace.
@@ -1366,12 +1433,13 @@ jobs:
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: llvm-tools-preview
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-llvm-cov@0.9.1
+          tool: cargo-llvm-cov@0.9.4
       - name: Measure base branch
         continue-on-error: true
         env:
@@ -1434,7 +1502,6 @@ jobs:
     name: Coverage (Frontend)
     needs: changes
     if: >-
-      needs.changes.outputs.profile != 'dev' &&
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'coverage-frontend')) &&
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.frontend == 'true')
     runs-on: ubuntu-latest
@@ -1463,7 +1530,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           python3 .github/scripts/coverage_summary.py \
-            frontend "Frontend (vitest)" 15 \
+            frontend "Frontend (vitest)" "$(python3 -c 'import json; print(json.load(open("frontend/coverage-thresholds.json"))["lines"])')" \
             frontend/coverage/coverage-summary.json coverage-frontend.json
 
       # Base: best-effort. Check out the base tree, install, run coverage
@@ -1492,7 +1559,7 @@ jobs:
 
       # Enforce the FE threshold LAST, reading the already-produced summary (no
       # re-run) so a regression fails the job *and* still surfaces in the PR
-      # comment. Keep this threshold in sync with vite.config.ts (lines: 15).
+      # comment. Use the same threshold as the head summary and Vitest.
       - name: Enforce coverage gate (head)
         working-directory: ${{ github.workspace }}
         run: |
@@ -1500,7 +1567,7 @@ jobs:
           import json, sys
           total = json.load(open("frontend/coverage/coverage-summary.json"))["total"]
           pct = float(total["lines"]["pct"])
-          threshold = 15.0
+          threshold = json.load(open("frontend/coverage-thresholds.json"))["lines"]
           print(f"Frontend line coverage: {pct}% (threshold {threshold}%)")
           sys.exit(0 if pct >= threshold else 1)
           PY
@@ -1534,7 +1601,8 @@ jobs:
   coverage-comment:
     name: Coverage Comment Payload
     if: >-
-      always() && github.event_name == 'pull_request' && needs.changes.outputs.profile != 'dev'
+      always() && github.event_name == 'pull_request' &&
+      (needs.coverage-frontend.result != 'skipped' || needs.coverage-backend-summary.result != 'skipped' || needs.coverage-cli-summary.result != 'skipped')
     needs:
       - changes
       - coverage-backend-summary
@@ -1610,6 +1678,7 @@ jobs:
       - rust-features
       - frontend
       - frontend-dev
+      - frontend-core-e2e
       - mobile
       - wizard-bundle-freshness
       - sdk
@@ -1666,6 +1735,7 @@ jobs:
             rust-features=${{ needs.rust-features.result }}
             frontend=${{ needs.frontend.result }}
             frontend-dev=${{ needs.frontend-dev.result }}
+            frontend-core-e2e=${{ needs.frontend-core-e2e.result }}
             mobile=${{ needs.mobile.result }}
             wizard-bundle-freshness=${{ needs.wizard-bundle-freshness.result }}
             sdk=${{ needs.sdk.result }}

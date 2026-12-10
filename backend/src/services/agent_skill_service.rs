@@ -466,6 +466,10 @@ impl PublicationDispatch {
 }
 
 #[async_trait::async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait OrnnReader: Sync {
     /// Owner/bound readers use the acting person's live identity, never a shared
     /// master credential. The public catalog reader is the anonymous exception:
@@ -1327,6 +1331,59 @@ pub(crate) async fn pinned_files(
 ) -> AppResult<BTreeMap<String, Vec<u8>>> {
     literal(&pin.skill_id, &pin.version)?;
     package(&download(reader, &pin.skill_id, &pin.version, &pin.sha256).await?)
+}
+
+/// A file from the exact pinned archive, displayed as untrusted plain text.
+#[derive(Debug, Serialize)]
+pub struct InstructionFile {
+    pub path: String,
+    pub size_bytes: usize,
+    /// Binary files remain in the inventory without a text preview.
+    pub content: Option<String>,
+}
+
+/// Publisher identity returned by Ornn for the verified pin.
+#[derive(Debug, Serialize)]
+pub struct InstructionPublisher {
+    pub id: Option<String>,
+    pub name: String,
+}
+
+/// Read-only inspection; it never creates a draft, card, or new skill pin.
+#[derive(Debug, Serialize)]
+pub struct SkillInstructions {
+    pub reference: SkillReference,
+    pub author: Option<InstructionPublisher>,
+    pub files: Vec<InstructionFile>,
+}
+
+/// Verify the live metadata and bounded archive before exposing its files.
+pub async fn inspect_pinned(
+    reader: &impl OrnnReader,
+    pin: &SkillReference,
+) -> AppResult<SkillInstructions> {
+    let preview = preview_pinned(reader, pin).await?;
+    let files = pinned_files(reader, pin)
+        .await?
+        .into_iter()
+        .map(|(path, bytes)| InstructionFile {
+            path,
+            size_bytes: bytes.len(),
+            content: String::from_utf8(bytes).ok().filter(|text| {
+                !text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            }),
+        })
+        .collect();
+    Ok(SkillInstructions {
+        reference: pin.clone(),
+        author: preview.author.map(|author| InstructionPublisher {
+            id: author.id,
+            name: author.name,
+        }),
+        files,
+    })
 }
 
 /// Serialized MCP tool-result budget for one page, leaving room for the

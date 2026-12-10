@@ -13,7 +13,23 @@ import {
 import { buildAuthHeaders, getProxyCredentialProfile } from "../src/client.js";
 
 test("normalizeBaseUrl removes trailing slashes", () => {
-  assert.equal(normalizeBaseUrl("https://nyx-api.chrono-ai.fun///"), "https://nyx-api.chrono-ai.fun");
+  for (const [input, expected] of [
+    ["", ""], ["/", ""], ["///", ""],
+    ["https://api.nyxid.ai", "https://api.nyxid.ai"],
+    ["https://api.nyxid.ai/", "https://api.nyxid.ai"],
+    ["https://api.nyxid.ai///", "https://api.nyxid.ai"],
+    ["https://api.nyxid.ai/a//b///", "https://api.nyxid.ai/a//b"],
+    ["https://api.nyxid.ai/a//b", "https://api.nyxid.ai/a//b"],
+  ]) assert.equal(normalizeBaseUrl(input), expected);
+});
+
+test("normalizeBaseUrl handles long slash runs with and without a terminal non-slash", { timeout: 1000 }, () => {
+  const slashes = "/".repeat(100_000);
+  assert.equal(normalizeBaseUrl(slashes), "");
+  assert.equal(normalizeBaseUrl(`https://example.com${slashes}`), "https://example.com");
+  const internal = `https://example.com${slashes}a`;
+  assert.equal(normalizeBaseUrl(internal), internal);
+  assert.equal(normalizeBaseUrl(`${internal}///`), internal);
 });
 
 test("normalizeConfig uses hosted NyxID default base url", () => {

@@ -68,7 +68,7 @@ if [[ -n "${NYXID_TOOLS_E2E_TEST_BIN:-}" ]]; then
   # Reuse a test executable compiled from the recorded source snapshot. The
   # caller records its hash; no repeated backend build is needed for filters.
   case "$NYXID_TOOLS_E2E_TEST_BIN" in
-    "$(pwd)/target/debug/deps/nyxid_server-"*) ;;
+    "$(pwd)/target/debug/build/nyxid/"*/out/nyxid_server-*|"$(pwd)/target/debug/deps/nyxid_server-"*) ;;
     *) echo 'E2E test binary must belong to this checkout' >&2; exit 1 ;;
   esac
   [[ -x "$NYXID_TOOLS_E2E_TEST_BIN" ]]

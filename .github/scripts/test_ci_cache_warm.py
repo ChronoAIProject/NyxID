@@ -88,6 +88,7 @@ def cache_lanes(workflow, action, coverage=None):
                 toolchain = next(s for s in job["steps"]
                                  if s.get("uses", "").startswith("dtolnay/rust-toolchain@"))
                 signature = (job["runs-on"], toolchain["uses"],
+                             toolchain.get("with", {}).get("toolchain"),
                              inputs.get("incremental", "false"), hashed_env)
                 lanes.append((inputs["shared-key"], signature, inputs, job, variables, job_id))
     return lanes
@@ -221,6 +222,60 @@ class CacheWarmTests(unittest.TestCase):
             self.assertEqual(self.warm['jobs'][name]['env']['CARGO_INCREMENTAL'], 0)
         inventory = next(s for s in self.action['runs']['steps'] if s.get('name') == 'Record restored graph sizes')
         self.assertEqual(inventory['if'], "inputs.incremental == 'true'")
+
+    def test_backend_archive_has_setup_and_upload_headroom_in_both_modes(self):
+        build = self.backend['jobs']['build']
+        # One unconditional job budget covers ordinary and instrumented archives.
+        self.assertEqual(build['timeout-minutes'], 120)
+        self.assertEqual(build['runs-on'], 'ubuntu-24.04')
+        install = next(s for s in build['steps'] if s.get('name') == 'Install system dependencies')
+        self.assertEqual(install['timeout-minutes'], 10)
+        self.assertEqual(install['run'], 'bash .github/scripts/install-linux-build-deps.sh')
+        resources = next(s for s in build['steps'] if s.get('name') == 'Upload build resource samples')
+        self.assertEqual(resources['if'], 'always()')
+        self.assertEqual(resources['with']['retention-days'], 14)
+        archive = next(s for s in build['steps']
+                       if s.get('with', {}).get('path') == 'backend-tests.tar.zst')
+        self.assertEqual(archive['with']['if-no-files-found'], 'error')
+
+    def test_backend_archive_bounds_codegen_without_changing_cache_flags(self):
+        build = self.backend['jobs']['build']
+        self.assertNotIn('CARGO_BUILD_JOBS', self.backend['env'])
+        self.assertEqual(build['env']['CARGO_BUILD_JOBS'], 2)
+        for name in ('Build ordinary test archive', 'Build instrumented test archive'):
+            step = next(s for s in build['steps'] if s.get('name') == name)
+            env = {**self.backend['env'], **build['env'], **step.get('env', {})}
+            with self.subTest(step=name):
+                self.assertEqual(env['CARGO_BUILD_JOBS'], 2)
+                self.assertEqual(env['RUSTFLAGS'], '-Dwarnings')
+                self.assertEqual(env['CARGO_PROFILE_DEV_DEBUG'], 'line-tables-only')
+                self.assertEqual(env['CARGO_PROFILE_TEST_DEBUG'], 'line-tables-only')
+                self.assertNotRegex(step['run'], r'\b(?:env|export)\b|--jobs\b|(?:^|\s)-j')
+                self.assertFalse(step.get('continue-on-error', False))
+        # The normal Linux toolchain linker remains in use. In particular, a
+        # reader-only linker/flag override would make warm dependencies miss.
+        for owner in (self.backend, build, *build['steps']):
+            for key in owner.get('env', {}):
+                self.assertFalse(key.endswith('_LINKER'), key)
+                self.assertNotIn(key, ('CARGO_ENCODED_RUSTFLAGS', 'RUSTC_WRAPPER'))
+
+    def test_archive_build_limits_preserve_full_parallel_test_execution(self):
+        run = self.backend['jobs']['run']
+        self.assertEqual(self.backend['env']['SHARD_COUNT'], 8)
+        self.assertEqual(run['strategy']['matrix']['shard'], list(range(1, 9)))
+        self.assertNotIn('CARGO_BUILD_JOBS', run.get('env', {}))
+        for name in ('Run ordinary tests', 'Run instrumented tests'):
+            step = next(s for s in run['steps'] if s.get('name') == name)
+            self.assertIn('--partition hash:${{ matrix.shard }}/$SHARD_COUNT', step['run'])
+            self.assertIn('--test-threads num-cpus', step['run'])
+        report = self.backend['jobs']['report']
+        self.assertEqual(report['name'], 'Verify complete suite')
+        self.assertEqual(report['needs'], ['build', 'billing-smoke', 'run'])
+        inventory = next(s for s in report['steps'] if s.get('name') == 'Verify full ordinary test inventory')
+        self.assertEqual(inventory['run'],
+                         'python3 .github/scripts/backend_shards.py test-inventory.json results --count "$SHARD_COUNT"')
+        coverage = next(s for s in report['steps'] if s.get('name') == 'Enforce coverage gate (head)')
+        self.assertIn('--fail-under-lines 73', coverage['run'])
 
     def test_reserve_input_controls_sdk_reclamation_and_disk_budget(self):
         self.assertEqual(self.action['inputs']['backend-reserve']['default'], 'false')
