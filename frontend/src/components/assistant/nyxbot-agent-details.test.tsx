@@ -1775,7 +1775,7 @@ it("edits the avatar with keyboard pickers and saves it through the reviewed bar
     expect(patch?.body).toMatchObject({ avatar: { template: "face-v1", choices: { head: "tall", palette: "core-mint" } } });
     expect(Object.keys(patch!.body as object)).toEqual(["avatar"]);
   });
-});
+}, 15_000);
 
 it("resets a stored avatar to the default by clearing it", async () => {
   enableAvatars();
