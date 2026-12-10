@@ -228,9 +228,27 @@ describe("desktop paste chunking and limits", () => {
     expect(planDesktopPaste("")).toEqual({ kind: "empty" });
   });
 
+  it("accepts one legacy frame up to 8,192 raw bytes and preserves the field limit", () => {
+    const text = "a".repeat(8192);
+    expect(planDesktopPaste(text, 8192, false)).toEqual({
+      kind: "ok",
+      bytes: 8192,
+      chunks: [text],
+    });
+    expect(planDesktopPaste(text, 8193, false).kind).toBe("too_large");
+    expect(planDesktopPaste(text + "a", 0, false).kind).toBe("legacy_limit");
+    expect(planDesktopPaste("\n".repeat(8192), 0, false).kind).toBe("legacy_limit");
+  });
+
+  it("caps legacy slow typing at 650 Unicode code points above U+00FF", () => {
+    const text = "ÿ\n\t".repeat(700) + "🌿".repeat(649) + "Ā";
+    expect(planDesktopPaste(text, 0, false).kind).toBe("ok");
+    expect(planDesktopPaste(text + "中", 0, false).kind).toBe("legacy_limit");
+  });
+
   it("splits ASCII pastes over 8,192 bytes up to the 16,384-byte field limit", () => {
     const handover = "a".repeat(9383);
-    const plan = planDesktopPaste(handover);
+    const plan = planDesktopPaste(handover, 0, true);
     expect(plan.kind).toBe("ok");
     if (plan.kind !== "ok") return;
     expect(plan.bytes).toBe(9383);
@@ -238,7 +256,7 @@ describe("desktop paste chunking and limits", () => {
     assertValidChunks(handover, plan.chunks);
 
     const exact = "b".repeat(DESKTOP_OWNER_FIELD_MAX_BYTES);
-    const exactPlan = planDesktopPaste(exact);
+    const exactPlan = planDesktopPaste(exact, 0, true);
     expect(exactPlan.kind).toBe("ok");
     if (exactPlan.kind !== "ok") return;
     expect(exactPlan.chunks).toHaveLength(2);
@@ -247,7 +265,7 @@ describe("desktop paste chunking and limits", () => {
 
   it("never splits multi-byte code points or UTF-16 surrogate pairs across chunk boundaries", () => {
     const cjk = "中".repeat(5461); // 16,383 UTF-8 bytes
-    const cjkPlan = planDesktopPaste(cjk);
+    const cjkPlan = planDesktopPaste(cjk, 0, true);
     expect(cjkPlan.kind).toBe("ok");
     if (cjkPlan.kind !== "ok") return;
     expect(cjkPlan.bytes).toBe(16383);
@@ -255,7 +273,7 @@ describe("desktop paste chunking and limits", () => {
     assertValidChunks(cjk, cjkPlan.chunks);
 
     const emoji = "🌿".repeat(4096); // 16,384 UTF-8 bytes, 8,192 UTF-16 code units
-    const emojiPlan = planDesktopPaste(emoji);
+    const emojiPlan = planDesktopPaste(emoji, 0, true);
     expect(emojiPlan.kind).toBe("ok");
     if (emojiPlan.kind !== "ok") return;
     expect(emojiPlan.bytes).toBe(16384);
@@ -264,7 +282,7 @@ describe("desktop paste chunking and limits", () => {
 
     // Place a 4-byte surrogate pair and 3-byte CJK straddling byte 8,192.
     const straddle = `${"x".repeat(8190)}🌿交é${"y".repeat(2000)}`;
-    const straddlePlan = planDesktopPaste(straddle);
+    const straddlePlan = planDesktopPaste(straddle, 0, true);
     expect(straddlePlan.kind).toBe("ok");
     if (straddlePlan.kind !== "ok") return;
     expect(straddlePlan.chunks).toHaveLength(2);
@@ -275,7 +293,7 @@ describe("desktop paste chunking and limits", () => {
 
   it("accounts for JSON escaping expansion on newlines, quotes, backslashes, and control characters", () => {
     const newlines = "\n".repeat(DESKTOP_OWNER_FIELD_MAX_BYTES);
-    const nlPlan = planDesktopPaste(newlines);
+    const nlPlan = planDesktopPaste(newlines, 0, true);
     expect(nlPlan.kind).toBe("ok");
     if (nlPlan.kind !== "ok") return;
     // 8,192 newlines would expand to > 16,384 JSON bytes; must split into 3 frames.
@@ -283,14 +301,14 @@ describe("desktop paste chunking and limits", () => {
     assertValidChunks(newlines, nlPlan.chunks);
 
     const quotesAndSlashes = '"\\'.repeat(8192);
-    const qsPlan = planDesktopPaste(quotesAndSlashes);
+    const qsPlan = planDesktopPaste(quotesAndSlashes, 0, true);
     expect(qsPlan.kind).toBe("ok");
     if (qsPlan.kind !== "ok") return;
     expect(qsPlan.chunks).toHaveLength(3);
     assertValidChunks(quotesAndSlashes, qsPlan.chunks);
 
     const controls = "\u0001".repeat(DESKTOP_OWNER_FIELD_MAX_BYTES);
-    const ctrlPlan = planDesktopPaste(controls);
+    const ctrlPlan = planDesktopPaste(controls, 0, true);
     expect(ctrlPlan.kind).toBe("ok");
     if (ctrlPlan.kind !== "ok") return;
     // 6x JSON expansion (\u0001) fits within 7 frames.
@@ -299,7 +317,7 @@ describe("desktop paste chunking and limits", () => {
   });
 
   it("refuses pastes over the full or remaining field byte limit", () => {
-    const overAscii = planDesktopPaste("a".repeat(16385));
+    const overAscii = planDesktopPaste("a".repeat(16385), 0, true);
     expect(overAscii).toEqual({
       kind: "too_large",
       bytes: 16385,
@@ -309,7 +327,7 @@ describe("desktop paste chunking and limits", () => {
     });
 
     // 5,462 CJK chars is 16,386 UTF-8 bytes even though .length is only 5,462.
-    const overCjk = planDesktopPaste("中".repeat(5462));
+    const overCjk = planDesktopPaste("中".repeat(5462), 0, true);
     expect(overCjk).toEqual({
       kind: "too_large",
       bytes: 16386,
@@ -318,7 +336,7 @@ describe("desktop paste chunking and limits", () => {
       usedFieldBytes: 0,
     });
 
-    const overRemaining = planDesktopPaste("a".repeat(5000), 12000);
+    const overRemaining = planDesktopPaste("a".repeat(5000), 12000, true);
     expect(overRemaining).toEqual({
       kind: "too_large",
       bytes: 5000,

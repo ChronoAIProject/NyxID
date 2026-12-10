@@ -10,6 +10,10 @@ export const DESKTOP_OWNER_FIELD_MAX_BYTES = 16384;
 /** Maximum raw UTF-8 bytes accepted by a single `type_text` frame. */
 export const DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES = 8192;
 
+// At ~45 ms per unmapped key, 650 takes ~29 s, leaving half the legacy
+// 60 s signing window for input queued immediately after the paste.
+export const LEGACY_PASTE_MAX_SLOW_CHARS = 650;
+
 const TYPE_TEXT_WRAPPER_BYTES = textEncoder.encode(
   JSON.stringify({ tool: "type_text", arguments: { text: "" } }),
 ).length;
@@ -91,6 +95,7 @@ export function splitDesktopTextChunks(
 
 export type DesktopPastePlan =
   | { readonly kind: "empty" }
+  | { readonly kind: "legacy_limit" }
   | {
       readonly kind: "ok";
       readonly bytes: number;
@@ -107,9 +112,21 @@ export type DesktopPastePlan =
 export function planDesktopPaste(
   text: string,
   usedFieldBytes = 0,
+  ownerPasteChunks = false,
 ): DesktopPastePlan {
   if (!text.length) return { kind: "empty" };
   const bytes = utf8ByteLength(text);
+  let chunks: string[] | undefined;
+  if (!ownerPasteChunks) {
+    if (bytes > DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES) return { kind: "legacy_limit" };
+    let slowChars = 0;
+    for (const ch of text) {
+      if (ch.codePointAt(0)! > 0xff) slowChars++;
+      if (slowChars > LEGACY_PASTE_MAX_SLOW_CHARS) return { kind: "legacy_limit" };
+    }
+    chunks = splitDesktopTextChunks(text);
+    if (chunks.length > 1) return { kind: "legacy_limit" };
+  }
   const used = Math.max(
     0,
     Math.min(DESKTOP_OWNER_FIELD_MAX_BYTES, Math.floor(usedFieldBytes)),
@@ -127,7 +144,7 @@ export function planDesktopPaste(
   return {
     kind: "ok",
     bytes,
-    chunks: splitDesktopTextChunks(text),
+    chunks: chunks ?? splitDesktopTextChunks(text),
   };
 }
 

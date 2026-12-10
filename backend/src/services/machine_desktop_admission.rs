@@ -31,6 +31,7 @@ pub(crate) enum DesktopAdmission {
 }
 
 pub(crate) struct ReadyDesktop {
+    pub(crate) owner_paste_chunks: bool,
     fence: NodeOwnerFence,
     selection: DesktopSelection,
 }
@@ -77,14 +78,20 @@ pub(crate) fn classify(
     if !owner.capabilities_resolved {
         return DesktopAdmission::Starting(fence);
     }
-    if !node.machine.as_ref().is_some_and(|profile| {
-        Operation::DesktopOpen.allowed(profile)
-            && (selection.display != Display::Dev || profile.browser_tools)
-    }) || (selection.separated && !machine_desktop_service::supports_context_desktop(node))
+    let Some(profile) = node.machine.as_ref() else {
+        return DesktopAdmission::Refused;
+    };
+    if !Operation::DesktopOpen.allowed(profile)
+        || (selection.display == Display::Dev && !profile.browser_tools)
+        || (selection.separated && !machine_desktop_service::supports_context_desktop(node))
     {
         return DesktopAdmission::Refused;
     }
-    DesktopAdmission::Ready(ReadyDesktop { fence, selection })
+    DesktopAdmission::Ready(ReadyDesktop {
+        fence,
+        selection,
+        owner_paste_chunks: profile.owner_paste_chunks,
+    })
 }
 
 pub(crate) async fn read(

@@ -1147,7 +1147,7 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
    sendOwnerBinary(11,'hotkey',{keys:['CTRL','A']});
    sendOwnerBinary(11,'press_key',{key:'BACKSPACE'});
   }
-  const plan=planDesktopPaste(text);
+  const plan=planDesktopPaste(text,0,profile.owner_paste_chunks);
   assert.equal(plan.kind,'ok',label);
   assert.equal(plan.chunks.join(''),text,label);
   if(label==='#3426'){

@@ -800,10 +800,20 @@ logging to a website and then hand back the control to nyxbot".
     up to 16,384 UTF-8 bytes of `owner_text` per field (matching the redactor's
     16,384-byte secret cap) before flushing to the session redactor on `click`,
     `drag`, non-`BACKSPACE` `press_key`, `hotkey`, or control change. The web
-    viewer splits pastes up to the remaining field budget into ordered
-    code-point-aligned frames (never splitting a UTF-8 scalar value or UTF-16
-    surrogate pair) and refuses pastes over the limit before sending any frame,
-    showing the paste size, limit, and guidance to paste in parts. The node
+    viewer uses `owner_paste_chunks` from the desktop WebSocket's `connected`
+    message. The backend copies this flag from the admitted machine profile.
+    Nodes with queued owner input and fast text insertion advertise `true`.
+    On these nodes the viewer splits pastes up to the remaining field budget
+    into ordered code-point-aligned frames and refuses larger pastes before
+    sending any frame, showing the paste size and remaining allowance.
+    If the flag is absent or false, each paste must fit in one frame, stay within
+    the remaining field budget and contain at most 650 code points above U+00FF.
+    Older Linux nodes type characters missing from the X11 keymap inline while
+    reading their socket. At an estimated 45 ms per such character, 650 takes
+    about 29 seconds, leaving time for the following key in the 60-second
+    signature window. Actual timing depends on the keymap and machine load.
+    The viewer refuses the entire paste when it exceeds a legacy paste limit
+    and explains that a machine update enables long pastes. The node
     processes binary `Kind::Input` frames strictly in FIFO sequence order per
     desktop on a bounded queue without blocking the node WebSocket reader, and
     surfaces authorized owner input refusals back over `Kind::DesktopActivity`
