@@ -1161,6 +1161,7 @@
   "Voice tasks": "语音任务",
   "Wait for this reply to finish before sending another message.": "等待此回复完成后再发送另一条消息。",
   "Waiting for committed confirmation.": "正在等待已提交的确认。",
+  "Waiting for control. When Hand back appears, click or tab to the machine screen to type.": "正在等待接管。出现“交还控制”按钮后，点击机器画面或按 Tab 键将焦点移到画面上，即可输入。",
   "Waiting for delivered response data.": "正在等待交付的响应数据。",
   "Waiting for network…": "正在等待网络…",
   "Waiting for the desktop image…": "正在等待桌面画面…",

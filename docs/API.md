@@ -3985,7 +3985,7 @@ List user's service bindings.
 | `forward_access_token` | boolean | Forward the caller's access token |
 | `inject_delegation_token` | boolean | Inject a delegated NyxID token |
 | `delegation_token_scope` | string | Delegated token scope string |
-| `custom_user_agent` | string, omitted | Per-service User-Agent override |
+| `custom_user_agent` | string, omitted | Per-service User-Agent override; visible ASCII, spaces and tabs only, and writes containing other characters are refused |
 | `default_request_headers` | array, omitted | User-owned default request headers |
 | `ws_frame_injections` | array | WebSocket frame injection rules |
 | `created_at` | RFC 3339 string | Creation timestamp |
@@ -10349,7 +10349,8 @@ native schemes (including reverse-DNS schemes with a path) are accepted;
 browser execution, content, local-file, and opaque schemes are rejected with
 the normal invalid-redirect error.
 Registration trims surrounding whitespace and stores the trimmed exact string;
-embedded tab/CR/LF are rejected. Execution requires the exact registered string
+embedded tab/CR/LF, other control characters and non-ASCII characters are
+rejected (percent-encode non-ASCII characters). Execution requires the exact registered string
 and rejects browser-normalized whitespace/control variants.
 
 An ordinary approval preserves the live consent's existing scopes, service

@@ -78,24 +78,24 @@ const states: Record<string, string> = {
     "Setup failed. Start a new setup and check the machine's local status.",
   permissions_missing:
     "Connected, but computer permissions are missing. Run nyxid node machine status on the machine.",
+  unavailable: "This machine has been removed or is no longer available.",
   offline: "The machine is offline. Start its node daemon to reconnect.",
 };
 
+type SetupSearch = { setup?: string; where?: MachineChoices["where"] };
+
 export function MachineSetupPage() {
   useUiTranslation();
+  const search = useSearch({ strict: false }) as SetupSearch;
   return (
     <GroupedPage>
-      <MachineSetupContent />
+      <MachineSetupContent key={search.setup} search={search} />
     </GroupedPage>
   );
 }
 
-function MachineSetupContent() {
+function MachineSetupContent({ search }: { readonly search: SetupSearch }) {
   useUiTranslation();
-  const search = useSearch({ strict: false }) as {
-    setup?: string;
-    where?: MachineChoices["where"];
-  };
   const navigate = useNavigate();
   const initialSelfHostedWhere: MachineChoices["where"] | undefined =
     search.where === "this_computer" ||
@@ -126,24 +126,22 @@ function MachineSetupContent() {
     resolver: zodResolver(machineChoicesSchema),
     defaultValues: initialDefaults,
   });
-  const prefilled = useRef<string | undefined>(undefined);
+  const savedChoices = setup.data?.choices;
+  const reviewing = setup.data?.status === "review";
+  const prefilledReview = useRef(false);
   useEffect(() => {
-    if (
-      setup.data?.status === "review" &&
-      prefilled.current !== setup.data.id
-    ) {
-      prefilled.current = setup.data.id;
-      const next: MachineChoices = {
-        ...setup.data.choices,
-        owner_id: setup.data.choices.owner_id ?? null,
-        separation: setup.data.choices.separation ?? "automatic",
-        legacy_warning_acknowledged: false,
-        automatic_updates: setup.data.choices.automatic_updates ?? true,
-      };
-      baseline.current = next;
-      form.reset(next);
-    }
-  }, [setup.data, form]);
+    if (!savedChoices || (reviewing && prefilledReview.current)) return;
+    prefilledReview.current = reviewing;
+    const next: MachineChoices = {
+      ...savedChoices,
+      owner_id: savedChoices.owner_id ?? null,
+      separation: savedChoices.separation ?? "automatic",
+      legacy_warning_acknowledged: !reviewing && savedChoices.legacy_warning_acknowledged === true,
+      automatic_updates: savedChoices.automatic_updates ?? true,
+    };
+    baseline.current = next;
+    form.reset(next);
+  }, [savedChoices, reviewing, form]);
   useEffect(() => {
     if (
       setup.data &&
@@ -158,13 +156,17 @@ function MachineSetupContent() {
   const ownerId = form.watch("owner_id");
   const actorId = useAuthStore(state => state.user?.id);
   const selectedSpecialist = form.watch("grant_to");
-  useEffect(() => {
-    if (selectedSpecialist && agents.data && !agents.data.agents.some(agent => agent.id === selectedSpecialist && isEligibleMachineSpecialist(agent, ownerId, actorId))) form.setValue("grant_to", null);
-  }, [selectedSpecialist, ownerId, actorId, agents.data, form]);
   const locked =
     issuing ||
     Boolean(command) ||
-    Boolean(setup.data && setup.data.status !== "review");
+    Boolean(id && !reviewing);
+  useEffect(() => {
+    if (locked || !selectedSpecialist || !agents.data) return;
+    const eligible = agents.data.agents.some(agent =>
+      agent.id === selectedSpecialist && isEligibleMachineSpecialist(agent, ownerId, actorId),
+    );
+    if (!eligible) form.setValue("grant_to", null);
+  }, [locked, selectedSpecialist, ownerId, actorId, agents.data, form]);
   async function submit(choices: MachineChoices) {
     setError(undefined);
     setIssuing(true);
@@ -499,12 +501,16 @@ function MachinePairContent() {
   const decision = useMachinePairDecision();
   const status = useMachineSetup(decision.data?.id);
   const pairing = status.data ?? decision.data;
-  const pairingStatus = pairing?.status;
+  const pairingStatus = pairing && setupProgressStatus(pairing);
   const machineConnected = pairingStatus === "connected" || pairingStatus === "selection_required";
   async function review(event: React.FormEvent) {
     event.preventDefault();
-    setDetails(await preview.mutateAsync(code));
+    decision.reset();
+    setDetails(undefined);
     setConfirmed(false);
+    const next = await preview.mutateAsync(code);
+    setAutomatic(next.choices.automatic_updates ?? true);
+    setDetails(next);
   }
   async function decide(approve: boolean) {
     await decision.mutateAsync({ code, approve, automatic_updates: automatic });
@@ -615,6 +621,11 @@ function MachinePairContent() {
                 </p>
               </GroupedRow>
             )}
+            {pairingStatus === "unavailable" && (
+              <GroupedRow asChild interactive>
+                <Link to="/assistant/machines">{translateUi("Machines")}</Link>
+              </GroupedRow>
+            )}
           </GroupedList>
         </div>
       ) : null}
@@ -675,8 +686,17 @@ function SetupSafety({ docker }: { readonly docker: boolean }) {
   );
 }
 
+function setupProgressStatus(setup: MachineSetup) {
+  const paired = ["connected", "selection_required", "offline", "permissions_missing"].includes(setup.status);
+  if (paired && !setup.machine) {
+    return "unavailable";
+  }
+  return setup.status;
+}
+
 function SetupProgress({ setup }: { readonly setup: MachineSetup }) {
   useUiTranslation();
+  const status = setupProgressStatus(setup);
   return (
     <GroupedList
       title={translateUi("Setup progress")}
@@ -692,8 +712,8 @@ function SetupProgress({ setup }: { readonly setup: MachineSetup }) {
         </>
       }
     >
-      <GroupedRow title={translateUi(states[setup.status] ?? "Waiting for setup…")} />
-      {(setup.machine || setup.status === "selection_required") && (
+      <GroupedRow title={translateUi(states[status] ?? "Waiting for setup…")} />
+      {setup.machine && (
         <GroupedRow asChild interactive>
           <Link to="/assistant/machines" search={{ machine: setup.id, section: setup.status === "selection_required" ? "access" : "settings" }}>
             {setup.status === "selection_required" ? translateUi("Review machine separation") : translateUi("Open machine settings")}
@@ -712,7 +732,8 @@ function SetupProgress({ setup }: { readonly setup: MachineSetup }) {
         <GroupedRow asChild interactive>
           <Link to="/assistant" search={{ c: setup.conversation_id }}>{translateUi("Back to NyxBot")}</Link>
         </GroupedRow>
-      ) : !setup.machine && setup.status !== "selection_required" && (
+      ) : null}
+      {!setup.machine && (!setup.conversation_id || status === "unavailable") && (
         <GroupedRow asChild interactive>
           <Link to="/assistant/machines">{translateUi("Machines")}</Link>
         </GroupedRow>

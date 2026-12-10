@@ -49,6 +49,9 @@ export function AddCreditsForm({
   const [credits, setCredits] = useState(String(initial));
   const parsed = topUpAmountInputSchema.safeParse(credits);
   const amount = parsed.success && parsed.data >= minimum && parsed.data <= maximum ? parsed.data : null;
+  const exceedsMaximum = parsed.success
+    ? parsed.data > maximum
+    : parsed.error.issues.some(issue => issue.code === "too_big");
   const checkoutBlocked = !purchaseAvailable || busy || editor.query.isLoading;
 
   async function submit() {
@@ -112,7 +115,9 @@ export function AddCreditsForm({
             {amount !== null ? translateUi("{{quantity}} credits · Subtotal: {{amount}}", {
               quantity: formatNumber(amount),
               amount: formatUsd((amount * unitMinor) / 100),
-            }) : "—"}
+            }) : exceedsMaximum
+              ? translateUi("Maximum purchase: {{maximum}} credits.", { maximum: formatNumber(maximum) })
+              : "—"}
           </p>
         </div>
         <details open={detailsOpen} onToggle={event => setDetailsOpen(event.currentTarget.open)} className="space-y-3 rounded-lg border border-border p-3">

@@ -19,6 +19,7 @@
   "Conversation {{id}}... -- {{count}} messages_other": "Conversation {{id}}... -- {{count}} messages",
   "I accept this reduced scope ({{count}} declared omissions)._one": "I accept this reduced scope ({{count}} declared omission).",
   "I accept this reduced scope ({{count}} declared omissions)._other": "I accept this reduced scope ({{count}} declared omissions).",
+  "Invoice paid": "Paid",
   "Issued credits to {{count}} owners; {{pending}} pending activation_one": "Issued credits to {{count}} owner; {{pending}} pending activation",
   "Issued credits to {{count}} owners; {{pending}} pending activation_other": "Issued credits to {{count}} owners; {{pending}} pending activation",
   "Issued credits to {{count}} owners_one": "Issued credits to {{count}} owner",

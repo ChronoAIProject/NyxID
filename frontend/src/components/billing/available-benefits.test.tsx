@@ -1,4 +1,4 @@
-import "@/i18n";
+import { appI18n } from "@/i18n";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useState, type ReactNode } from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
@@ -337,4 +337,25 @@ it("summarizes the existing total grant count without an extra read and hides er
   expect(screen.getByText("51 grants")).toBeVisible();
   act(() => client.getQueryCache().find({ queryKey })!.setState({ status: "error", error: new Error("Unavailable"), fetchStatus: "idle" }));
   await waitFor(() => expect(screen.queryByText("51 grants")).not.toBeInTheDocument());
+});
+
+it.each([
+  ["zh-CN", "已过期", "额度"],
+  ["zh-TW", "已過期", "額度"],
+])("localizes grant states and credit amounts in %s", async (language, expired, unit) => {
+  const data = response();
+  get.mockImplementation(async path => path.startsWith("/billing/wallet") ? billingWallet() : {
+    ...data,
+    grants: [...data.grants, billingGrant({ id: "expired", status: "expired" })],
+  });
+  try {
+    await appI18n.changeLanguage(language);
+    mount();
+    await visit("details");
+    expect(await screen.findByText("有效")).toBeVisible();
+    expect(screen.getByText(expired)).toBeVisible();
+    expect(screen.getByText(new RegExp(`12 ${unit}.*3 ${unit}.*2 ${unit}`))).toBeVisible();
+  } finally {
+    await act(() => appI18n.changeLanguage("en"));
+  }
 });
