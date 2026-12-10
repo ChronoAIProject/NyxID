@@ -2,6 +2,14 @@
 
 This repository ships an OpenClaw integration at [`integrations/openclaw`](../integrations/openclaw).
 
+## Integration boundaries
+
+NyxID seeds OpenClaw as an API-key provider with `requires_gateway_url: true`.
+For direct connections, the per-user URL is in `UserProviderToken.gateway_url`.
+Node-routed connections store credentials on the selected node. Inbound channels
+use `openclaw_channel_mappings` to bind the external sender to a NyxID owner.
+See [provider and channel configuration](#configuration).
+
 ## Included Assets
 
 - `openclaw-plugin-nyxid`: TypeScript auth plugin for OpenClaw (optional, for OAuth flows)

@@ -154,6 +154,12 @@ CLI text errors preserve the existing `Error: ...` line and append the accepted 
 
 ## Error Codes
 
+The [backend error registry](../backend/src/errors/mod.rs) owns numeric
+assignments, HTTP statuses and stable error keys. Use the response `error`
+key to distinguish assigned numeric collisions. In particular, billing and
+connect links share 11300–11304, and OAuth authority and security readiness
+share 12900.
+
 | Code | Key                        | HTTP Status | Description                              |
 |------|----------------------------|-------------|------------------------------------------|
 | 1000 | `bad_request`              | 400         | Malformed request                        |
@@ -4028,6 +4034,14 @@ Deactivate a service binding.
 
 ### Third-party Connector Integration
 
+Service connect links are single use. `connect_links` stores string UUIDs
+and SHA-256 hashes of link tokens. Raw tokens appear once in the hosted URL
+and stay out of audit and logs. `expires_in` defaults to 900 seconds and is
+clamped to 60–3,600 seconds. Preview is public, rate-limited and read-only.
+Completion requires a human session with write authority for the link's owner. Provision through `unified_key_service` and serialize
+completion. OAuth state carries the link ID. Activate tools and emit
+`tools/list_changed` only after successful completion.
+
 Registered developer apps should use connect links for browser-based connector setup instead of inferring an attempt from changes to `/user-services`.
 
 For channel bot setup, see [Bot connection links](#bot-connection-links). Bot links use the same create-link, human-setup, and signed-notification pattern through separate endpoints.
@@ -6857,6 +6871,13 @@ curl -X DELETE http://localhost:3001/api/v1/admin/users/550e8400-e29b-41d4-a716-
 #### GET /api/v1/admin/audit-log
 
 Query the audit log with server-side pagination, sorting, scoped search, and filtering. Entries default to reverse chronological order.
+
+Unfiltered lists include MongoDB's estimated total. Filtered lists use
+`has_more` and may omit a total. Set `include_total=true` to request an exact
+filtered count alongside the page, or use `GET /api/v1/admin/audit-log/count`.
+Global-search-only counts use one collection pass and the page uses the
+existing sort index. Narrowed queries retain normal index selection. The
+30-second process-local cache holds event-type display options.
 
 **Auth:** Admin or operator
 
