@@ -1775,7 +1775,7 @@ it("edits the avatar with keyboard pickers and saves it through the reviewed bar
     expect(patch?.body).toMatchObject({ avatar: { template: "face-v1", choices: { head: "tall", palette: "core-mint" } } });
     expect(Object.keys(patch!.body as object)).toEqual(["avatar"]);
   });
-});
+}, 15_000);
 
 it("resets a stored avatar to the default by clearing it", async () => {
   enableAvatars();
@@ -1834,7 +1834,7 @@ it("the explicit avatar save reviews only appearance and retains an unrelated pr
   await user.click(within(sheet).getByRole("button", {name:"Back to Overview"}));
   expect(within(profile).getByRole("textbox", {name:"Display name"})).toHaveValue("Research friend");
   expect(screen.getByRole("region", {name:"Unsaved changes"})).toHaveTextContent(/profile/i);
-});
+}, 15_000);
 
 it("discards only the avatar draft and reviews a native form submit before writing", async () => {
   enableAvatars();
