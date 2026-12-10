@@ -60,6 +60,17 @@ Automations and Agents, plus the exact web URL for global limits and
 channel management. Channel-bot setup (`/channel-bots/connect/{platform}`) remains
 an explicit “Continue on the web” handoff, preserving its path and query parameters.
 
+The workspace drawer opens NyxBot's Chats & channels page, including bot
+registration and Personal links. A maintainable personal agent or an
+organization admin's maintainable specialist opens its Channels tab from
+Agent details. Existing bot rows link to the exact connection. The web
+session checks current access and manages registration, binding changes,
+reconnection and disconnection using the platform catalog. Returning from
+the browser re-reads the agent and channel summaries, the originating chat
+list, and any open organization guest settings for the account. The guest
+settings read includes the current policy, effective services and revision,
+even when closing the iOS browser leaves the app in the foreground.
+
 The following existing Web capabilities are **not yet migrated** by this first increment:
 
 - Chat steering submission remains a follow-up. Historical steering may be displayed. Conversation and crew attachment upload/download/preview are included; native reply voting is omitted by user decision (2026-10-28).
